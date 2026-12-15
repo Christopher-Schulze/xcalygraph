@@ -268,15 +268,14 @@ impl Index {
     }
 
     pub fn symbol_count(&self) -> u32 {
-        self.derived.symbols().len() as u32
+        self.derived.symbol_count() as u32
     }
 
     pub fn node(&self, node: u32) -> Node<'_> {
-        let symbols = self.derived.symbols();
-        match symbols.get(node as usize) {
+        match self.derived.symbol_at(node as usize) {
             Some(symbol) => Node::Symbol(symbol),
             None => Node::File(
-                &self.derived.files()[(node as usize - symbols.len())
+                &self.derived.files()[(node as usize - self.derived.symbol_count())
                     .min(self.derived.files().len().saturating_sub(1))],
             ),
         }

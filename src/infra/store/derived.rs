@@ -1030,7 +1030,9 @@ fn search_index(graph: &Graph, used_by: &[String]) -> SearchIndex {
 }
 
 /// Read-only view of a mapped `derived` file.
-/// Materialized legacy-shaped views of an image container, built once at open.
+/// Materialized legacy-shaped views of an image container, built on first
+/// whole-graph access instead of at open.
+#[derive(Default)]
 struct Shim {
     symbols: Vec<SymbolRecord>,
     forward_offsets: Vec<u32>,
@@ -1039,9 +1041,17 @@ struct Shim {
     reverse: Vec<EdgeRecord>,
 }
 
+/// Contiguous symbol and file ranges of one segment in the global numbering.
+struct SegRange {
+    symbols: std::ops::Range<usize>,
+    files: std::ops::Range<usize>,
+}
+
 pub struct Derived {
     container: Container,
-    shim: Option<Box<Shim>>,
+    shim: std::sync::OnceLock<Box<Shim>>,
+    ranges: Vec<SegRange>,
+    symbol_total: usize,
 }
 
 impl Derived {
@@ -1049,11 +1059,15 @@ impl Derived {
         let image = container.kind() == Kind::Image;
         let mut derived = Self {
             container,
-            shim: None,
+            shim: std::sync::OnceLock::new(),
+            ranges: Vec::new(),
+            symbol_total: 0,
         };
         if image {
-            derived.shim = derived.build_shim().map(Box::new);
-            derived.shim.as_ref()?;
+            derived.ranges = derived.build_ranges()?;
+            derived.symbol_total = derived.ranges.last().map_or(0, |range| range.symbols.end);
+        } else {
+            derived.symbol_total = derived.slice::<SymbolRecord>(section::SYMBOLS).len();
         }
         // Validate every typed section once; accessors then cast without failure paths.
         let valid = derived.cast::<u32>(section::STRING_OFFSETS).is_some()
@@ -1088,8 +1102,9 @@ impl Derived {
                 } else {
                     section::COUNT
                 }
-            && derived.forward_offsets().len() == derived.node_count() + 1
-            && derived.reverse_offsets().len() == derived.node_count() + 1
+            && (image
+                || (derived.forward_offsets().len() == derived.node_count() + 1
+                    && derived.reverse_offsets().len() == derived.node_count() + 1))
             && derived.lengths().len() == derived.node_count()
             && derived.valid_interface_groups();
         valid.then_some(derived)
@@ -1109,6 +1124,73 @@ impl Derived {
                 .section(section::segment_section(segment, kind)),
         )
         .ok()
+    }
+
+    fn is_image(&self) -> bool {
+        self.container.kind() == Kind::Image
+    }
+
+    /// Segment ranges from section lengths, validating every segment cast once.
+    fn build_ranges(&self) -> Option<Vec<SegRange>> {
+        let mut ranges = Vec::with_capacity(STABLE_SEGMENTS);
+        let mut symbols = 0usize;
+        let mut files = 0usize;
+        for segment in 0..STABLE_SEGMENTS {
+            let part = self.seg_cast::<SymbolRecord>(segment, section::SEG_SYMBOLS)?;
+            let out_symbols = self.seg_cast::<u32>(segment, section::SEG_OUT_SYMBOL_OFFSETS)?;
+            if out_symbols.len() != part.len() + 1
+                || self
+                    .seg_cast::<EdgeRecord>(segment, section::SEG_OUT_SYMBOLS)?
+                    .len()
+                    != *out_symbols.last()? as usize
+            {
+                return None;
+            }
+            let out_files = self.seg_cast::<u32>(segment, section::SEG_OUT_FILE_OFFSETS)?;
+            let file_count = out_files.len().checked_sub(1)?;
+            if self
+                .seg_cast::<EdgeRecord>(segment, section::SEG_OUT_FILES)?
+                .len()
+                != *out_files.last()? as usize
+            {
+                return None;
+            }
+            let incoming = self.seg_cast::<u32>(segment, section::SEG_INCOMING_OFFSETS)?;
+            if incoming.len() != part.len() + file_count + 1
+                || self
+                    .seg_cast::<EdgeRecord>(segment, section::SEG_INCOMING)?
+                    .len()
+                    != *incoming.last()? as usize
+            {
+                return None;
+            }
+            ranges.push(SegRange {
+                symbols: symbols..symbols + part.len(),
+                files: files..files + file_count,
+            });
+            symbols += part.len();
+            files += file_count;
+        }
+        if files != self.slice::<FileRecord>(section::FILES).len() {
+            return None;
+        }
+        Some(ranges)
+    }
+
+    fn shim(&self) -> &Shim {
+        self.shim
+            .get_or_init(|| Box::new(self.build_shim().unwrap_or_default()))
+    }
+
+    fn segment_of(&self, node: usize, symbols: bool) -> usize {
+        let key = |range: &SegRange| {
+            if symbols {
+                range.symbols.end
+            } else {
+                range.files.end
+            }
+        };
+        self.ranges.partition_point(|range| key(range) <= node)
     }
 
     /// Concatenates the per-segment sections into legacy-shaped adjacency and symbol views.
@@ -1257,39 +1339,58 @@ impl Derived {
     }
 
     pub fn symbols(&self) -> &[SymbolRecord] {
-        match &self.shim {
-            Some(shim) => &shim.symbols,
-            None => self.slice(section::SYMBOLS),
+        if self.is_image() {
+            &self.shim().symbols
+        } else {
+            self.slice(section::SYMBOLS)
         }
     }
 
+    /// One symbol by global dense index, read from its segment without materializing.
+    pub fn symbol_at(&self, node: usize) -> Option<&SymbolRecord> {
+        if !self.is_image() {
+            return self.slice::<SymbolRecord>(section::SYMBOLS).get(node);
+        }
+        if node >= self.symbol_total {
+            return None;
+        }
+        let segment = self.segment_of(node, true);
+        let range = &self.ranges[segment];
+        self.seg_cast::<SymbolRecord>(segment, section::SEG_SYMBOLS)?
+            .get(node - range.symbols.start)
+    }
+
+    pub fn symbol_count(&self) -> usize {
+        self.symbol_total
+    }
+
     pub fn node_count(&self) -> usize {
-        self.files().len() + self.symbols().len()
+        self.files().len() + self.symbol_total
     }
 
     fn forward_offsets(&self) -> &[u32] {
-        match &self.shim {
+        match self.shim.get() {
             Some(shim) => &shim.forward_offsets,
             None => self.slice(section::FORWARD_OFFSETS),
         }
     }
 
     fn reverse_offsets(&self) -> &[u32] {
-        match &self.shim {
+        match self.shim.get() {
             Some(shim) => &shim.reverse_offsets,
             None => self.slice(section::REVERSE_OFFSETS),
         }
     }
 
     fn forward_records(&self) -> &[EdgeRecord] {
-        match &self.shim {
+        match self.shim.get() {
             Some(shim) => &shim.forward,
             None => self.slice(section::FORWARD),
         }
     }
 
     fn reverse_records(&self) -> &[EdgeRecord] {
-        match &self.shim {
+        match self.shim.get() {
             Some(shim) => &shim.reverse,
             None => self.slice(section::REVERSE),
         }
@@ -1297,11 +1398,66 @@ impl Derived {
 
     /// Outgoing edges of a node (`node` field = target).
     pub fn outgoing(&self, node: u32) -> &[EdgeRecord] {
+        if self.is_image() {
+            let node = node as usize;
+            if node >= self.node_count() {
+                return &[];
+            }
+            let (segment, local, records_kind, offsets_kind) = if node < self.symbol_total {
+                let segment = self.segment_of(node, true);
+                (
+                    segment,
+                    node - self.ranges[segment].symbols.start,
+                    section::SEG_OUT_SYMBOLS,
+                    section::SEG_OUT_SYMBOL_OFFSETS,
+                )
+            } else {
+                let file = node - self.symbol_total;
+                let segment = self.segment_of(file, false);
+                (
+                    segment,
+                    file - self.ranges[segment].files.start,
+                    section::SEG_OUT_FILES,
+                    section::SEG_OUT_FILE_OFFSETS,
+                )
+            };
+            let (Some(offsets), Some(records)) = (
+                self.seg_cast::<u32>(segment, offsets_kind),
+                self.seg_cast::<EdgeRecord>(segment, records_kind),
+            ) else {
+                return &[];
+            };
+            return segment_slice(records, offsets, local);
+        }
         self.adjacent(node, self.forward_records(), self.forward_offsets())
     }
 
     /// Incoming edges of a node (`node` field = source).
     pub fn incoming(&self, node: u32) -> &[EdgeRecord] {
+        if self.is_image() {
+            let node = node as usize;
+            if node >= self.node_count() {
+                return &[];
+            }
+            let segment = if node < self.symbol_total {
+                self.segment_of(node, true)
+            } else {
+                self.segment_of(node - self.symbol_total, false)
+            };
+            let range = &self.ranges[segment];
+            let local = if node < self.symbol_total {
+                node - range.symbols.start
+            } else {
+                range.symbols.len() + node - self.symbol_total - range.files.start
+            };
+            let (Some(offsets), Some(records)) = (
+                self.seg_cast::<u32>(segment, section::SEG_INCOMING_OFFSETS),
+                self.seg_cast::<EdgeRecord>(segment, section::SEG_INCOMING),
+            ) else {
+                return &[];
+            };
+            return segment_slice(records, offsets, local);
+        }
         self.adjacent(node, self.reverse_records(), self.reverse_offsets())
     }
 
@@ -1372,16 +1528,15 @@ impl Derived {
     }
 
     fn typescript_namespace_path(&self, symbol: &SymbolRecord) -> Option<Vec<String>> {
-        let symbols = self.symbols();
         let mut scopes = Vec::new();
         let mut parent = symbol.parent;
-        let mut remaining = symbols.len();
+        let mut remaining = self.symbol_total;
         while parent != u32::MAX {
             if remaining == 0 {
                 return None;
             }
             remaining -= 1;
-            let module = symbols.get(parent as usize)?;
+            let module = self.symbol_at(parent as usize)?;
             if module.kind != SymKind::Mod as u8 {
                 return None;
             }
@@ -1408,14 +1563,14 @@ impl Derived {
 
     fn valid_interface_groups(&self) -> bool {
         let groups = self.interface_groups();
-        let symbols = self.symbols();
         if groups.windows(2).any(|pair| pair[0][0] >= pair[1][0]) {
             return false;
         }
         groups.iter().all(|&[part, canonical]| {
-            let (Some(part_symbol), Some(canonical_symbol)) =
-                (symbols.get(part as usize), symbols.get(canonical as usize))
-            else {
+            let (Some(part_symbol), Some(canonical_symbol)) = (
+                self.symbol_at(part as usize),
+                self.symbol_at(canonical as usize),
+            ) else {
                 return false;
             };
             let same_file = part_symbol.file == canonical_symbol.file;
@@ -1463,16 +1618,15 @@ impl Derived {
     }
 
     fn typescript_global_namespace_path(&self, symbol: &SymbolRecord) -> Option<Vec<String>> {
-        let symbols = self.symbols();
         let mut scopes = Vec::new();
         let mut parent = symbol.parent;
-        let mut remaining = symbols.len();
+        let mut remaining = self.symbol_total;
         while parent != u32::MAX {
             if remaining == 0 {
                 return None;
             }
             remaining -= 1;
-            let module = symbols.get(parent as usize)?;
+            let module = self.symbol_at(parent as usize)?;
             if module.kind != SymKind::Mod as u8 {
                 return None;
             }
@@ -1560,6 +1714,16 @@ impl Derived {
         }
         averages
     }
+}
+
+/// Records of one node from a segment's rebased offsets.
+fn segment_slice<'a>(records: &'a [EdgeRecord], offsets: &[u32], local: usize) -> &'a [EdgeRecord] {
+    let (Some(&start), Some(&end)) = (offsets.get(local), offsets.get(local + 1)) else {
+        return &[];
+    };
+    records
+        .get(start as usize..end as usize)
+        .unwrap_or_default()
 }
 
 impl SymbolRecord {
@@ -1779,6 +1943,11 @@ mod tests {
             .sum();
         assert_eq!(total_out, expected.len());
         assert_eq!(total_in, expected.len());
+        for (index, symbol) in symbols.iter().enumerate() {
+            let direct = derived.symbol_at(index).ok_or("direct symbol missing")?;
+            assert_eq!(direct.name, symbol.name, "symbol_at mismatch at {index}");
+        }
+        assert!(derived.symbol_at(symbols.len()).is_none());
         assert!(
             derived
                 .postings("alpha")
