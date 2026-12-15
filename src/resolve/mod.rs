@@ -41,7 +41,7 @@ use crate::domain::role::Role;
 use modules::ModuleMap;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 171;
+pub const RESOLVE_VERSION: u32 = 172;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1321,26 +1321,29 @@ impl<'a> Index<'a> {
     fn members(&self, type_symbol: u32, name: &str) -> Ids {
         let mut found = self.members_direct(type_symbol, name);
         if found.is_empty() {
-            if self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Go)
-                && self.field_names.contains(&(type_symbol, name))
-            {
-                return found;
-            }
-            let supertypes = if self.interface_canonical.contains_key(&type_symbol) {
-                self.interface_ancestors(type_symbol)
-                    .into_iter()
-                    .skip(1)
-                    .collect()
+            if self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Go) {
+                // A declared field shadows every promoted member; otherwise the
+                // shallowest unique embedding depth decides (`go.rs`).
+                if !self.field_names.contains(&(type_symbol, name)) {
+                    found = self.go_promoted_ids(type_symbol, name);
+                }
             } else {
-                self.supertypes
-                    .get(&type_symbol)
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            for supertype in supertypes {
-                if supertype != type_symbol {
-                    let inherited = self.members_direct(supertype, name);
-                    found.extend(inherited);
+                let supertypes = if self.interface_canonical.contains_key(&type_symbol) {
+                    self.interface_ancestors(type_symbol)
+                        .into_iter()
+                        .skip(1)
+                        .collect()
+                } else {
+                    self.supertypes
+                        .get(&type_symbol)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                for supertype in supertypes {
+                    if supertype != type_symbol {
+                        let inherited = self.members_direct(supertype, name);
+                        found.extend(inherited);
+                    }
                 }
             }
         }
@@ -4867,6 +4870,17 @@ impl<'a> Index<'a> {
     fn link_implementations(&mut self) {
         let (pairs, inherited) = self.implementation_candidates();
         self.store_implementations(pairs, inherited);
+        // Structural pairs run after the declared supertypes are stored: Go interface
+        // satisfaction follows promoted members through the embedding (`go.rs`).
+        let mut structural = self.go_structural_implementations();
+        structural.extend(self.python_structural_implementations());
+        for &(type_symbol, trait_symbol, _, _) in &structural {
+            self.implementations
+                .entry(trait_symbol)
+                .or_default()
+                .push(type_symbol);
+        }
+        self.implementation_pairs.extend(structural);
         let (literal_pairs, literal_index) = self.literal_implementation_pairs();
         self.literal_pairs = literal_pairs;
         self.literal_implementations = literal_index;
@@ -4947,8 +4961,6 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        pairs.extend(self.go_structural_implementations());
-        pairs.extend(self.python_structural_implementations());
         (pairs, inherited)
     }
 

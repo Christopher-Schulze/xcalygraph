@@ -4,6 +4,77 @@ use super::Ids;
 use super::*;
 
 impl<'a> Index<'a> {
+    /// Members promoted from embedded types at the shallowest embedding depth where
+    /// the name is decided. A field at that depth shadows deeper methods; methods of
+    /// several embedded types at the same depth are ambiguous and resolve to nothing.
+    /// The caller has already found no direct member and no field on the type itself.
+    pub(super) fn go_promoted_ids(&self, type_symbol: u32, name: &str) -> Ids {
+        let mut visited: HashSet<u32> = HashSet::default();
+        visited.insert(type_symbol);
+        let mut level: Ids = self
+            .supertypes
+            .get(&type_symbol)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&owner| visited.insert(owner))
+            .collect();
+        while !level.is_empty() {
+            let mut field = false;
+            let mut owners = 0u32;
+            let mut found = Ids::new();
+            for &owner in &level {
+                if self.field_names.contains(&(owner, name)) {
+                    field = true;
+                }
+                let methods = self.members_direct(owner, name);
+                if !methods.is_empty() {
+                    owners += 1;
+                    found.extend(methods);
+                }
+            }
+            if field || owners > 1 {
+                return Ids::new();
+            }
+            if owners == 1 {
+                return found;
+            }
+            let mut next = Ids::new();
+            for &owner in &level {
+                if let Some(supertypes) = self.supertypes.get(&owner) {
+                    for &supertype in supertypes {
+                        if visited.insert(supertype) {
+                            next.push(supertype);
+                        }
+                    }
+                }
+            }
+            level = next;
+        }
+        Ids::new()
+    }
+
+    /// Whether a Go type provides an interface method directly or by promotion.
+    /// A direct method shadows promoted ones, and a declared field shadows both.
+    fn go_provides(
+        &self,
+        type_symbol: u32,
+        direct: &HashMap<&str, usize>,
+        name: &str,
+        params: usize,
+    ) -> bool {
+        if let Some(&count) = direct.get(name) {
+            return count == params;
+        }
+        if self.field_names.contains(&(type_symbol, name)) {
+            return false;
+        }
+        let promoted = self.go_promoted_ids(type_symbol, name);
+        promoted
+            .into_iter()
+            .any(|method| param_count_method(&self.symbols[method as usize].signature) == params)
+    }
+
     pub(super) fn go_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
             let target = self.modules.get(&import.spec);
@@ -99,9 +170,6 @@ impl<'a> Index<'a> {
         let mut pairs = Vec::new();
         for (position, &type_symbol) in concrete.iter().enumerate() {
             let set = method_sets[position];
-            if set.is_empty() {
-                continue;
-            }
             let type_module = self.module_of(self.symbols[type_symbol as usize].file);
             for (interface, methods) in &interfaces {
                 let interface_symbol = &self.symbols[*interface as usize];
@@ -119,7 +187,7 @@ impl<'a> Index<'a> {
                 }
                 if methods
                     .iter()
-                    .all(|(name, params)| set.get(name) == Some(params))
+                    .all(|(name, params)| self.go_provides(type_symbol, set, name, *params))
                 {
                     let line = self.symbols[type_symbol as usize].line;
                     pairs.push((type_symbol, *interface, Confidence::Inferred, line));
