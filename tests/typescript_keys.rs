@@ -791,17 +791,21 @@ fn augmented_imported_base_preserves_members_and_invalidates_compatibility()
     let offset = u64::from_le_bytes(image[section..section + 8].try_into()?) as usize;
     let length = u64::from_le_bytes(image[section + 8..section + 16].try_into()?) as usize;
     assert!(length >= 8 && length.is_multiple_of(8) && offset + length <= image.len());
-    let entry = (offset..offset + length)
-        .step_by(8)
-        .find(|&entry| {
-            let part = u32::from_le_bytes(image[entry..entry + 4].try_into().unwrap_or_default());
-            let canonical =
-                u32::from_le_bytes(image[entry + 4..entry + 8].try_into().unwrap_or_default());
-            part < canonical
-        })
-        .ok_or("missing cross-file augmentation group")?;
-    let part = image[entry..entry + 4].to_vec();
-    image[entry + 4..entry + 8].copy_from_slice(&part);
+    // Segment order decides whether the part or the canonical symbol sorts first, so
+    // corrupt every non-self group; the cross-file augmentation group is among them.
+    let mut corrupted = false;
+    for entry in (offset..offset + length).step_by(8) {
+        let part = u32::from_le_bytes(image[entry..entry + 4].try_into().unwrap_or_default());
+        let canonical =
+            u32::from_le_bytes(image[entry + 4..entry + 8].try_into().unwrap_or_default());
+        if part != canonical {
+            image[entry + 4..entry + 8].copy_from_slice(&part.to_le_bytes());
+            corrupted = true;
+        }
+    }
+    if !corrupted {
+        return Err("missing cross-file augmentation group".into());
+    }
     let checksum = xxhash_rust::xxh3::xxh3_64(&image[64..]);
     image[32..40].copy_from_slice(&checksum.to_le_bytes());
     fs::write(&derived, image)?;

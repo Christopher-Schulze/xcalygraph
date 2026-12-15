@@ -428,7 +428,7 @@ impl Index {
 /// Opens the derived index or reports a corrupt index as a runtime error.
 pub fn open(store: &crate::infra::store::Store) -> Result<Index, AppError> {
     let container = store
-        .read_container("derived", crate::infra::store::container::Kind::Derived)
+        .read_container("derived", crate::infra::store::container::Kind::Image)
         .map_err(|error| match error {
             crate::infra::store::container::OpenError::Io(error) => {
                 AppError::IndexIo("index unreadable".to_owned(), error)

@@ -169,12 +169,15 @@ fn derived_bytes_are_identical_across_thread_counts() -> Result<(), Box<dyn std:
         let mut images = Vec::new();
         for case in cases() {
             let graph = pool.install(|| graph_of(&case))?;
-            images.push(crate::infra::store::derived::build(graph, |sections| {
-                crate::infra::store::container::build(
-                    crate::infra::store::container::Kind::Derived,
-                    sections,
-                )
-            }));
+            images.push(crate::infra::store::derived::build_image(
+                graph,
+                |sections| {
+                    crate::infra::store::container::build(
+                        crate::infra::store::container::Kind::Image,
+                        sections,
+                    )
+                },
+            ));
         }
         Ok(images)
     };

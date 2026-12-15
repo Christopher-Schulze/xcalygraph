@@ -141,7 +141,7 @@ fn derived_is_valid(workspace: &Workspace) -> bool {
         .store
         .read_meta()
         .is_ok_and(|meta| meta.binary_version == derive_version())
-        && workspace.store.has_valid_header("derived", Kind::Derived)
+        && workspace.store.has_valid_header("derived", Kind::Image)
 }
 
 /// Rebuilds `derived` from the stored facts, under the writer lock.
@@ -253,7 +253,7 @@ fn write_derived(
     stage("facts");
     let graph = resolve::build(records, facts);
     stage("resolve");
-    let written = derived::build(graph, |sections| {
+    let written = derived::build_image(graph, |sections| {
         stage("derive");
         workspace.store.write_derived(sections)
     });

@@ -5,11 +5,12 @@ use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 
 use super::codec::{Decoder, Encoder};
-use super::container::Container;
+use super::container::{Container, Kind};
 use crate::domain::facts::{Coverage, FLAG_TYPESCRIPT_AUGMENTATION, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{
-    Confidence, EdgeKind, FLAG_TYPESCRIPT_GLOBAL_INTERFACE, Graph, SiteKind,
+    Confidence, EdgeKind, FLAG_TYPESCRIPT_GLOBAL_INTERFACE, Graph, STABLE_PATH_BITS,
+    STABLE_SEGMENTS, STABLE_SYMBOL_BITS, SiteKind, stable_segment,
 };
 use crate::domain::hash::FastMap;
 use crate::domain::name::Name;
@@ -184,6 +185,22 @@ mod section {
     pub const INTERFACE_GROUPS: usize = 20;
     pub const SITES: usize = 21;
     pub const COUNT: usize = 22;
+    /// Per-segment sections of the image format, after the global slots. The global
+    /// SYMBOLS/FORWARD/REVERSE slots stay empty in an image.
+    pub const SEG_KINDS: usize = 7;
+    pub const SEG_SYMBOLS: usize = 0;
+    pub const SEG_OUT_SYMBOLS: usize = 1;
+    pub const SEG_OUT_SYMBOL_OFFSETS: usize = 2;
+    pub const SEG_OUT_FILES: usize = 3;
+    pub const SEG_OUT_FILE_OFFSETS: usize = 4;
+    pub const SEG_INCOMING: usize = 5;
+    pub const SEG_INCOMING_OFFSETS: usize = 6;
+    /// Total section count of an image container.
+    pub const IMAGE_COUNT: usize = COUNT + super::STABLE_SEGMENTS * SEG_KINDS;
+
+    pub fn segment_section(segment: usize, kind: usize) -> usize {
+        COUNT + segment * SEG_KINDS + kind
+    }
 }
 
 #[derive(Default)]
@@ -229,10 +246,34 @@ impl Interner {
     }
 }
 
-/// Serializes the graph and its search index.
-/// Serializes the graph into sections and hands them to `sink`; the graph is gone by then, so the
-/// output is the only large allocation left.
-pub fn build<R>(mut graph: Graph, sink: impl FnOnce(&[&[u8]]) -> R) -> R {
+/// The record vectors of one serialized graph, before section slicing.
+struct Built {
+    strings_blob: Vec<u8>,
+    strings_offsets: Vec<u32>,
+    files: Vec<FileRecord>,
+    symbols: Vec<SymbolRecord>,
+    forward_offsets: Vec<u32>,
+    forward: Vec<EdgeRecord>,
+    reverse_offsets: Vec<u32>,
+    reverse: Vec<EdgeRecord>,
+    modules: Vec<ModuleRecord>,
+    module_edges: Vec<ModuleEdgeRecord>,
+    externals: Vec<ExternalRecord>,
+    envs: Vec<EnvRecord>,
+    fields: Vec<FieldsRecord>,
+    tokens: Vec<TokenRecord>,
+    sites: Vec<SiteRecord>,
+    postings: Vec<u8>,
+    lengths: Vec<LengthRecord>,
+    averages: [f32; FIELDS],
+    members: Vec<[u32; 2]>,
+    stale: Vec<[u32; 3]>,
+    ambiguous: Vec<u32>,
+    interface_groups: Vec<[u32; 2]>,
+}
+
+/// Serializes the graph and its search index into record vectors.
+fn build_records(mut graph: Graph) -> Built {
     let graph = &mut graph;
     let nodes = graph.node_count();
     let (forward_offsets, forward) = adjacency(nodes, graph, false);
@@ -359,20 +400,6 @@ pub fn build<R>(mut graph: Graph, sink: impl FnOnce(&[&[u8]]) -> R) -> R {
             count: *count,
         })
         .collect();
-    // Views into the records above: the image is the only copy of the section bytes.
-    let mut views: [&[u8]; section::COUNT] = [&[]; section::COUNT];
-    views[section::FILES] = bytemuck::cast_slice(&files);
-    views[section::SYMBOLS] = bytemuck::cast_slice(&symbols);
-    views[section::FORWARD_OFFSETS] = bytemuck::cast_slice(&forward_offsets);
-    views[section::FORWARD] = bytemuck::cast_slice(&forward);
-    views[section::REVERSE_OFFSETS] = bytemuck::cast_slice(&reverse_offsets);
-    views[section::REVERSE] = bytemuck::cast_slice(&reverse);
-    views[section::MODULES] = bytemuck::cast_slice(&modules);
-    views[section::MODULE_EDGES] = bytemuck::cast_slice(&module_edges);
-    views[section::EXTERNALS] = bytemuck::cast_slice(&externals);
-    views[section::ENVS] = bytemuck::cast_slice(&envs);
-    views[section::FIELDS] = bytemuck::cast_slice(&fields);
-    views[section::TOKENS] = bytemuck::cast_slice(&tokens);
     let sites: Vec<SiteRecord> = graph
         .sites
         .iter()
@@ -384,42 +411,294 @@ pub fn build<R>(mut graph: Graph, sink: impl FnOnce(&[&[u8]]) -> R) -> R {
             pad: [0; 3],
         })
         .collect();
-    views[section::SITES] = bytemuck::cast_slice(&sites);
-    views[section::POSTINGS] = &index.postings;
-    views[section::LENGTHS] = bytemuck::cast_slice(&index.lengths);
-    views[section::AVERAGES] = bytemuck::cast_slice(&index.averages);
     let members: Vec<[u32; 2]> = graph
         .members
         .iter()
         .map(|&(owner, member)| [owner, member])
         .collect();
-    views[section::MEMBERS] = bytemuck::cast_slice(&members);
     let stale: Vec<[u32; 3]> = graph
         .stale
         .iter()
         .map(|(node, line, text)| [*node, *line, strings.id(text)])
         .collect();
-    views[section::STALE] = bytemuck::cast_slice(&stale);
     let ambiguous: Vec<u32> = graph
         .ambiguous_names
         .iter()
         .map(|name| strings.id(name))
         .collect();
-    views[section::AMBIGUOUS] = bytemuck::cast_slice(&ambiguous);
     let interface_groups: Vec<[u32; 2]> = graph
         .interface_groups
         .iter()
         .map(|&(part, canonical)| [part, canonical])
         .collect();
-    views[section::INTERFACE_GROUPS] = bytemuck::cast_slice(&interface_groups);
-    views[section::STRINGS] = &strings.blob;
-    views[section::STRING_OFFSETS] = bytemuck::cast_slice(&strings.offsets);
+    let strings_blob = std::mem::take(&mut strings.blob);
+    let strings_offsets = std::mem::take(&mut strings.offsets);
     drop(strings.ids);
     rayon::join(
         || drop(std::mem::take(&mut graph.symbols)),
         || drop(std::mem::take(&mut graph.files)),
     );
-    sink(&views)
+    Built {
+        strings_blob,
+        strings_offsets,
+        files,
+        symbols,
+        forward_offsets,
+        forward,
+        reverse_offsets,
+        reverse,
+        modules,
+        module_edges,
+        externals,
+        envs,
+        fields,
+        tokens,
+        sites,
+        postings: index.postings,
+        lengths: index.lengths,
+        averages: index.averages,
+        members,
+        stale,
+        ambiguous,
+        interface_groups,
+    }
+}
+
+/// Contiguous symbol and file ranges per segment in the permuted numbering.
+struct SegmentRanges {
+    symbols: Vec<std::ops::Range<usize>>,
+    files: Vec<std::ops::Range<usize>>,
+}
+
+/// Reorders files and symbols segment-major (by stable path hash) and remaps every node
+/// reference. Each file's symbols stay contiguous (`first_symbol` is recomputed), so segment
+/// ranges are contiguous in the new numbering and the symbol-first node numbering is preserved.
+fn permute(mut graph: Graph) -> (Graph, SegmentRanges) {
+    let symbol_count = graph.symbols.len();
+    let path_mask: u64 = (1u64 << STABLE_PATH_BITS) - 1;
+    let file_segment: Vec<usize> = graph
+        .files
+        .iter()
+        .map(|file| {
+            stable_segment(
+                (xxhash_rust::xxh3::xxh3_64(file.path.as_bytes()) & path_mask)
+                    << STABLE_SYMBOL_BITS,
+            )
+        })
+        .collect();
+    let mut file_order: Vec<usize> = (0..graph.files.len()).collect();
+    file_order.sort_by(|&left, &right| {
+        file_segment[left]
+            .cmp(&file_segment[right])
+            .then_with(|| graph.files[left].path.cmp(&graph.files[right].path))
+    });
+    let mut new_file = vec![0u32; graph.files.len()];
+    for (position, &old) in file_order.iter().enumerate() {
+        new_file[old] = position as u32;
+    }
+    // Symbols keep their extraction order inside each file: query code compares the
+    // derived range of a file against the stored facts by offset.
+    let mut new_dense = vec![0u32; symbol_count];
+    let mut symbol_order: Vec<usize> = Vec::with_capacity(symbol_count);
+    for &file in &file_order {
+        let record = &graph.files[file];
+        symbol_order.extend(
+            record.first_symbol as usize..(record.first_symbol + record.symbol_count) as usize,
+        );
+    }
+    for (position, &symbol) in symbol_order.iter().enumerate() {
+        new_dense[symbol] = position as u32;
+    }
+    debug_assert_eq!(symbol_order.len(), symbol_count);
+    let node = |old: u32| -> u32 {
+        if (old as usize) < symbol_count {
+            new_dense[old as usize]
+        } else {
+            symbol_count as u32 + new_file[old as usize - symbol_count]
+        }
+    };
+    let segment_starts = |weights: &dyn Fn(usize) -> usize| -> Vec<std::ops::Range<usize>> {
+        let mut starts = vec![0usize; STABLE_SEGMENTS + 1];
+        for &file in &file_order {
+            starts[file_segment[file] + 1] += weights(file);
+        }
+        for index in 1..=STABLE_SEGMENTS {
+            starts[index] += starts[index - 1];
+        }
+        (0..STABLE_SEGMENTS)
+            .map(|segment| starts[segment]..starts[segment + 1])
+            .collect()
+    };
+    let seg_files = segment_starts(&|_| 1);
+    let old_files_count: Vec<u32> = graph.files.iter().map(|file| file.symbol_count).collect();
+    let seg_symbols = segment_starts(&|file| old_files_count[file] as usize);
+    let old_files = std::mem::take(&mut graph.files);
+    let mut first = 0u32;
+    graph.files = file_order
+        .iter()
+        .map(|&old| {
+            let mut file = old_files[old].clone();
+            file.first_symbol = first;
+            first += file.symbol_count;
+            file
+        })
+        .collect();
+    let old_symbols = std::mem::take(&mut graph.symbols);
+    graph.symbols = symbol_order
+        .iter()
+        .map(|&old| {
+            let mut symbol = old_symbols[old].clone();
+            symbol.file = new_file[old_symbols[old].file as usize];
+            if symbol.parent != u32::MAX {
+                symbol.parent = new_dense[symbol.parent as usize];
+            }
+            symbol
+        })
+        .collect();
+    for edge in &mut graph.edges {
+        edge.source = node(edge.source);
+        edge.target = node(edge.target);
+    }
+    graph.edges.sort_by_key(|edge| {
+        (
+            edge.source,
+            edge.target,
+            edge.kind,
+            edge.confidence,
+            edge.line,
+        )
+    });
+    for site in &mut graph.sites {
+        site.0 = node(site.0);
+    }
+    for env in &mut graph.envs {
+        env.node = node(env.node);
+    }
+    for fields in &mut graph.fields {
+        fields.symbol = new_dense[fields.symbol as usize];
+    }
+    for pair in &mut graph.members {
+        pair.0 = new_dense[pair.0 as usize];
+        pair.1 = new_dense[pair.1 as usize];
+    }
+    graph.members.sort_unstable();
+    for pair in &mut graph.interface_groups {
+        pair.0 = new_dense[pair.0 as usize];
+        pair.1 = new_dense[pair.1 as usize];
+    }
+    graph.interface_groups.sort_unstable_by_key(|pair| pair.0);
+    for entry in &mut graph.stale {
+        entry.0 = node(entry.0);
+    }
+    graph.stable_ids = Vec::new();
+    (
+        graph,
+        SegmentRanges {
+            symbols: seg_symbols,
+            files: seg_files,
+        },
+    )
+}
+
+/// Serializes the graph into an image container: global sections plus per-segment
+/// symbol and adjacency sections, handed to `sink`.
+pub fn build_image<R>(graph: Graph, sink: impl FnOnce(&[&[u8]]) -> R) -> R {
+    let symbol_count = graph.symbols.len();
+    let (graph, ranges) = permute(graph);
+    let built = build_records(graph);
+    let mut sections: Vec<&[u8]> = vec![&[]; section::IMAGE_COUNT];
+    sections[section::STRINGS] = &built.strings_blob;
+    sections[section::STRING_OFFSETS] = bytemuck::cast_slice(&built.strings_offsets);
+    sections[section::FILES] = bytemuck::cast_slice(&built.files);
+    sections[section::MODULES] = bytemuck::cast_slice(&built.modules);
+    sections[section::MODULE_EDGES] = bytemuck::cast_slice(&built.module_edges);
+    sections[section::EXTERNALS] = bytemuck::cast_slice(&built.externals);
+    sections[section::ENVS] = bytemuck::cast_slice(&built.envs);
+    sections[section::FIELDS] = bytemuck::cast_slice(&built.fields);
+    sections[section::TOKENS] = bytemuck::cast_slice(&built.tokens);
+    sections[section::SITES] = bytemuck::cast_slice(&built.sites);
+    sections[section::POSTINGS] = &built.postings;
+    sections[section::LENGTHS] = bytemuck::cast_slice(&built.lengths);
+    sections[section::AVERAGES] = bytemuck::cast_slice(&built.averages);
+    sections[section::MEMBERS] = bytemuck::cast_slice(&built.members);
+    sections[section::STALE] = bytemuck::cast_slice(&built.stale);
+    sections[section::AMBIGUOUS] = bytemuck::cast_slice(&built.ambiguous);
+    sections[section::INTERFACE_GROUPS] = bytemuck::cast_slice(&built.interface_groups);
+    // Rebased per-segment offset arrays and concatenated incoming records, built before
+    // any section borrows them.
+    struct SegmentData {
+        out_symbol_offsets: Vec<u32>,
+        out_file_offsets: Vec<u32>,
+        incoming: Vec<EdgeRecord>,
+        incoming_offsets: Vec<u32>,
+    }
+    let mut segment_data: Vec<SegmentData> = Vec::with_capacity(STABLE_SEGMENTS);
+    for segment in 0..STABLE_SEGMENTS {
+        let symbols = &ranges.symbols[segment];
+        let files = &ranges.files[segment];
+        let file_nodes = symbol_count + files.start..symbol_count + files.end;
+        let symbol_base = built.forward_offsets[symbols.start];
+        let out_symbol_offsets: Vec<u32> = built.forward_offsets[symbols.start..=symbols.end]
+            .iter()
+            .map(|&value| value - symbol_base)
+            .collect();
+        let file_base = built.forward_offsets[file_nodes.start];
+        let out_file_offsets: Vec<u32> = built.forward_offsets[file_nodes.start..=file_nodes.end]
+            .iter()
+            .map(|&value| value - file_base)
+            .collect();
+        let incoming_base = built.reverse_offsets[symbols.start];
+        let mut incoming: Vec<EdgeRecord> = Vec::with_capacity(
+            (built.reverse_offsets[symbols.end] - incoming_base
+                + built.reverse_offsets[file_nodes.end]
+                - built.reverse_offsets[file_nodes.start]) as usize,
+        );
+        incoming.extend_from_slice(
+            &built.reverse[incoming_base as usize..built.reverse_offsets[symbols.end] as usize],
+        );
+        incoming.extend_from_slice(
+            &built.reverse[built.reverse_offsets[file_nodes.start] as usize
+                ..built.reverse_offsets[file_nodes.end] as usize],
+        );
+        let mut incoming_offsets: Vec<u32> = built.reverse_offsets[symbols.start..=symbols.end]
+            .iter()
+            .map(|&value| value - incoming_base)
+            .collect();
+        let split = incoming_offsets.last().copied().unwrap_or(0);
+        let file_incoming_base = built.reverse_offsets[file_nodes.start];
+        incoming_offsets.extend(
+            built.reverse_offsets[file_nodes.start + 1..=file_nodes.end]
+                .iter()
+                .map(|&value| split + (value - file_incoming_base)),
+        );
+        segment_data.push(SegmentData {
+            out_symbol_offsets,
+            out_file_offsets,
+            incoming,
+            incoming_offsets,
+        });
+    }
+    for (segment, data) in segment_data.iter().enumerate() {
+        let symbols = &ranges.symbols[segment];
+        let files = &ranges.files[segment];
+        let at = |kind: usize| section::segment_section(segment, kind);
+        sections[at(section::SEG_SYMBOLS)] = bytemuck::cast_slice(&built.symbols[symbols.clone()]);
+        sections[at(section::SEG_OUT_SYMBOL_OFFSETS)] =
+            bytemuck::cast_slice(&data.out_symbol_offsets);
+        let symbol_base = built.forward_offsets[symbols.start];
+        sections[at(section::SEG_OUT_SYMBOLS)] = bytemuck::cast_slice(
+            &built.forward[symbol_base as usize..built.forward_offsets[symbols.end] as usize],
+        );
+        let file_nodes = symbol_count + files.start..symbol_count + files.end;
+        sections[at(section::SEG_OUT_FILE_OFFSETS)] = bytemuck::cast_slice(&data.out_file_offsets);
+        let file_base = built.forward_offsets[file_nodes.start];
+        sections[at(section::SEG_OUT_FILES)] = bytemuck::cast_slice(
+            &built.forward[file_base as usize..built.forward_offsets[file_nodes.end] as usize],
+        );
+        sections[at(section::SEG_INCOMING)] = bytemuck::cast_slice(&data.incoming);
+        sections[at(section::SEG_INCOMING_OFFSETS)] = bytemuck::cast_slice(&data.incoming_offsets);
+    }
+    sink(&sections)
 }
 
 /// CSR adjacency by counting sort: `graph.edges` is sorted by source, and a stable placement
@@ -751,13 +1030,31 @@ fn search_index(graph: &Graph, used_by: &[String]) -> SearchIndex {
 }
 
 /// Read-only view of a mapped `derived` file.
+/// Materialized legacy-shaped views of an image container, built once at open.
+struct Shim {
+    symbols: Vec<SymbolRecord>,
+    forward_offsets: Vec<u32>,
+    forward: Vec<EdgeRecord>,
+    reverse_offsets: Vec<u32>,
+    reverse: Vec<EdgeRecord>,
+}
+
 pub struct Derived {
     container: Container,
+    shim: Option<Box<Shim>>,
 }
 
 impl Derived {
     pub fn open(container: Container) -> Option<Self> {
-        let derived = Self { container };
+        let image = container.kind() == Kind::Image;
+        let mut derived = Self {
+            container,
+            shim: None,
+        };
+        if image {
+            derived.shim = derived.build_shim().map(Box::new);
+            derived.shim.as_ref()?;
+        }
         // Validate every typed section once; accessors then cast without failure paths.
         let valid = derived.cast::<u32>(section::STRING_OFFSETS).is_some()
             && derived.cast::<FileRecord>(section::FILES).is_some()
@@ -785,7 +1082,12 @@ impl Derived {
             && derived
                 .cast::<[u32; 2]>(section::INTERFACE_GROUPS)
                 .is_some()
-            && derived.container.section_count() == section::COUNT
+            && derived.container.section_count()
+                == if image {
+                    section::IMAGE_COUNT
+                } else {
+                    section::COUNT
+                }
             && derived.forward_offsets().len() == derived.node_count() + 1
             && derived.reverse_offsets().len() == derived.node_count() + 1
             && derived.lengths().len() == derived.node_count()
@@ -799,6 +1101,143 @@ impl Derived {
 
     fn slice<T: Pod>(&self, index: usize) -> &[T] {
         self.cast(index).unwrap_or_default()
+    }
+
+    fn seg_cast<T: Pod>(&self, segment: usize, kind: usize) -> Option<&[T]> {
+        bytemuck::try_cast_slice(
+            self.container
+                .section(section::segment_section(segment, kind)),
+        )
+        .ok()
+    }
+
+    /// Concatenates the per-segment sections into legacy-shaped adjacency and symbol views.
+    fn build_shim(&self) -> Option<Shim> {
+        let file_total = self.slice::<FileRecord>(section::FILES).len();
+        let mut symbols: Vec<SymbolRecord> = Vec::new();
+        let mut symbol_counts: Vec<usize> = Vec::with_capacity(STABLE_SEGMENTS);
+        let mut file_counts: Vec<usize> = Vec::with_capacity(STABLE_SEGMENTS);
+        for segment in 0..STABLE_SEGMENTS {
+            let part = self.seg_cast::<SymbolRecord>(segment, section::SEG_SYMBOLS)?;
+            symbol_counts.push(part.len());
+            symbols.extend_from_slice(part);
+            let file_offsets = self.seg_cast::<u32>(segment, section::SEG_OUT_FILE_OFFSETS)?;
+            file_counts.push(file_offsets.len().checked_sub(1)?);
+        }
+        let symbol_total = symbols.len();
+        let nodes = symbol_total + file_total;
+        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(STABLE_SEGMENTS);
+        let mut symbol_start = 0usize;
+        let mut file_start = 0usize;
+        for segment in 0..STABLE_SEGMENTS {
+            ranges.push((
+                symbol_start,
+                symbol_start + symbol_counts[segment],
+                file_start,
+                file_start + file_counts[segment],
+            ));
+            symbol_start += symbol_counts[segment];
+            file_start += file_counts[segment];
+        }
+        if file_start != file_total {
+            return None;
+        }
+        let mut forward_offsets = vec![0u32; nodes + 1];
+        let mut forward: Vec<EdgeRecord> = Vec::new();
+        for pass in 0..2 {
+            for (segment, &(sym_start, sym_end, file_start, file_end)) in ranges.iter().enumerate()
+            {
+                let (start, end, records_kind, offsets_kind) = if pass == 0 {
+                    (
+                        sym_start,
+                        sym_end,
+                        section::SEG_OUT_SYMBOLS,
+                        section::SEG_OUT_SYMBOL_OFFSETS,
+                    )
+                } else {
+                    (
+                        symbol_total + file_start,
+                        symbol_total + file_end,
+                        section::SEG_OUT_FILES,
+                        section::SEG_OUT_FILE_OFFSETS,
+                    )
+                };
+                let offsets = self.seg_cast::<u32>(segment, offsets_kind)?;
+                if offsets.len() != end - start + 1 {
+                    return None;
+                }
+                let records = self.seg_cast::<EdgeRecord>(segment, records_kind)?;
+                if records.len() != *offsets.last()? as usize {
+                    return None;
+                }
+                let base = forward_offsets[start];
+                for (index, &value) in offsets.iter().enumerate() {
+                    forward_offsets[start + index] = base + value;
+                }
+                forward.extend_from_slice(records);
+            }
+        }
+        let mut counts = vec![0u32; nodes];
+        let mut reverse_total = 0u32;
+        for (segment, &(sym_start, sym_end, file_start, file_end)) in ranges.iter().enumerate() {
+            let offsets = self.seg_cast::<u32>(segment, section::SEG_INCOMING_OFFSETS)?;
+            if offsets.len() != sym_end - sym_start + file_end - file_start + 1 {
+                return None;
+            }
+            let records = self.seg_cast::<EdgeRecord>(segment, section::SEG_INCOMING)?;
+            if records.len() != *offsets.last()? as usize {
+                return None;
+            }
+            let &last = offsets.last()?;
+            reverse_total += last;
+            for (index, pair) in offsets.windows(2).enumerate() {
+                let node = if index < sym_end - sym_start {
+                    sym_start + index
+                } else {
+                    symbol_total + file_start + index - (sym_end - sym_start)
+                };
+                counts[node] = pair[1] - pair[0];
+            }
+        }
+        let mut reverse_offsets = vec![0u32; nodes + 1];
+        for index in 0..nodes {
+            reverse_offsets[index + 1] = reverse_offsets[index] + counts[index];
+        }
+        if reverse_offsets[nodes] != reverse_total {
+            return None;
+        }
+        let mut reverse = vec![EdgeRecord::zeroed(); reverse_total as usize];
+        let mut cursor: Vec<u32> = reverse_offsets[..nodes].to_vec();
+        for (segment, &(sym_start, sym_end, file_start, file_end)) in ranges.iter().enumerate() {
+            let offsets = self.seg_cast::<u32>(segment, section::SEG_INCOMING_OFFSETS)?;
+            let records = self.seg_cast::<EdgeRecord>(segment, section::SEG_INCOMING)?;
+            let parts = [
+                (sym_start, sym_end),
+                (symbol_total + file_start, symbol_total + file_end),
+            ];
+            for &(start, end) in &parts {
+                for (index, node) in (start..end).enumerate() {
+                    let local = if node < symbol_total {
+                        index
+                    } else {
+                        sym_end - sym_start + index
+                    };
+                    let from = offsets[local] as usize;
+                    let to = offsets[local + 1] as usize;
+                    let slot = &mut cursor[node];
+                    reverse[*slot as usize..*slot as usize + to - from]
+                        .copy_from_slice(&records[from..to]);
+                    *slot += (to - from) as u32;
+                }
+            }
+        }
+        Some(Shim {
+            symbols,
+            forward_offsets,
+            forward,
+            reverse_offsets,
+            reverse,
+        })
     }
 
     pub fn string(&self, id: u32) -> &str {
@@ -818,7 +1257,10 @@ impl Derived {
     }
 
     pub fn symbols(&self) -> &[SymbolRecord] {
-        self.slice(section::SYMBOLS)
+        match &self.shim {
+            Some(shim) => &shim.symbols,
+            None => self.slice(section::SYMBOLS),
+        }
     }
 
     pub fn node_count(&self) -> usize {
@@ -826,30 +1268,55 @@ impl Derived {
     }
 
     fn forward_offsets(&self) -> &[u32] {
-        self.slice(section::FORWARD_OFFSETS)
+        match &self.shim {
+            Some(shim) => &shim.forward_offsets,
+            None => self.slice(section::FORWARD_OFFSETS),
+        }
     }
 
     fn reverse_offsets(&self) -> &[u32] {
-        self.slice(section::REVERSE_OFFSETS)
+        match &self.shim {
+            Some(shim) => &shim.reverse_offsets,
+            None => self.slice(section::REVERSE_OFFSETS),
+        }
+    }
+
+    fn forward_records(&self) -> &[EdgeRecord] {
+        match &self.shim {
+            Some(shim) => &shim.forward,
+            None => self.slice(section::FORWARD),
+        }
+    }
+
+    fn reverse_records(&self) -> &[EdgeRecord] {
+        match &self.shim {
+            Some(shim) => &shim.reverse,
+            None => self.slice(section::REVERSE),
+        }
     }
 
     /// Outgoing edges of a node (`node` field = target).
     pub fn outgoing(&self, node: u32) -> &[EdgeRecord] {
-        self.adjacent(node, section::FORWARD, self.forward_offsets())
+        self.adjacent(node, self.forward_records(), self.forward_offsets())
     }
 
     /// Incoming edges of a node (`node` field = source).
     pub fn incoming(&self, node: u32) -> &[EdgeRecord] {
-        self.adjacent(node, section::REVERSE, self.reverse_offsets())
+        self.adjacent(node, self.reverse_records(), self.reverse_offsets())
     }
 
-    fn adjacent(&self, node: u32, list: usize, offsets: &[u32]) -> &[EdgeRecord] {
+    fn adjacent<'a>(
+        &self,
+        node: u32,
+        records: &'a [EdgeRecord],
+        offsets: &[u32],
+    ) -> &'a [EdgeRecord] {
         let (Some(&start), Some(&end)) =
             (offsets.get(node as usize), offsets.get(node as usize + 1))
         else {
             return &[];
         };
-        self.slice::<EdgeRecord>(list)
+        records
             .get(start as usize..end as usize)
             .unwrap_or_default()
     }
@@ -1122,5 +1589,203 @@ impl EdgeRecord {
 
     pub fn is_exact(&self) -> bool {
         self.confidence == Confidence::Exact as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::graph::{Edge, GraphFile, GraphSymbol};
+    use std::error::Error;
+    use std::fs;
+
+    fn file(path: &str, first_symbol: u32, symbol_count: u32) -> GraphFile {
+        GraphFile {
+            path: path.to_owned(),
+            kib: 1,
+            role: Role::Src,
+            file_type: None,
+            module: 0,
+            lines: 20,
+            first_symbol,
+            symbol_count,
+            ambiguous: 0,
+            entry: false,
+            coverage: Coverage::Complete,
+            doc: String::new(),
+            keys: String::new(),
+            terms: String::new(),
+        }
+    }
+
+    fn symbol(file: u32, parent: u32, name: &str, qualified: &str, line: u32) -> GraphSymbol {
+        GraphSymbol {
+            file,
+            kind: SymKind::Fn,
+            name: Name::new(name),
+            qualified: Name::new(qualified),
+            parent,
+            line,
+            end_line: line + 2,
+            signature: Name::new(qualified),
+            doc: String::new(),
+            terms: String::new(),
+            exported: true,
+            flags: 0,
+            rank: 0.0,
+        }
+    }
+
+    fn edge(source: u32, target: u32, kind: EdgeKind, line: u32) -> Edge {
+        Edge {
+            source,
+            target,
+            kind,
+            confidence: Confidence::Exact,
+            line,
+        }
+    }
+
+    #[test]
+    fn image_roundtrip_preserves_edges_ranges_and_members() -> Result<(), Box<dyn Error>> {
+        let graph = Graph {
+            files: vec![
+                file("src/zeta.rs", 0, 2),
+                file("src/alpha.rs", 2, 2),
+                file("src/mid.rs", 4, 0),
+            ],
+            sites: Vec::new(),
+            symbols: vec![
+                symbol(0, u32::MAX, "alpha", "zeta.alpha", 10),
+                symbol(0, u32::MAX, "beta", "zeta.beta", 20),
+                symbol(1, u32::MAX, "gamma", "alpha.gamma", 5),
+                symbol(1, 2, "delta", "alpha.gamma.delta", 8),
+            ],
+            stable_ids: Vec::new(),
+            // Old numbering: symbols 0..4, files 4 (zeta), 5 (alpha), 6 (mid).
+            edges: vec![
+                edge(0, 2, EdgeKind::Calls, 10),
+                edge(2, 0, EdgeKind::Uses, 3),
+                edge(3, 1, EdgeKind::Calls, 7),
+                edge(0, 5, EdgeKind::Uses, 1),
+                edge(4, 3, EdgeKind::Calls, 2),
+                edge(4, 6, EdgeKind::Uses, 5),
+                // Second edge into beta: its segment's symbol-incoming total (3)
+                // differs from its symbol count (2).
+                edge(0, 1, EdgeKind::Uses, 4),
+            ],
+            modules: Vec::new(),
+            module_edges: Vec::new(),
+            externals: Vec::new(),
+            envs: Vec::new(),
+            fields: Vec::new(),
+            interface_groups: Vec::new(),
+            members: vec![(2, 3)],
+            stale: Vec::new(),
+            ambiguous_names: Vec::new(),
+        };
+        let root = crate::infra::testdir::TestDir::new("derived-image-roundtrip")?;
+        let path = root.path().join("derived");
+        let bytes = build_image(graph, |sections| {
+            crate::infra::store::container::build(Kind::Image, sections)
+        });
+        fs::write(&path, &bytes)?;
+        let container = Container::open(&path, Kind::Image).map_err(|error| error.to_string())?;
+        let derived = Derived::open(container).ok_or("image opens")?;
+        let files = derived.files();
+        assert_eq!(files.len(), 3);
+        let segment_of = |path: &str| {
+            stable_segment(
+                (xxhash_rust::xxh3::xxh3_64(path.as_bytes()) & ((1u64 << STABLE_PATH_BITS) - 1))
+                    << STABLE_SYMBOL_BITS,
+            )
+        };
+        let segments: Vec<usize> = files
+            .iter()
+            .map(|record| segment_of(derived.string(record.path)))
+            .collect();
+        assert!(
+            segments.windows(2).all(|pair| pair[0] <= pair[1]),
+            "files not segment-major: {segments:?}"
+        );
+        let symbols = derived.symbols();
+        assert_eq!(symbols.len(), 4);
+        for (index, symbol) in symbols.iter().enumerate() {
+            let owner = &files[symbol.file as usize];
+            let index = index as u32;
+            assert!(
+                owner.first_symbol <= index && index < owner.first_symbol + owner.symbol_count,
+                "symbol {index} outside its file range"
+            );
+        }
+        let node_of = |name: &str| -> Result<u32, Box<dyn Error>> {
+            symbols
+                .iter()
+                .position(|symbol| derived.string(symbol.name) == name)
+                .ok_or_else(|| "symbol exists".into())
+                .map(|position| position as u32)
+        };
+        let file_node = |path: &str| -> Result<u32, Box<dyn Error>> {
+            files
+                .iter()
+                .position(|record| derived.string(record.path) == path)
+                .ok_or_else(|| "file exists".into())
+                .map(|index| symbols.len() as u32 + index as u32)
+        };
+        let alpha = node_of("alpha")?;
+        let beta = node_of("beta")?;
+        let gamma = node_of("gamma")?;
+        let delta = node_of("delta")?;
+        let zeta_file = file_node("src/zeta.rs")?;
+        let alpha_file = file_node("src/alpha.rs")?;
+        let mid_file = file_node("src/mid.rs")?;
+        assert_eq!(symbols[delta as usize].parent, gamma);
+        let members: Vec<u32> = derived.members(gamma).collect();
+        assert_eq!(members, [delta]);
+        let expected: [(u32, u32, EdgeKind, u32); 7] = [
+            (alpha, gamma, EdgeKind::Calls, 10),
+            (gamma, alpha, EdgeKind::Uses, 3),
+            (delta, beta, EdgeKind::Calls, 7),
+            (alpha, alpha_file, EdgeKind::Uses, 1),
+            (zeta_file, delta, EdgeKind::Calls, 2),
+            (zeta_file, mid_file, EdgeKind::Uses, 5),
+            (alpha, beta, EdgeKind::Uses, 4),
+        ];
+        for &(source, target, kind, line) in &expected {
+            assert!(
+                derived
+                    .outgoing(source)
+                    .iter()
+                    .any(|record| record.node == target
+                        && record.kind == kind as u8
+                        && record.line == line),
+                "missing outgoing {source}->{target}"
+            );
+            assert!(
+                derived
+                    .incoming(target)
+                    .iter()
+                    .any(|record| record.node == source
+                        && record.kind == kind as u8
+                        && record.line == line),
+                "missing incoming {source}->{target}"
+            );
+        }
+        let total_out: usize = (0..derived.node_count() as u32)
+            .map(|node| derived.outgoing(node).len())
+            .sum();
+        let total_in: usize = (0..derived.node_count() as u32)
+            .map(|node| derived.incoming(node).len())
+            .sum();
+        assert_eq!(total_out, expected.len());
+        assert_eq!(total_in, expected.len());
+        assert!(
+            derived
+                .postings("alpha")
+                .iter()
+                .any(|posting| posting.node == alpha),
+            "search posting for alpha missing"
+        );
+        Ok(())
     }
 }

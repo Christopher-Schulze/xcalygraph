@@ -12,7 +12,7 @@ use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 pub const MAGIC: [u8; 8] = *b"XCALYGR\x00";
 /// Bumped on every incompatible change of any index file layout.
-pub const FORMAT_VERSION: u32 = 29;
+pub const FORMAT_VERSION: u32 = 30;
 const HEADER_LEN: usize = 64;
 const ALIGN: usize = 64;
 
@@ -22,8 +22,8 @@ pub enum Kind {
     Meta = 1,
     Files = 2,
     Facts = 3,
-    Derived = 4,
     Git = 5,
+    Image = 6,
 }
 
 #[derive(Debug)]
@@ -190,6 +190,7 @@ pub fn header_matches(path: &Path, kind: Kind) -> bool {
 pub struct Container {
     map: Mmap,
     sections: Vec<Range<usize>>,
+    kind: Kind,
 }
 
 impl Container {
@@ -210,7 +211,15 @@ impl Container {
         // mapped inode stays immutable for the lifetime of this mapping.
         let map = unsafe { Mmap::map(&file) }.map_err(OpenError::Io)?;
         let sections = validate(&map, kind, version)?;
-        Ok(Self { map, sections })
+        Ok(Self {
+            map,
+            sections,
+            kind,
+        })
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
 
     pub fn section_count(&self) -> usize {
@@ -317,11 +326,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("container-snapshot")?;
         let path = dir.path().join("derived");
-        write(&path, &build(Kind::Derived, &[b"old snapshot"]))?;
-        let reader = Container::open(&path, Kind::Derived).map_err(|e| e.to_string())?;
-        write(&path, &build(Kind::Derived, &[b"new snapshot, longer"]))?;
+        write(&path, &build(Kind::Image, &[b"old snapshot"]))?;
+        let reader = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
+        write(&path, &build(Kind::Image, &[b"new snapshot, longer"]))?;
         assert_eq!(reader.section(0), b"old snapshot");
-        let fresh = Container::open(&path, Kind::Derived).map_err(|e| e.to_string())?;
+        let fresh = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
         assert_eq!(fresh.section(0), b"new snapshot, longer");
         Ok(())
     }
@@ -331,7 +340,7 @@ mod tests {
     {
         let dir = TestDir::new("container-bad")?;
         let path = dir.path().join("derived");
-        let image = build(Kind::Derived, &[b"payload"]);
+        let image = build(Kind::Image, &[b"payload"]);
         let invalid = |bytes: &[u8], kind| -> io::Result<bool> {
             fs::write(&path, bytes)?;
             Ok(matches!(
@@ -342,9 +351,9 @@ mod tests {
         let mut flipped = image.clone();
         let last = flipped.len() - 60;
         flipped[last] ^= 1;
-        assert!(invalid(&flipped, Kind::Derived)?);
-        assert!(invalid(&image[..image.len() - 1], Kind::Derived)?);
-        assert!(invalid(&image[..10], Kind::Derived)?);
+        assert!(invalid(&flipped, Kind::Image)?);
+        assert!(invalid(&image[..image.len() - 1], Kind::Image)?);
+        assert!(invalid(&image[..10], Kind::Image)?);
         assert!(invalid(&image, Kind::Facts)?);
         assert!(matches!(
             Container::open(&dir.path().join("none"), Kind::Meta),

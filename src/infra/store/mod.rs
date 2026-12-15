@@ -221,7 +221,7 @@ impl Store {
 
     /// Writes the `derived` file from its sections.
     pub fn write_derived(&self, sections: &[&[u8]]) -> io::Result<u64> {
-        container::write_sections(&self.path("derived"), Kind::Derived, sections)
+        container::write_sections(&self.path("derived"), Kind::Image, sections)
     }
 
     /// Stamps the last use (for `ls`), at most once an hour so queries stay write-free.

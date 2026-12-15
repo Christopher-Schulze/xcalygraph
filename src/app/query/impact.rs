@@ -1881,12 +1881,14 @@ pub(super) fn run_lines(index: &Index, tests: &BTreeMap<u32, bool>) -> Vec<(Stri
     let mut by_path: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut phpunit: BTreeSet<String> = BTreeSet::new();
     let mut zig = false;
-    let paths: Vec<&str> = index
+    // Sorted for the binary searches in `nearest`; derived files are segment-ordered.
+    let mut paths: Vec<&str> = index
         .derived
         .files()
         .iter()
         .map(|file| index.string(file.path))
         .collect();
+    paths.sort_unstable();
     for &test in tests.keys() {
         let path = index.path_of(test);
         let runner = if path.ends_with("_spec.rb") {

@@ -211,7 +211,7 @@ fn owned_contents(dir: &Path, version: u32) -> bool {
         let valid = match name {
             "meta" => owned_container(&path, Kind::Meta, version),
             "files" => owned_container(&path, Kind::Files, version),
-            "derived" => owned_container(&path, Kind::Derived, version),
+            "derived" => owned_container(&path, Kind::Image, version),
             "git" => owned_container(&path, Kind::Git, version),
             "lock" | "used" => fs::symlink_metadata(&path).is_ok_and(|metadata| {
                 file_access::is_unshared_regular(&metadata) && metadata.len() == 0

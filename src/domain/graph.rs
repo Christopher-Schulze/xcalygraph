@@ -304,11 +304,29 @@ pub fn stable_ids(files: &[GraphFile], symbols: &[GraphSymbol]) -> Vec<u64> {
         input.extend_from_slice(&occurrence.to_le_bytes());
         let hash24 = xxh3_64(&input) & symbol_mask;
         let path_hash = path_hashes[symbol.file as usize];
-        let used = used_by_path.entry(path_hash).or_default();
+        // 0xFFFFFF is the reserved file-node suffix in this namespace, and ID 0
+        // must never be assigned (it marks "no parent" in segment records).
+        let used = used_by_path.entry(path_hash).or_insert_with(|| {
+            let mut reserved = std::collections::HashSet::new();
+            reserved.insert(symbol_mask);
+            if path_hash == 0 {
+                reserved.insert(0);
+            }
+            reserved
+        });
         let value = probe_value(hash24, used, symbol_mask);
         ids[index] = (path_hash << STABLE_SYMBOL_BITS) | value;
     }
     ids
+}
+
+/// Number of stable-ID segments (TASK 228 layout decision from the 2026-12-15
+/// experiment: S=128 by path hash balanced best against write-set size).
+pub const STABLE_SEGMENTS: usize = 128;
+
+/// Segment of a stable ID: the top 7 bits of its path hash.
+pub fn stable_segment(stable_id: u64) -> usize {
+    ((stable_id >> (STABLE_SYMBOL_BITS + STABLE_PATH_BITS - 7)) & 0x7F) as usize
 }
 
 fn probe_value(hash24: u64, used: &mut std::collections::HashSet<u64>, mask: u64) -> u64 {
