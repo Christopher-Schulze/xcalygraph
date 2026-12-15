@@ -2716,10 +2716,25 @@ fn impact_diff_respects_symbol_file_and_test_filters() -> TestResult {
 /// The single derived image below an index base.
 fn derived_image(base: &Path) -> io::Result<Vec<u8>> {
     let mut stores = fs::read_dir(base)?.collect::<io::Result<Vec<_>>>()?;
-    match stores.pop() {
-        Some(store) if stores.is_empty() => fs::read(store.path().join("derived")),
-        _ => Err(io::Error::other("expected exactly one index store")),
+    let path = match stores.pop() {
+        Some(store) if stores.is_empty() => store.path().join("derived"),
+        _ => return Err(io::Error::other("expected exactly one index store")),
+    };
+    // Canonical form: section contents in table order. Extents and free space may
+    // differ after clone-patched publication; the section bytes are the contract.
+    let image = fs::read(path)?;
+    let count = u32::from_le_bytes(image[16..20].try_into().unwrap_or_default()) as usize;
+    let mut canonical = Vec::with_capacity(image.len());
+    for index in 0..count {
+        let entry = 64 + index * 16;
+        let offset =
+            u64::from_le_bytes(image[entry..entry + 8].try_into().unwrap_or_default()) as usize;
+        let length = u64::from_le_bytes(image[entry + 8..entry + 16].try_into().unwrap_or_default())
+            as usize;
+        canonical.extend_from_slice(&image[offset..offset + length]);
+        canonical.extend_from_slice(&(length as u64).to_le_bytes());
     }
+    Ok(canonical)
 }
 
 /// Writes a file whose mtime lies in the past, so a later scan trusts its stat record.

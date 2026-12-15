@@ -111,6 +111,24 @@ fn assert_success(output: &Output) {
     );
 }
 
+/// Section contents in table order. Extents and free space may differ after
+/// clone-patched publication; the section bytes are the contract.
+fn canonical_derived(path: &Path) -> io::Result<Vec<u8>> {
+    let image = fs::read(path)?;
+    let count = u32::from_le_bytes(image[16..20].try_into().unwrap_or_default()) as usize;
+    let mut canonical = Vec::with_capacity(image.len());
+    for index in 0..count {
+        let entry = 64 + index * 16;
+        let offset =
+            u64::from_le_bytes(image[entry..entry + 8].try_into().unwrap_or_default()) as usize;
+        let length = u64::from_le_bytes(image[entry + 8..entry + 16].try_into().unwrap_or_default())
+            as usize;
+        canonical.extend_from_slice(&image[offset..offset + length]);
+        canonical.extend_from_slice(&(length as u64).to_le_bytes());
+    }
+    Ok(canonical)
+}
+
 fn derived(base: &Path) -> io::Result<PathBuf> {
     let directories = fs::read_dir(base)?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -714,8 +732,8 @@ fn wrong_generation_shard_cannot_contaminate_a_rebuilt_graph() -> TestResult {
     assert_success(&fixture.run(&["index"], Some(&base))?);
     let fresh = fixture.work.0.join("fresh-index");
     assert_success(&fixture.run(&["index"], Some(&fresh))?);
-    let rebuilt = fs::read(derived(&base)?)?;
-    let expected = fs::read(derived(&fresh)?)?;
+    let rebuilt = canonical_derived(&derived(&base)?)?;
+    let expected = canonical_derived(&derived(&fresh)?)?;
     if rebuilt != expected {
         return Err("rebuilt derived index differs from fresh index".into());
     }
@@ -807,7 +825,7 @@ fn damaged_unrelated_shards_recover_to_a_fresh_graph() -> TestResult {
             let fresh_base = fixture.work.0.join("fresh-index");
             assert_success(&fixture.run(&["index"], Some(&fresh_base))?);
             assert!(
-                fs::read(&path)? == fs::read(derived(&fresh_base)?)?,
+                canonical_derived(&path)? == canonical_derived(&derived(&fresh_base)?)?,
                 "recovered graph differs from fresh graph: {damage} {trigger}"
             );
             let recovered = fixture.run(
@@ -871,7 +889,7 @@ fn failed_update_cannot_leave_new_facts_behind_an_old_file_table() -> TestResult
     let fresh_base = fixture.work.0.join("fresh-index");
     assert_success(&fixture.run(&["index"], Some(&fresh_base))?);
     assert!(
-        fs::read(path)? == fs::read(derived(&fresh_base)?)?,
+        canonical_derived(&path)? == canonical_derived(&derived(&fresh_base)?)?,
         "a failed update left stale facts in the graph"
     );
     Ok(())

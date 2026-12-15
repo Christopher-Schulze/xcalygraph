@@ -219,9 +219,14 @@ impl Store {
         container::header_matches(&self.path(name), kind)
     }
 
-    /// Writes the `derived` file from its sections.
+    /// Writes the `derived` file from its sections, patching a clone of the
+    /// existing image when possible and rewriting it whole otherwise.
     pub fn write_derived(&self, sections: &[&[u8]]) -> io::Result<u64> {
-        container::write_sections(&self.path("derived"), Kind::Image, sections)
+        let path = self.path("derived");
+        match container::patch_sections(&path, Kind::Image, sections) {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => container::write_sections(&path, Kind::Image, sections),
+        }
     }
 
     /// Stamps the last use (for `ls`), at most once an hour so queries stay write-free.

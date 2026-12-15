@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
@@ -125,6 +125,176 @@ pub fn write_sections(path: &Path, kind: Kind, sections: &[&[u8]]) -> io::Result
     Ok(end as u64)
 }
 
+/// Clones `src` to the nonexistent `dst` sharing unchanged blocks where the
+/// filesystem supports it (macOS `clonefile`, Linux `FICLONE`).
+fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn clonefile(
+                src: *const std::os::raw::c_char,
+                dst: *const std::os::raw::c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        let src = CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path"))?;
+        let dst = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path"))?;
+        if unsafe { clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+        Err(io::Error::last_os_error())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe extern "C" {
+            fn ioctl(fd: i32, request: u64, ...) -> i32;
+        }
+        const FICLONE: u64 = 0x4004_9409;
+        let source = File::open(src)?;
+        let target = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)?;
+        if unsafe { ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        drop(target);
+        let _ = std::fs::remove_file(dst);
+        return Err(error);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src, dst);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file cloning unsupported",
+        ))
+    }
+}
+
+/// Unused temporary name beside `path`, mirroring `file_access::create_beside`.
+fn unused_temp_name(path: &Path) -> io::Result<std::path::PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other("target path without name"))?;
+    let pid = std::process::id();
+    for attempt in 0..64 {
+        let temp = path.with_file_name(format!(".{name}.tmp.{pid}.{attempt}"));
+        if std::fs::symlink_metadata(&temp).is_err() {
+            return Ok(temp);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no unused temporary name",
+    ))
+}
+
+/// Writes `sections` over the image at `path` by cloning it and patching only the
+/// changed sections (same-length ones in place, others appended with the table
+/// updated), then renaming the clone over `path`. Returns logical bytes written.
+/// An existing byte-identical image is left untouched. Fails whenever no valid
+/// image of this kind is present or cloning is unavailable; the caller then
+/// rewrites the whole image with [`write_sections`].
+pub fn patch_sections(path: &Path, kind: Kind, sections: &[&[u8]]) -> io::Result<u64> {
+    let existing = Container::open(path, kind)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if existing.section_count() != sections.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "section count changed",
+        ));
+    }
+    if sections
+        .iter()
+        .enumerate()
+        .all(|(index, section)| existing.section(index) == *section)
+    {
+        return Ok(0);
+    }
+    let temp = unused_temp_name(path)?;
+    let result = clone_file(path, &temp).and_then(|()| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644));
+        }
+        patch_clone(&existing, &temp, sections)
+    });
+    match result {
+        Ok(bytes) => {
+            std::fs::rename(&temp, path)?;
+            Ok(bytes)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(error)
+        }
+    }
+}
+
+fn patch_clone(existing: &Container, temp: &Path, sections: &[&[u8]]) -> io::Result<u64> {
+    use std::os::unix::fs::FileExt;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(temp)?;
+    let mut written: u64 = 0;
+    let mut end = file.metadata()?.len() as usize;
+    let padding = [0u8; ALIGN];
+    for (index, section) in sections.iter().enumerate() {
+        let range = existing.section_range(index);
+        if existing.section(index) == *section {
+            continue;
+        }
+        if section.len() == range.end - range.start {
+            file.write_all_at(section, range.start as u64)?;
+            written += section.len() as u64;
+        } else {
+            let offset = align(end);
+            if offset > end {
+                file.write_all_at(&padding[..offset - end], end as u64)?;
+                written += (offset - end) as u64;
+            }
+            file.write_all_at(section, offset as u64)?;
+            written += section.len() as u64;
+            end = offset + section.len();
+            let mut entry = [0u8; 16];
+            entry[..8].copy_from_slice(&(offset as u64).to_le_bytes());
+            entry[8..].copy_from_slice(&(section.len() as u64).to_le_bytes());
+            file.write_all_at(&entry, (HEADER_LEN + index * 16) as u64)?;
+            written += 16;
+        }
+    }
+    file.set_len(align(end) as u64)?;
+    let mut checksum = Xxh3::new();
+    file.seek(SeekFrom::Start(HEADER_LEN as u64))?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut remaining = align(end) - HEADER_LEN;
+    while remaining > 0 {
+        let take = remaining.min(buffer.len());
+        let read = file.read(&mut buffer[..take])?;
+        if read == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "clone"));
+        }
+        checksum.update(&buffer[..read]);
+        remaining -= read;
+    }
+    let mut header = [0u8; 16];
+    header[..8].copy_from_slice(&((align(end) - HEADER_LEN) as u64).to_le_bytes());
+    header[8..].copy_from_slice(&checksum.digest().to_le_bytes());
+    file.write_all_at(&header, 24)?;
+    written += 16;
+    Ok(written)
+}
+
 fn same_parts(path: &Path, parts: &[&[u8]], length: u64) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
@@ -226,6 +396,10 @@ impl Container {
         self.sections.len()
     }
 
+    pub fn section_range(&self, index: usize) -> Range<usize> {
+        self.sections.get(index).cloned().unwrap_or_default()
+    }
+
     /// Bytes of section `index`; empty when absent.
     pub fn section(&self, index: usize) -> &[u8] {
         self.sections
@@ -305,6 +479,36 @@ mod tests {
         assert_eq!(container.section(1), b"");
         assert_eq!(container.section(2), &[7u8; 100]);
         assert_eq!(container.section(3), b"");
+        Ok(())
+    }
+
+    #[test]
+    fn patch_sections_replaces_changed_sections_in_a_clone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new("container-patch")?;
+        let path = dir.path().join("derived");
+        let original: [&[u8]; 3] = [b"same-length!", b"grow", b"shrink-me-please"];
+        write(&path, &build(Kind::Image, &original))?;
+        let reader = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
+        let patched: [&[u8]; 3] = [b"SAME-LENGTH!", b"grow-grow-grow", b"tiny"];
+        match patch_sections(&path, Kind::Image, &patched) {
+            Ok(bytes) => {
+                assert!(bytes > 0 && bytes < 4096, "patched bytes: {bytes}");
+                assert_eq!(reader.section(1), b"grow", "old reader keeps its snapshot");
+                let fresh = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
+                assert_eq!(fresh.section(0), patched[0]);
+                assert_eq!(fresh.section(1), patched[1]);
+                assert_eq!(fresh.section(2), patched[2]);
+                assert_eq!(patch_sections(&path, Kind::Image, &patched)?, 0);
+            }
+            Err(_) => {
+                // Cloning unsupported on this filesystem: the full-write fallback
+                // path must still land the same contents.
+                write_sections(&path, Kind::Image, &patched)?;
+                let fresh = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
+                assert_eq!(fresh.section(1), patched[1]);
+            }
+        }
         Ok(())
     }
 
