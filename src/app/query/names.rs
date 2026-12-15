@@ -1,9 +1,12 @@
 //! NAME forms of `show`, `impact` and `path` (`docs/spec.md` section 2): `qualified.name`,
 //! `path:line`, `path::name`, bare name.
 
+use std::borrow::Cow;
+
 use super::{Filter, Index, Node};
 use crate::app::error::AppError;
-use crate::domain::graph::has_qualified_suffix;
+use crate::domain::graph::{has_qualified_suffix, path_segment};
+use crate::infra::store::derived::SymbolRecord;
 
 /// Resolves NAME to nodes: one when unique, several for an ambiguous name, none otherwise.
 /// Every form obeys the shared filter; an excluded file or `path:line` target is no match.
@@ -39,30 +42,72 @@ fn lookup_unfiltered(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
     {
         return in_file(index, filter, path, symbol);
     }
+    crate::infra::alloc_stats::stage("lookup-file");
     let normalized = name.replace("::", ".");
-    let matches = |predicate: &dyn Fn(&str, &str) -> bool| -> Vec<u32> {
-        index
-            .derived
-            .symbols_iter()
-            .enumerate()
-            .filter(|(_, symbol)| {
-                let qualified = index.qualified(symbol).replace("::", ".");
-                predicate(index.string(symbol.name), &qualified) && filter.symbol(index, symbol)
-            })
-            .map(|(node, _)| node as u32)
-            .collect()
-    };
     let qualified = normalized.contains('.');
-    let exact = matches(&|_, qualified_name| qualified_name == normalized);
+    // Both passes below imply the dotted qualified name ends with the needle, so its last
+    // segment bounds the symbol name (`name_candidate`); the full qualified name is built only
+    // for those candidates instead of once per symbol.
+    let seg = normalized.rsplit('.').next().unwrap_or(&normalized);
+    let mut candidates: Vec<u32> = Vec::new();
+    for (node, symbol) in index.derived.symbols_iter().enumerate() {
+        if name_candidate(index, symbol, seg) && filter.symbol(index, symbol) {
+            candidates.push(node as u32);
+        }
+    }
+    let dotted = |node: u32| -> String {
+        match index.node(node) {
+            Node::Symbol(symbol) => index.qualified(symbol).replace("::", "."),
+            Node::File(_) => String::new(),
+        }
+    };
+    let exact: Vec<u32> = candidates
+        .iter()
+        .copied()
+        .filter(|&node| dotted(node) == normalized)
+        .collect();
+    crate::infra::alloc_stats::stage("lookup-exact");
     if !exact.is_empty() {
         return prefer_definitions(index, exact);
     }
-    let found = if qualified {
-        matches(&|_, qualified_name| has_qualified_suffix(qualified_name, &normalized))
+    let found: Vec<u32> = if qualified {
+        candidates
+            .iter()
+            .copied()
+            .filter(|&node| has_qualified_suffix(&dotted(node), &normalized))
+            .collect()
     } else {
-        matches(&|symbol_name, _| symbol_name == normalized)
+        candidates
+            .iter()
+            .copied()
+            .filter(|&node| {
+                matches!(index.node(node), Node::Symbol(symbol) if index.string(symbol.name) == normalized)
+            })
+            .collect()
     };
+    crate::infra::alloc_stats::stage("lookup-fallback");
     prefer_definitions(index, found)
+}
+
+/// Whether `symbol` can match a dotted needle whose last segment is `seg`. Every pass in
+/// `lookup_unfiltered` implies the dotted qualified name ends with `seg`, and except for
+/// whole-name records it also ends with the dotted symbol name, so one suffix relation must
+/// hold between the two. Whole-name records (their stored name is not built from the symbol
+/// name) and names starting with `:` (a `::` could span the prefix boundary) always pass.
+fn name_candidate(index: &Index, symbol: &SymbolRecord, seg: &str) -> bool {
+    if symbol.whole != 0 {
+        return true;
+    }
+    let name = index.string(symbol.name);
+    if name.starts_with(':') {
+        return true;
+    }
+    let dotted: Cow<'_, str> = if name.contains("::") {
+        Cow::Owned(name.replace("::", "."))
+    } else {
+        Cow::Borrowed(name)
+    };
+    dotted.ends_with(seg) || seg.ends_with(dotted.as_ref())
 }
 
 /// Among same-named matches, non-test symbols win.
@@ -80,12 +125,17 @@ fn prefer_definitions(index: &Index, found: Vec<u32>) -> Vec<u32> {
 
 fn file_index(index: &Index, path: &str) -> Option<u32> {
     let path = path.trim_start_matches("./");
-    index
-        .derived
-        .files()
-        .iter()
-        .position(|file| index.string(file.path) == path)
-        .map(|position| position as u32)
+    let files = index.derived.files();
+    // Files are sorted by (segment, path): binary-search the segment range by path.
+    let segment = path_segment(path);
+    let seg_of =
+        |file: &crate::infra::store::derived::FileRecord| path_segment(index.string(file.path));
+    let lo = files.partition_point(|file| seg_of(file) < segment);
+    let hi = files.partition_point(|file| seg_of(file) <= segment);
+    files[lo..hi]
+        .binary_search_by_key(&path, |file| index.string(file.path))
+        .ok()
+        .map(|position| (lo + position) as u32)
 }
 
 /// Innermost symbol of the file whose range contains the line; the file itself when none does.

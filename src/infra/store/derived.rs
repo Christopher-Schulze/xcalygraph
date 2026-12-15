@@ -10,8 +10,8 @@ use crate::domain::corpus::{DirFingerprint, RuleInput};
 use crate::domain::facts::{Coverage, FLAG_TYPESCRIPT_AUGMENTATION, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{
-    Confidence, EdgeKind, FLAG_TYPESCRIPT_GLOBAL_INTERFACE, Graph, STABLE_PATH_BITS,
-    STABLE_SEGMENTS, STABLE_SYMBOL_BITS, SiteKind, stable_segment,
+    Confidence, EdgeKind, FLAG_TYPESCRIPT_GLOBAL_INTERFACE, Graph, STABLE_SEGMENTS, SiteKind,
+    path_segment,
 };
 use crate::domain::hash::FastMap;
 use crate::domain::name::Name;
@@ -567,16 +567,10 @@ struct SegmentRanges {
 /// ranges are contiguous in the new numbering and the symbol-first node numbering is preserved.
 fn permute(mut graph: Graph) -> (Graph, SegmentRanges, Vec<u32>) {
     let symbol_count = graph.symbols.len();
-    let path_mask: u64 = (1u64 << STABLE_PATH_BITS) - 1;
     let file_segment: Vec<usize> = graph
         .files
         .iter()
-        .map(|file| {
-            stable_segment(
-                (xxhash_rust::xxh3::xxh3_64(file.path.as_bytes()) & path_mask)
-                    << STABLE_SYMBOL_BITS,
-            )
-        })
+        .map(|file| path_segment(&file.path))
         .collect();
     let mut file_order: Vec<usize> = (0..graph.files.len()).collect();
     file_order.sort_by(|&left, &right| {
@@ -1893,7 +1887,9 @@ impl EdgeRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::graph::{Edge, GraphFile, GraphSymbol};
+    use crate::domain::graph::{
+        Edge, GraphFile, GraphSymbol, STABLE_PATH_BITS, STABLE_SYMBOL_BITS, stable_segment,
+    };
     use std::error::Error;
     use std::fs;
 

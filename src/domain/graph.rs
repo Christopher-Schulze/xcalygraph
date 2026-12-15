@@ -332,6 +332,15 @@ pub fn stable_segment(stable_id: u64) -> usize {
     ((stable_id >> (STABLE_SYMBOL_BITS + STABLE_PATH_BITS - 7)) & 0x7F) as usize
 }
 
+/// Segment of a file path. The derived files table is sorted by (segment, path), so query
+/// code binary-searches the segment range instead of scanning every file.
+pub fn path_segment(path: &str) -> usize {
+    stable_segment(
+        (xxhash_rust::xxh3::xxh3_64(path.as_bytes()) & ((1u64 << STABLE_PATH_BITS) - 1))
+            << STABLE_SYMBOL_BITS,
+    )
+}
+
 fn probe_value(hash24: u64, used: &mut std::collections::HashSet<u64>, mask: u64) -> u64 {
     let mut value = hash24 & mask;
     while !used.insert(value) {
