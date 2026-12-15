@@ -9,6 +9,10 @@
 #[cfg(feature = "lang-go")]
 pub mod go;
 pub mod lexer;
+#[cfg(feature = "lang-python")]
+// Python skim: oracle-tested, undispatched until the 10x gate decision (TASK 227).
+#[cfg(test)]
+pub mod python;
 #[cfg(feature = "lang-typescript")]
 pub mod typescript;
 
@@ -78,31 +82,9 @@ fn strip_comment(text: &str) -> String {
     out
 }
 
-#[cfg(all(test, feature = "lang-go"))]
-#[allow(clippy::expect_used)]
-mod tests {
-    use super::go;
-    use crate::domain::filetype::FileType;
-    use crate::extract::engine::{self, Parsed};
-
-    /// The engine side of the oracle, mirroring the dispatch for a Src-role Go file:
-    /// grammar pack plus the SQL post-parse, before the shared tails (terms, doc, lines)
-    /// that production applies to both paths alike.
-    fn engine_parsed(path: &str, source: &[u8]) -> Parsed {
-        let (pack, language, query) =
-            super::super::lang::lookup_for_source(FileType::Go, path, Some(source))
-                .expect("Go pack");
-        let post_parse = Some(super::super::sql::post_parse as engine::PostParse);
-        engine::extract_with_post_parse(
-            &language,
-            query,
-            &pack.hooks,
-            path,
-            source,
-            false,
-            post_parse,
-        )
-    }
+#[cfg(test)]
+mod support {
+    use crate::extract::engine::Parsed;
 
     fn vec_diff<T: PartialEq + std::fmt::Debug>(
         name: &str,
@@ -132,7 +114,7 @@ mod tests {
     }
 
     /// First differing field between the fast and engine facts, for oracle reports.
-    fn first_difference(fast: &Parsed, engine: &Parsed) -> Option<String> {
+    pub(super) fn first_difference(fast: &Parsed, engine: &Parsed) -> Option<String> {
         let (a, b) = (&fast.facts, &engine.facts);
         if a.coverage != b.coverage {
             return Some(format!(
@@ -223,6 +205,34 @@ mod tests {
             ));
         }
         None
+    }
+}
+
+#[cfg(all(test, feature = "lang-go"))]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::go;
+    use super::support::first_difference;
+    use crate::domain::filetype::FileType;
+    use crate::extract::engine::{self, Parsed};
+
+    /// The engine side of the oracle, mirroring the dispatch for a Src-role Go file:
+    /// grammar pack plus the SQL post-parse, before the shared tails (terms, doc, lines)
+    /// that production applies to both paths alike.
+    fn engine_parsed(path: &str, source: &[u8]) -> Parsed {
+        let (pack, language, query) =
+            super::super::lang::lookup_for_source(FileType::Go, path, Some(source))
+                .expect("Go pack");
+        let post_parse = Some(super::super::sql::post_parse as engine::PostParse);
+        engine::extract_with_post_parse(
+            &language,
+            query,
+            &pack.hooks,
+            path,
+            source,
+            false,
+            post_parse,
+        )
     }
 
     /// Ok(true) when the fast path produced identical facts, Ok(false) on bail.
@@ -1017,6 +1027,269 @@ mod tests {
         }
         let mb = total as f64 / 1e6;
         eprintln!("ts throughput: {} files, {mb:.2} MB", sources.len());
+        eprintln!("fast  : {fast_best:.3}s ({:.1} MB/s)", mb / fast_best);
+        eprintln!("engine: {engine_best:.3}s ({:.1} MB/s)", mb / engine_best);
+        eprintln!("ratio : {:.1}x", engine_best / fast_best);
+    }
+}
+
+#[cfg(all(test, feature = "lang-python"))]
+#[allow(clippy::expect_used)]
+mod tests_python {
+    use super::support::first_difference;
+    use crate::domain::filetype::FileType;
+    use crate::extract::engine::{self, Parsed};
+
+    const PY_FIXTURES: &[(&str, &str)] = &[
+        (
+            "x.py",
+            "import os\nimport sys as system\nfrom collections import OrderedDict, defaultdict\nfrom ..pkg.sub import thing as alias\nfrom . import sibling\n__all__ = [\"run\"]\n",
+        ),
+        (
+            "x.py",
+            "\"\"\"Module docstring.\"\"\"\n\nCONSTANT = 42\nnames = [\"a\"]\n\n\ndef run(items, limit=10, *args, **kwargs):\n    \"\"\"Run it.\"\"\"\n    total = 0\n    for item in items:\n        total += helper(item)\n    return total\n\n\nclass Worker:\n    \"\"\"A worker.\"\"\"\n\n    kind = \"plain\"\n\n    def __init__(self, name):\n        self.name = name\n        self.cache = {}\n\n    @property\n    def label(self):\n        return self.name.upper()\n\n    async def fetch(self, url):\n        return await client.get(url)\n",
+        ),
+        (
+            "x.py",
+            "from dataclasses import dataclass\n\n\n@dataclass\nclass Point:\n    x: int\n    y: int = 0\n    label: str = \"p\"\n\n\ndef reset(point):\n    point.x = 0\n    del point.y\n    return lambda value: value + point.x\n",
+        ),
+        (
+            "x.py",
+            "import os\n\nquery = \"SELECT id FROM users WHERE id = %s\"\nrows = db.execute(query, (1,))\ndirect = db.execute(\"DELETE FROM t WHERE x = 1\")\nhost = os.environ.get(\"HOST\", \"localhost\")\nflag = os.getenv(\"FLAG\")\ntext = f\"host={host} rows={len(rows)}\"\n",
+        ),
+        (
+            "x.py",
+            "def outer():\n    count = 0\n\n    def inner(step):\n        nonlocal count\n        count += step\n        return count\n\n    return inner\n\n\ndef configure():\n    global settings\n    settings = {}\n    try:\n        import ujson as json\n    except ImportError:\n        import json\n    return json\n",
+        ),
+        (
+            "x.py",
+            "def classify(value):\n    match value:\n        case int() as number if number > 0:\n            return \"pos\"\n        case [first, *rest]:\n            return first\n        case {\"kind\": kind}:\n            return kind\n        case _:\n            return None\n",
+        ),
+        (
+            "x.py",
+            "pairs = [(k, v) for k, v in data.items() if v]\nsquares = {n * n for n in range(10)}\nlookup = {k: len(k) for k in names}\ngen = (str(n) for n in numbers if n > 0)\nfirst = next(gen, None)\nresult = value if cond else fallback(*pairs, key=literal[0], extra=True)\n",
+        ),
+        (
+            "x.py",
+            "class Handler:\n    def __call__(self, event, context=None):\n        with open(event[\"path\"]) as handle:\n            body = handle.read()\n        while body:\n            body = body.strip()\n            break\n        else:\n            body = \"\"\n        return self.serve(body)\n\n    @staticmethod\n    def make():\n        return Handler()\n\n    @classmethod\n    def create(cls):\n        return cls()\n",
+        ),
+        (
+            "x.py",
+            "if TYPE_CHECKING:\n    from typing import Protocol\n\n\nclass Service(Protocol):\n    def start(self) -> None: ...\n\n\nasync def main():\n    service = Service()\n    await service.start()\n    assert service is not None, \"missing\"\n    raise RuntimeError(\"boom\")\n",
+        ),
+        ("x.py", "from __future__ import annotations\nimport os\n"),
+        ("x.py", "x = a @ b\n"),
+        (
+            "x.py",
+            "a, *rest = values\na[0] = first\nobj.attr.sub = third\nx: int\nx = 1\ny: list[int] = []\ntotal = 0\ntotal |= mask\ntotal <<= 2\n",
+        ),
+        (
+            "x.py",
+            "@app.route(\"/items\", methods=[\"GET\"])\ndef listing():\n    return jsonify(items=[1, 2])\n\n\ndef chained():\n    return builder().with_name(\"x\").build().finish()\n",
+        ),
+        (
+            "x.py",
+            "def outer():\n    class Inner:\n        def method(self):\n            return helper()\n\n    return Inner\n\n\ndef typed(items: list[dict]) -> dict[str, int]:\n    return {str(k): v for k, v in items}\n",
+        ),
+    ];
+
+    /// Sources the skim must refuse (Ok(false)): constructs outside its grammar subset.
+    const PY_QUIRKS: &[&str] = &[
+        "def f[T](x: T) -> T:\n    return x\n",
+        "type Alias = int\n",
+        "x = (\n",
+    ];
+
+    fn engine_parsed_py(path: &str, source: &[u8]) -> Parsed {
+        let (pack, language, query) =
+            super::super::lang::lookup_for_source(FileType::Python, path, Some(source))
+                .expect("Python pack");
+        let post_parse = Some(super::super::sql::post_parse as engine::PostParse);
+        engine::extract_with_post_parse(
+            &language,
+            query,
+            &pack.hooks,
+            path,
+            source,
+            false,
+            post_parse,
+        )
+    }
+
+    /// Ok(true) identical, Ok(false) bail, Err(first difference).
+    fn check_py(path: &str, source: &[u8]) -> Result<bool, String> {
+        let Some((pack, _, _)) =
+            super::super::lang::lookup_for_source(FileType::Python, path, Some(source))
+        else {
+            return Ok(false);
+        };
+        let Some(fast) = super::python::extract(path, source, false, true, &pack.hooks) else {
+            return Ok(false);
+        };
+        let engine = engine_parsed_py(path, source);
+        match first_difference(&fast, &engine) {
+            None => Ok(true),
+            Some(diff) => Err(format!("{path}: {diff}")),
+        }
+    }
+
+    #[test]
+    fn differential_oracle_python_fixtures() {
+        let mut failures = Vec::new();
+        for (index, (path, source)) in PY_FIXTURES.iter().enumerate() {
+            let result = check_py(path, source.as_bytes());
+            if result != Ok(true) {
+                failures.push(format!("fixture {index} ({path}): {result:?}"));
+            }
+        }
+        for source in PY_QUIRKS {
+            let result = check_py("x.py", source.as_bytes());
+            if result != Ok(false) {
+                failures.push(format!("quirk {source:?}: {result:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn corpus_py_files() -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for root in [
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("research/corpora/httpx"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("research/upstream/graphify/graphify"),
+        ] {
+            fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        if entry.file_name() != ".git" && entry.file_name() != "__pycache__" {
+                            walk(&path, out);
+                        }
+                    } else if path.extension().and_then(|ext| ext.to_str()) == Some("py") {
+                        out.push(path);
+                    }
+                }
+            }
+            walk(&root, &mut files);
+        }
+        files.sort();
+        files
+    }
+
+    #[test]
+    #[ignore = "corpus differential oracle"]
+    fn differential_oracle_python_corpus() {
+        let files = corpus_py_files();
+        assert!(!files.is_empty(), "Python corpus is missing");
+        let (mut identical, mut bailed, mut differing) = (0usize, 0usize, 0usize);
+        let mut reports = Vec::new();
+        for path in &files {
+            let Ok(source) = std::fs::read(path) else {
+                continue;
+            };
+            let name = path.to_string_lossy().into_owned();
+            match check_py(&name, &source) {
+                Ok(true) => identical += 1,
+                Ok(false) => bailed += 1,
+                Err(diff) => {
+                    differing += 1;
+                    if reports.len() < 20 {
+                        reports.push(diff);
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "python corpus: {identical} identical, {bailed} bailed, {differing} differing of {} files",
+            files.len()
+        );
+        assert_eq!(differing, 0, "{}", reports.join("\n"));
+    }
+
+    #[test]
+    #[ignore = "mutation differential oracle"]
+    fn differential_oracle_python_mutations() {
+        let mut failures = Vec::new();
+        for (index, (path, source)) in PY_FIXTURES.iter().enumerate() {
+            let bytes = source.as_bytes();
+            let mut variants: Vec<Vec<u8>> = Vec::new();
+            for keep in [1usize, 3, 7, 16, 40] {
+                variants.push(bytes[..bytes.len() * keep / 100].to_vec());
+            }
+            for pos in (0..bytes.len()).step_by(23) {
+                let mut mutated = bytes.to_vec();
+                mutated[pos] = b'!';
+                variants.push(mutated);
+                let mut mutated = bytes.to_vec();
+                mutated[pos] = b'\n';
+                variants.push(mutated);
+            }
+            for variant in &variants {
+                if let Err(diff) = check_py(path, variant) {
+                    failures.push(format!("fixture {index}: {diff}"));
+                    if failures.len() >= 20 {
+                        break;
+                    }
+                }
+            }
+            if failures.len() >= 20 {
+                break;
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Paired single-thread extraction throughput on the Python corpora (accepted files only).
+    #[test]
+    #[ignore = "throughput measurement"]
+    fn python_throughput_paired() {
+        let files = corpus_py_files();
+        let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut total = 0usize;
+        let (pack, _, _) = super::super::lang::lookup_for_source(FileType::Python, "x.py", None)
+            .expect("Python pack");
+        for path in &files {
+            if let Ok(source) = std::fs::read(path) {
+                let name = path.to_string_lossy().into_owned();
+                if super::python::extract(&name, &source, false, true, &pack.hooks).is_some() {
+                    total += source.len();
+                    sources.push((name, source));
+                }
+            }
+        }
+        eprintln!(
+            "python throughput: {} accepted of {} files",
+            sources.len(),
+            files.len()
+        );
+        let run = |fast: bool| -> f64 {
+            let start = std::time::Instant::now();
+            for (path, source) in &sources {
+                if fast {
+                    std::hint::black_box(super::python::extract(
+                        path,
+                        source,
+                        false,
+                        true,
+                        &pack.hooks,
+                    ));
+                } else {
+                    std::hint::black_box(engine_parsed_py(path, source));
+                }
+            }
+            start.elapsed().as_secs_f64()
+        };
+        let mut fast_best = f64::MAX;
+        let mut engine_best = f64::MAX;
+        for _ in 0..3 {
+            fast_best = fast_best.min(run(true));
+            engine_best = engine_best.min(run(false));
+        }
+        let mb = total as f64 / 1e6;
+        eprintln!("python throughput: {mb:.2} MB");
         eprintln!("fast  : {fast_best:.3}s ({:.1} MB/s)", mb / fast_best);
         eprintln!("engine: {engine_best:.3}s ({:.1} MB/s)", mb / engine_best);
         eprintln!("ratio : {:.1}x", engine_best / fast_best);

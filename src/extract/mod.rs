@@ -9,7 +9,11 @@ mod config;
 mod contracts;
 mod documents;
 pub mod engine;
-#[cfg(any(feature = "lang-go", feature = "lang-typescript"))]
+#[cfg(any(
+    feature = "lang-go",
+    feature = "lang-python",
+    feature = "lang-typescript"
+))]
 mod fast;
 #[cfg(feature = "lang-go")]
 mod go_embed;

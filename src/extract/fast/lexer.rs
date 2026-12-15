@@ -48,11 +48,26 @@ pub struct Lexer<'a> {
     line: u32,
     /// TypeScript/JavaScript mode: regex literals and template substitutions.
     ts: bool,
+    /// Python mode: `#` comments, prefixed and triple-quoted strings, f-strings.
+    py: bool,
     prev: Prev,
     /// Inside a template literal segment (between backticks and `${` opens).
     in_template: bool,
     /// Brace depth per open `${` substitution, innermost last.
     subst_depths: Vec<usize>,
+    /// Open f-strings, outermost first; an interpolation of the innermost one is
+    /// being scanned exactly when `interp_depths.len() + 1 == fstr_stack.len()`.
+    fstr_stack: Vec<PyFStr>,
+    /// Brace depth per open f-string interpolation, innermost last.
+    interp_depths: Vec<usize>,
+}
+
+/// One open Python f-string literal: its quote and prefix shape.
+#[derive(Clone, Copy)]
+struct PyFStr {
+    quote: u8,
+    triple: bool,
+    raw: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -62,9 +77,25 @@ impl<'a> Lexer<'a> {
             pos: 0,
             line: 1,
             ts: false,
+            py: false,
             prev: Prev::Start,
             in_template: false,
             subst_depths: Vec::new(),
+            fstr_stack: Vec::new(),
+            interp_depths: Vec::new(),
+        }
+    }
+
+    /// Python mode: `#` line comments, string prefixes (`r`, `b`, `u`, `f` and
+    /// their pairs), triple-quoted literals, and f-strings split into literal
+    /// segments (`Tok::Str`, the opening `{` rides at the end of its segment),
+    /// interpolation expression tokens, and `}` punctuation tokens.
+    #[cfg(feature = "lang-python")]
+    #[cfg(test)]
+    pub fn new_py(src: &'a [u8]) -> Self {
+        Lexer {
+            py: true,
+            ..Lexer::new(src)
         }
     }
 
@@ -242,6 +273,180 @@ impl<'a> Lexer<'a> {
         }
         self.emit(Tok::Regex, start, line, bad)
     }
+
+    /// Whether the next token is an f-string literal segment: an f-string is
+    /// open and none of its interpolations is being scanned.
+    fn in_py_fstring(&self) -> bool {
+        self.py
+            && !self.fstr_stack.is_empty()
+            && self.fstr_stack.len() == self.interp_depths.len() + 1
+    }
+
+    /// At a closing quote run for `ctx` (which ends the literal), consume it
+    /// (three bytes for a triple quote) and report the literal as closed.
+    fn py_closes(&mut self, ctx: &PyFStr) -> bool {
+        if self.src.get(self.pos) != Some(&ctx.quote) {
+            return false;
+        }
+        if ctx.triple {
+            if self.src.get(self.pos + 1) == Some(&ctx.quote)
+                && self.src.get(self.pos + 2) == Some(&ctx.quote)
+            {
+                self.pos += 3;
+                true
+            } else {
+                false
+            }
+        } else {
+            self.pos += 1;
+            true
+        }
+    }
+
+    /// One f-string literal segment from `start` (`self.pos` is the scan
+    /// position, just past the opening quotes or past the `}` that closed an
+    /// interpolation) up to the closing quotes or the next interpolation `{`,
+    /// which rides at the end of the segment token.
+    fn py_segment(&mut self, start: usize) -> Option<Token> {
+        let ctx = *self.fstr_stack.last()?;
+        let line = self.line;
+        let mut bad = false;
+        loop {
+            match self.src.get(self.pos) {
+                None => {
+                    bad = true;
+                    self.fstr_stack.pop();
+                    break;
+                }
+                Some(&b'\n') if !ctx.triple => {
+                    bad = true;
+                    self.fstr_stack.pop();
+                    break;
+                }
+                Some(&b'\n') => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                Some(&b'\\') => {
+                    self.pos += 1;
+                    match self.src.get(self.pos) {
+                        Some(&escaped) => {
+                            if escaped == b'\n' {
+                                self.line += 1;
+                            }
+                            // Only a non-raw escape or an escaped quote stays
+                            // inside; a raw backslash before other bytes is literal.
+                            if !ctx.raw || escaped == ctx.quote {
+                                self.pos += 1;
+                            }
+                        }
+                        None => {
+                            bad = true;
+                            self.fstr_stack.pop();
+                            break;
+                        }
+                    }
+                }
+                Some(&b'{') => {
+                    if self.src.get(self.pos + 1) == Some(&b'{') {
+                        self.pos += 2;
+                    } else {
+                        self.pos += 1;
+                        self.interp_depths.push(1);
+                        break;
+                    }
+                }
+                Some(&b'}') => {
+                    if self.src.get(self.pos + 1) == Some(&b'}') {
+                        self.pos += 2;
+                    } else {
+                        // A lone closing brace is invalid inside an f-string.
+                        bad = true;
+                        self.pos += 1;
+                    }
+                }
+                Some(&byte) if byte == ctx.quote => {
+                    let save = self.pos;
+                    if self.py_closes(&ctx) {
+                        self.fstr_stack.pop();
+                        break;
+                    }
+                    self.pos = save + 1;
+                }
+                Some(_) => {
+                    self.pos += 1;
+                }
+            }
+        }
+        Some(self.emit(Tok::Str, start, line, bad))
+    }
+
+    /// A whole non-f string or the first segment of an f-string, starting at
+    /// `start` (its prefix, if any) with `self.pos` on the opening quote.
+    fn py_string(&mut self, start: usize, raw: bool, fstring: bool) -> Token {
+        let line = self.line;
+        let quote = self.src[self.pos];
+        let triple = self.src.get(self.pos + 1) == Some(&quote)
+            && self.src.get(self.pos + 2) == Some(&quote);
+        self.pos += if triple { 3 } else { 1 };
+        let ctx = PyFStr { quote, triple, raw };
+        if fstring {
+            self.fstr_stack.push(ctx);
+            // The first segment includes the prefix and opening quotes.
+            return self.py_segment(start).unwrap_or(Token {
+                kind: Tok::Str,
+                start: start as u32,
+                end: self.pos as u32,
+                line,
+                bad: true,
+            });
+        }
+        let mut bad = false;
+        loop {
+            match self.src.get(self.pos) {
+                None => {
+                    bad = true;
+                    break;
+                }
+                Some(&b'\n') if !triple => {
+                    bad = true;
+                    break;
+                }
+                Some(&b'\n') => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                Some(&b'\\') => {
+                    self.pos += 1;
+                    match self.src.get(self.pos) {
+                        Some(&escaped) => {
+                            if escaped == b'\n' {
+                                self.line += 1;
+                            }
+                            if !raw || escaped == quote {
+                                self.pos += 1;
+                            }
+                        }
+                        None => {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                Some(&byte) if byte == quote => {
+                    let save = self.pos;
+                    if self.py_closes(&ctx) {
+                        break;
+                    }
+                    self.pos = save + 1;
+                }
+                Some(_) => {
+                    self.pos += 1;
+                }
+            }
+        }
+        self.emit(Tok::Str, start, line, bad)
+    }
 }
 
 fn is_word_start(byte: u8) -> bool {
@@ -260,6 +465,10 @@ impl<'a> Iterator for Lexer<'a> {
             let start = self.pos;
             return self.template_segment(start);
         }
+        if self.in_py_fstring() {
+            let start = self.pos;
+            return self.py_segment(start);
+        }
         loop {
             let byte = *self.src.get(self.pos)?;
             match byte {
@@ -270,7 +479,7 @@ impl<'a> Iterator for Lexer<'a> {
                     self.pos += 1;
                     self.line += 1;
                 }
-                b'/' if self.src.get(self.pos + 1) == Some(&b'/') => {
+                b'/' if !self.py && self.src.get(self.pos + 1) == Some(&b'/') => {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 2;
@@ -282,7 +491,7 @@ impl<'a> Iterator for Lexer<'a> {
                     }
                     return Some(self.emit(Tok::LineComment, start, line, false));
                 }
-                b'/' if self.src.get(self.pos + 1) == Some(&b'*') => {
+                b'/' if !self.py && self.src.get(self.pos + 1) == Some(&b'*') => {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 2;
@@ -303,6 +512,43 @@ impl<'a> Iterator for Lexer<'a> {
                 }
                 b'/' if self.regex_allowed() => {
                     return Some(self.regex_token());
+                }
+                b'#' if self.py => {
+                    let start = self.pos;
+                    let line = self.line;
+                    while let Some(&b) = self.src.get(self.pos) {
+                        if b == b'\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    return Some(self.emit(Tok::LineComment, start, line, false));
+                }
+                b'"' | b'\'' if self.py => {
+                    let start = self.pos;
+                    return Some(self.py_string(start, false, false));
+                }
+                b'{' if self.py => {
+                    if let Some(depth) = self.interp_depths.last_mut() {
+                        *depth += 1;
+                    }
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    return Some(self.emit(Tok::Punct, start, line, false));
+                }
+                b'}' if self.py => {
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    let closes = self.interp_depths.last().is_some_and(|depth| *depth == 1);
+                    let token = self.emit(Tok::Punct, start, line, false);
+                    if closes {
+                        self.interp_depths.pop();
+                    } else if let Some(depth) = self.interp_depths.last_mut() {
+                        *depth -= 1;
+                    }
+                    return Some(token);
                 }
                 b'`' if self.ts => {
                     let start = self.pos;
@@ -358,6 +604,30 @@ impl<'a> Iterator for Lexer<'a> {
                         self.pos += 1;
                     }
                     return Some(self.emit(Tok::Number, start, self.line, false));
+                }
+                _ if self.py && is_word_start(byte) => {
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    while self.src.get(self.pos).is_some_and(|&b| is_word_part(b)) {
+                        self.pos += 1;
+                    }
+                    let word = &self.src[start..self.pos];
+                    let lowered: Vec<u8> = word.iter().map(u8::to_ascii_lowercase).collect();
+                    let prefix = match lowered.as_slice() {
+                        b"r" => Some((true, false)),
+                        b"b" | b"u" => Some((false, false)),
+                        b"f" => Some((false, true)),
+                        b"rb" | b"br" => Some((true, false)),
+                        b"rf" | b"fr" => Some((true, true)),
+                        _ => None,
+                    };
+                    if let Some((raw, fstring)) = prefix
+                        && matches!(self.src.get(self.pos), Some(b'"' | b'\''))
+                    {
+                        return Some(self.py_string(start, raw, fstring));
+                    }
+                    return Some(self.emit(Tok::Word, start, line, false));
                 }
                 _ if is_word_start(byte) || (self.ts && byte == b'$') => {
                     let start = self.pos;
