@@ -1,7 +1,7 @@
 //! Index refresh: lock, scan, extract changed files, rewrite changed shards, file table and meta
 //! (`docs/spec.md` section 4).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -128,26 +128,47 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
             )
         })
         .collect();
+    // A manifest-bearing file can lose its manifest facts by becoming unparseable
+    // (an invalid deno.json parses to nothing), so the gate keys on the file kind
+    // that can carry manifest facts, exactly as extraction does — never on the
+    // parsed result alone.
     let manifest_changed = changes
         .changed
         .iter()
         .copied()
         .zip(&extracted)
         .any(|(index, facts)| {
-            changes.records[index].role == Role::Manifest
+            let record = &changes.records[index];
+            let name = crate::domain::role::file_name(&record.path);
+            record.role == Role::Manifest
+                || (record.role == Role::Config
+                    && (extract::manifest::is_project_config(name)
+                        || extract::manifest::is_deno_config(name)))
                 || facts.as_ref().is_some_and(|facts| facts.manifest.is_some())
         });
+    let changed_facts: Vec<(usize, Option<&Facts>)> = changes
+        .changed
+        .iter()
+        .copied()
+        .zip(&extracted)
+        .map(|(index, facts)| (index, facts.as_deref()))
+        .collect();
+    let tier1 = if (changes.has_content_changes() || rebuilt || !derived_valid) && !rebuilt {
+        tier1_plan(
+            workspace,
+            &changes.records,
+            &changed_hashes,
+            &changed_facts,
+            manifest_changed,
+            changes.deleted.is_empty(),
+        )
+    } else {
+        None
+    };
     let (written, known) = write_shards(workspace, &changes, extracted, rebuilt)?;
     report.bytes_written += written;
     stage("shards");
     if changes.has_content_changes() || rebuilt || !derived_valid {
-        let tier1 = tier1_plan(
-            workspace,
-            &changes.records,
-            &changed_hashes,
-            manifest_changed,
-            changes.deleted.is_empty(),
-        );
         report.bytes_written += write_derived(workspace, &changes.records, known, tier1.as_ref())?;
     }
     stage("write-derived");
@@ -307,15 +328,20 @@ fn write_derived(
         .iter()
         .map(|facts| facts.as_ref().map_or(0, |facts| facts.symbols.len()))
         .collect();
+    let mentions = name_mentions(&facts);
     let graph = match tier1 {
-        Some(plan) => match OldImage::new(&plan.derived, records, &counts) {
-            Some(old) => resolve::build_with_clean(records, facts, &plan.dirty, &old),
-            None => resolve::build(records, facts),
-        },
-        None => resolve::build(records, facts),
+        Some(plan) if module_names_match(plan, records, &facts) => {
+            match OldImage::new(&plan.derived, records, &counts) {
+                Some(old) => {
+                    resolve::build_with_clean(records, facts, &plan.dirty, &old, plan.expand)
+                }
+                None => resolve::build(records, facts),
+            }
+        }
+        _ => resolve::build(records, facts),
     };
     stage("resolve");
-    let written = derived::build_image(graph, &all_hashes, |sections| {
+    let written = derived::build_image(graph, &all_hashes, &mentions, |sections| {
         stage("derive");
         workspace.store.write_derived(sections)
     });
@@ -324,14 +350,122 @@ fn write_derived(
         .map_err(AppError::index_io("write derived data"))
 }
 
-/// A tier-1 plan (TASK 217): the previous image plus the dirty file set and the
-/// per-file surface hashes in records order. Clean outcomes are reconstructed from
-/// the image; they are exact because every changed file's surface is unchanged,
-/// so no other file's resolution inputs changed.
+/// A delta plan (TASK 217): the previous image plus the seed dirty set and the
+/// per-file surface hashes in records order. Tier 1 (`expand` false) applies when
+/// every changed file's surface is unchanged; tier 2 seeds additionally with the
+/// files mentioning changed names. Clean outcomes are reconstructed from the
+/// image and are exact because files outside the (expanded) dirty set have no
+/// resolution input that changed.
 struct Tier1 {
     derived: derived::Derived,
     dirty: BTreeSet<u32>,
     hashes: Vec<u64>,
+    expand: bool,
+    old_module_names: Vec<String>,
+}
+
+fn name_hash58(name: &str) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(name.as_bytes()) & ((1u64 << 58) - 1)
+}
+
+/// Sorted, deduplicated (name hash58, records file) mention pairs from every
+/// file's references — the tier-2 closure index persisted in the image.
+fn name_mentions(facts: &[Option<Box<Facts>>]) -> Vec<(u64, u32)> {
+    let mut pairs: Vec<(u64, u32)> = Vec::new();
+    for (file, facts) in facts.iter().enumerate() {
+        let Some(facts) = facts else { continue };
+        let mut names: Vec<&str> = Vec::with_capacity(facts.refs.len() * 2);
+        for reference in &facts.refs {
+            names.push(reference.name.as_str());
+            if let Some(qualifier) = reference.qualifier {
+                names.push(qualifier.as_str());
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        pairs.extend(
+            names
+                .into_iter()
+                .map(|name| (name_hash58(name), file as u32)),
+        );
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+}
+
+/// Names whose resolution inputs changed in the dirty files: added/removed symbol
+/// names, names in changed signatures and owners, and every new import name.
+/// Over-approximation is safe: extra names only widen the closure.
+fn changed_names(
+    derived: &derived::Derived,
+    files: &[derived::FileRecord],
+    by_path: &HashMap<&str, usize>,
+    records: &[FileRecord],
+    changed: &[(usize, Option<&Facts>)],
+) -> HashSet<String> {
+    let mut names: HashSet<String> = HashSet::new();
+    let tokens = |text: &str, names: &mut HashSet<String>| {
+        for token in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            if !token.is_empty() {
+                names.insert(token.to_owned());
+            }
+        }
+    };
+    for &(index, facts) in changed {
+        let Some(facts) = facts else { continue };
+        let permuted = by_path[records[index].path.as_str()];
+        let old_file = &files[permuted];
+        let mut old: HashMap<String, String> = HashMap::new();
+        for symbol in derived
+            .symbols_iter()
+            .skip(old_file.first_symbol as usize)
+            .take(old_file.symbol_count as usize)
+        {
+            old.insert(
+                derived.string(symbol.name).to_owned(),
+                derived.string(symbol.signature).to_owned(),
+            );
+            tokens(derived.string(symbol.prefix), &mut names);
+        }
+        let mut new: HashMap<String, String> = HashMap::new();
+        for symbol in &facts.symbols {
+            new.insert(
+                symbol.name.as_str().to_owned(),
+                symbol.signature.as_str().to_owned(),
+            );
+            names.insert(symbol.owner.as_str().to_owned());
+        }
+        for name in old.keys() {
+            if !new.contains_key(name) {
+                names.insert(name.clone());
+            }
+        }
+        for name in new.keys() {
+            if !old.contains_key(name) {
+                names.insert(name.clone());
+            }
+        }
+        for (name, old_signature) in &old {
+            if let Some(new_signature) = new.get(name)
+                && new_signature != old_signature
+            {
+                names.insert(name.clone());
+                tokens(old_signature, &mut names);
+                tokens(new_signature, &mut names);
+            }
+        }
+        for import in &facts.imports {
+            names.insert(import.spec.as_str().to_owned());
+            if let Some(alias) = import.alias {
+                names.insert(alias.as_str().to_owned());
+            }
+            for name in &import.names {
+                names.insert(name.as_str().to_owned());
+            }
+        }
+    }
+    names
 }
 
 #[allow(clippy::too_many_lines)]
@@ -339,6 +473,7 @@ fn tier1_plan(
     workspace: &Workspace,
     records: &[FileRecord],
     changed_hashes: &[(usize, u64)],
+    changed_facts: &[(usize, Option<&Facts>)],
     manifest_changed: bool,
     no_deletions: bool,
 ) -> Option<Tier1> {
@@ -363,7 +498,6 @@ fn tier1_plan(
         return None;
     }
     let mut hashes_records_order = vec![0u64; records.len()];
-    let mut dirty = BTreeSet::new();
     for (index, record) in records.iter().enumerate() {
         let &permuted = by_path.get(record.path.as_str())?;
         let old = &files[permuted];
@@ -374,20 +508,78 @@ fn tier1_plan(
         }
         hashes_records_order[index] = hashes[permuted];
     }
-    for &(index, hash) in changed_hashes {
-        if hashes_records_order[index] != hash {
-            return None;
-        }
-        dirty.insert(index as u32);
-    }
     let segments: Vec<usize> = (0..STABLE_SEGMENTS).collect();
     if !derived.verify_reconstruction_sections(&segments) {
         return None;
+    }
+    let old_module_names: Vec<String> = records
+        .iter()
+        .map(|record| {
+            derived
+                .string(
+                    derived.modules()[files[by_path[record.path.as_str()]].module as usize].name,
+                )
+                .to_owned()
+        })
+        .collect();
+    let unchanged = changed_hashes
+        .iter()
+        .all(|&(index, hash)| hashes_records_order[index] == hash);
+    let (dirty, expand) = if unchanged {
+        (
+            changed_hashes
+                .iter()
+                .map(|&(index, _)| index as u32)
+                .collect(),
+            false,
+        )
+    } else {
+        // Tier 2. Old re-export imports are not in the image, so a dirty file
+        // carrying re-exports cannot be diffed safely; fall back to the full path.
+        if changed_facts.iter().any(|&(_, facts)| {
+            facts.is_some_and(|facts| facts.imports.iter().any(|import| import.reexport))
+        }) {
+            return None;
+        }
+        let names = changed_names(&derived, files, &by_path, records, changed_facts);
+        let mention_hashes = derived.name_hashes();
+        let mention_files = derived.name_files();
+        if mention_hashes.len() != mention_files.len() {
+            return None;
+        }
+        let mut seed: BTreeSet<u32> = changed_hashes
+            .iter()
+            .map(|&(index, _)| index as u32)
+            .collect();
+        for name in &names {
+            let hash = name_hash58(name);
+            let lo = mention_hashes.partition_point(|&candidate| candidate < hash);
+            let hi = mention_hashes.partition_point(|&candidate| candidate <= hash);
+            seed.extend(mention_files[lo..hi].iter().copied());
+        }
+        (seed, true)
+    };
+    for &(index, hash) in changed_hashes {
+        hashes_records_order[index] = hash;
     }
     Some(Tier1 {
         derived,
         dirty,
         hashes: hashes_records_order,
+        expand,
+        old_module_names,
+    })
+}
+
+/// Tier-2 guard: the fresh module assignment must give every file the module name
+/// the previous image recorded; a moved assignment (package edit) goes full path.
+fn module_names_match(plan: &Tier1, records: &[FileRecord], facts: &[Option<Box<Facts>>]) -> bool {
+    if !plan.expand {
+        return true;
+    }
+    let assigned = crate::resolve::modules::assign(records, facts);
+    records.iter().enumerate().all(|(index, _)| {
+        assigned.modules[assigned.file_module[index] as usize].name == plan.old_module_names[index]
     })
 }
 
@@ -397,12 +589,14 @@ fn tier1_plan(
 struct OldImage<'a> {
     derived: &'a derived::Derived,
     base: Vec<u32>,
+    base_old: Vec<u32>,
     counts: Vec<usize>,
     symbol_forward: Vec<u32>,
     symbol_inverse: Vec<u32>,
     file_forward: Vec<u32>,
     file_inverse: Vec<u32>,
     symbol_count: usize,
+    old_symbol_count: usize,
     evidence: Vec<Vec<(u32, u32, Name, SiteKind)>>,
     stale: Vec<Vec<(u32, u32, Name)>>,
     ambiguous_names: Vec<Vec<Name>>,
@@ -416,9 +610,10 @@ impl<'a> OldImage<'a> {
         counts: &[usize],
     ) -> Option<Self> {
         let files = derived.files();
-        if files.len() != records.len() || derived.symbol_count() != counts.iter().sum::<usize>() {
+        if files.len() != records.len() {
             return None;
         }
+        let old_total = derived.symbol_count();
         let path_mask: u64 = (1u64 << STABLE_PATH_BITS) - 1;
         let mut file_order: Vec<usize> = (0..records.len()).collect();
         file_order.sort_by(|&left, &right| {
@@ -437,9 +632,18 @@ impl<'a> OldImage<'a> {
         for (position, &old) in file_order.iter().enumerate() {
             file_forward[old] = position as u32;
             file_inverse[position] = old as u32;
-            if files[position].symbol_count as usize != counts[old] {
-                return None;
-            }
+        }
+        // Old per-file symbol counts from the image; a dirty file's count may have
+        // moved (tier 2), shifting every later graph id. Clean files keep theirs.
+        let mut old_counts = vec![0usize; records.len()];
+        for (permuted, file) in files.iter().enumerate() {
+            old_counts[file_inverse[permuted] as usize] = file.symbol_count as usize;
+        }
+        let mut base_old = Vec::with_capacity(records.len());
+        let mut running_old = 0u32;
+        for &count in &old_counts {
+            base_old.push(running_old);
+            running_old += count as u32;
         }
         let mut base = Vec::with_capacity(records.len());
         let mut running = 0u32;
@@ -448,22 +652,33 @@ impl<'a> OldImage<'a> {
             running += count as u32;
         }
         let symbol_count = running as usize;
-        let mut symbol_forward = vec![0u32; symbol_count];
-        let mut symbol_inverse = vec![0u32; symbol_count];
+        let mut symbol_forward = vec![0u32; old_total];
+        let mut symbol_inverse = vec![0u32; old_total];
         let mut position = 0usize;
         for &old in &file_order {
-            for local in 0..counts[old] {
-                symbol_forward[base[old] as usize + local] = position as u32;
-                symbol_inverse[position] = base[old] + local as u32;
+            for local in 0..old_counts[old] {
+                symbol_forward[base_old[old] as usize + local] = position as u32;
+                symbol_inverse[position] = base_old[old] + local as u32;
                 position += 1;
             }
         }
-        let inverse_node = |node: u32, symbol_inverse: &[u32], file_inverse: &[u32]| -> u32 {
-            if (node as usize) < symbol_count {
+        // Permuted node -> old graph node -> new graph node (identity preserved by
+        // (file, local index), which clean files keep).
+        let to_new = |old_graph: u32| -> u32 {
+            if (old_graph as usize) < old_total {
+                let file = base_old.partition_point(|&start| start <= old_graph) - 1;
+                base[file] + (old_graph - base_old[file])
+            } else {
+                symbol_count as u32 + (old_graph as usize - old_total) as u32
+            }
+        };
+        let inverse_node = |node: u32| -> u32 {
+            let old_graph = if (node as usize) < old_total {
                 symbol_inverse[node as usize]
             } else {
-                symbol_count as u32 + file_inverse[node as usize - symbol_count]
-            }
+                old_total as u32 + file_inverse[node as usize - old_total]
+            };
+            to_new(old_graph)
         };
         let file_of = |node: u32, base: &[u32]| -> usize {
             if (node as usize) < symbol_count {
@@ -475,7 +690,7 @@ impl<'a> OldImage<'a> {
         let mut evidence: Vec<Vec<(u32, u32, Name, SiteKind)>> = vec![Vec::new(); records.len()];
         for site in derived.sites() {
             let Some(kind) = site.kind() else { continue };
-            let node = inverse_node(site.node, &symbol_inverse, &file_inverse);
+            let node = inverse_node(site.node);
             evidence[file_of(node, &base)].push((
                 node,
                 site.line,
@@ -485,7 +700,7 @@ impl<'a> OldImage<'a> {
         }
         let mut stale: Vec<Vec<(u32, u32, Name)>> = vec![Vec::new(); records.len()];
         for entry in derived.stale() {
-            let node = inverse_node(entry[0], &symbol_inverse, &file_inverse);
+            let node = inverse_node(entry[0]);
             stale[file_of(node, &base)].push((node, entry[1], Name::new(derived.string(entry[2]))));
         }
         let mut ambiguous_names: Vec<Vec<Name>> = vec![Vec::new(); records.len()];
@@ -500,12 +715,14 @@ impl<'a> OldImage<'a> {
         Some(Self {
             derived,
             base,
+            base_old,
             counts: counts.to_vec(),
             symbol_forward,
             symbol_inverse,
             file_forward,
             file_inverse,
             symbol_count,
+            old_symbol_count: old_total,
             evidence,
             stale,
             ambiguous_names,
@@ -514,10 +731,16 @@ impl<'a> OldImage<'a> {
     }
 
     fn inverse_node(&self, node: u32) -> u32 {
-        if (node as usize) < self.symbol_count {
+        let old_graph = if (node as usize) < self.old_symbol_count {
             self.symbol_inverse[node as usize]
         } else {
-            self.symbol_count as u32 + self.file_inverse[node as usize - self.symbol_count]
+            self.old_symbol_count as u32 + self.file_inverse[node as usize - self.old_symbol_count]
+        };
+        if (old_graph as usize) < self.old_symbol_count {
+            let file = self.base_old.partition_point(|&start| start <= old_graph) - 1;
+            self.base[file] + (old_graph - self.base_old[file])
+        } else {
+            self.symbol_count as u32 + (old_graph as usize - self.old_symbol_count) as u32
         }
     }
 }
@@ -544,11 +767,11 @@ impl resolve::CleanResolution for OldImage<'_> {
         let count = self.counts[file as usize];
         for local in 0..count {
             let graph_id = (base + local) as u32;
+            let old_id = self.base_old[file as usize] as usize + local;
             push(
                 &mut edges,
                 graph_id,
-                self.derived
-                    .outgoing(self.symbol_forward[graph_id as usize]),
+                self.derived.outgoing(self.symbol_forward[old_id]),
             );
         }
         let file_node = self.symbol_count as u32 + file;
@@ -556,7 +779,7 @@ impl resolve::CleanResolution for OldImage<'_> {
             &mut edges,
             file_node,
             self.derived
-                .outgoing(self.symbol_count as u32 + self.file_forward[file as usize]),
+                .outgoing(self.old_symbol_count as u32 + self.file_forward[file as usize]),
         );
         edges
     }

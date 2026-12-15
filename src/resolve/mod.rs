@@ -190,6 +190,7 @@ pub fn build(files: &[FileRecord], mut facts: Vec<Option<Box<Facts>>>) -> Graph 
         },
         modules,
         None,
+        false,
     );
     finish(graph, &mut facts)
 }
@@ -203,6 +204,7 @@ pub fn build_with_clean(
     mut facts: Vec<Option<Box<Facts>>>,
     dirty: &BTreeSet<u32>,
     clean: &dyn CleanResolution,
+    expand_closure: bool,
 ) -> Graph {
     let (refs, modules) = input_parts(files, &mut facts);
     let surfaces: Vec<Option<Surface<'_>>> = facts
@@ -218,6 +220,7 @@ pub fn build_with_clean(
         },
         modules,
         Some((dirty, clean)),
+        expand_closure,
     );
     finish(graph, &mut facts)
 }
@@ -302,6 +305,7 @@ fn resolve(
     input: &Input,
     modules: modules::ModuleMap,
     clean: Option<(&BTreeSet<u32>, &dyn CleanResolution)>,
+    expand_closure: bool,
 ) -> Graph {
     let mut index = Index::new(input, modules);
     crate::infra::alloc_stats::stage("resolve-index");
@@ -326,12 +330,39 @@ fn resolve(
     }
     index.link_implementations();
     crate::infra::alloc_stats::stage("resolve-link");
+    // Tier-2 closure (TASK 217): one expansion level over the seed set — module
+    // mates and importers of seed files also re-resolve, because module tables and
+    // cross-module lookups for unchanged names can route through a seed file.
+    let effective_dirty: BTreeSet<u32> = match clean {
+        Some((seed, _)) if expand_closure => {
+            let mut set = seed.clone();
+            let seed_modules: BTreeSet<u32> =
+                seed.iter().map(|&file| index.module_of(file)).collect();
+            for &file in seed.iter() {
+                for &mate in index.modules.files_of(index.module_of(file)) {
+                    set.insert(mate);
+                }
+            }
+            for (file, env) in index.file_imports.iter().enumerate() {
+                if env
+                    .modules
+                    .iter()
+                    .any(|module| seed_modules.contains(module))
+                {
+                    set.insert(file as u32);
+                }
+            }
+            set
+        }
+        Some((seed, _)) => seed.clone(),
+        None => BTreeSet::new(),
+    };
     let resolved: Vec<Resolved> = (0..input.files.len())
         .into_par_iter()
         .map(|file| {
             let file = file as u32;
             match clean {
-                Some((dirty, source)) if !dirty.contains(&file) => {
+                Some((_, source)) if !effective_dirty.contains(&file) => {
                     clean_resolved(file, &index.file_imports[file as usize], source)
                 }
                 _ => index.resolve_file(file, &index.file_imports[file as usize]),

@@ -188,7 +188,11 @@ mod section {
     pub const SURFACE_HASHES: usize = 22;
     /// (permuted file, name string id) pairs, before the global sort and dedup.
     pub const AMBIGUOUS_BY_FILE: usize = 23;
-    pub const COUNT: usize = 24;
+    /// Sorted name-mention hash58 keys (TASK 217 tier-2 closure index).
+    pub const NAME_HASHES: usize = 24;
+    /// Records-order file index per `NAME_HASHES` entry.
+    pub const NAME_FILES: usize = 25;
+    pub const COUNT: usize = 26;
     /// Per-segment sections of the image format, after the global slots. The global
     /// SYMBOLS/FORWARD/REVERSE slots stay empty in an image.
     pub const SEG_KINDS: usize = 7;
@@ -619,7 +623,12 @@ fn permute(mut graph: Graph) -> (Graph, SegmentRanges, Vec<u32>) {
 
 /// Serializes the graph into an image container: global sections plus per-segment
 /// symbol and adjacency sections, handed to `sink`.
-pub fn build_image<R>(graph: Graph, surface_hashes: &[u64], sink: impl FnOnce(&[&[u8]]) -> R) -> R {
+pub fn build_image<R>(
+    graph: Graph,
+    surface_hashes: &[u64],
+    name_mentions: &[(u64, u32)],
+    sink: impl FnOnce(&[&[u8]]) -> R,
+) -> R {
     let symbol_count = graph.symbols.len();
     let file_count = graph.files.len();
     let (graph, ranges, new_file) = permute(graph);
@@ -651,6 +660,10 @@ pub fn build_image<R>(graph: Graph, surface_hashes: &[u64], sink: impl FnOnce(&[
     sections[section::AMBIGUOUS] = bytemuck::cast_slice(&built.ambiguous);
     sections[section::SURFACE_HASHES] = bytemuck::cast_slice(&hashes);
     sections[section::AMBIGUOUS_BY_FILE] = bytemuck::cast_slice(&built.ambiguous_by_file);
+    let mention_hashes: Vec<u64> = name_mentions.iter().map(|&(hash, _)| hash).collect();
+    let mention_files: Vec<u32> = name_mentions.iter().map(|&(_, file)| file).collect();
+    sections[section::NAME_HASHES] = bytemuck::cast_slice(&mention_hashes);
+    sections[section::NAME_FILES] = bytemuck::cast_slice(&mention_files);
     sections[section::INTERFACE_GROUPS] = bytemuck::cast_slice(&built.interface_groups);
     // Rebased per-segment offset arrays and concatenated incoming records, built before
     // any section borrows them.
@@ -1285,6 +1298,16 @@ impl Derived {
         self.slice(section::AMBIGUOUS_BY_FILE)
     }
 
+    /// Sorted name-mention hash58 keys (TASK 217 tier-2 closure index).
+    pub fn name_hashes(&self) -> &[u64] {
+        self.slice(section::NAME_HASHES)
+    }
+
+    /// Records-order file index per [`Derived::name_hashes`] entry.
+    pub fn name_files(&self) -> &[u32] {
+        self.slice(section::NAME_FILES)
+    }
+
     /// Block-verifies every section a tier-1 reconstruction reads for `segments`
     /// (plus the global file/site/stale/name tables); any mismatch sends the
     /// refresh down the full path instead of trusting degraded accessor results.
@@ -1295,6 +1318,8 @@ impl Derived {
             section::AMBIGUOUS_BY_FILE,
             section::SITES,
             section::STALE,
+            section::NAME_HASHES,
+            section::NAME_FILES,
         ];
         for &segment in segments {
             sections.extend([
@@ -1871,7 +1896,7 @@ mod tests {
         };
         let root = crate::infra::testdir::TestDir::new("derived-image-roundtrip")?;
         let path = root.path().join("derived");
-        let bytes = build_image(graph, &[], |sections| {
+        let bytes = build_image(graph, &[], &[], |sections| {
             crate::infra::store::container::build(Kind::Image, sections)
         });
         fs::write(&path, &bytes)?;
