@@ -203,11 +203,11 @@ fn header(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) {
             if !writer.is_json() && !doc.is_empty() {
                 writer.line(&format!("// {doc}"), &[]);
             }
-            let symbols = index.derived.symbols();
             let top: Vec<u32> = (file.first_symbol..file.first_symbol + file.symbol_count)
                 .filter(|&s| {
-                    symbols[s as usize].parent == u32::MAX
-                        && filter.symbol(index, &symbols[s as usize])
+                    index.derived.symbol_at(s as usize).is_some_and(|symbol| {
+                        symbol.parent == u32::MAX && filter.symbol(index, symbol)
+                    })
                 })
                 .collect();
             for (shown, symbol) in top.iter().enumerate() {

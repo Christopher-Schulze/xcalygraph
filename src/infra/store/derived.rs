@@ -1030,17 +1030,6 @@ fn search_index(graph: &Graph, used_by: &[String]) -> SearchIndex {
 }
 
 /// Read-only view of a mapped `derived` file.
-/// Materialized legacy-shaped views of an image container, built on first
-/// whole-graph access instead of at open.
-#[derive(Default)]
-struct Shim {
-    symbols: Vec<SymbolRecord>,
-    forward_offsets: Vec<u32>,
-    forward: Vec<EdgeRecord>,
-    reverse_offsets: Vec<u32>,
-    reverse: Vec<EdgeRecord>,
-}
-
 /// Contiguous symbol and file ranges of one segment in the global numbering.
 struct SegRange {
     symbols: std::ops::Range<usize>,
@@ -1049,7 +1038,6 @@ struct SegRange {
 
 pub struct Derived {
     container: Container,
-    shim: std::sync::OnceLock<Box<Shim>>,
     ranges: Vec<SegRange>,
     symbol_total: usize,
 }
@@ -1059,7 +1047,6 @@ impl Derived {
         let image = container.kind() == Kind::Image;
         let mut derived = Self {
             container,
-            shim: std::sync::OnceLock::new(),
             ranges: Vec::new(),
             symbol_total: 0,
         };
@@ -1177,11 +1164,6 @@ impl Derived {
         Some(ranges)
     }
 
-    fn shim(&self) -> &Shim {
-        self.shim
-            .get_or_init(|| Box::new(self.build_shim().unwrap_or_default()))
-    }
-
     fn segment_of(&self, node: usize, symbols: bool) -> usize {
         let key = |range: &SegRange| {
             if symbols {
@@ -1191,135 +1173,6 @@ impl Derived {
             }
         };
         self.ranges.partition_point(|range| key(range) <= node)
-    }
-
-    /// Concatenates the per-segment sections into legacy-shaped adjacency and symbol views.
-    fn build_shim(&self) -> Option<Shim> {
-        let file_total = self.slice::<FileRecord>(section::FILES).len();
-        let mut symbols: Vec<SymbolRecord> = Vec::new();
-        let mut symbol_counts: Vec<usize> = Vec::with_capacity(STABLE_SEGMENTS);
-        let mut file_counts: Vec<usize> = Vec::with_capacity(STABLE_SEGMENTS);
-        for segment in 0..STABLE_SEGMENTS {
-            let part = self.seg_cast::<SymbolRecord>(segment, section::SEG_SYMBOLS)?;
-            symbol_counts.push(part.len());
-            symbols.extend_from_slice(part);
-            let file_offsets = self.seg_cast::<u32>(segment, section::SEG_OUT_FILE_OFFSETS)?;
-            file_counts.push(file_offsets.len().checked_sub(1)?);
-        }
-        let symbol_total = symbols.len();
-        let nodes = symbol_total + file_total;
-        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(STABLE_SEGMENTS);
-        let mut symbol_start = 0usize;
-        let mut file_start = 0usize;
-        for segment in 0..STABLE_SEGMENTS {
-            ranges.push((
-                symbol_start,
-                symbol_start + symbol_counts[segment],
-                file_start,
-                file_start + file_counts[segment],
-            ));
-            symbol_start += symbol_counts[segment];
-            file_start += file_counts[segment];
-        }
-        if file_start != file_total {
-            return None;
-        }
-        let mut forward_offsets = vec![0u32; nodes + 1];
-        let mut forward: Vec<EdgeRecord> = Vec::new();
-        for pass in 0..2 {
-            for (segment, &(sym_start, sym_end, file_start, file_end)) in ranges.iter().enumerate()
-            {
-                let (start, end, records_kind, offsets_kind) = if pass == 0 {
-                    (
-                        sym_start,
-                        sym_end,
-                        section::SEG_OUT_SYMBOLS,
-                        section::SEG_OUT_SYMBOL_OFFSETS,
-                    )
-                } else {
-                    (
-                        symbol_total + file_start,
-                        symbol_total + file_end,
-                        section::SEG_OUT_FILES,
-                        section::SEG_OUT_FILE_OFFSETS,
-                    )
-                };
-                let offsets = self.seg_cast::<u32>(segment, offsets_kind)?;
-                if offsets.len() != end - start + 1 {
-                    return None;
-                }
-                let records = self.seg_cast::<EdgeRecord>(segment, records_kind)?;
-                if records.len() != *offsets.last()? as usize {
-                    return None;
-                }
-                let base = forward_offsets[start];
-                for (index, &value) in offsets.iter().enumerate() {
-                    forward_offsets[start + index] = base + value;
-                }
-                forward.extend_from_slice(records);
-            }
-        }
-        let mut counts = vec![0u32; nodes];
-        let mut reverse_total = 0u32;
-        for (segment, &(sym_start, sym_end, file_start, file_end)) in ranges.iter().enumerate() {
-            let offsets = self.seg_cast::<u32>(segment, section::SEG_INCOMING_OFFSETS)?;
-            if offsets.len() != sym_end - sym_start + file_end - file_start + 1 {
-                return None;
-            }
-            let records = self.seg_cast::<EdgeRecord>(segment, section::SEG_INCOMING)?;
-            if records.len() != *offsets.last()? as usize {
-                return None;
-            }
-            let &last = offsets.last()?;
-            reverse_total += last;
-            for (index, pair) in offsets.windows(2).enumerate() {
-                let node = if index < sym_end - sym_start {
-                    sym_start + index
-                } else {
-                    symbol_total + file_start + index - (sym_end - sym_start)
-                };
-                counts[node] = pair[1] - pair[0];
-            }
-        }
-        let mut reverse_offsets = vec![0u32; nodes + 1];
-        for index in 0..nodes {
-            reverse_offsets[index + 1] = reverse_offsets[index] + counts[index];
-        }
-        if reverse_offsets[nodes] != reverse_total {
-            return None;
-        }
-        let mut reverse = vec![EdgeRecord::zeroed(); reverse_total as usize];
-        let mut cursor: Vec<u32> = reverse_offsets[..nodes].to_vec();
-        for (segment, &(sym_start, sym_end, file_start, file_end)) in ranges.iter().enumerate() {
-            let offsets = self.seg_cast::<u32>(segment, section::SEG_INCOMING_OFFSETS)?;
-            let records = self.seg_cast::<EdgeRecord>(segment, section::SEG_INCOMING)?;
-            let parts = [
-                (sym_start, sym_end),
-                (symbol_total + file_start, symbol_total + file_end),
-            ];
-            for &(start, end) in &parts {
-                for (index, node) in (start..end).enumerate() {
-                    let local = if node < symbol_total {
-                        index
-                    } else {
-                        sym_end - sym_start + index
-                    };
-                    let from = offsets[local] as usize;
-                    let to = offsets[local + 1] as usize;
-                    let slot = &mut cursor[node];
-                    reverse[*slot as usize..*slot as usize + to - from]
-                        .copy_from_slice(&records[from..to]);
-                    *slot += (to - from) as u32;
-                }
-            }
-        }
-        Some(Shim {
-            symbols,
-            forward_offsets,
-            forward,
-            reverse_offsets,
-            reverse,
-        })
     }
 
     pub fn string(&self, id: u32) -> &str {
@@ -1338,12 +1191,19 @@ impl Derived {
         self.slice(section::FILES)
     }
 
-    pub fn symbols(&self) -> &[SymbolRecord] {
-        if self.is_image() {
-            &self.shim().symbols
+    /// All symbols in dense order, chained from the segment sections without copying.
+    pub fn symbols_iter(&self) -> impl Iterator<Item = &SymbolRecord> + '_ {
+        let parts: Vec<&[SymbolRecord]> = if self.is_image() {
+            (0..STABLE_SEGMENTS)
+                .map(|segment| {
+                    self.seg_cast::<SymbolRecord>(segment, section::SEG_SYMBOLS)
+                        .unwrap_or_default()
+                })
+                .collect()
         } else {
-            self.slice(section::SYMBOLS)
-        }
+            vec![self.slice(section::SYMBOLS)]
+        };
+        parts.into_iter().flatten()
     }
 
     /// One symbol by global dense index, read from its segment without materializing.
@@ -1369,31 +1229,19 @@ impl Derived {
     }
 
     fn forward_offsets(&self) -> &[u32] {
-        match self.shim.get() {
-            Some(shim) => &shim.forward_offsets,
-            None => self.slice(section::FORWARD_OFFSETS),
-        }
+        self.slice(section::FORWARD_OFFSETS)
     }
 
     fn reverse_offsets(&self) -> &[u32] {
-        match self.shim.get() {
-            Some(shim) => &shim.reverse_offsets,
-            None => self.slice(section::REVERSE_OFFSETS),
-        }
+        self.slice(section::REVERSE_OFFSETS)
     }
 
     fn forward_records(&self) -> &[EdgeRecord] {
-        match self.shim.get() {
-            Some(shim) => &shim.forward,
-            None => self.slice(section::FORWARD),
-        }
+        self.slice(section::FORWARD)
     }
 
     fn reverse_records(&self) -> &[EdgeRecord] {
-        match self.shim.get() {
-            Some(shim) => &shim.reverse,
-            None => self.slice(section::REVERSE),
-        }
+        self.slice(section::REVERSE)
     }
 
     /// Outgoing edges of a node (`node` field = target).
@@ -1872,7 +1720,7 @@ mod tests {
             segments.windows(2).all(|pair| pair[0] <= pair[1]),
             "files not segment-major: {segments:?}"
         );
-        let symbols = derived.symbols();
+        let symbols: Vec<&SymbolRecord> = derived.symbols_iter().collect();
         assert_eq!(symbols.len(), 4);
         for (index, symbol) in symbols.iter().enumerate() {
             let owner = &files[symbol.file as usize];

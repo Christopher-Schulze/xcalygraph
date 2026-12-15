@@ -399,8 +399,7 @@ fn bundles<'a>(index: &'a Index, filter: &Filter, query: &'a str, hits: &[Hit]) 
                 }
                 index
                     .derived
-                    .symbols()
-                    .iter()
+                    .symbols_iter()
                     .enumerate()
                     .filter(|(_, symbol)| {
                         symbol.kind() == crate::domain::facts::SymKind::Heading

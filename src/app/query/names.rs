@@ -40,14 +40,16 @@ fn lookup_unfiltered(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
         return in_file(index, filter, path, symbol);
     }
     let normalized = name.replace("::", ".");
-    let symbols = index.derived.symbols();
     let matches = |predicate: &dyn Fn(&str, &str) -> bool| -> Vec<u32> {
-        (0..symbols.len() as u32)
-            .filter(|&node| {
-                let symbol = &symbols[node as usize];
+        index
+            .derived
+            .symbols_iter()
+            .enumerate()
+            .filter(|(_, symbol)| {
                 let qualified = index.qualified(symbol).replace("::", ".");
                 predicate(index.string(symbol.name), &qualified) && filter.symbol(index, symbol)
             })
+            .map(|(node, _)| node as u32)
             .collect()
     };
     let qualified = normalized.contains('.');
@@ -95,12 +97,16 @@ fn at_line(index: &Index, path: &str, line: u32) -> Vec<u32> {
     let first = record.first_symbol;
     let innermost = (first..first + record.symbol_count)
         .filter(|&node| {
-            let symbol = &index.derived.symbols()[node as usize];
-            symbol.line <= line && line <= symbol.end_line
+            index
+                .derived
+                .symbol_at(node as usize)
+                .is_some_and(|symbol| symbol.line <= line && line <= symbol.end_line)
         })
         .min_by_key(|&node| {
-            let symbol = &index.derived.symbols()[node as usize];
-            symbol.end_line - symbol.line
+            index
+                .derived
+                .symbol_at(node as usize)
+                .map_or(u32::MAX, |symbol| symbol.end_line - symbol.line)
         });
     vec![innermost.unwrap_or(index.symbol_count() + file)]
 }
@@ -113,11 +119,15 @@ fn in_file(index: &Index, filter: &Filter, path: &str, name: &str) -> Vec<u32> {
     let normalized = name.replace("::", ".");
     (record.first_symbol..record.first_symbol + record.symbol_count)
         .filter(|&node| {
-            let symbol = &index.derived.symbols()[node as usize];
-            let qualified = index.qualified(symbol).replace("::", ".");
-            (index.string(symbol.name) == normalized
-                || has_qualified_suffix(&qualified, &normalized))
-                && filter.symbol(index, symbol)
+            index
+                .derived
+                .symbol_at(node as usize)
+                .is_some_and(|symbol| {
+                    let qualified = index.qualified(symbol).replace("::", ".");
+                    (index.string(symbol.name) == normalized
+                        || has_qualified_suffix(&qualified, &normalized))
+                        && filter.symbol(index, symbol)
+                })
         })
         .collect()
 }

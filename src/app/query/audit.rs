@@ -223,8 +223,9 @@ fn implicit(name: &str) -> bool {
 /// a named type: overrides (`@Override`, `override`), constructors, and methods of enum constant
 /// or anonymous class bodies.
 fn called_implicitly(index: &Index, node: u32) -> bool {
-    let symbols = index.derived.symbols();
-    let symbol = &symbols[node as usize];
+    let Some(symbol) = index.derived.symbol_at(node as usize) else {
+        return false;
+    };
     if symbol.kind() != SymKind::Method {
         return false;
     }
@@ -237,7 +238,9 @@ fn called_implicitly(index: &Index, node: u32) -> bool {
     if symbol.parent == u32::MAX {
         return false;
     }
-    let parent = &symbols[symbol.parent as usize];
+    let Some(parent) = index.derived.symbol_at(symbol.parent as usize) else {
+        return false;
+    };
     !parent.kind().is_type() || parent.name == symbol.name
 }
 
@@ -319,7 +322,7 @@ fn symbol_fact(index: &Index, node: u32, section: &'static str) -> AuditFact {
 /// Owning type of each member symbol (methods declared outside their type included).
 fn member_owners(index: &Index) -> HashMap<u32, u32> {
     let mut owners = HashMap::new();
-    for (owner, symbol) in index.derived.symbols().iter().enumerate() {
+    for (owner, symbol) in index.derived.symbols_iter().enumerate() {
         if symbol.kind().is_type() {
             for member in index.derived.members(owner as u32) {
                 owners.insert(member, owner as u32);
@@ -336,11 +339,10 @@ fn unreferenced(
     filter: &Filter,
     owners: &HashMap<u32, u32>,
 ) -> (Vec<u32>, Vec<u32>) {
-    let symbols = index.derived.symbols();
     let mut dead = Vec::new();
     let mut unused = Vec::new();
     let mut seen_interfaces = HashSet::new();
-    for (id, symbol) in symbols.iter().enumerate() {
+    for (id, symbol) in index.derived.symbols_iter().enumerate() {
         let node = id as u32;
         let kind = symbol.kind();
         // Declarations (C prototypes, in-class C++ declarations) hand their uses to the definition.
@@ -434,7 +436,10 @@ fn unreferenced(
 /// Whether a member of the type is an entrypoint or test (`Program` with `static Main`).
 fn has_entry_member(index: &Index, owner: u32) -> bool {
     index.derived.members(owner).any(|member| {
-        index.derived.symbols()[member as usize].flags & (FLAG_ENTRY | FLAG_TEST) != 0
+        index
+            .derived
+            .symbol_at(member as usize)
+            .is_some_and(|symbol| symbol.flags & (FLAG_ENTRY | FLAG_TEST) != 0)
     })
 }
 
@@ -452,11 +457,15 @@ fn members_used_outside(index: &Index, owner: u32) -> bool {
 
 /// Methods declared by an interface or trait are contracts, not code that can be dead.
 fn declared_by_abstract_type(index: &Index, node: u32) -> bool {
-    let parent = index.derived.symbols()[node as usize].parent;
+    let Some(symbol) = index.derived.symbol_at(node as usize) else {
+        return false;
+    };
+    let parent = symbol.parent;
     parent != u32::MAX
-        && index.derived.symbols()[parent as usize]
-            .kind()
-            .is_abstract()
+        && index
+            .derived
+            .symbol_at(parent as usize)
+            .is_some_and(|symbol| symbol.kind().is_abstract())
 }
 
 /// Languages whose `exported` marks a deliberate public API (unused exports make sense).
@@ -480,17 +489,22 @@ fn implements_supertype(index: &Index, node: u32, owners: &HashMap<u32, u32>) ->
     let Some(&owner) = owners.get(&node) else {
         return false;
     };
-    let name = index.string(index.derived.symbols()[node as usize].name);
+    let name = index
+        .derived
+        .symbol_at(node as usize)
+        .map_or("", |symbol| index.string(symbol.name));
     index
         .derived
         .outgoing(owner)
         .iter()
         .filter(|edge| matches!(edge.kind(), EdgeKind::Implements | EdgeKind::Inherits))
         .any(|edge| {
-            index
-                .derived
-                .members(edge.node)
-                .any(|member| index.string(index.derived.symbols()[member as usize].name) == name)
+            index.derived.members(edge.node).any(|member| {
+                index
+                    .derived
+                    .symbol_at(member as usize)
+                    .is_some_and(|symbol| index.string(symbol.name) == name)
+            })
         })
 }
 
@@ -739,9 +753,9 @@ fn coupling(index: &Index, filter: &Filter, history: &History) -> Vec<AuditFact>
 
 /// Churn x (1 + highest symbol rank in the file, normalized), top 10.
 fn hotspots(index: &Index, filter: &Filter, history: &History) -> Vec<AuditFact> {
-    let symbols = index.derived.symbols();
-    let max_rank = symbols
-        .iter()
+    let max_rank = index
+        .derived
+        .symbols_iter()
         .map(|symbol| symbol.rank)
         .fold(0.0f32, f32::max)
         .max(f32::EPSILON);
@@ -754,7 +768,13 @@ fn hotspots(index: &Index, filter: &Filter, history: &History) -> Vec<AuditFact>
             let path = index.string(file.path);
             let churn = *history.churn.get(path)?;
             let rank = (file.first_symbol..file.first_symbol + file.symbol_count)
-                .map(|symbol| symbols[symbol as usize].rank / max_rank)
+                .map(|symbol| {
+                    index
+                        .derived
+                        .symbol_at(symbol as usize)
+                        .map_or(0.0, |symbol| symbol.rank)
+                        / max_rank
+                })
                 .fold(0.0f32, f32::max);
             let fact = AuditFact::Hotspot {
                 path: path.to_owned(),

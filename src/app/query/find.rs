@@ -121,8 +121,7 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
     let qualified_query =
         (query.contains('.') || query.contains("::")).then(|| query.trim().replace("::", "."));
     let max_log_rank = derived
-        .symbols()
-        .iter()
+        .symbols_iter()
         .map(|symbol| (1.0 + symbol.rank * node_count).ln())
         .fold(0.0f32, f32::max)
         .max(f32::EPSILON);
@@ -161,8 +160,10 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
                         *slot = found.tf(field);
                     }
                 }
-                if node < symbol_count {
-                    let file = derived.symbols()[node as usize].file;
+                if node < symbol_count
+                    && let Some(symbol) = derived.symbol_at(node as usize)
+                {
+                    let file = symbol.file;
                     // Symbols inherit path evidence; adjacent candidates often share a file.
                     if cached_files[alternative] != Some(file) {
                         let file_node = symbol_count + file;

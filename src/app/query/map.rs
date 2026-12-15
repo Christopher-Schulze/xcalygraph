@@ -527,8 +527,7 @@ fn root_line(index: &Index, filter: &Filter, root_name: &str) -> MapFact {
     ordered.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     let symbols = index
         .derived
-        .symbols()
-        .iter()
+        .symbols_iter()
         .filter(|symbol| filter.symbol(index, symbol))
         .count();
     let languages: Vec<String> = ordered
@@ -572,7 +571,9 @@ fn modules(index: &Index, filter: &Filter) -> Vec<MapFact> {
         });
         entry.files += 1;
         for symbol_id in file.first_symbol..file.first_symbol + file.symbol_count {
-            let symbol = &index.derived.symbols()[symbol_id as usize];
+            let Some(symbol) = index.derived.symbol_at(symbol_id as usize) else {
+                continue;
+            };
             if !filter.symbol(index, symbol) || symbol.flags & (FLAG_TEST | FLAG_GENERATED) != 0 {
                 continue;
             }
@@ -603,7 +604,12 @@ fn modules(index: &Index, filter: &Filter) -> Vec<MapFact> {
                 .top
                 .iter()
                 .take(3)
-                .map(|&(_, symbol)| index.string(index.derived.symbols()[symbol as usize].name))
+                .map(|&(_, symbol)| {
+                    index
+                        .derived
+                        .symbol_at(symbol as usize)
+                        .map_or("", |symbol| index.string(symbol.name))
+                })
                 .collect();
             MapFact::Module {
                 name,
@@ -636,7 +642,7 @@ fn symbol_line(index: &Index, node: u32, rel: &'static str) -> SymbolFact {
 
 fn entrypoints(index: &Index, filter: &Filter) -> Vec<MapFact> {
     let mut lines: Vec<MapFact> = Vec::new();
-    for (id, symbol) in index.derived.symbols().iter().enumerate() {
+    for (id, symbol) in index.derived.symbols_iter().enumerate() {
         let task = matches!(symbol.kind(), SymKind::Task | SymKind::Svc);
         let rust_test = index.file_of(id as u32).file_type() == Some(FileType::Rust)
             && symbol.flags & FLAG_TEST != 0;
@@ -644,13 +650,15 @@ fn entrypoints(index: &Index, filter: &Filter) -> Vec<MapFact> {
             lines.push(MapFact::Symbol(symbol_line(index, id as u32, "entry")));
         }
     }
-    let symbols = index.derived.symbols();
     for (id, file) in index.derived.files().iter().enumerate() {
         // A file is the entry when none of its symbols is (a manifest `bin` with helpers).
         let first = file.first_symbol as usize;
-        let entry_symbol = symbols
-            .get(first..first + file.symbol_count as usize)
-            .is_some_and(|own| own.iter().any(|symbol| symbol.flags & FLAG_ENTRY != 0));
+        let entry_symbol = (first..first + file.symbol_count as usize).any(|id| {
+            index
+                .derived
+                .symbol_at(id)
+                .is_some_and(|symbol| symbol.flags & FLAG_ENTRY != 0)
+        });
         if file.entry != 0 && !entry_symbol && filter.file(index, file) {
             lines.push(MapFact::Symbol(symbol_line(
                 index,
@@ -666,7 +674,7 @@ fn entrypoints(index: &Index, filter: &Filter) -> Vec<MapFact> {
 /// `<name> <path>:<line> > <target>, ...`; tasks running most first.
 fn tasks(index: &Index, filter: &Filter) -> Vec<MapFact> {
     let mut found: Vec<(usize, String, MapFact)> = Vec::new();
-    for (id, symbol) in index.derived.symbols().iter().enumerate() {
+    for (id, symbol) in index.derived.symbols_iter().enumerate() {
         if !matches!(symbol.kind(), SymKind::Task | SymKind::Svc) || !filter.symbol(index, symbol) {
             continue;
         }
@@ -693,15 +701,19 @@ fn tasks(index: &Index, filter: &Filter) -> Vec<MapFact> {
 /// `<name> [METHOD /path] <path>:<line> < <handler>, ...`; implemented operations first.
 fn api(index: &Index, filter: &Filter) -> Vec<MapFact> {
     use crate::domain::filetype::FileType;
-    let symbols = index.derived.symbols();
     let mut found: Vec<(bool, String, MapFact)> = Vec::new();
-    for (id, symbol) in symbols.iter().enumerate() {
+    for (id, symbol) in index.derived.symbols_iter().enumerate() {
         let file_type = index.file_of(id as u32).file_type();
         let root_field = symbol.parent != u32::MAX
-            && matches!(
-                index.string(symbols[symbol.parent as usize].name),
-                "Query" | "Mutation" | "Subscription"
-            );
+            && index
+                .derived
+                .symbol_at(symbol.parent as usize)
+                .is_some_and(|parent| {
+                    matches!(
+                        index.string(parent.name),
+                        "Query" | "Mutation" | "Subscription"
+                    )
+                });
         let contract = symbol.kind() == SymKind::Op
             || (symbol.kind() == SymKind::Method && file_type == Some(FileType::Proto))
             || (symbol.kind() == SymKind::Method
@@ -737,8 +749,7 @@ fn api(index: &Index, filter: &Filter) -> Vec<MapFact> {
 fn hubs(index: &Index, filter: &Filter) -> Vec<MapFact> {
     let mut ranked: Vec<(f32, u32)> = index
         .derived
-        .symbols()
-        .iter()
+        .symbols_iter()
         .enumerate()
         .filter(|(_, symbol)| {
             filter.symbol(index, symbol) && symbol.flags & (FLAG_TEST | FLAG_GENERATED) == 0

@@ -367,7 +367,11 @@ pub fn render_diff(
         }
         let current_node =
             index.derived.files()[current.file as usize].first_symbol + new_symbol as u32;
-        if !filter.symbol(index, &index.derived.symbols()[current_node as usize]) {
+        if !index
+            .derived
+            .symbol_at(current_node as usize)
+            .is_some_and(|symbol| filter.symbol(index, symbol))
+        {
             if !filter.exact {
                 removed.push(RevisionLocation {
                     name: old.key.parts.join("."),
@@ -544,24 +548,29 @@ fn innermost_hits(
     symbols: &[u32],
     ranges: &[(u32, u32)],
 ) -> Vec<u32> {
-    let all = index.derived.symbols();
     let hit: Vec<u32> = symbols
         .iter()
         .copied()
         .filter(|&s| {
-            let symbol = &all[s as usize];
-            filter.symbol(index, symbol)
-                && symbol.kind() != SymKind::Mod
-                && ranges
-                    .iter()
-                    .any(|&(start, end)| symbol.line <= end && start <= symbol.end_line)
+            index.derived.symbol_at(s as usize).is_some_and(|symbol| {
+                filter.symbol(index, symbol)
+                    && symbol.kind() != SymKind::Mod
+                    && ranges
+                        .iter()
+                        .any(|&(start, end)| symbol.line <= end && start <= symbol.end_line)
+            })
         })
         .collect();
     hit.iter()
         .copied()
         .filter(|&s| {
-            !hit.iter()
-                .any(|&other| other != s && all[other as usize].parent == s)
+            !hit.iter().any(|&other| {
+                other != s
+                    && index
+                        .derived
+                        .symbol_at(other as usize)
+                        .is_some_and(|symbol| symbol.parent == s)
+            })
         })
         .collect()
 }
@@ -884,8 +893,7 @@ fn collect_changes(
                 for (offset, symbol) in facts.symbols.iter().enumerate() {
                     let derived = index
                         .derived
-                        .symbols()
-                        .get(record.first_symbol as usize + offset)
+                        .symbol_at(record.first_symbol as usize + offset)
                         .ok_or_else(|| {
                             AppError::Invalid(format!(
                                 "index facts disagree for '{}'; run 'xcalygraph index'",
@@ -1329,7 +1337,12 @@ fn changed_targets(index: &Index, filter: &Filter, changes: &[Change]) -> Vec<Ta
             let seeds: Vec<u32> = symbols
                 .iter()
                 .copied()
-                .filter(|&node| filter.symbol(index, &index.derived.symbols()[node as usize]))
+                .filter(|&node| {
+                    index
+                        .derived
+                        .symbol_at(node as usize)
+                        .is_some_and(|symbol| filter.symbol(index, symbol))
+                })
                 .collect();
             targets.push(Target {
                 node: file_node,
@@ -1834,14 +1847,13 @@ fn python_selector(index: &Index, node: u32) -> Option<String> {
     let Node::Symbol(symbol) = index.node(node) else {
         return None;
     };
-    let symbols = index.derived.symbols();
     let mut classes = Vec::new();
     let mut parent = symbol.parent;
-    for _ in 0..symbols.len() {
+    for _ in 0..index.derived.symbol_count() {
         if parent == u32::MAX {
             break;
         }
-        let ancestor = symbols.get(parent as usize)?;
+        let ancestor = index.derived.symbol_at(parent as usize)?;
         match ancestor.kind() {
             SymKind::Class => {
                 let name = index.string(ancestor.name);
@@ -1981,7 +1993,10 @@ pub(super) fn run_lines(index: &Index, tests: &BTreeMap<u32, bool>) -> Vec<(Stri
             Some(FileType::Java | FileType::Kotlin | FileType::Scala | FileType::Groovy)
                 if symbol.parent != u32::MAX =>
             {
-                let class = index.qualified(&index.derived.symbols()[symbol.parent as usize]);
+                let Some(parent_symbol) = index.derived.symbol_at(symbol.parent as usize) else {
+                    continue;
+                };
+                let class = index.qualified(parent_symbol);
                 let dir = parent(path);
                 let build = ["build.gradle", "build.gradle.kts"]
                     .iter()
@@ -1995,9 +2010,10 @@ pub(super) fn run_lines(index: &Index, tests: &BTreeMap<u32, bool>) -> Vec<(Stri
                 }
             }
             Some(FileType::Swift) if symbol.parent != u32::MAX => {
-                let class = index
-                    .string(index.derived.symbols()[symbol.parent as usize].name)
-                    .to_owned();
+                let Some(parent_symbol) = index.derived.symbol_at(symbol.parent as usize) else {
+                    continue;
+                };
+                let class = index.string(parent_symbol.name).to_owned();
                 if let Some(package) = nearest(&paths, parent(path), "Package.swift") {
                     swift.entry(package).or_default().insert(class);
                 }
