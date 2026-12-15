@@ -401,6 +401,10 @@ fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]
             coverage: file.coverage as u8,
         })
         .collect();
+    // Progressive release: the file facts are consumed. Freeing them here, instead of at
+    // the end of build_records, keeps them out of the peak while the remaining records
+    // and the string blob grow (TASK 223).
+    drop(std::mem::take(&mut graph.files));
     let symbols: Vec<SymbolRecord> = graph
         .symbols
         .iter()
@@ -423,6 +427,7 @@ fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]
             }
         })
         .collect();
+    drop(std::mem::take(&mut graph.symbols));
     let modules: Vec<ModuleRecord> = graph
         .modules
         .iter()
@@ -434,6 +439,7 @@ fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]
             cycle: module.cycle,
         })
         .collect();
+    drop(std::mem::take(&mut graph.modules));
     let module_edges: Vec<ModuleEdgeRecord> = graph
         .module_edges
         .iter()
@@ -452,6 +458,7 @@ fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]
             uses: external.uses,
         })
         .collect();
+    drop(std::mem::take(&mut graph.externals));
     let envs: Vec<EnvRecord> = graph
         .envs
         .iter()
@@ -475,6 +482,7 @@ fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]
                 .join(",")),
         })
         .collect();
+    drop(std::mem::take(&mut graph.fields));
     let tokens: Vec<TokenRecord> = index
         .tokens
         .iter()
@@ -523,10 +531,6 @@ fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]
     let strings_blob = std::mem::take(&mut strings.blob);
     let strings_offsets = std::mem::take(&mut strings.offsets);
     drop(strings.ids);
-    rayon::join(
-        || drop(std::mem::take(&mut graph.symbols)),
-        || drop(std::mem::take(&mut graph.files)),
-    );
     Built {
         strings_blob,
         strings_offsets,
