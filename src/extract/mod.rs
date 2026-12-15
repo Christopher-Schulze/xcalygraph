@@ -10,6 +10,8 @@ mod contracts;
 mod documents;
 pub mod engine;
 #[cfg(feature = "lang-go")]
+mod fast;
+#[cfg(feature = "lang-go")]
 mod go_embed;
 #[cfg(test)]
 mod golden;
@@ -230,6 +232,15 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             } else {
                 post_parse
             };
+            // Fast extractors (TASK 227) skim the token stream and must produce byte-identical
+            // facts or bail; a bail runs the engine path below unchanged.
+            #[cfg(feature = "lang-go")]
+            if pack.file_type == FileType::Go
+                && let Some(parsed) =
+                    fast::go::extract(&record.path, content, capture_identities, capture_sql)
+            {
+                return parsed;
+            }
             engine::extract_with_post_parse(
                 &language,
                 query,
