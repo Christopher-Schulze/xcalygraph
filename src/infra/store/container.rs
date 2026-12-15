@@ -254,6 +254,17 @@ pub fn patch_sections(path: &Path, kind: Kind, sections: &[&[u8]]) -> io::Result
     {
         return Ok(0);
     }
+    // Rewrite whole once more than half of the file is free space (abandoned
+    // extents of appended or shrunk sections), so patching cannot grow it
+    // without bound.
+    let live = live_bytes(&existing, sections.len());
+    let file_len = existing.map.len();
+    if file_len > live.saturating_mul(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "image mostly free space",
+        ));
+    }
     let temp = unused_temp_name(path)?;
     let result = clone_file(path, &temp).and_then(|()| {
         #[cfg(unix)]
@@ -273,6 +284,18 @@ pub fn patch_sections(path: &Path, kind: Kind, sections: &[&[u8]]) -> io::Result
             Err(error)
         }
     }
+}
+
+/// Bytes a fresh layout of the existing sections plus block table would occupy.
+fn live_bytes(existing: &Container, count: usize) -> usize {
+    let mut live = HEADER_LEN + align((count + 1) * 16);
+    let mut blocks = 0usize;
+    for index in 0..count {
+        let len = existing.section(index).len();
+        live += align(len);
+        blocks += len.div_ceil(BLOCK);
+    }
+    live + align(count * 4 + blocks * 8)
 }
 
 fn patch_clone(existing: &Container, temp: &Path, sections: &[&[u8]]) -> io::Result<u64> {
@@ -659,6 +682,37 @@ mod tests {
                 assert_eq!(fresh.section(1), patched[1]);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_image_falls_back_to_a_whole_rewrite() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new("container-fragmented")?;
+        let path = dir.path().join("derived");
+        let big = vec![b'x'; 256 * 1024];
+        write(&path, &build(Kind::Image, &[&big]))?;
+        let bloated = fs::metadata(&path)?.len();
+        // Shrink the only section: patching appends the small replacement and
+        // abandons the big extent, leaving the file mostly free space.
+        let small: [&[u8]; 1] = [b"tiny"];
+        assert!(patch_sections(&path, Kind::Image, &small).is_ok());
+        let fragmented = fs::metadata(&path)?.len();
+        assert!(
+            fragmented >= bloated,
+            "patch appended instead of compacting"
+        );
+        // The next change past the half-free mark refuses to patch; the caller
+        // rewrites whole and the file shrinks back.
+        let changed: [&[u8]; 1] = [b"tiny!"];
+        assert!(patch_sections(&path, Kind::Image, &changed).is_err());
+        write_sections(&path, Kind::Image, &changed)?;
+        let compact = fs::metadata(&path)?.len();
+        assert!(
+            compact < fragmented / 2,
+            "rewrite kept {compact} of {fragmented}"
+        );
+        let fresh = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
+        assert_eq!(fresh.section(0), b"tiny!");
         Ok(())
     }
 
