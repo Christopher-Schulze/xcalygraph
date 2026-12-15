@@ -10,6 +10,12 @@ use super::error::AppError;
 use super::workspace::Workspace;
 use crate::domain::corpus::{ChangeSet, FileRecord};
 use crate::domain::facts::{Coverage, Facts};
+use crate::domain::graph::{
+    Confidence, Edge, STABLE_PATH_BITS, STABLE_SEGMENTS, STABLE_SYMBOL_BITS, SiteKind,
+    stable_segment,
+};
+use crate::domain::name::Name;
+use crate::domain::role::Role;
 use crate::extract;
 use crate::infra::alloc_stats::{self, stage};
 use crate::infra::lock::{self, WriterLock};
@@ -107,11 +113,42 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
         report.bytes_written += invalidate_meta(workspace, &meta)?;
     }
     let extracted = std::mem::take(&mut changes.facts);
+    let changed_hashes: Vec<(usize, u64)> = changes
+        .changed
+        .iter()
+        .copied()
+        .zip(&extracted)
+        .map(|(index, facts)| {
+            (
+                index,
+                facts.as_ref().map_or_else(
+                    || resolve::surface_hash(&Facts::default()),
+                    |facts| resolve::surface_hash(facts),
+                ),
+            )
+        })
+        .collect();
+    let manifest_changed = changes
+        .changed
+        .iter()
+        .copied()
+        .zip(&extracted)
+        .any(|(index, facts)| {
+            changes.records[index].role == Role::Manifest
+                || facts.as_ref().is_some_and(|facts| facts.manifest.is_some())
+        });
     let (written, known) = write_shards(workspace, &changes, extracted, rebuilt)?;
     report.bytes_written += written;
     stage("shards");
     if changes.has_content_changes() || rebuilt || !derived_valid {
-        report.bytes_written += write_derived(workspace, &changes.records, known)?;
+        let tier1 = tier1_plan(
+            workspace,
+            &changes.records,
+            &changed_hashes,
+            manifest_changed,
+            changes.deleted.is_empty(),
+        );
+        report.bytes_written += write_derived(workspace, &changes.records, known, tier1.as_ref())?;
     }
     stage("write-derived");
     report.bytes_written += store
@@ -151,7 +188,7 @@ pub fn rederive(workspace: &Workspace) -> Result<(), AppError> {
     let (records, meta) = stored_state(workspace)
         .ok_or_else(|| AppError::Invalid("index changed during recovery; retry".to_owned()))?;
     invalidate_meta(workspace, &meta)?;
-    write_derived(workspace, &records, no_known_facts())?;
+    write_derived(workspace, &records, no_known_facts(), None)?;
     workspace
         .store
         .write_meta(&meta)
@@ -178,11 +215,14 @@ fn no_known_facts() -> KnownFacts {
     (0..SHARDS).map(|_| None).collect()
 }
 
-/// Resolves the facts of every file and writes the `derived` file.
+/// Resolves the facts of every file and writes the `derived` file. With a tier-1
+/// plan only the dirty files are resolved; clean outcomes are reconstructed from
+/// the previous image (see [`tier1_plan`]).
 fn write_derived(
     workspace: &Workspace,
     records: &[FileRecord],
     known: KnownFacts,
+    tier1: Option<&Tier1>,
 ) -> Result<u64, AppError> {
     let mut needed: Vec<Vec<&FileRecord>> = (0..SHARDS).map(|_| Vec::new()).collect();
     for record in records.iter().filter(|record| record.role.is_extracted()) {
@@ -251,15 +291,291 @@ fn write_derived(
         .collect::<Result<_, _>>()?;
     drop(per_shard);
     stage("facts");
-    let graph = resolve::build(records, facts);
+    let all_hashes: Vec<u64> = match tier1 {
+        Some(plan) => plan.hashes.clone(),
+        None => facts
+            .iter()
+            .map(|facts| {
+                facts.as_ref().map_or_else(
+                    || resolve::surface_hash(&Facts::default()),
+                    |facts| resolve::surface_hash(facts),
+                )
+            })
+            .collect(),
+    };
+    let counts: Vec<usize> = facts
+        .iter()
+        .map(|facts| facts.as_ref().map_or(0, |facts| facts.symbols.len()))
+        .collect();
+    let graph = match tier1 {
+        Some(plan) => match OldImage::new(&plan.derived, records, &counts) {
+            Some(old) => resolve::build_with_clean(records, facts, &plan.dirty, &old),
+            None => resolve::build(records, facts),
+        },
+        None => resolve::build(records, facts),
+    };
     stage("resolve");
-    let written = derived::build_image(graph, |sections| {
+    let written = derived::build_image(graph, &all_hashes, |sections| {
         stage("derive");
         workspace.store.write_derived(sections)
     });
     written
         .map(|bytes| bytes + recovered_bytes)
         .map_err(AppError::index_io("write derived data"))
+}
+
+/// A tier-1 plan (TASK 217): the previous image plus the dirty file set and the
+/// per-file surface hashes in records order. Clean outcomes are reconstructed from
+/// the image; they are exact because every changed file's surface is unchanged,
+/// so no other file's resolution inputs changed.
+struct Tier1 {
+    derived: derived::Derived,
+    dirty: BTreeSet<u32>,
+    hashes: Vec<u64>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn tier1_plan(
+    workspace: &Workspace,
+    records: &[FileRecord],
+    changed_hashes: &[(usize, u64)],
+    manifest_changed: bool,
+    no_deletions: bool,
+) -> Option<Tier1> {
+    if manifest_changed || !no_deletions || changed_hashes.is_empty() {
+        return None;
+    }
+    let container = workspace
+        .store
+        .read_container("derived", Kind::Image)
+        .ok()?;
+    let derived = derived::Derived::open(container)?;
+    let hashes = derived.surface_hashes();
+    let files = derived.files();
+    if hashes.len() != records.len() || files.len() != records.len() {
+        return None;
+    }
+    let mut by_path: HashMap<&str, usize> = HashMap::with_capacity(records.len());
+    for (permuted, file) in files.iter().enumerate() {
+        by_path.insert(derived.string(file.path), permuted);
+    }
+    if by_path.len() != records.len() {
+        return None;
+    }
+    let mut hashes_records_order = vec![0u64; records.len()];
+    let mut dirty = BTreeSet::new();
+    for (index, record) in records.iter().enumerate() {
+        let &permuted = by_path.get(record.path.as_str())?;
+        let old = &files[permuted];
+        if old.role != record.role as u8
+            || old.file_type != record.file_type.map_or(0, |file_type| file_type as u8)
+        {
+            return None;
+        }
+        hashes_records_order[index] = hashes[permuted];
+    }
+    for &(index, hash) in changed_hashes {
+        if hashes_records_order[index] != hash {
+            return None;
+        }
+        dirty.insert(index as u32);
+    }
+    let segments: Vec<usize> = (0..STABLE_SEGMENTS).collect();
+    if !derived.verify_reconstruction_sections(&segments) {
+        return None;
+    }
+    Some(Tier1 {
+        derived,
+        dirty,
+        hashes: hashes_records_order,
+    })
+}
+
+/// Clean files' outcomes reconstructed from the previous image (permuted numbering)
+/// into graph numbering. Returns `None` when the image's per-file symbol counts do
+/// not match the current facts, which sends the refresh down the full path.
+struct OldImage<'a> {
+    derived: &'a derived::Derived,
+    base: Vec<u32>,
+    counts: Vec<usize>,
+    symbol_forward: Vec<u32>,
+    symbol_inverse: Vec<u32>,
+    file_forward: Vec<u32>,
+    file_inverse: Vec<u32>,
+    symbol_count: usize,
+    evidence: Vec<Vec<(u32, u32, Name, SiteKind)>>,
+    stale: Vec<Vec<(u32, u32, Name)>>,
+    ambiguous_names: Vec<Vec<Name>>,
+    ambiguous_counts: Vec<u32>,
+}
+
+impl<'a> OldImage<'a> {
+    fn new(
+        derived: &'a derived::Derived,
+        records: &[FileRecord],
+        counts: &[usize],
+    ) -> Option<Self> {
+        let files = derived.files();
+        if files.len() != records.len() || derived.symbol_count() != counts.iter().sum::<usize>() {
+            return None;
+        }
+        let path_mask: u64 = (1u64 << STABLE_PATH_BITS) - 1;
+        let mut file_order: Vec<usize> = (0..records.len()).collect();
+        file_order.sort_by(|&left, &right| {
+            let segment = |index: usize| {
+                stable_segment(
+                    (xxhash_rust::xxh3::xxh3_64(records[index].path.as_bytes()) & path_mask)
+                        << STABLE_SYMBOL_BITS,
+                )
+            };
+            segment(left)
+                .cmp(&segment(right))
+                .then_with(|| records[left].path.cmp(&records[right].path))
+        });
+        let mut file_forward = vec![0u32; records.len()];
+        let mut file_inverse = vec![0u32; records.len()];
+        for (position, &old) in file_order.iter().enumerate() {
+            file_forward[old] = position as u32;
+            file_inverse[position] = old as u32;
+            if files[position].symbol_count as usize != counts[old] {
+                return None;
+            }
+        }
+        let mut base = Vec::with_capacity(records.len());
+        let mut running = 0u32;
+        for &count in counts {
+            base.push(running);
+            running += count as u32;
+        }
+        let symbol_count = running as usize;
+        let mut symbol_forward = vec![0u32; symbol_count];
+        let mut symbol_inverse = vec![0u32; symbol_count];
+        let mut position = 0usize;
+        for &old in &file_order {
+            for local in 0..counts[old] {
+                symbol_forward[base[old] as usize + local] = position as u32;
+                symbol_inverse[position] = base[old] + local as u32;
+                position += 1;
+            }
+        }
+        let inverse_node = |node: u32, symbol_inverse: &[u32], file_inverse: &[u32]| -> u32 {
+            if (node as usize) < symbol_count {
+                symbol_inverse[node as usize]
+            } else {
+                symbol_count as u32 + file_inverse[node as usize - symbol_count]
+            }
+        };
+        let file_of = |node: u32, base: &[u32]| -> usize {
+            if (node as usize) < symbol_count {
+                base.partition_point(|&start| start <= node) - 1
+            } else {
+                node as usize - symbol_count
+            }
+        };
+        let mut evidence: Vec<Vec<(u32, u32, Name, SiteKind)>> = vec![Vec::new(); records.len()];
+        for site in derived.sites() {
+            let Some(kind) = site.kind() else { continue };
+            let node = inverse_node(site.node, &symbol_inverse, &file_inverse);
+            evidence[file_of(node, &base)].push((
+                node,
+                site.line,
+                Name::new(derived.string(site.name)),
+                kind,
+            ));
+        }
+        let mut stale: Vec<Vec<(u32, u32, Name)>> = vec![Vec::new(); records.len()];
+        for entry in derived.stale() {
+            let node = inverse_node(entry[0], &symbol_inverse, &file_inverse);
+            stale[file_of(node, &base)].push((node, entry[1], Name::new(derived.string(entry[2]))));
+        }
+        let mut ambiguous_names: Vec<Vec<Name>> = vec![Vec::new(); records.len()];
+        for &[file, name] in derived.ambiguous_by_file() {
+            ambiguous_names[file_inverse[file as usize] as usize]
+                .push(Name::new(derived.string(name)));
+        }
+        let mut ambiguous_counts = vec![0u32; records.len()];
+        for (permuted, file) in files.iter().enumerate() {
+            ambiguous_counts[file_inverse[permuted] as usize] = file.ambiguous;
+        }
+        Some(Self {
+            derived,
+            base,
+            counts: counts.to_vec(),
+            symbol_forward,
+            symbol_inverse,
+            file_forward,
+            file_inverse,
+            symbol_count,
+            evidence,
+            stale,
+            ambiguous_names,
+            ambiguous_counts,
+        })
+    }
+
+    fn inverse_node(&self, node: u32) -> u32 {
+        if (node as usize) < self.symbol_count {
+            self.symbol_inverse[node as usize]
+        } else {
+            self.symbol_count as u32 + self.file_inverse[node as usize - self.symbol_count]
+        }
+    }
+}
+
+impl resolve::CleanResolution for OldImage<'_> {
+    fn edges(&self, file: u32) -> Vec<Edge> {
+        let mut edges = Vec::new();
+        let base = self.base[file as usize] as usize;
+        let push = |edges: &mut Vec<Edge>, source: u32, records: &[derived::EdgeRecord]| {
+            for record in records {
+                edges.push(Edge {
+                    source,
+                    target: self.inverse_node(record.node),
+                    kind: record.kind(),
+                    confidence: if record.is_exact() {
+                        Confidence::Exact
+                    } else {
+                        Confidence::Inferred
+                    },
+                    line: record.line,
+                });
+            }
+        };
+        let count = self.counts[file as usize];
+        for local in 0..count {
+            let graph_id = (base + local) as u32;
+            push(
+                &mut edges,
+                graph_id,
+                self.derived
+                    .outgoing(self.symbol_forward[graph_id as usize]),
+            );
+        }
+        let file_node = self.symbol_count as u32 + file;
+        push(
+            &mut edges,
+            file_node,
+            self.derived
+                .outgoing(self.symbol_count as u32 + self.file_forward[file as usize]),
+        );
+        edges
+    }
+
+    fn evidence(&self, file: u32) -> Vec<(u32, u32, Name, SiteKind)> {
+        self.evidence[file as usize].clone()
+    }
+
+    fn ambiguous_names(&self, file: u32) -> Vec<Name> {
+        self.ambiguous_names[file as usize].clone()
+    }
+
+    fn stale(&self, file: u32) -> Vec<(u32, u32, Name)> {
+        self.stale[file as usize].clone()
+    }
+
+    fn ambiguous(&self, file: u32) -> u32 {
+        self.ambiguous_counts[file as usize]
+    }
 }
 
 /// Stored file table and meta when both are valid and current; `None` forces a full rebuild.

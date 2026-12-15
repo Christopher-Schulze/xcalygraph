@@ -247,6 +247,9 @@ pub struct Graph {
     /// Names of references that stayed ambiguous or unresolved although symbols carry them,
     /// sorted: such symbols are never reported dead.
     pub ambiguous_names: Vec<Name>,
+    /// Per-file ambiguous names before the global sort and dedup (file index, name);
+    /// persisted so an incremental refresh can rebuild clean files' outcomes exactly.
+    pub ambiguous_by_file: Vec<(u32, Name)>,
 }
 
 /// Bits of the path hash in a stable symbol ID.

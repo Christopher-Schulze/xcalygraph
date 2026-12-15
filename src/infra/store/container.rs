@@ -12,7 +12,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 pub const MAGIC: [u8; 8] = *b"XCALYGR\x00";
 /// Bumped on every incompatible change of any index file layout.
-pub const FORMAT_VERSION: u32 = 31;
+pub const FORMAT_VERSION: u32 = 32;
 /// Block size of the per-section checksum table (the last directory entry).
 const BLOCK: usize = 64 * 1024;
 const HEADER_LEN: usize = 64;
@@ -550,7 +550,8 @@ fn validate(bytes: &[u8], kind: Kind, version: u32) -> Result<Validated, OpenErr
     if read_u64(24) != (bytes.len() - HEADER_LEN) as u64 {
         return Err(OpenError::Invalid("length"));
     }
-    if version != FORMAT_VERSION {
+    // Block-table layout since format 31; older versions carry one whole-payload checksum.
+    if version < 31 {
         if read_u64(32) != xxh3_64(&bytes[HEADER_LEN..]) {
             return Err(OpenError::Invalid("checksum"));
         }

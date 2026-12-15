@@ -21,7 +21,7 @@ mod typescript_groups;
 
 use crate::domain::name::Name;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use crate::domain::hash::FastMap as HashMap;
@@ -41,6 +41,8 @@ use crate::domain::graph::{
 use crate::domain::role::Role;
 use modules::ModuleMap;
 use surface::Surface;
+
+pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
 pub const RESOLVE_VERSION: u32 = 173;
@@ -174,7 +176,57 @@ struct Resolved {
 }
 
 pub fn build(files: &[FileRecord], mut facts: Vec<Option<Box<Facts>>>) -> Graph {
-    let modules = modules::assign(files, &facts);
+    let (refs, modules) = input_parts(files, &mut facts);
+    let surfaces: Vec<Option<Surface<'_>>> = facts
+        .iter()
+        .map(|facts| facts.as_deref().map(Surface::new))
+        .collect();
+    let graph = resolve(
+        &Input {
+            files,
+            refs: &refs,
+            facts: &facts,
+            surfaces: &surfaces,
+        },
+        modules,
+        None,
+    );
+    finish(graph, &mut facts)
+}
+
+/// Rebuilds the graph resolving only `dirty` files; every other file's outcome is
+/// reconstructed from the previous image through `clean` (TASK 217 tier 1). The
+/// caller guarantees the tier conditions (same file set, unchanged surfaces), under
+/// which clean outcomes are identical to a full resolution.
+pub fn build_with_clean(
+    files: &[FileRecord],
+    mut facts: Vec<Option<Box<Facts>>>,
+    dirty: &BTreeSet<u32>,
+    clean: &dyn CleanResolution,
+) -> Graph {
+    let (refs, modules) = input_parts(files, &mut facts);
+    let surfaces: Vec<Option<Surface<'_>>> = facts
+        .iter()
+        .map(|facts| facts.as_deref().map(Surface::new))
+        .collect();
+    let graph = resolve(
+        &Input {
+            files,
+            refs: &refs,
+            facts: &facts,
+            surfaces: &surfaces,
+        },
+        modules,
+        Some((dirty, clean)),
+    );
+    finish(graph, &mut facts)
+}
+
+fn input_parts(
+    files: &[FileRecord],
+    facts: &mut [Option<Box<Facts>>],
+) -> (Vec<Mutex<Vec<Ref>>>, modules::ModuleMap) {
+    let modules = modules::assign(files, facts);
     let refs: Vec<Mutex<Vec<Ref>>> = facts
         .iter_mut()
         .map(|facts| {
@@ -185,27 +237,42 @@ pub fn build(files: &[FileRecord], mut facts: Vec<Option<Box<Facts>>>) -> Graph 
             )
         })
         .collect();
-    let surfaces: Vec<Option<Surface<'_>>> = facts
-        .iter()
-        .map(|facts| facts.as_deref().map(Surface::new))
-        .collect();
-    let mut graph = resolve(
-        &Input {
-            files,
-            refs: &refs,
-            facts: &facts,
-            surfaces: &surfaces,
-        },
-        modules,
-    );
-    move_search_text(&mut graph, &mut facts);
+    (refs, modules)
+}
+
+fn finish(mut graph: Graph, facts: &mut Vec<Option<Box<Facts>>>) -> Graph {
+    move_search_text(&mut graph, facts);
     // Before the caller builds anything from the graph: the facts are the largest allocation.
-    facts.into_par_iter().for_each(drop);
+    std::mem::take(facts).into_par_iter().for_each(drop);
     graph.sites.sort_unstable_by(|left, right| {
         (&left.2, left.3, left.0, left.1).cmp(&(&right.2, right.3, right.0, right.1))
     });
     graph.sites.dedup();
     graph
+}
+
+/// Clean files' resolution outcomes, reconstructed from the previous image by the
+/// caller (TASK 217 tier 1). `imported_modules` and `externals` are not part of the
+/// reconstruction: they come from the file's import environment, which the tier-1
+/// path rebuilds exactly like the full path.
+pub trait CleanResolution: Send + Sync {
+    fn edges(&self, file: u32) -> Vec<Edge>;
+    fn evidence(&self, file: u32) -> Vec<(u32, u32, Name, SiteKind)>;
+    fn ambiguous_names(&self, file: u32) -> Vec<Name>;
+    fn stale(&self, file: u32) -> Vec<(u32, u32, Name)>;
+    fn ambiguous(&self, file: u32) -> u32;
+}
+
+fn clean_resolved(file: u32, imports: &Imports, clean: &dyn CleanResolution) -> Resolved {
+    Resolved {
+        edges: clean.edges(file),
+        evidence: clean.evidence(file),
+        ambiguous_names: clean.ambiguous_names(file),
+        stale: clean.stale(file),
+        imported_modules: imports.modules.clone(),
+        ambiguous: clean.ambiguous(file),
+        externals: imports.externals.clone(),
+    }
 }
 
 /// Moves the text only the search index reads from the facts into the graph, so it exists once
@@ -231,13 +298,19 @@ fn is_titled(kind: SymKind, name: &str) -> bool {
     kind == SymKind::Heading || (kind == SymKind::Op && name.contains(' '))
 }
 
-fn resolve(input: &Input, modules: modules::ModuleMap) -> Graph {
+fn resolve(
+    input: &Input,
+    modules: modules::ModuleMap,
+    clean: Option<(&BTreeSet<u32>, &dyn CleanResolution)>,
+) -> Graph {
     let mut index = Index::new(input, modules);
+    crate::infra::alloc_stats::stage("resolve-index");
     let imports: Vec<Imports> = (0..input.files.len())
         .into_par_iter()
         .map(|file| index.imports(file as u32))
         .collect();
     index.file_imports = imports;
+    crate::infra::alloc_stats::stage("resolve-imports");
     #[cfg(feature = "lang-typescript")]
     {
         let augmentations = index.link_typescript_augmentations();
@@ -252,11 +325,23 @@ fn resolve(input: &Input, modules: modules::ModuleMap) -> Graph {
         }
     }
     index.link_implementations();
+    crate::infra::alloc_stats::stage("resolve-link");
     let resolved: Vec<Resolved> = (0..input.files.len())
         .into_par_iter()
-        .map(|file| index.resolve_file(file as u32, &index.file_imports[file]))
+        .map(|file| {
+            let file = file as u32;
+            match clean {
+                Some((dirty, source)) if !dirty.contains(&file) => {
+                    clean_resolved(file, &index.file_imports[file as usize], source)
+                }
+                _ => index.resolve_file(file, &index.file_imports[file as usize]),
+            }
+        })
         .collect();
-    index.into_graph(resolved)
+    crate::infra::alloc_stats::stage("resolve-files");
+    let graph = index.into_graph(resolved);
+    crate::infra::alloc_stats::stage("resolve-graph");
+    graph
 }
 
 impl<'a> Index<'a> {
@@ -5226,6 +5311,13 @@ impl<'a> Index<'a> {
         for (file, outcome) in resolved.into_iter().enumerate() {
             graph.files[file].ambiguous = outcome.ambiguous;
             graph.stale.extend(outcome.stale);
+            graph.ambiguous_by_file.extend(
+                outcome
+                    .ambiguous_names
+                    .iter()
+                    .copied()
+                    .map(|name| (file as u32, name)),
+            );
             graph.ambiguous_names.extend(outcome.ambiguous_names);
             let source = self.modules.file_module[file];
             let file_is_test = self.input.files[file].role == Role::Test;

@@ -42,11 +42,11 @@ FIXTURE = {
     "docs/notes.md": '# Notes\n\nNewStore, fetch, render and run are the entry points.\n',
 }
 
-NAMES = ["NewStore", "Store", "Get", "Load", "main", "TestGet", "fetch", "Client",
+NAMES = ["NewStore", "Store", "Get", "Load", "main", "TestGet", "fetch", "fetchAll", "Client",
          "wrap", "helper", "render", "View", "mount", "show", "build", "Builder",
          "make", "run", "missingFn"]
-SHOW_NAMES = ["NewStore", "fetch", "render", "build", "Load", "Client"]
-IMPACT_NAMES = ["NewStore", "fetch", "render", "build", "Get", "View"]
+SHOW_NAMES = ["NewStore", "fetch", "fetchAll", "render", "build", "Load", "Client"]
+IMPACT_NAMES = ["NewStore", "fetch", "fetchAll", "render", "build", "Get", "View"]
 
 
 def queries():
@@ -240,9 +240,9 @@ def main():
                     kept = failures / f"seed{seed}-step{step}"
                     shutil.rmtree(kept, ignore_errors=True)
                     shutil.copytree(corpus, kept / "corpus")
-                    differing = [args for before, after in zip(incremental, fresh) if before != after]
+                    differing = [before[0] for before, after in zip(incremental, fresh) if before != after]
                     (kept / "report.json").write_text(json.dumps(
-                        {"label": label, "differing": [d[0] for d in differing]}, indent=2))
+                        {"label": label, "differing": differing}, indent=2))
                     print(f"FAIL {label}; differing queries: {differing}", file=sys.stderr)
                     print(f"evidence: {kept}", file=sys.stderr)
                     return 1

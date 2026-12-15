@@ -184,7 +184,11 @@ mod section {
     pub const AMBIGUOUS: usize = 19;
     pub const INTERFACE_GROUPS: usize = 20;
     pub const SITES: usize = 21;
-    pub const COUNT: usize = 22;
+    /// Per-file surface hashes in permuted file order (TASK 217 tier 1 gate).
+    pub const SURFACE_HASHES: usize = 22;
+    /// (permuted file, name string id) pairs, before the global sort and dedup.
+    pub const AMBIGUOUS_BY_FILE: usize = 23;
+    pub const COUNT: usize = 24;
     /// Per-segment sections of the image format, after the global slots. The global
     /// SYMBOLS/FORWARD/REVERSE slots stay empty in an image.
     pub const SEG_KINDS: usize = 7;
@@ -269,6 +273,7 @@ struct Built {
     members: Vec<[u32; 2]>,
     stale: Vec<[u32; 3]>,
     ambiguous: Vec<u32>,
+    ambiguous_by_file: Vec<[u32; 2]>,
     interface_groups: Vec<[u32; 2]>,
 }
 
@@ -278,11 +283,13 @@ fn build_records(mut graph: Graph) -> Built {
     let nodes = graph.node_count();
     let (forward_offsets, forward) = adjacency(nodes, graph, false);
     let (reverse_offsets, reverse) = adjacency(nodes, graph, true);
+    crate::infra::alloc_stats::stage("derive-adjacency");
     // The search index only needs the names of callers; edges are its peak's largest input. It
     // runs before the records exist and is the last reader of the body words.
     let used_by = used_by_names(graph);
     graph.edges = Vec::new();
     let index = search_index(graph, &used_by);
+    crate::infra::alloc_stats::stage("derive-search");
     drop(used_by);
     rayon::join(
         || {
@@ -426,6 +433,11 @@ fn build_records(mut graph: Graph) -> Built {
         .iter()
         .map(|name| strings.id(name))
         .collect();
+    let ambiguous_by_file: Vec<[u32; 2]> = graph
+        .ambiguous_by_file
+        .iter()
+        .map(|&(file, name)| [file, strings.id(name.as_str())])
+        .collect();
     let interface_groups: Vec<[u32; 2]> = graph
         .interface_groups
         .iter()
@@ -460,6 +472,7 @@ fn build_records(mut graph: Graph) -> Built {
         members,
         stale,
         ambiguous,
+        ambiguous_by_file,
         interface_groups,
     }
 }
@@ -473,7 +486,7 @@ struct SegmentRanges {
 /// Reorders files and symbols segment-major (by stable path hash) and remaps every node
 /// reference. Each file's symbols stay contiguous (`first_symbol` is recomputed), so segment
 /// ranges are contiguous in the new numbering and the symbol-first node numbering is preserved.
-fn permute(mut graph: Graph) -> (Graph, SegmentRanges) {
+fn permute(mut graph: Graph) -> (Graph, SegmentRanges, Vec<u32>) {
     let symbol_count = graph.symbols.len();
     let path_mask: u64 = (1u64 << STABLE_PATH_BITS) - 1;
     let file_segment: Vec<usize> = graph
@@ -590,6 +603,9 @@ fn permute(mut graph: Graph) -> (Graph, SegmentRanges) {
     for entry in &mut graph.stale {
         entry.0 = node(entry.0);
     }
+    for entry in &mut graph.ambiguous_by_file {
+        entry.0 = new_file[entry.0 as usize];
+    }
     graph.stable_ids = Vec::new();
     (
         graph,
@@ -597,15 +613,25 @@ fn permute(mut graph: Graph) -> (Graph, SegmentRanges) {
             symbols: seg_symbols,
             files: seg_files,
         },
+        new_file,
     )
 }
 
 /// Serializes the graph into an image container: global sections plus per-segment
 /// symbol and adjacency sections, handed to `sink`.
-pub fn build_image<R>(graph: Graph, sink: impl FnOnce(&[&[u8]]) -> R) -> R {
+pub fn build_image<R>(graph: Graph, surface_hashes: &[u64], sink: impl FnOnce(&[&[u8]]) -> R) -> R {
     let symbol_count = graph.symbols.len();
-    let (graph, ranges) = permute(graph);
+    let file_count = graph.files.len();
+    let (graph, ranges, new_file) = permute(graph);
+    crate::infra::alloc_stats::stage("derive-permute");
+    let mut hashes = vec![0u64; file_count];
+    if surface_hashes.len() == file_count {
+        for (old, &hash) in surface_hashes.iter().enumerate() {
+            hashes[new_file[old] as usize] = hash;
+        }
+    }
     let built = build_records(graph);
+    crate::infra::alloc_stats::stage("derive-records");
     let mut sections: Vec<&[u8]> = vec![&[]; section::IMAGE_COUNT];
     sections[section::STRINGS] = &built.strings_blob;
     sections[section::STRING_OFFSETS] = bytemuck::cast_slice(&built.strings_offsets);
@@ -623,6 +649,8 @@ pub fn build_image<R>(graph: Graph, sink: impl FnOnce(&[&[u8]]) -> R) -> R {
     sections[section::MEMBERS] = bytemuck::cast_slice(&built.members);
     sections[section::STALE] = bytemuck::cast_slice(&built.stale);
     sections[section::AMBIGUOUS] = bytemuck::cast_slice(&built.ambiguous);
+    sections[section::SURFACE_HASHES] = bytemuck::cast_slice(&hashes);
+    sections[section::AMBIGUOUS_BY_FILE] = bytemuck::cast_slice(&built.ambiguous_by_file);
     sections[section::INTERFACE_GROUPS] = bytemuck::cast_slice(&built.interface_groups);
     // Rebased per-segment offset arrays and concatenated incoming records, built before
     // any section borrows them.
@@ -1247,6 +1275,41 @@ impl Derived {
         self.slice(section::FILES)
     }
 
+    /// Per-file surface hashes in permuted file order (TASK 217 tier 1 gate).
+    pub fn surface_hashes(&self) -> &[u64] {
+        self.slice(section::SURFACE_HASHES)
+    }
+
+    /// (permuted file, name string id) pairs, before the global sort and dedup.
+    pub fn ambiguous_by_file(&self) -> &[[u32; 2]] {
+        self.slice(section::AMBIGUOUS_BY_FILE)
+    }
+
+    /// Block-verifies every section a tier-1 reconstruction reads for `segments`
+    /// (plus the global file/site/stale/name tables); any mismatch sends the
+    /// refresh down the full path instead of trusting degraded accessor results.
+    pub fn verify_reconstruction_sections(&self, segments: &[usize]) -> bool {
+        let mut sections: Vec<usize> = vec![
+            section::FILES,
+            section::SURFACE_HASHES,
+            section::AMBIGUOUS_BY_FILE,
+            section::SITES,
+            section::STALE,
+        ];
+        for &segment in segments {
+            sections.extend([
+                section::segment_section(segment, section::SEG_OUT_SYMBOLS),
+                section::segment_section(segment, section::SEG_OUT_SYMBOL_OFFSETS),
+                section::segment_section(segment, section::SEG_OUT_FILES),
+                section::segment_section(segment, section::SEG_OUT_FILE_OFFSETS),
+            ]);
+        }
+        sections.iter().all(|&index| {
+            let len = self.container.section(index).len();
+            self.container.verify_range(index, 0..len)
+        })
+    }
+
     /// All symbols in dense order, chained from the segment sections without copying.
     pub fn symbols_iter(&self) -> impl Iterator<Item = &SymbolRecord> + '_ {
         let parts: Vec<&[SymbolRecord]> = if self.is_image() {
@@ -1804,10 +1867,11 @@ mod tests {
             members: vec![(2, 3)],
             stale: Vec::new(),
             ambiguous_names: Vec::new(),
+            ambiguous_by_file: Vec::new(),
         };
         let root = crate::infra::testdir::TestDir::new("derived-image-roundtrip")?;
         let path = root.path().join("derived");
-        let bytes = build_image(graph, |sections| {
+        let bytes = build_image(graph, &[], |sections| {
             crate::infra::store::container::build(Kind::Image, sections)
         });
         fs::write(&path, &bytes)?;
