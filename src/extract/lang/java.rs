@@ -10,11 +10,21 @@ use crate::extract::engine::{Definition, FileContext};
 #[cfg(feature = "lang-java")]
 use crate::extract::engine::{Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_java)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::java()
+}
+
+#[cfg(not(grammar_patched_java))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_java::LANGUAGE.into()
+}
+
 #[cfg(feature = "lang-java")]
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Java,
-    language: |_| tree_sitter_java::LANGUAGE.into(),
+    language,
     query: include_str!("../queries/java.scm"),
     hooks: Hooks {
         exported,

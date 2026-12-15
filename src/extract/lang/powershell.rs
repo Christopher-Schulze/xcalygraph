@@ -5,10 +5,20 @@ use super::Pack;
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{self, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_powershell)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::powershell()
+}
+
+#[cfg(not(grammar_patched_powershell))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_powershell::LANGUAGE.into()
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::PowerShell,
-    language: |_| tree_sitter_powershell::LANGUAGE.into(),
+    language,
     query: include_str!("../queries/powershell.scm"),
     hooks: Hooks {
         exported: |_| true,

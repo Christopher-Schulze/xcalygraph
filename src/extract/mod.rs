@@ -20,6 +20,7 @@ mod fast;
 mod go_embed;
 #[cfg(test)]
 mod golden;
+pub mod grammars;
 mod hcl;
 mod html;
 pub mod json;

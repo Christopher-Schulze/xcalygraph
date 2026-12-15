@@ -6,10 +6,20 @@ use crate::domain::facts::FLAG_DECLARATION;
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_commonlisp)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::commonlisp()
+}
+
+#[cfg(not(grammar_patched_commonlisp))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_commonlisp::LANGUAGE_COMMONLISP.into()
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Lisp,
-    language: |_| tree_sitter_commonlisp::LANGUAGE_COMMONLISP.into(),
+    language,
     query: include_str!("../queries/commonlisp.scm"),
     hooks: Hooks {
         exported: |_| true,

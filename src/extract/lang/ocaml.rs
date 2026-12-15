@@ -30,10 +30,20 @@ fn builtin(name: &str) -> bool {
     )
 }
 
+#[cfg(grammar_patched_ocaml)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::ocaml()
+}
+
+#[cfg(not(grammar_patched_ocaml))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_ocaml::LANGUAGE_OCAML.into()
+}
+
 pub static IMPLEMENTATION: Pack = Pack {
     suffixes: &[],
     file_type: FileType::OCaml,
-    language: |_| tree_sitter_ocaml::LANGUAGE_OCAML.into(),
+    language,
     query: include_str!("../queries/ocaml.scm"),
     hooks: Hooks {
         exported: |_| true,

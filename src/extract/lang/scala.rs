@@ -6,10 +6,20 @@ use super::java::{header, jvm_flags, jvm_import};
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_scala)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::scala()
+}
+
+#[cfg(not(grammar_patched_scala))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_scala::LANGUAGE.into()
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Scala,
-    language: |_| tree_sitter_scala::LANGUAGE.into(),
+    language,
     query: include_str!("../queries/scala.scm"),
     hooks: Hooks {
         exported,

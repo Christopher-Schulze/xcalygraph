@@ -24,11 +24,31 @@ fn callback(name: &str) -> bool {
     )
 }
 
+#[cfg(grammar_patched_elixir)]
+fn elixir_language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::elixir()
+}
+
+#[cfg(not(grammar_patched_elixir))]
+fn elixir_language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_elixir::LANGUAGE.into()
+}
+
+#[cfg(grammar_patched_erlang)]
+fn erlang_language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::erlang()
+}
+
+#[cfg(not(grammar_patched_erlang))]
+fn erlang_language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_erlang::LANGUAGE.into()
+}
+
 #[cfg(feature = "lang-elixir")]
 pub static ELIXIR: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Elixir,
-    language: |_| tree_sitter_elixir::LANGUAGE.into(),
+    language: elixir_language,
     query: include_str!("../queries/elixir.scm"),
     hooks: Hooks {
         exported: |definition| !definition.text.trim_start().starts_with("defp"),
@@ -112,7 +132,7 @@ fn elixir_builtin(name: &str) -> bool {
 pub static ERLANG: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Erlang,
-    language: |_| tree_sitter_erlang::LANGUAGE.into(),
+    language: erlang_language,
     query: include_str!("../queries/erlang.scm"),
     hooks: Hooks {
         exported: |_| true,

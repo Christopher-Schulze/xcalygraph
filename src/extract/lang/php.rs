@@ -7,10 +7,20 @@ use crate::domain::filetype::FileType;
 use crate::domain::name::Name;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_php)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::php()
+}
+
+#[cfg(not(grammar_patched_php))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_php::LANGUAGE_PHP.into()
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Php,
-    language: |_| tree_sitter_php::LANGUAGE_PHP.into(),
+    language,
     query: include_str!("../queries/php.scm"),
     hooks: Hooks {
         exported,

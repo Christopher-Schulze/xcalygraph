@@ -29,3 +29,12 @@ License: MIT, see vendor/tree-sitter/LICENSE
 Vendored in vendor/tree-sitter with one change in src/query.c and its bindings: Query::new skips the
 parse-table analysis of patterns and claims no match shortcut; Query::new_analyzed runs it. The WebAssembly libc in
 src/wasm-stdlib is left out except imports.txt, which the build script reads; WebAssembly is off.
+
+tree-sitter grammar tables (rare languages)
+The build script (build.rs) reads the tree-sitter-generated parser.c of each
+rare grammar crate (MIT-licensed; see the individual crate licenses), extracts
+its integer tables, deflates them into the binary, and compiles a stubbed
+parser whose table initializers are zeroed; at runtime the tables are inflated
+once and patched into a copy of the language struct (src/extract/grammars.rs).
+The compiled parser and scanner code remains under the upstream tree-sitter
+and grammar licenses.

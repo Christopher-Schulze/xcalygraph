@@ -6,10 +6,20 @@ use crate::domain::facts::FLAG_TEST;
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{self, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_robot)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::robot()
+}
+
+#[cfg(not(grammar_patched_robot))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_robot::LANGUAGE.into()
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Robot,
-    language: |_| tree_sitter_robot::LANGUAGE.into(),
+    language,
     query: include_str!("../queries/robot.scm"),
     hooks: Hooks {
         exported: |_| true,

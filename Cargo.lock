@@ -1582,6 +1582,7 @@ name = "xcalygraph"
 version = "0.2.0"
 dependencies = [
  "bytemuck",
+ "cc",
  "encoding_rs",
  "flate2",
  "ignore",

@@ -7,10 +7,20 @@ use crate::domain::facts::{FLAG_TEST, SymKind};
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_objc)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::objc()
+}
+
+#[cfg(not(grammar_patched_objc))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_objc::LANGUAGE.into()
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::ObjC,
-    language: |_| tree_sitter_objc::LANGUAGE.into(),
+    language,
     query: include_str!("../queries/objc.scm"),
     hooks: Hooks {
         exported,

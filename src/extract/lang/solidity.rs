@@ -6,10 +6,20 @@ use crate::domain::facts::FLAG_TEST;
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_solidity)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::solidity()
+}
+
+#[cfg(not(grammar_patched_solidity))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_solidity::LANGUAGE.into()
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Solidity,
-    language: |_| tree_sitter_solidity::LANGUAGE.into(),
+    language,
     query: include_str!("../queries/solidity.scm"),
     hooks: Hooks {
         exported: |definition| {

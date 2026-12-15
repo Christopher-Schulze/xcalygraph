@@ -9,10 +9,20 @@ use crate::domain::facts::{Facts, NO_ARITY, Ref, RefKind, SymKind};
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_vbnet)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::vbnet()
+}
+
+#[cfg(not(grammar_patched_vbnet))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_vb_dotnet::LANGUAGE.into()
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::VbNet,
-    language: |_| tree_sitter_vb_dotnet::LANGUAGE.into(),
+    language,
     query: include_str!("../queries/vbnet.scm"),
     hooks: Hooks {
         exported,

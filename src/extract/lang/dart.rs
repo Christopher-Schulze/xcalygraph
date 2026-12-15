@@ -6,10 +6,20 @@ use crate::domain::facts::{FLAG_ENTRY, FLAG_TEST, SymKind};
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_dart)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::dart()
+}
+
+#[cfg(not(grammar_patched_dart))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_dart::LANGUAGE.into()
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Dart,
-    language: |_| tree_sitter_dart::LANGUAGE.into(),
+    language,
     query: include_str!("../queries/dart.scm"),
     hooks: Hooks {
         exported: |definition| !definition.name.starts_with('_'),

@@ -1,0 +1,2097 @@
+//! Build-time grammar table deflation (TASK 231).
+//!
+//! For each rare grammar below, this script reads the generated `parser.c`
+//! from the grammar crate in the local registry cache, extracts the integer
+//! tables reachable from the `TSLanguage` struct, replaces their initializers
+//! with `{0}` stubs (zero-initialized storage costs no file bytes), deflates
+//! the dense table bytes into a blob, and compiles the stubbed parser plus
+//! the original external scanner. At runtime the language is inflated and
+//! patched once (see `src/extract/grammars.rs`). A grammar whose `parser.c`
+//! shape is not understood keeps the crate path: the `grammar_patched_<id>`
+//! cfg is simply not set and the language falls back to the dense tables.
+//!
+//! The generated `parser.c` inputs are MIT-licensed tree-sitter outputs;
+//! see the root `NOTICE` file.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+struct GrammarCfg {
+    id: &'static str,
+    krate: &'static str,
+    parser_rel: &'static str,
+}
+
+const GRAMMARS: &[GrammarCfg] = &[
+    GrammarCfg {
+        id: "commonlisp",
+        krate: "tree-sitter-commonlisp",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "csharp",
+        krate: "tree-sitter-c-sharp",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "dart",
+        krate: "tree-sitter-dart",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "elixir",
+        krate: "tree-sitter-elixir",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "erlang",
+        krate: "tree-sitter-erlang",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "fortran",
+        krate: "tree-sitter-fortran",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "groovy",
+        krate: "tree-sitter-groovy",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "java",
+        krate: "tree-sitter-java",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "julia",
+        krate: "tree-sitter-julia",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "kotlin",
+        krate: "tree-sitter-kotlin-ng",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "lua",
+        krate: "tree-sitter-lua",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "objc",
+        krate: "tree-sitter-objc",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "ocaml",
+        krate: "tree-sitter-ocaml",
+        parser_rel: "grammars/ocaml/src/parser.c",
+    },
+    GrammarCfg {
+        id: "pascal",
+        krate: "tree-sitter-pascal",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "php",
+        krate: "tree-sitter-php",
+        parser_rel: "php/src/parser.c",
+    },
+    GrammarCfg {
+        id: "powershell",
+        krate: "tree-sitter-powershell",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "r",
+        krate: "tree-sitter-r",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "robot",
+        krate: "tree-sitter-robot",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "ruby",
+        krate: "tree-sitter-ruby",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "scala",
+        krate: "tree-sitter-scala",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "solidity",
+        krate: "tree-sitter-solidity",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "swift",
+        krate: "tree-sitter-swift",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "vbnet",
+        krate: "tree-sitter-vb-dotnet",
+        parser_rel: "src/parser.c",
+    },
+    GrammarCfg {
+        id: "zig",
+        krate: "tree-sitter-zig",
+        parser_rel: "src/parser.c",
+    },
+];
+
+/// `TSLanguage` pointer fields replaced at runtime, in blob order.
+const PATCH_FIELDS: &[&str] = &[
+    "parse_table",
+    "small_parse_table",
+    "small_parse_table_map",
+    "parse_actions",
+    "field_map_slices",
+    "field_map_entries",
+    "symbol_metadata",
+    "public_symbol_map",
+    "alias_map",
+    "alias_sequences",
+    "lex_modes",
+    "primary_state_ids",
+    "reserved_words",
+    "supertype_symbols",
+    "supertype_map_slices",
+    "supertype_map_entries",
+    "ext_scanner_states",
+    "ext_scanner_symbol_map",
+];
+
+fn main() {
+    let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
+        eprintln!("OUT_DIR is not set");
+        std::process::exit(1);
+    };
+    for cfg in GRAMMARS {
+        println!("cargo::rustc-check-cfg=cfg(grammar_patched_{})", cfg.id);
+    }
+
+    let mut generated = String::from(
+        "// @generated by build.rs (grammar table deflation, TASK 231). Do not edit.\n\n",
+    );
+    for cfg in GRAMMARS {
+        match process_grammar(cfg, &out_dir) {
+            Ok(result) => {
+                println!("cargo:rustc-cfg=grammar_patched_{}", cfg.id);
+                generated.push_str(&grammar_block(cfg.id, &result));
+            }
+            Err(reason) => {
+                println!(
+                    "cargo::warning=grammar tables: {} kept dense ({reason})",
+                    cfg.id
+                );
+            }
+        }
+    }
+
+    if let Err(e) = std::fs::write(out_dir.join("grammars.rs"), generated) {
+        eprintln!("cannot write grammars.rs: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn grammar_block(id: &str, result: &GrammarResult) -> String {
+    let upper = id.to_ascii_uppercase();
+    let feature = format!("lang-{id}");
+    format!(
+        "#[cfg(feature = \"{feature}\")]\n\
+         static {upper}_DEF: GrammarDef = GrammarDef {{\n    \
+         struct_size: {},\n    \
+         blob: include_bytes!({:?}),\n    \
+         tables: &{:?},\n\
+         }};\n\n\
+         #[cfg(feature = \"{feature}\")]\n\
+         unsafe extern \"C\" {{\n    \
+         pub fn {}() -> *const std::ffi::c_void;\n\
+         }}\n\n\
+         #[cfg(feature = \"{feature}\")]\n\
+         static {upper}_PATCHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();\n\n\
+         #[cfg(feature = \"{feature}\")]\n\
+         extern \"C\" fn {id}_language_ptr() -> *const () {{\n    \
+         let addr = *{upper}_PATCHED.get_or_init(|| patch(&{upper}_DEF, unsafe {{ {}() }}));\n    \
+         addr as *const ()\n\
+         }}\n\n\
+         #[cfg(feature = \"{feature}\")]\n\
+         pub fn {id}() -> tree_sitter::Language {{\n    \
+         tree_sitter::Language::new(unsafe {{\n        \
+         tree_sitter_language::LanguageFn::from_raw({id}_language_ptr)\n    \
+         }})\n\
+         }}\n\n",
+        result.struct_size, result.blob_rel, result.tables, result.entry, result.entry
+    )
+}
+
+struct GrammarResult {
+    struct_size: u32,
+    blob_rel: String,
+    tables: Vec<(u32, u32, u32)>,
+    entry: String,
+}
+
+fn process_grammar(cfg: &GrammarCfg, out_dir: &Path) -> Result<GrammarResult, String> {
+    let crate_dir = find_crate_dir(cfg.krate, cfg.parser_rel)
+        .ok_or_else(|| format!("crate {} not found in the registry cache", cfg.krate))?;
+    let parser_path = crate_dir.join(cfg.parser_rel);
+    let Some(src_dir) = parser_path.parent().map(Path::to_path_buf) else {
+        return Err(format!(
+            "parser path has no parent: {}",
+            parser_path.display()
+        ));
+    };
+    let header_path = src_dir.join("tree_sitter/parser.h");
+    for input in [&parser_path, &header_path] {
+        println!("cargo:rerun-if-changed={}", input.display());
+    }
+    let source = std::fs::read(&parser_path)
+        .map_err(|e| format!("cannot read {}: {e}", parser_path.display()))?;
+    let header = std::fs::read_to_string(&header_path)
+        .map_err(|e| format!("cannot read {}: {e}", header_path.display()))?;
+
+    let TransformOut {
+        stub,
+        tables,
+        entry,
+        struct_size,
+        renames,
+    } = transform(&source, &header)?;
+
+    let grammar_out = out_dir.join("grammars").join(cfg.id);
+    std::fs::create_dir_all(&grammar_out)
+        .map_err(|e| format!("cannot create {}: {e}", grammar_out.display()))?;
+    let stub_path = grammar_out.join("parser.c");
+    std::fs::write(&stub_path, &stub)
+        .map_err(|e| format!("cannot write {}: {e}", stub_path.display()))?;
+
+    let mut blob: Vec<u8> = Vec::new();
+    let mut table_meta: Vec<(u32, u32, u32)> = Vec::new();
+    for table in &tables {
+        while !blob.len().is_multiple_of(8) {
+            blob.push(0);
+        }
+        let offset = blob.len() as u32;
+        blob.extend_from_slice(&table.data);
+        table_meta.push((table.struct_offset, offset, table.data.len() as u32));
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(&blob)
+        .map_err(|e| format!("deflate failed: {e}"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("deflate failed: {e}"))?;
+    let blob_path = grammar_out.join("blob.zlib");
+    std::fs::write(&blob_path, &compressed)
+        .map_err(|e| format!("cannot write {}: {e}", blob_path.display()))?;
+
+    // Compile the stubbed parser plus the original scanner sources.
+    let mut build = cc::Build::new();
+    build
+        .std("c11")
+        .include(&src_dir)
+        .flag_if_supported("-Wno-unused-value")
+        .file(&stub_path);
+    let renamed_entry = renames
+        .iter()
+        .find(|(orig, _)| orig == &entry)
+        .map_or_else(|| entry.clone(), |(_, renamed)| renamed.clone());
+    for (orig, renamed) in &renames {
+        build.define(orig, Some(renamed.as_str()));
+    }
+    let mut scanners: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&src_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let is_source = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("c" | "cc" | "cpp" | "cxx")
+        );
+        if is_source && path != parser_path {
+            scanners.push(path);
+        }
+    }
+    scanners.sort();
+    for scanner in &scanners {
+        println!("cargo:rerun-if-changed={}", scanner.display());
+        build.file(scanner);
+    }
+    build
+        .try_compile(&format!("grammar_{}", cfg.id))
+        .map_err(|e| format!("stub compile failed: {e}"))?;
+
+    Ok(GrammarResult {
+        struct_size,
+        blob_rel: format!("grammars/{}/blob.zlib", cfg.id),
+        tables: table_meta,
+        entry: renamed_entry,
+    })
+}
+
+fn find_crate_dir(krate: &str, parser_rel: &str) -> Option<PathBuf> {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))?;
+    let src_root = cargo_home.join("registry/src");
+    let mut best: Option<(String, PathBuf)> = None;
+    for index_dir in std::fs::read_dir(&src_root).ok()? {
+        let index_dir = index_dir.ok()?.path();
+        for entry in std::fs::read_dir(&index_dir).ok()? {
+            let entry = entry.ok()?.path();
+            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with(&format!("{krate}-"))
+                && entry.join(parser_rel).is_file()
+                && best.as_ref().is_none_or(|(held, _)| name > held.as_str())
+            {
+                best = Some((name.to_owned(), entry));
+            }
+        }
+    }
+    if let Some(found) = best.map(|(_, path)| path) {
+        return Some(found);
+    }
+    // Vendored grammar crates (for example `vendor/tree-sitter-robot`).
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from)?;
+    let vendored = manifest_dir.join("vendor").join(krate);
+    if vendored.join(parser_rel).is_file() {
+        return Some(vendored);
+    }
+    None
+}
+
+struct TableData {
+    struct_offset: u32,
+    data: Vec<u8>,
+}
+
+struct Decl {
+    type_name: String,
+    dims: Vec<String>,
+    init: (usize, usize),
+    start: usize,
+}
+
+struct Ctx {
+    defines: HashMap<String, i64>,
+    symbols: HashMap<String, i64>,
+    fields: HashMap<String, i64>,
+    decls: HashMap<String, Decl>,
+    macros: HashMap<String, (String, String)>,
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    (from..=haystack.len() - needle.len()).find(|&i| &haystack[i..i + needle.len()] == needle)
+}
+
+/// Replace comments and literals with spaces (length preserving) so that
+/// structural scans never see braces or commas inside them.
+fn blank_non_code(src: &[u8]) -> Vec<u8> {
+    let mut out = src.to_vec();
+    let mut i = 0;
+    while i < src.len() {
+        match src[i] {
+            b'/' if src.get(i + 1) == Some(&b'/') => {
+                while i < src.len() && src[i] != b'\n' {
+                    out[i] = b' ';
+                    i += 1;
+                }
+            }
+            b'/' if src.get(i + 1) == Some(&b'*') => {
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                i += 2;
+                while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') {
+                    if src[i] != b'\n' {
+                        out[i] = b' ';
+                    }
+                    i += 1;
+                }
+                if i + 1 < src.len() {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                }
+            }
+            b'"' | b'\'' => {
+                let quote = src[i];
+                out[i] = b' ';
+                i += 1;
+                while i < src.len() && src[i] != quote {
+                    if src[i] == b'\\' && i + 1 < src.len() {
+                        out[i] = b' ';
+                        if src[i + 1] != b'\n' {
+                            out[i + 1] = b' ';
+                        }
+                        i += 2;
+                    } else {
+                        if src[i] != b'\n' {
+                            out[i] = b' ';
+                        }
+                        i += 1;
+                    }
+                }
+                if i < src.len() {
+                    out[i] = b' ';
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Index just past the bracket matching the opening bracket at `open`.
+fn matching_close(text: &[u8], open: usize) -> Option<usize> {
+    let (open_b, close_b) = match text[open] {
+        b'{' => (b'{', b'}'),
+        b'[' => (b'[', b']'),
+        b'(' => (b'(', b')'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < text.len() {
+        if text[i] == open_b {
+            depth += 1;
+        } else if text[i] == close_b {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Ranges of the comma-separated parts of `inner` (braces/brackets/parens
+/// do not split).
+fn split_top_level(inner: &[u8]) -> Vec<(usize, usize)> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, &b) in inner.iter().enumerate() {
+        match b {
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push((start, inner.len()));
+    parts
+}
+
+fn trim_range(text: &[u8], mut range: (usize, usize)) -> (usize, usize) {
+    while range.0 < range.1 && text[range.0].is_ascii_whitespace() {
+        range.0 += 1;
+    }
+    while range.1 > range.0 && text[range.1 - 1].is_ascii_whitespace() {
+        range.1 -= 1;
+    }
+    range
+}
+
+fn text_of(text: &[u8], range: (usize, usize)) -> String {
+    String::from_utf8_lossy(&text[range.0..range.1]).into_owned()
+}
+
+/// The identifier ending at `end` (scanning backwards over ident bytes).
+fn ident_before(text: &[u8], mut end: usize) -> String {
+    while end > 0 && !text[end - 1].is_ascii_whitespace() && text[end - 1] == b'*' {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_ident_byte(text[start - 1]) {
+        start -= 1;
+    }
+    text_of(text, (start, end))
+}
+
+fn parse_int_token(token: &str) -> Option<i64> {
+    let token = token.trim();
+    let (sign, body) = match token.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, token.strip_prefix('+').unwrap_or(token)),
+    };
+    let body = body.trim_end_matches(['u', 'U', 'l', 'L']);
+    let magnitude = match body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        Some(hex) => i64::from_str_radix(hex, 16).ok()?,
+        None => body.parse::<i64>().ok()?,
+    };
+    Some(sign * magnitude)
+}
+
+fn read_defines(blanked: &[u8], defines: &mut HashMap<String, i64>) {
+    let text = String::from_utf8_lossy(blanked);
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("#define") else {
+            continue;
+        };
+        let mut tokens = rest.split_whitespace();
+        let (Some(name), Some(value)) = (tokens.next(), tokens.next()) else {
+            continue;
+        };
+        if !name.chars().all(|c| is_ident_byte(c as u8)) {
+            continue;
+        }
+        if let Some(parsed) = parse_int_token(value) {
+            defines.insert(name.to_owned(), parsed);
+        }
+    }
+}
+
+fn read_macros(blanked: &[u8], macros: &mut HashMap<String, (String, String)>) {
+    let text = String::from_utf8_lossy(blanked);
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("#define") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some(open) = rest.find('(') else {
+            continue;
+        };
+        let name = rest[..open].trim();
+        if name.is_empty() || !name.chars().all(|c| is_ident_byte(c as u8)) {
+            continue;
+        }
+        let Some(close) = rest.find(')') else {
+            continue;
+        };
+        let param = rest[open + 1..close].trim().to_owned();
+        if param.is_empty() || param.contains(',') {
+            continue;
+        }
+        let body = rest[close + 1..]
+            .trim()
+            .trim_end_matches('\\')
+            .trim()
+            .to_owned();
+        if body.is_empty() {
+            continue;
+        }
+        macros.insert(name.to_owned(), (param, body));
+    }
+}
+
+fn read_enum(blanked: &[u8], keyword: &[u8], into: &mut HashMap<String, i64>) {
+    let Some(at) = find_subslice(blanked, keyword, 0) else {
+        return;
+    };
+    let Some(open) = blanked[at..]
+        .iter()
+        .position(|&b| b == b'{')
+        .map(|i| at + i)
+    else {
+        return;
+    };
+    let Some(close) = matching_close(blanked, open) else {
+        return;
+    };
+    let inner = &blanked[open + 1..close - 1];
+    let mut value: i64 = -1;
+    for part in split_top_level(inner) {
+        let part = trim_range(inner, part);
+        if part.0 >= part.1 {
+            continue;
+        }
+        let text = text_of(inner, part);
+        let mut pieces = text.splitn(2, '=');
+        let name = pieces.next().unwrap_or("").trim();
+        if name.is_empty() || !name.chars().all(|c| is_ident_byte(c as u8)) {
+            continue;
+        }
+        value = match pieces.next() {
+            Some(expr) => parse_int_token(expr.trim()).unwrap_or(value + 1),
+            None => value + 1,
+        };
+        into.insert(name.to_owned(), value);
+    }
+}
+
+fn read_decls(blanked: &[u8]) -> HashMap<String, Decl> {
+    let mut decls = HashMap::new();
+    let mut from = 0usize;
+    while let Some(at) = find_subslice(blanked, b"static const", from) {
+        from = at + 12;
+        let Some(bracket) = blanked[at..]
+            .iter()
+            .position(|&b| b == b'[' || b == b'=' || b == b';')
+            .map(|i| at + i)
+        else {
+            continue;
+        };
+        if blanked[bracket] == b';' {
+            continue;
+        }
+        // Name = identifier ending at the bracket (or the '=' position).
+        let mut name_end = bracket;
+        while name_end > at && blanked[name_end - 1].is_ascii_whitespace() {
+            name_end -= 1;
+        }
+        let name = ident_before(blanked, name_end);
+        if name.is_empty() {
+            continue;
+        }
+        let type_end = name_end - name.len();
+        let type_text = String::from_utf8_lossy(&blanked[at + 12..type_end])
+            .replace('*', " ")
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        // Dimensions: consecutive [...] groups.
+        let mut dims = Vec::new();
+        let mut cursor = bracket;
+        let init_open: Option<usize> = if blanked[cursor] == b'=' {
+            // Skip to the initializer brace.
+            match blanked[cursor..].iter().position(|&b| b == b'{') {
+                Some(off) => Some(cursor + off),
+                None => continue,
+            }
+        } else {
+            while cursor < blanked.len() && blanked[cursor] == b'[' {
+                let Some(close) = matching_close(blanked, cursor) else {
+                    break;
+                };
+                let inside = trim_range(blanked, (cursor + 1, close - 1));
+                dims.push(text_of(blanked, inside));
+                cursor = close;
+                while cursor < blanked.len() && blanked[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+            }
+            if cursor >= blanked.len() || blanked[cursor] != b'=' {
+                continue;
+            }
+            match blanked[cursor..].iter().position(|&b| b == b'{') {
+                Some(off) => Some(cursor + off),
+                None => continue,
+            }
+        };
+        let Some(open) = init_open else { continue };
+        let Some(close) = matching_close(blanked, open) else {
+            continue;
+        };
+        decls.insert(
+            name,
+            Decl {
+                type_name: type_text,
+                dims,
+                init: (open, close),
+                start: at,
+            },
+        );
+    }
+    decls
+}
+
+/// Map `TSLanguage` field name -> backing array name, from the designated
+/// initializers of the language struct literal.
+fn language_field_map(
+    blanked: &[u8],
+    decls: &HashMap<String, Decl>,
+) -> Result<HashMap<String, String>, String> {
+    let language = decls
+        .get("language")
+        .ok_or_else(|| "no TSLanguage `language` literal found".to_owned())?;
+    let (open, close) = language.init;
+    let inner = &blanked[open + 1..close - 1];
+    let mut map = HashMap::new();
+    for part in split_top_level(inner) {
+        let part = trim_range(inner, part);
+        if part.0 >= part.1 {
+            continue;
+        }
+        let item = &inner[part.0..part.1];
+        if item[0] != b'.' {
+            continue;
+        }
+        let Some(eq) = item.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let field = text_of(item, trim_range(item, (1, eq)));
+        let value = trim_range(item, (eq + 1, item.len()));
+        let value = &item[value.0..value.1];
+        if field == "external_scanner" {
+            if value.first() != Some(&b'{') {
+                return Err("external_scanner is not a brace literal".to_owned());
+            }
+            let body = &value[1..value.len().saturating_sub(1)];
+            let positional: Vec<String> = split_top_level(body)
+                .into_iter()
+                .map(|r| {
+                    let r = trim_range(body, r);
+                    array_name_of(&body[r.0..r.1])
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if positional.len() >= 2 {
+                map.insert("ext_scanner_states".to_owned(), positional[0].clone());
+                map.insert("ext_scanner_symbol_map".to_owned(), positional[1].clone());
+            }
+            continue;
+        }
+        let array = array_name_of(value);
+        if !array.is_empty() {
+            map.insert(field, array);
+        }
+    }
+    Ok(map)
+}
+
+fn array_name_of(value: &[u8]) -> String {
+    let text = String::from_utf8_lossy(value);
+    let mut text = text.trim().trim_start_matches('&').trim();
+    // Strip a cast prefix such as `(const void *)` (ABI 15 lex_modes).
+    if let Some(rest) = text.strip_prefix('(')
+        && let Some(close) = rest.find(')')
+    {
+        text = rest[close + 1..].trim();
+    }
+    while text.starts_with('(') && text.ends_with(')') && text.len() >= 2 {
+        text = text[1..text.len() - 1].trim();
+    }
+    let cut = text.find('[').unwrap_or(text.len());
+    text[..cut].trim().to_owned()
+}
+
+fn external_scanner_fns(blanked: &[u8], decls: &HashMap<String, Decl>) -> Vec<String> {
+    let Some(language) = decls.get("language") else {
+        return Vec::new();
+    };
+    let (open, close) = language.init;
+    let inner = &blanked[open + 1..close - 1];
+    for part in split_top_level(inner) {
+        let part = trim_range(inner, part);
+        if part.0 >= part.1 {
+            continue;
+        }
+        let item = &inner[part.0..part.1];
+        if item[0] != b'.' {
+            continue;
+        }
+        let Some(eq) = item.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let field = text_of(item, trim_range(item, (1, eq)));
+        if field != "external_scanner" {
+            continue;
+        }
+        let value = trim_range(item, (eq + 1, item.len()));
+        let value = &item[value.0..value.1];
+        if value.first() != Some(&b'{') {
+            return Vec::new();
+        }
+        let body = &value[1..value.len().saturating_sub(1)];
+        return split_top_level(body)
+            .into_iter()
+            .skip(2)
+            .map(|r| {
+                let r = trim_range(body, r);
+                array_name_of(&body[r.0..r.1])
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+fn language_entry(blanked: &[u8]) -> Option<String> {
+    let mut from = 0usize;
+    let mut fallback: Option<String> = None;
+    while let Some(at) = find_subslice(blanked, b"TSLanguage *", from) {
+        from = at + 10;
+        let mut start = at + 12;
+        while start < blanked.len() && blanked[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        let mut end = start;
+        while end < blanked.len() && is_ident_byte(blanked[end]) {
+            end += 1;
+        }
+        let name = text_of(blanked, (start, end));
+        if !name.starts_with("tree_sitter_") {
+            continue;
+        }
+        // Definition: `)` followed (after whitespace) by `{`.
+        if let Some(paren) = blanked[end..].iter().position(|&b| b == b'(') {
+            let open = end + paren;
+            if let Some(close) = matching_close(blanked, open) {
+                let mut tail = close;
+                while tail < blanked.len() && blanked[tail].is_ascii_whitespace() {
+                    tail += 1;
+                }
+                if blanked.get(tail) == Some(&b'{') {
+                    return Some(name);
+                }
+            }
+        }
+        fallback = Some(name);
+    }
+    fallback
+}
+
+/// Resolve one scalar token (number, char literal, enum/symbol/field
+/// identifier, STATE()/ACTIONS() wrapper, parenthesized form) to a value.
+fn resolve_value(token: &str, ctx: &Ctx) -> Result<i64, String> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("empty value".to_owned());
+    }
+    if token.starts_with('(') {
+        let bytes = token.as_bytes();
+        if let Some(close) = matching_close(bytes, 0) {
+            if close == bytes.len() {
+                return resolve_value(&token[1..token.len() - 1], ctx);
+            }
+            // Cast prefix such as `(TSStateId)(-1)`.
+            return resolve_value(token[close..].trim(), ctx);
+        }
+    }
+    {
+        let bytes = token.as_bytes();
+        let mut name_end = 0;
+        while name_end < bytes.len() && is_ident_byte(bytes[name_end]) {
+            name_end += 1;
+        }
+        if name_end > 0
+            && bytes.get(name_end) == Some(&b'(')
+            && matching_close(bytes, name_end) == Some(bytes.len())
+        {
+            let name = &token[..name_end];
+            let arg = &token[name_end + 1..token.len() - 1];
+            return resolve_macro_call(name, arg, ctx);
+        }
+    }
+    match token {
+        "true" => return Ok(1),
+        "false" => return Ok(0),
+        _ => {}
+    }
+    if token.starts_with('\'') {
+        return char_literal_value(token).ok_or_else(|| format!("bad char literal {token}"));
+    }
+    if let Some(parsed) = parse_int_token(token) {
+        return Ok(parsed);
+    }
+    if let Some(v) = ctx.symbols.get(token) {
+        return Ok(*v);
+    }
+    if let Some(v) = ctx.fields.get(token) {
+        return Ok(*v);
+    }
+    if let Some(v) = ctx.defines.get(token) {
+        return Ok(*v);
+    }
+    Err(format!("unresolved value {token}"))
+}
+
+fn resolve_macro_call(name: &str, arg: &str, ctx: &Ctx) -> Result<i64, String> {
+    let Some((param, body)) = ctx.macros.get(name) else {
+        return Err(format!("unknown wrapper macro {name}"));
+    };
+    let value = resolve_value(arg, ctx)?;
+    eval_macro_body(body, param, value, ctx)
+}
+
+fn eval_macro_body(body: &str, param: &str, value: i64, ctx: &Ctx) -> Result<i64, String> {
+    let body_owned = strip_casts_and_parens(body.trim(), param);
+    let body = body_owned.as_str();
+    if body == param {
+        return Ok(value);
+    }
+    let bytes = body.as_bytes();
+    let mut depth = 0i32;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'+' | b'-' if depth == 0 && i > 0 => {
+                let left = body[..i].trim();
+                let right = body[i + 1..].trim();
+                let side = |text: &str, ctx: &Ctx| -> Result<i64, String> {
+                    if text == param {
+                        Ok(value)
+                    } else {
+                        resolve_value(text, ctx)
+                    }
+                };
+                let l = side(left, ctx)?;
+                let r = side(right, ctx)?;
+                return Ok(if b == b'+' { l + r } else { l - r });
+            }
+            _ => {}
+        }
+    }
+    Err(format!("unsupported macro body {body}"))
+}
+
+fn strip_casts_and_parens(text: &str, param: &str) -> String {
+    let mut text = text.trim().to_owned();
+    loop {
+        let trimmed = text.trim().to_owned();
+        text = trimmed;
+        if !text.starts_with('(') {
+            break;
+        }
+        let Some(close) = matching_close(text.as_bytes(), 0) else {
+            break;
+        };
+        if close == text.len() {
+            text = text[1..text.len() - 1].trim().to_owned();
+            continue;
+        }
+        let inner = text[1..close - 1].trim();
+        if inner == param {
+            text = format!("{param}{}", &text[close..]);
+            continue;
+        }
+        let type_like = !inner.is_empty()
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '*' || c.is_whitespace());
+        if type_like {
+            text = text[close..].trim_start().to_owned();
+            continue;
+        }
+        break;
+    }
+    text
+}
+
+fn char_literal_value(token: &str) -> Option<i64> {
+    let inner = token.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut chars = inner.chars();
+    let first = chars.next()?;
+    let value = if first == '\\' {
+        match chars.next()? {
+            'n' => 10,
+            't' => 9,
+            'r' => 13,
+            '0' => 0,
+            '\\' => 92,
+            '\'' => 39,
+            '"' => 34,
+            other => other as i64,
+        }
+    } else {
+        first as i64
+    };
+    Some(value)
+}
+
+/// Split one initializer item into (designator expression, body text).
+/// The designator comes from the blanked copy (structure), the body text
+/// from the original (char/string literals survive there).
+fn strip_designator(
+    blanked_item: &[u8],
+    original_item: &[u8],
+) -> Result<(Option<String>, String), String> {
+    let (b_start, b_end) = trim_range(blanked_item, (0, blanked_item.len()));
+    let blanked_item = &blanked_item[b_start..b_end];
+    let original_item = &original_item[b_start..b_end];
+    if blanked_item.first() != Some(&b'[') {
+        return Ok((None, text_of(original_item, (0, original_item.len()))));
+    }
+    let Some(close) = matching_close(blanked_item, 0) else {
+        return Err("unterminated designator".to_owned());
+    };
+    let expr = text_of(original_item, (1, close - 1)).trim().to_owned();
+    let mut rest = close;
+    while rest < blanked_item.len() && blanked_item[rest].is_ascii_whitespace() {
+        rest += 1;
+    }
+    if blanked_item.get(rest) != Some(&b'=') {
+        return Err("designator without '='".to_owned());
+    }
+    let body = text_of(original_item, (rest + 1, original_item.len()));
+    Ok((Some(expr), body.trim().to_owned()))
+}
+
+fn resolve_designator(expr: &str, ctx: &Ctx) -> Result<i64, String> {
+    resolve_value(expr, ctx)
+}
+
+fn extract_flat(
+    original: &[u8],
+    blanked: &[u8],
+    decl: &Decl,
+    ctx: &Ctx,
+    width: usize,
+) -> Result<Vec<u8>, String> {
+    let (open, close) = decl.init;
+    let blanked_inner = &blanked[open + 1..close - 1];
+    let original_inner = &original[open + 1..close - 1];
+    let cols: Option<usize> = if decl.dims.len() >= 2 {
+        Some(resolve_value(&decl.dims[1], ctx)? as usize)
+    } else {
+        None
+    };
+    let mut values: Vec<i64> = Vec::new();
+    let mut scalar_cursor = 0usize;
+    let mut next_row = 0usize;
+    let place = |values: &mut Vec<i64>, position: usize, value: i64| {
+        if position >= values.len() {
+            values.resize(position + 1, 0);
+        }
+        values[position] = value;
+    };
+    for part in split_top_level(blanked_inner) {
+        let part = trim_range(blanked_inner, part);
+        if part.0 >= part.1 {
+            continue;
+        }
+        let (designator, body) = strip_designator(
+            &blanked_inner[part.0..part.1],
+            &original_inner[part.0..part.1],
+        )?;
+        let body_trimmed = body.trim();
+        let body_bytes = body_trimmed.as_bytes();
+        if body_bytes.first() == Some(&b'{')
+            && matching_close(body_bytes, 0) == Some(body_bytes.len())
+        {
+            // 2-D row (e.g. alias sequences): cells land at row * cols + col.
+            let cols = cols.ok_or_else(|| "brace rows in a non-2D array".to_owned())?;
+            let row = match &designator {
+                Some(expr) => resolve_designator(expr, ctx)? as usize,
+                None => next_row,
+            };
+            next_row = row + 1;
+            let inner = &body_bytes[1..body_bytes.len() - 1];
+            let mut inner_cursor = 0usize;
+            for cell in split_top_level(inner) {
+                let (cell_des, cell_body) =
+                    strip_designator(&inner[cell.0..cell.1], &inner[cell.0..cell.1])?;
+                if cell_body.trim().is_empty() && cell_des.is_none() {
+                    continue;
+                }
+                let col = match &cell_des {
+                    Some(expr) => resolve_designator(expr, ctx)? as usize,
+                    None => inner_cursor,
+                };
+                place(
+                    &mut values,
+                    row * cols + col,
+                    resolve_value(&cell_body, ctx)?,
+                );
+                inner_cursor = col + 1;
+            }
+        } else {
+            let position = match &designator {
+                Some(expr) => resolve_designator(expr, ctx)? as usize,
+                None => scalar_cursor,
+            };
+            place(&mut values, position, resolve_value(&body, ctx)?);
+            scalar_cursor = position + 1;
+        }
+    }
+    // The declared dimensions (when present) pin the total length; a short
+    // initializer is zero-filled exactly as C initializes the remainder.
+    if !decl.dims.is_empty() && decl.dims.iter().all(|d| !d.trim().is_empty()) {
+        let mut expected = 1usize;
+        for dim in &decl.dims {
+            let size = resolve_value(dim, ctx)?;
+            if size <= 0 {
+                return Err(format!("invalid dimension {dim}"));
+            }
+            expected *= size as usize;
+        }
+        if values.len() > expected {
+            return Err(format!(
+                "flat array length {} exceeds declared {expected}",
+                values.len()
+            ));
+        }
+        values.resize(expected, 0);
+    }
+    let mut out = Vec::with_capacity(values.len() * width);
+    for value in values {
+        let bits = value as u64;
+        out.extend_from_slice(&bits.to_le_bytes()[..width]);
+    }
+    Ok(out)
+}
+
+fn extract_parse_table(
+    original: &[u8],
+    blanked: &[u8],
+    decl: &Decl,
+    ctx: &Ctx,
+) -> Result<Vec<u8>, String> {
+    if decl.dims.len() != 2 {
+        return Err(format!(
+            "parse_table has {} dimensions, expected 2",
+            decl.dims.len()
+        ));
+    }
+    let cols = resolve_value(&decl.dims[1], ctx)? as usize;
+    let declared_rows = if decl.dims[0].trim().is_empty() {
+        None
+    } else {
+        Some(resolve_value(&decl.dims[0], ctx)? as usize)
+    };
+    if cols == 0 || cols > 1_000_000 {
+        return Err(format!("implausible parse_table columns {cols}"));
+    }
+    let (open, close) = decl.init;
+    let blanked_inner = &blanked[open + 1..close - 1];
+    let original_inner = &original[open + 1..close - 1];
+    let mut dense: Vec<u16> = Vec::new();
+    let mut rows = declared_rows.unwrap_or(0);
+    let mut any_sparse = false;
+    let mut sequential: Option<usize> = None;
+    for part in split_top_level(blanked_inner) {
+        let part = trim_range(blanked_inner, part);
+        if part.0 >= part.1 {
+            continue;
+        }
+        let (designator, body) = strip_designator(
+            &blanked_inner[part.0..part.1],
+            &original_inner[part.0..part.1],
+        )?;
+        let is_row = designator.is_some() && body.starts_with('{');
+        any_sparse |= is_row;
+        if is_row {
+            let row = resolve_designator(designator.as_deref().unwrap_or(""), ctx)?;
+            if row < 0 || row as usize > 1_000_000 {
+                return Err(format!("parse_table row {row} out of range"));
+            }
+            if declared_rows.is_some() && row as usize >= declared_rows.unwrap_or(0) {
+                return Err(format!("parse_table row {row} out of range"));
+            }
+            rows = rows.max(row as usize + 1);
+            if dense.len() < rows * cols {
+                dense.resize(rows * cols, 0);
+            }
+            let row_body = body.trim();
+            let inner_text = row_body
+                .strip_prefix('{')
+                .and_then(|t| t.strip_suffix('}'))
+                .ok_or_else(|| "row body is not a brace group".to_owned())?;
+            let inner_bytes = inner_text.as_bytes();
+            for cell in split_top_level(inner_bytes) {
+                let cell = trim_range(inner_bytes, cell);
+                if cell.0 >= cell.1 {
+                    continue;
+                }
+                let (col_expr, value_text) =
+                    strip_designator(&inner_bytes[cell.0..cell.1], &inner_bytes[cell.0..cell.1])?;
+                let Some(col_expr) = col_expr else {
+                    return Err("sparse parse_table cell without column designator".to_owned());
+                };
+                let col = resolve_designator(&col_expr, ctx)?;
+                if col < 0 || col as usize >= cols {
+                    return Err(format!("parse_table column {col} out of range"));
+                }
+                let value = resolve_value(&value_text, ctx)?;
+                dense[row as usize * cols + col as usize] = value as u16;
+            }
+        } else if designator.is_some() {
+            return Err("parse_table scalar item with designator".to_owned());
+        } else {
+            let slot = sequential.get_or_insert(0);
+            if *slot >= dense.len() {
+                dense.push(0);
+            }
+            dense[*slot] = resolve_value(&body, ctx)? as u16;
+            *slot += 1;
+        }
+    }
+    if any_sparse {
+        if let Some(declared) = declared_rows {
+            rows = declared;
+            dense.resize(rows * cols, 0);
+        }
+    } else {
+        let count = sequential.unwrap_or(0);
+        if count == 0
+            || (declared_rows.is_some() && count != rows * cols)
+            || !count.is_multiple_of(cols)
+        {
+            return Err(format!(
+                "dense parse_table count {count} contradicts {rows}x{cols}"
+            ));
+        }
+        let _ = count;
+    }
+    let mut out = Vec::with_capacity(dense.len() * 2);
+    for value in dense {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Split a brace-group body into positional and designated (` .name = v`)
+/// parts. Returns Err when the body is not a single brace group.
+fn brace_fields(body: &str) -> Result<(Vec<String>, HashMap<String, String>), String> {
+    let trimmed = body.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'{') || matching_close(bytes, 0) != Some(bytes.len()) {
+        return Err(format!("not a brace group: {body:.40}"));
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let inner_bytes = inner.as_bytes();
+    let mut positional = Vec::new();
+    let mut designated = HashMap::new();
+    for part in split_top_level(inner_bytes) {
+        let part = trim_range(inner_bytes, part);
+        if part.0 >= part.1 {
+            continue;
+        }
+        let text = text_of(inner_bytes, part);
+        let text = text.trim().to_owned();
+        if let Some(rest) = text.strip_prefix('.') {
+            match rest.split_once('=') {
+                Some((name, value)) => {
+                    designated.insert(name.trim().to_owned(), value.trim().to_owned());
+                }
+                None => return Err(format!("designator without '=': {text}")),
+            }
+        } else {
+            positional.push(text);
+        }
+    }
+    Ok((positional, designated))
+}
+
+fn write_packed(out: &mut [u8], offset: usize, size: usize, value: i64) {
+    let bits = value as u64;
+    out[offset..offset + size].copy_from_slice(&bits.to_le_bytes()[..size]);
+}
+
+fn pack_fields_into(
+    out: &mut [u8],
+    layout: &StructLayout,
+    positional: &[String],
+    designated: &HashMap<String, String>,
+    ctx: &Ctx,
+) -> Result<(), String> {
+    for (index, field) in layout.fields.iter().enumerate() {
+        let text = match designated.get(&field.name) {
+            Some(value) => value.clone(),
+            None => match positional.get(index) {
+                Some(value) => value.clone(),
+                None => continue,
+            },
+        };
+        let value = resolve_value(&text, ctx)?;
+        write_packed(out, field.offset, field.size, value);
+    }
+    Ok(())
+}
+
+fn extract_struct_array(
+    original: &[u8],
+    blanked: &[u8],
+    decl: &Decl,
+    ctx: &Ctx,
+    layout: &StructLayout,
+) -> Result<Vec<u8>, String> {
+    let (open, close) = decl.init;
+    let blanked_inner = &blanked[open + 1..close - 1];
+    let original_inner = &original[open + 1..close - 1];
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut cursor = 0usize;
+    for part in split_top_level(blanked_inner) {
+        let part = trim_range(blanked_inner, part);
+        if part.0 >= part.1 {
+            continue;
+        }
+        let (designator, body) = strip_designator(
+            &blanked_inner[part.0..part.1],
+            &original_inner[part.0..part.1],
+        )?;
+        let position = match &designator {
+            Some(expr) => {
+                let v = resolve_designator(expr, ctx)?;
+                if v < 0 {
+                    return Err(format!("negative designator {expr}"));
+                }
+                v as usize
+            }
+            None => cursor,
+        };
+        if position >= entries.len() {
+            entries.resize_with(position + 1, || vec![0u8; layout.size]);
+        }
+        let (positional, designated) = brace_fields(&body)?;
+        let mut entry = vec![0u8; layout.size];
+        pack_fields_into(&mut entry, layout, &positional, &designated, ctx)?;
+        entries[position] = entry;
+        cursor = position + 1;
+    }
+    let mut out = Vec::with_capacity(entries.len() * layout.size);
+    for entry in entries {
+        out.extend_from_slice(&entry);
+    }
+    Ok(out)
+}
+
+fn action_type_value(name: &str) -> Result<i64, String> {
+    if name.ends_with("Shift") {
+        Ok(0)
+    } else if name.ends_with("Reduce") {
+        Ok(1)
+    } else if name.ends_with("Accept") {
+        Ok(2)
+    } else if name.ends_with("Recover") {
+        Ok(3)
+    } else {
+        Err(format!("unknown parse action type {name}"))
+    }
+}
+
+fn pack_named_fields(
+    out: &mut [u8],
+    layout: &StructLayout,
+    values: &[(&str, i64)],
+) -> Result<(), String> {
+    for (name, value) in values {
+        let field = layout
+            .fields
+            .iter()
+            .find(|f| f.name == *name)
+            .ok_or_else(|| format!("field {name} not in layout"))?;
+        write_packed(out, field.offset, field.size, *value);
+    }
+    Ok(())
+}
+
+fn extract_parse_actions(
+    original: &[u8],
+    blanked: &[u8],
+    decl: &Decl,
+    ctx: &Ctx,
+    entry_layout: &StructLayout,
+) -> Result<Vec<u8>, String> {
+    let action_layout = entry_layout
+        .members
+        .get("action")
+        .ok_or_else(|| "TSParseActionEntry has no action member".to_owned())?;
+    let entry_member = entry_layout
+        .members
+        .get("entry")
+        .ok_or_else(|| "TSParseActionEntry has no entry member".to_owned())?;
+    let shift_layout = action_layout
+        .members
+        .get("shift")
+        .ok_or_else(|| "TSParseAction has no shift member".to_owned())?;
+    let reduce_layout = action_layout
+        .members
+        .get("reduce")
+        .ok_or_else(|| "TSParseAction has no reduce member".to_owned())?;
+
+    let (open, close) = decl.init;
+    let blanked_inner = &blanked[open + 1..close - 1];
+    let original_inner = &original[open + 1..close - 1];
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut cursor = 0usize;
+    for part in split_top_level(blanked_inner) {
+        let part = trim_range(blanked_inner, part);
+        if part.0 >= part.1 {
+            continue;
+        }
+        let (designator, body) = strip_designator(
+            &blanked_inner[part.0..part.1],
+            &original_inner[part.0..part.1],
+        )?;
+        let position = match &designator {
+            Some(expr) => {
+                let v = resolve_designator(expr, ctx)?;
+                if v < 0 {
+                    return Err(format!("negative designator {expr}"));
+                }
+                v as usize
+            }
+            None => cursor,
+        };
+        if position >= entries.len() {
+            entries.resize_with(position + 1, || vec![0u8; entry_layout.size]);
+        }
+        entries[position] = pack_parse_action(
+            &body,
+            entry_member,
+            action_layout,
+            shift_layout,
+            reduce_layout,
+            entry_layout.size,
+            ctx,
+        )?;
+        cursor = position + 1;
+    }
+    let mut out = Vec::with_capacity(entries.len() * entry_layout.size);
+    for entry in entries {
+        out.extend_from_slice(&entry);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_parse_action(
+    body: &str,
+    entry_member: &StructLayout,
+    action_layout: &StructLayout,
+    shift_layout: &StructLayout,
+    reduce_layout: &StructLayout,
+    size: usize,
+    ctx: &Ctx,
+) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; size];
+    let trimmed = body.trim();
+    let bytes = trimmed.as_bytes();
+    let mut name_end = 0;
+    while name_end < bytes.len() && is_ident_byte(bytes[name_end]) {
+        name_end += 1;
+    }
+    if name_end > 0
+        && bytes.get(name_end) == Some(&b'(')
+        && matching_close(bytes, name_end) == Some(bytes.len())
+    {
+        let name = &trimmed[..name_end];
+        let args_text = &trimmed[name_end + 1..trimmed.len() - 1];
+        let args: Vec<String> = split_top_level(args_text.as_bytes())
+            .into_iter()
+            .map(|r| {
+                let r = trim_range(args_text.as_bytes(), r);
+                text_of(args_text.as_bytes(), r)
+            })
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        let arg = |i: usize| -> Result<i64, String> {
+            match args.get(i) {
+                Some(text) => resolve_value(text, ctx),
+                None => Ok(0),
+            }
+        };
+        let type_field = shift_layout
+            .fields
+            .iter()
+            .find(|f| f.name == "type")
+            .ok_or_else(|| "shift member has no type field".to_owned())?;
+        let set_type = |out: &mut [u8], kind: i64| {
+            write_packed(out, type_field.offset, type_field.size, kind);
+        };
+        match name {
+            "SHIFT" => {
+                set_type(&mut out, 0);
+                pack_named_fields(&mut out, shift_layout, &[("state", arg(0)?)])?;
+            }
+            "SHIFT_REPEAT" => {
+                set_type(&mut out, 0);
+                pack_named_fields(
+                    &mut out,
+                    shift_layout,
+                    &[("state", arg(0)?), ("repetition", 1)],
+                )?;
+            }
+            "SHIFT_EXTRA" => {
+                set_type(&mut out, 0);
+                pack_named_fields(&mut out, shift_layout, &[("extra", 1)])?;
+            }
+            "REDUCE" => {
+                set_type(&mut out, 1);
+                pack_named_fields(
+                    &mut out,
+                    reduce_layout,
+                    &[
+                        ("symbol", arg(0)?),
+                        ("child_count", arg(1)?),
+                        ("dynamic_precedence", arg(2)?),
+                        ("production_id", arg(3)?),
+                    ],
+                )?;
+            }
+            "RECOVER" => set_type(&mut out, 3),
+            "ACCEPT_INPUT" => set_type(&mut out, 2),
+            other => return Err(format!("unknown parse action macro {other}")),
+        }
+        let _ = action_layout;
+        return Ok(out);
+    }
+
+    let (_pos, des) = brace_fields(trimmed)?;
+    if let Some(entry_body) = des.get("entry") {
+        let (epos, edes) = brace_fields(entry_body)?;
+        pack_fields_into(&mut out, entry_member, &epos, &edes, ctx)?;
+        return Ok(out);
+    }
+    let Some(action_body) = des.get("action") else {
+        return Err(format!("parse action without .entry/.action: {body:.40}"));
+    };
+    let (apos, ades) = brace_fields(action_body)?;
+    let kind = match ades.get("type") {
+        Some(name) => action_type_value(name.trim())?,
+        None => {
+            if ades.contains_key("shift")
+                || ades.contains_key("state")
+                || ades.contains_key("extra")
+            {
+                0
+            } else if ades.contains_key("reduce")
+                || ades.contains_key("symbol")
+                || ades.contains_key("child_count")
+            {
+                1
+            } else {
+                return Err("parse action without .type".to_owned());
+            }
+        }
+    };
+    let type_field = shift_layout
+        .fields
+        .iter()
+        .find(|f| f.name == "type")
+        .ok_or_else(|| "shift member has no type field".to_owned())?;
+    write_packed(&mut out, type_field.offset, type_field.size, kind);
+    let member_for = |key: &str| -> Option<(&StructLayout, Vec<String>, HashMap<String, String>)> {
+        let body = ades.get(key)?;
+        let (p, d) = brace_fields(body).ok()?;
+        let layout = if key == "shift" {
+            shift_layout
+        } else {
+            reduce_layout
+        };
+        Some((layout, p, d))
+    };
+    if let Some((layout, mpos, mdes)) = member_for("shift") {
+        pack_fields_into(&mut out, layout, &mpos, &mdes, ctx)?;
+    } else if let Some((layout, mpos, mdes)) = member_for("reduce") {
+        pack_fields_into(&mut out, layout, &mpos, &mdes, ctx)?;
+    } else {
+        // Flat designated keys at the action level.
+        let member = if kind == 1 {
+            reduce_layout
+        } else {
+            shift_layout
+        };
+        pack_fields_into(&mut out, member, &apos, &ades, ctx)?;
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct FieldLayout {
+    name: String,
+    offset: usize,
+    size: usize,
+}
+
+#[derive(Clone)]
+struct StructLayout {
+    fields: Vec<FieldLayout>,
+    size: usize,
+    align: usize,
+    members: std::collections::HashMap<String, StructLayout>,
+}
+
+impl StructLayout {
+    fn blank(size: usize, align: usize) -> Self {
+        StructLayout {
+            fields: Vec::new(),
+            size,
+            align,
+            members: std::collections::HashMap::new(),
+        }
+    }
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    value.div_ceil(align) * align
+}
+
+fn split_top_level_sep(inner: &[u8], sep: u8) -> Vec<(usize, usize)> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, &b) in inner.iter().enumerate() {
+        match b {
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth -= 1,
+            _ if b == sep && depth == 0 => {
+                parts.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push((start, inner.len()));
+    parts
+}
+
+fn base_scalar_size(ty: &str) -> Option<usize> {
+    let normalized: Vec<&str> = ty.split_whitespace().filter(|t| *t != "const").collect();
+    let joined = normalized.join(" ");
+    match joined.as_str() {
+        "bool" | "uint8_t" | "int8_t" | "char" | "signed char" | "unsigned char" => Some(1),
+        "uint16_t" | "int16_t" | "short" | "unsigned short" | "int16" => Some(2),
+        "uint32_t" | "int32_t" | "int" | "unsigned" | "unsigned int" | "float" => Some(4),
+        "uint64_t" | "int64_t" | "long" | "unsigned long" | "size_t" | "double" => Some(8),
+        _ => None,
+    }
+}
+
+struct HeaderInfo {
+    scalar_typedefs: HashMap<String, String>,
+    bodies: HashMap<String, (bool, String)>,
+    cache: HashMap<String, StructLayout>,
+}
+
+fn last_ident(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && !is_ident_byte(bytes[end - 1]) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    text[start..end].to_owned()
+}
+
+fn parse_header(header: &str) -> HeaderInfo {
+    let blanked = blank_non_code(header.as_bytes());
+    let text = String::from_utf8_lossy(&blanked).into_owned();
+    let bytes = text.as_bytes();
+    let mut info = HeaderInfo {
+        scalar_typedefs: HashMap::new(),
+        bodies: HashMap::new(),
+        cache: HashMap::new(),
+    };
+
+    // typedef statements
+    let mut from = 0usize;
+    while let Some(at) = find_subslice(bytes, b"typedef", from) {
+        from = at + 7;
+        // statement end: first ';' at brace depth 0
+        let mut depth = 0i32;
+        let mut i = at + 7;
+        let mut end = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                b';' if depth == 0 => {
+                    end = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(end) = end else { break };
+        let stmt = &text[at + 7..end];
+        let stmt_trimmed = stmt.trim();
+        if stmt_trimmed.starts_with("enum") {
+            continue;
+        }
+        if let Some(open_rel) = stmt.find('{') {
+            let open = at + 7 + open_rel;
+            if let Some(close) = matching_close(bytes, open) {
+                let name = last_ident(&text[close..end]);
+                if !name.is_empty() {
+                    let is_union = stmt_trimmed.starts_with("union");
+                    let body = text[open + 1..close - 1].to_owned();
+                    info.bodies.insert(name, (is_union, body));
+                }
+            }
+            continue;
+        }
+        if stmt.contains('*') {
+            continue;
+        }
+        let name = last_ident(stmt);
+        if name.is_empty() {
+            continue;
+        }
+        let base = stmt[..stmt.len() - name.len()].trim().to_owned();
+        if !base.is_empty() {
+            info.scalar_typedefs.insert(name, base);
+        }
+    }
+
+    // named `struct Name { ... }` / `union Name { ... }` definitions
+    for keyword in ["struct ", "union "] {
+        let is_union = keyword.starts_with('u');
+        let mut from = 0usize;
+        while let Some(at) = find_subslice(bytes, keyword.as_bytes(), from) {
+            from = at + keyword.len();
+            let mut start = at + keyword.len();
+            while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+                start += 1;
+            }
+            let mut name_end = start;
+            while name_end < bytes.len() && is_ident_byte(bytes[name_end]) {
+                name_end += 1;
+            }
+            if name_end == start {
+                continue;
+            }
+            let name = &text[start..name_end];
+            let mut cursor = name_end;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if bytes.get(cursor) != Some(&b'{') {
+                continue;
+            }
+            if let Some(close) = matching_close(bytes, cursor) {
+                info.bodies
+                    .entry(name.to_owned())
+                    .or_insert_with(|| (is_union, text[cursor + 1..close - 1].to_owned()));
+            }
+        }
+    }
+    info
+}
+
+enum RawKind {
+    Ptr,
+    Type(String),
+    Nested(bool, String),
+}
+
+struct RawField {
+    name: String,
+    kind: RawKind,
+}
+
+fn parse_raw_fields(body: &str) -> Result<Vec<RawField>, String> {
+    let bytes = body.as_bytes();
+    let mut fields = Vec::new();
+    for part in split_top_level_sep(bytes, b';') {
+        let part = trim_range(bytes, part);
+        if part.0 >= part.1 {
+            continue;
+        }
+        let text = text_of(bytes, part);
+        let text = text.trim().to_owned();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        // nested anonymous struct/union: `struct { ... } name;`
+        if (text.starts_with("struct") || text.starts_with("union")) && text.contains('{') {
+            let open = text.find('{').unwrap_or(0);
+            let is_union = text.starts_with("union");
+            let Some(close) = matching_close(text.as_bytes(), open) else {
+                return Err(format!("unterminated nested type in field: {text:.40}"));
+            };
+            let tail = text[close..].trim();
+            if tail.ends_with(']') {
+                return Err(format!("array field: {text:.40}"));
+            }
+            let name = last_ident(tail);
+            fields.push(RawField {
+                name,
+                kind: RawKind::Nested(is_union, text[open + 1..close - 1].to_owned()),
+            });
+            continue;
+        }
+        // function pointer: `type (*name)(...)`
+        if let Some(at) = text.find("(*") {
+            let rest = &text[at + 2..];
+            let name = rest
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            fields.push(RawField {
+                name,
+                kind: RawKind::Ptr,
+            });
+            continue;
+        }
+        if text.contains('*') {
+            fields.push(RawField {
+                name: last_ident(&text),
+                kind: RawKind::Ptr,
+            });
+            continue;
+        }
+        if text.ends_with(']') {
+            return Err(format!("array field: {text:.40}"));
+        }
+        let name = last_ident(&text);
+        if name.is_empty() {
+            continue;
+        }
+        let ty = text[..text.len() - name.len()].trim().to_owned();
+        fields.push(RawField {
+            name,
+            kind: RawKind::Type(ty),
+        });
+    }
+    Ok(fields)
+}
+
+impl HeaderInfo {
+    fn scalar_layout(&self, ty: &str, depth: usize) -> Option<(usize, usize)> {
+        if depth > 8 {
+            return None;
+        }
+        let normalized: Vec<&str> = ty.split_whitespace().filter(|t| *t != "const").collect();
+        let joined = normalized.join(" ");
+        if let Some(size) = base_scalar_size(&joined) {
+            return Some((size, size));
+        }
+        if normalized.len() == 1
+            && let Some(base) = self.scalar_typedefs.get(&joined)
+        {
+            return self.scalar_layout(base, depth + 1);
+        }
+        None
+    }
+
+    fn layout_named(&mut self, name: &str, depth: usize) -> Result<StructLayout, String> {
+        if depth > 16 {
+            return Err(format!("layout recursion too deep at {name}"));
+        }
+        if let Some(hit) = self.cache.get(name) {
+            return Ok(hit.clone());
+        }
+        let Some((is_union, body)) = self.bodies.get(name).cloned() else {
+            return Err(format!("no struct definition for {name}"));
+        };
+        let layout = self.layout_fields(&body, is_union, depth + 1)?;
+        self.cache.insert(name.to_owned(), layout.clone());
+        Ok(layout)
+    }
+
+    fn type_layout(&mut self, ty: &str, depth: usize) -> Result<StructLayout, String> {
+        if let Some((size, align)) = self.scalar_layout(ty, depth) {
+            return Ok(StructLayout::blank(size, align));
+        }
+        let cleaned = ty
+            .trim()
+            .trim_start_matches("struct ")
+            .trim_start_matches("union ")
+            .trim();
+        let words: Vec<&str> = cleaned.split_whitespace().collect();
+        let name = words.last().copied().unwrap_or(cleaned);
+        self.layout_named(name, depth)
+    }
+
+    fn layout_fields(
+        &mut self,
+        body: &str,
+        is_union: bool,
+        depth: usize,
+    ) -> Result<StructLayout, String> {
+        let raw_fields = parse_raw_fields(body)?;
+        let mut out = StructLayout::blank(0, 1);
+        let mut cursor = 0usize;
+        let mut max_align = 1usize;
+        let mut max_size = 0usize;
+        for raw in raw_fields {
+            let layout = match &raw.kind {
+                RawKind::Ptr => StructLayout::blank(8, 8),
+                RawKind::Type(ty) => self.type_layout(ty, depth)?,
+                RawKind::Nested(member_union, inner) => {
+                    self.layout_fields(inner, *member_union, depth + 1)?
+                }
+            };
+            max_align = max_align.max(layout.align);
+            if is_union {
+                max_size = max_size.max(layout.size);
+                out.fields.push(FieldLayout {
+                    name: raw.name.clone(),
+                    offset: 0,
+                    size: layout.size,
+                });
+            } else {
+                let offset = align_up(cursor, layout.align);
+                out.fields.push(FieldLayout {
+                    name: raw.name.clone(),
+                    offset,
+                    size: layout.size,
+                });
+                cursor = offset + layout.size;
+            }
+            if matches!(raw.kind, RawKind::Nested(..)) || is_union {
+                out.members.insert(raw.name.clone(), layout);
+            }
+        }
+        if is_union {
+            out.size = align_up(max_size, max_align);
+        } else {
+            out.size = align_up(cursor, max_align);
+        }
+        out.align = max_align;
+        Ok(out)
+    }
+}
+
+struct TransformOut {
+    stub: Vec<u8>,
+    tables: Vec<TableData>,
+    entry: String,
+    struct_size: u32,
+    renames: Vec<(String, String)>,
+}
+
+fn transform(source: &[u8], header: &str) -> Result<TransformOut, String> {
+    let blanked = blank_non_code(source);
+    let mut ctx = Ctx {
+        defines: HashMap::new(),
+        symbols: HashMap::new(),
+        fields: HashMap::new(),
+        decls: HashMap::new(),
+        macros: HashMap::new(),
+    };
+    let header_blanked = blank_non_code(header.as_bytes());
+    read_defines(&header_blanked, &mut ctx.defines);
+    read_macros(&header_blanked, &mut ctx.macros);
+    read_defines(&blanked, &mut ctx.defines);
+    read_macros(&blanked, &mut ctx.macros);
+    read_enum(&blanked, b"enum ts_symbol_identifiers", &mut ctx.symbols);
+    read_enum(
+        &blanked,
+        b"enum ts_external_scanner_symbol_identifiers",
+        &mut ctx.symbols,
+    );
+    read_enum(&blanked, b"enum ts_field_identifiers", &mut ctx.fields);
+    ctx.decls = read_decls(&blanked);
+    if ctx.symbols.is_empty() {
+        return Err("no ts_symbol_identifiers enum".to_owned());
+    }
+    let field_map = language_field_map(&blanked, &ctx.decls)?;
+    let entry =
+        language_entry(&blanked).ok_or_else(|| "no tree_sitter_* entry function".to_owned())?;
+
+    let mut header_info = parse_header(header);
+    let language_layout = header_info.layout_named("TSLanguage", 0)?;
+    let mut field_offsets: HashMap<String, u32> = HashMap::new();
+    for field in &language_layout.fields {
+        field_offsets.insert(field.name.clone(), field.offset as u32);
+    }
+    if let Some(ext) = language_layout.members.get("external_scanner") {
+        let base = field_offsets.get("external_scanner").copied().unwrap_or(0);
+        for inner in &ext.fields {
+            field_offsets.insert(
+                format!("ext_scanner_{}", inner.name),
+                base + inner.offset as u32,
+            );
+        }
+    }
+
+    let mut tables: Vec<TableData> = Vec::new();
+    let mut replacements: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    // Clone layouts we need out of header_info borrows.
+    let parse_actions_layout = header_info.layout_named("TSParseActionEntry", 0).ok();
+    for field in PATCH_FIELDS {
+        let Some(array_name) = field_map.get(*field) else {
+            continue;
+        };
+        let Some(decl) = ctx.decls.get(array_name) else {
+            return Err(format!("field {field} array {array_name} not declared"));
+        };
+        let data = (|| -> Result<Vec<u8>, String> {
+            if *field == "parse_table" {
+                extract_parse_table(source, &blanked, decl, &ctx)
+            } else if *field == "parse_actions" {
+                let layout = parse_actions_layout
+                    .as_ref()
+                    .ok_or_else(|| "no TSParseActionEntry layout".to_owned())?;
+                extract_parse_actions(source, &blanked, decl, &ctx, layout)
+            } else if header_info.bodies.contains_key(&decl.type_name.clone()) {
+                let layout = header_info.layout_named(&decl.type_name.clone(), 0)?;
+                extract_struct_array(source, &blanked, decl, &ctx, &layout)
+            } else {
+                let (width, _) = header_info
+                    .scalar_layout(&decl.type_name, 0)
+                    .ok_or_else(|| format!("unknown scalar type {} for {field}", decl.type_name))?;
+                extract_flat(source, &blanked, decl, &ctx, width)
+            }
+        })()
+        .map_err(|e| format!("field {field} array {array_name}: {e}"))?;
+        let struct_offset = field_offsets
+            .get(*field)
+            .copied()
+            .ok_or_else(|| format!("field {field} not in TSLanguage layout"))?;
+        // Sized arrays become tentative definitions without `const` and
+        // without an initializer: Mach-O/clang places those in zerofill
+        // (__bss) instead of emitting megabytes of zero bytes into
+        // __const for `static const T name[dims] = {0}`. Unsized arrays
+        // keep the one-element `{0}` stub (a few bytes either way).
+        let sized = !decl.dims.is_empty() && decl.dims.iter().all(|d| !d.trim().is_empty());
+        if sized {
+            let mut end = decl.init.1;
+            while end < blanked.len() && blanked[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            if blanked.get(end) != Some(&b';') {
+                return Err(format!("field {field}: declaration has no ';'"));
+            }
+            let dims = decl
+                .dims
+                .iter()
+                .map(|d| format!("[{}]", d.trim()))
+                .collect::<String>();
+            let text = format!("static {} {}{};", decl.type_name, array_name, dims);
+            replacements.push((decl.start, end + 1, text.into_bytes()));
+        } else {
+            replacements.push((decl.init.0, decl.init.1, b"{0}".to_vec()));
+        }
+        tables.push(TableData {
+            struct_offset,
+            data,
+        });
+    }
+    if tables.is_empty() {
+        return Err("no patchable tables found".to_owned());
+    }
+
+    replacements.sort_unstable_by_key(|&(start, _, _)| start);
+    let mut stub: Vec<u8> = Vec::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for (start, end, text) in replacements {
+        if start < cursor {
+            return Err("overlapping initializer spans".to_owned());
+        }
+        stub.extend_from_slice(&source[cursor..start]);
+        stub.extend_from_slice(&text);
+        cursor = end;
+    }
+    stub.extend_from_slice(&source[cursor..]);
+    // Rename every externally visible symbol our stub archive defines (the
+    // entry point and the external-scanner hooks): the grammar crate
+    // archive defines the same names, and a duplicate symbol would make
+    // the linker bind crate references to the stubbed tables.
+    let mut renames: Vec<(String, String)> = vec![(entry.clone(), format!("{entry}__patched"))];
+    for name in external_scanner_fns(&blanked, &ctx.decls) {
+        if !name.is_empty() && name != "NULL" {
+            renames.push((name.clone(), format!("{name}__patched")));
+        }
+    }
+    Ok(TransformOut {
+        stub,
+        tables,
+        entry,
+        struct_size: language_layout.size as u32,
+        renames,
+    })
+}

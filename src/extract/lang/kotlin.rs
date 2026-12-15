@@ -6,10 +6,20 @@ use super::java::{header, jvm_flags, jvm_import};
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_kotlin)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::kotlin()
+}
+
+#[cfg(not(grammar_patched_kotlin))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_kotlin_ng::LANGUAGE.into()
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Kotlin,
-    language: |_| tree_sitter_kotlin_ng::LANGUAGE.into(),
+    language,
     query: include_str!("../queries/kotlin.scm"),
     hooks: Hooks {
         exported,

@@ -9,11 +9,21 @@ use crate::domain::filetype::FileType;
 use crate::domain::name::Name;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 
+#[cfg(grammar_patched_csharp)]
+fn language(_path: &str) -> tree_sitter::Language {
+    crate::extract::grammars::csharp()
+}
+
+#[cfg(not(grammar_patched_csharp))]
+fn language(_path: &str) -> tree_sitter::Language {
+    tree_sitter_c_sharp::LANGUAGE.into()
+}
+
 #[cfg(feature = "lang-csharp")]
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::CSharp,
-    language: |_| tree_sitter_c_sharp::LANGUAGE.into(),
+    language,
     query: include_str!("../queries/csharp.scm"),
     hooks: Hooks {
         exported,
