@@ -600,6 +600,11 @@ fn validate(bytes: &[u8], kind: Kind, version: u32) -> Result<Validated, OpenErr
     if read_u64(32) != xxh3_64(table) {
         return Err(OpenError::Invalid("checksum"));
     }
+    // Alignment padding past the block table is covered by no checksum; the
+    // writers zero it, so anything else is corruption the rebuild must heal.
+    if bytes[ranges[count].end..].iter().any(|byte| *byte != 0) {
+        return Err(OpenError::Invalid("trailing padding"));
+    }
     let (mut starts, mut checksums) = (Vec::with_capacity(count), Vec::new());
     let mut position = 0usize;
     for range in &ranges[..count] {
@@ -652,6 +657,27 @@ mod tests {
         assert_eq!(container.section(1), b"");
         assert_eq!(container.section(2), &[7u8; 100]);
         assert_eq!(container.section(3), b"");
+        Ok(())
+    }
+
+    #[test]
+    fn trailing_padding_corruption_is_invalid() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::FileExt;
+
+        let dir = TestDir::new("container-trailing")?;
+        let path = dir.path().join("files");
+        write(&path, &build(Kind::Files, &[b"abc"]))?;
+        // The image ends in zero alignment padding past the block table; a
+        // flipped padding byte must invalidate the container so the rebuild
+        // heals it instead of preserving it.
+        let len = fs::metadata(&path)?.len();
+        let file = fs::OpenOptions::new().write(true).open(&path)?;
+        file.write_all_at(&[1], len - 1)?;
+        drop(file);
+        assert!(matches!(
+            Container::open(&path, Kind::Files),
+            Err(OpenError::Invalid("trailing padding"))
+        ));
         Ok(())
     }
 

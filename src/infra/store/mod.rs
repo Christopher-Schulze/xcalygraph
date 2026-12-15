@@ -36,6 +36,18 @@ pub fn shard_of(path: &str) -> usize {
     (xxh3_64(path.as_bytes()) % SHARDS as u64) as usize
 }
 
+/// Section bytes after verifying their blocks: loaders that consume a whole
+/// section (meta, files, facts, git) must not trust unverified bytes, unlike
+/// the derived image whose accessors verify the ranges they touch.
+fn verified_section(container: &Container, index: usize) -> Result<&[u8], OpenError> {
+    let bytes = container.section(index);
+    if container.verify_range(index, 0..bytes.len()) {
+        Ok(bytes)
+    } else {
+        Err(OpenError::Invalid("checksum"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Meta {
     pub extraction_version: u32,
@@ -74,7 +86,8 @@ impl Store {
     /// Reads metadata from a known compatible container version.
     pub fn read_meta_version(&self, version: u32) -> Result<Meta, OpenError> {
         let container = Container::open_version(&self.path("meta"), Kind::Meta, version)?;
-        decode_meta(container.section(0)).map_err(|_| OpenError::Invalid("meta content"))
+        decode_meta(verified_section(&container, 0)?)
+            .map_err(|_| OpenError::Invalid("meta content"))
     }
 
     pub fn write_meta(&self, meta: &Meta) -> io::Result<u64> {
@@ -91,7 +104,8 @@ impl Store {
 
     pub fn read_files(&self) -> Result<Vec<FileRecord>, OpenError> {
         let container = Container::open(&self.path("files"), Kind::Files)?;
-        decode_files(container.section(0)).map_err(|_| OpenError::Invalid("files content"))
+        decode_files(verified_section(&container, 0)?)
+            .map_err(|_| OpenError::Invalid("files content"))
     }
 
     pub fn write_files(&self, records: &[FileRecord]) -> io::Result<u64> {
@@ -127,9 +141,10 @@ impl Store {
     /// Source hash and facts of every file in the shard, sorted by path.
     pub fn read_shard(&self, shard: usize) -> Result<Vec<(String, u128, Facts)>, OpenError> {
         let container = Container::open(&self.shard_path(shard), Kind::Facts)?;
-        let (Some(table), Some(bytes)) =
-            (inflate(container.section(0)), inflate(container.section(1)))
-        else {
+        let (Some(table), Some(bytes)) = (
+            inflate(verified_section(&container, 0)?),
+            inflate(verified_section(&container, 1)?),
+        ) else {
             return Err(OpenError::Invalid("facts compression"));
         };
         let decode = || -> DecodeResult<Vec<(String, u128, Facts)>> {
@@ -169,6 +184,8 @@ impl Store {
     /// Cached git history analyses if they were computed at `head`.
     pub fn read_history(&self, head: &str) -> Option<History> {
         let container = Container::open(&self.path("git"), Kind::Git).ok()?;
+        verified_section(&container, 0).ok()?;
+        verified_section(&container, 1).ok()?;
         let decode = || -> DecodeResult<Option<History>> {
             let mut decoder = Decoder::with_table(container.section(1), container.section(0))?;
             if decoder.str()? != head {
@@ -445,6 +462,34 @@ mod tests {
         assert!(matches!(store.read_shard(8), Err(OpenError::Missing)));
         assert!(store.drop_all()?);
         assert!(!store.drop_all()?);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupted_shard_section_is_a_checksum_error() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = TestDir::new("store-corrupt-shard")?;
+        let store = Store::new(dir.path().join("index"));
+        store.create_dirs()?;
+        let facts = Facts {
+            lines: 3,
+            ..Facts::default()
+        };
+        let hash = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00u128;
+        store.write_shard(7, &[("src/a.go", hash, &facts)])?;
+        let path = store.shard_path(7);
+        let container = Container::open(&path, Kind::Facts).map_err(|e| e.to_string())?;
+        let at = container.section_range(1).start + 2;
+        drop(container);
+        let mut file = fs::OpenOptions::new().write(true).open(&path)?;
+        file.seek(SeekFrom::Start(at as u64))?;
+        file.write_all(&[0xff])?;
+        drop(file);
+        assert!(matches!(
+            store.read_shard(7),
+            Err(OpenError::Invalid("checksum"))
+        ));
         Ok(())
     }
 

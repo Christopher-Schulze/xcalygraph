@@ -382,14 +382,14 @@ Location: `<index-dir>/<root basename>-<XXH3-64 hex of the canonical root path>/
 | `meta` | format version, extraction version, binary version, canonical root, write time | a refresh has changes |
 | `files` | per file: path, size, mtime_ns, optional device/inode/status-change time, content hash, role, language, shard | file set or stat records change |
 | `facts/NN` (64 shards by path hash) | per-file source hash and fact records, shard-local string table | a file of the shard changes or its stored facts do not match the file table |
-| `derived` | interned strings, symbol table, CSR graph, ranks, modules, search index, test map, audit data | derived content changes |
+| `derived` | segmented image: interned strings, file and symbol tables, CSR graph, ranks, modules, search index, test map, audit data | derived content changes |
 | `used` | empty; its mtime is the last use for `ls` | a writing query when older than an hour |
 | `git` | churn, co-change, hotspots keyed by HEAD and analysis version | key changes and git data is requested |
 | `lock` | writer lock | never |
 
-- Encoding: little-endian fixed-size records; strings as (offset, length) into string tables; 64-byte aligned sections; header with magic, format version and XXH3-64 checksum; fact records include a per-file coverage status, the source XXH3-128 hash, sparse source identities, packed import re-export/type-only flags, exact reference/declaration byte positions, optional half-open binding visibility ranges and Rust Unix/non-Unix gate flags; derived records include validated sparse TypeScript interface groups; fact shard sections deflated; search postings as delta-varint (node, term frequencies) pairs.
-- Writes: new exclusively created temp file in the same directory (`O_CREAT|O_EXCL`; an existing entry or symlink is skipped, never opened) -> rename; no fsync; unchanged files untouched; install and update use the same primitive. A checksum mismatch or truncation on open rebuilds that file.
-- Reads: memory-mapped, zero-copy.
+- Encoding: little-endian fixed-size records; strings as (offset, length) into string tables; 64-byte aligned sections; header with magic, format version, payload length, block-table checksum (offset 32) and directory checksum (offset 40); the directory has one entry per section plus a final block-checksum table entry (`u32` block count and one XXH3-64 per 64 KiB block per section); fact records include a per-file coverage status, the source XXH3-128 hash, sparse source identities, packed import re-export/type-only flags, exact reference/declaration byte positions, optional half-open binding visibility ranges and Rust Unix/non-Unix gate flags; derived records include validated sparse TypeScript interface groups; fact shard sections deflated; search postings as delta-varint (node, term frequencies) pairs. `derived` is a segmented image (kind `Image`, format 31): 128 segments by the top 7 bits of the 40-bit path hash, each with symbol, outgoing-symbol, outgoing-file and incoming sections (12-byte records, rebased offsets), plus global sections at legacy slots (symbol and adjacency slots empty); files are segment-major, symbols keep extraction order inside their file, node numbering stays symbol-first then files.
+- Writes: new exclusively created temp file in the same directory (`O_CREAT|O_EXCL`; an existing entry or symlink is skipped, never opened) -> rename; no fsync; unchanged files untouched; install and update use the same primitive. `derived` publication clones the current image (`clonefile`/`FICLONE` where available), patches changed sections (same-length in place, others appended with directory updates), recomputes the block table and checksums, and renames the clone over the original; a whole rewrite replaces patching when no valid image or clone is available or more than half of the file is free space. A checksum mismatch or truncation rebuilds that file.
+- Reads: memory-mapped, zero-copy. Open verifies header, directory checksum, section bounds and the block table only; every query block-verifies the global tables and segment symbol sections at open, and the string blob, postings and segment adjacency by touched range on use, memoized per block.
 - Listing and safe cleanup also recognize format-8 through format-15, format-21 and format-22 containers; queries require the current format and writable queries rebuild older indexes.
 
 ## 10. Skill, install, update
@@ -423,7 +423,7 @@ Reference: Apple Silicon laptop, warm filesystem cache, corpus of 8,000 tracked 
 | refresh after a single-file change | max 500 ms |
 | query compute (`find`, `show`) | max 20 ms |
 | index size | max 30 MB |
-| bytes written per single-file change | changed fact shard + file table + `derived`; max 20 MB |
+| bytes written per single-file change | changed fact shard + file table + patched `derived` sections; max 20 MB |
 | peak RSS, full build | max 400 MB |
 | skill size | max 1000 tokens |
 
