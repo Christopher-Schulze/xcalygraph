@@ -113,8 +113,8 @@ impl<'a> Index<'a> {
                     if other_module != module {
                         continue;
                     }
-                    let other_facts = self.facts(other as u32)?;
-                    for (local, symbol) in other_facts.symbols.iter().enumerate() {
+                    let other_surface = self.surface(other as u32)?;
+                    for (local, symbol) in other_surface.symbols.iter().enumerate() {
                         if symbol.parent.is_none()
                             && crate::extract::lang::typescript::declaration_name_may_match(
                                 &symbol.name,
@@ -158,25 +158,25 @@ impl<'a> Index<'a> {
         for (&target, parts) in &groups {
             let original = &self.symbols[target as usize];
             let local = target.checked_sub(self.base[original.file as usize])?;
-            let original_facts = self.facts(original.file)?;
+            let original_surface = self.surface(original.file)?;
             let expected = format!(
                 "interface_declaration:9:interface:{}:{}",
                 original.name.len(),
                 original.name
             );
-            if original_facts.source_identity(SourceIdentityKind::InterfaceHeader, local)
+            if original_surface.source_identity(SourceIdentityKind::InterfaceHeader, local)
                 != Some(expected.as_str())
             {
                 return None;
             }
             let original_members =
-                original_facts.source_identity(SourceIdentityKind::InterfaceMembers, local)?;
+                original_surface.source_identity(SourceIdentityKind::InterfaceMembers, local)?;
             let mut members = Vec::new();
             for &part in parts {
                 let symbol = &self.symbols[part as usize];
                 let local = part.checked_sub(self.base[symbol.file as usize])?;
                 members.push(
-                    self.facts(symbol.file)?
+                    self.surface(symbol.file)?
                         .source_identity(SourceIdentityKind::InterfaceMembers, local)?,
                 );
             }
@@ -215,8 +215,10 @@ impl<'a> Index<'a> {
             .any(|(file, record)| match record.file_type {
                 Some(FileType::Vue | FileType::Svelte | FileType::Astro) => true,
                 Some(FileType::TypeScript) => self
-                    .facts(file as u32)
-                    .and_then(|facts| facts.source_identity(SourceIdentityKind::TypeScriptScope, 0))
+                    .surface(file as u32)
+                    .and_then(|surface| {
+                        surface.source_identity(SourceIdentityKind::TypeScriptScope, 0)
+                    })
                     .is_none_or(|scope| !matches!(scope, "clear" | "augmentations")),
                 _ => false,
             })
@@ -234,12 +236,12 @@ impl<'a> Index<'a> {
             }
         }
         let mut groups = Vec::new();
-        for (file, facts) in self.input.facts.iter().enumerate() {
+        for (file, surface) in self.input.surfaces.iter().enumerate() {
             if self.file_type(file as u32) != Some(FileType::TypeScript) {
                 continue;
             }
-            let Some(facts) = facts else { continue };
-            if facts
+            let Some(surface) = surface else { continue };
+            if surface
                 .symbols
                 .iter()
                 .any(|symbol| symbol.parent.is_none() && symbol.name.contains('\\'))
@@ -247,7 +249,7 @@ impl<'a> Index<'a> {
                 continue;
             }
             let mut names: HashMap<&str, Vec<u32>> = HashMap::default();
-            for (local, symbol) in facts
+            for (local, symbol) in surface
                 .symbols
                 .iter()
                 .enumerate()
@@ -259,7 +261,7 @@ impl<'a> Index<'a> {
             }
             for parts in names.values().filter(|parts| parts.len() > 1) {
                 if let Some(group) =
-                    self.prove_typescript_imported_group(file as u32, facts, parts, &module_files)
+                    self.prove_typescript_imported_group(file as u32, surface, parts, &module_files)
                 {
                     groups.push(group);
                 }
@@ -278,11 +280,11 @@ impl<'a> Index<'a> {
     pub(super) fn prove_typescript_imported_group(
         &self,
         file: u32,
-        facts: &Facts,
+        surface: &super::surface::Surface<'_>,
         parts: &[u32],
         module_files: &HashMap<u32, Vec<u32>>,
     ) -> Option<Ids> {
-        let first = facts.symbols.get(parts[0] as usize)?;
+        let first = surface.symbols.get(parts[0] as usize)?;
         if first.kind != Some(SymKind::Iface)
             || self
                 .interface_canonical
@@ -297,7 +299,7 @@ impl<'a> Index<'a> {
         let mut base_name = None;
         let references = super::lock(&self.input.refs[file as usize]);
         for &part in parts {
-            let symbol = facts.symbols.get(part as usize)?;
+            let symbol = surface.symbols.get(part as usize)?;
             if symbol.kind != Some(SymKind::Iface) || symbol.exported != first.exported {
                 return None;
             }
@@ -319,15 +321,16 @@ impl<'a> Index<'a> {
                 reference.name.len(),
                 reference.name
             );
-            if facts.source_identity(SourceIdentityKind::InterfaceHeader, part)
+            if surface.source_identity(SourceIdentityKind::InterfaceHeader, part)
                 != Some(expected.as_str())
             {
                 return None;
             }
-            child_members.push(facts.source_identity(SourceIdentityKind::InterfaceMembers, part)?);
+            child_members
+                .push(surface.source_identity(SourceIdentityKind::InterfaceMembers, part)?);
         }
         let base_name = base_name?;
-        if facts
+        if surface
             .symbols
             .iter()
             .any(|symbol| symbol.parent.is_none() && *symbol.name == *base_name)
@@ -354,12 +357,12 @@ impl<'a> Index<'a> {
         if self.typescript_module_has_other_declaration(symbol.file, &symbol.name, module_files) {
             return None;
         }
-        let base_facts = self.facts(symbol.file)?;
-        if base_facts
+        let base_surface = self.surface(symbol.file)?;
+        if base_surface
             .symbols
             .iter()
             .any(|symbol| symbol.parent.is_none() && symbol.name.contains('\\'))
-            || base_facts
+            || base_surface
                 .symbols
                 .iter()
                 .filter(|candidate| candidate.parent.is_none() && *candidate.name == *symbol.name)
@@ -374,13 +377,13 @@ impl<'a> Index<'a> {
             symbol.name.len(),
             symbol.name
         );
-        if base_facts.source_identity(SourceIdentityKind::InterfaceHeader, local)
+        if base_surface.source_identity(SourceIdentityKind::InterfaceHeader, local)
             != Some(expected.as_str())
         {
             return None;
         }
         let base_members =
-            base_facts.source_identity(SourceIdentityKind::InterfaceMembers, local)?;
+            base_surface.source_identity(SourceIdentityKind::InterfaceMembers, local)?;
         if !crate::extract::lang::typescript::imported_base_members_are_disjoint(
             base_members,
             &child_members,
@@ -394,7 +397,7 @@ impl<'a> Index<'a> {
             let symbol = self.symbols.get(part as usize)?;
             let local = part.checked_sub(self.base[symbol.file as usize])?;
             let members = self
-                .facts(symbol.file)?
+                .surface(symbol.file)?
                 .source_identity(SourceIdentityKind::InterfaceMembers, local)?;
             if !crate::extract::lang::typescript::imported_base_members_are_disjoint(
                 members,
@@ -425,8 +428,8 @@ impl<'a> Index<'a> {
             .flatten()
             .any(|&other| {
                 other != file
-                    && self.facts(other).is_some_and(|facts| {
-                        facts.symbols.iter().any(|symbol| {
+                    && self.surface(other).is_some_and(|surface| {
+                        surface.symbols.iter().any(|symbol| {
                             symbol.parent.is_none()
                                 && crate::extract::lang::typescript::declaration_name_may_match(
                                     &symbol.name,

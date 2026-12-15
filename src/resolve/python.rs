@@ -97,13 +97,13 @@ impl Index<'_> {
     pub(super) fn python_structural_implementations(&self) -> Vec<Pair> {
         let mut protocols = Vec::new();
         let mut concrete = Vec::new();
-        for (file, facts) in self.input.facts.iter().enumerate() {
+        for (file, surface) in self.input.surfaces.iter().enumerate() {
             if self.file_type(file as u32) != Some(FileType::Python) {
                 continue;
             }
-            let Some(facts) = facts else { continue };
-            for (local, class) in facts.symbols.iter().enumerate() {
-                let Some(class_evidence) = facts
+            let Some(surface) = surface else { continue };
+            for (local, class) in surface.symbols.iter().enumerate() {
+                let Some(class_evidence) = surface
                     .source_identity(SourceIdentityKind::Symbol, local as u32)
                     .and_then(|identity| identity.strip_prefix("python:plain-class:"))
                 else {
@@ -112,7 +112,7 @@ impl Index<'_> {
                 if class.kind() != SymKind::Class {
                     continue;
                 }
-                let methods: Vec<_> = facts
+                let methods: Vec<_> = surface
                     .symbols
                     .iter()
                     .enumerate()
@@ -124,7 +124,7 @@ impl Index<'_> {
                     .map(|(index, method)| {
                         Some((
                             method.name.as_ref(),
-                            facts.source_identity(SourceIdentityKind::Symbol, index as u32)?,
+                            surface.source_identity(SourceIdentityKind::Symbol, index as u32)?,
                         ))
                     })
                     .collect::<Option<_>>()
@@ -137,7 +137,7 @@ impl Index<'_> {
                     continue;
                 }
                 let id = self.base[file] + local as u32;
-                if self.python_is_direct_protocol(facts, class, class_evidence) {
+                if self.python_is_direct_protocol(surface, class, class_evidence) {
                     protocols.push((id, methods));
                 } else if *class.signature == *format!("class {}:", class.name) {
                     concrete.push((id, methods));
@@ -165,11 +165,11 @@ impl Index<'_> {
 
     fn python_is_direct_protocol(
         &self,
-        facts: &Facts,
-        class: &crate::domain::facts::Symbol,
+        surface: &super::surface::Surface<'_>,
+        class: &super::surface::SurfaceSymbol,
         direct_import_lines: &str,
     ) -> bool {
-        facts.imports.iter().any(|import| {
+        surface.imports.iter().any(|import| {
             if !matches!(import.spec.as_str(), "typing" | "typing_extensions")
                 || self.python_module(&import.spec).is_some()
                 || import.names.as_slice() != ["Protocol"]
@@ -182,7 +182,7 @@ impl Index<'_> {
                 .any(|line| line.parse::<u32>() == Ok(import.line))
                 && import.line < class.line
                 && *class.signature == *format!("class {}({local}):", class.name)
-                && !facts.imports.iter().any(|other| {
+                && !surface.imports.iter().any(|other| {
                     if std::ptr::eq(other, import) || other.line >= class.line {
                         return false;
                     }
@@ -195,7 +195,7 @@ impl Index<'_> {
                     });
                     bound == Some(local) || other.names.iter().any(|name| name == "*")
                 })
-                && !facts.symbols.iter().any(|symbol| {
+                && !surface.symbols.iter().any(|symbol| {
                     symbol.parent.is_none() && *symbol.name == *local && symbol.line < class.line
                 })
         })
@@ -651,9 +651,9 @@ impl Index<'_> {
             .collect();
         if own.len() > 1 {
             let file = self.symbols[own[0] as usize].file;
-            let direct = self.input.facts[file as usize]
+            let direct = self.input.surfaces[file as usize]
                 .as_ref()
-                .is_some_and(|facts| {
+                .is_some_and(|surface| {
                     own.iter().all(|symbol| {
                         let item = &self.symbols[*symbol as usize];
                         item.file == file
@@ -661,7 +661,7 @@ impl Index<'_> {
                             && symbol
                                 .checked_sub(self.base[file as usize])
                                 .and_then(|local| {
-                                    facts.source_identity(
+                                    surface.source_identity(
                                         SourceIdentityKind::PythonDirectDefinition,
                                         local,
                                     )
@@ -691,11 +691,11 @@ impl Index<'_> {
         let mut uncertain = false;
         for &file in self.modules.files_of(module) {
             let file = file as usize;
-            let Some(facts) = self.input.facts[file].as_ref() else {
+            let Some(surface) = self.input.surfaces[file].as_ref() else {
                 continue;
             };
-            uncertain |= facts.coverage != facts::Coverage::Complete;
-            for (index, import) in facts.imports.iter().enumerate() {
+            uncertain |= surface.coverage != facts::Coverage::Complete;
+            for (index, import) in surface.imports.iter().enumerate() {
                 if import.type_only {
                     continue;
                 }
@@ -713,7 +713,7 @@ impl Index<'_> {
                     };
                 // A function or class body binds its imports locally; its name is not a
                 // module export merely because the import appears in this file.
-                if facts.symbols.iter().any(|symbol| {
+                if surface.symbols.iter().any(|symbol| {
                     matches!(
                         symbol.kind(),
                         SymKind::Fn | SymKind::Method | SymKind::Class
@@ -727,16 +727,17 @@ impl Index<'_> {
                     if definition.file as usize == file
                         && definition.line > import.line
                         && symbol.checked_sub(self.base[file]).and_then(|local| {
-                            facts.source_identity(SourceIdentityKind::PythonDirectDefinition, local)
+                            surface
+                                .source_identity(SourceIdentityKind::PythonDirectDefinition, local)
                         }) == Some("direct")
                     {
                         continue;
                     }
                 }
                 let overwrites = u32::try_from(index).ok().and_then(|index| {
-                    facts.source_identity(SourceIdentityKind::PythonDirectImport, index)
+                    surface.source_identity(SourceIdentityKind::PythonDirectImport, index)
                 }) == Some("direct")
-                    && facts
+                    && surface
                         .imports
                         .iter()
                         .filter(|other| {
@@ -751,7 +752,8 @@ impl Index<'_> {
                         == 1;
                 let replaces_own = own.is_empty()
                     || (u32::try_from(index).ok().and_then(|index| {
-                        facts.source_identity(SourceIdentityKind::PythonImportNoModuleWrite, index)
+                        surface
+                            .source_identity(SourceIdentityKind::PythonImportNoModuleWrite, index)
                     }) == Some("unwritten")
                         && own.iter().all(|symbol| {
                             let symbol = &self.symbols[*symbol as usize];
@@ -833,23 +835,23 @@ impl Index<'_> {
 /// Module named by each import of each Python file (`None` when outside the root), resolved once
 /// so re-export lookups do not rebuild dotted paths per call.
 pub(super) fn import_sources(
-    input: &super::Input,
+    files: &[crate::domain::corpus::FileRecord],
+    surfaces: &[Option<super::surface::Surface<'_>>],
     modules: &super::modules::ModuleMap,
 ) -> Vec<Box<[Option<u32>]>> {
-    input
-        .facts
+    surfaces
         .iter()
         .enumerate()
-        .map(|(file, facts)| {
-            let Some(facts) = facts
-                .as_deref()
-                .filter(|_| input.files[file].file_type == Some(FileType::Python))
+        .map(|(file, surface)| {
+            let Some(surface) = surface
+                .as_ref()
+                .filter(|_| files[file].file_type == Some(FileType::Python))
             else {
                 return Box::default();
             };
             let current = &modules.modules[modules.file_module[file] as usize].name;
-            let is_package = input.files[file].path.ends_with("__init__.py");
-            facts
+            let is_package = files[file].path.ends_with("__init__.py");
+            surface
                 .imports
                 .iter()
                 .map(|import| {

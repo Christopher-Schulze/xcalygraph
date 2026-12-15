@@ -31,7 +31,7 @@ pub(super) fn file_key(path: &str) -> String {
 /// directory they end with.
 pub(super) fn include_dirs(
     files: &[crate::domain::corpus::FileRecord],
-    facts: &[Option<Box<Facts>>],
+    surfaces: &[Option<super::surface::Surface<'_>>],
 ) -> Vec<String> {
     let mut root_dirs: Vec<&str> = files
         .iter()
@@ -40,8 +40,11 @@ pub(super) fn include_dirs(
     root_dirs.sort_unstable();
     root_dirs.dedup();
     let mut dirs: Vec<String> = Vec::new();
-    for (file, facts) in files.iter().zip(facts) {
-        let Some(manifest) = facts.as_ref().and_then(|facts| facts.manifest.as_ref()) else {
+    for (file, surface) in files.iter().zip(surfaces) {
+        let Some(manifest) = surface
+            .as_ref()
+            .and_then(|surface| surface.manifest.as_ref())
+        else {
             continue;
         };
         let base = modules::parent_dir(&file.path);

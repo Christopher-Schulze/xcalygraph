@@ -13,6 +13,7 @@ mod jvm;
 pub mod modules;
 mod python;
 mod rust;
+mod surface;
 #[cfg(feature = "lang-typescript")]
 mod typescript;
 #[cfg(feature = "lang-typescript")]
@@ -39,6 +40,7 @@ use crate::domain::graph::{
 };
 use crate::domain::role::Role;
 use modules::ModuleMap;
+use surface::Surface;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
 pub const RESOLVE_VERSION: u32 = 173;
@@ -54,6 +56,8 @@ pub struct Input<'a> {
     pub refs: &'a [Mutex<Vec<Ref>>],
     /// Facts parallel to `files`; `None` for files indexed by path only.
     pub facts: &'a [Option<Box<Facts>>],
+    /// Surfaces parallel to `files`: the only view resolution has of other files.
+    pub surfaces: &'a [Option<Surface<'a>>],
 }
 
 /// `python_exported` results per (module, re-export depth), then name.
@@ -181,11 +185,16 @@ pub fn build(files: &[FileRecord], mut facts: Vec<Option<Box<Facts>>>) -> Graph 
             )
         })
         .collect();
+    let surfaces: Vec<Option<Surface<'_>>> = facts
+        .iter()
+        .map(|facts| facts.as_deref().map(Surface::new))
+        .collect();
     let mut graph = resolve(
         &Input {
             files,
             refs: &refs,
             facts: &facts,
+            surfaces: &surfaces,
         },
         modules,
     );
@@ -209,7 +218,7 @@ fn move_search_text(graph: &mut Graph, facts: &mut [Option<Box<Facts>>]) {
         let first = file.first_symbol as usize;
         for (symbol, graph_symbol) in facts.symbols.iter_mut().zip(&mut graph.symbols[first..]) {
             graph_symbol.terms = std::mem::take(&mut symbol.terms).into_string();
-            if !is_titled(symbol) {
+            if !is_titled(symbol.kind(), symbol.name.as_str()) {
                 graph_symbol.doc = std::mem::take(&mut symbol.doc).into_string();
             }
         }
@@ -218,8 +227,8 @@ fn move_search_text(graph: &mut Graph, facts: &mut [Option<Box<Facts>>]) {
 
 /// Headings are found by title, routes by kind and path (`GET /api/users`, `action addToCart`);
 /// their file path locates them.
-fn is_titled(symbol: &facts::Symbol) -> bool {
-    symbol.kind() == SymKind::Heading || (symbol.kind() == SymKind::Op && symbol.name.contains(' '))
+fn is_titled(kind: SymKind, name: &str) -> bool {
+    kind == SymKind::Heading || (kind == SymKind::Op && name.contains(' '))
 }
 
 fn resolve(input: &Input, modules: modules::ModuleMap) -> Graph {
@@ -276,16 +285,16 @@ impl<'a> Index<'a> {
     }
 
     fn new(input: &'a Input<'a>, modules: modules::ModuleMap) -> Self {
-        let python_import_sources = python::import_sources(input, &modules);
+        let python_import_sources = python::import_sources(input.files, input.surfaces, &modules);
         let mut rust_generic_parameters: HashMap<(u32, u32), Vec<Box<str>>> = HashMap::default();
         let mut rust_generic_bounds: HashMap<(u32, u32), Vec<RustGenericBound>> =
             HashMap::default();
         let mut rust_path_refs: HashMap<(u32, u32), u32> = HashMap::default();
-        for (file, facts) in input.facts.iter().enumerate() {
+        for (file, surface) in input.surfaces.iter().enumerate() {
             if input.files[file].file_type != Some(FileType::Rust) {
                 continue;
             }
-            if facts.is_none() {
+            if surface.is_none() {
                 continue;
             }
             for (index, reference) in lock(&input.refs[file]).iter().enumerate() {
@@ -320,19 +329,24 @@ impl<'a> Index<'a> {
             }
         }
         let mut base = Vec::with_capacity(input.files.len());
-        let symbol_total = input.facts.iter().flatten().map(|f| f.symbols.len()).sum();
+        let symbol_total = input
+            .surfaces
+            .iter()
+            .flatten()
+            .map(|s| s.symbols.len())
+            .sum();
         let mut symbols = Vec::with_capacity(symbol_total);
-        for (file, facts) in input.facts.iter().enumerate() {
+        for (file, surface) in input.surfaces.iter().enumerate() {
             base.push(symbols.len() as u32);
-            let Some(facts) = facts else { continue };
+            let Some(surface) = surface else { continue };
             let module = &modules.modules[modules.file_module[file] as usize];
             let start = symbols.len() as u32;
-            for symbol in &facts.symbols {
+            for symbol in &surface.symbols {
                 let parent = symbol.parent.map_or(NONE, |parent| start + parent);
                 let mut path = Vec::new();
                 let mut current = symbol.parent;
                 while let Some(index) = current {
-                    let enclosing = &facts.symbols[index as usize];
+                    let enclosing = &surface.symbols[index as usize];
                     path.push(enclosing.name.as_ref());
                     current = enclosing.parent;
                 }
@@ -341,7 +355,7 @@ impl<'a> Index<'a> {
                 if !symbol.owner.is_empty() && path.first() != Some(&symbol.owner.as_ref()) {
                     let nested_in_fn = symbol.parent.is_some_and(|parent| {
                         matches!(
-                            facts.symbols[parent as usize].kind(),
+                            surface.symbols[parent as usize].kind(),
                             SymKind::Fn | SymKind::Method
                         )
                     });
@@ -352,7 +366,7 @@ impl<'a> Index<'a> {
                     }
                 }
                 path.reverse();
-                if is_titled(symbol) {
+                if is_titled(symbol.kind(), symbol.name.as_str()) {
                     let role = input.files[file].role;
                     symbols.push(GraphSymbol {
                         file: file as u32,
@@ -421,9 +435,11 @@ impl<'a> Index<'a> {
             })
             .collect();
         let mut package_names: Vec<Option<String>> = vec![None; modules.modules.len()];
-        for (file, facts) in input.facts.iter().enumerate() {
+        for (file, surface) in input.surfaces.iter().enumerate() {
             let module = modules.file_module[file] as usize;
-            if let Some(package) = facts.as_ref().and_then(|facts| facts.package.as_ref())
+            if let Some(package) = surface
+                .as_ref()
+                .and_then(|surface| surface.package.as_ref())
                 && (package_names[module].is_none()
                     || package_names[module]
                         .as_ref()
@@ -433,17 +449,17 @@ impl<'a> Index<'a> {
             }
         }
         let mut go_requires: Vec<String> = input
-            .facts
+            .surfaces
             .iter()
-            .filter_map(|facts| facts.as_ref()?.manifest.as_ref())
+            .filter_map(|surface| surface.as_ref()?.manifest.as_ref())
             .flat_map(|manifest| manifest.deps.iter().map(|(name, _)| name.clone()))
             .collect();
         go_requires.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         go_requires.dedup();
         let mut interface_canonical = HashMap::default();
-        for (file, facts) in input.facts.iter().enumerate() {
-            let Some(facts) = facts else { continue };
-            for identity in facts.source_identities.as_deref().unwrap_or_default() {
+        for (file, surface) in input.surfaces.iter().enumerate() {
+            let Some(surface) = surface else { continue };
+            for identity in surface.source_identities.unwrap_or_default() {
                 if identity.kind == SourceIdentityKind::InterfaceGroup
                     && let Ok(canonical) = identity.identity.parse::<u32>()
                     && let (Some(part), Some(canonical)) = (
@@ -470,7 +486,7 @@ impl<'a> Index<'a> {
             literal_implementations: HashMap::default(),
             literal_pairs: Vec::new(),
             file_imports: Vec::new(),
-            js_tables: js::tables(input),
+            js_tables: js::tables(input.files, input.surfaces),
             python_import_sources,
             python_exports: Mutex::default(),
             path_index: input
@@ -490,12 +506,12 @@ impl<'a> Index<'a> {
                 names
             },
             named: input
-                .facts
+                .surfaces
                 .par_iter()
-                .map(|facts| {
-                    facts
-                        .as_deref()
-                        .map_or_else(FileNames::default, FileNames::new)
+                .map(|surface| {
+                    surface
+                        .as_ref()
+                        .map_or_else(FileNames::default, FileNames::from_surface)
                 })
                 .collect(),
             by_module: HashMap::default(),
@@ -513,7 +529,7 @@ impl<'a> Index<'a> {
             implementations: HashMap::default(),
             supertypes: HashMap::default(),
             global_usings: Vec::new(),
-            include_dirs: cfamily::include_dirs(input.files, input.facts),
+            include_dirs: cfamily::include_dirs(input.files, input.surfaces),
             includes: Vec::new(),
             tables: HashMap::default(),
         };
@@ -524,8 +540,8 @@ impl<'a> Index<'a> {
             index.typescript_declaration_pairs = pairs;
         }
         index.includes = (0..input.files.len() as u32)
-            .map(|file| match index.facts(file) {
-                Some(facts) if cfamily::is_cfamily(index.file_type(file)) => facts
+            .map(|file| match index.surface(file) {
+                Some(surface) if cfamily::is_cfamily(index.file_type(file)) => surface
                     .imports
                     .iter()
                     .filter_map(|import| index.include_target(file, &import.spec))
@@ -546,12 +562,12 @@ impl<'a> Index<'a> {
 
     fn build_tables(&mut self) {
         let input = self.input;
-        for (file, facts) in input.facts.iter().enumerate() {
-            let Some(facts) = facts else { continue };
+        for (file, surface) in input.surfaces.iter().enumerate() {
+            let Some(surface) = surface else { continue };
             let record_type = input.files[file].file_type;
             if jvm::is_dotnet(input.files[file].file_type) {
                 self.global_usings.extend(
-                    facts
+                    surface
                         .imports
                         .iter()
                         .filter(|import| import.reexport)
@@ -562,14 +578,14 @@ impl<'a> Index<'a> {
             let scope = self.scope_ids[module as usize];
             let base = self.base[file];
             if record_type == Some(FileType::Rust)
-                && facts.imports.iter().any(|import| import.reexport)
+                && surface.imports.iter().any(|import| import.reexport)
             {
                 self.rust_reexporting
                     .entry(module)
                     .or_default()
                     .push(file as u32);
             }
-            for (local, symbol) in facts.symbols.iter().enumerate() {
+            for (local, symbol) in surface.symbols.iter().enumerate() {
                 let id = base + local as u32;
                 if self.canonical_interface(id) != id {
                     continue;
@@ -588,7 +604,7 @@ impl<'a> Index<'a> {
                 } else {
                     symbol
                         .parent
-                        .map(|parent| &facts.symbols[parent as usize])
+                        .map(|parent| &surface.symbols[parent as usize])
                         .filter(|parent| parent.kind().is_type())
                         .map(|parent| parent.name.as_ref())
                 };
@@ -616,7 +632,7 @@ impl<'a> Index<'a> {
                     _ => {
                         // A Julia `module` block wrapping the file is the module unit itself.
                         let in_file_module = symbol.parent.is_some_and(|parent| {
-                            let parent = &facts.symbols[parent as usize];
+                            let parent = &surface.symbols[parent as usize];
                             parent.kind() == SymKind::Mod
                                 && parent.parent.is_none()
                                 && matches!(record_type, Some(FileType::Julia | FileType::Fortran))
@@ -627,7 +643,7 @@ impl<'a> Index<'a> {
                             let mut parent = symbol.parent;
                             let mut only_namespaces = parent.is_some();
                             while let Some(index) = parent {
-                                let enclosing = &facts.symbols[index as usize];
+                                let enclosing = &surface.symbols[index as usize];
                                 if enclosing.kind() != SymKind::Mod {
                                     only_namespaces = false;
                                     break;
@@ -645,15 +661,10 @@ impl<'a> Index<'a> {
                     }
                 }
             }
-            for binding in &facts.bindings {
-                if binding.name.is_empty()
-                    && let Some(scope) = binding.scope
-                {
-                    self.returns
-                        .insert(base + scope, binding.type_name.as_ref());
-                }
+            for &(scope, type_name) in &surface.returns {
+                self.returns.insert(base + scope, type_name);
             }
-            for fields in &facts.fields {
+            for fields in surface.fields {
                 let owner = self.canonical_interface(base + fields.owner);
                 for name in fields.names.iter().filter_map(|name| name.text()) {
                     self.field_names.insert((owner, name));
@@ -663,7 +674,7 @@ impl<'a> Index<'a> {
                         && let Some(name) = name.text()
                     {
                         self.field_types.insert((owner, name), kind.as_str());
-                        if facts
+                        if surface
                             .symbols
                             .get(fields.owner as usize)
                             .is_some_and(|symbol| {
@@ -689,6 +700,11 @@ impl<'a> Index<'a> {
 
     fn facts(&self, file: u32) -> Option<&'a Facts> {
         self.input.facts[file as usize].as_deref()
+    }
+
+    /// Surface of any file: the only legal cross-file view during resolution.
+    fn surface(&self, file: u32) -> Option<&'a Surface<'a>> {
+        self.input.surfaces[file as usize].as_ref()
     }
 
     fn file_type(&self, file: u32) -> Option<FileType> {
@@ -2875,10 +2891,10 @@ impl<'a> Index<'a> {
                 && path.contains('.')
                 && let Some(target_file) = self.file_by_path(file, path)
             {
-                let record = &self.input.facts[target_file as usize];
+                let surface = &self.input.surfaces[target_file as usize];
                 let base = self.base[target_file as usize];
-                let found = record.as_ref().and_then(|facts| {
-                    facts
+                let found = surface.as_ref().and_then(|surface| {
+                    surface
                         .symbols
                         .iter()
                         .position(|symbol| *symbol.name == *name)
@@ -4548,18 +4564,24 @@ impl<'a> Index<'a> {
                     .into_iter()
                     .any(|candidate| self.symbols[candidate as usize].exported);
                 if !exported {
-                    if self.input.facts.iter().enumerate().any(|(file, facts)| {
-                        self.module_of(file as u32) == module
-                            && facts.as_ref().is_some_and(|facts| {
-                                facts
-                                    .source_identity(
-                                        SourceIdentityKind::TypeScriptComplexExports,
-                                        0,
-                                    )
-                                    .is_some()
-                                    || facts.imports.iter().any(|import| import.reexport)
-                            })
-                    }) {
+                    if self
+                        .input
+                        .surfaces
+                        .iter()
+                        .enumerate()
+                        .any(|(file, surface)| {
+                            self.module_of(file as u32) == module
+                                && surface.as_ref().is_some_and(|surface| {
+                                    surface
+                                        .source_identity(
+                                            SourceIdentityKind::TypeScriptComplexExports,
+                                            0,
+                                        )
+                                        .is_some()
+                                        || surface.imports.iter().any(|import| import.reexport)
+                                })
+                        })
+                    {
                         return Receiver::Unknown;
                     }
                     owner_file = augmentation_file;
@@ -4993,8 +5015,8 @@ impl<'a> Index<'a> {
         let imports = &self.file_imports;
         let mut inherited: Vec<(u32, u32, Confidence, u32)> = Vec::new();
         let mut pairs: Vec<(u32, u32, Confidence, u32)> = Vec::new();
-        for (file, facts) in self.input.facts.iter().enumerate() {
-            if facts.is_none() {
+        for (file, surface) in self.input.surfaces.iter().enumerate() {
+            if surface.is_none() {
                 continue;
             }
             let file = file as u32;
@@ -5096,8 +5118,8 @@ impl<'a> Index<'a> {
     fn literal_implementation_pairs(&self) -> (Vec<Pair>, HashMap<u32, Ids>) {
         let mut pairs: Vec<Pair> = Vec::new();
         let mut index: HashMap<u32, Ids> = HashMap::default();
-        for (file, facts) in self.input.facts.iter().enumerate() {
-            if facts.is_none() {
+        for (file, surface) in self.input.surfaces.iter().enumerate() {
+            if surface.is_none() {
                 continue;
             }
             let file = file as u32;
@@ -5518,23 +5540,23 @@ type BindingRank = (std::cmp::Reverse<usize>, u32, u32);
 
 /// Bindings ordered by name, scope (file scope first) and position, so a lookup reads one name's
 /// bindings scope by scope; small files are simply scanned.
-fn sorted_bindings(bindings: &[Binding]) -> Box<[u32]> {
+fn sorted_surface_bindings(bindings: &[(Name, Option<u32>)]) -> Box<[u32]> {
     if bindings.len() <= SCANNED_RECORDS {
         return Box::default();
     }
     let mut order: Ids = (0..bindings.len() as u32).collect();
     order.sort_by(|&a, &b| {
         let (left, right) = (&bindings[a as usize], &bindings[b as usize]);
-        (&*left.name, left.scope, a).cmp(&(&*right.name, right.scope, b))
+        (left.0.as_str(), left.1, a).cmp(&(right.0.as_str(), right.1, b))
     });
     order.into_boxed_slice()
 }
 
 impl FileNames {
-    fn new(facts: &Facts) -> Self {
+    fn from_surface(surface: &Surface<'_>) -> Self {
         Self {
-            bindings: sorted_bindings(&facts.bindings),
-            symbols: sorted_by_name(facts.symbols.len(), |index| &facts.symbols[index].name),
+            bindings: sorted_surface_bindings(&surface.bindings),
+            symbols: sorted_by_name(surface.symbols.len(), |index| &surface.symbols[index].name),
         }
     }
 }

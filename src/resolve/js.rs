@@ -7,7 +7,7 @@ use super::Ids;
 use std::collections::{HashMap, HashSet};
 
 use super::modules::parent_dir;
-use super::{Imports, Index, Input, Target};
+use super::{Imports, Index, Target};
 use crate::domain::facts::{Facts, Manifest, SymKind, TypeScriptProjectConfig};
 use crate::domain::filetype::FileType;
 use crate::domain::role;
@@ -112,7 +112,8 @@ struct RawConfig {
 /// the tree have no entry here.
 fn config_path(
     raw: &HashMap<String, RawConfig>,
-    input: &Input<'_>,
+    files: &[crate::domain::corpus::FileRecord],
+    surfaces: &[Option<super::surface::Surface<'_>>],
     dir: &str,
     target: &str,
 ) -> Option<String> {
@@ -126,28 +127,30 @@ fn config_path(
         join(&joined, "tsconfig.json"),
     ]
     .into_iter()
-    .find(|path| raw.contains_key(path) || empty_json_config(input, path))
+    .find(|path| raw.contains_key(path) || empty_json_config(files, surfaces, path))
 }
 
-fn empty_json_config(input: &Input<'_>, path: &str) -> bool {
-    let Ok(index) = input
-        .files
-        .binary_search_by(|file| file.path.as_str().cmp(path))
-    else {
+fn empty_json_config(
+    files: &[crate::domain::corpus::FileRecord],
+    surfaces: &[Option<super::surface::Surface<'_>>],
+    path: &str,
+) -> bool {
+    let Ok(index) = files.binary_search_by(|file| file.path.as_str().cmp(path)) else {
         return false;
     };
-    let file = &input.files[index];
+    let file = &files[index];
     file.role == role::Role::Config
         && file.file_type == Some(FileType::Json)
-        && input.facts[index]
+        && surfaces[index]
             .as_ref()
-            .and_then(|facts| facts.manifest.as_ref())
+            .and_then(|surface| surface.manifest.as_ref())
             .is_some_and(|manifest| manifest.project_links.is_empty())
 }
 
 fn effective(
     raw: &HashMap<String, RawConfig>,
-    input: &Input<'_>,
+    files: &[crate::domain::corpus::FileRecord],
+    surfaces: &[Option<super::surface::Surface<'_>>],
     path: &str,
     seen: &mut Vec<String>,
 ) -> Option<RawConfig> {
@@ -158,7 +161,7 @@ fn effective(
     let empty;
     let own = if let Some(own) = raw.get(path) {
         own
-    } else if empty_json_config(input, path) {
+    } else if empty_json_config(files, surfaces, path) {
         empty = RawConfig {
             dir: parent_dir(path).to_owned(),
             ..RawConfig::default()
@@ -177,8 +180,8 @@ fn effective(
     // Relative values stay relative to the config that declares them.
     let mut layers = Vec::with_capacity(own.extends.len() + 1);
     for target in &own.extends {
-        let parent = config_path(raw, input, &own.dir, target)?;
-        layers.push(effective(raw, input, &parent, seen)?);
+        let parent = config_path(raw, files, surfaces, &own.dir, target)?;
+        layers.push(effective(raw, files, surfaces, &parent, seen)?);
     }
     let mut rooted = own.clone();
     rooted.paths_dir.clone_from(&own.dir);
@@ -276,10 +279,13 @@ struct JsImportTarget {
     type_file: u32,
 }
 
-pub fn tables(input: &Input) -> JsTables {
+pub fn tables(
+    files: &[crate::domain::corpus::FileRecord],
+    surfaces: &[Option<super::surface::Surface<'_>>],
+) -> JsTables {
     let mut tables = JsTables::default();
     let mut raw = HashMap::new();
-    for (record, facts) in input.files.iter().zip(input.facts) {
+    for (record, surface) in files.iter().zip(surfaces) {
         // SvelteKit's default `$lib` alias; the generated tsconfig declaring it is not checked in.
         let name = role::file_name(&record.path);
         if name.starts_with("svelte.config.") {
@@ -290,7 +296,10 @@ pub fn tables(input: &Input) -> JsTables {
         let dir = parent_dir(&record.path);
         if is_deno_config(name) {
             let map = tables.deno_maps.entry(dir.to_owned()).or_default();
-            match facts.as_ref().and_then(|facts| facts.manifest.as_ref()) {
+            match surface
+                .as_ref()
+                .and_then(|surface| surface.manifest.as_ref())
+            {
                 Some(manifest)
                     if manifest
                         .project_links
@@ -315,7 +324,10 @@ pub fn tables(input: &Input) -> JsTables {
                 .config_of_dir
                 .insert(dir.to_owned(), record.path.clone());
         }
-        let Some(manifest) = facts.as_ref().and_then(|facts| facts.manifest.as_ref()) else {
+        let Some(manifest) = surface
+            .as_ref()
+            .and_then(|surface| surface.manifest.as_ref())
+        else {
             continue;
         };
         if is_project_config(name)
@@ -347,10 +359,10 @@ pub fn tables(input: &Input) -> JsTables {
         if tables.configs.contains_key(&path) {
             continue;
         }
-        let Some(config) = effective(&raw, input, &path, &mut Vec::new()) else {
+        let Some(config) = effective(&raw, files, surfaces, &path, &mut Vec::new()) else {
             continue;
         };
-        let config = resolved(&raw, input, &config);
+        let config = resolved(&raw, files, surfaces, &config);
         pending.extend(config.references.iter().cloned());
         tables.configs.insert(path, config);
     }
@@ -358,7 +370,12 @@ pub fn tables(input: &Input) -> JsTables {
 }
 
 /// Targets of `paths` are relative to the `baseUrl` in effect, else to the config declaring them.
-fn resolved(raw: &HashMap<String, RawConfig>, input: &Input<'_>, config: &RawConfig) -> JsConfig {
+fn resolved(
+    raw: &HashMap<String, RawConfig>,
+    files: &[crate::domain::corpus::FileRecord],
+    surfaces: &[Option<super::surface::Surface<'_>>],
+    config: &RawConfig,
+) -> JsConfig {
     let base = config.base_url.as_deref().unwrap_or(&config.paths_dir);
     let aliases = config
         .paths
@@ -390,7 +407,7 @@ fn resolved(raw: &HashMap<String, RawConfig>, input: &Input<'_>, config: &RawCon
     let references: Option<Vec<String>> = config
         .references
         .iter()
-        .map(|target| config_path(raw, input, &config.dir, target))
+        .map(|target| config_path(raw, files, surfaces, &config.dir, target))
         .collect();
     let references_complete = references.is_some();
     JsConfig {
@@ -1026,10 +1043,10 @@ impl Index<'_> {
         }
         for &file in self.modules.files_of(module) {
             let file = file as usize;
-            let Some(facts) = self.input.facts[file].as_ref() else {
+            let Some(surface) = self.input.surfaces[file].as_ref() else {
                 continue;
             };
-            for import in facts.imports.iter().filter(|import| import.reexport) {
+            for import in surface.imports.iter().filter(|import| import.reexport) {
                 let forwards = import.names.iter().any(|imported| {
                     let exposed = import.alias.as_deref().unwrap_or(imported);
                     exposed == name || (imported == "*" && import.alias.is_none())
