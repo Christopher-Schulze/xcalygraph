@@ -11,6 +11,20 @@ pub fn stage(_name: &str) {}
 #[inline(always)]
 pub fn start() {}
 
+/// Allocations counted since process start (development evidence only).
+#[cfg(feature = "alloc-stats")]
+#[allow(dead_code)]
+pub fn allocations() -> u64 {
+    counting::COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "alloc-stats"))]
+#[allow(dead_code)]
+#[inline(always)]
+pub fn allocations() -> u64 {
+    0
+}
+
 /// Logical bytes a refresh wrote to the index, on stderr with `stage-stats`.
 #[cfg(not(feature = "stage-stats"))]
 #[inline(always)]
@@ -48,7 +62,7 @@ mod counting {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::time::Instant;
 
-    static COUNT: AtomicU64 = AtomicU64::new(0);
+    pub(super) static COUNT: AtomicU64 = AtomicU64::new(0);
     static BYTES: AtomicU64 = AtomicU64::new(0);
     static LIVE: AtomicU64 = AtomicU64::new(0);
     static PEAK: AtomicU64 = AtomicU64::new(0);

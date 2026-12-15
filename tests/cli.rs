@@ -2877,6 +2877,12 @@ fn preserved_mtime_edits_and_replacements_invalidate_the_index() -> TestResult {
             "metadata-only change should stay readable"
         );
         assert_eq!(index_snapshot(&index)?, before, "read-only wrote metadata");
+        // The touch moved the source ctime, which directory fingerprints
+        // carry by design (restored-mtime detection, TASK 232): rebuild the
+        // fresh image at the same metadata state before comparing upgrades.
+        let fresh = dir.0.join("fresh");
+        let _ = fs::remove_dir_all(&fresh);
+        assert!(run_in(&root, &fresh, &["index"])?.status.success());
         let meta = index_for(&index, "repo")?.join("meta");
         for legacy_format in [8_u32, 7] {
             let mut old_format = fs::read(&meta)?;
@@ -2984,6 +2990,7 @@ fn final_tree_decides_the_index_regardless_of_change_order_and_threads() -> Test
     git(&root, &["init", "-q"])?;
     let orders: [&[&str]; 2] = [&["add", "edit", "delete"], &["delete", "add", "edit"]];
     let mut images = Vec::new();
+    let mut indexes = Vec::new();
     for (position, order) in orders.iter().enumerate() {
         let index = dir.0.join(format!("order{position}"));
         // Reset the tree to the starting state, then index it.
@@ -2999,7 +3006,17 @@ fn final_tree_decides_the_index_regardless_of_change_order_and_threads() -> Test
             }
             assert!(run_in(&root, &index, &["index"])?.status.success());
         }
-        images.push(derived_image(&index)?);
+        indexes.push(index);
+    }
+    // Directory fingerprints and file records carry ctimes by design
+    // (restored-mtime detection, TASK 232), and every rewrite above moved
+    // them. One last aged rewrite puts every build at the same metadata
+    // state; refreshing both order indexes recaptures at that state, and
+    // the thread captures below start from it directly.
+    write_aged(&root.join("util.c"), "int util(void) { return 1; }\n")?;
+    for index in &indexes {
+        assert!(run_in(&root, index, &["index"])?.status.success());
+        images.push(derived_image(index)?);
     }
     for threads in ["1", "4"] {
         let index = dir.0.join(format!("threads{threads}"));

@@ -89,6 +89,45 @@ pub fn compare(
     (decisions, deleted)
 }
 
+/// One directory's bulk-listing fingerprint from the writing walk (TASK 232).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirFingerprint {
+    /// Root-relative path (`""` for the root itself).
+    pub path: String,
+    /// XXH3-128 over the raw `getattrlistbulk` buffers, chained in call order.
+    pub fingerprint: u128,
+    /// Latest entry modification or change time in the directory (ns); the scan
+    /// turns it into validity against the racy window at store time.
+    pub latest_ns: i64,
+    /// False inside the racy window or after a denied listing: the directory
+    /// keeps no usable fingerprint.
+    pub valid: bool,
+}
+
+/// One rule file the walk consulted (TASK 232 quiet check).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleInput {
+    /// Absolute path as captured.
+    pub path: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub device: u64,
+    pub inode: u64,
+    /// XXH3-128 of the content; 0 when absent or not hashable (a directory).
+    pub hash: u128,
+    pub present: bool,
+    /// The global gitignore excludes file (at most one such input).
+    pub global: bool,
+    /// A config file the global-excludes resolution consults (TASK 232):
+    /// the stored set of these paths plus their hashes stands in for
+    /// re-resolving the excludes file at quiet-check time.
+    pub config: bool,
+    /// The path lies under the home directory and is stored relative to
+    /// it, so the image does not depend on where home (or the index) sits.
+    pub home_rel: bool,
+}
+
 /// Result of a freshness check.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeSet {
@@ -102,6 +141,13 @@ pub struct ChangeSet {
     pub deleted: Vec<String>,
     /// True when any stored stat record differs from `records` (the file table must be rewritten).
     pub records_changed: bool,
+    /// Directory fingerprints captured by this scan's walk (empty on portable walks).
+    pub dir_fingerprints: Vec<DirFingerprint>,
+    /// Rule inputs consulted by this scan's walk.
+    pub rule_inputs: Vec<RuleInput>,
+    /// True when the scan proved the tree unchanged by fingerprints alone;
+    /// `records` is then empty and the stored records stand.
+    pub fingerprint_quiet: bool,
 }
 
 impl ChangeSet {

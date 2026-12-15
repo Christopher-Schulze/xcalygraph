@@ -15,8 +15,9 @@ use crate::infra::store::container::{Container, FORMAT_VERSION, Kind};
 use crate::infra::store::{self, SHARDS, Store};
 
 // Formats with an unchanged envelope and meta encoding for ownership checks.
-const CLEANUP_FORMATS: [u32; 14] = [
+const CLEANUP_FORMATS: [u32; 15] = [
     FORMAT_VERSION,
+    33,
     32,
     31,
     24,

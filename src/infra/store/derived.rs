@@ -6,6 +6,7 @@ use rayon::prelude::*;
 
 use super::codec::{Decoder, Encoder};
 use super::container::{Container, Kind};
+use crate::domain::corpus::{DirFingerprint, RuleInput};
 use crate::domain::facts::{Coverage, FLAG_TYPESCRIPT_AUGMENTATION, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{
@@ -134,6 +135,37 @@ pub struct TokenRecord {
     pub count: u32,
 }
 
+/// One directory's bulk-listing fingerprint (TASK 232 quiet check).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct DirFpRecord {
+    /// Root-relative directory path string id (`""` for the root itself).
+    pub path: u32,
+    /// 1 when `fp_lo`/`fp_hi` hold a usable fingerprint, else 0.
+    pub valid: u8,
+    pub pad: [u8; 3],
+    pub fp_lo: u64,
+    pub fp_hi: u64,
+}
+
+/// One consulted rule file (TASK 232 quiet check). `flags`: bit 0 present,
+/// bit 1 the global gitignore excludes file, bit 2 a config candidate of
+/// the global-excludes resolution, bit 3 stored relative to home.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct RuleInputRecord {
+    pub path: u32,
+    pub flags: u8,
+    pub pad: [u8; 3],
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub device: u64,
+    pub inode: u64,
+    pub hash_lo: u64,
+    pub hash_hi: u64,
+}
+
 /// Term frequency of one token per field of one node, 4 bits per field (capped at 15);
 /// posting lists are sorted by node and stored as varint pairs (node delta, packed).
 #[derive(Debug, Clone, Copy)]
@@ -192,7 +224,11 @@ mod section {
     pub const NAME_HASHES: usize = 24;
     /// Records-order file index per `NAME_HASHES` entry.
     pub const NAME_FILES: usize = 25;
-    pub const COUNT: usize = 26;
+    /// Per-directory bulk-listing fingerprints, sorted by path (TASK 232).
+    pub const DIR_FINGERPRINTS: usize = 26;
+    /// Consulted rule files, sorted by path (TASK 232).
+    pub const RULE_INPUTS: usize = 27;
+    pub const COUNT: usize = 28;
     /// Per-segment sections of the image format, after the global slots. The global
     /// SYMBOLS/FORWARD/REVERSE slots stay empty in an image.
     pub const SEG_KINDS: usize = 7;
@@ -279,10 +315,14 @@ struct Built {
     ambiguous: Vec<u32>,
     ambiguous_by_file: Vec<[u32; 2]>,
     interface_groups: Vec<[u32; 2]>,
+    dir_fingerprints: Vec<DirFpRecord>,
+    rule_inputs: Vec<RuleInputRecord>,
 }
 
-/// Serializes the graph and its search index into record vectors.
-fn build_records(mut graph: Graph) -> Built {
+/// Serializes the graph and its search index into record vectors. The fingerprint
+/// side data (TASK 232) is interned first, in sorted path order, so string ids
+/// are deterministic; graph strings follow it.
+fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]) -> Built {
     let graph = &mut graph;
     let nodes = graph.node_count();
     let (forward_offsets, forward) = adjacency(nodes, graph, false);
@@ -309,7 +349,40 @@ fn build_records(mut graph: Graph) -> Built {
                 .for_each(|file| file.terms = String::new());
         },
     );
-    let mut strings = Interner::new(graph.files.len() + graph.symbols.len() * 2);
+    let mut strings =
+        Interner::new(graph.files.len() + graph.symbols.len() * 2 + dirs.len() + inputs.len());
+    let mut sorted_dirs: Vec<&DirFingerprint> = dirs.iter().collect();
+    sorted_dirs.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    let dir_fingerprints: Vec<DirFpRecord> = sorted_dirs
+        .iter()
+        .map(|dir| DirFpRecord {
+            path: strings.id(&dir.path),
+            valid: u8::from(dir.valid),
+            pad: [0; 3],
+            fp_lo: dir.fingerprint as u64,
+            fp_hi: (dir.fingerprint >> 64) as u64,
+        })
+        .collect();
+    let mut sorted_inputs: Vec<&RuleInput> = inputs.iter().collect();
+    sorted_inputs.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    let rule_inputs: Vec<RuleInputRecord> = sorted_inputs
+        .iter()
+        .map(|input| RuleInputRecord {
+            path: strings.id(&input.path),
+            flags: u8::from(input.present)
+                | (u8::from(input.global) << 1)
+                | (u8::from(input.config) << 2)
+                | (u8::from(input.home_rel) << 3),
+            pad: [0; 3],
+            size: input.size,
+            mtime_ns: input.mtime_ns,
+            ctime_ns: input.ctime_ns,
+            device: input.device,
+            inode: input.inode,
+            hash_lo: input.hash as u64,
+            hash_hi: (input.hash >> 64) as u64,
+        })
+        .collect();
     let files: Vec<FileRecord> = graph
         .files
         .iter()
@@ -478,6 +551,8 @@ fn build_records(mut graph: Graph) -> Built {
         ambiguous,
         ambiguous_by_file,
         interface_groups,
+        dir_fingerprints,
+        rule_inputs,
     }
 }
 
@@ -627,6 +702,8 @@ pub fn build_image<R>(
     graph: Graph,
     surface_hashes: &[u64],
     name_mentions: &[(u64, u32)],
+    dir_fingerprints: &[DirFingerprint],
+    rule_inputs: &[RuleInput],
     sink: impl FnOnce(&[&[u8]]) -> R,
 ) -> R {
     let symbol_count = graph.symbols.len();
@@ -639,7 +716,7 @@ pub fn build_image<R>(
             hashes[new_file[old] as usize] = hash;
         }
     }
-    let built = build_records(graph);
+    let built = build_records(graph, dir_fingerprints, rule_inputs);
     crate::infra::alloc_stats::stage("derive-records");
     let mut sections: Vec<&[u8]> = vec![&[]; section::IMAGE_COUNT];
     sections[section::STRINGS] = &built.strings_blob;
@@ -664,6 +741,8 @@ pub fn build_image<R>(
     let mention_files: Vec<u32> = name_mentions.iter().map(|&(_, file)| file).collect();
     sections[section::NAME_HASHES] = bytemuck::cast_slice(&mention_hashes);
     sections[section::NAME_FILES] = bytemuck::cast_slice(&mention_files);
+    sections[section::DIR_FINGERPRINTS] = bytemuck::cast_slice(&built.dir_fingerprints);
+    sections[section::RULE_INPUTS] = bytemuck::cast_slice(&built.rule_inputs);
     sections[section::INTERFACE_GROUPS] = bytemuck::cast_slice(&built.interface_groups);
     // Rebased per-segment offset arrays and concatenated incoming records, built before
     // any section borrows them.
@@ -1308,6 +1387,16 @@ impl Derived {
         self.slice(section::NAME_FILES)
     }
 
+    /// Per-directory bulk-listing fingerprints, sorted by path (TASK 232).
+    pub fn dir_fingerprints(&self) -> &[DirFpRecord] {
+        self.slice(section::DIR_FINGERPRINTS)
+    }
+
+    /// Consulted rule files, sorted by path (TASK 232).
+    pub fn rule_inputs(&self) -> &[RuleInputRecord] {
+        self.slice(section::RULE_INPUTS)
+    }
+
     /// Block-verifies every section a tier-1 reconstruction reads for `segments`
     /// (plus the global file/site/stale/name tables); any mismatch sends the
     /// refresh down the full path instead of trusting degraded accessor results.
@@ -1896,7 +1985,7 @@ mod tests {
         };
         let root = crate::infra::testdir::TestDir::new("derived-image-roundtrip")?;
         let path = root.path().join("derived");
-        let bytes = build_image(graph, &[], &[], |sections| {
+        let bytes = build_image(graph, &[], &[], &[], &[], |sections| {
             crate::infra::store::container::build(Kind::Image, sections)
         });
         fs::write(&path, &bytes)?;

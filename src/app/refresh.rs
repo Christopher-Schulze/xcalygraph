@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use super::error::AppError;
 use super::workspace::Workspace;
-use crate::domain::corpus::{ChangeSet, FileRecord};
+use crate::domain::corpus::{ChangeSet, DirFingerprint, FileRecord, RuleInput};
 use crate::domain::facts::{Coverage, Facts};
 use crate::domain::graph::{
     Confidence, Edge, STABLE_PATH_BITS, STABLE_SEGMENTS, STABLE_SYMBOL_BITS, SiteKind,
@@ -50,19 +50,28 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
         if meta.binary_version != derive_version() {
             return Err(AppError::Stale("index stale"));
         }
-        let changes = scan::scan(
+        let derived_for_scan = load_fingerprints(workspace);
+        let previous = derived_for_scan
+            .as_ref()
+            .map(|derived| scan::StoredFingerprints { derived });
+        let changes = scan::scan_fingerprints(
             &workspace.root,
             &workspace.excluded(),
             &stored,
             meta.write_time_ns,
             None,
+            previous,
         )
         .map_err(AppError::io("scan source"))?;
         if changes.has_content_changes() {
             return Err(AppError::Stale("index stale"));
         }
         return Ok(Report {
-            files: changes.records.len(),
+            files: if changes.fingerprint_quiet {
+                stored.len()
+            } else {
+                changes.records.len()
+            },
             ..Report::default()
         });
     }
@@ -78,23 +87,36 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
         (stored, meta.write_time_ns)
     });
     let scan_start = now_ns();
+    let derived_valid = derived_is_valid(workspace);
+    let derived_for_scan = if !rebuilt && derived_valid {
+        load_fingerprints(workspace)
+    } else {
+        None
+    };
+    let previous_fingerprints = derived_for_scan
+        .as_ref()
+        .map(|derived| scan::StoredFingerprints { derived });
     alloc_stats::start();
-    let mut changes = scan::scan(
+    let mut changes = scan::scan_fingerprints(
         &workspace.root,
         &workspace.excluded(),
         &stored,
         write_time_ns,
         Some(&extract_source),
+        previous_fingerprints,
     )
     .map_err(AppError::io("scan source"))?;
     let mut report = Report {
-        files: changes.records.len(),
+        files: if changes.fingerprint_quiet {
+            stored.len()
+        } else {
+            changes.records.len()
+        },
         changed: changes.changed.len(),
         deleted: changes.deleted.len(),
         rebuilt,
         bytes_written: 0,
     };
-    let derived_valid = derived_is_valid(workspace);
     if changes.is_empty() && !rebuilt && derived_valid {
         // The process ends soon: freeing thousands of records would only delay the answer.
         std::mem::forget(changes);
@@ -169,7 +191,14 @@ pub fn refresh(workspace: &Workspace, mode: Mode) -> Result<Report, AppError> {
     report.bytes_written += written;
     stage("shards");
     if changes.has_content_changes() || rebuilt || !derived_valid {
-        report.bytes_written += write_derived(workspace, &changes.records, known, tier1.as_ref())?;
+        report.bytes_written += write_derived(
+            workspace,
+            &changes.records,
+            known,
+            tier1.as_ref(),
+            &changes.dir_fingerprints,
+            &changes.rule_inputs,
+        )?;
     }
     stage("write-derived");
     report.bytes_written += store
@@ -202,6 +231,16 @@ fn derived_is_valid(workspace: &Workspace) -> bool {
         && workspace.store.has_valid_header("derived", Kind::Image)
 }
 
+/// The previous image for the quiet fingerprint check (TASK 232), when it opens
+/// cleanly; any failure leaves the entry-level walk in charge.
+fn load_fingerprints(workspace: &Workspace) -> Option<derived::Derived> {
+    let container = workspace
+        .store
+        .read_container("derived", Kind::Image)
+        .ok()?;
+    derived::Derived::open(container)
+}
+
 /// Rebuilds `derived` from the stored facts, under the writer lock.
 pub fn rederive(workspace: &Workspace) -> Result<(), AppError> {
     let _lock = WriterLock::acquire(&workspace.store.dir, lock::WAIT)
@@ -209,7 +248,27 @@ pub fn rederive(workspace: &Workspace) -> Result<(), AppError> {
     let (records, meta) = stored_state(workspace)
         .ok_or_else(|| AppError::Invalid("index changed during recovery; retry".to_owned()))?;
     invalidate_meta(workspace, &meta)?;
-    write_derived(workspace, &records, no_known_facts(), None)?;
+    // Capture the quiet-check side data at the stored write time so the
+    // rebuilt image matches a fresh build; writing empty fingerprints
+    // would leave the quiet check disabled until the next content change
+    // (the refresh after a repair would early-return on the valid image).
+    // When the tree moved since the stored state, the capture does not
+    // describe `records`, so the side data stays empty and the next
+    // refresh recaptures it with the rewrite its scan already triggers.
+    let (mut dirs, mut inputs) = (Vec::new(), Vec::new());
+    if let Ok(changes) = scan::scan_fingerprints(
+        &workspace.root,
+        &workspace.excluded(),
+        &records,
+        meta.write_time_ns,
+        None,
+        None,
+    ) && changes.records == records
+    {
+        dirs = changes.dir_fingerprints;
+        inputs = changes.rule_inputs;
+    }
+    write_derived(workspace, &records, no_known_facts(), None, &dirs, &inputs)?;
     workspace
         .store
         .write_meta(&meta)
@@ -244,6 +303,8 @@ fn write_derived(
     records: &[FileRecord],
     known: KnownFacts,
     tier1: Option<&Tier1>,
+    dir_fingerprints: &[DirFingerprint],
+    rule_inputs: &[RuleInput],
 ) -> Result<u64, AppError> {
     let mut needed: Vec<Vec<&FileRecord>> = (0..SHARDS).map(|_| Vec::new()).collect();
     for record in records.iter().filter(|record| record.role.is_extracted()) {
@@ -341,10 +402,17 @@ fn write_derived(
         _ => resolve::build(records, facts),
     };
     stage("resolve");
-    let written = derived::build_image(graph, &all_hashes, &mentions, |sections| {
-        stage("derive");
-        workspace.store.write_derived(sections)
-    });
+    let written = derived::build_image(
+        graph,
+        &all_hashes,
+        &mentions,
+        dir_fingerprints,
+        rule_inputs,
+        |sections| {
+            stage("derive");
+            workspace.store.write_derived(sections)
+        },
+    );
     written
         .map(|bytes| bytes + recovered_bytes)
         .map_err(AppError::index_io("write derived data"))

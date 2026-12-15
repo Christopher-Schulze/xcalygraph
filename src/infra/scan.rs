@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_128;
@@ -76,6 +77,20 @@ fn open_source(root: &Path, relative: &str) -> io::Result<File> {
 /// Extracts a file from its bytes; `None` means permission to read it was denied.
 pub type Extract<'a> = &'a (dyn Fn(&FileRecord, Option<&[u8]>) -> Facts + Sync);
 
+/// The previous image for the quiet check (TASK 232): its fingerprint records
+/// and string table resolve record paths without copying them.
+pub struct StoredFingerprints<'a> {
+    pub derived: &'a crate::infra::store::derived::Derived,
+}
+
+fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
+        })
+}
+
 /// What a scan learned about a file's bytes.
 enum Content {
     Read(Vec<u8>),
@@ -90,6 +105,7 @@ type HashedFile = (FileRecord, bool, Option<Box<Facts>>);
 
 /// Walks `root` and compares it with `stored` (sorted by path) as of `write_time_ns`; with
 /// `extract`, also extracts every changed file.
+#[cfg(test)]
 pub fn scan(
     root: &Path,
     excluded: &[PathBuf],
@@ -97,7 +113,44 @@ pub fn scan(
     write_time_ns: i64,
     extract: Option<Extract>,
 ) -> io::Result<ChangeSet> {
-    let walked = walk::walk(root, excluded)?;
+    scan_fingerprints(root, excluded, stored, write_time_ns, extract, None)
+}
+
+/// [`scan`] with the previous image's fingerprint records (TASK 232): when the
+/// quiet check proves the tree unchanged, no entry is walked, parsed or cloned.
+pub fn scan_fingerprints(
+    root: &Path,
+    excluded: &[PathBuf],
+    stored: &[FileRecord],
+    write_time_ns: i64,
+    extract: Option<Extract>,
+    previous: Option<StoredFingerprints<'_>>,
+) -> io::Result<ChangeSet> {
+    let scan_now = now_ns();
+    // Splits the stage counters so the quiet segment measures on its own.
+    if previous.is_some() {
+        alloc_stats::stage("scan");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(previous) = &previous
+        && crate::infra::walk_bulk::quiet(
+            root,
+            previous.derived.dir_fingerprints(),
+            previous.derived.rule_inputs(),
+            &|id| previous.derived.string(id),
+        )
+    {
+        alloc_stats::stage("scan");
+        return Ok(ChangeSet {
+            fingerprint_quiet: true,
+            ..ChangeSet::default()
+        });
+    }
+    let _ = &previous;
+    let walked_output = walk::walk_full(root, excluded)?;
+    let captured_dirs = walked_output.dirs;
+    let captured_inputs = walked_output.inputs;
+    let walked = walked_output.files;
     let (decisions, deleted) = corpus::compare(stored, &walked, write_time_ns);
     // Only C headers ask for their siblings.
     let paths: HashSet<&str> = if walked.iter().any(|stat| stat.path.ends_with(".h")) {
@@ -153,6 +206,17 @@ pub fn scan(
             .iter()
             .zip(stored)
             .any(|(new, old)| new != old);
+    // A directory whose newest entry sits inside the racy window keeps no
+    // fingerprint: the next quiet check walks entry-level until a later write.
+    let threshold = scan_now.saturating_sub(corpus::RACY_WINDOW_NS);
+    changes.dir_fingerprints = captured_dirs
+        .into_iter()
+        .map(|mut dir| {
+            dir.valid = dir.valid && dir.latest_ns < threshold;
+            dir
+        })
+        .collect();
+    changes.rule_inputs = captured_inputs;
     Ok(changes)
 }
 

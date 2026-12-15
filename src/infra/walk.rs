@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use ignore::{DirEntry, WalkBuilder, WalkState};
 
-use crate::domain::corpus::{FileIdentity, Stat};
+use crate::domain::corpus::{DirFingerprint, FileIdentity, RuleInput, Stat};
 
 /// Directory names never descended into.
 pub(super) const PRUNED_NAMES: [&str; 6] = [
@@ -19,14 +19,36 @@ pub(super) const PRUNED_NAMES: [&str; 6] = [
     "graphify-out",
 ];
 
+/// Walk output including the fingerprint side data (TASK 232); both side
+/// collections are empty on the portable walker, which cannot bulk-list.
+pub struct WalkOutput {
+    pub files: Vec<Stat>,
+    pub dirs: Vec<DirFingerprint>,
+    pub inputs: Vec<RuleInput>,
+}
+
 /// Walks `root` in parallel and returns its files sorted by path. `excluded` directories (for
 /// example an index directory inside the root) are pruned.
+#[cfg(test)]
 pub fn walk(root: &Path, excluded: &[PathBuf]) -> io::Result<Vec<Stat>> {
+    walk_full(root, excluded).map(|output| output.files)
+}
+
+/// [`walk`] plus the per-directory fingerprints and consulted rule inputs.
+pub fn walk_full(root: &Path, excluded: &[PathBuf]) -> io::Result<WalkOutput> {
     #[cfg(target_os = "macos")]
-    if let Some(files) = super::walk_bulk::walk(root, excluded) {
-        return Ok(files);
+    if let Some(output) = super::walk_bulk::walk_output(root, excluded) {
+        return Ok(WalkOutput {
+            files: output.files,
+            dirs: output.dirs,
+            inputs: output.inputs,
+        });
     }
-    walk_portable(root, excluded)
+    walk_portable(root, excluded).map(|files| WalkOutput {
+        files,
+        dirs: Vec::new(),
+        inputs: Vec::new(),
+    })
 }
 
 fn walk_portable(root: &Path, excluded: &[PathBuf]) -> io::Result<Vec<Stat>> {

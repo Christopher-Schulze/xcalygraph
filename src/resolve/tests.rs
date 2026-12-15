@@ -173,6 +173,8 @@ fn derived_bytes_are_identical_across_thread_counts() -> Result<(), Box<dyn std:
                 graph,
                 &[],
                 &[],
+                &[],
+                &[],
                 |sections| {
                     crate::infra::store::container::build(
                         crate::infra::store::container::Kind::Image,
