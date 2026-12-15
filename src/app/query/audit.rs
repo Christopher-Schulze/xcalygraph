@@ -445,13 +445,15 @@ fn has_entry_member(index: &Index, owner: u32) -> bool {
 
 /// Whether a member of the type `owner` has an incoming edge from outside the type.
 fn members_used_outside(index: &Index, owner: u32) -> bool {
-    let members: Vec<u32> = index.derived.members(owner).collect();
+    let mut members: Vec<u32> = index.derived.members(owner).collect();
+    members.sort_unstable();
+    members.dedup();
     members.iter().any(|&member| {
         index
             .derived
             .incoming(member)
             .iter()
-            .any(|edge| edge.node != owner && !members.contains(&edge.node))
+            .any(|edge| edge.node != owner && members.binary_search(&edge.node).is_err())
     })
 }
 
@@ -489,10 +491,15 @@ fn implements_supertype(index: &Index, node: u32, owners: &HashMap<u32, u32>) ->
     let Some(&owner) = owners.get(&node) else {
         return false;
     };
-    let name = index
+    // Interned name ids compare equal exactly when the strings do, so the
+    // per-member string resolution (and its memcmp) is unnecessary.
+    let Some(name) = index
         .derived
         .symbol_at(node as usize)
-        .map_or("", |symbol| index.string(symbol.name));
+        .map(|symbol| symbol.name)
+    else {
+        return false;
+    };
     index
         .derived
         .outgoing(owner)
@@ -503,7 +510,7 @@ fn implements_supertype(index: &Index, node: u32, owners: &HashMap<u32, u32>) ->
                 index
                     .derived
                     .symbol_at(member as usize)
-                    .is_some_and(|symbol| index.string(symbol.name) == name)
+                    .is_some_and(|symbol| symbol.name == name)
             })
         })
 }
