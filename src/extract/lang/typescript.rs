@@ -1634,7 +1634,7 @@ pub(in crate::extract) fn string_literal(node: tree_sitter::Node, source: &[u8])
 }
 
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-fn decode_string_content(content: &str) -> Option<Vec<u16>> {
+pub(crate) fn decode_string_content(content: &str) -> Option<Vec<u16>> {
     let mut chars = content.chars().peekable();
     let mut units = Vec::with_capacity(content.len());
     while let Some(ch) = chars.next() {

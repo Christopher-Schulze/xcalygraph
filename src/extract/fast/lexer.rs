@@ -15,6 +15,7 @@ pub enum Tok {
     Str,
     RawStr,
     Rune,
+    Regex,
     LineComment,
     BlockComment,
     Punct,
@@ -32,10 +33,26 @@ pub struct Token {
     pub bad: bool,
 }
 
+/// Whether a `/` may start a regex literal after the previous significant token
+/// (TypeScript/JavaScript mode only; the Go mode never scans regexes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prev {
+    Start,
+    Operand,
+    Operator,
+}
+
 pub struct Lexer<'a> {
     src: &'a [u8],
     pos: usize,
     line: u32,
+    /// TypeScript/JavaScript mode: regex literals and template substitutions.
+    ts: bool,
+    prev: Prev,
+    /// Inside a template literal segment (between backticks and `${` opens).
+    in_template: bool,
+    /// Brace depth per open `${` substitution, innermost last.
+    subst_depths: Vec<usize>,
 }
 
 impl<'a> Lexer<'a> {
@@ -44,7 +61,186 @@ impl<'a> Lexer<'a> {
             src,
             pos: 0,
             line: 1,
+            ts: false,
+            prev: Prev::Start,
+            in_template: false,
+            subst_depths: Vec::new(),
         }
+    }
+
+    /// TypeScript/JavaScript mode: `/re/flags` literals become `Tok::Regex` tokens
+    /// where the previous significant token permits a regex, and template literals
+    /// are split at `${` substitutions (segment tokens are `RawStr`, the `${` rides
+    /// at the end of the opening segment, substitution braces are ordinary tokens,
+    /// and the closing `}` switch resumes segment scanning).
+    #[cfg(feature = "lang-typescript")]
+    pub fn new_ts(src: &'a [u8]) -> Self {
+        // `#!/usr/bin/env node` is a line of its own, not a comment.
+        let pos = if src.starts_with(b"#!") {
+            memchr::memchr(b'\n', src).unwrap_or(src.len())
+        } else {
+            0
+        };
+        Lexer {
+            ts: true,
+            pos,
+            ..Lexer::new(src)
+        }
+    }
+
+    fn regex_allowed(&self) -> bool {
+        self.ts && self.prev != Prev::Operand
+    }
+
+    fn note(&mut self, kind: Tok, start: usize, end: usize) {
+        if matches!(kind, Tok::LineComment | Tok::BlockComment) {
+            return;
+        }
+        self.prev = match kind {
+            Tok::Word => {
+                let word = &self.src[start..end];
+                if matches!(
+                    word,
+                    b"return"
+                        | b"typeof"
+                        | b"instanceof"
+                        | b"in"
+                        | b"of"
+                        | b"new"
+                        | b"delete"
+                        | b"void"
+                        | b"case"
+                        | b"do"
+                        | b"else"
+                        | b"yield"
+                        | b"await"
+                        | b"throw"
+                ) {
+                    Prev::Operator
+                } else {
+                    Prev::Operand
+                }
+            }
+            Tok::Punct => {
+                let byte = self.src[start];
+                if matches!(byte, b')' | b']' | b'}') {
+                    Prev::Operand
+                } else {
+                    Prev::Operator
+                }
+            }
+            _ => Prev::Operand,
+        };
+    }
+
+    fn emit(&mut self, kind: Tok, start: usize, line: u32, bad: bool) -> Token {
+        let token = Token {
+            kind,
+            start: start as u32,
+            end: self.pos as u32,
+            line,
+            bad,
+        };
+        if self.ts {
+            self.note(kind, start, self.pos);
+        }
+        token
+    }
+
+    /// One template literal segment: from `start` (the opening backtick, or the
+    /// first byte after the `}` that closed a substitution; `self.pos` is the
+    /// scan position) up to the closing backtick or the next `${`.
+    fn template_segment(&mut self, start: usize) -> Option<Token> {
+        if start == self.pos {
+            self.src.get(self.pos)?;
+        }
+        let line = self.line;
+        let mut bad = true;
+        let mut opened_subst = false;
+        while let Some(&byte) = self.src.get(self.pos) {
+            match byte {
+                b'\\' => {
+                    self.pos += 1;
+                    if let Some(&escaped) = self.src.get(self.pos) {
+                        if escaped == b'\n' {
+                            self.line += 1;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                b'\n' => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                b'`' => {
+                    self.pos += 1;
+                    bad = false;
+                    self.in_template = false;
+                    break;
+                }
+                b'$' if self.src.get(self.pos + 1) == Some(&b'{') => {
+                    self.pos += 2;
+                    bad = false;
+                    opened_subst = true;
+                    self.in_template = false;
+                    self.subst_depths.push(1);
+                    break;
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        let token = self.emit(Tok::RawStr, start, line, bad);
+        if opened_subst {
+            // A substitution starts a fresh expression position: a regex may follow.
+            self.prev = Prev::Operator;
+        }
+        Some(token)
+    }
+
+    /// One regex literal with flags, scanned from the opening `/`.
+    fn regex_token(&mut self) -> Token {
+        let start = self.pos;
+        let line = self.line;
+        self.pos += 1;
+        let mut in_class = false;
+        let mut bad = true;
+        while let Some(&byte) = self.src.get(self.pos) {
+            match byte {
+                b'\\' => {
+                    if self.src.get(self.pos + 1) == Some(&b'\n') {
+                        break;
+                    }
+                    self.pos += 2;
+                }
+                b'\n' => break,
+                b'[' => {
+                    in_class = true;
+                    self.pos += 1;
+                }
+                b']' => {
+                    in_class = false;
+                    self.pos += 1;
+                }
+                b'/' if !in_class => {
+                    self.pos += 1;
+                    while let Some(&flag) = self.src.get(self.pos) {
+                        if flag.is_ascii_alphabetic() {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    bad = false;
+                    break;
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        self.emit(Tok::Regex, start, line, bad)
     }
 }
 
@@ -60,6 +256,10 @@ impl<'a> Iterator for Lexer<'a> {
     type Item = Token;
 
     fn next(&mut self) -> Option<Token> {
+        if self.ts && self.in_template {
+            let start = self.pos;
+            return self.template_segment(start);
+        }
         loop {
             let byte = *self.src.get(self.pos)?;
             match byte {
@@ -80,13 +280,7 @@ impl<'a> Iterator for Lexer<'a> {
                         }
                         self.pos += 1;
                     }
-                    return Some(Token {
-                        kind: Tok::LineComment,
-                        start: start as u32,
-                        end: self.pos as u32,
-                        line,
-                        bad: false,
-                    });
+                    return Some(self.emit(Tok::LineComment, start, line, false));
                 }
                 b'/' if self.src.get(self.pos + 1) == Some(&b'*') => {
                     let start = self.pos;
@@ -105,13 +299,16 @@ impl<'a> Iterator for Lexer<'a> {
                             self.pos += 1;
                         }
                     }
-                    return Some(Token {
-                        kind: Tok::BlockComment,
-                        start: start as u32,
-                        end: self.pos as u32,
-                        line,
-                        bad,
-                    });
+                    return Some(self.emit(Tok::BlockComment, start, line, bad));
+                }
+                b'/' if self.regex_allowed() => {
+                    return Some(self.regex_token());
+                }
+                b'`' if self.ts => {
+                    let start = self.pos;
+                    self.pos += 1;
+                    self.in_template = true;
+                    return self.template_segment(start);
                 }
                 b'"' | b'\'' | b'`' => {
                     let (kind, quote) = match byte {
@@ -125,7 +322,11 @@ impl<'a> Iterator for Lexer<'a> {
                     let mut bad = true;
                     while let Some(&b) = self.src.get(self.pos) {
                         if kind != Tok::RawStr && b == b'\\' {
-                            self.pos += 2;
+                            self.pos += 1;
+                            if self.ts && self.src.get(self.pos) == Some(&b'\n') {
+                                self.line += 1;
+                            }
+                            self.pos += 1;
                         } else if b == quote {
                             self.pos += 1;
                             bad = false;
@@ -141,32 +342,35 @@ impl<'a> Iterator for Lexer<'a> {
                             self.pos += 1;
                         }
                     }
-                    return Some(Token {
-                        kind,
-                        start: start as u32,
-                        end: self.pos as u32,
-                        line,
-                        bad,
-                    });
+                    return Some(self.emit(kind, start, line, bad));
                 }
-                _ if is_word_start(byte) => {
+                // `.5`, where no operand can own the dot.
+                b'.' if self.regex_allowed()
+                    && self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit) =>
+                {
+                    let start = self.pos;
+                    self.pos += 1;
+                    while self
+                        .src
+                        .get(self.pos)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    {
+                        self.pos += 1;
+                    }
+                    return Some(self.emit(Tok::Number, start, self.line, false));
+                }
+                _ if is_word_start(byte) || (self.ts && byte == b'$') => {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 1;
                     while let Some(&b) = self.src.get(self.pos) {
-                        if is_word_part(b) {
+                        if is_word_part(b) || (self.ts && b == b'$') {
                             self.pos += 1;
                         } else {
                             break;
                         }
                     }
-                    return Some(Token {
-                        kind: Tok::Word,
-                        start: start as u32,
-                        end: self.pos as u32,
-                        line,
-                        bad: false,
-                    });
+                    return Some(self.emit(Tok::Word, start, line, false));
                 }
                 _ if byte.is_ascii_digit() => {
                     let start = self.pos;
@@ -179,25 +383,36 @@ impl<'a> Iterator for Lexer<'a> {
                             break;
                         }
                     }
-                    return Some(Token {
-                        kind: Tok::Number,
-                        start: start as u32,
-                        end: self.pos as u32,
-                        line,
-                        bad: false,
-                    });
+                    return Some(self.emit(Tok::Number, start, line, false));
+                }
+                b'{' if self.ts => {
+                    if let Some(depth) = self.subst_depths.last_mut() {
+                        *depth += 1;
+                    }
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    return Some(self.emit(Tok::Punct, start, line, false));
+                }
+                b'}' if self.ts => {
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    let closes = self.subst_depths.last().is_some_and(|depth| *depth == 1);
+                    let token = self.emit(Tok::Punct, start, line, false);
+                    if closes {
+                        self.subst_depths.pop();
+                        self.in_template = true;
+                    } else if let Some(depth) = self.subst_depths.last_mut() {
+                        *depth -= 1;
+                    }
+                    return Some(token);
                 }
                 _ => {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 1;
-                    return Some(Token {
-                        kind: Tok::Punct,
-                        start: start as u32,
-                        end: self.pos as u32,
-                        line,
-                        bad: false,
-                    });
+                    return Some(self.emit(Tok::Punct, start, line, false));
                 }
             }
         }
@@ -256,6 +471,104 @@ mod tests {
         assert_eq!(tokens.len(), 2);
         assert_eq!(tokens[0].kind, Tok::Str);
         assert!(!tokens[0].bad);
+    }
+
+    fn kinds_ts(src: &[u8]) -> Vec<(Tok, u32, bool)> {
+        Lexer::new_ts(src)
+            .map(|token| (token.kind, token.line, token.bad))
+            .collect()
+    }
+
+    #[test]
+    fn ts_regex_after_operators_and_keywords_only() {
+        assert_eq!(
+            kinds_ts(b"a / b"),
+            [
+                (Tok::Word, 1, false),
+                (Tok::Punct, 1, false),
+                (Tok::Word, 1, false)
+            ]
+        );
+        assert_eq!(
+            kinds_ts(b"x = /a[/]b/gi"),
+            [
+                (Tok::Word, 1, false),
+                (Tok::Punct, 1, false),
+                (Tok::Regex, 1, false)
+            ]
+        );
+        assert_eq!(
+            kinds_ts(b"return /x/"),
+            [(Tok::Word, 1, false), (Tok::Regex, 1, false)]
+        );
+        assert_eq!(
+            kinds_ts(b"f(a / b)"),
+            [
+                (Tok::Word, 1, false),
+                (Tok::Punct, 1, false),
+                (Tok::Word, 1, false),
+                (Tok::Punct, 1, false),
+                (Tok::Word, 1, false),
+                (Tok::Punct, 1, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn ts_template_segments_split_substitutions() {
+        let tokens: Vec<Token> = Lexer::new_ts(b"`a${b}c${d}e`").collect();
+        let texts: Vec<&str> = tokens
+            .iter()
+            .map(|token| {
+                let src = b"`a${b}c${d}e`";
+                std::str::from_utf8(&src[token.start as usize..token.end as usize])
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            tokens.iter().map(|token| token.kind).collect::<Vec<_>>(),
+            [
+                Tok::RawStr,
+                Tok::Word,
+                Tok::Punct,
+                Tok::RawStr,
+                Tok::Word,
+                Tok::Punct,
+                Tok::RawStr,
+            ]
+        );
+        assert_eq!(texts, ["`a${", "b", "}", "c${", "d", "}", "e`"]);
+        assert!(tokens.iter().all(|token| !token.bad));
+        // A nested template inside a substitution.
+        let nested: Vec<Tok> = Lexer::new_ts(b"`a${`b${c}d`}e`")
+            .map(|token| token.kind)
+            .collect();
+        assert_eq!(
+            nested,
+            [
+                Tok::RawStr,
+                Tok::RawStr,
+                Tok::Word,
+                Tok::Punct,
+                Tok::RawStr,
+                Tok::Punct,
+                Tok::RawStr,
+            ]
+        );
+    }
+
+    #[test]
+    fn ts_template_lines_are_counted() {
+        assert_eq!(
+            kinds_ts(b"`a\n${b}\nc` x"),
+            [
+                (Tok::RawStr, 1, false),
+                (Tok::Word, 2, false),
+                (Tok::Punct, 2, false),
+                (Tok::RawStr, 2, false),
+                (Tok::Word, 3, false),
+            ]
+        );
     }
 
     /// Lexer throughput over the real Go corpus (sqlc): run with

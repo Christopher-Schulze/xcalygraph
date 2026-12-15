@@ -4,10 +4,79 @@
 //! coverage, identities); anything else is a bug fixed at its syntax rule, never by a
 //! per-name list. The differential oracle in `tests` proves identity over fixtures here in
 //! the gate (small fixed sample) and over the frozen corpora with `--ignored` (in
-//! `test.sh --all`).
+//! `cargo test --locked --bins -- --ignored differential_oracle`).
 
+#[cfg(feature = "lang-go")]
 pub mod go;
 pub mod lexer;
+#[cfg(feature = "lang-typescript")]
+pub mod typescript;
+
+/// One comment's text with its markers removed, per line (mirrors the engine).
+fn strip_comment(text: &str) -> String {
+    // Byte-wise twin of the engine's trim chain: every `trim_*_matches` with a
+    // string pattern builds a searcher, which dominated doc extraction.
+    fn trim_ws(s: &str) -> &str {
+        match s.char_indices().find(|&(_, ch)| !ch.is_whitespace()) {
+            None => "",
+            Some((start, _)) => {
+                let end = s[start..]
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, ch)| !ch.is_whitespace())
+                    .map_or(start, |(i, ch)| start + i + ch.len_utf8());
+                &s[start..end]
+            }
+        }
+    }
+    fn strip_rep<'a>(mut s: &'a str, pat: &str) -> &'a str {
+        while let Some(rest) = s.strip_prefix(pat) {
+            s = rest;
+        }
+        s
+    }
+    fn strip_rep_end<'a>(mut s: &'a str, pat: &str) -> &'a str {
+        while let Some(rest) = s.strip_suffix(pat) {
+            s = rest;
+        }
+        s
+    }
+    fn strip_char_rep(mut s: &str, ch: char) -> &str {
+        while let Some(rest) = s.strip_prefix(ch) {
+            s = rest;
+        }
+        s
+    }
+    fn process_line(line: &str) -> &str {
+        let s = trim_ws(line);
+        let s = strip_rep(s, "///");
+        let s = strip_rep(s, "//");
+        let s = strip_rep(s, "/**");
+        let s = strip_rep(s, "/*");
+        let s = strip_rep_end(s, "*/");
+        let s = strip_char_rep(s, '*');
+        let s = strip_char_rep(s, '#');
+        let s = strip_rep(s, "--");
+        trim_ws(s)
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    let mut first = true;
+    while !rest.is_empty() {
+        let (line, next) = match rest.find('\n') {
+            Some(index) => (&rest[..index], &rest[index + 1..]),
+            None => (rest, ""),
+        };
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(process_line(line));
+        rest = next;
+    }
+    out
+}
 
 #[cfg(all(test, feature = "lang-go"))]
 #[allow(clippy::expect_used)]
@@ -118,6 +187,39 @@ mod tests {
             return Some(format!(
                 "incomplete: fast {} != engine {}",
                 fast.incomplete, engine.incomplete
+            ));
+        }
+        match (
+            &fast.facts.source_identities,
+            &engine.facts.source_identities,
+        ) {
+            (None, None) => {}
+            (Some(x), Some(y)) => {
+                if let Some(diff) = vec_diff("source_identities", x, y) {
+                    return Some(diff);
+                }
+            }
+            (x, y) => {
+                return Some(format!(
+                    "source_identities presence: fast {} != engine {}",
+                    x.is_some(),
+                    y.is_some()
+                ));
+            }
+        }
+        if fast.identities != engine.identities {
+            let index = fast
+                .identities
+                .iter()
+                .zip(engine.identities.iter())
+                .position(|(x, y)| x != y)
+                .unwrap_or(usize::MIN);
+            return Some(format!(
+                "identities: len {} (fast) != {} (engine); first diff at {index}: fast {:?} != engine {:?}",
+                fast.identities.len(),
+                engine.identities.len(),
+                fast.identities.get(index),
+                engine.identities.get(index),
             ));
         }
         None
@@ -253,7 +355,7 @@ mod tests {
     /// Full-corpus oracle with bail-share report: `cargo test -- --ignored differential_oracle_corpus_full`
     /// (the gate's `--all` mode runs it when the corpus is present).
     #[test]
-    #[ignore = "full-corpus differential; run through test.sh --all"]
+    #[ignore = "full-corpus differential; run with --ignored"]
     fn differential_oracle_corpus_full() {
         let files = corpus_go_files();
         assert!(!files.is_empty(), "sqlc corpus absent");
@@ -380,6 +482,541 @@ mod tests {
         }
         let mb = total as f64 / 1e6;
         eprintln!("go throughput: {} files, {mb:.2} MB", sources.len());
+        eprintln!("fast  : {fast_best:.3}s ({:.1} MB/s)", mb / fast_best);
+        eprintln!("engine: {engine_best:.3}s ({:.1} MB/s)", mb / engine_best);
+        eprintln!("ratio : {:.1}x", engine_best / fast_best);
+    }
+
+    // TypeScript/JavaScript oracle (TASK 227 subtask 3). The skim bails on
+    // `.tsx`/`.jsx` (JSX), `.js`/`.cjs` (tree-based CommonJS post-parse) and
+    // ambient augmentations; the oracle proves identical-or-bail everywhere.
+
+    const TS_FIXTURES: &[(&str, &str)] = &[
+        (
+            "x.ts",
+            "import def, { a, b as c, type T } from \"mod\";\nimport * as ns from \"ns\";\nimport \"side\";\nimport type { U } from \"types\";\nconst v = def(a, c, ns);\n",
+        ),
+        (
+            "x.ts",
+            "export const x = 1;\nexport function f(p: number): string { return \"\"; }\nexport class C extends B implements I { m() { return x; } }\nexport interface I { m(): number }\nexport type A = string | number;\nexport enum E { A, B }\n",
+        ),
+        (
+            "x.ts",
+            "export { f as g, C } from \"mod\";\nexport * from \"all\";\nexport * as ns from \"ns2\";\nimport { h } from \"./h\";\nexport { h };\n",
+        ),
+        (
+            "x.ts",
+            "const { a, b: renamed = 2, ...rest } = obj;\nlet [x, , y = 3] = arr;\nvar z: string = \"s\";\nfunction f({ p, q }: Opts, [r]: Pair) { return p; }\n",
+        ),
+        (
+            "x.ts",
+            "const add = (a: number, b: number) => a + b;\nconst named = function inner(this: void, x: any) { return x; };\nasync function* gen() { yield await fetchIt(); }\nfunction over(x: string): string;\nfunction over(x: number): number;\nfunction over(x: unknown) { return x; }\n",
+        ),
+        (
+            "x.ts",
+            "class C extends Base implements Shape {\n  static count = 0;\n  #secret = 1;\n  private name: string;\n  get label() { return this.name; }\n  set label(v: string) { this.name = v; }\n  async load() { return this.#secret; }\n  static create() { return new C(); }\n}\n",
+        ),
+        (
+            "x.ts",
+            "interface I extends J {\n  x: number;\n  y?: string;\n  m(a: number): boolean;\n  [k: string]: unknown;\n}\ntype T = { a: number } & { b: string };\ndeclare module \"ambient\" { export const q: number; }\n",
+        ),
+        (
+            "x.ts",
+            "const a = obj.method(arg).prop?.deep;\nconst b = obj[key];\nconst c = new Thing(arg);\nconst d = obj?.fn?.(x);\nconst e = ns.CONST;\nconst f = a ?? b || c && d;\nconst g = `t ${a + b} u`;\nconst re = /ab[/c]+/gi;\n",
+        ),
+        (
+            "x.ts",
+            "function f(xs: number[]) {\n  let s = 0;\n  for (const x of xs) { s += x; }\n  for (let i = 0; i < 3; i++) { s += i; }\n  for (const k in obj) { s += 1; }\n  while (s < 9) { s++; }\n  do { s--; } while (s > 0);\n  if (s > 1) { s = 1; } else if (s > 2) { s = 2; } else { s = 3; }\n  switch (s) { case 1: s = 10; break; default: s = 0; }\n  try { mayThrow(); } catch (e) { s = -1; } finally { s += 0; }\n  return s;\n}\n",
+        ),
+        (
+            "x.ts",
+            "const v = process.env.NODE_ENV;\nprocess.env.X = \"1\";\nconst y = process.env[\"DYN\"];\nfunction g() { const process = fake; return process.env.Y; }\n",
+        ),
+        (
+            "x.test.ts",
+            "import { describe, it, beforeEach } from \"vitest\";\ndescribe(\"suite\", () => {\n  beforeEach(() => { process.env.MODE = \"t\"; });\n  it(\"works\", () => { expect(1).toBe(1); });\n  test.each([[1]])(\"each %s\", (n) => { check(n); });\n});\n",
+        ),
+        (
+            "x.ts",
+            "const req = require(\"mod\");\nconst part = require(\"other\").thing;\nconst { destructured } = require(\"third\");\nmodule.exports = function named() { return 1; };\nexports.extra = 2;\n",
+        ),
+        (
+            "x.ts",
+            "const impl: Iface = {\n  method() { return 1; },\n  arrow: () => 2,\n  value: 3,\n};\nconst plain = { fn() { return 0; } };\n",
+        ),
+        (
+            "x.ts",
+            "namespace NS {\n  export const v = 1;\n  export function f() { return v; }\n  export interface Inner { x: number }\n}\nconst w = NS.f();\n",
+        ),
+        (
+            "x.ts",
+            "enum E { A = 1, B = \"s\", C }\nconst e1 = E.A;\nconst r = f<E>(x) as C;\nconst n = maybe!;\ntype G<T extends object = {}> = T;\nconst made = id<number>(42);\nfunction id<T>(v: T): T { return v; }\n",
+        ),
+        (
+            "x.ts",
+            "export const sql = \"SELECT * FROM t WHERE id = $1\";\nconst q = conn.query(`SELECT ${col} FROM t`);\n",
+        ),
+        (
+            "x.ts",
+            "const a = x satisfies Shape;\nconst b = y as unknown as string;\nconst c = z!.prop;\nlet t: number | undefined;\n",
+        ),
+        (
+            "x.d.ts",
+            "declare function ambientFn(x: number): string;\ndeclare const ambientConst: number;\ninterface Declared { m(): void }\ndeclare class DeclClass { constructor(); method(): void }\n",
+        ),
+        (
+            "x.tsx",
+            "export const el = <div className=\"x\">{value}</div>;\n",
+        ),
+        (
+            "x.ts",
+            "abstract class A { abstract run(): void; }\nclass B extends A { run() {} }\nconst inst = new B();\nconst ok: A = inst;\n",
+        ),
+        (
+            "x.ts",
+            "@Component({ selector: \"app\" })\nclass App {\n  @Input() title: string;\n  @Log()\n  render() { return this.title; }\n}\n",
+        ),
+        (
+            "x.mjs",
+            "import { readFile } from \"node:fs\";\nexport async function load(path) { return readFile(path, \"utf8\"); }\nconst direct = load;\n",
+        ),
+        (
+            "x.ts",
+            "function outer() {\n  const shadow = 1;\n  function inner() { return shadow; }\n  const arrow = () => shadow;\n  if (true) { const blockLocal = 2; arrow(); }\n  return inner;\n}\ntry { may(); } catch (err) { log(err); }\n",
+        ),
+        (
+            "x.ts",
+            "label: for (;;) { break label; }\nfunction f() { return; }\nconst o = { a: 1, \"sp ace\": 2, [computed]: 3, get g() { return 1; }, async h() {} };\n",
+        ),
+        (
+            "x.ts",
+            "const x = a > b ? a : b;\nx ??= fallback;\nx ||= other;\ncount++;\n--count;\ndelete obj.prop;\nvoid call();\nconst t = typeof x;\nconst inst = y instanceof Thing;\nconst inn = \"k\" in obj;\n",
+        ),
+        (
+            "x.ts",
+            "export default class {\n  start() {}\n}\nexport default function def() {}\nconst anon = function () {};\n",
+        ),
+        (
+            "x.ts",
+            "interface Empty {}\ninterface WithIndex { [key: string]: number }\ninterface Overloaded { f(): void; f(x: number): void; }\n",
+        ),
+        (
+            "x.ts",
+            "let a = 1, b = \"two\";\nconst f = (x = 5, ...rest: number[]) => rest;\nfunction g<T = string>(...args: T[]) { return args; }\n",
+        ),
+        (
+            "x.ts",
+            "class Counter {\n  increment = () => { this.n++; };\n  n = 0;\n}\nconst c = new Counter();\nc.increment();\n",
+        ),
+        (
+            "x.ts",
+            "const nested = { deep: { value: compute() } };\nconst call = factory().create().build();\nconst chain = a.b.c.d.e;\n",
+        ),
+        (
+            "x.ts",
+            "type Fn = (a: number) => string;\ntype Tup = [string, number, ...boolean[]];\nconst fn: Fn = (a) => \"\";\n",
+        ),
+        (
+            "x.ts",
+            "export const reExported = value;\nexport { reExported as renamed };\n",
+        ),
+        (
+            "x.ts",
+            "async function run() {\n  for await (const chunk of stream) { sink(chunk); }\n  return await Promise.all(jobs);\n}\n",
+        ),
+        (
+            "x.ts",
+            "const sym = obj[Symbol.iterator]();\nconst tagged = tag`raw ${value}`;\nconst big = 12345678901234567890n;\n",
+        ),
+        (
+            "x.ts",
+            "#!/usr/bin/env node\n// doc\nimport a from \"b\";\na();\n",
+        ),
+        ("x.ts", "const a = `x\\u{15B}y ${b} \\n`;\n"),
+        ("x.ts", "let p;\nfor (p in t[s]) { f(p); }\n"),
+        (
+            "x.ts",
+            "export declare namespace S { export { type A as A, type B as B, }; }\n",
+        ),
+        ("x.ts", "g(\"/a\", Page<T>, { b });\nconst x = Page<T>;\n"),
+        (
+            "x.ts",
+            "async function f() { let m: A; { m = await k.l<T>(x); } }\n",
+        ),
+        (
+            "x.ts",
+            "function f(cb: A | z.B) { const k = [cb]; return k; }\ninterface I { u: A.B | C; v: D | E }\n",
+        ),
+        (
+            "x.mjs",
+            "const a = 1;\nexport { a, default as b } from \"a\";\np.one = function (x, y) { return x; };\nclass K { f = 1; // c\n  m() {} }\n",
+        ),
+        ("x.ts", "export { a as any, b as null, c as void };\n"),
+        (
+            "x.ts",
+            "const a = [[1, 2], x < y, i<n];\nfor (let i = 0; i<n; i++) { f(i); }\n",
+        ),
+        (
+            "x.ts",
+            "/** d */\n@C({ s: \"app\" })\nexport class App {\n  @Input() title: string;\n}\n@C()\nexport default class Two {}\n// e\n@A @B(x)\nabstract class Three {}\n",
+        ),
+        (
+            "x.ts",
+            "const a: H = { run() {}, ...patch };\nconst b: H = { ...patch, run() {} };\nconst c: H = { run: () => 1, [key]: 2, stop() {} };\nconst d: H = { run() {}, [key]() {} };\nconst e: H = { run: () => 1, x: { ...patch } };\n",
+        ),
+    ];
+
+    /// Text the grammar reads differently from the language; the skim leaves it to the engine.
+    const TS_GRAMMAR_QUIRKS: &[(&str, &str)] = &[
+        ("x.ts", "f<typeof import(\"x\")>(y);\n"),
+        ("x.ts", "let e: import(\"m\").Foo[] = [];\n"),
+        ("x.ts", "interface Box<in out T> { x: T }\n"),
+        ("x.ts", "const q = sql.raw<Row>`select`;\n"),
+        ("x.ts", "x as a.b.C;\n"),
+        ("x.ts", "const v = new\nThing();\n"),
+        ("x.ts", "export\n{ a };\n"),
+        ("x.ts", "export { a }\nfrom \"b\";\n"),
+        ("x.ts", "class C { m\n(a: A): void {} }\n"),
+        ("x.ts", "const a = [.\n..b];\n"),
+        ("x.ts", "const r = await .x;\n"),
+        ("x.ts", "f<A().g<B>();\n"),
+        ("x.ts", "new Set<string();\n"),
+        ("x.ts", "let t: unique = Symbol();\n"),
+        ("x.ts", "import { type } from \"a\";\n"),
+        ("x.ts", "import { \"a\" } from \"a\";\n"),
+        ("x.ts", "const n = 503x;\n"),
+        ("x.ts", "const n = 0e ;\n"),
+        ("x.ts", "type M<T> = { -readonlyX [P in keyof T]: T[P] };\n"),
+        ("x.ts", "class C { get get x() { return 1; } }\n"),
+        ("x.ts", "function f(): /** c */ A { return a; }\n"),
+        ("x.ts", "const { x };\n"),
+        ("x.ts", "const s = \"a\0b\";\n"),
+        ("x.ts", "a > (b).c<D>();\n"),
+        ("x.mjs", "const a = 1 // c\nconst b = 2\n"),
+        ("x.mjs", "await (0, a.b)(c);\n"),
+        ("x.mjs", "import { a as import } from \"x\";\n"),
+    ];
+
+    fn ts_file_type(path: &str) -> Option<FileType> {
+        let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "ts" | "tsx" | "mts" | "cts" | "ets" => Some(FileType::TypeScript),
+            "js" | "jsx" | "mjs" | "cjs" => Some(FileType::JavaScript),
+            _ => None,
+        }
+    }
+
+    fn engine_parsed_ts(path: &str, source: &[u8]) -> Parsed {
+        let file_type = ts_file_type(path).expect("TS fixture path");
+        let (pack, language, query) =
+            super::super::lang::lookup_for_source(file_type, path, Some(source)).expect("TS pack");
+        let post_parse = Some(super::super::sql::post_parse as engine::PostParse);
+        engine::extract_with_post_parse(
+            &language,
+            query,
+            &pack.hooks,
+            path,
+            source,
+            false,
+            post_parse,
+        )
+    }
+
+    /// Ok(true) when the TS skim produced identical facts, Ok(false) on bail.
+    fn check_ts(path: &str, source: &[u8]) -> Result<bool, String> {
+        let Some(file_type) = ts_file_type(path) else {
+            return Ok(false);
+        };
+        let Some((pack, _, _)) =
+            super::super::lang::lookup_for_source(file_type, path, Some(source))
+        else {
+            return Ok(false);
+        };
+        let Some(fast) = super::typescript::extract(path, source, false, true, &pack.hooks) else {
+            return Ok(false);
+        };
+        let engine = engine_parsed_ts(path, source);
+        match first_difference(&fast, &engine) {
+            None => Ok(true),
+            Some(diff) => Err(diff),
+        }
+    }
+
+    fn corpus_ts_files() -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for repo in ["axios", "express", "hono", "ky"] {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("research/corpora")
+                .join(repo);
+            fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        if entry.file_name() != ".git" && entry.file_name() != "node_modules" {
+                            walk(&path, out);
+                        }
+                    } else if path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext,
+                                "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+                            )
+                        })
+                    {
+                        out.push(path);
+                    }
+                }
+            }
+            walk(&root, &mut files);
+        }
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn differential_oracle_ts_fixtures() {
+        let mut failures = Vec::new();
+        for (index, (path, source)) in TS_FIXTURES.iter().enumerate() {
+            // JSX and ambient modules are the engine's.
+            let expected = !path.ends_with(".tsx") && !source.contains("declare module");
+            let result = check_ts(path, source.as_bytes());
+            if result != Ok(expected) {
+                failures.push(format!("fixture {index} ({path}): {result:?}"));
+            }
+        }
+        for (path, source) in TS_GRAMMAR_QUIRKS {
+            let result = check_ts(path, source.as_bytes());
+            if result != Ok(false) {
+                failures.push(format!("quirk {source:?} ({path}): {result:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn differential_oracle_ts_corpus_sample() {
+        let files = corpus_ts_files();
+        let mut diffs = Vec::new();
+        for path in files.iter().take(48) {
+            let Ok(source) = std::fs::read(path) else {
+                continue;
+            };
+            let name = path.to_string_lossy().into_owned();
+            if let Err(diff) = check_ts(&name, &source) {
+                diffs.push(diff);
+            }
+        }
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    }
+
+    /// Full TS/JS corpus oracle with bail-share report (ignored; run with `--ignored`).
+    #[test]
+    #[ignore = "full-corpus differential; run with --ignored"]
+    fn differential_oracle_ts_corpus_full() {
+        let files = corpus_ts_files();
+        assert!(!files.is_empty(), "TS corpora absent");
+        let mut diffs = Vec::new();
+        let mut bailed = 0usize;
+        let mut matched = 0usize;
+        let mut bail_ext: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for path in &files {
+            let Ok(source) = std::fs::read(path) else {
+                continue;
+            };
+            let name = path.to_string_lossy().into_owned();
+            match check_ts(&name, &source) {
+                Ok(true) => matched += 1,
+                Ok(false) => {
+                    bailed += 1;
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("?")
+                        .to_owned();
+                    if std::env::var_os("TS_BAILS").is_some() {
+                        let line = super::typescript::LAST_BAIL.take();
+                        let text = line
+                            .and_then(|line| {
+                                let source = String::from_utf8_lossy(&source);
+                                source
+                                    .lines()
+                                    .nth(line as usize - 1)
+                                    .map(|text| text.trim().to_owned())
+                            })
+                            .unwrap_or_default();
+                        eprintln!("bail {name}:{} {text}", line.unwrap_or(0));
+                    }
+                    *bail_ext.entry(ext).or_default() += 1;
+                }
+                Err(diff) => diffs.push(format!("{name}: {diff}")),
+            }
+        }
+        let total = files.len().max(1);
+        eprintln!(
+            "ts differential: {} files, {} identical, {} bail ({:.1}%), {} diffs; bail by ext: {:?}",
+            files.len(),
+            matched,
+            bailed,
+            bailed as f64 * 100.0 / total as f64,
+            diffs.len(),
+            bail_ext,
+        );
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    }
+
+    #[test]
+    fn differential_oracle_ts_mutations() {
+        let mut diffs = Vec::new();
+        let mut checked = 0usize;
+        let mut identical = 0usize;
+        for (index, (path, source)) in TS_FIXTURES.iter().enumerate() {
+            let bytes = source.as_bytes();
+            let mut mutants: Vec<(String, Vec<u8>)> = Vec::new();
+            for end in 0..=bytes.len() {
+                mutants.push((format!("trunc@{end}"), bytes[..end].to_vec()));
+            }
+            for at in 0..bytes.len() {
+                let mut mutant = bytes.to_vec();
+                mutant.remove(at);
+                mutants.push((format!("del@{at}"), mutant));
+            }
+            for at in (0..bytes.len()).step_by(5) {
+                for brace in *b"{}" {
+                    let mut mutant = bytes.to_vec();
+                    mutant.insert(at, brace);
+                    mutants.push((format!("ins{}@{at}", brace as char), mutant));
+                }
+            }
+            for (desc, mutant) in &mutants {
+                checked += 1;
+                match check_ts(path, mutant) {
+                    Ok(true) => identical += 1,
+                    Ok(false) => {}
+                    Err(diff) => diffs.push(format!("fixture {index} {desc}: {diff}")),
+                }
+            }
+        }
+        eprintln!("ts mutations: {checked} checked, {identical} identical, rest bailed");
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    }
+
+    /// Token mutations of the corpus files: a deleted, replaced or inserted token, or a line
+    /// break between two tokens, must give the engine's facts or a bail.
+    #[test]
+    #[ignore = "full-corpus differential; run with --ignored"]
+    fn differential_oracle_ts_corpus_mutations() {
+        const PER_FILE: usize = 40;
+        let files = corpus_ts_files();
+        assert!(!files.is_empty(), "TS corpora absent");
+        let mut diffs = Vec::new();
+        let mut counts = [0usize; 2];
+        for (index, path) in files.iter().enumerate() {
+            let Ok(source) = std::fs::read(path) else {
+                continue;
+            };
+            let name = path.to_string_lossy().into_owned();
+            if source.len() > 12_000 || check_ts(&name, &source) != Ok(true) {
+                continue;
+            }
+            let tokens: Vec<_> = super::lexer::Lexer::new_ts(&source).collect();
+            let mut seed = index as u64 + 88_172_645_463_325_252;
+            let mut random = |bound: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % bound.max(1) as u64) as usize
+            };
+            for _ in 0..PER_FILE {
+                if tokens.is_empty() {
+                    break;
+                }
+                let target = tokens[random(tokens.len())];
+                let other = tokens[random(tokens.len())];
+                let range = target.start as usize..target.end as usize;
+                let other = &source[other.start as usize..other.end as usize];
+                let kind = random(4);
+                let (replaced, text) = match kind {
+                    0 => (range, Vec::new()),
+                    1 => (range, other.to_vec()),
+                    2 => (range.start..range.start, b"\n".to_vec()),
+                    _ => (range.start..range.start, [other, b" "].concat()),
+                };
+                let mut mutant = source.clone();
+                mutant.splice(replaced, text);
+                match check_ts(&name, &mutant) {
+                    Ok(identical) => counts[usize::from(identical)] += 1,
+                    Err(diff) => {
+                        let at = target.start as usize;
+                        let shown = &mutant[at.saturating_sub(20)..mutant.len().min(at + 40)];
+                        diffs.push(format!(
+                            "{name} kind {kind} at {at}: {diff}\n{}",
+                            String::from_utf8_lossy(shown)
+                        ));
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "ts corpus mutations: {} identical, {} bail, {} diffs",
+            counts[1],
+            counts[0],
+            diffs.len()
+        );
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    }
+
+    /// Paired single-thread extraction throughput on the frozen TS/JS corpora:
+    /// fast skim vs tree-sitter engine over the same bytes, best of 3 rounds.
+    #[test]
+    #[ignore = "throughput measurement"]
+    fn ts_throughput_paired() {
+        let files = corpus_ts_files();
+        let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut total = 0usize;
+        let (pack, _, _) =
+            super::super::lang::lookup_for_source(FileType::TypeScript, "x.ts", None)
+                .expect("TS pack");
+        // A bail costs the engine run as well, so only accepted files measure the skim.
+        for path in &files {
+            if let Ok(source) = std::fs::read(path) {
+                let name = path.to_string_lossy().into_owned();
+                if super::typescript::extract(&name, &source, false, true, &pack.hooks).is_some() {
+                    total += source.len();
+                    sources.push((name, source));
+                }
+            }
+        }
+        let run = |fast: bool| -> f64 {
+            let start = std::time::Instant::now();
+            for (path, source) in &sources {
+                if fast {
+                    std::hint::black_box(super::typescript::extract(
+                        path,
+                        source,
+                        false,
+                        true,
+                        &pack.hooks,
+                    ));
+                } else {
+                    std::hint::black_box(engine_parsed_ts(path, source));
+                }
+            }
+            start.elapsed().as_secs_f64()
+        };
+        let mut fast_best = f64::MAX;
+        let mut engine_best = f64::MAX;
+        for _ in 0..3 {
+            fast_best = fast_best.min(run(true));
+            engine_best = engine_best.min(run(false));
+        }
+        let mb = total as f64 / 1e6;
+        eprintln!("ts throughput: {} files, {mb:.2} MB", sources.len());
         eprintln!("fast  : {fast_best:.3}s ({:.1} MB/s)", mb / fast_best);
         eprintln!("engine: {engine_best:.3}s ({:.1} MB/s)", mb / engine_best);
         eprintln!("ratio : {:.1}x", engine_best / fast_best);

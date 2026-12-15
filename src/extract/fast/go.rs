@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 
 use super::lexer::{Lexer, Tok, Token};
+use super::strip_comment;
 use crate::domain::facts::{
     Binding, Coverage, EnvAccess, EnvRead, Facts, FieldName, Fields, Import, Ref, RefKind, SymKind,
 };
@@ -3635,70 +3636,4 @@ impl<'a> Skim<'a> {
             incomplete: false,
         }
     }
-}
-
-/// One comment's text with its markers removed, per line (mirrors the engine).
-fn strip_comment(text: &str) -> String {
-    // Byte-wise twin of the engine's trim chain: every `trim_*_matches` with a
-    // string pattern builds a searcher, which dominated doc extraction.
-    fn trim_ws(s: &str) -> &str {
-        match s.char_indices().find(|&(_, ch)| !ch.is_whitespace()) {
-            None => "",
-            Some((start, _)) => {
-                let end = s[start..]
-                    .char_indices()
-                    .rev()
-                    .find(|&(_, ch)| !ch.is_whitespace())
-                    .map_or(start, |(i, ch)| start + i + ch.len_utf8());
-                &s[start..end]
-            }
-        }
-    }
-    fn strip_rep<'a>(mut s: &'a str, pat: &str) -> &'a str {
-        while let Some(rest) = s.strip_prefix(pat) {
-            s = rest;
-        }
-        s
-    }
-    fn strip_rep_end<'a>(mut s: &'a str, pat: &str) -> &'a str {
-        while let Some(rest) = s.strip_suffix(pat) {
-            s = rest;
-        }
-        s
-    }
-    fn strip_char_rep(mut s: &str, ch: char) -> &str {
-        while let Some(rest) = s.strip_prefix(ch) {
-            s = rest;
-        }
-        s
-    }
-    fn process_line(line: &str) -> &str {
-        let s = trim_ws(line);
-        let s = strip_rep(s, "///");
-        let s = strip_rep(s, "//");
-        let s = strip_rep(s, "/**");
-        let s = strip_rep(s, "/*");
-        let s = strip_rep_end(s, "*/");
-        let s = strip_char_rep(s, '*');
-        let s = strip_char_rep(s, '#');
-        let s = strip_rep(s, "--");
-        trim_ws(s)
-    }
-    let mut out = String::new();
-    let mut rest = text;
-    let mut first = true;
-    while !rest.is_empty() {
-        let (line, next) = match rest.find('\n') {
-            Some(index) => (&rest[..index], &rest[index + 1..]),
-            None => (rest, ""),
-        };
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if !first {
-            out.push(' ');
-        }
-        first = false;
-        out.push_str(process_line(line));
-        rest = next;
-    }
-    out
 }

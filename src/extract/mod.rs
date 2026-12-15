@@ -9,7 +9,7 @@ mod config;
 mod contracts;
 mod documents;
 pub mod engine;
-#[cfg(feature = "lang-go")]
+#[cfg(any(feature = "lang-go", feature = "lang-typescript"))]
 mod fast;
 #[cfg(feature = "lang-go")]
 mod go_embed;
@@ -43,7 +43,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 187;
+const EXTRACTION_VERSION: u32 = 188;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -237,6 +237,18 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             #[cfg(feature = "lang-go")]
             if pack.file_type == FileType::Go
                 && let Some(parsed) = fast::go::extract(
+                    &record.path,
+                    content,
+                    capture_identities,
+                    capture_sql,
+                    &pack.hooks,
+                )
+            {
+                return parsed;
+            }
+            #[cfg(feature = "lang-typescript")]
+            if matches!(pack.file_type, FileType::TypeScript | FileType::JavaScript)
+                && let Some(parsed) = fast::typescript::extract(
                     &record.path,
                     content,
                     capture_identities,
