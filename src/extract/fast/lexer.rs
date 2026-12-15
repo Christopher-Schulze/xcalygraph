@@ -50,6 +50,8 @@ pub struct Lexer<'a> {
     ts: bool,
     /// Python mode: `#` comments, prefixed and triple-quoted strings, f-strings.
     py: bool,
+    /// Rust mode: nested block comments, raw and byte/C strings, char-vs-lifetime quotes.
+    rs: bool,
     prev: Prev,
     /// Inside a template literal segment (between backticks and `${` opens).
     in_template: bool,
@@ -78,6 +80,7 @@ impl<'a> Lexer<'a> {
             line: 1,
             ts: false,
             py: false,
+            rs: false,
             prev: Prev::Start,
             in_template: false,
             subst_depths: Vec::new(),
@@ -97,6 +100,197 @@ impl<'a> Lexer<'a> {
             py: true,
             ..Lexer::new(src)
         }
+    }
+
+    /// Rust mode: nested block comments; `r".."`, `r#".."#`, `br#".."#` raw strings and
+    /// `b".."`, `c".."` quoted strings (newlines allowed, counted); `b'.'` byte chars; a
+    /// lone `'` before an identifier is lifetime punctuation, a closed `'x'` a rune token.
+    #[cfg(feature = "lang-rust")]
+    #[cfg(test)]
+    pub fn new_rs(src: &'a [u8]) -> Self {
+        Lexer {
+            rs: true,
+            ..Lexer::new(src)
+        }
+    }
+
+    /// A Rust raw string from `start` (its prefix) with `hashes` `#` bytes: `self.pos` is
+    /// just past the opening quote; consumes through the closing `"` plus `hashes` `#`.
+    fn rs_raw_string(&mut self, start: usize, hashes: usize) -> Token {
+        let line = self.line;
+        let mut bad = true;
+        while let Some(&byte) = self.src.get(self.pos) {
+            if byte == b'\n' {
+                self.line += 1;
+                self.pos += 1;
+            } else if byte == b'"'
+                && (0..hashes).all(|h| self.src.get(self.pos + 1 + h) == Some(&b'#'))
+            {
+                self.pos += 1 + hashes;
+                bad = false;
+                break;
+            } else {
+                self.pos += 1;
+            }
+        }
+        self.emit(Tok::RawStr, start, line, bad)
+    }
+
+    /// A Rust quoted string (`"` or `b"` or `c"`) from `start`: `self.pos` is on the
+    /// opening quote. Newlines are literal content and counted.
+    fn rs_quoted(&mut self, start: usize) -> Token {
+        let line = self.line;
+        self.pos += 1;
+        let mut bad = true;
+        while let Some(&byte) = self.src.get(self.pos) {
+            match byte {
+                b'\\' => {
+                    self.pos += 1;
+                    if self.src.get(self.pos) == Some(&b'\n') {
+                        self.line += 1;
+                    }
+                    self.pos += 1;
+                }
+                b'"' => {
+                    self.pos += 1;
+                    bad = false;
+                    break;
+                }
+                b'\n' => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+        self.emit(Tok::Str, start, line, bad)
+    }
+
+    /// One Rust `'` token: an escaped char literal scans to its closing quote; a single
+    /// character followed by `'` is a rune; anything else is lifetime punctuation.
+    fn rs_rune_or_lifetime(&mut self) -> Token {
+        let start = self.pos;
+        let line = self.line;
+        match self.src.get(self.pos + 1) {
+            Some(b'\\') => {
+                self.pos += 1;
+                let mut bad = true;
+                while let Some(&byte) = self.src.get(self.pos) {
+                    match byte {
+                        b'\\' => {
+                            self.pos += 2;
+                        }
+                        b'\'' => {
+                            self.pos += 1;
+                            bad = false;
+                            break;
+                        }
+                        b'\n' => break,
+                        _ => {
+                            self.pos += 1;
+                        }
+                    }
+                }
+                self.emit(Tok::Rune, start, line, bad)
+            }
+            Some(&next) => {
+                let len = match next {
+                    0x00..=0x7f => 1,
+                    0xc0..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    _ => 4,
+                };
+                if self.src.get(self.pos + 1 + len) == Some(&b'\'') {
+                    self.pos += 2 + len;
+                    self.emit(Tok::Rune, start, line, false)
+                } else {
+                    self.pos += 1;
+                    self.emit(Tok::Punct, start, line, false)
+                }
+            }
+            None => {
+                self.pos += 1;
+                self.emit(Tok::Punct, start, line, false)
+            }
+        }
+    }
+
+    /// A Rust word-position token: raw/byte/C string prefixes and `r#` raw identifiers
+    /// are recognized before the plain word scan.
+    fn rs_word(&mut self) -> Token {
+        let start = self.pos;
+        let line = self.line;
+        let at = |index: usize| self.src.get(index).copied();
+        let first = at(start).unwrap_or_default();
+        let mut hash_at = start + 1;
+        let mut prefixed = true;
+        match first {
+            b'r' => {}
+            b'b' | b'c' => {
+                if at(hash_at) == Some(b'r') {
+                    hash_at += 1;
+                } else if at(hash_at) == Some(b'"') {
+                    self.pos = hash_at;
+                    return self.rs_quoted(start);
+                } else if first == b'b' && at(hash_at) == Some(b'\'') {
+                    // Byte char `b'x'` or `b'\n'`: scan to the closing quote.
+                    self.pos = hash_at + 1;
+                    let mut bad = true;
+                    while let Some(&byte) = self.src.get(self.pos) {
+                        match byte {
+                            b'\\' => {
+                                self.pos += 2;
+                            }
+                            b'\'' => {
+                                self.pos += 1;
+                                bad = false;
+                                break;
+                            }
+                            b'\n' => break,
+                            _ => {
+                                self.pos += 1;
+                            }
+                        }
+                    }
+                    return self.emit(Tok::Rune, start, line, bad);
+                } else {
+                    prefixed = false;
+                }
+            }
+            _ => {
+                prefixed = false;
+            }
+        }
+        if prefixed {
+            let mut hashes = 0usize;
+            while at(hash_at + hashes) == Some(b'#') {
+                hashes += 1;
+            }
+            if hashes > 0 || first == b'r' {
+                match at(hash_at + hashes) {
+                    Some(b'"') => {
+                        self.pos = hash_at + hashes + 1;
+                        return self.rs_raw_string(start, hashes);
+                    }
+                    Some(next) if hashes > 0 && first == b'r' && is_word_start(next) => {
+                        // Raw identifier `r#name`: one word token including the prefix.
+                        self.pos = hash_at + hashes + 1;
+                        while self.src.get(self.pos).is_some_and(|&b| is_word_part(b)) {
+                            self.pos += 1;
+                        }
+                        return self.emit(Tok::Word, start, line, false);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.pos = start + 1;
+        while self.src.get(self.pos).is_some_and(|&b| is_word_part(b)) {
+            self.pos += 1;
+        }
+        self.emit(Tok::Word, start, line, false)
     }
 
     /// TypeScript/JavaScript mode: `/re/flags` literals become `Tok::Regex` tokens
@@ -496,14 +690,22 @@ impl<'a> Iterator for Lexer<'a> {
                     let line = self.line;
                     self.pos += 2;
                     let mut bad = true;
+                    let mut depth = 1usize;
                     while let Some(&b) = self.src.get(self.pos) {
                         if b == b'\n' {
                             self.line += 1;
                             self.pos += 1;
-                        } else if b == b'*' && self.src.get(self.pos + 1) == Some(&b'/') {
+                        } else if self.rs && b == b'/' && self.src.get(self.pos + 1) == Some(&b'*')
+                        {
+                            depth += 1;
                             self.pos += 2;
-                            bad = false;
-                            break;
+                        } else if b == b'*' && self.src.get(self.pos + 1) == Some(&b'/') {
+                            depth -= 1;
+                            self.pos += 2;
+                            if depth == 0 {
+                                bad = false;
+                                break;
+                            }
                         } else {
                             self.pos += 1;
                         }
@@ -556,6 +758,9 @@ impl<'a> Iterator for Lexer<'a> {
                     self.in_template = true;
                     return self.template_segment(start);
                 }
+                b'\'' if self.rs => {
+                    return Some(self.rs_rune_or_lifetime());
+                }
                 b'"' | b'\'' | b'`' => {
                     let (kind, quote) = match byte {
                         b'"' => (Tok::Str, b'"'),
@@ -569,7 +774,7 @@ impl<'a> Iterator for Lexer<'a> {
                     while let Some(&b) = self.src.get(self.pos) {
                         if kind != Tok::RawStr && b == b'\\' {
                             self.pos += 1;
-                            if self.ts && self.src.get(self.pos) == Some(&b'\n') {
+                            if (self.ts || self.rs) && self.src.get(self.pos) == Some(&b'\n') {
                                 self.line += 1;
                             }
                             self.pos += 1;
@@ -578,7 +783,7 @@ impl<'a> Iterator for Lexer<'a> {
                             bad = false;
                             break;
                         } else if b == b'\n' {
-                            if kind == Tok::RawStr {
+                            if kind == Tok::RawStr || (self.rs && kind == Tok::Str) {
                                 self.line += 1;
                                 self.pos += 1;
                             } else {
@@ -629,6 +834,9 @@ impl<'a> Iterator for Lexer<'a> {
                     }
                     return Some(self.emit(Tok::Word, start, line, false));
                 }
+                _ if self.rs && is_word_start(byte) => {
+                    return Some(self.rs_word());
+                }
                 _ if is_word_start(byte) || (self.ts && byte == b'$') => {
                     let start = self.pos;
                     let line = self.line;
@@ -647,7 +855,12 @@ impl<'a> Iterator for Lexer<'a> {
                     let line = self.line;
                     self.pos += 1;
                     while let Some(&b) = self.src.get(self.pos) {
-                        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+                        if b.is_ascii_alphanumeric()
+                            || b == b'_'
+                            || (b == b'.'
+                                && (!self.rs
+                                    || self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit)))
+                        {
                             self.pos += 1;
                         } else {
                             break;

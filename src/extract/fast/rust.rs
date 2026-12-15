@@ -1,0 +1,6197 @@
+//! Rust skim extractor (TASK 227): a token-stream parser that reproduces the
+//! tree-sitter engine facts for `.rs` files byte-for-byte, or bails to the
+//! engine path. The differential oracle in `fast::tests_rust` proves identity
+//! over fixtures, corpora and mutated inputs; dispatch stays off until the
+//! throughput gate passes (see `docs/tasks/227-python-skim.patch` pattern).
+
+use crate::domain::facts::{
+    Binding, EnvAccess, EnvRead, FieldName, Fields, Import, PATTERN_BINDING, Ref, RefKind,
+    SourceIdentity, SourceIdentityKind, SymKind, VariantField, clip, clip_space, normalize_space,
+};
+use crate::domain::name::Name;
+use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion, Parsed};
+use crate::extract::fast::lexer::{Lexer, Tok, Token};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+/// Work guard against pathological token streams (mirrors the Python skim).
+const MATCH_LIMIT: u32 = 4_000_000;
+/// Qualifier source-text budget; longer qualifiers use chain links in the
+/// engine, so the skim bails on them.
+const QUALIFIER_BUDGET: usize = 80;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FKind {
+    File,
+    DeclList,
+    Block,
+    FnItem,
+    Closure,
+    MatchArm,
+    IfExpr,
+    WhileExpr,
+    LetDecl,
+    LetCond,
+    ForExpr,
+}
+
+/// One parser frame: scope records for binding visibility and for the
+/// `Vec`-element shadowing scan, completed as parsing proceeds.
+struct Frame {
+    kind: FKind,
+    end: u32,
+    /// End of the consequence (if) or body (while) for pattern visibility.
+    limit_end: u32,
+    /// Start of a for-expression body.
+    body_start: u32,
+    /// Declaration list of a `mod` item (shadowing scan stops after it).
+    is_mod_body: bool,
+    uses: Vec<String>,
+    declared: Vec<String>,
+}
+
+impl Frame {
+    fn new(kind: FKind) -> Self {
+        Frame {
+            kind,
+            end: 0,
+            limit_end: 0,
+            body_start: 0,
+            is_mod_body: false,
+            uses: Vec::new(),
+            declared: Vec::new(),
+        }
+    }
+}
+
+/// Visibility evidence snapshot taken when a binding is created.
+enum Vis {
+    /// Generic walk from the binding's ancestors (innermost last in the list
+    /// is the stack order; the walk iterates in reverse).
+    Generic {
+        end: u32,
+        local: bool,
+        ancestors: Vec<usize>,
+    },
+    /// Tuple-pattern walk (`pattern_visibility` in `bindings.rs`).
+    Pattern {
+        name_end: u32,
+        ancestors: Vec<usize>,
+    },
+    /// For-expression loop variable: body range.
+    ForBody { body_start: u32, end: u32 },
+}
+
+struct RawDef {
+    name: String,
+    kind: SymKind,
+    start: u32,
+    end: u32,
+    name_tok: u32,
+    line: u32,
+    body_start: Option<u32>,
+    owner: Option<String>,
+    impl_id: Option<usize>,
+    start_tok: usize,
+    /// `impl` record index for owner resolution already captured in `owner`
+    /// for associated types; methods resolve through `impl_id`.
+    node_kind: &'static str,
+}
+
+struct RawRefObs {
+    kind: RefKind,
+    name: String,
+    qualifier: Option<String>,
+    /// Dedup key: name token index plus 0 for the name token itself, 1 for a
+    /// path/generic node starting at that token.
+    key: (u32, u8),
+    position: u32,
+    line: u32,
+    arity: u8,
+    identity: Option<String>,
+}
+
+struct RawRef {
+    kind: Option<RefKind>,
+    name: String,
+    qualifier: Option<String>,
+    position: u32,
+    line: u32,
+    arity: u8,
+    identity: Option<String>,
+}
+
+struct RawImport {
+    line: u32,
+    tree: Option<String>,
+    path: Option<String>,
+    alias: Option<String>,
+    reexport: bool,
+}
+
+struct RawBinding {
+    name: String,
+    /// Typed-branch evidence resolved after the parse (shadowing needs the
+    /// completed scope records).
+    typed: Option<TypedBinding>,
+    ctor_type: Option<String>,
+    range_type: Option<String>,
+    variant: bool,
+    variant_path: Option<String>,
+    variant_index: i64,
+    variant_scrutinee: Option<String>,
+    call_text: Option<String>,
+    call_try: bool,
+    position: u32,
+    line: u32,
+    vis: Vis,
+}
+
+struct TypedBinding {
+    /// Type token range [first, last).
+    range: (usize, usize),
+    shape: TypeShape,
+    scope_frames: Vec<usize>,
+}
+
+/// Structural shape of a parsed type, for the `Vec`/slice element rule.
+#[derive(Clone)]
+enum TypeShape {
+    Ref(Box<TypeShape>),
+    Array(Option<(usize, usize)>),
+    Generic {
+        head: (usize, usize),
+        first_arg: Option<(usize, usize)>,
+    },
+    Other,
+}
+
+struct RawField {
+    name: String,
+    type_name: String,
+    position: u32,
+}
+
+struct RawVariant {
+    variant: String,
+    type_name: String,
+    position: u32,
+    index: u32,
+}
+
+struct RawEnv {
+    name: String,
+    position: u32,
+    line: u32,
+}
+
+struct ImplRec {
+    start: u32,
+    end: u32,
+    target: String,
+    trait_name: Option<String>,
+    /// Start bytes of direct `function_item` names in the body.
+    fn_name_starts: Vec<u32>,
+    /// Deferred generic-parameter / where-clause implement observations,
+    /// resolved once the body (and its first function) is known.
+    pending_bounds: Vec<(BoundInfo, Option<String>)>,
+    pending_names: Vec<usize>,
+    pending_obs: Vec<usize>,
+}
+
+struct AttrRec {
+    first_tok: usize,
+    text: String,
+}
+
+/// One parsed path segment (token index).
+#[derive(Clone, Copy)]
+struct Seg {
+    tok: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CallForm {
+    PlainIdent,
+    Scoped,
+    Field,
+    GenericPlain,
+    GenericScoped,
+    GenericField,
+    Other,
+}
+
+enum Atom {
+    Path {
+        segs: Vec<Seg>,
+        turbo: bool,
+        turbo_last: bool,
+    },
+    FieldAccess {
+        recv_start: usize,
+        recv_end: usize,
+        recv_start_byte: u32,
+        recv_end_byte: u32,
+        name_tok: usize,
+        name_pos: u32,
+        name_text: String,
+        turbo: bool,
+    },
+    Called {
+        form: CallForm,
+        field_info: Option<FieldInfo>,
+        call_text: Option<String>,
+    },
+    BlockLike,
+    StructLit {
+        segs: Vec<Seg>,
+    },
+    Qualified {
+        name_tok: usize,
+        qualifier: String,
+    },
+    Try(Box<Atom>),
+    Await,
+    Paren,
+    Macro,
+    Other,
+}
+
+struct FieldInfo {
+    recv_first: usize,
+    recv_last: usize,
+    name_text: String,
+    turbo: bool,
+}
+
+#[derive(Clone)]
+struct BoundInfo {
+    /// 0 = plain identifier, 1 = scoped/generic node at `start_tok`.
+    tag: u8,
+    start_tok: usize,
+    generic_args: Option<usize>,
+    sugar: bool,
+    question: bool,
+    text_range: (usize, usize),
+}
+
+struct TypeParam {
+    name_tok: usize,
+    name: String,
+    bounds: Vec<BoundInfo>,
+}
+
+#[derive(Clone, PartialEq)]
+enum ItemCtx {
+    Top,
+    Impl(usize),
+    Trait(String),
+    Extern,
+}
+
+struct Parser<'a> {
+    src: &'a [u8],
+    toks: Vec<Token>,
+    pos: usize,
+    line_starts: Vec<u32>,
+    hooks: &'a Hooks,
+    defs: Vec<RawDef>,
+    refs: Vec<RawRefObs>,
+    imports: Vec<RawImport>,
+    bindings: Vec<RawBinding>,
+    fields: Vec<RawField>,
+    variants: Vec<RawVariant>,
+    envs: Vec<RawEnv>,
+    impls: Vec<ImplRec>,
+    impl_stack: Vec<usize>,
+    returns: Vec<(u32, String)>,
+    frames: Vec<Frame>,
+    stack: Vec<usize>,
+    /// Inline `mod` ancestors for `#[path]` refs: (name text, path value).
+    inline_mods: Vec<(String, Option<String>)>,
+    ticks: u32,
+    suppress_or_pattern: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn new(source: &'a [u8], hooks: &'a Hooks) -> Option<Self> {
+        let mut toks = Vec::new();
+        let mut bad = false;
+        for tok in Lexer::new_rs(source) {
+            bad |= tok.bad;
+            toks.push(tok);
+        }
+        if bad {
+            return None;
+        }
+        let mut line_starts = vec![0u32];
+        for (index, byte) in source.iter().enumerate() {
+            if *byte == b'\n' {
+                line_starts.push(u32::try_from(index + 1).ok()?);
+            }
+        }
+        Some(Parser {
+            src: source,
+            toks,
+            pos: 0,
+            line_starts,
+            hooks,
+            defs: Vec::new(),
+            refs: Vec::new(),
+            imports: Vec::new(),
+            bindings: Vec::new(),
+            fields: Vec::new(),
+            variants: Vec::new(),
+            envs: Vec::new(),
+            impls: Vec::new(),
+            returns: Vec::new(),
+            frames: Vec::new(),
+            stack: Vec::new(),
+            inline_mods: Vec::new(),
+            ticks: 0,
+            suppress_or_pattern: false,
+            impl_stack: Vec::new(),
+        })
+    }
+
+    fn tick(&mut self) -> Option<()> {
+        self.ticks += 1;
+        (self.ticks < MATCH_LIMIT).then_some(())
+    }
+
+    fn text_of(&self, start: u32, end: u32) -> &str {
+        std::str::from_utf8(&self.src[start as usize..end as usize]).unwrap_or_default()
+    }
+
+    fn tok_text(&self, index: usize) -> &str {
+        let tok = &self.toks[index];
+        self.text_of(tok.start, tok.end)
+    }
+
+    fn tok_range_text(&self, first: usize, last_excl: usize) -> String {
+        if first >= last_excl || last_excl > self.toks.len() {
+            return String::new();
+        }
+        let start = self.toks[first].start;
+        let end = self.toks[last_excl - 1].end;
+        self.text_of(start, end).to_owned()
+    }
+
+    fn byte_of(&self, index: usize) -> u32 {
+        self.toks[index].start
+    }
+
+    fn end_of(&self, index: usize) -> u32 {
+        self.toks[index].end
+    }
+
+    fn line_of_byte(&self, byte: u32) -> u32 {
+        self.line_starts.partition_point(|&start| start <= byte) as u32
+    }
+
+    fn is_comment(&self, index: usize) -> bool {
+        matches!(self.toks[index].kind, Tok::LineComment | Tok::BlockComment)
+    }
+
+    fn next_code(&self, from: usize) -> Option<usize> {
+        let mut index = from;
+        while index < self.toks.len() {
+            if !self.is_comment(index) {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn peek(&self) -> Option<usize> {
+        self.next_code(self.pos)
+    }
+
+    fn peek2(&self) -> Option<usize> {
+        self.peek().and_then(|index| self.next_code(index + 1))
+    }
+
+    fn bump(&mut self) -> Option<usize> {
+        let index = self.peek()?;
+        self.pos = index + 1;
+        Some(index)
+    }
+
+    fn is_punct(&self, index: usize, byte: u8) -> bool {
+        self.toks[index].kind == Tok::Punct && self.src[self.toks[index].start as usize] == byte
+    }
+
+    fn peek_is_punct(&self, byte: u8) -> bool {
+        self.peek().is_some_and(|index| self.is_punct(index, byte))
+    }
+
+    fn is_word(&self, index: usize, word: &str) -> bool {
+        self.toks[index].kind == Tok::Word && self.tok_text(index) == word
+    }
+
+    fn peek_word(&self, word: &str) -> bool {
+        self.peek().is_some_and(|index| self.is_word(index, word))
+    }
+
+    fn adjacent(&self, first: usize, second: usize) -> bool {
+        self.toks[first].end == self.toks[second].start
+    }
+
+    fn expect_punct(&mut self, byte: u8) -> Option<usize> {
+        let index = self.peek()?;
+        self.is_punct(index, byte).then(|| self.bump()).flatten()
+    }
+
+    fn expect_word(&mut self, word: &str) -> Option<usize> {
+        self.peek()
+            .filter(|&index| self.is_word(index, word))
+            .and_then(|_| self.bump())
+    }
+}
+
+const HARD_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield", "auto", "default", "union", "gen",
+    "try",
+];
+
+const PRIMITIVE_TYPES: &[&str] = &[
+    "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64",
+    "u128", "usize", "f32", "f64",
+];
+
+fn is_hard_keyword(text: &str) -> bool {
+    HARD_KEYWORDS.contains(&text)
+}
+
+/// Reserved/contextual keywords tree-sitter still tokenizes as `identifier`
+/// in binding position (`let default = ..`, `let union = ..`).
+fn is_reserved_ident(text: &str) -> bool {
+    matches!(
+        text,
+        "abstract"
+            | "auto"
+            | "become"
+            | "box"
+            | "default"
+            | "do"
+            | "final"
+            | "gen"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "union"
+            | "unsized"
+            | "virtual"
+            | "yield"
+    )
+}
+
+fn is_binding_ident(text: &str) -> bool {
+    !is_hard_keyword(text) || is_reserved_ident(text)
+}
+
+fn is_tuple_index(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_chain_step(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'_' | b'#' | b'$' | b':')
+                || byte >= 0x80
+        })
+}
+
+fn root_ref_suppressed(text: &str) -> bool {
+    matches!(text, "crate" | "self" | "super")
+}
+
+fn is_primitive(text: &str) -> bool {
+    PRIMITIVE_TYPES.contains(&text)
+}
+
+impl<'a> Parser<'a> {
+    fn push_frame(&mut self, kind: FKind, _start: u32) -> usize {
+        let index = self.frames.len();
+        self.frames.push(Frame::new(kind));
+        self.stack.push(index);
+        index
+    }
+
+    fn pop_frame(&mut self, index: usize, end: u32) {
+        self.frames[index].end = end;
+        if let Some(position) = self.stack.iter().rposition(|&frame| frame == index) {
+            self.stack.truncate(position);
+        }
+    }
+
+    fn ancestors(&self) -> Vec<usize> {
+        self.stack.clone()
+    }
+
+    fn record_use(&mut self, text: &str) {
+        if let Some(&top) = self.stack.last() {
+            self.frames[top].uses.push(text.to_owned());
+        }
+    }
+
+    fn record_declared(&mut self, name: &str) {
+        if let Some(&top) = self.stack.last() {
+            self.frames[top].declared.push(name.to_owned());
+        }
+    }
+
+    /// Attribute groups (`#[...]` and inner `#![...]`) at the cursor.
+    fn collect_attrs(&mut self) -> Option<Vec<AttrRec>> {
+        let mut attrs = Vec::new();
+        loop {
+            let hash = self.peek()?;
+            if !self.is_punct(hash, b'#') {
+                break;
+            }
+            let second = self.next_code(hash + 1);
+            let bracket = match second {
+                Some(index) if self.is_punct(index, b'[') => index,
+                Some(index) if self.is_punct(index, b'!') => {
+                    let third = self.next_code(index + 1)?;
+                    if !self.is_punct(third, b'[') {
+                        break;
+                    }
+                    third
+                }
+                _ => break,
+            };
+            let start_tok = hash;
+            let mut depth = 0usize;
+            let mut index = bracket;
+            let mut closed = None;
+            while index < self.toks.len() {
+                let token = &self.toks[index];
+                if token.kind == Tok::Punct {
+                    let byte = self.src[token.start as usize];
+                    if byte == b'[' {
+                        depth += 1;
+                    } else if byte == b']' {
+                        depth -= 1;
+                        if depth == 0 {
+                            closed = Some(index);
+                            break;
+                        }
+                    }
+                }
+                index += 1;
+            }
+            let close = closed?;
+            // Validate the attribute shape: a `::` path, then optionally one
+            // group or one `=` value. Anything else is not an attribute.
+            {
+                let mut state = 0u32;
+                let mut at = self.next_code(bracket + 1);
+                while let Some(tok_at) = at {
+                    if tok_at >= close {
+                        break;
+                    }
+                    if self.toks[tok_at].kind == Tok::Word {
+                        state = match state {
+                            0 | 6 => 1,
+                            5 => 1,
+                            _ => return None,
+                        };
+                    } else if self.is_punct(tok_at, b':') {
+                        state = match state {
+                            1 => 2,
+                            2 => 6,
+                            _ => return None,
+                        };
+                    } else if self.is_punct(tok_at, b'(')
+                        || self.is_punct(tok_at, b'[')
+                        || self.is_punct(tok_at, b'{')
+                    {
+                        if state != 1 {
+                            return None;
+                        }
+                        let group_close = self.group_close(tok_at, close)?;
+                        state = 4;
+                        at = self.next_code(group_close + 1);
+                        continue;
+                    } else if self.is_punct(tok_at, b'=') {
+                        if state != 1 {
+                            return None;
+                        }
+                        state = 5;
+                    } else if self.is_punct(tok_at, b'-') {
+                        if state != 5 {
+                            return None;
+                        }
+                        state = 3;
+                    } else if matches!(
+                        self.toks[tok_at].kind,
+                        Tok::Str | Tok::RawStr | Tok::Number | Tok::Rune
+                    ) {
+                        state = match state {
+                            5 | 3 => 4,
+                            _ => return None,
+                        };
+                    } else {
+                        return None;
+                    }
+                    at = self.next_code(tok_at + 1);
+                }
+                if state != 1 && state != 4 {
+                    return None;
+                }
+            }
+            // The attribute token tree (its first group) carries the same
+            // call patterns as macro bodies: `#[cfg(not(unix))]` refs `not`.
+            let mut at = bracket + 1;
+            while at < close {
+                if !self.is_comment(at)
+                    && (self.is_punct(at, b'(')
+                        || self.is_punct(at, b'[')
+                        || self.is_punct(at, b'{'))
+                {
+                    let group_close = self.group_close(at, close + 1)?;
+                    self.scan_tokens_in_group(at + 1, group_close, false, false)?;
+                    break;
+                }
+                at += 1;
+            }
+            let text = self.tok_range_text(start_tok, close + 1);
+            attrs.push(AttrRec {
+                first_tok: start_tok,
+                text,
+            });
+            self.pos = close + 1;
+        }
+        Some(attrs)
+    }
+
+    /// Backward attribute group whose `]` token is at raw index `close`:
+    /// returns the raw index of its `#`.
+    fn attr_group_start(&self, close: usize) -> Option<usize> {
+        if !self.is_punct(close, b']') {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut index = close as i64;
+        while index >= 0 {
+            let at = index as usize;
+            if self.toks[at].kind == Tok::Punct {
+                let byte = self.src[self.toks[at].start as usize];
+                if byte == b']' {
+                    depth += 1;
+                } else if byte == b'[' {
+                    depth -= 1;
+                    if depth == 0 {
+                        let prev = self.prev_code(at);
+                        return match prev {
+                            Some(hash) if self.is_punct(hash, b'#') => Some(hash),
+                            Some(bang) if self.is_punct(bang, b'!') => {
+                                let hash = self.prev_code(bang)?;
+                                self.is_punct(hash, b'#').then_some(hash)
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            index -= 1;
+        }
+        None
+    }
+
+    fn prev_code(&self, index: usize) -> Option<usize> {
+        let mut at = index;
+        while at > 0 {
+            at -= 1;
+            if !self.is_comment(at) {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    fn prev_any(&self, index: usize) -> Option<usize> {
+        (index > 0).then(|| index - 1)
+    }
+
+    fn row0(&self, tok: usize) -> i64 {
+        i64::from(self.toks[tok].line) - 1
+    }
+
+    fn end_row0(&self, tok: usize) -> i64 {
+        let end = self.toks[tok].end;
+        let byte = end.saturating_sub(1);
+        i64::from(self.line_of_byte(byte)) - 1
+    }
+
+    /// Leading comment block of the file, mirroring the engine `file_doc`.
+    fn file_doc(&self) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for (index, token) in self.toks.iter().enumerate() {
+            if !matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
+                break;
+            }
+            let text = self.tok_text(index);
+            if text.starts_with("#!") {
+                continue;
+            }
+            lines.push(strip_comment(
+                text.trim_start_matches("//!").trim_start_matches("/*!"),
+            ));
+        }
+        crate::domain::facts::clip_space(&lines.join(" "), 400)
+    }
+
+    /// Doc comment lines directly above the token at `start_tok`, mirroring
+    /// the engine `doc_comment` sibling walk over comments and attributes.
+    fn doc_comment(&self, start_tok: usize) -> String {
+        let mut expected_row = self.row0(start_tok);
+        let mut lines: Vec<String> = Vec::new();
+        let mut current = self.prev_any(start_tok);
+        while let Some(at) = current {
+            let token = &self.toks[at];
+            if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
+                if self.end_row0(at) + 1 < expected_row {
+                    break;
+                }
+                let text = self.tok_text(at);
+                if text.starts_with("//!") || text.starts_with("/*!") {
+                    break;
+                }
+                lines.push(strip_comment(text));
+                expected_row = self.row0(at);
+                current = self.prev_any(at);
+            } else if self.is_punct(at, b']')
+                && let Some(hash) = self.attr_group_start(at)
+            {
+                if self.end_row0(at) + 1 < expected_row {
+                    break;
+                }
+                expected_row = self.row0(hash);
+                current = self.prev_any(hash);
+            } else {
+                break;
+            }
+        }
+        lines.reverse();
+        let joined = lines.join(" ");
+        crate::domain::facts::first_sentence(&joined)
+    }
+
+    /// Attribute texts directly before the item, mirroring `decorations`.
+    fn decorations(&self, start_tok: usize) -> String {
+        let mut current = self.prev_any(start_tok);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        while let Some(at) = current {
+            let token = &self.toks[at];
+            if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
+                current = self.prev_any(at);
+            } else if self.is_punct(at, b']')
+                && let Some(hash) = self.attr_group_start(at)
+            {
+                ranges.push((hash, at + 1));
+                current = self.prev_any(hash);
+            } else {
+                break;
+            }
+        }
+        ranges.reverse();
+        ranges
+            .iter()
+            .map(|&(first, last)| self.tok_range_text(first, last))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Platform cfg flags from preceding attributes, mirroring
+    /// `platform_cfg_flags` in `lang/rust.rs`.
+    fn platform_cfg_flags(&self, start_tok: usize) -> u8 {
+        let mut flags = 0u8;
+        let mut current = self.prev_any(start_tok);
+        while let Some(at) = current {
+            let token = &self.toks[at];
+            if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
+                current = self.prev_any(at);
+            } else if self.is_punct(at, b']')
+                && let Some(hash) = self.attr_group_start(at)
+            {
+                flags |= platform_family_flag(&self.tok_range_text(hash, at + 1));
+                current = self.prev_any(hash);
+            } else {
+                break;
+            }
+        }
+        flags
+    }
+
+    fn emit_ref(&mut self, obs: RawRefObs) {
+        self.refs.push(obs);
+    }
+
+    fn emit_type(&mut self, name_tok: usize, qualifier: Option<String>) {
+        self.emit_ref(RawRefObs {
+            kind: RefKind::Type,
+            name: self.tok_text(name_tok).to_owned(),
+            qualifier,
+            key: (name_tok as u32, 0),
+            position: self.byte_of(name_tok),
+            line: self.toks[name_tok].line,
+            arity: crate::domain::facts::NO_ARITY,
+            identity: None,
+        });
+    }
+
+    /// Source slice of a token range, bailing when it exceeds the qualifier
+    /// budget (the engine records chain links there instead).
+    fn qualifier_slice(&self, first: usize, last_excl: usize) -> Option<String> {
+        let raw = self.tok_range_text(first, last_excl);
+        Some(clip_space(&raw, QUALIFIER_BUDGET))
+    }
+
+    /// Qualifier for a path whose segments are `segs`: text before the last
+    /// segment, with the `self::` rule for scoped-identifier parents.
+    fn path_qualifier(&self, segs: &[Seg], scoped_ident_parent: bool) -> Option<Option<String>> {
+        let (_last, init) = segs.split_last()?;
+        if init.is_empty() {
+            return Some(None);
+        }
+        let mut end = init[init.len() - 1].tok + 1;
+        while let Some(c1) = self.next_code(end) {
+            if !self.is_punct(c1, b':') {
+                break;
+            }
+            let Some(c2) = self.next_code(c1 + 1) else {
+                break;
+            };
+            if !self.is_punct(c2, b':') {
+                break;
+            }
+            let Some(lt) = self.next_code(c2 + 1) else {
+                break;
+            };
+            if !self.is_punct(lt, b'<') {
+                break;
+            }
+            let mut depth = 0usize;
+            let mut at = lt;
+            let mut closed = None;
+            while at < self.toks.len() {
+                if self.is_punct(at, b'<') {
+                    depth += 1;
+                } else if self.is_punct(at, b'>') {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed = Some(at + 1);
+                        break;
+                    }
+                }
+                at += 1;
+            }
+            let Some(next) = closed else { break };
+            end = next;
+        }
+        let raw = self.tok_range_text(init[0].tok, end);
+        if scoped_ident_parent && raw == "self" {
+            return Some(Some("self::".to_owned()));
+        }
+        Some(Some(clip_space(&raw, QUALIFIER_BUDGET)))
+    }
+
+    /// Matching `(` for the `)` at `close`, scanning backwards over code tokens.
+    fn match_paren_back(&self, close: usize, start: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut at = close;
+        loop {
+            let tok = self.prev_code(at)?;
+            if tok < start {
+                return None;
+            }
+            if self.is_punct(tok, b')') {
+                depth += 1;
+            } else if self.is_punct(tok, b'(') {
+                if depth == 0 {
+                    return Some(tok);
+                }
+                depth -= 1;
+            }
+            at = tok;
+        }
+    }
+
+    /// Strip one trailing turbofish `::<...>` ending at `end` (exclusive):
+    /// returns the index of the first `:` when present, else `end`.
+    fn strip_turbofish(&self, end: usize) -> usize {
+        let Some(gt) = self.prev_code(end) else {
+            return end;
+        };
+        if !self.is_punct(gt, b'>') {
+            return end;
+        }
+        let mut depth = 0usize;
+        let mut at = gt;
+        let lt = loop {
+            let Some(tok) = self.prev_code(at) else {
+                return end;
+            };
+            if self.is_punct(tok, b'>') {
+                depth += 1;
+            } else if self.is_punct(tok, b'<') {
+                if depth == 0 {
+                    break tok;
+                }
+                depth -= 1;
+            }
+            at = tok;
+        };
+        let Some(c2) = self.prev_code(lt) else {
+            return end;
+        };
+        if !self.is_punct(c2, b':') {
+            return end;
+        }
+        let Some(c1) = self.prev_code(c2) else {
+            return end;
+        };
+        if !self.is_punct(c1, b':') {
+            return end;
+        }
+        c1
+    }
+
+    fn is_member_tok(&self, at: usize) -> bool {
+        self.toks[at].kind == Tok::Word
+            || (self.toks[at].kind == Tok::Number && is_tuple_index(self.tok_text(at)))
+    }
+
+    /// Engine `rust_chain_link` over the receiver token range `[start, end)`.
+    fn rust_chain_link(&self, start: usize, end: usize) -> Option<String> {
+        let mut fields: Vec<(String, usize)> = Vec::new();
+        let mut tries = 0usize;
+        let mut pos = end;
+        let close = loop {
+            let last = self.prev_code(pos)?;
+            if last < start {
+                return None;
+            }
+            if self.is_punct(last, b'?') {
+                tries += 1;
+                pos = last;
+                continue;
+            }
+            if self.toks[last].kind == Tok::Word
+                && self.tok_text(last) == "await"
+                && self.prev_code(last).is_some_and(|d| self.is_punct(d, b'.'))
+            {
+                pos = self.prev_code(last)?;
+                continue;
+            }
+            if self.is_punct(last, b')') {
+                break last;
+            }
+            if self.is_member_tok(last)
+                && self.prev_code(last).is_some_and(|d| self.is_punct(d, b'.'))
+            {
+                let name = self.tok_text(last);
+                if !is_chain_step(name) {
+                    return None;
+                }
+                fields.push((name.to_owned(), tries));
+                tries = 0;
+                pos = self.prev_code(last)?;
+                continue;
+            }
+            return None;
+        };
+        let lparen = self.match_paren_back(close, start)?;
+        let fend = self.strip_turbofish(lparen);
+        let name_tok = self.prev_code(fend)?;
+        if self.toks[name_tok].kind != Tok::Word {
+            return None;
+        }
+        let dot = self.prev_code(name_tok)?;
+        if !self.is_punct(dot, b'.') {
+            return None;
+        }
+        let inner_end = self
+            .prev_code(dot)
+            .map_or_else(|| self.byte_of(start), |tok| self.end_of(tok));
+        let inner = self.text_of(self.byte_of(start), inner_end);
+        inner.chars().nth(QUALIFIER_BUDGET)?;
+        let byte = self.byte_of(name_tok);
+        let mut link = format!(
+            "{}@{byte}:{tries}",
+            crate::domain::facts::CHAIN_QUALIFIER_PREFIX
+        );
+        for (name, ft) in fields.into_iter().rev() {
+            link.push(',');
+            link.push_str(&name);
+            for _ in 0..ft {
+                link.push('?');
+            }
+        }
+        Some(link)
+    }
+
+    /// Engine `tagged_chain` over the receiver token range `[start, end)`.
+    fn tagged_chain(&self, start: usize, end: usize) -> Option<String> {
+        let mut steps: Vec<(String, bool, usize)> = Vec::new();
+        let mut tries = 0usize;
+        let mut pos = end;
+        'steps: loop {
+            let last = self.prev_code(pos)?;
+            if last < start {
+                return None;
+            }
+            if self.is_punct(last, b'?') {
+                tries += 1;
+                pos = last;
+                continue;
+            }
+            if self.toks[last].kind == Tok::Word
+                && self.tok_text(last) == "await"
+                && self.prev_code(last).is_some_and(|d| self.is_punct(d, b'.'))
+            {
+                pos = self.prev_code(last)?;
+                continue;
+            }
+            if self.is_punct(last, b')') {
+                let lparen = self.match_paren_back(last, start)?;
+                let fend = self.strip_turbofish(lparen);
+                let name_tok = self.prev_code(fend)?;
+                let member = self.is_member_tok(name_tok)
+                    && self
+                        .prev_code(name_tok)
+                        .is_some_and(|d| self.is_punct(d, b'.'));
+                if member {
+                    steps.push((self.tok_text(name_tok).to_owned(), true, tries));
+                    tries = 0;
+                    pos = self.prev_code(name_tok)?;
+                    continue 'steps;
+                }
+                steps.push((self.tok_range_text(start, fend), true, tries));
+                break 'steps;
+            }
+            if self.is_member_tok(last)
+                && self.prev_code(last).is_some_and(|d| self.is_punct(d, b'.'))
+            {
+                steps.push((self.tok_text(last).to_owned(), false, tries));
+                tries = 0;
+                pos = self.prev_code(last)?;
+                continue;
+            }
+            steps.push((self.tok_range_text(start, pos), false, tries));
+            break 'steps;
+        }
+        if steps.len() < 2 || steps.iter().any(|(name, _, _)| !is_chain_step(name)) {
+            return None;
+        }
+        let mut tagged = String::from(crate::domain::facts::CHAIN_QUALIFIER_PREFIX);
+        for (index, (name, call, ft)) in steps.iter().rev().enumerate() {
+            if index > 0 {
+                tagged.push(',');
+            }
+            tagged.push_str(name);
+            if *call {
+                tagged.push_str("()");
+            }
+            for _ in 0..*ft {
+                tagged.push('?');
+            }
+        }
+        Some(tagged)
+    }
+
+    fn emit_env(&mut self, name: String, position: u32, line: u32) {
+        if !name.is_empty() {
+            self.envs.push(RawEnv {
+                name,
+                position,
+                line,
+            });
+        }
+    }
+}
+
+fn strip_comment(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            line.trim()
+                .trim_start_matches("///")
+                .trim_start_matches("//")
+                .trim_start_matches("/**")
+                .trim_start_matches("/*")
+                .trim_end_matches("*/")
+                .trim_start_matches('*')
+                .trim_start_matches('#')
+                .trim_start_matches("--")
+                .trim()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const UNIX_TARGET_OS: [&str; 10] = [
+    "linux",
+    "macos",
+    "ios",
+    "android",
+    "freebsd",
+    "netbsd",
+    "openbsd",
+    "dragonfly",
+    "solaris",
+    "illumos",
+];
+
+fn platform_family_flag(attribute: &str) -> u8 {
+    use crate::domain::facts::{FLAG_RUST_CFG_NOT_UNIX, FLAG_RUST_CFG_UNIX};
+    let compact: String = attribute.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let Some(predicate) = compact
+        .strip_prefix("#[cfg(")
+        .and_then(|rest| rest.strip_suffix(")]"))
+    else {
+        return 0;
+    };
+    let value = |key: &str| {
+        predicate
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix("=\""))
+            .and_then(|rest| rest.strip_suffix('"'))
+    };
+    match predicate {
+        "unix" => FLAG_RUST_CFG_UNIX,
+        "not(unix)" | "windows" => FLAG_RUST_CFG_NOT_UNIX,
+        _ => match (value("target_os"), value("target_family")) {
+            (Some(os), _) if UNIX_TARGET_OS.contains(&os) => FLAG_RUST_CFG_UNIX,
+            (Some("windows"), _) | (_, Some("windows" | "wasm")) => FLAG_RUST_CFG_NOT_UNIX,
+            (_, Some("unix")) => FLAG_RUST_CFG_UNIX,
+            _ => 0,
+        },
+    }
+}
+
+/// Decodes a Rust string or raw-string literal; mirrors the engine helper.
+fn rust_string_literal(text: &str) -> Option<String> {
+    if let Some(raw) = text.strip_prefix('r') {
+        let hashes = raw.bytes().take_while(|byte| *byte == b'#').count();
+        if raw.as_bytes().get(hashes) != Some(&b'"') {
+            return None;
+        }
+        let prefix_len = 1usize.checked_add(hashes)?.checked_add(1)?;
+        let suffix_len = hashes.checked_add(1)?;
+        let content_end = text.len().checked_sub(suffix_len)?;
+        let closing = text.get(content_end..)?;
+        if closing != format!("\"{}", "#".repeat(hashes)) {
+            return None;
+        }
+        return Some(text.get(prefix_len..content_end)?.to_owned());
+    }
+    let content = text.strip_prefix('"')?.strip_suffix('"')?;
+    let mut chars = content.chars().peekable();
+    let mut decoded = String::with_capacity(content.len());
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            decoded.push(character);
+            continue;
+        }
+        match chars.next()? {
+            '\'' => decoded.push('\''),
+            '"' => decoded.push('"'),
+            '\\' => decoded.push('\\'),
+            'n' => decoded.push('\n'),
+            'r' => decoded.push('\r'),
+            't' => decoded.push('\t'),
+            '0' => decoded.push('\0'),
+            'x' => {
+                let high = chars.next()?.to_digit(16)?;
+                let low = chars.next()?.to_digit(16)?;
+                let value = high.checked_mul(16)?.checked_add(low)?;
+                if value > 0x7f {
+                    return None;
+                }
+                decoded.push(char::from_u32(value)?);
+            }
+            'u' => {
+                if chars.next()? != '{' {
+                    return None;
+                }
+                let mut digits = String::new();
+                loop {
+                    match chars.next()? {
+                        '}' if !digits.is_empty() => break,
+                        '_' => {}
+                        digit if digit.is_ascii_hexdigit() => digits.push(digit),
+                        _ => return None,
+                    }
+                }
+                let value = u32::from_str_radix(&digits, 16).ok()?;
+                decoded.push(char::from_u32(value)?);
+            }
+            '\n' => while chars.next_if(|ch| ch.is_whitespace()).is_some() {},
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                while chars.next_if(|ch| ch.is_whitespace()).is_some() {}
+            }
+            _ => return None,
+        }
+    }
+    Some(decoded)
+}
+
+struct PathTypeInfo {
+    segs: Vec<Seg>,
+    generic_args: Option<usize>,
+    first_arg: Option<(usize, usize)>,
+    first: usize,
+    last: usize,
+}
+
+enum WhereSink<'x> {
+    Collect(&'x mut Vec<(BoundInfo, Option<String>)>),
+    Discard,
+}
+
+impl<'a> Parser<'a> {
+    fn emit_type_path(&mut self, info: &PathTypeInfo, bare_first: bool) -> Option<()> {
+        let last = info.segs.last()?;
+        let last_index = info.segs.len() - 1;
+        for (index, seg) in info.segs.iter().enumerate() {
+            if index != 0 && index != last_index {
+                continue;
+            }
+            if index == 0 && index != last_index && !bare_first && info.segs.len() < 3 {
+                continue;
+            }
+            let text = self.tok_text(seg.tok);
+            if is_primitive(text) || root_ref_suppressed(text) {
+                continue;
+            }
+            if index == last_index && info.segs.len() >= 2 {
+                let qualifier = self.path_qualifier(&info.segs, false)?;
+                self.emit_type(seg.tok, qualifier);
+            } else {
+                self.emit_type(seg.tok, None);
+            }
+        }
+        let _ = last;
+        Some(())
+    }
+
+    fn bound_position(&self, bound: &BoundInfo) -> u32 {
+        self.byte_of(bound.start_tok)
+    }
+
+    fn emit_implement_bound(
+        &mut self,
+        bound: &BoundInfo,
+        qualifier: Option<String>,
+        position: u32,
+    ) {
+        if bound.sugar || bound.question {
+            return;
+        }
+        let raw = self.tok_range_text(bound.text_range.0, bound.text_range.1);
+        let arity = 0u8;
+        self.emit_ref(RawRefObs {
+            kind: RefKind::Implement,
+            name: crate::extract::engine::type_name(&raw),
+            qualifier,
+            key: (bound.start_tok as u32, bound.tag),
+            position,
+            line: self.toks[bound.start_tok].line,
+            arity,
+            identity: None,
+        });
+    }
+
+    fn emit_inherit_bound(&mut self, bound: &BoundInfo) {
+        if bound.generic_args.is_some() || bound.sugar || bound.question {
+            return;
+        }
+        self.emit_ref(RawRefObs {
+            kind: RefKind::Inherit,
+            name: self.tok_range_text(bound.text_range.0, bound.text_range.1),
+            qualifier: None,
+            key: (bound.start_tok as u32, bound.tag),
+            position: self.byte_of(bound.start_tok),
+            line: self.toks[bound.start_tok].line,
+            arity: 0,
+            identity: None,
+        });
+    }
+
+    /// Generic arguments after `<`: assumptions are scanned like types,
+    /// associated bindings keep their name unreferenced.
+    fn parse_generic_args(&mut self) -> Option<(usize, Option<(usize, usize)>)> {
+        self.expect_punct(b'<')?;
+        let mut count = 0usize;
+        let mut first_arg = None;
+        loop {
+            self.tick()?;
+            if self.peek_is_punct(b'>') {
+                self.bump()?;
+                break;
+            }
+            let arg_start = self.peek()?;
+            if self.is_punct(arg_start, b'\'') {
+                self.bump()?;
+                let name = self.bump()?;
+                if self.toks[name].kind != Tok::Word {
+                    return None;
+                }
+            } else if self.toks[arg_start].kind == Tok::Word
+                && self.peek2().is_some_and(|next| {
+                    self.is_punct(next, b'=')
+                        && !self
+                            .next_code(next + 1)
+                            .is_some_and(|after| self.is_punct(after, b'='))
+                })
+            {
+                // Associated binding `Name = Type`: the name is not a reference.
+                self.bump()?;
+                self.bump()?;
+                self.parse_type()?;
+            } else if self.toks[arg_start].kind == Tok::Word
+                && self.peek2().is_some_and(|next| {
+                    self.is_punct(next, b':')
+                        && self
+                            .next_code(next + 1)
+                            .is_none_or(|after| !self.is_punct(after, b':'))
+                })
+            {
+                // Associated bounds `Name: Bound + Bound`.
+                self.bump()?;
+                self.bump()?;
+                self.parse_bounds()?;
+            } else if matches!(
+                self.toks[arg_start].kind,
+                Tok::Number | Tok::Str | Tok::RawStr | Tok::Rune
+            ) || self.is_punct(arg_start, b'-')
+            {
+                if self.is_punct(arg_start, b'-') {
+                    self.bump()?;
+                }
+                self.bump()?;
+            } else if self.is_punct(arg_start, b'{') {
+                self.bump()?;
+                self.parse_expr(0, false)?;
+                self.expect_punct(b'}')?;
+            } else {
+                self.parse_type()?;
+            }
+            if first_arg.is_none() {
+                let end = self.peek().unwrap_or(arg_start);
+                first_arg = Some((arg_start, end));
+            }
+            count += 1;
+            if self.peek_is_punct(b',') {
+                self.bump()?;
+                continue;
+            }
+            if self.peek_is_punct(b'>') {
+                self.bump()?;
+                break;
+            }
+            return None;
+        }
+        Some((count, first_arg))
+    }
+
+    /// A type-position path: segments with optional generic arguments.
+    /// Emits nothing; callers decide which observations the path carries.
+    fn parse_type_path(&mut self) -> Option<PathTypeInfo> {
+        let first = self.peek()?;
+        if self.is_punct(first, b':') {
+            let second = self.next_code(first + 1)?;
+            if !self.is_punct(second, b':') {
+                return None;
+            }
+            self.bump()?;
+            self.bump()?;
+        }
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut generic_args = None;
+        let mut first_arg = None;
+        loop {
+            self.tick()?;
+            let seg = self.bump()?;
+            if self.toks[seg].kind != Tok::Word {
+                return None;
+            }
+            segs.push(Seg { tok: seg });
+            // Generic arguments on this segment.
+            if self.peek_is_punct(b'<') {
+                let (count, arg) = self.parse_generic_args()?;
+                generic_args = Some(count);
+                if first_arg.is_none() {
+                    first_arg = arg;
+                }
+            }
+            if self.peek_is_punct(b':') {
+                let colon = self.peek()?;
+                let next = self.next_code(colon + 1)?;
+                if !self.is_punct(next, b':') {
+                    break;
+                }
+                if self
+                    .next_code(next + 1)
+                    .is_some_and(|after| self.is_punct(after, b'<'))
+                {
+                    // Turbofish: arguments belong to this segment.
+                    self.bump()?;
+                    self.bump()?;
+                    let (count, arg) = self.parse_generic_args()?;
+                    generic_args = Some(count);
+                    if first_arg.is_none() {
+                        first_arg = arg;
+                    }
+                    if !self.peek_is_punct(b':') {
+                        break;
+                    }
+                    // `>::` continues the path after turbofish in exotic
+                    // qualified forms; consume and continue.
+                    let colon = self.peek()?;
+                    let next = self.next_code(colon + 1)?;
+                    if !self.is_punct(next, b':') {
+                        break;
+                    }
+                    self.bump()?;
+                    self.bump()?;
+                    continue;
+                }
+                self.bump()?;
+                self.bump()?;
+                continue;
+            }
+            break;
+        }
+        let end_tok = self.pos.min(self.toks.len());
+        Some(PathTypeInfo {
+            segs,
+            generic_args,
+            first_arg,
+            first,
+            last: end_tok,
+        })
+    }
+
+    /// A `+`-separated bound list; bound paths emit their type observations.
+    fn parse_bounds(&mut self) -> Option<Vec<BoundInfo>> {
+        let mut bounds = Vec::new();
+        loop {
+            self.tick()?;
+            match self.peek() {
+                Some(index) if self.is_punct(index, b'\'') => {
+                    self.bump()?;
+                    let name = self.bump()?;
+                    if self.toks[name].kind != Tok::Word {
+                        return None;
+                    }
+                }
+                Some(index) if self.is_punct(index, b'?') => {
+                    self.bump()?;
+                    let info = self.parse_type_path()?;
+                    self.emit_type_path(&info, false)?;
+                    let mut bound = self.bound_info(&info);
+                    bound.question = true;
+                    bounds.push(bound);
+                }
+                Some(_) if self.peek_word("use") => {
+                    // Precise-capturing `use<'a, T>`: lifetimes and names only.
+                    self.bump()?;
+                    if self.peek_is_punct(b'<') {
+                        self.bump()?;
+                        let mut depth = 1usize;
+                        while depth > 0 {
+                            let at = self.bump()?;
+                            if self.is_punct(at, b'<') {
+                                depth += 1;
+                            } else if self.is_punct(at, b'>') {
+                                depth -= 1;
+                            }
+                        }
+                    }
+                }
+                Some(_) => {
+                    let info = self.parse_type_path()?;
+                    self.emit_type_path(&info, false)?;
+                    let mut sugar = false;
+                    if self.peek_is_punct(b'(') {
+                        sugar = true;
+                        // Parenthesized fn-trait sugar `Fn(A) -> B`.
+                        self.bump()?;
+                        if !self.peek_is_punct(b')') {
+                            loop {
+                                self.parse_type()?;
+                                if self.peek_is_punct(b',') {
+                                    self.bump()?;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        self.expect_punct(b')')?;
+                        if self.peek_is_punct(b'-') {
+                            self.bump()?;
+                            self.expect_punct(b'>')?;
+                            self.parse_type()?;
+                        }
+                    }
+                    let mut bound = self.bound_info(&info);
+                    bound.sugar = sugar;
+                    bounds.push(bound);
+                }
+                None => return None,
+            }
+            if self.peek_is_punct(b'+') {
+                self.bump()?;
+                continue;
+            }
+            break;
+        }
+        Some(bounds)
+    }
+
+    fn bound_info(&self, info: &PathTypeInfo) -> BoundInfo {
+        let tag = if info.segs.len() > 1 || info.generic_args.is_some() {
+            1
+        } else {
+            0
+        };
+        BoundInfo {
+            tag,
+            start_tok: info.segs[0].tok,
+            generic_args: info.generic_args,
+            sugar: false,
+            question: false,
+            text_range: (info.first, info.last),
+        }
+    }
+
+    /// One type in type position; returns its token range and shape.
+    fn parse_type(&mut self) -> Option<(usize, usize, TypeShape)> {
+        self.tick()?;
+        let first = self.peek()?;
+        if self.is_punct(first, b'&') {
+            self.bump()?;
+            if self.peek_is_punct(b'\'') {
+                self.bump()?;
+                self.bump()?;
+            }
+            if self.peek_word("mut") {
+                self.bump()?;
+            }
+            let (_, last, shape) = self.parse_type()?;
+            return Some((first, last, TypeShape::Ref(Box::new(shape))));
+        }
+        if self.is_punct(first, b'*') {
+            self.bump()?;
+            if self.peek_word("const") || self.peek_word("mut") {
+                self.bump()?;
+            }
+            let (_, last, _) = self.parse_type()?;
+            return Some((first, last, TypeShape::Other));
+        }
+        if self.is_punct(first, b'[') {
+            self.bump()?;
+            let (elem_first, elem_last, _) = self.parse_type()?;
+            if self.peek_is_punct(b';') {
+                self.bump()?;
+                self.parse_expr(0, false)?;
+            }
+            let close = self.expect_punct(b']')?;
+            return Some((
+                first,
+                close + 1,
+                TypeShape::Array(Some((elem_first, elem_last))),
+            ));
+        }
+        if self.is_punct(first, b'(') {
+            self.bump()?;
+            if self.peek_is_punct(b')') {
+                let close = self.bump()?;
+                return Some((first, close + 1, TypeShape::Other));
+            }
+            self.parse_type()?;
+            while self.peek_is_punct(b',') {
+                self.bump()?;
+                if self.peek_is_punct(b')') {
+                    break;
+                }
+                self.parse_type()?;
+            }
+            let close = self.expect_punct(b')')?;
+            return Some((first, close + 1, TypeShape::Other));
+        }
+        if self.is_punct(first, b'!') {
+            let tok = self.bump()?;
+            return Some((first, tok + 1, TypeShape::Other));
+        }
+        if self.is_word(first, "_") {
+            let tok = self.bump()?;
+            self.emit_type(tok, None);
+            return Some((first, tok + 1, TypeShape::Other));
+        }
+        if self.peek_word("dyn") || self.peek_word("impl") {
+            self.bump()?;
+            self.parse_bounds()?;
+            let last = self.peek().unwrap_or(self.pos).min(self.toks.len());
+            let end = self
+                .prev_code_start(last)
+                .map_or(first + 1, |prev| prev + 1);
+            return Some((first, end, TypeShape::Other));
+        }
+        if self.is_punct(first, b'<') {
+            // Qualified path `<Type as Trait>::Assoc`.
+            self.bump()?;
+            self.parse_type()?;
+            self.expect_word("as")?;
+            {
+                let trait_first = self.peek()?;
+                if self.toks[trait_first].kind == Tok::Word || self.is_punct(trait_first, b':') {
+                    let info = self.parse_type_path()?;
+                    self.emit_type_path(&info, false)?;
+                } else {
+                    self.parse_type()?;
+                }
+            }
+            let gt = self.expect_punct(b'>')?;
+            let mut segs: Vec<Seg> = Vec::new();
+            while self.peek_is_punct(b':') {
+                let colon = self.peek()?;
+                let second = self.next_code(colon + 1)?;
+                if !self.is_punct(second, b':') {
+                    break;
+                }
+                self.bump()?;
+                self.bump()?;
+                let seg = self.bump()?;
+                if self.toks[seg].kind != Tok::Word {
+                    return None;
+                }
+                segs.push(Seg { tok: seg });
+                if self.peek_is_punct(b'<') {
+                    let (count, _) = self.parse_generic_args()?;
+                    let _ = count;
+                }
+            }
+            if let Some(last_seg) = segs.last() {
+                let qualifier_end = if segs.len() == 1 {
+                    gt + 1
+                } else {
+                    segs[segs.len() - 2].tok + 1
+                };
+                let qualifier = self.qualifier_slice(first, qualifier_end)?;
+                self.emit_type(last_seg.tok, Some(qualifier));
+            }
+            let end = self.peek().unwrap_or(self.pos).min(self.toks.len());
+            return Some((first, end, TypeShape::Other));
+        }
+        // Function pointer types: `[unsafe] [extern "ABI"] fn(...) -> T`.
+        let save = self.pos;
+        let is_fn_ptr = {
+            let mut probe = self.pos;
+            let mut is_fn = false;
+            for _ in 0..4 {
+                match self.next_code(probe) {
+                    Some(index)
+                        if self.is_word(index, "unsafe") || self.is_word(index, "async") =>
+                    {
+                        probe = index + 1;
+                    }
+                    Some(index) if self.is_word(index, "extern") => {
+                        probe = index + 1;
+                        if let Some(abi) = self.next_code(probe)
+                            && matches!(self.toks[abi].kind, Tok::Str | Tok::RawStr)
+                        {
+                            probe = abi + 1;
+                        }
+                    }
+                    Some(index) if self.is_word(index, "fn") => {
+                        is_fn = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            is_fn
+        };
+        if is_fn_ptr {
+            self.pos = save;
+            while !self.peek_word("fn") {
+                self.bump()?;
+            }
+            self.bump()?;
+            self.expect_punct(b'(')?;
+            if !self.peek_is_punct(b')') {
+                loop {
+                    if self.peek_is_punct(b'.') {
+                        // Variadic `...` arrives as three puncts.
+                        self.bump()?;
+                        self.bump()?;
+                        self.bump()?;
+                        break;
+                    }
+                    self.parse_type()?;
+                    if self.peek_is_punct(b',') {
+                        self.bump()?;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect_punct(b')')?;
+            if self.peek_is_punct(b'-') {
+                self.bump()?;
+                self.expect_punct(b'>')?;
+                self.parse_type()?;
+            }
+            let end = self.peek().unwrap_or(self.pos).min(self.toks.len());
+            return Some((first, end, TypeShape::Other));
+        }
+        let info = self.parse_type_path()?;
+        self.emit_type_path(&info, false)?;
+        let shape = match info.generic_args {
+            Some(_) => TypeShape::Generic {
+                head: (info.segs[0].tok, info.segs[info.segs.len() - 1].tok + 1),
+                first_arg: info.first_arg,
+            },
+            None => TypeShape::Other,
+        };
+        Some((info.first, info.last, shape))
+    }
+
+    fn prev_code_start(&self, index: usize) -> Option<usize> {
+        self.prev_code(index)
+    }
+
+    /// `<...>` type parameters after a name; bound paths emit type
+    /// observations, the returned records feed implement observations.
+    fn parse_generic_params(&mut self) -> Option<Vec<TypeParam>> {
+        let mut params = Vec::new();
+        if !self.peek_is_punct(b'<') {
+            return Some(params);
+        }
+        self.bump()?;
+        loop {
+            self.tick()?;
+            if self.peek_is_punct(b'>') {
+                self.bump()?;
+                break;
+            }
+            if self.peek_is_punct(b'\'') {
+                self.bump()?;
+                let name = self.bump()?;
+                if self.toks[name].kind != Tok::Word {
+                    return None;
+                }
+                if self.peek_is_punct(b':') {
+                    self.bump()?;
+                    // Lifetime bounds: lifetimes joined by `+`.
+                    loop {
+                        if self.peek_is_punct(b'\'') {
+                            self.bump()?;
+                            self.bump()?;
+                        } else {
+                            break;
+                        }
+                        if self.peek_is_punct(b'+') {
+                            self.bump()?;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            } else if self.peek_word("const")
+                && self.peek2().is_some_and(|next| {
+                    self.toks[next].kind == Tok::Word && !self.is_word(next, "fn")
+                })
+            {
+                self.bump()?;
+                self.bump()?;
+                self.expect_punct(b':')?;
+                self.parse_type()?;
+                if self.peek_is_punct(b'=') {
+                    self.bump()?;
+                    self.skip_const_expr()?;
+                }
+            } else {
+                let name_tok = self.bump()?;
+                if self.toks[name_tok].kind != Tok::Word {
+                    return None;
+                }
+                self.emit_type(name_tok, None);
+                let mut bounds = Vec::new();
+                if self.peek_is_punct(b':')
+                    && self.peek2().is_some_and(|next| !self.is_punct(next, b':'))
+                {
+                    self.bump()?;
+                    bounds = self.parse_bounds()?;
+                }
+                if self.peek_is_punct(b'=') {
+                    self.bump()?;
+                    self.parse_type()?;
+                }
+                params.push(TypeParam {
+                    name_tok,
+                    name: self.tok_text(name_tok).to_owned(),
+                    bounds,
+                });
+            }
+            if self.peek_is_punct(b',') {
+                self.bump()?;
+                continue;
+            }
+            if self.peek_is_punct(b'>') {
+                self.bump()?;
+                break;
+            }
+            return None;
+        }
+        Some(params)
+    }
+
+    /// Skip a const-generic default expression up to `,` or `>` at zero
+    /// bracket/angle depth.
+    fn skip_const_expr(&mut self) -> Option<()> {
+        let (mut parens, mut angles) = (0i32, 0i32);
+        loop {
+            let index = self.peek()?;
+            if parens == 0
+                && angles == 0
+                && (self.is_punct(index, b',') || self.is_punct(index, b'>'))
+            {
+                return Some(());
+            }
+            if self.toks[index].kind == Tok::Punct {
+                match self.src[self.toks[index].start as usize] {
+                    b'(' | b'[' | b'{' => parens += 1,
+                    b')' | b']' | b'}' => parens -= 1,
+                    b'<' => angles += 1,
+                    b'>' => {
+                        if angles == 0 {
+                            return Some(());
+                        }
+                        angles -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            self.bump()?;
+        }
+    }
+
+    /// Where clause with implement observations routed by `sink`.
+    fn parse_where(&mut self, sink: WhereSink<'_>) -> Option<()> {
+        if !self.peek_word("where") {
+            return Some(());
+        }
+        self.bump()?;
+        let mut sink = sink;
+        loop {
+            self.tick()?;
+            match self.peek() {
+                Some(index)
+                    if self.is_punct(index, b'{')
+                        || self.is_punct(index, b';')
+                        || self.is_punct(index, b'=')
+                        || self.is_punct(index, b'}') =>
+                {
+                    break;
+                }
+                None => break,
+                _ => {}
+            }
+            if self.peek_is_punct(b'\'') {
+                self.bump()?;
+                self.bump()?;
+                if self.peek_is_punct(b':') {
+                    self.bump()?;
+                    loop {
+                        if self.peek_is_punct(b'\'') {
+                            self.bump()?;
+                            self.bump()?;
+                        } else {
+                            break;
+                        }
+                        if self.peek_is_punct(b'+') {
+                            self.bump()?;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                // Plain `T: bounds` predicate?
+                let plain_left = self.peek().and_then(|first| {
+                    let second = self.next_code(first + 1)?;
+                    let third = self.next_code(second + 1);
+                    (self.toks[first].kind == Tok::Word
+                        && self.is_punct(second, b':')
+                        && third.is_none_or(|after| !self.is_punct(after, b':')))
+                    .then_some((first, self.tok_text(first).to_owned()))
+                });
+                if let Some((left_tok, left_name)) = plain_left {
+                    self.bump()?;
+                    self.bump()?;
+                    if !is_primitive(&left_name) {
+                        self.emit_type(left_tok, None);
+                    }
+                    let bounds = self.parse_bounds()?;
+                    for bound in &bounds {
+                        match &mut sink {
+                            WhereSink::Collect(pending) => {
+                                pending.push((bound.clone(), Some(left_name.clone())));
+                            }
+                            WhereSink::Discard => {}
+                        }
+                    }
+                } else {
+                    self.parse_type()?;
+                    if self.peek_is_punct(b':')
+                        && self.peek2().is_some_and(|next| !self.is_punct(next, b':'))
+                    {
+                        self.bump()?;
+                        self.parse_bounds()?;
+                    } else if self.peek_is_punct(b'=') {
+                        self.bump()?;
+                        self.parse_type()?;
+                    }
+                }
+            }
+            if self.peek_is_punct(b',') {
+                self.bump()?;
+                continue;
+            }
+            break;
+        }
+        Some(())
+    }
+
+    /// Emit implement observations for generic parameters (fn context).
+    fn emit_param_implements(&mut self, params: &[TypeParam]) {
+        for param in params {
+            let position = self.byte_of(param.name_tok);
+            self.emit_ref(RawRefObs {
+                kind: RefKind::Implement,
+                name: param.name.clone(),
+                qualifier: None,
+                key: (param.name_tok as u32, 0),
+                position,
+                line: self.toks[param.name_tok].line,
+                arity: 0,
+                identity: None,
+            });
+            for bound in &param.bounds {
+                let bpos = self.bound_position(bound);
+                self.emit_implement_bound(bound, Some(param.name.clone()), bpos);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OpKind {
+    Binary,
+    Assign,
+    Range,
+    Cast,
+}
+
+fn is_macro_ident(text: &str) -> bool {
+    !is_primitive(text) && !is_hard_keyword(text)
+}
+
+impl<'a> Parser<'a> {
+    /// Consume one balanced bracket group at the cursor.
+    fn consume_group(&mut self) -> Option<(usize, usize, u8)> {
+        let open = self.bump()?;
+        let open_byte = self.src[self.toks[open].start as usize];
+        let mut stack: Vec<u8> = vec![open_byte];
+        let mut index = self.pos;
+        while index < self.toks.len() {
+            let token = &self.toks[index];
+            if token.kind == Tok::Punct {
+                let byte = self.src[token.start as usize];
+                match byte {
+                    b'(' | b'[' | b'{' => stack.push(byte),
+                    b')' => {
+                        if stack.pop() != Some(b'(') {
+                            return None;
+                        }
+                        if stack.is_empty() {
+                            self.pos = index + 1;
+                            return Some((open, index, open_byte));
+                        }
+                    }
+                    b']' => {
+                        if stack.pop() != Some(b'[') {
+                            return None;
+                        }
+                        if stack.is_empty() {
+                            self.pos = index + 1;
+                            return Some((open, index, open_byte));
+                        }
+                    }
+                    b'}' => {
+                        if stack.pop() != Some(b'{') {
+                            return None;
+                        }
+                        if stack.is_empty() {
+                            self.pos = index + 1;
+                            return Some((open, index, open_byte));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    fn group_close(&self, open: usize, limit: usize) -> Option<usize> {
+        let open_byte = self.src[self.toks[open].start as usize];
+        let mut stack: Vec<u8> = vec![open_byte];
+        let mut index = open + 1;
+        while index < limit && index < self.toks.len() {
+            let token = &self.toks[index];
+            if token.kind == Tok::Punct {
+                let byte = self.src[token.start as usize];
+                match byte {
+                    b'(' | b'[' | b'{' => stack.push(byte),
+                    b')' => {
+                        if stack.pop() != Some(b'(') {
+                            return None;
+                        }
+                        if stack.is_empty() {
+                            return Some(index);
+                        }
+                    }
+                    b']' => {
+                        if stack.pop() != Some(b'[') {
+                            return None;
+                        }
+                        if stack.is_empty() {
+                            return Some(index);
+                        }
+                    }
+                    b'}' => {
+                        if stack.pop() != Some(b'{') {
+                            return None;
+                        }
+                        if stack.is_empty() {
+                            return Some(index);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// Token-tree call patterns inside one macro group body (engine query
+    /// lines for `token_tree`): `name(...)`, `qual.name(...)`,
+    /// `qual::name(...)` where the argument group starts with `(`.
+    /// For a turbofish `<` at `lt`: the first word inside the angle brackets
+    /// plus the matching `>`, when no other word (except `_`) intervenes —
+    /// the named-adjacency shape of the engine token-tree turbofish pattern.
+    fn turbofish_name_at(&self, lt: usize, last_excl: usize) -> Option<(usize, usize)> {
+        let mut depth = 0usize;
+        let mut first_word: Option<usize> = None;
+        let mut blocked = false;
+        let mut at = lt;
+        while at < last_excl {
+            if self.is_punct(at, b'<') {
+                depth += 1;
+            } else if self.is_punct(at, b'>') {
+                depth -= 1;
+                if depth == 0 {
+                    if blocked {
+                        return None;
+                    }
+                    return first_word.map(|word| (word, at));
+                }
+            } else if self.toks[at].kind == Tok::Word {
+                if first_word.is_none() {
+                    first_word = Some(at);
+                } else if self.tok_text(at) != "_" {
+                    blocked = true;
+                }
+            }
+            at += 1;
+        }
+        None
+    }
+
+    fn scan_tokens_in_group(
+        &mut self,
+        first: usize,
+        last_excl: usize,
+        in_macro_rules: bool,
+        rules_top: bool,
+    ) -> Option<()> {
+        let mut index = first;
+        let mut prev: Option<usize> = None;
+        while index < last_excl {
+            self.tick()?;
+            if self.is_comment(index) {
+                index += 1;
+                continue;
+            }
+            let tok = index;
+            if rules_top
+                && (self.is_punct(tok, b'!')
+                    || (self.is_punct(tok, b'=')
+                        && !self
+                            .next_code(tok + 1)
+                            .is_some_and(|n| self.is_punct(n, b'>'))))
+            {
+                return None;
+            }
+            if self.is_punct(tok, b'(') || self.is_punct(tok, b'[') || self.is_punct(tok, b'{') {
+                let close = self.group_close(tok, last_excl)?;
+                self.scan_tokens_in_group(tok + 1, close, in_macro_rules, false)?;
+                prev = Some(close);
+                index = close + 1;
+                continue;
+            }
+            if self.toks[tok].kind == Tok::Word
+                && (is_macro_ident(self.tok_text(tok))
+                    || is_primitive(self.tok_text(tok))
+                    || matches!(self.tok_text(tok), "self" | "Self" | "super" | "crate"))
+            {
+                let n1 = tok + 1;
+                let n2 = tok + 2;
+                let n3 = tok + 3;
+                let n4 = tok + 4;
+                let word_at = |at: usize| {
+                    at < last_excl
+                        && self.toks[at].kind == Tok::Word
+                        && is_macro_ident(self.tok_text(at))
+                };
+                let head_text = self.tok_text(tok);
+                let head_suppressed = head_text == "self"
+                    || is_primitive(head_text)
+                    || matches!(head_text, "super" | "crate");
+                let self_head = head_text == "self";
+                let dollar_prev = prev.is_some_and(|p| self.is_punct(p, b'$'));
+                if !self_head
+                    && !(dollar_prev && in_macro_rules)
+                    && n3 < last_excl
+                    && self.is_punct(n1, b'.')
+                    && word_at(n2)
+                    && self.is_punct(n3, b'(')
+                {
+                    self.emit_ref(RawRefObs {
+                        kind: RefKind::Call,
+                        name: self.tok_text(n2).to_owned(),
+                        qualifier: (!head_suppressed)
+                            .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET)),
+                        key: (n2 as u32, 0),
+                        position: self.byte_of(n2),
+                        line: self.toks[n2].line,
+                        arity: crate::domain::facts::NO_ARITY,
+                        identity: Some("rust:item".to_owned()),
+                    });
+                } else if !self_head
+                    && !(dollar_prev && in_macro_rules)
+                    && n4 < last_excl
+                    && self.is_punct(n1, b'?')
+                    && self.is_punct(n2, b'.')
+                    && word_at(n3)
+                    && self.is_punct(n4, b'(')
+                {
+                    self.emit_ref(RawRefObs {
+                        kind: RefKind::Call,
+                        name: self.tok_text(n3).to_owned(),
+                        qualifier: (!head_suppressed)
+                            .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET)),
+                        key: (n3 as u32, 0),
+                        position: self.byte_of(n3),
+                        line: self.toks[n3].line,
+                        arity: crate::domain::facts::NO_ARITY,
+                        identity: Some("rust:item".to_owned()),
+                    });
+                } else if !self_head
+                    && !(dollar_prev && in_macro_rules)
+                    && n4 < last_excl
+                    && self.is_punct(n1, b'!')
+                    && self.is_punct(n2, b'.')
+                    && word_at(n3)
+                    && self.is_punct(n4, b'(')
+                {
+                    self.emit_ref(RawRefObs {
+                        kind: RefKind::Call,
+                        name: self.tok_text(n3).to_owned(),
+                        qualifier: (!head_suppressed)
+                            .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET)),
+                        key: (n3 as u32, 0),
+                        position: self.byte_of(n3),
+                        line: self.toks[n3].line,
+                        arity: crate::domain::facts::NO_ARITY,
+                        identity: Some("rust:item".to_owned()),
+                    });
+                } else if !self_head
+                    && n4 < last_excl
+                    && self.is_punct(n1, b':')
+                    && self.is_punct(n2, b':')
+                    && n3 < last_excl
+                    && self.toks[n3].kind == Tok::Word
+                    && (is_macro_ident(self.tok_text(n3)) || is_primitive(self.tok_text(n3)))
+                    && (self.is_punct(n4, b'(')
+                        || (self.is_punct(n4, b'!')
+                            && n4 + 1 < last_excl
+                            && self.is_punct(n4 + 1, b'(')))
+                {
+                    self.emit_ref(RawRefObs {
+                        kind: RefKind::Call,
+                        name: self.tok_text(n3).to_owned(),
+                        qualifier: (!(dollar_prev && in_macro_rules) && !head_suppressed)
+                            .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET)),
+                        key: (n3 as u32, 0),
+                        position: self.byte_of(n3),
+                        line: self.toks[n3].line,
+                        arity: crate::domain::facts::NO_ARITY,
+                        identity: Some("rust:item".to_owned()),
+                    });
+                } else if !self_head
+                    && n4 < last_excl
+                    && self.is_punct(n1, b':')
+                    && self.is_punct(n2, b':')
+                    && self.adjacent(n1, n2)
+                    && self.is_punct(n3, b'<')
+                    && self
+                        .turbofish_name_at(n3, last_excl)
+                        .is_some_and(|(_, gt)| gt + 1 < last_excl && self.is_punct(gt + 1, b'('))
+                {
+                    let (name_tok, _) = self.turbofish_name_at(n3, last_excl)?;
+                    self.emit_ref(RawRefObs {
+                        kind: RefKind::Call,
+                        name: self.tok_text(name_tok).to_owned(),
+                        qualifier: (!(dollar_prev && in_macro_rules) && !head_suppressed)
+                            .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET)),
+                        key: (name_tok as u32, 0),
+                        position: self.byte_of(name_tok),
+                        line: self.toks[name_tok].line,
+                        arity: crate::domain::facts::NO_ARITY,
+                        identity: Some("rust:item".to_owned()),
+                    });
+                } else if n1 < last_excl
+                    && self.is_punct(n1, b':')
+                    && self.is_punct(n2, b':')
+                    && self.adjacent(n1, n2)
+                    && self.is_punct(n3, b'<')
+                    && self
+                        .turbofish_name_at(n3, last_excl)
+                        .is_some_and(|(word, gt)| {
+                            is_macro_ident(self.tok_text(word))
+                                && gt + 4 < last_excl
+                                && self.is_punct(gt + 1, b':')
+                                && self.is_punct(gt + 2, b':')
+                                && self.adjacent(gt + 1, gt + 2)
+                                && self.toks[gt + 3].kind == Tok::Word
+                                && (is_macro_ident(self.tok_text(gt + 3))
+                                    || is_primitive(self.tok_text(gt + 3)))
+                                && self.is_punct(gt + 4, b'(')
+                        })
+                {
+                    let (word, gt) = self.turbofish_name_at(n3, last_excl)?;
+                    let name_tok = gt + 3;
+                    self.emit_ref(RawRefObs {
+                        kind: RefKind::Call,
+                        name: self.tok_text(name_tok).to_owned(),
+                        qualifier: Some(clip_space(self.tok_text(word), QUALIFIER_BUDGET)),
+                        key: (name_tok as u32, 0),
+                        position: self.byte_of(name_tok),
+                        line: self.toks[name_tok].line,
+                        arity: crate::domain::facts::NO_ARITY,
+                        identity: Some("rust:item".to_owned()),
+                    });
+                } else if n1 < last_excl
+                    && is_macro_ident(self.tok_text(tok))
+                    && self.is_punct(n1, b'(')
+                {
+                    let prev_code = self.prev_code(tok);
+                    let prev_is_dot =
+                        prev_code.is_some_and(|p| self.is_punct(p, b'.') || self.is_punct(p, b'$'));
+                    let fragment_prev = prev_code.is_some_and(|c1| self.is_punct(c1, b':'))
+                        && prev_code
+                            .and_then(|c1| self.prev_code(c1))
+                            .is_some_and(|w| self.toks[w].kind == Tok::Word)
+                        && prev_code
+                            .and_then(|c1| self.prev_code(c1))
+                            .and_then(|w| self.prev_code(w))
+                            .is_some_and(|d| self.is_punct(d, b'$'));
+                    let turbo_cont_prev = prev_code.is_some_and(|c1| self.is_punct(c1, b':'))
+                        && prev_code
+                            .and_then(|c1| self.prev_code(c1))
+                            .is_some_and(|c2| self.is_punct(c2, b':'))
+                        && prev_code
+                            .and_then(|c1| self.prev_code(c1))
+                            .and_then(|c2| self.prev_code(c2))
+                            .is_some_and(|g| self.is_punct(g, b'>'))
+                        && prev_code
+                            .and_then(|c1| self.prev_code(c1))
+                            .and_then(|c2| self.prev_code(c2))
+                            .and_then(|g| self.prev_code(g))
+                            .is_some_and(|w| {
+                                self.toks[w].kind == Tok::Word && is_macro_ident(self.tok_text(w))
+                            });
+                    let scoped_prev = prev_code.is_some_and(|c1| self.is_punct(c1, b':'))
+                        && prev_code
+                            .and_then(|c1| self.prev_code(c1))
+                            .is_some_and(|c2| self.is_punct(c2, b':'))
+                        && prev_code
+                            .and_then(|c1| self.prev_code(c1))
+                            .and_then(|c2| self.prev_code(c2))
+                            .is_some_and(|h| self.toks[h].kind == Tok::Word);
+                    let turbo_prev = prev.is_some_and(|p| self.is_punct(p, b'<'))
+                        && prev
+                            .and_then(|p| self.prev_code(p))
+                            .is_some_and(|c2| self.is_punct(c2, b':'))
+                        && prev
+                            .and_then(|p| self.prev_code(p))
+                            .and_then(|c2| self.prev_code(c2))
+                            .is_some_and(|c1| self.is_punct(c1, b':'));
+                    if !prev_is_dot
+                        && !turbo_prev
+                        && !scoped_prev
+                        && !fragment_prev
+                        && !turbo_cont_prev
+                    {
+                        self.emit_ref(RawRefObs {
+                            kind: RefKind::Call,
+                            name: self.tok_text(tok).to_owned(),
+                            qualifier: None,
+                            key: (tok as u32, 0),
+                            position: self.byte_of(tok),
+                            line: self.toks[tok].line,
+                            arity: crate::domain::facts::NO_ARITY,
+                            identity: Some("rust:item".to_owned()),
+                        });
+                    }
+                }
+            }
+            prev = Some(tok);
+            index += 1;
+        }
+        Some(())
+    }
+
+    /// Facts for one macro invocation whose path and group are known.
+    fn emit_macro_call(
+        &mut self,
+        segs: &[Seg],
+        open: usize,
+        close: usize,
+        delim: u8,
+    ) -> Option<()> {
+        let last = *segs.last()?;
+        let qualifier = if segs.len() >= 2 {
+            if !root_ref_suppressed(self.tok_text(segs[0].tok)) {
+                self.emit_type(segs[0].tok, None);
+            }
+            self.path_qualifier(segs, true)?
+        } else {
+            None
+        };
+        self.emit_ref(RawRefObs {
+            kind: RefKind::Call,
+            name: self.tok_text(last.tok).to_owned(),
+            qualifier,
+            key: (last.tok as u32, 0),
+            position: self.byte_of(last.tok),
+            line: self.toks[last.tok].line,
+            arity: crate::domain::facts::NO_ARITY,
+            identity: Some("rust:macro".to_owned()),
+        });
+        if delim == b'(' && segs.len() == 1 {
+            let name = self.tok_text(last.tok);
+            if name == "env" || name == "option_env" {
+                let first = self.next_code(open + 1);
+                if let Some(at) = first
+                    && at < close
+                    && self.toks[at].kind == Tok::Str
+                {
+                    let env_name = crate::extract::engine::unquote(self.tok_text(at)).to_owned();
+                    self.emit_env(env_name, self.byte_of(last.tok), self.toks[last.tok].line);
+                }
+            }
+        }
+        self.scan_tokens_in_group(open + 1, close, false, false)
+    }
+
+    fn emit_call_obs(
+        &mut self,
+        name_tok: usize,
+        name_pos: u32,
+        name: String,
+        qualifier: Option<String>,
+        arity: usize,
+    ) {
+        self.emit_ref(RawRefObs {
+            kind: RefKind::Call,
+            name,
+            qualifier,
+            key: (name_tok as u32, 0),
+            position: name_pos,
+            line: self.toks[name_tok].line,
+            arity: u8::try_from(arity).unwrap_or(crate::domain::facts::NO_ARITY - 1),
+            identity: Some("rust:item".to_owned()),
+        });
+    }
+
+    /// Value observation for a direct identifier argument.
+    fn emit_value_plain(&mut self, tok: usize) {
+        let text = self.tok_text(tok);
+        if text == "_" || text == "true" || text == "false" || text == "self" {
+            return;
+        }
+        self.emit_ref(RawRefObs {
+            kind: RefKind::Value,
+            name: text.to_owned(),
+            qualifier: None,
+            key: (tok as u32, 0),
+            position: self.byte_of(tok),
+            line: self.toks[tok].line,
+            arity: crate::domain::facts::NO_ARITY,
+            identity: None,
+        });
+    }
+
+    fn emit_value_scoped(&mut self, segs: &[Seg]) -> Option<()> {
+        let last = *segs.last()?;
+        let qualifier = self.path_qualifier(segs, true)?;
+        self.emit_ref(RawRefObs {
+            kind: RefKind::Value,
+            name: self.tok_text(last.tok).to_owned(),
+            qualifier,
+            key: (last.tok as u32, 0),
+            position: self.byte_of(last.tok),
+            line: self.toks[last.tok].line,
+            arity: crate::domain::facts::NO_ARITY,
+            identity: None,
+        });
+        Some(())
+    }
+
+    /// Peek a binary operator at the cursor: (precedence, kind, token count).
+    fn peek_binop(&self) -> Option<(u8, OpKind, usize)> {
+        let first = self.peek()?;
+        if self.toks[first].kind == Tok::Word {
+            return (self.tok_text(first) == "as").then_some((12, OpKind::Cast, 1));
+        }
+        if self.toks[first].kind != Tok::Punct {
+            return None;
+        }
+        let byte = self.src[self.toks[first].start as usize];
+        let second = self.next_code(first + 1);
+        let adj_second = second
+            .filter(|&next| self.is_punct(next, byte) || self.is_punct(next, b'='))
+            .filter(|&next| self.adjacent(first, next));
+        let next_byte = adj_second.map(|next| self.src[self.toks[next].start as usize]);
+        let second_byte = second
+            .filter(|&next| self.adjacent(first, next))
+            .map(|next| self.src[self.toks[next].start as usize]);
+        let third = adj_second.and_then(|next| self.next_code(next + 1));
+        let third_is_eq = third
+            .filter(|&next| self.is_punct(next, b'='))
+            .filter(|&next| adj_second.is_some_and(|mid| self.adjacent(mid, next)));
+        match byte {
+            b'=' => match next_byte {
+                Some(b'=') => Some((5, OpKind::Binary, 2)),
+                _ if second_byte == Some(b'>') => None,
+                _ => Some((1, OpKind::Assign, 1)),
+            },
+            b'!' => (next_byte == Some(b'=')).then_some((5, OpKind::Binary, 2)),
+            b'<' => match next_byte {
+                Some(b'<') => {
+                    if third_is_eq.is_some() {
+                        Some((1, OpKind::Assign, 3))
+                    } else {
+                        Some((9, OpKind::Binary, 2))
+                    }
+                }
+                Some(b'=') => Some((5, OpKind::Binary, 2)),
+                _ => Some((5, OpKind::Binary, 1)),
+            },
+            b'>' => match next_byte {
+                Some(b'>') => {
+                    if third_is_eq.is_some() {
+                        Some((1, OpKind::Assign, 3))
+                    } else {
+                        Some((9, OpKind::Binary, 2))
+                    }
+                }
+                Some(b'=') => Some((5, OpKind::Binary, 2)),
+                _ => Some((5, OpKind::Binary, 1)),
+            },
+            b'&' => match next_byte {
+                Some(b'&') => Some((4, OpKind::Binary, 2)),
+                Some(b'=') => Some((1, OpKind::Assign, 2)),
+                _ => Some((8, OpKind::Binary, 1)),
+            },
+            b'|' => match next_byte {
+                Some(b'|') => Some((3, OpKind::Binary, 2)),
+                Some(b'=') => Some((1, OpKind::Assign, 2)),
+                Some(b'>') => None,
+                _ => Some((6, OpKind::Binary, 1)),
+            },
+            b'^' => {
+                if next_byte == Some(b'=') {
+                    Some((1, OpKind::Assign, 2))
+                } else {
+                    Some((7, OpKind::Binary, 1))
+                }
+            }
+            b'+' => {
+                if next_byte == Some(b'=') {
+                    Some((1, OpKind::Assign, 2))
+                } else {
+                    Some((10, OpKind::Binary, 1))
+                }
+            }
+            b'-' => {
+                if next_byte == Some(b'=') {
+                    Some((1, OpKind::Assign, 2))
+                } else {
+                    Some((10, OpKind::Binary, 1))
+                }
+            }
+            b'*' => {
+                if next_byte == Some(b'=') {
+                    Some((1, OpKind::Assign, 2))
+                } else {
+                    Some((11, OpKind::Binary, 1))
+                }
+            }
+            b'/' => {
+                if next_byte == Some(b'=') {
+                    Some((1, OpKind::Assign, 2))
+                } else {
+                    Some((11, OpKind::Binary, 1))
+                }
+            }
+            b'%' => {
+                if next_byte == Some(b'=') {
+                    Some((1, OpKind::Assign, 2))
+                } else {
+                    Some((11, OpKind::Binary, 1))
+                }
+            }
+            b'.' => {
+                if next_byte == Some(b'.') {
+                    if third_is_eq.is_some() {
+                        Some((2, OpKind::Range, 3))
+                    } else {
+                        Some((2, OpKind::Range, 2))
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn can_start_expr_at(&self, index: Option<usize>) -> bool {
+        let Some(at) = index else {
+            return false;
+        };
+        if self.toks[at].kind == Tok::Punct {
+            let byte = self.src[self.toks[at].start as usize];
+            return !matches!(byte, b',' | b')' | b']' | b'}' | b';');
+        }
+        if self.toks[at].kind == Tok::Word {
+            return !matches!(
+                self.tok_text(at),
+                "else"
+                    | "where"
+                    | "in"
+                    | "as"
+                    | "match"
+                    | "if"
+                    | "while"
+                    | "for"
+                    | "loop"
+                    | "return"
+                    | "let"
+                    | "fn"
+                    | "struct"
+                    | "enum"
+                    | "trait"
+                    | "impl"
+                    | "type"
+                    | "const"
+                    | "static"
+                    | "mod"
+                    | "use"
+                    | "pub"
+                    | "unsafe"
+                    | "extern"
+            );
+        }
+        true
+    }
+
+    fn parse_expr(&mut self, min_prec: u8, no_struct: bool) -> Option<(Atom, usize, usize)> {
+        let (mut atom, start, mut end) = self.parse_prefix(no_struct)?;
+        loop {
+            self.tick()?;
+            let Some((prec, kind, count)) = self.peek_binop() else {
+                break;
+            };
+            if prec < min_prec {
+                break;
+            }
+            if kind == OpKind::Cast {
+                self.bump()?;
+                let (_, tend, _) = self.parse_type()?;
+                atom = Atom::Other;
+                end = tend;
+                continue;
+            }
+            for _ in 0..count {
+                self.bump()?;
+            }
+            let next_prec = if kind == OpKind::Assign || kind == OpKind::Range {
+                prec
+            } else {
+                prec + 1
+            };
+            if kind == OpKind::Range && !self.can_start_expr_at(self.peek()) {
+                atom = Atom::Other;
+                continue;
+            }
+            let (_, _, rend) = self.parse_expr(next_prec, no_struct)?;
+            atom = Atom::Other;
+            end = rend;
+        }
+        Some((atom, start, end))
+    }
+
+    fn parse_prefix(&mut self, no_struct: bool) -> Option<(Atom, usize, usize)> {
+        self.tick()?;
+        let first = self.peek()?;
+        if self.toks[first].kind == Tok::Punct {
+            let byte = self.src[self.toks[first].start as usize];
+            match byte {
+                b'-' | b'!' | b'*' => {
+                    self.bump()?;
+                    let (_, _, end) = self.parse_prefix(no_struct)?;
+                    return Some((Atom::Other, first, end));
+                }
+                b'&' => {
+                    self.bump()?;
+                    if self.peek_word("mut") {
+                        self.bump()?;
+                    } else if self.peek_word("raw")
+                        && self
+                            .peek2()
+                            .is_some_and(|n| self.is_word(n, "const") || self.is_word(n, "mut"))
+                    {
+                        self.bump()?;
+                        self.bump()?;
+                    }
+                    let (_, _, end) = self.parse_prefix(no_struct)?;
+                    return Some((Atom::Other, first, end));
+                }
+                b'.' => {
+                    // Leading range `..expr` / `..=expr` / bare `..`.
+                    let second = self.next_code(first + 1)?;
+                    if self.is_punct(second, b'.') && self.adjacent(first, second) {
+                        self.bump()?;
+                        self.bump()?;
+                        if self.peek_is_punct(b'=') {
+                            self.bump()?;
+                        }
+                        if self.can_start_expr_at(self.peek()) {
+                            let (_, _, end) = self.parse_expr(2, no_struct)?;
+                            return Some((Atom::Other, first, end));
+                        }
+                        let end = self.peek().unwrap_or(self.pos);
+                        return Some((Atom::Other, first, end));
+                    }
+                }
+                b'\'' => {
+                    // Loop label `'a:`.
+                    let word = self.next_code(first + 1);
+                    let colon = word.and_then(|w| self.next_code(w + 1));
+                    if let (Some(word), Some(colon)) = (word, colon)
+                        && self.toks[word].kind == Tok::Word
+                        && self.is_punct(colon, b':')
+                        && self
+                            .next_code(colon + 1)
+                            .is_none_or(|after| !self.is_punct(after, b':'))
+                    {
+                        self.bump()?;
+                        self.bump()?;
+                        self.bump()?;
+                        let (atom, _, end) = self.parse_prefix(no_struct)?;
+                        return Some((atom, first, end));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (atom, start, end) = self.parse_primary(no_struct)?;
+        self.parse_postfix(atom, start, end, no_struct)
+    }
+}
+
+impl<'a> Parser<'a> {
+    fn parse_primary(&mut self, no_struct: bool) -> Option<(Atom, usize, usize)> {
+        self.tick()?;
+        let first = self.peek()?;
+        match self.toks[first].kind {
+            Tok::Number | Tok::Str | Tok::RawStr | Tok::Rune => {
+                self.bump()?;
+                Some((Atom::Other, first, first + 1))
+            }
+            Tok::Word => {
+                let text = self.tok_text(first).to_owned();
+                match text.as_str() {
+                    "true" | "false" => {
+                        self.bump()?;
+                        Some((Atom::Other, first, first + 1))
+                    }
+                    "if" => self.parse_if(),
+                    "match" => self.parse_match(),
+                    "while" => self.parse_while(),
+                    "for" => self.parse_for(),
+                    "loop" => {
+                        self.bump()?;
+                        let (_, close) = self.parse_block_expr()?;
+                        Some((Atom::BlockLike, first, close + 1))
+                    }
+                    "return" => {
+                        self.bump()?;
+                        let mut end = first + 1;
+                        if self.can_start_expr_at(self.peek())
+                            || self.peek_word("if")
+                            || self.peek_word("match")
+                            || self.peek_word("while")
+                            || self.peek_word("for")
+                            || self.peek_word("loop")
+                        {
+                            let (atom, _, rend) = self.parse_expr(0, false)?;
+                            end = rend;
+                            if let Atom::Path { segs, turbo, .. } = &atom
+                                && !turbo
+                                && segs.len() == 1
+                            {
+                                self.emit_value_plain(segs[0].tok);
+                            }
+                        }
+                        Some((Atom::Other, first, end))
+                    }
+                    "break" | "continue" => {
+                        self.bump()?;
+                        let mut end = first + 1;
+                        if self.peek_is_punct(b'\'') {
+                            self.bump()?;
+                            self.bump()?;
+                        }
+                        if text == "break" && self.can_start_expr_at(self.peek()) {
+                            let (_, _, rend) = self.parse_expr(0, false)?;
+                            end = rend;
+                        }
+                        Some((Atom::Other, first, end))
+                    }
+                    "unsafe" if self.peek2().is_some_and(|n| self.is_punct(n, b'{')) => {
+                        self.bump()?;
+                        let (_, close) = self.parse_block_expr()?;
+                        Some((Atom::BlockLike, first, close + 1))
+                    }
+                    "const" if self.peek2().is_some_and(|n| self.is_punct(n, b'{')) => {
+                        self.bump()?;
+                        let (_, close) = self.parse_block_expr()?;
+                        Some((Atom::BlockLike, first, close + 1))
+                    }
+                    "async" if self.peek2().is_some_and(|n| self.is_punct(n, b'{')) => {
+                        self.bump()?;
+                        let (_, close) = self.parse_block_expr()?;
+                        Some((Atom::BlockLike, first, close + 1))
+                    }
+                    "move" | "async" if self.closure_ahead(first) => {
+                        let atom_end = self.parse_closure()?;
+                        Some((Atom::Other, first, atom_end))
+                    }
+                    "gen" if self.peek2().is_some_and(|n| self.is_punct(n, b'{')) => None,
+                    _ => {
+                        if is_hard_keyword(&text)
+                            && !matches!(text.as_str(), "self" | "Self" | "super" | "crate")
+                        {
+                            return None;
+                        }
+                        self.parse_expr_path(no_struct)
+                    }
+                }
+            }
+            Tok::Punct => {
+                let byte = self.src[self.toks[first].start as usize];
+                match byte {
+                    b'(' => {
+                        self.bump()?;
+                        if self.peek_is_punct(b')') {
+                            let close = self.bump()?;
+                            return Some((Atom::Paren, first, close + 1));
+                        }
+                        self.parse_expr(0, false)?;
+                        while self.peek_is_punct(b',') {
+                            self.bump()?;
+                            if self.peek_is_punct(b')') {
+                                break;
+                            }
+                            self.parse_expr(0, false)?;
+                        }
+                        let close = self.expect_punct(b')')?;
+                        Some((Atom::Paren, first, close + 1))
+                    }
+                    b'[' => {
+                        self.bump()?;
+                        if !self.peek_is_punct(b']') {
+                            loop {
+                                self.parse_expr(0, false)?;
+                                if self.peek_is_punct(b';') {
+                                    self.bump()?;
+                                    self.parse_expr(0, false)?;
+                                    break;
+                                }
+                                if self.peek_is_punct(b',') {
+                                    self.bump()?;
+                                    if self.peek_is_punct(b']') {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        let close = self.expect_punct(b']')?;
+                        Some((Atom::Other, first, close + 1))
+                    }
+                    b'{' => {
+                        let (_, close) = self.parse_block_expr()?;
+                        Some((Atom::BlockLike, first, close + 1))
+                    }
+                    b'|' => {
+                        let end = self.parse_closure()?;
+                        Some((Atom::Other, first, end))
+                    }
+                    b'<' => {
+                        let (_, last, _) = self.parse_type()?;
+                        // Qualified-path call `<T as Trait>::name(args)`:
+                        // the type parse emitted a Type ref for `name`;
+                        // convert it to a call observation.
+                        if self.peek_is_punct(b'(')
+                            && let Some(name_tok) = self.prev_code(last)
+                            && self.toks[name_tok].kind == Tok::Word
+                            && let Some(c1) = self.prev_code(name_tok)
+                            && self.is_punct(c1, b':')
+                            && let Some(c2) = self.prev_code(c1)
+                            && self.is_punct(c2, b':')
+                            && let Some(qualifier) = self.qualifier_slice(first, c2)
+                        {
+                            if let Some(at) = self.refs.iter().rposition(|obs| {
+                                obs.key == (name_tok as u32, 0) && obs.kind == RefKind::Type
+                            }) {
+                                self.refs.remove(at);
+                            }
+                            return Some((
+                                Atom::Qualified {
+                                    name_tok,
+                                    qualifier,
+                                },
+                                first,
+                                last,
+                            ));
+                        }
+                        Some((Atom::Other, first, last))
+                    }
+                    b':' => self.parse_expr_path(no_struct),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the cursor at `word_at` starts a closure (`|...|`, `move |...|`,
+    /// `async move |...|`).
+    fn closure_ahead(&self, word_at: usize) -> bool {
+        let mut probe = word_at;
+        for _ in 0..2 {
+            let Some(next) = self.next_code(probe + 1) else {
+                return false;
+            };
+            if self.is_punct(next, b'|') {
+                return true;
+            }
+            if self.toks[next].kind == Tok::Word && matches!(self.tok_text(next), "move" | "async")
+            {
+                probe = next;
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    fn parse_closure(&mut self) -> Option<usize> {
+        // Optional `async` / `move` keywords precede the parameter bar.
+        while matches!(self.peek(), Some(at) if self.toks[at].kind == Tok::Word)
+            && (self.peek_word("async") || self.peek_word("move"))
+        {
+            self.bump()?;
+        }
+        let first = self.peek()?;
+        if !self.is_punct(first, b'|') {
+            return None;
+        }
+        let frame = self.push_frame(FKind::Closure, self.byte_of(first));
+        self.bump()?;
+        if self.peek_is_punct(b'|') {
+            self.bump()?;
+        } else {
+            loop {
+                self.tick()?;
+                let ancestors = self.ancestors();
+                let saved_suppress = self.suppress_or_pattern;
+                self.suppress_or_pattern = true;
+                let pattern = self.parse_pattern(None)?;
+                self.suppress_or_pattern = saved_suppress;
+                let mut typed: Option<TypedBinding> = None;
+                if self.peek_is_punct(b':')
+                    && self.peek2().is_none_or(|next| !self.is_punct(next, b':'))
+                {
+                    self.bump()?;
+                    let (first, last, shape) = self.parse_type()?;
+                    typed = Some(TypedBinding {
+                        range: (first, last),
+                        shape,
+                        scope_frames: ancestors.clone(),
+                    });
+                }
+                if let Some(ident) = pattern.plain_ident {
+                    let param_end = match &typed {
+                        Some(tb) if tb.range.1 > tb.range.0 => self.end_of(tb.range.1 - 1),
+                        _ => self.end_of(ident),
+                    };
+                    let is_typed = typed.is_some();
+                    if is_typed {
+                        self.bindings.push(RawBinding {
+                            name: self.tok_text(ident).to_owned(),
+                            typed,
+                            ctor_type: None,
+                            range_type: None,
+                            variant: false,
+                            variant_path: None,
+                            variant_index: 0,
+                            variant_scrutinee: None,
+                            call_text: None,
+                            call_try: false,
+                            position: self.byte_of(ident),
+                            line: self.toks[ident].line,
+                            vis: Vis::Generic {
+                                end: param_end,
+                                local: true,
+                                ancestors,
+                            },
+                        });
+                    }
+                }
+                if self.peek_is_punct(b',') {
+                    self.bump()?;
+                    continue;
+                }
+                break;
+            }
+            let bar = self.expect_punct(b'|')?;
+            let _ = bar;
+            if self.peek_is_punct(b'-')
+                && self.peek2().is_some_and(|next| self.is_punct(next, b'>'))
+            {
+                self.bump()?;
+                self.bump()?;
+                self.parse_type()?;
+            }
+        }
+        let (_, _, end) = self.parse_expr(0, false)?;
+        let end_byte = if end > 0 {
+            self.end_of(end - 1)
+        } else {
+            self.byte_of(first)
+        };
+        self.pop_frame(frame, end_byte);
+        Some(end)
+    }
+
+    /// A value-position path with optional turbofish, macro invocation, or
+    /// struct literal tail.
+    fn parse_expr_path(&mut self, no_struct: bool) -> Option<(Atom, usize, usize)> {
+        let first = self.peek()?;
+        if self.is_punct(first, b':') {
+            let second = self.next_code(first + 1)?;
+            if !self.is_punct(second, b':') {
+                return None;
+            }
+            self.bump()?;
+            self.bump()?;
+        }
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut turbo = false;
+        let mut turbo_last: bool;
+        loop {
+            self.tick()?;
+            let seg = self.bump()?;
+            if self.toks[seg].kind != Tok::Word {
+                return None;
+            }
+            let text = self.tok_text(seg);
+            if is_hard_keyword(text)
+                && !matches!(
+                    text,
+                    "self" | "Self" | "super" | "crate" | "default" | "union"
+                )
+            {
+                return None;
+            }
+            segs.push(Seg { tok: seg });
+            turbo_last = false;
+            // Turbofish on this segment.
+            if self.peek_is_punct(b':') {
+                let colon = self.peek()?;
+                let second = self.next_code(colon + 1)?;
+                let third = self.next_code(second + 1);
+                if self.is_punct(second, b':') && third.is_some_and(|at| self.is_punct(at, b'<')) {
+                    self.bump()?;
+                    self.bump()?;
+                    self.parse_generic_args()?;
+                    turbo = true;
+                    turbo_last = true;
+                    if !self.peek_is_punct(b':') {
+                        break;
+                    }
+                    let colon = self.peek()?;
+                    let second = self.next_code(colon + 1)?;
+                    if !self.is_punct(second, b':') {
+                        break;
+                    }
+                    self.bump()?;
+                    self.bump()?;
+                    continue;
+                }
+                if !self.is_punct(second, b':') {
+                    break;
+                }
+                self.bump()?;
+                self.bump()?;
+                continue;
+            }
+            break;
+        }
+        let path_end = segs.last().map_or(first, |seg| seg.tok + 1);
+        // Macro invocation.
+        if self.peek_is_punct(b'!')
+            && self.peek2().is_some_and(|at| {
+                matches!(self.src[self.toks[at].start as usize], b'(' | b'[' | b'{')
+            })
+        {
+            self.bump()?;
+            let (open, close, delim) = self.consume_group()?;
+            self.emit_macro_call(&segs, open, close, delim)?;
+            return Some((Atom::Macro, first, close + 1));
+        }
+        // Struct literal.
+        if !no_struct && !turbo && self.peek_is_punct(b'{') {
+            // The name is a type: last segment carries the type reference.
+            let info = PathTypeInfo {
+                segs: segs.clone(),
+                generic_args: None,
+                first_arg: None,
+                first: segs[0].tok,
+                last: path_end,
+            };
+            self.emit_type_path(&info, false)?;
+            self.bump()?;
+            loop {
+                self.tick()?;
+                if self.peek_is_punct(b'}') {
+                    break;
+                }
+                if self.peek_is_punct(b'.') {
+                    let dot = self.peek()?;
+                    let second = self.next_code(dot + 1)?;
+                    if !self.is_punct(second, b'.') {
+                        return None;
+                    }
+                    self.bump()?;
+                    self.bump()?;
+                    self.parse_expr(0, false)?;
+                } else if self
+                    .peek()
+                    .is_some_and(|at| self.toks[at].kind == Tok::Word)
+                    && self.peek2().is_some_and(|at| {
+                        self.is_punct(at, b':')
+                            && self
+                                .next_code(at + 1)
+                                .is_none_or(|after| !self.is_punct(after, b':'))
+                    })
+                {
+                    self.bump()?;
+                    self.bump()?;
+                    let (atom, _, _) = self.parse_expr(0, false)?;
+                    if let Atom::Path {
+                        segs: value_segs,
+                        turbo: vturbo,
+                        ..
+                    } = &atom
+                        && !vturbo
+                        && value_segs.len() == 1
+                    {
+                        self.emit_value_plain(value_segs[0].tok);
+                    }
+                } else if self
+                    .peek()
+                    .is_some_and(|at| self.toks[at].kind == Tok::Word)
+                {
+                    let field = self.bump()?;
+                    self.emit_value_plain(field);
+                } else {
+                    return None;
+                }
+                if self.peek_is_punct(b',') {
+                    self.bump()?;
+                    continue;
+                }
+                if self.peek_is_punct(b'}') {
+                    break;
+                }
+                return None;
+            }
+            let close = self.expect_punct(b'}')?;
+            return Some((Atom::StructLit { segs }, first, close + 1));
+        }
+        if segs.len() >= 2 && !root_ref_suppressed(self.tok_text(segs[0].tok)) {
+            self.emit_type(segs[0].tok, None);
+        }
+        Some((
+            Atom::Path {
+                segs,
+                turbo,
+                turbo_last,
+            },
+            first,
+            path_end,
+        ))
+    }
+
+    fn parse_postfix(
+        &mut self,
+        mut atom: Atom,
+        start: usize,
+        mut end: usize,
+        no_struct: bool,
+    ) -> Option<(Atom, usize, usize)> {
+        loop {
+            self.tick()?;
+            let at = self.peek()?;
+            if self.is_punct(at, b'(') {
+                if matches!(atom, Atom::BlockLike) {
+                    break;
+                }
+                self.bump()?;
+                let mut args: Vec<(Atom, usize)> = Vec::new();
+                if !self.peek_is_punct(b')') {
+                    loop {
+                        let arg_first = self.peek()?;
+                        let (arg_atom, _, _) = self.parse_expr(0, false)?;
+                        args.push((arg_atom, arg_first));
+                        if self.peek_is_punct(b',') {
+                            self.bump()?;
+                            if self.peek_is_punct(b')') {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                let close = self.expect_punct(b')')?;
+                // Direct-identifier arguments carry value references.
+                for (arg_atom, _) in &args {
+                    match arg_atom {
+                        Atom::Path { segs, turbo, .. } if !turbo => {
+                            if segs.len() == 1 {
+                                self.emit_value_plain(segs[0].tok);
+                            } else if segs.len() >= 2 {
+                                self.emit_value_scoped(segs)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut form = CallForm::Other;
+                let mut field_info: Option<FieldInfo> = None;
+                match &atom {
+                    Atom::Path { segs, turbo, .. } => {
+                        let last = *segs.last()?;
+                        let qualifier = if segs.len() >= 2 {
+                            Some(self.path_qualifier(segs, true)?)
+                        } else {
+                            None
+                        };
+                        let qualifier = qualifier.flatten();
+                        form = match (segs.len(), *turbo) {
+                            (1, false) => CallForm::PlainIdent,
+                            (1, true) => CallForm::GenericPlain,
+                            (_, false) => CallForm::Scoped,
+                            (_, true) => CallForm::GenericScoped,
+                        };
+                        let name_pos = self.byte_of(last.tok);
+                        self.emit_call_obs(
+                            last.tok,
+                            name_pos,
+                            self.tok_text(last.tok).to_owned(),
+                            qualifier.clone(),
+                            args.len(),
+                        );
+                        // `std::env::var("NAME")` environment read.
+                        if matches!(form, CallForm::Scoped | CallForm::GenericScoped)
+                            && matches!(self.tok_text(last.tok), "var" | "var_os")
+                        {
+                            let raw =
+                                self.tok_range_text(segs[0].tok, segs[segs.len() - 2].tok + 1);
+                            if (raw == "env" || raw.ends_with("::env"))
+                                && let Some((_, arg_first)) = args.first()
+                                && self.toks[*arg_first].kind == Tok::Str
+                            {
+                                let env_name =
+                                    crate::extract::engine::unquote(self.tok_text(*arg_first))
+                                        .to_owned();
+                                self.emit_env(
+                                    env_name,
+                                    self.byte_of(segs[0].tok),
+                                    self.toks[segs[0].tok].line,
+                                );
+                            }
+                        }
+                    }
+                    Atom::FieldAccess {
+                        recv_start,
+                        recv_end,
+                        recv_start_byte,
+                        recv_end_byte,
+                        name_tok,
+                        name_pos,
+                        name_text,
+                        turbo,
+                    } => {
+                        form = if *turbo {
+                            CallForm::GenericField
+                        } else {
+                            CallForm::Field
+                        };
+                        let raw = self.text_of(*recv_start_byte, *recv_end_byte).to_owned();
+                        let linked = (*recv_end_byte - *recv_start_byte > QUALIFIER_BUDGET as u32)
+                            .then(|| self.rust_chain_link(*recv_start, *recv_end))
+                            .flatten();
+                        let qualifier = linked.unwrap_or_else(|| {
+                            if raw.len() > QUALIFIER_BUDGET
+                                && raw.chars().nth(QUALIFIER_BUDGET).is_some()
+                                && let Some(tagged) = self.tagged_chain(*recv_start, *recv_end)
+                            {
+                                tagged
+                            } else {
+                                clip_space(&raw, QUALIFIER_BUDGET)
+                            }
+                        });
+                        field_info = Some(FieldInfo {
+                            recv_first: *recv_start,
+                            recv_last: *recv_end,
+                            name_text: name_text.clone(),
+                            turbo: *turbo,
+                        });
+                        self.emit_call_obs(
+                            *name_tok,
+                            *name_pos,
+                            name_text.clone(),
+                            Some(qualifier),
+                            args.len(),
+                        );
+                    }
+                    Atom::Qualified {
+                        name_tok,
+                        qualifier,
+                    } => {
+                        form = CallForm::Scoped;
+                        self.emit_call_obs(
+                            *name_tok,
+                            self.byte_of(*name_tok),
+                            self.tok_text(*name_tok).to_owned(),
+                            Some(qualifier.clone()),
+                            args.len(),
+                        );
+                    }
+                    _ => {}
+                }
+                let call_text = match &atom {
+                    Atom::Path {
+                        segs, turbo_last, ..
+                    } if !*turbo_last
+                        && matches!(
+                            form,
+                            CallForm::PlainIdent | CallForm::Scoped | CallForm::GenericScoped
+                        ) =>
+                    {
+                        let mut text_end = segs[segs.len() - 1].tok + 1;
+                        while let Some(c1) = self.next_code(text_end) {
+                            if !self.is_punct(c1, b':') {
+                                break;
+                            }
+                            let Some(c2) = self.next_code(c1 + 1) else {
+                                break;
+                            };
+                            if !self.is_punct(c2, b':') {
+                                break;
+                            }
+                            let Some(lt) = self.next_code(c2 + 1) else {
+                                break;
+                            };
+                            if !self.is_punct(lt, b'<') {
+                                break;
+                            }
+                            let mut depth = 0usize;
+                            let mut at = lt;
+                            let mut closed = None;
+                            while at < self.toks.len() {
+                                if self.is_punct(at, b'<') {
+                                    depth += 1;
+                                } else if self.is_punct(at, b'>') {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        closed = Some(at + 1);
+                                        break;
+                                    }
+                                }
+                                at += 1;
+                            }
+                            let Some(next) = closed else { break };
+                            text_end = next;
+                        }
+                        Some(normalize_space(&self.tok_range_text(segs[0].tok, text_end)))
+                    }
+                    _ => None,
+                };
+                atom = Atom::Called {
+                    form,
+                    field_info,
+                    call_text,
+                };
+                end = close + 1;
+                continue;
+            }
+            if self.is_punct(at, b'[') {
+                self.bump()?;
+                if !self.peek_is_punct(b']') {
+                    self.parse_expr(0, false)?;
+                }
+                let close = self.expect_punct(b']')?;
+                atom = Atom::Other;
+                end = close + 1;
+                continue;
+            }
+            if self.is_punct(at, b'.') {
+                let after = self.next_code(at + 1);
+                // Range `..` belongs to the binary loop.
+                if after.is_some_and(|next| self.is_punct(next, b'.')) {
+                    break;
+                }
+                let Some(field_tok) = after else { break };
+                if self.toks[field_tok].kind == Tok::Word && self.is_word(field_tok, "await") {
+                    self.bump()?;
+                    self.bump()?;
+                    atom = Atom::Await;
+                    end = field_tok + 1;
+                    continue;
+                }
+                if matches!(atom, Atom::BlockLike) {
+                    atom = Atom::Other;
+                }
+                if self.toks[field_tok].kind == Tok::Word {
+                    self.bump()?;
+                    self.bump()?;
+                    let mut turbo = false;
+                    if self.peek_is_punct(b':') {
+                        let colon = self.peek()?;
+                        let second = self.next_code(colon + 1);
+                        let third = second.and_then(|s| self.next_code(s + 1));
+                        if second.is_some_and(|s| self.is_punct(s, b':'))
+                            && third.is_some_and(|t| self.is_punct(t, b'<'))
+                        {
+                            self.bump()?;
+                            self.bump()?;
+                            self.parse_generic_args()?;
+                            turbo = true;
+                        }
+                    }
+                    let name_text = self.tok_text(field_tok).to_owned();
+                    atom = Atom::FieldAccess {
+                        recv_start: start,
+                        recv_end: end,
+                        recv_start_byte: self.byte_of(start),
+                        recv_end_byte: if end > start {
+                            self.end_of(end - 1)
+                        } else {
+                            self.byte_of(start)
+                        },
+                        name_tok: field_tok,
+                        name_pos: self.byte_of(field_tok),
+                        name_text,
+                        turbo,
+                    };
+                    end = field_tok + 1;
+                    continue;
+                }
+                if self.toks[field_tok].kind == Tok::Number {
+                    self.bump()?;
+                    self.bump()?;
+                    let text = self.tok_text(field_tok).to_owned();
+                    let (lhs, rest) = match text.split_once('.') {
+                        Some((lhs, rest)) => (lhs, rest),
+                        None => (text.as_str(), ""),
+                    };
+                    if lhs.is_empty() || !lhs.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let tok_start = self.toks[field_tok].start;
+                    let (name_text, name_pos) = if rest.is_empty() {
+                        (lhs.to_owned(), tok_start)
+                    } else {
+                        if !rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                            return None;
+                        }
+                        (
+                            rest.to_owned(),
+                            tok_start + u32::try_from(lhs.len() + 1).unwrap_or(0),
+                        )
+                    };
+                    let mut turbo = false;
+                    if self.peek_is_punct(b':') {
+                        let colon = self.peek()?;
+                        let second = self.next_code(colon + 1);
+                        let third = second.and_then(|s| self.next_code(s + 1));
+                        if second.is_some_and(|s| self.is_punct(s, b':'))
+                            && third.is_some_and(|t| self.is_punct(t, b'<'))
+                        {
+                            self.bump()?;
+                            self.bump()?;
+                            self.parse_generic_args()?;
+                            turbo = true;
+                        }
+                    }
+                    atom = Atom::FieldAccess {
+                        recv_start: start,
+                        recv_end: end,
+                        recv_start_byte: self.byte_of(start),
+                        recv_end_byte: tok_start + u32::try_from(lhs.len()).unwrap_or(0),
+                        name_tok: field_tok,
+                        name_pos,
+                        name_text,
+                        turbo,
+                    };
+                    end = field_tok + 1;
+                    continue;
+                }
+                break;
+            }
+            if self.is_punct(at, b'?') {
+                self.bump()?;
+                atom = Atom::Try(Box::new(atom));
+                end = at + 1;
+                continue;
+            }
+            let _ = no_struct;
+            break;
+        }
+        Some((atom, start, end))
+    }
+}
+
+struct PatternInfo {
+    plain_ident: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PatElem {
+    Ident(usize),
+    Rest,
+    Other,
+}
+
+impl<'a> Parser<'a> {
+    fn pattern_range_suffix(&mut self, plain: Option<PatternInfo>) -> Option<PatternInfo> {
+        if self.peek_is_punct(b'.') {
+            let first = self.peek()?;
+            let second = self.next_code(first + 1);
+            if second.is_some_and(|n| self.is_punct(n, b'.') && self.adjacent(first, n)) {
+                self.bump()?;
+                self.bump()?;
+                if self.peek_is_punct(b'=')
+                    && self.peek().is_some_and(|eq| self.adjacent(first + 1, eq))
+                {
+                    self.bump()?;
+                }
+                self.parse_single_pattern(None)?;
+                return Some(PatternInfo { plain_ident: None });
+            }
+        }
+        Some(plain.unwrap_or(PatternInfo { plain_ident: None }))
+    }
+
+    fn parse_pattern(&mut self, scrutinee: Option<String>) -> Option<PatternInfo> {
+        let bindings_before = self.bindings.len();
+        let first = self.parse_single_pattern(scrutinee)?;
+        if !self.suppress_or_pattern
+            && self.peek_is_punct(b'|')
+            && self.peek2().is_none_or(|next| !self.is_punct(next, b'='))
+        {
+            for binding in &mut self.bindings[bindings_before..] {
+                binding.variant_scrutinee = None;
+            }
+            while self.peek_is_punct(b'|') {
+                self.bump()?;
+                self.parse_single_pattern(None)?;
+            }
+            return Some(PatternInfo { plain_ident: None });
+        }
+        Some(first)
+    }
+
+    fn try_ident_element(&mut self) -> Option<usize> {
+        let save = self.pos;
+        if self.peek_word("ref") {
+            self.bump()?;
+        }
+        if self.peek_word("mut") {
+            self.bump()?;
+        }
+        let found = self.peek().and_then(|at| {
+            let text = self.tok_text(at);
+            let followed = self
+                .next_code(at + 1)
+                .is_some_and(|next| self.is_punct(next, b',') || self.is_punct(next, b')'));
+            (self.toks[at].kind == Tok::Word && is_binding_ident(text) && text != "_" && followed)
+                .then_some(at)
+        });
+        match found {
+            Some(at) => {
+                self.bump()?;
+                Some(at)
+            }
+            None => {
+                self.pos = save;
+                None
+            }
+        }
+    }
+
+    fn parse_single_pattern(&mut self, scrutinee: Option<String>) -> Option<PatternInfo> {
+        self.tick()?;
+        // `name @ pattern` binding form.
+        if self
+            .peek()
+            .is_some_and(|at| self.toks[at].kind == Tok::Word)
+            && self.peek2().is_some_and(|next| self.is_punct(next, b'@'))
+        {
+            self.bump()?;
+            self.bump()?;
+            self.parse_single_pattern(None)?;
+            return Some(PatternInfo { plain_ident: None });
+        }
+        let mut wrapped = false;
+        if self.peek_word("ref") {
+            self.bump()?;
+            wrapped = true;
+        }
+        if self.peek_word("mut") {
+            self.bump()?;
+        }
+        let at = self.peek()?;
+        if self.is_punct(at, b'.') {
+            let second = self.next_code(at + 1)?;
+            if self.is_punct(second, b'.') {
+                self.bump()?;
+                self.bump()?;
+                return Some(PatternInfo { plain_ident: None });
+            }
+            return None;
+        }
+        if self.is_punct(at, b'&') {
+            while self.peek_is_punct(b'&') {
+                self.bump()?;
+            }
+            if self.peek_word("mut") {
+                self.bump()?;
+            }
+            self.parse_single_pattern(None)?;
+            return Some(PatternInfo { plain_ident: None });
+        }
+        if self.is_punct(at, b'-') {
+            self.bump()?;
+            let num = self.bump()?;
+            if self.toks[num].kind != Tok::Number {
+                return None;
+            }
+            return self.pattern_range_suffix(None);
+        }
+        match self.toks[at].kind {
+            Tok::Number | Tok::Str | Tok::RawStr | Tok::Rune => {
+                self.bump()?;
+                self.pattern_range_suffix(None)
+            }
+            Tok::Word => {
+                let text = self.tok_text(at).to_owned();
+                if text == "_" || text == "true" || text == "false" {
+                    self.bump()?;
+                    return self.pattern_range_suffix(None);
+                }
+                self.parse_path_pattern(scrutinee, wrapped)
+            }
+            Tok::Punct => {
+                let byte = self.src[self.toks[at].start as usize];
+                match byte {
+                    b'(' => {
+                        self.bump()?;
+                        if !self.peek_is_punct(b')') {
+                            loop {
+                                self.parse_pattern(None)?;
+                                if self.peek_is_punct(b',') {
+                                    self.bump()?;
+                                    if self.peek_is_punct(b')') {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        self.expect_punct(b')')?;
+                        Some(PatternInfo { plain_ident: None })
+                    }
+                    b'[' => {
+                        self.bump()?;
+                        if !self.peek_is_punct(b']') {
+                            loop {
+                                self.parse_pattern(None)?;
+                                if self.peek_is_punct(b',') {
+                                    self.bump()?;
+                                    if self.peek_is_punct(b']') {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        self.expect_punct(b']')?;
+                        Some(PatternInfo { plain_ident: None })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_path_pattern(
+        &mut self,
+        scrutinee: Option<String>,
+        wrapped: bool,
+    ) -> Option<PatternInfo> {
+        let first = self.peek()?;
+        if self.is_punct(first, b':') {
+            let second = self.next_code(first + 1)?;
+            if !self.is_punct(second, b':') {
+                return None;
+            }
+            self.bump()?;
+            self.bump()?;
+        }
+        let mut segs: Vec<Seg> = Vec::new();
+        loop {
+            let seg = self.bump()?;
+            if self.toks[seg].kind != Tok::Word {
+                return None;
+            }
+            segs.push(Seg { tok: seg });
+            if self.peek_is_punct(b':') {
+                let colon = self.peek()?;
+                let second = self.next_code(colon + 1)?;
+                if !self.is_punct(second, b':') {
+                    break;
+                }
+                self.bump()?;
+                self.bump()?;
+                continue;
+            }
+            break;
+        }
+        // Macro pattern.
+        if self.peek_is_punct(b'!')
+            && self.peek2().is_some_and(|at| {
+                matches!(self.src[self.toks[at].start as usize], b'(' | b'[' | b'{')
+            })
+        {
+            self.bump()?;
+            let (open, close, delim) = self.consume_group()?;
+            self.emit_macro_call(&segs, open, close, delim)?;
+            return Some(PatternInfo { plain_ident: None });
+        }
+        if self.peek_is_punct(b'(') {
+            // Tuple struct pattern.
+            self.bump()?;
+            let mut elems: Vec<PatElem> = Vec::new();
+            if !self.peek_is_punct(b')') {
+                loop {
+                    self.tick()?;
+                    if self.peek_is_punct(b'.') {
+                        let dot = self.peek()?;
+                        let second = self.next_code(dot + 1)?;
+                        if !self.is_punct(second, b'.') {
+                            return None;
+                        }
+                        self.bump()?;
+                        self.bump()?;
+                        elems.push(PatElem::Rest);
+                    } else if let Some(ident) = self.try_ident_element() {
+                        elems.push(PatElem::Ident(ident));
+                    } else {
+                        self.parse_single_pattern(None)?;
+                        elems.push(PatElem::Other);
+                    }
+                    if self.peek_is_punct(b',') {
+                        self.bump()?;
+                        if self.peek_is_punct(b')') {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect_punct(b')')?;
+            if segs.len() >= 2 && !root_ref_suppressed(self.tok_text(segs[0].tok)) {
+                self.emit_type(segs[0].tok, None);
+            }
+            let path_end = segs.last().map_or(first, |seg| seg.tok + 1);
+            let path_text = normalize_space(&self.tok_range_text(first, path_end));
+            let variant_path = (!path_text.is_empty()).then_some(path_text);
+            // Variant binding indices (literal `variant_pattern_binding`).
+            let mut position: i64 = 0;
+            let mut after_rest = false;
+            let mut found: Vec<Option<(i64, bool)>> = vec![None; elems.len()];
+            for (slot, elem) in elems.iter().enumerate() {
+                match elem {
+                    PatElem::Rest => {
+                        after_rest = true;
+                        position = 0;
+                    }
+                    PatElem::Ident(_) => {
+                        found[slot] = Some((position, after_rest));
+                        position += 1;
+                    }
+                    PatElem::Other => {
+                        position += 1;
+                    }
+                }
+            }
+            let final_position = position;
+            let ancestors = self.ancestors();
+            for (slot, elem) in elems.iter().enumerate() {
+                if let PatElem::Ident(ident) = elem
+                    && let Some((at_position, was_after_rest)) = found[slot]
+                {
+                    let index = if was_after_rest {
+                        at_position - final_position
+                    } else {
+                        at_position
+                    };
+                    self.bindings.push(RawBinding {
+                        name: self.tok_text(*ident).to_owned(),
+                        typed: None,
+                        ctor_type: None,
+                        range_type: None,
+                        variant: true,
+                        variant_path: variant_path.clone(),
+                        variant_index: index,
+                        variant_scrutinee: scrutinee.clone(),
+                        call_text: None,
+                        call_try: false,
+                        position: self.byte_of(*ident),
+                        line: self.toks[*ident].line,
+                        vis: Vis::Pattern {
+                            name_end: self.end_of(*ident),
+                            ancestors: ancestors.clone(),
+                        },
+                    });
+                }
+            }
+            return Some(PatternInfo { plain_ident: None });
+        }
+        if self.peek_is_punct(b'{') {
+            // Struct pattern: the name is a type.
+            let info = PathTypeInfo {
+                segs: segs.clone(),
+                generic_args: None,
+                first_arg: None,
+                first,
+                last: segs.last().map_or(first, |seg| seg.tok + 1),
+            };
+            self.emit_type_path(&info, false)?;
+            self.bump()?;
+            loop {
+                self.tick()?;
+                if self.peek_is_punct(b'}') {
+                    break;
+                }
+                if self.peek_is_punct(b'.') {
+                    self.bump()?;
+                    self.bump()?;
+                } else if self
+                    .peek()
+                    .is_some_and(|at| self.toks[at].kind == Tok::Word)
+                    && self.peek2().is_some_and(|at| {
+                        self.is_punct(at, b':')
+                            && self
+                                .next_code(at + 1)
+                                .is_none_or(|after| !self.is_punct(after, b':'))
+                    })
+                {
+                    self.bump()?;
+                    self.bump()?;
+                    self.parse_single_pattern(None)?;
+                } else if self
+                    .peek()
+                    .is_some_and(|at| self.toks[at].kind == Tok::Word)
+                {
+                    self.bump()?;
+                } else {
+                    return None;
+                }
+                if self.peek_is_punct(b',') {
+                    self.bump()?;
+                    continue;
+                }
+                if self.peek_is_punct(b'}') {
+                    break;
+                }
+                return None;
+            }
+            self.expect_punct(b'}')?;
+            return Some(PatternInfo { plain_ident: None });
+        }
+        if segs.len() >= 2 && !root_ref_suppressed(self.tok_text(segs[0].tok)) {
+            self.emit_type(segs[0].tok, None);
+        }
+        let plain = if segs.len() == 1 && !wrapped {
+            let tok = segs[0].tok;
+            let text = self.tok_text(tok);
+            (self.toks[tok].kind == Tok::Word && is_binding_ident(text) && text != "_").then_some(
+                PatternInfo {
+                    plain_ident: Some(tok),
+                },
+            )
+        } else {
+            None
+        };
+        self.pattern_range_suffix(plain)
+    }
+
+    /// Condition of if/while: `let` bindings and plain expressions joined by
+    /// `&&`/`||`; each let frame ends at its value end (engine let_condition).
+    fn parse_condition_chain(&mut self) -> Option<()> {
+        loop {
+            self.tick()?;
+            if self.peek_word("let") {
+                let let_tok = self.bump()?;
+                let cond_frame = self.push_frame(FKind::LetCond, self.byte_of(let_tok));
+                self.parse_pattern(None)?;
+                self.expect_punct(b'=')?;
+                let (_, _, end) = self.parse_expr(5, true)?;
+                let end_byte = if end > 0 { self.end_of(end - 1) } else { 0 };
+                self.pop_frame(cond_frame, end_byte);
+            } else {
+                self.parse_expr(5, true)?;
+            }
+            let at = self.peek()?;
+            let op = self.src[self.toks[at].start as usize];
+            if (op == b'&' || op == b'|')
+                && self
+                    .next_code(at + 1)
+                    .is_some_and(|n| self.is_punct(n, op) && self.adjacent(at, n))
+            {
+                self.bump()?;
+                self.bump()?;
+                continue;
+            }
+            break;
+        }
+        Some(())
+    }
+
+    fn parse_if(&mut self) -> Option<(Atom, usize, usize)> {
+        let first = self.bump()?;
+        let frame = self.push_frame(FKind::IfExpr, self.byte_of(first));
+        self.parse_condition_chain()?;
+        let (_, close) = self.parse_block_expr()?;
+        self.frames[frame].limit_end = self.end_of(close);
+        let mut end = close + 1;
+        if self.peek_word("else") {
+            self.bump()?;
+            if self.peek_word("if") {
+                let (_, _, e) = self.parse_if()?;
+                end = e;
+            } else {
+                let (_, c) = self.parse_block_expr()?;
+                end = c + 1;
+            }
+        }
+        let end_byte = if end > 0 { self.end_of(end - 1) } else { 0 };
+        self.pop_frame(frame, end_byte);
+        Some((Atom::BlockLike, first, end))
+    }
+
+    fn parse_while(&mut self) -> Option<(Atom, usize, usize)> {
+        let first = self.bump()?;
+        let frame = self.push_frame(FKind::WhileExpr, self.byte_of(first));
+        self.parse_condition_chain()?;
+        let (_, close) = self.parse_block_expr()?;
+        self.frames[frame].limit_end = self.end_of(close);
+        let end_byte = self.end_of(close);
+        self.pop_frame(frame, end_byte);
+        Some((Atom::BlockLike, first, close + 1))
+    }
+
+    fn parse_match(&mut self) -> Option<(Atom, usize, usize)> {
+        let first = self.bump()?;
+        let (atom, scrut_first, scrut_last) = self.parse_expr(0, true)?;
+        let _ = atom;
+        let scrutinee_text = normalize_space(&self.tok_range_text(scrut_first, scrut_last));
+        self.expect_punct(b'{')?;
+        loop {
+            self.tick()?;
+            if self.peek_is_punct(b'}') {
+                break;
+            }
+            self.collect_attrs()?;
+            if self.peek_is_punct(b'}') {
+                break;
+            }
+            let arm_start = self.peek()?;
+            let frame = self.push_frame(FKind::MatchArm, self.byte_of(arm_start));
+            if self.peek_is_punct(b'|') {
+                self.bump()?;
+            }
+            self.parse_pattern(Some(scrutinee_text.clone()))?;
+            if self.peek_word("if") {
+                self.bump()?;
+                self.parse_expr(0, false)?;
+            }
+            self.expect_punct(b'=')?;
+            self.expect_punct(b'>')?;
+            let (_, _, body_end) = self.parse_expr(0, false)?;
+            let mut end_byte = if body_end > 0 {
+                self.end_of(body_end - 1)
+            } else {
+                0
+            };
+            if self.peek_is_punct(b',') {
+                let comma = self.bump()?;
+                end_byte = self.end_of(comma);
+            }
+            self.pop_frame(frame, end_byte);
+        }
+        let close = self.expect_punct(b'}')?;
+        Some((Atom::BlockLike, first, close + 1))
+    }
+
+    fn code_tokens_in(&self, first: usize, last_excl: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut at = self.next_code(first);
+        while let Some(index) = at {
+            if index >= last_excl {
+                break;
+            }
+            out.push(index);
+            at = self.next_code(index + 1);
+        }
+        out
+    }
+
+    fn parse_for(&mut self) -> Option<(Atom, usize, usize)> {
+        let first = self.bump()?;
+        let frame = self.push_frame(FKind::ForExpr, self.byte_of(first));
+        let pattern = self.parse_pattern(None)?;
+        self.expect_word("in")?;
+        let (atom, value_first, value_last) = self.parse_expr(0, true)?;
+        let (open, close) = self.parse_block_expr()?;
+        self.frames[frame].body_start = self.byte_of(open);
+        let end_byte = self.end_of(close);
+        if let Some(ident) = pattern.plain_ident {
+            let code = self.code_tokens_in(value_first, value_last);
+            let range_type = if let Atom::Path { segs, turbo, .. } = &atom
+                && !turbo
+                && segs.len() == 1
+                && code.len() == 1
+            {
+                Some(format!("range:{}", self.tok_text(segs[0].tok)))
+            } else if code.len() == 2
+                && self.is_punct(code[0], b'&')
+                && self.toks[code[1]].kind == Tok::Word
+                && !is_hard_keyword(self.tok_text(code[1]))
+            {
+                Some(format!("range:{}", self.tok_text(code[1])))
+            } else if code.len() == 3
+                && self.is_punct(code[0], b'&')
+                && self.is_word(code[1], "mut")
+                && self.toks[code[2]].kind == Tok::Word
+                && !is_hard_keyword(self.tok_text(code[2]))
+            {
+                Some(format!("range:{}", self.tok_text(code[2])))
+            } else if let Atom::Called {
+                form, field_info, ..
+            } = &atom
+                && *form == CallForm::Field
+                && let Some(info) = field_info
+                && !info.turbo
+                && info.name_text == "iter"
+            {
+                let recv = self.code_tokens_in(info.recv_first, info.recv_last);
+                (recv.len() == 1
+                    && self.toks[recv[0]].kind == Tok::Word
+                    && !is_hard_keyword(self.tok_text(recv[0])))
+                .then(|| format!("range:{}", self.tok_text(recv[0])))
+            } else {
+                None
+            };
+            if range_type.is_some() {
+                self.bindings.push(RawBinding {
+                    name: self.tok_text(ident).to_owned(),
+                    typed: None,
+                    ctor_type: None,
+                    range_type,
+                    variant: false,
+                    variant_path: None,
+                    variant_index: 0,
+                    variant_scrutinee: None,
+                    call_text: None,
+                    call_try: false,
+                    position: self.byte_of(first),
+                    line: self.toks[first].line,
+                    vis: Vis::ForBody {
+                        body_start: self.byte_of(open),
+                        end: end_byte,
+                    },
+                });
+            }
+        }
+        self.pop_frame(frame, end_byte);
+        Some((Atom::BlockLike, first, close + 1))
+    }
+
+    fn parse_block_expr(&mut self) -> Option<(usize, usize)> {
+        let open = self.expect_punct(b'{')?;
+        let frame = self.push_frame(FKind::Block, self.byte_of(open));
+        loop {
+            self.tick()?;
+            if self.peek_is_punct(b'}') {
+                break;
+            }
+            self.peek()?;
+            self.parse_statement()?;
+        }
+        let close = self.expect_punct(b'}')?;
+        self.pop_frame(frame, self.end_of(close));
+        Some((open, close))
+    }
+
+    fn looks_like_item(&self) -> bool {
+        let Some(at) = self.peek() else {
+            return false;
+        };
+        if self.toks[at].kind != Tok::Word {
+            return false;
+        }
+        let text = self.tok_text(at);
+        let next = self.next_code(at + 1);
+        let word_of = |index: Option<usize>| {
+            index.and_then(|at| {
+                (self.toks[at].kind == Tok::Word).then(|| self.tok_text(at).to_owned())
+            })
+        };
+        let next_word = word_of(next);
+        matches!(
+            text,
+            "pub"
+                | "fn"
+                | "struct"
+                | "enum"
+                | "union"
+                | "trait"
+                | "impl"
+                | "type"
+                | "mod"
+                | "use"
+                | "static"
+        ) || (text == "const" && {
+            let second = next.and_then(|n| self.next_code(n + 1));
+            let colon_single = second.is_some_and(|c| {
+                self.is_punct(c, b':')
+                    && self
+                        .next_code(c + 1)
+                        .is_none_or(|after| !self.is_punct(after, b':'))
+            });
+            next.is_some_and(|n| !self.is_punct(n, b'{'))
+                && (matches!(
+                    next_word.as_deref(),
+                    Some("fn" | "unsafe" | "async" | "extern" | "default")
+                ) || next.is_some_and(|n| self.toks[n].kind == Tok::Word) && colon_single)
+        }) || (text == "unsafe"
+            && matches!(
+                next_word.as_deref(),
+                Some("fn" | "trait" | "impl" | "extern" | "auto")
+            ))
+            || (text == "async" && matches!(next_word.as_deref(), Some("fn" | "unsafe" | "extern")))
+            || (text == "extern"
+                && (next_word.as_deref() == Some("crate")
+                    || next.is_some_and(|n| self.is_punct(n, b'{'))
+                    || matches!(next_word.as_deref(), Some("fn" | "unsafe" | "impl"))
+                    || next.is_some_and(|n| {
+                        matches!(self.toks[n].kind, Tok::Str | Tok::RawStr)
+                            && self.next_code(n + 1).is_some_and(|after| {
+                                self.is_punct(after, b'{')
+                                    || (self.toks[after].kind == Tok::Word
+                                        && matches!(self.tok_text(after), "fn" | "unsafe" | "impl"))
+                            })
+                    })))
+            || text == "default"
+                && matches!(
+                    next_word.as_deref(),
+                    Some("fn" | "type" | "const" | "unsafe" | "impl")
+                )
+            || text == "auto" && next_word.as_deref() == Some("trait")
+            || text == "macro_rules" && next.is_some_and(|n| self.is_punct(n, b'!'))
+    }
+
+    fn parse_statement(&mut self) -> Option<()> {
+        let attrs = self.collect_attrs()?;
+        self.tick()?;
+        let at = self.peek()?;
+        if self.is_punct(at, b'}') {
+            return attrs.is_empty().then_some(());
+        }
+        if self.is_word(at, "let") {
+            return self.parse_let();
+        }
+        if self.looks_like_item() {
+            return self.parse_item(ItemCtx::Top, attrs);
+        }
+        let (atom, _, _) = self.parse_expr(0, false)?;
+        if self.peek_is_punct(b';') {
+            self.bump()?;
+            return Some(());
+        }
+        if matches!(atom, Atom::BlockLike) {
+            return Some(());
+        }
+        if self.peek_is_punct(b'}') {
+            return Some(());
+        }
+        None
+    }
+
+    fn parse_let(&mut self) -> Option<()> {
+        let let_tok = self.bump()?;
+        let outer_ancestors = self.ancestors();
+        let frame = self.push_frame(FKind::LetDecl, self.byte_of(let_tok));
+        let pattern = self.parse_pattern(None)?;
+        let mut typed: Option<TypedBinding> = None;
+        if self.peek_is_punct(b':') && self.peek2().is_none_or(|next| !self.is_punct(next, b':')) {
+            self.bump()?;
+            let (first, last, shape) = self.parse_type()?;
+            typed = Some(TypedBinding {
+                range: (first, last),
+                shape,
+                scope_frames: self.ancestors(),
+            });
+        }
+        let mut value_atom: Option<Atom> = None;
+        let mut end_tok = let_tok;
+        if self.peek_is_punct(b'=') {
+            self.bump()?;
+            let (atom, _, value_end) = self.parse_expr(0, false)?;
+            if let Atom::Path { segs, turbo, .. } = &atom
+                && !turbo
+                && segs.len() == 1
+            {
+                self.emit_value_plain(segs[0].tok);
+            }
+            value_atom = Some(atom);
+            end_tok = if value_end > 0 {
+                value_end - 1
+            } else {
+                let_tok
+            };
+            if self.peek_word("else") {
+                self.bump()?;
+                let (_, close) = self.parse_block_expr()?;
+                end_tok = close;
+            }
+        }
+        let semi = self.expect_punct(b';')?;
+        let end_byte = self.end_of(semi);
+        self.pop_frame(frame, end_byte);
+        if let Some(ident) = pattern.plain_ident {
+            let (ctor_type, call_text, call_try) = match &value_atom {
+                Some(Atom::StructLit { segs }) => {
+                    let first = segs[0].tok;
+                    let last = segs[segs.len() - 1].tok + 1;
+                    let text = self.tok_range_text(first, last);
+                    (Some(crate::extract::engine::type_name(&text)), None, false)
+                }
+                Some(Atom::Called {
+                    form:
+                        CallForm::PlainIdent
+                        | CallForm::Scoped
+                        | CallForm::GenericPlain
+                        | CallForm::GenericScoped,
+                    call_text,
+                    ..
+                }) => (None, call_text.clone(), false),
+                Some(Atom::Try(inner)) => match &**inner {
+                    Atom::Called {
+                        form:
+                            CallForm::PlainIdent
+                            | CallForm::Scoped
+                            | CallForm::GenericPlain
+                            | CallForm::GenericScoped,
+                        call_text,
+                        ..
+                    } => (None, call_text.clone(), true),
+                    _ => (None, None, false),
+                },
+                _ => (None, None, false),
+            };
+            let _ = end_tok;
+            self.bindings.push(RawBinding {
+                name: self.tok_text(ident).to_owned(),
+                typed,
+                ctor_type,
+                range_type: None,
+                variant: false,
+                variant_path: None,
+                variant_index: 0,
+                variant_scrutinee: None,
+                call_text,
+                call_try,
+                position: self.byte_of(let_tok),
+                line: self.toks[let_tok].line,
+                vis: Vis::Generic {
+                    end: end_byte,
+                    local: true,
+                    ancestors: outer_ancestors,
+                },
+            });
+        }
+        Some(())
+    }
+}
+
+impl<'a> Parser<'a> {
+    fn parse_decl_list(&mut self, ctx: ItemCtx, until_brace: bool) -> Option<usize> {
+        let mut last = 0usize;
+        loop {
+            self.tick()?;
+            match self.peek() {
+                None => return if until_brace { None } else { Some(last) },
+                Some(at) if until_brace && self.is_punct(at, b'}') => return Some(at),
+                _ => {}
+            }
+            let attrs = self.collect_attrs()?;
+            match self.peek() {
+                None => return if until_brace { None } else { Some(last) },
+                Some(at) if until_brace && self.is_punct(at, b'}') => return Some(at),
+                _ => {}
+            }
+            self.parse_item(ctx.clone(), attrs)?;
+            last = self.pos.saturating_sub(1);
+        }
+    }
+
+    fn valid_visibility_group(&self, open: usize, close: usize) -> bool {
+        let mut toks: Vec<usize> = Vec::new();
+        let mut at = self.next_code(open + 1);
+        while let Some(tok) = at {
+            if tok >= close {
+                break;
+            }
+            toks.push(tok);
+            at = self.next_code(tok + 1);
+        }
+        if toks.len() == 1 {
+            return self.toks[toks[0]].kind == Tok::Word
+                && matches!(self.tok_text(toks[0]), "crate" | "super" | "self");
+        }
+        if toks.len() < 2 || self.toks[toks[0]].kind != Tok::Word || self.tok_text(toks[0]) != "in"
+        {
+            return false;
+        }
+        let mut prev_word = false;
+        for &tok in &toks[1..] {
+            if self.toks[tok].kind == Tok::Word {
+                if prev_word {
+                    return false;
+                }
+                prev_word = true;
+            } else if self.is_punct(tok, b':') {
+                prev_word = false;
+            } else {
+                return false;
+            }
+        }
+        prev_word
+    }
+
+    fn parse_item(&mut self, ctx: ItemCtx, attrs: Vec<AttrRec>) -> Option<()> {
+        self.tick()?;
+        let start_tok = self.peek()?;
+        let mut reexport = false;
+        if self.is_word(start_tok, "pub") {
+            reexport = true;
+            self.bump()?;
+            if self.peek_is_punct(b'(') {
+                let (open, close, _) = self.consume_group()?;
+                if !self.valid_visibility_group(open, close) {
+                    return None;
+                }
+            }
+        }
+        // Modifiers before the item keyword.
+        loop {
+            match self.peek() {
+                Some(at) if self.is_word(at, "unsafe") => {
+                    self.bump()?;
+                }
+                Some(at) if self.is_word(at, "async") => {
+                    self.bump()?;
+                }
+                Some(at) if self.is_word(at, "default") => {
+                    self.bump()?;
+                }
+                Some(at) if self.is_word(at, "auto") => {
+                    self.bump()?;
+                }
+                Some(at) if self.is_word(at, "const") => {
+                    let next_word = self
+                        .peek2()
+                        .filter(|&n| self.toks[n].kind == Tok::Word)
+                        .map(|n| self.tok_text(n).to_owned());
+                    if matches!(
+                        next_word.as_deref(),
+                        Some("fn" | "unsafe" | "async" | "extern" | "default")
+                    ) {
+                        self.bump()?;
+                    } else {
+                        break;
+                    }
+                }
+                Some(at) if self.is_word(at, "extern") => {
+                    let next = self.peek2()?;
+                    if self.is_word(next, "crate") || self.is_punct(next, b'{') {
+                        break;
+                    }
+                    if matches!(self.toks[next].kind, Tok::Str | Tok::RawStr)
+                        && self
+                            .next_code(next + 1)
+                            .is_some_and(|after| self.is_punct(after, b'{'))
+                    {
+                        break;
+                    }
+                    if matches!(self.toks[next].kind, Tok::Str | Tok::RawStr)
+                        && !self.peek_word_start_after(next, &["fn", "unsafe"])
+                    {
+                        break;
+                    }
+                    self.bump()?;
+                    if matches!(self.toks[next].kind, Tok::Str | Tok::RawStr) {
+                        self.bump()?;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let kw = self.peek()?;
+        if self.toks[kw].kind != Tok::Word {
+            return None;
+        }
+        let kw_text = self.tok_text(kw).to_owned();
+        match kw_text.as_str() {
+            "fn" => self.parse_fn_item(ctx, start_tok),
+            "struct" | "union" => self.parse_struct_item(start_tok),
+            "enum" => self.parse_enum_item(start_tok),
+            "trait" => self.parse_trait_item(start_tok),
+            "impl" => self.parse_impl_item(start_tok),
+            "type" => self.parse_type_item(ctx, start_tok),
+            "const" => self.parse_const_item(ctx, start_tok),
+            "static" => self.parse_static_item(ctx, start_tok),
+            "mod" => self.parse_mod_item(attrs, start_tok),
+            "use" => self.parse_use_item(reexport, start_tok),
+            "extern" => {
+                let next = self.peek2()?;
+                if self.is_word(next, "crate") {
+                    self.parse_extern_crate(reexport, start_tok)
+                } else {
+                    self.parse_extern_block()
+                }
+            }
+            "macro_rules" => self.parse_macro_rules(start_tok),
+            _ => {
+                if is_hard_keyword(&kw_text) {
+                    return None;
+                }
+                // Item-position macro invocation (other paths are errors).
+                let (atom, _, end) = self.parse_expr_path(false)?;
+                if !matches!(atom, Atom::Macro) {
+                    return None;
+                }
+                let _ = end;
+                if self.peek_is_punct(b';') {
+                    self.bump()?;
+                }
+                Some(())
+            }
+        }
+    }
+
+    fn peek_word_start_after(&self, from: usize, words: &[&str]) -> bool {
+        self.next_code(from + 1)
+            .is_some_and(|at| self.toks[at].kind == Tok::Word && words.contains(&self.tok_text(at)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_def(
+        &mut self,
+        name: String,
+        kind: SymKind,
+        start_tok: usize,
+        end: u32,
+        name_tok: usize,
+        body_start: Option<u32>,
+        owner: Option<String>,
+        impl_id: Option<usize>,
+        node_kind: &'static str,
+    ) {
+        let impl_id = impl_id.or_else(|| self.impl_stack.last().copied());
+        self.defs.push(RawDef {
+            name,
+            kind,
+            start: self.byte_of(start_tok),
+            end,
+            name_tok: name_tok as u32,
+            line: self.toks[start_tok].line,
+            body_start,
+            owner,
+            impl_id,
+            start_tok,
+            node_kind,
+        });
+    }
+
+    /// Whether the parameter segment at the cursor carries a top-level
+    /// single `:` type ascription before its `,`/`)` end.
+    fn segment_has_type_colon(&self) -> bool {
+        let (mut angle, mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32, 0i32);
+        let mut at = self.peek();
+        while let Some(tok) = at {
+            if angle == 0 && paren == 0 && bracket == 0 && brace == 0 {
+                if self.is_punct(tok, b',') || self.is_punct(tok, b')') {
+                    return false;
+                }
+                if self.is_punct(tok, b':')
+                    && !self
+                        .next_code(tok + 1)
+                        .is_some_and(|n| self.is_punct(n, b':'))
+                {
+                    return true;
+                }
+            }
+            if self.toks[tok].kind == Tok::Punct {
+                match self.src[self.toks[tok].start as usize] {
+                    b'<' => angle += 1,
+                    b'>' => angle = (angle - 1).max(0),
+                    b'(' => paren += 1,
+                    b')' => paren -= 1,
+                    b'[' => bracket += 1,
+                    b']' => bracket -= 1,
+                    b'{' => brace += 1,
+                    b'}' => brace -= 1,
+                    _ => {}
+                }
+            }
+            at = self.next_code(tok + 1);
+        }
+        false
+    }
+
+    fn parse_fn_item(&mut self, ctx: ItemCtx, start_tok: usize) -> Option<()> {
+        self.bump()?;
+        let name_tok = self.bump()?;
+        if self.toks[name_tok].kind != Tok::Word
+            || (is_hard_keyword(self.tok_text(name_tok)) && self.tok_text(name_tok) != "default")
+        {
+            return None;
+        }
+        let impl_id = match &ctx {
+            ItemCtx::Impl(id) => Some(*id),
+            _ => None,
+        };
+        let frame = self.push_frame(FKind::FnItem, self.byte_of(start_tok));
+        let params = self.parse_generic_params()?;
+        self.expect_punct(b'(')?;
+        if !self.peek_is_punct(b')') {
+            loop {
+                self.tick()?;
+                let seg_first = self.peek()?;
+                if self.is_punct(seg_first, b'.')
+                    && self
+                        .next_code(seg_first + 1)
+                        .is_some_and(|n| self.is_punct(n, b'.'))
+                    && self
+                        .next_code(seg_first + 1)
+                        .and_then(|n| self.next_code(n + 1))
+                        .is_some_and(|n| self.is_punct(n, b'.'))
+                {
+                    self.bump()?;
+                    self.bump()?;
+                    self.bump()?;
+                    break;
+                }
+                let _param_attrs = self.collect_attrs()?;
+                // Self parameter?
+                if !self.try_parse_self_param() {
+                    if matches!(ctx, ItemCtx::Trait(_) | ItemCtx::Extern)
+                        && !self.segment_has_type_colon()
+                    {
+                        self.parse_type()?;
+                    } else {
+                        let pattern = self.parse_pattern(None)?;
+                        let mut seg_end_tok = seg_first;
+                        if self.peek_is_punct(b':')
+                            && self.peek2().is_none_or(|next| !self.is_punct(next, b':'))
+                        {
+                            self.bump()?;
+                            let (tf, tl, shape) = self.parse_type()?;
+                            seg_end_tok = tl.saturating_sub(1);
+                            if let Some(ident) = pattern.plain_ident {
+                                self.bindings.push(RawBinding {
+                                    name: self.tok_text(ident).to_owned(),
+                                    typed: Some(TypedBinding {
+                                        range: (tf, tl),
+                                        shape,
+                                        scope_frames: self.ancestors(),
+                                    }),
+                                    ctor_type: None,
+                                    range_type: None,
+                                    variant: false,
+                                    variant_path: None,
+                                    variant_index: 0,
+                                    variant_scrutinee: None,
+                                    call_text: None,
+                                    call_try: false,
+                                    position: self.byte_of(seg_first),
+                                    line: self.toks[seg_first].line,
+                                    vis: if matches!(ctx, ItemCtx::Trait(_)) {
+                                        Vis::Pattern {
+                                            name_end: self.end_of(ident),
+                                            ancestors: self.ancestors(),
+                                        }
+                                    } else {
+                                        Vis::Generic {
+                                            end: self.end_of(seg_end_tok),
+                                            local: false,
+                                            ancestors: self.ancestors(),
+                                        }
+                                    },
+                                });
+                            }
+                        }
+                        let _ = seg_end_tok;
+                    }
+                }
+                if self.peek_is_punct(b',') {
+                    self.bump()?;
+                    if self.peek_is_punct(b')') {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_punct(b')')?;
+        if self.peek_is_punct(b'-') {
+            self.bump()?;
+            self.expect_punct(b'>')?;
+            let (tf, tl, _) = self.parse_type()?;
+            let text = self.tok_range_text(tf, tl);
+            self.returns
+                .push((self.byte_of(start_tok), normalize_space(&text)));
+        }
+        let mut where_bounds: Vec<(BoundInfo, Option<String>)> = Vec::new();
+        self.parse_where(WhereSink::Collect(&mut where_bounds))?;
+        let (body_start, end, is_item) = if self.peek_is_punct(b'{') {
+            if matches!(ctx, ItemCtx::Extern) {
+                return None;
+            }
+            let (open, close) = self.parse_block_expr()?;
+            (Some(self.byte_of(open)), self.end_of(close), true)
+        } else if self.peek_is_punct(b';') {
+            if matches!(ctx, ItemCtx::Impl(_)) {
+                return None;
+            }
+            let semi = self.bump()?;
+            (None, self.end_of(semi), false)
+        } else {
+            return None;
+        };
+        if !is_item {
+            self.frames[frame].kind = FKind::DeclList;
+        }
+        let end_byte = end;
+        self.pop_frame(frame, end_byte);
+        // Generic implement observations only fire for function items.
+        if is_item {
+            match &ctx {
+                ItemCtx::Impl(id) => {
+                    let id = *id;
+                    self.emit_param_implements(&params);
+                    for (bound, qualifier) in &where_bounds {
+                        let position = self.bound_position(bound);
+                        self.emit_implement_bound(bound, qualifier.clone(), position);
+                    }
+                    let name_byte = self.byte_of(name_tok);
+                    self.impls[id].fn_name_starts.push(name_byte);
+                }
+                _ => {
+                    self.emit_param_implements(&params);
+                    for (bound, qualifier) in &where_bounds {
+                        let position = self.bound_position(bound);
+                        self.emit_implement_bound(bound, qualifier.clone(), position);
+                    }
+                }
+            }
+        }
+        self.push_def(
+            self.tok_text(name_tok).to_owned(),
+            SymKind::Fn,
+            start_tok,
+            end,
+            name_tok,
+            body_start,
+            None,
+            impl_id,
+            if is_item {
+                "function_item"
+            } else {
+                "function_signature_item"
+            },
+        );
+        Some(())
+    }
+
+    /// `self`, `&self`, `&'a mut self`, `mut self`, optionally `: Type`.
+    /// Returns true when a self parameter was consumed.
+    fn try_parse_self_param(&mut self) -> bool {
+        let save = self.pos;
+        if self.peek_is_punct(b'&') {
+            self.bump();
+            if self.peek_is_punct(b'\'') {
+                self.bump();
+                self.bump();
+            }
+            if self.peek_word("mut") {
+                self.bump();
+            }
+        } else if self.peek_word("mut") {
+            self.bump();
+        }
+        if self.peek_word("self") {
+            let after = self.peek2();
+            let ok = after.is_none_or(|at| {
+                self.is_punct(at, b',') || self.is_punct(at, b')') || self.is_punct(at, b':')
+            });
+            if ok {
+                self.bump();
+                if self.peek_is_punct(b':')
+                    && self.peek2().is_none_or(|next| !self.is_punct(next, b':'))
+                {
+                    self.bump();
+                    if self.parse_type().is_none() {
+                        self.pos = save;
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+        self.pos = save;
+        false
+    }
+
+    fn parse_named_fields(&mut self) -> Option<(usize, usize)> {
+        let open = self.expect_punct(b'{')?;
+        loop {
+            self.tick()?;
+            let seg_first = self.peek()?;
+            self.collect_attrs()?;
+            if self.peek_is_punct(b'}') {
+                break;
+            }
+            let _ = seg_first;
+            if self.peek_word("pub") {
+                self.bump()?;
+                if self.peek_is_punct(b'(') {
+                    self.consume_group()?;
+                }
+            }
+            if self.peek_is_punct(b'}') {
+                break;
+            }
+            let field_start = seg_first;
+            let name_tok = self.bump()?;
+            if self.toks[name_tok].kind != Tok::Word {
+                return None;
+            }
+            self.expect_punct(b':')?;
+            let (tf, tl, _) = self.parse_type()?;
+            let text = self.tok_range_text(tf, tl);
+            let type_name =
+                crate::extract::engine::declared_type("x.rs", &text).unwrap_or_default();
+            self.fields.push(RawField {
+                name: self.tok_text(name_tok).to_owned(),
+                type_name,
+                position: self.byte_of(field_start),
+            });
+            if self.peek_is_punct(b',') {
+                self.bump()?;
+                continue;
+            }
+            if self.peek_is_punct(b'}') {
+                break;
+            }
+            return None;
+        }
+        let close = self.expect_punct(b'}')?;
+        Some((open, close))
+    }
+
+    fn parse_struct_item(&mut self, start_tok: usize) -> Option<()> {
+        let kw_tok = self.bump()?;
+        let is_union = self.is_word(kw_tok, "union");
+        let name_tok = self.bump()?;
+        if self.toks[name_tok].kind != Tok::Word {
+            return None;
+        }
+        let declared_name = self.tok_text(name_tok).to_owned();
+        self.record_declared(&declared_name);
+        self.parse_generic_params()?;
+        self.parse_where(WhereSink::Discard)?;
+        let (body_start, end) = if self.peek_is_punct(b';') {
+            let semi = self.bump()?;
+            (None, self.end_of(semi))
+        } else if self.peek_is_punct(b'(') {
+            let open = self.bump()?;
+            if !self.peek_is_punct(b')') {
+                loop {
+                    if self.peek_word("pub") {
+                        self.bump()?;
+                        if self.peek_is_punct(b'(') {
+                            self.consume_group()?;
+                        }
+                    }
+                    self.parse_type()?;
+                    if self.peek_is_punct(b',') {
+                        self.bump()?;
+                        if self.peek_is_punct(b')') {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect_punct(b')')?;
+            let semi = self.expect_punct(b';')?;
+            (Some(self.byte_of(open)), self.end_of(semi))
+        } else if self.peek_is_punct(b'{') {
+            let (open, close) = self.parse_named_fields()?;
+            (Some(self.byte_of(open)), self.end_of(close))
+        } else {
+            return None;
+        };
+        self.push_def(
+            self.tok_text(name_tok).to_owned(),
+            SymKind::Struct,
+            start_tok,
+            end,
+            name_tok,
+            body_start,
+            None,
+            None,
+            if is_union {
+                "union_item"
+            } else {
+                "struct_item"
+            },
+        );
+        Some(())
+    }
+
+    fn parse_enum_item(&mut self, start_tok: usize) -> Option<()> {
+        self.bump()?;
+        let name_tok = self.bump()?;
+        if self.toks[name_tok].kind != Tok::Word {
+            return None;
+        }
+        let declared_name = self.tok_text(name_tok).to_owned();
+        self.record_declared(&declared_name);
+        self.parse_generic_params()?;
+        self.parse_where(WhereSink::Discard)?;
+        let open = self.expect_punct(b'{')?;
+        let body_start = self.byte_of(open);
+        loop {
+            self.tick()?;
+            self.collect_attrs()?;
+            if self.peek_is_punct(b'}') {
+                break;
+            }
+            let variant_tok = self.bump()?;
+            if self.toks[variant_tok].kind != Tok::Word {
+                return None;
+            }
+            let variant_name = self.tok_text(variant_tok).to_owned();
+            if self.peek_is_punct(b'(') {
+                self.bump()?;
+                let mut index = 0u32;
+                if !self.peek_is_punct(b')') {
+                    loop {
+                        let (tf, tl, _) = self.parse_type()?;
+                        let text = self.tok_range_text(tf, tl);
+                        self.variants.push(RawVariant {
+                            variant: variant_name.clone(),
+                            type_name: crate::extract::engine::declared_type("x.rs", &text)
+                                .unwrap_or_default(),
+                            position: self.byte_of(tf),
+                            index,
+                        });
+                        index += 1;
+                        if self.peek_is_punct(b',') {
+                            self.bump()?;
+                            if self.peek_is_punct(b')') {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect_punct(b')')?;
+            } else if self.peek_is_punct(b'{') {
+                self.parse_named_fields()?;
+            }
+            if self.peek_is_punct(b'=') {
+                self.bump()?;
+                self.parse_expr(0, false)?;
+            }
+            if self.peek_is_punct(b',') {
+                self.bump()?;
+                continue;
+            }
+            if self.peek_is_punct(b'}') {
+                break;
+            }
+            return None;
+        }
+        let close = self.expect_punct(b'}')?;
+        self.push_def(
+            self.tok_text(name_tok).to_owned(),
+            SymKind::Enum,
+            start_tok,
+            self.end_of(close),
+            name_tok,
+            Some(body_start),
+            None,
+            None,
+            "enum_item",
+        );
+        Some(())
+    }
+
+    fn parse_trait_item(&mut self, start_tok: usize) -> Option<()> {
+        self.bump()?;
+        let name_tok = self.bump()?;
+        if self.toks[name_tok].kind != Tok::Word {
+            return None;
+        }
+        let trait_name = self.tok_text(name_tok).to_owned();
+        self.record_declared(&trait_name);
+        self.parse_generic_params()?;
+        if self.peek_is_punct(b':') && self.peek2().is_none_or(|next| !self.is_punct(next, b':')) {
+            self.bump()?;
+            let bounds = self.parse_bounds()?;
+            for bound in &bounds {
+                self.emit_inherit_bound(bound);
+            }
+        }
+        self.parse_where(WhereSink::Discard)?;
+        let open = self.expect_punct(b'{')?;
+        let body_start = self.byte_of(open);
+        let frame = self.push_frame(FKind::DeclList, body_start);
+        let close = self.parse_decl_list(ItemCtx::Trait(trait_name.clone()), true)?;
+        self.expect_punct(b'}')?;
+        self.pop_frame(frame, self.end_of(close));
+        self.push_def(
+            trait_name,
+            SymKind::Trait,
+            start_tok,
+            self.end_of(close),
+            name_tok,
+            Some(body_start),
+            None,
+            None,
+            "trait_item",
+        );
+        Some(())
+    }
+
+    fn parse_type_item(&mut self, ctx: ItemCtx, start_tok: usize) -> Option<()> {
+        self.bump()?;
+        let name_tok = self.bump()?;
+        if self.toks[name_tok].kind != Tok::Word {
+            return None;
+        }
+        let declared_name = self.tok_text(name_tok).to_owned();
+        self.record_declared(&declared_name);
+        self.parse_generic_params()?;
+        let mut has_bounds = false;
+        if self.peek_is_punct(b':') && self.peek2().is_none_or(|next| !self.is_punct(next, b':')) {
+            has_bounds = true;
+            self.bump()?;
+            self.parse_bounds()?;
+        }
+        self.parse_where(WhereSink::Discard)?;
+        let mut has_default = false;
+        if self.peek_is_punct(b'=') {
+            has_default = true;
+            self.bump()?;
+            self.parse_type()?;
+        }
+        let semi = self.expect_punct(b';')?;
+        if has_bounds && has_default {
+            return None;
+        }
+        if matches!(ctx, ItemCtx::Trait(_)) {
+            self.emit_type(name_tok, None);
+        }
+        if !has_default {
+            if !matches!(ctx, ItemCtx::Trait(_)) {
+                self.emit_type(name_tok, None);
+            }
+            return Some(());
+        }
+        let owner = match &ctx {
+            ItemCtx::Impl(id) => Some(self.impls[*id].target.clone()),
+            ItemCtx::Trait(name) => Some(name.clone()),
+            _ => None,
+        };
+        let impl_id = match &ctx {
+            ItemCtx::Impl(id) => Some(*id),
+            _ => None,
+        };
+        self.push_def(
+            self.tok_text(name_tok).to_owned(),
+            SymKind::Alias,
+            start_tok,
+            self.end_of(semi),
+            name_tok,
+            None,
+            owner,
+            impl_id,
+            "type_item",
+        );
+        Some(())
+    }
+
+    fn parse_const_item(&mut self, ctx: ItemCtx, start_tok: usize) -> Option<()> {
+        self.bump()?;
+        let name_tok = self.bump()?;
+        if self.toks[name_tok].kind != Tok::Word {
+            return None;
+        }
+        self.expect_punct(b':')?;
+        self.parse_type()?;
+        if self.peek_is_punct(b'=') {
+            self.bump()?;
+            self.parse_expr(0, false)?;
+        }
+        let semi = self.expect_punct(b';')?;
+        let impl_id = match &ctx {
+            ItemCtx::Impl(id) => Some(*id),
+            _ => None,
+        };
+        self.push_def(
+            self.tok_text(name_tok).to_owned(),
+            SymKind::Const,
+            start_tok,
+            self.end_of(semi),
+            name_tok,
+            None,
+            None,
+            impl_id,
+            "const_item",
+        );
+        Some(())
+    }
+
+    fn parse_static_item(&mut self, ctx: ItemCtx, start_tok: usize) -> Option<()> {
+        self.bump()?;
+        if self.peek_word("mut") {
+            self.bump()?;
+        }
+        let name_tok = self.bump()?;
+        if self.toks[name_tok].kind != Tok::Word {
+            return None;
+        }
+        self.expect_punct(b':')?;
+        self.parse_type()?;
+        if self.peek_is_punct(b'=') {
+            self.bump()?;
+            self.parse_expr(0, false)?;
+        }
+        let semi = self.expect_punct(b';')?;
+        let impl_id = match &ctx {
+            ItemCtx::Impl(id) => Some(*id),
+            _ => None,
+        };
+        self.push_def(
+            self.tok_text(name_tok).to_owned(),
+            SymKind::Var,
+            start_tok,
+            self.end_of(semi),
+            name_tok,
+            None,
+            None,
+            impl_id,
+            "static_item",
+        );
+        Some(())
+    }
+
+    fn parse_use_item(&mut self, reexport: bool, start_tok: usize) -> Option<()> {
+        self.bump()?;
+        let first = self.peek()?;
+        let (mut parens, mut brackets, mut braces) = (0i32, 0i32, 0i32);
+        loop {
+            self.tick()?;
+            let at = self.peek()?;
+            if parens == 0 && brackets == 0 && braces == 0 && self.is_punct(at, b';') {
+                break;
+            }
+            if self.toks[at].kind == Tok::Punct {
+                match self.src[self.toks[at].start as usize] {
+                    b'(' => parens += 1,
+                    b')' => parens -= 1,
+                    b'[' => brackets += 1,
+                    b']' => brackets -= 1,
+                    b'{' => braces += 1,
+                    b'}' => braces -= 1,
+                    _ => {}
+                }
+            }
+            self.bump()?;
+        }
+        let semi = self.peek()?;
+        // Validate the use-tree shape: the token soup between `use` and `;`
+        // must be a path tree (segments, `::`, groups, commas, globs, aliases).
+        {
+            let mut state = 0u32;
+            let mut at = first;
+            while at < semi {
+                if self.is_comment(at) {
+                    at += 1;
+                    continue;
+                }
+                if self.toks[at].kind == Tok::Word {
+                    state = match state {
+                        0 | 5 | 6 | 4 | 7 => 1,
+                        1 if self.tok_text(at) == "as" => 7,
+                        _ => return None,
+                    };
+                } else if self.is_punct(at, b':') {
+                    state = match state {
+                        0 | 1 => 3,
+                        3 => 4,
+                        _ => return None,
+                    };
+                } else if self.is_punct(at, b'{') {
+                    if state != 4 {
+                        return None;
+                    }
+                    state = 5;
+                } else if self.is_punct(at, b'}') {
+                    state = match state {
+                        1 | 5 | 6 | 8 => 8,
+                        _ => return None,
+                    };
+                } else if self.is_punct(at, b',') {
+                    state = match state {
+                        1 | 8 => 6,
+                        _ => return None,
+                    };
+                } else if self.is_punct(at, b'*') {
+                    if state != 4 {
+                        return None;
+                    }
+                    state = 1;
+                } else {
+                    return None;
+                }
+                at += 1;
+            }
+            if state != 1 && state != 8 {
+                return None;
+            }
+        }
+        let tree = self.tok_range_text(first, semi);
+        self.record_use(&tree);
+        // Each use-tree path head before `::segment` is a scoped-identifier
+        // root reference; chains restart at braces and commas.
+        {
+            let mut chain_start = true;
+            let mut at = first;
+            while at < semi {
+                if self.is_comment(at) {
+                    at += 1;
+                    continue;
+                }
+                if chain_start && self.toks[at].kind == Tok::Word {
+                    let colon = self.next_code(at + 1);
+                    let colon2 = colon.and_then(|c| self.next_code(c + 1));
+                    let after = colon2.and_then(|c| self.next_code(c + 1));
+                    if colon.is_some_and(|c| self.is_punct(c, b':'))
+                        && colon2.is_some_and(|c| self.is_punct(c, b':'))
+                        && after.is_some_and(|c| self.toks[c].kind == Tok::Word)
+                        && !root_ref_suppressed(self.tok_text(at))
+                    {
+                        self.emit_type(at, None);
+                    }
+                }
+                if self.is_punct(at, b'{') || self.is_punct(at, b'}') || self.is_punct(at, b',') {
+                    chain_start = true;
+                } else if self.toks[at].kind == Tok::Word {
+                    chain_start = false;
+                }
+                at += 1;
+            }
+        }
+        self.bump()?;
+        self.imports.push(RawImport {
+            line: self.toks[start_tok].line,
+            tree: Some(tree),
+            path: None,
+            alias: None,
+            reexport,
+        });
+        Some(())
+    }
+
+    fn parse_extern_crate(&mut self, reexport: bool, start_tok: usize) -> Option<()> {
+        self.bump()?;
+        self.bump()?;
+        let name_tok = self.bump()?;
+        if self.toks[name_tok].kind != Tok::Word {
+            return None;
+        }
+        let mut alias = None;
+        if self.peek_word("as") {
+            self.bump()?;
+            let alias_tok = self.bump()?;
+            if self.toks[alias_tok].kind != Tok::Word {
+                return None;
+            }
+            alias = Some(self.tok_text(alias_tok).to_owned());
+        }
+        let declared_name = alias
+            .clone()
+            .unwrap_or_else(|| self.tok_text(name_tok).to_owned());
+        self.record_declared(&declared_name);
+        self.expect_punct(b';')?;
+        self.imports.push(RawImport {
+            line: self.toks[start_tok].line,
+            tree: None,
+            path: Some(self.tok_text(name_tok).to_owned()),
+            alias,
+            reexport,
+        });
+        Some(())
+    }
+
+    fn parse_extern_block(&mut self) -> Option<()> {
+        self.bump()?;
+        if matches!(self.peek(), Some(at) if matches!(self.toks[at].kind, Tok::Str | Tok::RawStr)) {
+            self.bump()?;
+        }
+        let open = self.expect_punct(b'{')?;
+        let frame = self.push_frame(FKind::DeclList, self.byte_of(open));
+        let close = self.parse_decl_list(ItemCtx::Extern, true)?;
+        self.expect_punct(b'}')?;
+        self.pop_frame(frame, self.end_of(close));
+        Some(())
+    }
+
+    fn parse_macro_rules(&mut self, start_tok: usize) -> Option<()> {
+        self.bump()?;
+        self.expect_punct(b'!')?;
+        let name_tok = self.bump()?;
+        if self.toks[name_tok].kind != Tok::Word {
+            return None;
+        }
+        let (open, close, _) = self.consume_group()?;
+        self.scan_tokens_in_group(open + 1, close, true, true)?;
+        self.push_def(
+            self.tok_text(name_tok).to_owned(),
+            SymKind::Macro,
+            start_tok,
+            self.end_of(close),
+            name_tok,
+            Some(self.byte_of(open)),
+            None,
+            None,
+            "macro_definition",
+        );
+        Some(())
+    }
+
+    fn parse_impl_item(&mut self, start_tok: usize) -> Option<()> {
+        self.bump()?;
+        let params = self.parse_generic_params()?;
+        let (first_first, first_last, _) = self.parse_type()?;
+        let (trait_range, type_range) = if self.peek_word("for") {
+            self.bump()?;
+            let (f, l, _) = self.parse_type()?;
+            (Some((first_first, first_last)), (f, l))
+        } else {
+            (None, (first_first, first_last))
+        };
+        let mut where_bounds: Vec<(BoundInfo, Option<String>)> = Vec::new();
+        self.parse_where(WhereSink::Collect(&mut where_bounds))?;
+        let open = self.expect_punct(b'{')?;
+        let target =
+            crate::extract::engine::type_name(&self.tok_range_text(type_range.0, type_range.1));
+        let trait_name =
+            trait_range.map(|(f, l)| crate::extract::engine::type_name(&self.tok_range_text(f, l)));
+        let impl_id = self.impls.len();
+        let mut pending_bounds: Vec<(BoundInfo, Option<String>)> = Vec::new();
+        for param in &params {
+            for bound in &param.bounds {
+                pending_bounds.push((bound.clone(), Some(param.name.clone())));
+            }
+        }
+        pending_bounds.extend(where_bounds);
+        let pending_names: Vec<usize> = params.iter().map(|param| param.name_tok).collect();
+        self.impls.push(ImplRec {
+            start: self.byte_of(start_tok),
+            end: 0,
+            target,
+            trait_name,
+            fn_name_starts: Vec::new(),
+            pending_bounds,
+            pending_names,
+            pending_obs: Vec::new(),
+        });
+        // Emit deferred observations now (positions resolved at body end).
+        let last = self.impls.len() - 1;
+        let mut pending_obs: Vec<usize> = Vec::new();
+        for &name_tok in &self.impls[last].pending_names.clone() {
+            pending_obs.push(self.refs.len());
+            self.emit_ref(RawRefObs {
+                kind: RefKind::Implement,
+                name: self.tok_text(name_tok).to_owned(),
+                qualifier: None,
+                key: (name_tok as u32, 0),
+                position: 0,
+                line: self.toks[name_tok].line,
+                arity: 0,
+                identity: None,
+            });
+        }
+        for (bound, qualifier) in self.impls[last].pending_bounds.clone() {
+            pending_obs.push(self.refs.len());
+            self.emit_implement_bound(&bound, qualifier, 0);
+        }
+        self.impls[last].pending_obs = pending_obs;
+        let frame = self.push_frame(FKind::DeclList, self.byte_of(open));
+        self.impl_stack.push(impl_id);
+        let decl_result = self.parse_decl_list(ItemCtx::Impl(impl_id), true);
+        self.impl_stack.pop();
+        let close = decl_result?;
+        self.expect_punct(b'}')?;
+        self.pop_frame(frame, self.end_of(close));
+        self.impls[impl_id].end = self.end_of(close);
+        // Resolve deferred generic-scope positions.
+        let starts = self.impls[impl_id].fn_name_starts.clone();
+        if starts.is_empty() {
+            let drop: HashSet<usize> = self.impls[impl_id].pending_obs.iter().copied().collect();
+            let mut index = 0usize;
+            self.refs.retain(|_| {
+                let keep = !drop.contains(&index);
+                index += 1;
+                keep
+            });
+        } else if let Some(scope) = starts.last().copied() {
+            for &obs_index in &self.impls[impl_id].pending_obs.clone() {
+                if let Some(obs) = self.refs.get_mut(obs_index) {
+                    obs.position = scope;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn parse_mod_item(&mut self, attrs: Vec<AttrRec>, start_tok: usize) -> Option<()> {
+        let mod_tok = self.bump()?;
+        let name_tok = self.bump()?;
+        if self.toks[name_tok].kind != Tok::Word {
+            return None;
+        }
+        let name_text = self.tok_text(name_tok).to_owned();
+        self.record_declared(&name_text);
+        // #[path = "..."] attributes directly before this mod.
+        let mut path_values: Vec<(usize, Option<String>)> = Vec::new();
+        for attr in &attrs {
+            if let Some(value) = path_attribute_value(&attr.text) {
+                path_values.push((attr.first_tok, rust_string_literal(&value)));
+            }
+        }
+        let single_path = if path_values.len() == 1 {
+            path_values[0].1.clone()
+        } else {
+            None
+        };
+        let has_body = self.peek_is_punct(b'{');
+        if !has_body {
+            let semi = self.expect_punct(b';')?;
+            if path_values.len() == 1
+                && let Some(decoded) = &path_values[0].1
+            {
+                // Module path context from inline ancestors.
+                let mut module_path = String::new();
+                for (ancestor, _) in &self.inline_mods {
+                    append_module_path(&mut module_path, ancestor);
+                }
+                append_module_path(&mut module_path, &name_text);
+                let mut inline_path = String::new();
+                for (ancestor, ancestor_path) in &self.inline_mods {
+                    let component = match ancestor_path {
+                        Some(value) => value.clone(),
+                        None => ancestor.strip_prefix("r#").unwrap_or(ancestor).to_owned(),
+                    };
+                    append_path_expression(&mut inline_path, &component);
+                }
+                let qualifier = crate::domain::facts::rust_module_path_ref_qualifier(
+                    &module_path,
+                    &inline_path,
+                );
+                self.emit_ref(RawRefObs {
+                    kind: RefKind::Path,
+                    name: decoded.clone(),
+                    qualifier: Some(qualifier),
+                    key: (path_values[0].0 as u32, 0),
+                    position: self.byte_of(mod_tok),
+                    line: self.toks[path_values[0].0].line,
+                    arity: crate::domain::facts::NO_ARITY,
+                    identity: None,
+                });
+            }
+            self.push_def(
+                name_text,
+                SymKind::Mod,
+                start_tok,
+                self.end_of(semi),
+                name_tok,
+                None,
+                None,
+                None,
+                "mod_item",
+            );
+            return Some(());
+        }
+        let open = self.expect_punct(b'{')?;
+        let body_start = self.byte_of(open);
+        self.inline_mods.push((name_text.clone(), single_path));
+        let frame = self.push_frame(FKind::DeclList, body_start);
+        self.frames[frame].is_mod_body = true;
+        let close = self.parse_decl_list(ItemCtx::Top, true)?;
+        self.expect_punct(b'}')?;
+        self.pop_frame(frame, self.end_of(close));
+        self.inline_mods.pop();
+        self.push_def(
+            name_text,
+            SymKind::Mod,
+            start_tok,
+            self.end_of(close),
+            name_tok,
+            Some(body_start),
+            None,
+            None,
+            "mod_item",
+        );
+        Some(())
+    }
+}
+
+fn append_module_path(path: &mut String, name: &str) {
+    if !path.is_empty() {
+        path.push_str("::");
+    }
+    path.push_str(name);
+}
+
+fn append_path_expression(path: &mut String, component: &str) {
+    if component.starts_with('/') {
+        *path = component.to_owned();
+        return;
+    }
+    if component.is_empty() {
+        return;
+    }
+    if !path.is_empty() && !path.ends_with('/') {
+        path.push('/');
+    }
+    path.push_str(component);
+}
+
+/// The string token text of `#[path = "..."]`, when the attribute is exactly
+/// the `path` attribute with a value.
+fn path_attribute_value(attr_text: &str) -> Option<String> {
+    let inner = attr_text.strip_prefix("#[")?.strip_suffix(']')?;
+    let inner = inner.trim();
+    let rest = inner.strip_prefix("path")?;
+    let rest = rest.trim_start();
+    let value = rest.strip_prefix('=')?.trim();
+    // The whole remainder must be one quoted literal (value field of the
+    // engine pattern); callers decode it.
+    if value.starts_with('"') || value.starts_with("r\"") || value.starts_with("r#") {
+        Some(value.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Skim entry point mirroring the other fast extractors: `Some` only for
+/// files the parser understands completely; `capture_identities` always
+/// bails (the engine signature identities need the tree).
+pub fn extract(
+    path: &str,
+    source: &[u8],
+    capture_identities: bool,
+    _capture_sql: bool,
+    hooks: &Hooks,
+) -> Option<Parsed> {
+    if capture_identities {
+        return None;
+    }
+    if !matches!(hooks.expand_import, ImportExpansion::Text(_)) {
+        return None;
+    }
+    if std::str::from_utf8(source).is_err() {
+        return None;
+    }
+    if source.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return None;
+    }
+    let mut parser = Parser::new(source, hooks)?;
+    let file_frame = parser.push_frame(FKind::File, 0);
+    parser.parse_decl_list(ItemCtx::Top, false)?;
+    let len = u32::try_from(source.len()).unwrap_or(u32::MAX);
+    parser.frames[file_frame].end = len;
+    parser.pop_frame(file_frame, len);
+    parser.assemble(path)
+}
+
+fn reference_priority(kind: Option<RefKind>) -> u8 {
+    match kind {
+        None => 0,
+        Some(RefKind::Value) => 0,
+        Some(RefKind::Type) => 1,
+        Some(RefKind::Call) => 2,
+        Some(RefKind::Implement | RefKind::Inherit) => 3,
+        Some(_) => 4,
+    }
+}
+
+struct AssembledRef {
+    reference: Ref,
+    identity: Option<String>,
+    position: u32,
+}
+
+impl<'a> Parser<'a> {
+    fn scope_of(
+        &self,
+        position: u32,
+        ranges: &[(u32, u32)],
+        symbols: &[crate::domain::facts::Symbol],
+    ) -> Option<u32> {
+        let after = ranges.partition_point(|&(start, _)| start <= position);
+        let mut candidate = after.checked_sub(1)?;
+        loop {
+            if ranges[candidate].0 <= position && position < ranges[candidate].1 {
+                return u32::try_from(candidate).ok();
+            }
+            candidate = symbols[candidate].parent? as usize;
+        }
+    }
+
+    fn shadowed(&self, scope_frames: &[usize], name: &str) -> bool {
+        for &frame_index in scope_frames.iter().rev() {
+            let frame = &self.frames[frame_index];
+            if !matches!(frame.kind, FKind::File | FKind::DeclList | FKind::Block) {
+                continue;
+            }
+            for used in &frame.uses {
+                let standard_root = match used.as_str() {
+                    "std::vec::Vec" => Some("std"),
+                    "alloc::vec::Vec" => Some("alloc"),
+                    _ => None,
+                };
+                if standard_root == Some(name) {
+                    continue;
+                }
+                if name == "Vec"
+                    && standard_root.is_some()
+                    && !self.shadowed(scope_frames, standard_root.unwrap_or_default())
+                {
+                    continue;
+                }
+                if used.contains('*')
+                    || used
+                        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                        .any(|word| word == name)
+                {
+                    return true;
+                }
+            }
+            if frame
+                .declared
+                .iter()
+                .any(|declared| declared.trim_start_matches("r#") == name)
+            {
+                return true;
+            }
+            if frame.kind == FKind::DeclList && frame.is_mod_body {
+                break;
+            }
+        }
+        false
+    }
+
+    fn element_of(&self, typed: &TypedBinding) -> Option<(usize, usize)> {
+        fn element_of_shape(
+            parser: &Parser<'_>,
+            typed: &TypedBinding,
+            shape: &TypeShape,
+        ) -> Option<(usize, usize)> {
+            match shape {
+                TypeShape::Ref(inner) => element_of_shape(parser, typed, inner),
+                TypeShape::Array(elem) => *elem,
+                TypeShape::Generic { head, first_arg } => {
+                    let head_text = parser.tok_range_text(head.0, head.1);
+                    let ok = match head_text.as_str() {
+                        "std::vec::Vec" => !parser.shadowed(&typed.scope_frames, "std"),
+                        "alloc::vec::Vec" => !parser.shadowed(&typed.scope_frames, "alloc"),
+                        "Vec" => !parser.shadowed(&typed.scope_frames, "Vec"),
+                        _ => false,
+                    };
+                    ok.then_some(*first_arg).flatten()
+                }
+                TypeShape::Other => None,
+            }
+        }
+        element_of_shape(self, typed, &typed.shape)
+    }
+
+    fn typed_type_name(&self, typed: &TypedBinding) -> String {
+        match self.element_of(typed) {
+            Some((first, last)) => {
+                let text = self.tok_range_text(first, last);
+                match crate::extract::engine::declared_type("x.rs", &text) {
+                    Some(element) if !element.starts_with("elements:") => {
+                        format!("elements:{element}")
+                    }
+                    _ => PATTERN_BINDING.to_owned(),
+                }
+            }
+            None => {
+                let text = self.tok_range_text(typed.range.0, typed.range.1);
+                crate::extract::engine::declared_type("x.rs", &text)
+                    .unwrap_or_else(|| PATTERN_BINDING.to_owned())
+            }
+        }
+    }
+
+    fn generic_visibility(&self, end: u32, local: bool, ancestors: &[usize]) -> Option<Range<u32>> {
+        for &frame_index in ancestors.iter().rev() {
+            let frame = &self.frames[frame_index];
+            let is_function = matches!(frame.kind, FKind::FnItem | FKind::Closure);
+            let is_block = local && frame.kind == FKind::Block;
+            if is_function || is_block || frame.kind == FKind::File {
+                return (end < frame.end).then_some(end..frame.end);
+            }
+        }
+        None
+    }
+
+    fn pattern_visibility(&self, name_end: u32, ancestors: &[usize]) -> Option<Range<u32>> {
+        let range = |start: u32, limit: u32| (start < limit).then_some(start..limit);
+        let mut scrutinee_end: Option<u32> = None;
+        for &frame_index in ancestors.iter().rev() {
+            let frame = &self.frames[frame_index];
+            let limit = match frame.kind {
+                FKind::MatchArm => return range(name_end, frame.end),
+                FKind::LetCond | FKind::LetDecl => {
+                    scrutinee_end.get_or_insert(frame.end);
+                    None
+                }
+                FKind::IfExpr | FKind::WhileExpr => Some(frame.limit_end),
+                FKind::Block if scrutinee_end.is_some() => Some(frame.end),
+                _ => None,
+            };
+            if let (Some(limit_end), Some(start)) = (limit, scrutinee_end) {
+                return range(start, limit_end);
+            }
+        }
+        None
+    }
+
+    fn assemble(&mut self, path: &str) -> Option<Parsed> {
+        use crate::domain::facts::Symbol;
+        // Fold reference observations by name-node key with priority.
+        let mut folded: HashMap<(u32, u8), RawRef> = HashMap::new();
+        for obs in std::mem::take(&mut self.refs) {
+            let entry = folded.entry(obs.key).or_insert_with(|| RawRef {
+                kind: None,
+                name: String::new(),
+                qualifier: None,
+                position: 0,
+                line: 0,
+                arity: 0,
+                identity: None,
+            });
+            if reference_priority(Some(obs.kind)) < reference_priority(entry.kind) {
+                continue;
+            }
+            entry.kind = Some(obs.kind);
+            entry.arity = obs.arity;
+            entry.name = obs.name;
+            entry.identity = obs.identity;
+            entry.position = obs.position;
+            entry.line = obs.line;
+            if obs.qualifier.is_some() {
+                entry.qualifier = obs.qualifier;
+            }
+        }
+        let mut defs = std::mem::take(&mut self.defs);
+        defs.sort_by_key(|def| (def.start as usize, usize::MAX - def.end as usize));
+        let ranges: Vec<(u32, u32)> = defs.iter().map(|def| (def.start, def.end)).collect();
+        let def_name_toks: HashSet<u32> = defs.iter().map(|def| def.name_tok).collect();
+        let context = FileContext {
+            path,
+            package: None,
+        };
+        let mut symbols: Vec<Symbol> = Vec::with_capacity(defs.len());
+        let mut source_identities: Vec<SourceIdentity> = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
+        for (index, def) in defs.iter().enumerate() {
+            while stack.last().is_some_and(|&top| ranges[top].1 <= def.start) {
+                stack.pop();
+            }
+            let parent = stack.last().copied();
+            let parent_is_fn =
+                parent.is_some_and(|p| matches!(symbols[p].kind(), SymKind::Fn | SymKind::Method));
+            let parent_is_type = parent.is_some_and(|p| symbols[p].kind().is_type());
+            let enclosing_impl = def.impl_id.and_then(|id| {
+                let record = &self.impls[id];
+                (record.start <= def.start && def.start < record.end).then_some(id)
+            });
+            let mut kind = def.kind;
+            if kind == SymKind::Fn && (enclosing_impl.is_some() || parent_is_type) && !parent_is_fn
+            {
+                kind = SymKind::Method;
+            }
+            let owner = if let Some(owner) = &def.owner {
+                Name::from(owner.clone())
+            } else if let Some(id) = enclosing_impl {
+                Name::from(self.impls[id].target.clone())
+            } else if kind == SymKind::Method && parent_is_type {
+                match parent {
+                    Some(p) => symbols[p].name,
+                    None => Name::default(),
+                }
+            } else {
+                Name::default()
+            };
+            let decorations = self.decorations(def.start_tok);
+            let parent_flag = parent.map(|p| (symbols[p].kind(), symbols[p].exported));
+            let in_trait_impl =
+                enclosing_impl.is_some_and(|id| self.impls[id].trait_name.is_some());
+            let definition = Definition {
+                node_kind: def.node_kind,
+                kind,
+                name: &def.name,
+                text: self.text_of(def.start, def.end),
+                decorations: &decorations,
+                test_declaration: false,
+                inherited: parent.map_or(0, |p| symbols[p].flags & crate::domain::facts::FLAG_TEST),
+                parent: parent_flag,
+                in_trait_impl,
+                export_wrapper: false,
+            };
+            let exported = (self.hooks.exported)(&definition);
+            let inherited = definition.inherited;
+            let flags = (self.hooks.flags)(&definition, &context)
+                | inherited
+                | self.platform_cfg_flags(def.start_tok);
+            let signature = {
+                let prefix = (self.hooks.signature_prefix)(kind, definition.text);
+                let upto = match def.body_start {
+                    Some(body) => body,
+                    None => {
+                        let slice = &self.src[def.start as usize..def.end as usize];
+                        let cut = slice
+                            .iter()
+                            .position(|byte| *byte == b'{' || *byte == b'\n')
+                            .unwrap_or(slice.len());
+                        def.start + u32::try_from(cut).unwrap_or(0)
+                    }
+                };
+                let raw = normalize_space(self.text_of(def.start, upto));
+                let tidied = crate::extract::engine::tidy_brackets(&raw);
+                let mut signature = tidied
+                    .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
+                    .trim_end_matches(" =")
+                    .to_owned();
+                signature = format!("{prefix}{signature}");
+                clip(
+                    &crate::extract::engine::compact_parameters(&signature, &def.name, 160),
+                    160,
+                )
+            };
+            let doc = self.doc_comment(def.start_tok);
+            let end_byte = if def.end > def.start {
+                def.end - 1
+            } else {
+                def.end
+            };
+            symbols.push(Symbol {
+                kind: Some(kind),
+                name: Name::from(def.name.clone()),
+                parent: parent.map(|p| p as u32),
+                owner,
+                line: def.line,
+                end_line: self.line_of_byte(end_byte),
+                signature: Name::from(signature.as_str()),
+                doc: doc.into_boxed_str(),
+                terms: "".into(),
+                exported,
+                flags,
+            });
+            source_identities.push(SourceIdentity {
+                kind: SourceIdentityKind::Symbol,
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                identity: if def.node_kind == "macro_definition" {
+                    "rust:macro".to_owned()
+                } else {
+                    "rust:item".to_owned()
+                },
+            });
+            stack.push(index);
+        }
+        let local_functions: HashSet<(String, bool)> = symbols
+            .iter()
+            .filter(|symbol| matches!(symbol.kind(), SymKind::Fn | SymKind::Macro))
+            .map(|symbol| {
+                (
+                    symbol.name.as_str().to_owned(),
+                    symbol.kind() == SymKind::Macro,
+                )
+            })
+            .collect();
+        let mut assembled: Vec<AssembledRef> = Vec::new();
+        for ((tok, tag), raw) in folded {
+            if tag == 0 && def_name_toks.contains(&tok) {
+                continue;
+            }
+            let Some(kind) = raw.kind else {
+                continue;
+            };
+            let is_builtin = raw.qualifier.is_none() && (self.hooks.builtin)(&raw.name);
+            let is_macro_identity = raw.identity.as_deref() == Some("rust:macro");
+            let is_local = local_functions.contains(&(raw.name.clone(), is_macro_identity));
+            if is_builtin && !is_local {
+                continue;
+            }
+            let scope = self.scope_of(raw.position, &ranges, &symbols);
+            assembled.push(AssembledRef {
+                reference: Ref {
+                    kind,
+                    name: Name::from(raw.name),
+                    qualifier: raw.qualifier.map(Name::from),
+                    scope,
+                    line: raw.line,
+                    byte: raw
+                        .position
+                        .to_string()
+                        .parse()
+                        .unwrap_or(crate::domain::facts::NO_BYTE),
+                    arity: raw.arity,
+                },
+                identity: raw.identity,
+                position: raw.position,
+            });
+        }
+        for record in &self.impls {
+            if let Some(trait_name) = &record.trait_name {
+                assembled.push(AssembledRef {
+                    reference: Ref {
+                        kind: RefKind::Implement,
+                        name: Name::from(trait_name.clone()),
+                        qualifier: Some(Name::from(record.target.clone())),
+                        scope: None,
+                        line: self.line_of_byte(record.start),
+                        byte: record.start,
+                        arity: crate::domain::facts::NO_ARITY,
+                    },
+                    identity: None,
+                    position: record.start,
+                });
+            }
+        }
+        assembled.sort_by(|a, b| {
+            (a.reference.line, &a.reference.name)
+                .cmp(&(b.reference.line, &b.reference.name))
+                .then_with(|| a.reference.kind.cmp(&b.reference.kind))
+                .then_with(|| a.reference.qualifier.cmp(&b.reference.qualifier))
+                .then_with(|| a.reference.scope.cmp(&b.reference.scope))
+                .then_with(|| a.position.cmp(&b.position))
+        });
+        type SeenValue = (String, Option<String>, Option<u32>, Option<String>);
+        let mut seen_values: HashSet<SeenValue> = HashSet::new();
+        let mut refs: Vec<Ref> = Vec::new();
+        for item in assembled {
+            if item.reference.kind == RefKind::Value {
+                let key = (
+                    item.reference.name.as_str().to_owned(),
+                    item.reference
+                        .qualifier
+                        .as_ref()
+                        .map(|q| q.as_str().to_owned()),
+                    item.reference.scope,
+                    item.identity.clone(),
+                );
+                if !seen_values.insert(key) {
+                    continue;
+                }
+            }
+            let index = u32::try_from(refs.len()).unwrap_or(u32::MAX);
+            if let Some(identity) = item.identity {
+                source_identities.push(SourceIdentity {
+                    kind: SourceIdentityKind::Reference,
+                    index,
+                    identity,
+                });
+            }
+            refs.push(item.reference);
+        }
+        source_identities.sort_by_key(|entry| (entry.kind, entry.index));
+        // Imports.
+        let mut imports: Vec<Import> = Vec::new();
+        let expand = match &self.hooks.expand_import {
+            ImportExpansion::Text(expand) => *expand,
+            ImportExpansion::Tree(_) => return None,
+        };
+        for raw in std::mem::take(&mut self.imports) {
+            match (raw.tree, raw.path) {
+                (Some(tree), _) => imports.extend(expand(&tree, raw.line, raw.reexport)),
+                (None, Some(spec)) => imports.push(Import {
+                    spec: Name::from(spec),
+                    alias: raw.alias.map(Name::from),
+                    names: Vec::new(),
+                    line: raw.line,
+                    reexport: raw.reexport,
+                    type_only: false,
+                }),
+                (None, None) => {}
+            }
+        }
+        imports.sort_by(|a, b| {
+            (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
+                b.line,
+                &b.spec,
+                &b.names,
+                &b.alias,
+                b.reexport,
+                b.type_only,
+            ))
+        });
+        // `pub use ...::self` style empty-spec reexports export members.
+        let mut exported_members: Vec<usize> = Vec::new();
+        for import in &imports {
+            if !import.spec.as_str().is_empty() || !import.reexport {
+                continue;
+            }
+            for name in &import.names {
+                for (index, symbol) in symbols.iter().enumerate() {
+                    if symbol.parent.is_none() && &symbol.name == name {
+                        exported_members.push(index);
+                    }
+                }
+            }
+        }
+        for index in exported_members {
+            symbols[index].exported = true;
+            let members: Vec<usize> = symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, symbol)| {
+                    symbol.parent == Some(u32::try_from(index).unwrap_or(u32::MAX))
+                        && !symbol.name.as_str().starts_with('#')
+                        && !symbol.signature.starts_with("private")
+                        && !symbol.signature.starts_with("protected")
+                })
+                .map(|(member, _)| member)
+                .collect();
+            for member in members {
+                symbols[member].exported = true;
+            }
+        }
+        // Bindings.
+        let mut bindings: Vec<Binding> = Vec::new();
+        for raw in std::mem::take(&mut self.bindings) {
+            let (type_name, declared, call, try_result) = if let Some(ctor) = &raw.ctor_type {
+                (ctor.clone(), true, false, false)
+            } else if let Some(typed) = &raw.typed {
+                (self.typed_type_name(typed), true, false, false)
+            } else if let Some(call_text) = &raw.call_text {
+                (call_text.clone(), false, true, raw.call_try)
+            } else if raw.variant {
+                let coded = match &raw.variant_path {
+                    Some(variant_path) => {
+                        let mut text =
+                            format!("{PATTERN_BINDING}{variant_path}#{}", raw.variant_index);
+                        if let Some(scrutinee) = &raw.variant_scrutinee
+                            && !scrutinee.is_empty()
+                            && scrutinee.len() <= 120
+                        {
+                            text.push('~');
+                            text.push_str(scrutinee);
+                        }
+                        text
+                    }
+                    None => PATTERN_BINDING.to_owned(),
+                };
+                (coded, false, false, false)
+            } else if let Some(range) = &raw.range_type {
+                (range.clone(), false, false, false)
+            } else {
+                (String::new(), false, false, false)
+            };
+            let visibility = match &raw.vis {
+                Vis::Generic {
+                    end,
+                    local,
+                    ancestors,
+                } => self.generic_visibility(*end, *local, ancestors),
+                Vis::Pattern {
+                    name_end,
+                    ancestors,
+                } => self.pattern_visibility(*name_end, ancestors),
+                Vis::ForBody { body_start, end } => {
+                    (*body_start < *end).then_some(*body_start..*end)
+                }
+            };
+            let type_name = if call {
+                if try_result {
+                    format!("{type_name}()?")
+                } else {
+                    format!("{type_name}()")
+                }
+            } else {
+                type_name
+            };
+            bindings.push(Binding {
+                scope: self.scope_of(raw.position, &ranges, &symbols),
+                name: Name::from(raw.name),
+                type_name: Name::from(type_name),
+                line: raw.line,
+                visibility,
+                value_byte: raw.position,
+                declared,
+            });
+        }
+        for (position, return_type) in std::mem::take(&mut self.returns) {
+            if let Some(scope) = self.scope_of(position, &ranges, &symbols) {
+                bindings.push(Binding {
+                    scope: Some(scope),
+                    name: Name::default(),
+                    type_name: Name::from(return_type),
+                    line: symbols[scope as usize].line,
+                    visibility: None,
+                    value_byte: crate::domain::facts::NO_BYTE,
+                    declared: true,
+                });
+            }
+        }
+        bindings.sort_by(|a, b| {
+            (
+                a.line,
+                &a.name,
+                &a.type_name,
+                a.scope,
+                a.visibility.as_ref().map(|range| (range.start, range.end)),
+                a.value_byte,
+                a.declared,
+            )
+                .cmp(&(
+                    b.line,
+                    &b.name,
+                    &b.type_name,
+                    b.scope,
+                    b.visibility.as_ref().map(|range| (range.start, range.end)),
+                    b.value_byte,
+                    b.declared,
+                ))
+        });
+        bindings.dedup();
+        // Fields grouped by owning type.
+        let mut raw_fields = std::mem::take(&mut self.fields);
+        raw_fields.sort_by_key(|field| field.position);
+        let mut fields_vec: Vec<Fields> = Vec::new();
+        for field in raw_fields {
+            let mut owner = self.scope_of(field.position, &ranges, &symbols);
+            while let Some(scope) = owner {
+                if symbols[scope as usize].kind().is_type() {
+                    break;
+                }
+                owner = symbols[scope as usize].parent;
+            }
+            let Some(owner) = owner else {
+                continue;
+            };
+            let entry_index = match fields_vec.iter().position(|entry| entry.owner == owner) {
+                Some(index) => index,
+                None => {
+                    fields_vec.push(Fields {
+                        owner,
+                        names: Vec::new(),
+                        types: Vec::new(),
+                    });
+                    fields_vec.len() - 1
+                }
+            };
+            let entry = &mut fields_vec[entry_index];
+            entry.names.push(FieldName::Text(field.name));
+            entry.types.push(field.type_name);
+        }
+        // Variant fields.
+        let mut variant_fields: Vec<VariantField> = Vec::new();
+        for variant in std::mem::take(&mut self.variants) {
+            let mut owner = self.scope_of(variant.position, &ranges, &symbols);
+            while owner.is_some_and(|scope| symbols[scope as usize].kind() != SymKind::Enum) {
+                owner = match owner {
+                    Some(scope) => symbols[scope as usize].parent,
+                    None => None,
+                };
+            }
+            let Some(owner) = owner else {
+                continue;
+            };
+            if symbols[owner as usize].kind() != SymKind::Enum {
+                continue;
+            }
+            variant_fields.push(VariantField {
+                owner,
+                variant: Name::from(variant.variant),
+                type_name: variant.type_name,
+                index: variant.index,
+            });
+        }
+        variant_fields.sort_by_key(|field| (field.owner, field.variant, field.index));
+        // Environment reads deduped by call site.
+        let mut env_by_position: HashMap<u32, RawEnv> = HashMap::new();
+        for env in std::mem::take(&mut self.envs) {
+            env_by_position.entry(env.position).or_insert(env);
+        }
+        let mut envs: Vec<EnvRead> = Vec::new();
+        for env in env_by_position.into_values() {
+            if let Some(scope) = self.scope_of(env.position, &ranges, &symbols) {
+                envs.push(EnvRead {
+                    name: env.name,
+                    scope: Some(scope),
+                    line: env.line,
+                    access: EnvAccess::Read,
+                });
+            }
+        }
+        envs.sort_by_key(|env| (env.line, env.name.clone(), env.scope, env.access));
+        let facts = crate::domain::facts::Facts {
+            doc: self.file_doc(),
+            symbols,
+            imports,
+            refs,
+            bindings,
+            envs,
+            fields: fields_vec,
+            variant_fields,
+            source_identities: (!source_identities.is_empty())
+                .then(|| source_identities.into_boxed_slice()),
+            ..crate::domain::facts::Facts::default()
+        };
+        let spans: Vec<(usize, usize)> = ranges
+            .iter()
+            .map(|&(start, end)| (start as usize, end as usize))
+            .collect();
+        Some(Parsed {
+            facts,
+            spans,
+            identities: Vec::new(),
+            incomplete: false,
+        })
+    }
+}

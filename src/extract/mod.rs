@@ -12,6 +12,7 @@ pub mod engine;
 #[cfg(any(
     feature = "lang-go",
     feature = "lang-python",
+    feature = "lang-rust",
     feature = "lang-typescript"
 ))]
 mod fast;

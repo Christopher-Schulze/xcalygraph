@@ -13,6 +13,10 @@ pub mod lexer;
 // Python skim: oracle-tested, undispatched until the 10x gate decision (TASK 227).
 #[cfg(test)]
 pub mod python;
+#[cfg(feature = "lang-rust")]
+// Rust skim: oracle-tested, undispatched until the 10x gate decision (TASK 227).
+#[cfg(test)]
+pub mod rust;
 #[cfg(feature = "lang-typescript")]
 pub mod typescript;
 
@@ -1290,6 +1294,308 @@ mod tests_python {
         }
         let mb = total as f64 / 1e6;
         eprintln!("python throughput: {mb:.2} MB");
+        eprintln!("fast  : {fast_best:.3}s ({:.1} MB/s)", mb / fast_best);
+        eprintln!("engine: {engine_best:.3}s ({:.1} MB/s)", mb / engine_best);
+        eprintln!("ratio : {:.1}x", engine_best / fast_best);
+    }
+}
+
+#[cfg(all(test, feature = "lang-rust"))]
+#[allow(clippy::expect_used)]
+mod tests_rust {
+    use super::support::first_difference;
+    use crate::domain::filetype::FileType;
+    use crate::extract::engine::{self, Parsed};
+
+    const RS_FIXTURES: &[(&str, &str)] = &[
+        (
+            "x.rs",
+            "use std::collections::HashMap;\nuse std::io::{self, Read};\n\npub const LIMIT: usize = 10;\nstatic mut COUNTER: u32 = 0;\n\npub fn total(items: &[i32], factor: i32) -> i32 {\n    let mut sum = 0;\n    for item in items {\n        sum += item * factor;\n    }\n    let doubled: i32 = compute(sum);\n    if doubled > LIMIT as i32 {\n        return doubled;\n    }\n    helper::clamp(doubled)\n}\n\nfn compute(value: i32) -> i32 {\n    value * 2\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub struct Point<T> {\n    pub x: T,\n    pub y: T,\n    label: String,\n}\n\npub struct Pair(i32, String);\n\npub struct Unit;\n\npub enum Shape {\n    Circle(f64),\n    Rect { w: f64, h: f64 },\n    Unit,\n}\n\npub union IntOrFloat {\n    i: i32,\n    f: f32,\n}\n\npub type Meters = f64;\n\npub trait Drawable: std::fmt::Debug {\n    fn draw(&self) -> String;\n    fn area(&self) -> f64 {\n        0.0\n    }\n}\n\nimpl<T: Clone> Drawable for Point<T> {\n    fn draw(&self) -> String {\n        self.label.clone()\n    }\n}\n\nimpl<T> Point<T> {\n    pub fn new(x: T, y: T) -> Self {\n        Point { x, y, label: String::new() }\n    }\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub fn first<T: Iterator<Item = i32>>(iter: T) -> Option<i32>\nwhere\n    T: Clone,\n{\n    iter.into_iter().next()\n}\n\npub fn convert<V>(value: V) -> Vec<String>\nwhere\n    V: std::fmt::Display + Send,\n{\n    vec![format!(\"{value}\")]\n}\n\nstruct Store<K: Eq + std::hash::Hash, V> {\n    map: std::collections::HashMap<K, V>,\n}\n\nimpl<K: Eq + std::hash::Hash, V> Store<K, V> {\n    pub fn get(&self, key: &K) -> Option<&V> {\n        self.map.get(key)\n    }\n}\n",
+        ),
+        (
+            "x.rs",
+            "macro_rules! make_getter {\n    ($name:ident) => {\n        fn $name() -> i32 {\n            1\n        }\n    };\n}\n\npub fn load() -> String {\n    let path = std::env::var(\"CONFIG_PATH\").unwrap_or_default();\n    let fallback = env!(\"FALLBACK_MODE\");\n    let maybe = option_env!(\"MAYBE_MODE\");\n    assert_eq!(path.len(), fallback.len());\n    println!(\"loaded {path}\");\n    path\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub fn classify(result: Result<Option<i32>, String>, items: &Vec<i32>) -> i32 {\n    let mut total = 0;\n    for &item in items {\n        total += item;\n    }\n    for name in items.iter() {\n        total += name;\n    }\n    match result {\n        Ok(Some(value)) => value,\n        Ok(None) => 0,\n        Err(message) => message.len() as i32,\n    }\n}\n\npub fn unwrap_pair(pair: Option<(i32, i32)>) -> i32 {\n    if let Some((a, b)) = pair {\n        return a + b;\n    }\n    let (first, second) = (1, 2);\n    first + second\n}\n",
+        ),
+        (
+            "x.rs",
+            "//! Module docs.\n// Copyright line.\nuse std::path::Path;\n\n/// Reads a config file.\n/// Second line.\n#[cfg(unix)]\npub fn read_config(path: &Path) -> String {\n    let raw = std::fs::read_to_string(path).unwrap();\n    let text = r#\"raw \"quoted\" text\"#;\n    let bytes = b\"byte string\";\n    let ch = 'x';\n    let esc = '\\n';\n    let uni = 'é';\n    /* nested /* comment */ still comment */\n    format!(\"{raw}{bytes:?}{ch}{esc}{uni}\")\n}\n\n#[cfg(not(unix))]\npub fn read_config(path: &Path) -> String {\n    String::new()\n}\n\n#[test]\nfn reads_default() {\n    assert_eq!(read_config(Path::new(\"x\")), \"y\");\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub use std::collections::{HashMap, BTreeMap as Map};\npub use crate::core::Thing;\nuse super::sibling::helper;\nextern crate alloc;\n\npub fn use_it() {\n    let _ = helper();\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub fn chain(value: i32) -> i32 {\n    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.method(value)\n}\n",
+        ),
+    ];
+
+    /// Sources the skim must refuse (Ok(false)): constructs outside its grammar subset.
+    const RS_QUIRKS: &[&str] = &[];
+
+    fn engine_parsed_rs(path: &str, source: &[u8]) -> Parsed {
+        let (pack, language, query) =
+            super::super::lang::lookup_for_source(FileType::Rust, path, Some(source))
+                .expect("Rust pack");
+        engine::extract_with_post_parse(&language, query, &pack.hooks, path, source, false, None)
+    }
+
+    /// Ok(true) identical, Ok(false) bail, Err(first difference).
+    fn check_rs(path: &str, source: &[u8]) -> Result<bool, String> {
+        let Some((pack, _, _)) =
+            super::super::lang::lookup_for_source(FileType::Rust, path, Some(source))
+        else {
+            return Ok(false);
+        };
+        let Some(fast) = super::rust::extract(path, source, false, false, &pack.hooks) else {
+            return Ok(false);
+        };
+        let engine = engine_parsed_rs(path, source);
+        match first_difference(&fast, &engine) {
+            None => Ok(true),
+            Some(diff) => Err(format!("{path}: {diff}")),
+        }
+    }
+
+    #[test]
+    fn differential_oracle_rust_fixtures() {
+        let mut failures = Vec::new();
+        for (index, (path, source)) in RS_FIXTURES.iter().enumerate() {
+            let result = check_rs(path, source.as_bytes());
+            if result != Ok(true) {
+                failures.push(format!("fixture {index} ({path}): {result:?}"));
+            }
+        }
+        for source in RS_QUIRKS {
+            let result = check_rs("x.rs", source.as_bytes());
+            if result != Ok(false) {
+                failures.push(format!("quirk {source:?}: {result:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    const RS_FIXTURES_MORE: &[(&str, &str)] = &[
+        (
+            "x.rs",
+            "pub async fn fetch(url: &str) -> Result<String, std::io::Error> {\n    let client = reqwest::Client::new();\n    client.get(url).await?.text().await\n}\n\npub unsafe fn raw_ptr(p: *const u8) -> *mut u8 {\n    p as *mut u8\n}\n\npub extern \"C\" fn callback(code: i32) -> i32 {\n    code\n}\n\npub fn apply<F: FnMut(i32) -> i32>(mut f: F, v: i32) -> i32 {\n    let inc = |x: i32| x + 1;\n    f(inc(v))\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub mod inner {\n    pub fn deep() -> i32 {\n        3\n    }\n\n    pub mod deeper {\n        pub fn deepest() -> i32 {\n            super::deep()\n        }\n    }\n}\n\n#[path = \"legacy.rs\"]\nmod legacy;\n\npub fn call_deep() -> i32 {\n    inner::deep() + inner::deeper::deepest()\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub struct Wrap<T>(T);\n\nimpl<T: Clone, U> Wrap<T> {\n    pub fn value(&self) -> T {\n        self.0.clone()\n    }\n\n    pub fn other(&self) -> Option<T> {\n        Some(self.0.clone())\n    }\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub fn r#type(data: Box<dyn Iterator<Item = u8> + Send>) -> impl Iterator<Item = u8> {\n    data\n}\n\npub struct Factory;\n\nimpl Factory {\n    pub fn make() -> Self {\n        Factory\n    }\n\n    pub fn name(&self) -> &'static str {\n        \"factory\"\n    }\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub trait Repository {\n    type Key: Clone;\n    const NAME: &'static str;\n    fn find(&self, key: Self::Key) -> Option<Self>;\n}\n\npub struct MemoryRepo {\n    pub keys: Vec<String>,\n}\n\nimpl Repository for MemoryRepo {\n    type Key = String;\n    const NAME: &'static str = \"memory\";\n\n    fn find(&self, key: Self::Key) -> Option<Self> {\n        None\n    }\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub fn side_effects() {\n    #[allow(unused_variables)]\n    let ready = compute_ready();\n    ready;\n}\n\nfn compute_ready() -> bool {\n    true\n}\n",
+        ),
+        (
+            "x.rs",
+            "#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        assert!(super::compute_ready());\n    }\n}\n\npub(super) fn hidden() {}\n\npub(crate) struct Internal {\n    pub(super) field: i32,\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub fn qualified<T>(value: T) -> T\nwhere\n    <T as std::fmt::Display>::Err: Clone,\n{\n    value\n}\n\npub fn typed_lets(items: Vec<String>) -> Vec<String> {\n    let owned: Vec<String> = items.clone();\n    let slice: &[String] = &owned;\n    let first = slice[0].clone();\n    let made = String::from(first);\n    let tried = make_thing().unwrap();\n    let chained = make_thing()?;\n    let plain = fallback;\n    owned\n}\n\nfn make_thing() -> Result<String, String> {\n    Ok(String::new())\n}\n",
+        ),
+    ];
+
+    #[test]
+    fn differential_oracle_rust_fixtures_more() {
+        let mut failures = Vec::new();
+        for (index, (path, source)) in RS_FIXTURES_MORE.iter().enumerate() {
+            let result = check_rs(path, source.as_bytes());
+            if result != Ok(true) {
+                failures.push(format!("fixture {index} ({path}): {result:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn corpus_rs_files() -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if entry.file_name() != ".git" && entry.file_name() != "target" {
+                        walk(&path, out);
+                    }
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        if let Ok(home) = std::env::var("HOME") {
+            let registry = std::path::Path::new(&home).join(".cargo/registry/src");
+            if let Ok(entries) = std::fs::read_dir(&registry) {
+                for entry in entries.flatten() {
+                    let base = entry.path();
+                    let Ok(crates) = std::fs::read_dir(&base) else {
+                        continue;
+                    };
+                    for entry in crates.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if ["memchr-", "smallvec-", "itoa-", "globset-"]
+                            .iter()
+                            .any(|prefix| name.starts_with(prefix))
+                        {
+                            walk(&entry.path(), &mut files);
+                        }
+                    }
+                }
+            }
+        }
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    #[test]
+    #[ignore = "corpus differential oracle"]
+    fn differential_oracle_rust_corpus() {
+        let files = corpus_rs_files();
+        assert!(!files.is_empty(), "Rust corpus is missing");
+        let (mut identical, mut bailed, mut differing) = (0usize, 0usize, 0usize);
+        let mut reports = Vec::new();
+        for path in &files {
+            let Ok(source) = std::fs::read(path) else {
+                continue;
+            };
+            let name = path.to_string_lossy().into_owned();
+            match check_rs(&name, &source) {
+                Ok(true) => identical += 1,
+                Ok(false) => bailed += 1,
+                Err(diff) => {
+                    differing += 1;
+                    if reports.len() < 20 {
+                        reports.push(diff);
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "rust corpus: {identical} identical, {bailed} bailed, {differing} differing of {} files",
+            files.len()
+        );
+        assert_eq!(differing, 0, "{}", reports.join("\n"));
+    }
+
+    #[test]
+    #[ignore = "mutation differential oracle"]
+    fn differential_oracle_rust_mutations() {
+        let mut failures = Vec::new();
+        let all: Vec<(&str, &str)> = RS_FIXTURES
+            .iter()
+            .chain(RS_FIXTURES_MORE.iter())
+            .copied()
+            .collect();
+        for (index, (path, source)) in all.iter().enumerate() {
+            let bytes = source.as_bytes();
+            let mut variants: Vec<Vec<u8>> = Vec::new();
+            for keep in [1usize, 3, 7, 16, 40] {
+                variants.push(bytes[..bytes.len() * keep / 100].to_vec());
+            }
+            for pos in (0..bytes.len()).step_by(23) {
+                let mut mutated = bytes.to_vec();
+                mutated[pos] = b'!';
+                variants.push(mutated);
+                let mut mutated = bytes.to_vec();
+                mutated[pos] = b'\n';
+                variants.push(mutated);
+            }
+            for variant in &variants {
+                if let Err(diff) = check_rs(path, variant) {
+                    failures.push(format!("fixture {index}: {diff}"));
+                    if failures.len() >= 20 {
+                        break;
+                    }
+                }
+            }
+            if failures.len() >= 20 {
+                break;
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Paired single-thread extraction throughput on the Rust corpora (accepted files only).
+    #[test]
+    #[ignore = "throughput measurement"]
+    fn rust_throughput_paired() {
+        let files = corpus_rs_files();
+        let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut total = 0usize;
+        let (pack, _, _) =
+            super::super::lang::lookup_for_source(FileType::Rust, "x.rs", None).expect("Rust pack");
+        for path in &files {
+            if let Ok(source) = std::fs::read(path) {
+                let name = path.to_string_lossy().into_owned();
+                if super::rust::extract(&name, &source, false, false, &pack.hooks).is_some() {
+                    total += source.len();
+                    sources.push((name, source));
+                }
+            }
+        }
+        eprintln!(
+            "rust throughput: {} accepted of {} files",
+            sources.len(),
+            files.len()
+        );
+        let run = |fast: bool| -> f64 {
+            let start = std::time::Instant::now();
+            for (path, source) in &sources {
+                if fast {
+                    std::hint::black_box(super::rust::extract(
+                        path,
+                        source,
+                        false,
+                        false,
+                        &pack.hooks,
+                    ));
+                } else {
+                    std::hint::black_box(engine_parsed_rs(path, source));
+                }
+            }
+            start.elapsed().as_secs_f64()
+        };
+        let mut fast_best = f64::MAX;
+        let mut engine_best = f64::MAX;
+        for _ in 0..3 {
+            fast_best = fast_best.min(run(true));
+            engine_best = engine_best.min(run(false));
+        }
+        let mb = total as f64 / 1e6;
+        eprintln!("rust throughput: {mb:.2} MB");
         eprintln!("fast  : {fast_best:.3}s ({:.1} MB/s)", mb / fast_best);
         eprintln!("engine: {engine_best:.3}s ({:.1} MB/s)", mb / engine_best);
         eprintln!("ratio : {:.1}x", engine_best / fast_best);
