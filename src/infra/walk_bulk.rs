@@ -1119,7 +1119,7 @@ mod tests {
             }
         };
         let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
-        let home = Some(PathBuf::from("/home/tester"));
+        let home = Some(PathBuf::from("/home2/tester"));
         assert_eq!(
             config_candidates_from(
                 lookup(&[
@@ -1131,7 +1131,7 @@ mod tests {
             ),
             paths(&[
                 "/cfg/global",
-                "/home/tester/.gitconfig",
+                "/home2/tester/.gitconfig",
                 "/xdg/git/config",
                 "/cfg/system",
                 "/xdg/git/ignore",
@@ -1149,10 +1149,10 @@ mod tests {
                 home.clone(),
             ),
             paths(&[
-                "/home/tester/.gitconfig",
-                "/home/tester/.config/git/config",
+                "/home2/tester/.gitconfig",
+                "/home2/tester/.config/git/config",
                 "/etc/gitconfig",
-                "/home/tester/.config/git/ignore",
+                "/home2/tester/.config/git/ignore",
             ])
         );
         // Without a home directory only env-derived paths remain.
@@ -1179,13 +1179,13 @@ mod tests {
 
     #[test]
     fn home_relative_paths_store_without_the_home_prefix() {
-        let home = Path::new("/home/tester");
+        let home = Path::new("/home2/tester");
         assert_eq!(
-            home_form(Path::new("/home/tester/.gitconfig"), Some(home)),
+            home_form(Path::new("/home2/tester/.gitconfig"), Some(home)),
             (".gitconfig".to_owned(), true)
         );
         assert_eq!(
-            home_form(Path::new("/home/tester/.config/git/ignore"), Some(home)),
+            home_form(Path::new("/home2/tester/.config/git/ignore"), Some(home)),
             (".config/git/ignore".to_owned(), true)
         );
         assert_eq!(
@@ -1193,12 +1193,12 @@ mod tests {
             ("/etc/gitconfig".to_owned(), false)
         );
         assert_eq!(
-            home_form(Path::new("/home/tester"), Some(home)),
-            ("/home/tester".to_owned(), false)
+            home_form(Path::new("/home2/tester"), Some(home)),
+            ("/home2/tester".to_owned(), false)
         );
         assert_eq!(
-            home_form(Path::new("/home/tester/.gitconfig"), None),
-            ("/home/tester/.gitconfig".to_owned(), false)
+            home_form(Path::new("/home2/tester/.gitconfig"), None),
+            ("/home2/tester/.gitconfig".to_owned(), false)
         );
     }
 
