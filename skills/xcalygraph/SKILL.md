@@ -1,6 +1,6 @@
 ---
 name: xcalygraph
-description: Code graph CLI, no setup. Before reading source run `xcalygraph find WORDS` (where is X; a clear top hit includes its source and neighbours), `show NAME` (callers, callees, tests), `impact NAME`, `map`. Use rg or direct reads for exact text, known files, logs and non-code content.
+description: Code graph CLI, no setup. Before source reads run `xcalygraph find WORDS` (where is X; top hit includes source and neighbours), `show NAME` (callers, callees, tests), `impact NAME`, `map`. Use rg or reads for exact text, known files, logs, non-code.
 ---
 
 # xcalygraph
@@ -10,7 +10,7 @@ Indexes the current repository on first use (seconds, nothing to set up) and ref
 ## Pick the command
 
 - Behavior described in words ("where is X handled"): `xcalygraph find WORDS`. A clear top hit comes with its source lines and neighbours: answer from it without another call. Otherwise `~` lines show how the leading hits connect (`>line` is the relation's site).
-- Where/how questions: name the symbol that performs the behavior (the entry point), not its constructor, helper or callee; if you drilled into a helper, step back to the symbol whose own signature matches the question.
+- Where/how: name the symbol that performs the behavior, not its constructor, helper or callee.
 - A name you already know: `xcalygraph show NAME` (signature, members, callers, callees, tests); no prefixes or quotes around NAME.
 - New codebase: `map` first.
 - Who breaks if this changes: `impact NAME` or `impact --diff`; route between two symbols: `path FROM TO`; review/cleanup: `audit`.
@@ -30,8 +30,8 @@ Useful flags: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,method`, `--ex
 ## Reading the output
 
 - `<line> <signature>` lines group under file paths (`<line> <name>` after the first two hits); `:N` = same file as the line above; `?` = inferred, not proven. A printed `path:line` works as NAME. Indented below the top hit: `<line> <code>` from its body, `+N lines` left out, `<` caller, `>` callee, `t` test, `r` command to run it.
-- Card: `m` member, `f` fields, `^` supertype, `v` implementation, `t` test, `t2` one caller, `e` env read, `w` env write, `!` notice. `~ NAME` (`evidence` in JSON) bundles setting roles. `t3` cites two callers and suite setup. `-role` means none selected under the filters.
-- `impact`: `t` test reaching the change, `r` command to run it, `c` file without an edge that changed with it (`shared/commits`); `moved?`, `sig?`, `uncertain?` mark inferred diff facts.
+- Card: `m` member, `f` fields, `^` supertype, `v` implementation, `t` test, `t2` one caller, `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
+- `impact`: `t` test reaching the change, `r` its test command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.
 - `+N more` means truncated: narrow with `-p`/`-k` or raise `-b`.
 
 Exit codes: 0 answer, 2 usage error, 3 ambiguous NAME, 4 no match. If the shared index location fails, xcalygraph uses `.xcalygraph/` in the repository: keep it out of commits.
