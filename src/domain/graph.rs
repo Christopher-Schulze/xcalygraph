@@ -229,6 +229,9 @@ pub struct Graph {
     /// These sites are not symbols. A matching document reference is inferred evidence.
     pub sites: Vec<(NodeId, u32, Name, SiteKind)>,
     pub symbols: Vec<GraphSymbol>,
+    /// Stable symbol IDs parallel to `symbols` (see [`stable_ids`]); filled by the
+    /// resolver assembly, empty on graphs built without it.
+    pub stable_ids: Vec<u64>,
     pub edges: Vec<Edge>,
     pub modules: Vec<Module>,
     pub module_edges: Vec<ModuleEdge>,
@@ -246,8 +249,226 @@ pub struct Graph {
     pub ambiguous_names: Vec<Name>,
 }
 
+/// Bits of the path hash in a stable symbol ID.
+pub const STABLE_PATH_BITS: u32 = 40;
+/// Bits of the symbol hash in a stable symbol ID.
+pub const STABLE_SYMBOL_BITS: u32 = 24;
+
+/// Stable symbol IDs parallel to `symbols`: the top 40 bits hash the file path, the
+/// low 24 bits hash (qualified name, kind, occurrence among equals in the file).
+/// Assignment depends only on the symbol set, so a fresh build and an incremental
+/// update with the same content produce the same IDs in any symbol order (TASK 228).
+/// Collisions within one path-hash group resolve by deterministic probing in
+/// canonical (qualified name, kind, occurrence, signature) order. Line-immune
+/// incoming edges are an encoding property: the graph stores forward edges only,
+/// and segment storage derives incoming records without lines.
+pub fn stable_ids(files: &[GraphFile], symbols: &[GraphSymbol]) -> Vec<u64> {
+    use xxhash_rust::xxh3::xxh3_64;
+    let path_mask: u64 = (1u64 << STABLE_PATH_BITS) - 1;
+    let symbol_mask: u64 = (1u64 << STABLE_SYMBOL_BITS) - 1;
+    let path_hashes: Vec<u64> = files
+        .iter()
+        .map(|file| xxh3_64(file.path.as_bytes()) & path_mask)
+        .collect();
+    let mut order: Vec<usize> = (0..symbols.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (x, y) = (&symbols[a], &symbols[b]);
+        let (qx, qy): (&str, &str) = (&x.qualified, &y.qualified);
+        let (sx, sy): (&str, &str) = (&x.signature, &y.signature);
+        x.file
+            .cmp(&y.file)
+            .then_with(|| qx.cmp(qy))
+            .then_with(|| x.kind.cmp(&y.kind))
+            .then_with(|| sx.cmp(sy))
+            .then_with(|| x.line.cmp(&y.line))
+            .then_with(|| a.cmp(&b))
+    });
+    let mut ids = vec![0u64; symbols.len()];
+    let mut group: Option<(u32, &str, SymKind)> = None;
+    let mut occurrence: u32 = 0;
+    let mut used_by_path: std::collections::HashMap<u64, std::collections::HashSet<u64>> =
+        std::collections::HashMap::new();
+    for &index in &order {
+        let symbol = &symbols[index];
+        let key = (symbol.file, &*symbol.qualified, symbol.kind);
+        if group == Some(key) {
+            occurrence += 1;
+        } else {
+            group = Some(key);
+            occurrence = 0;
+        }
+        let mut input = Vec::with_capacity(symbol.qualified.len() + 6);
+        input.extend_from_slice(symbol.qualified.as_bytes());
+        input.push(0xFF);
+        input.push(symbol.kind as u8);
+        input.extend_from_slice(&occurrence.to_le_bytes());
+        let hash24 = xxh3_64(&input) & symbol_mask;
+        let path_hash = path_hashes[symbol.file as usize];
+        let used = used_by_path.entry(path_hash).or_default();
+        let value = probe_value(hash24, used, symbol_mask);
+        ids[index] = (path_hash << STABLE_SYMBOL_BITS) | value;
+    }
+    ids
+}
+
+fn probe_value(hash24: u64, used: &mut std::collections::HashSet<u64>, mask: u64) -> u64 {
+    let mut value = hash24 & mask;
+    while !used.insert(value) {
+        value = (value + 1) & mask;
+    }
+    value
+}
+
 impl Graph {
     pub fn node_count(&self) -> usize {
         self.symbols.len() + self.files.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::facts::Coverage;
+    use crate::domain::role::Role;
+
+    fn test_file(path: &str) -> GraphFile {
+        GraphFile {
+            path: path.to_owned(),
+            kib: 1,
+            role: Role::Src,
+            file_type: None,
+            module: 0,
+            lines: 10,
+            first_symbol: 0,
+            symbol_count: 0,
+            ambiguous: 0,
+            entry: false,
+            coverage: Coverage::Complete,
+            doc: String::new(),
+            keys: String::new(),
+            terms: String::new(),
+        }
+    }
+
+    fn test_symbol(
+        file: u32,
+        qualified: &str,
+        kind: SymKind,
+        signature: &str,
+        line: u32,
+    ) -> GraphSymbol {
+        GraphSymbol {
+            file,
+            kind,
+            name: Name::new(qualified.rsplit('.').next().unwrap_or(qualified)),
+            qualified: Name::new(qualified),
+            parent: NONE,
+            line,
+            end_line: line,
+            signature: Name::new(signature),
+            doc: String::new(),
+            terms: String::new(),
+            exported: true,
+            flags: 0,
+            rank: 0.0,
+        }
+    }
+
+    #[test]
+    fn ids_are_order_independent_and_line_immune() {
+        let files = vec![test_file("src/a.rs"), test_file("src/b.rs")];
+        let symbols = vec![
+            test_symbol(0, "a::alpha", SymKind::Fn, "fn alpha()", 3),
+            test_symbol(0, "a::beta", SymKind::Fn, "fn beta(x: u32)", 9),
+            test_symbol(1, "b::gamma", SymKind::Struct, "struct Gamma", 1),
+        ];
+        let ids = stable_ids(&files, &symbols);
+        let mut shuffled = symbols.clone();
+        shuffled.reverse();
+        let shuffled_ids = stable_ids(&files, &shuffled);
+        let by_signature = |syms: &[GraphSymbol], ids: &[u64]| {
+            syms.iter()
+                .zip(ids)
+                .map(|(s, id)| (s.signature.to_owned(), *id))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        assert_eq!(
+            by_signature(&symbols, &ids),
+            by_signature(&shuffled, &shuffled_ids)
+        );
+        let shifted: Vec<GraphSymbol> = symbols
+            .iter()
+            .map(|s| GraphSymbol {
+                line: s.line + 100,
+                ..s.clone()
+            })
+            .collect();
+        assert_eq!(ids, stable_ids(&files, &shifted));
+    }
+
+    #[test]
+    fn equal_names_get_distinct_ids_and_rename_changes_id() {
+        let files = vec![test_file("src/a.rs")];
+        let symbols = vec![
+            test_symbol(
+                0,
+                "a::insert",
+                SymKind::Method,
+                "fn insert(&mut self, x: u32)",
+                3,
+            ),
+            test_symbol(
+                0,
+                "a::insert",
+                SymKind::Method,
+                "fn insert(&mut self, x: &str)",
+                8,
+            ),
+            test_symbol(
+                0,
+                "a::insert",
+                SymKind::Method,
+                "fn insert(&mut self, x: u32)",
+                3,
+            ),
+        ];
+        let ids = stable_ids(&files, &symbols);
+        let unique: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), 3);
+        let renamed = vec![
+            test_symbol(
+                0,
+                "a::insert",
+                SymKind::Method,
+                "fn insert(&mut self, x: u32)",
+                3,
+            ),
+            test_symbol(
+                0,
+                "a::push",
+                SymKind::Method,
+                "fn insert(&mut self, x: &str)",
+                8,
+            ),
+            test_symbol(
+                0,
+                "a::insert",
+                SymKind::Method,
+                "fn insert(&mut self, x: u32)",
+                3,
+            ),
+        ];
+        let renamed_ids = stable_ids(&files, &renamed);
+        assert_ne!(ids[1], renamed_ids[1]);
+    }
+
+    #[test]
+    fn probing_resolves_forced_collisions() {
+        let mut used = std::collections::HashSet::new();
+        assert_eq!(probe_value(5, &mut used, 0xFF), 5);
+        assert_eq!(probe_value(5, &mut used, 0xFF), 6);
+        assert_eq!(probe_value(6, &mut used, 0xFF), 7);
+        assert_eq!(probe_value(0xFF, &mut used, 0xFF), 0xFF);
+        assert_eq!(probe_value(0xFF, &mut used, 0xFF), 0);
     }
 }
