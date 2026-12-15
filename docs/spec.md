@@ -129,7 +129,7 @@ Syntax: `xcalygraph <command> [args] [flags]`.
 
 ## 4. Pipeline
 
-walk -> stat diff -> read, hash and extract changed files from one buffer (parallel) -> write changed fact shards -> resolve all facts (parallel per file) -> derive graph, ranks, modules, search index -> write derived data if changed -> answer.
+walk -> stat diff -> read, hash and extract changed files from one buffer (parallel) -> write changed fact shards -> resolve changed files and their tier-2 closure, or all facts when a tier-3 trigger fires (parallel per file) -> derive graph, ranks, modules, search index -> write derived data if changed -> answer.
 
 Freshness:
 
@@ -137,6 +137,7 @@ Freshness:
 2. Otherwise the XXH3-128 content hash decides for files whose content may be read; an equal hash updates only the stat record. Sensitive and oversized files remain path-only.
 3. New, changed and deleted files form the change set; an empty change set answers from the existing index without writes.
 4. A format or extraction version mismatch triggers a full rebuild.
+5. Resolution tiers for a refresh against a valid previous image: tier 1 (every changed surface unchanged) resolves only the changed files; tier 2 (a surface changed) also resolves every file mentioning a changed name plus the module mates and importers of the seeded files; clean outcomes are reconstructed from the previous image. Tier 3, a whole-root resolve on the same mapped data, fires on: a pending rebuild; any added or deleted file; a changed file that can carry manifest facts (by file kind, parseable or not); a role or file-type change; a re-export-bearing changed file under tier 2; a module reassignment against the image; or any verification failure while planning or reconstructing. No dirty-share threshold: at a full seed tier 2 resolves what tier 3 resolves.
 
 - Locking: writers hold an exclusive advisory lock on an unshared regular `<index>/lock` file, waiting at most 30 s before exit 1; symlinks and hard-linked lock files are rejected; readers never lock and map the files current at open time.
 - Parallelism: walk, hashing, extraction and per-file resolution run on a work-stealing pool sized to the available cores; one parser and one reusable arena per worker, reset per file.

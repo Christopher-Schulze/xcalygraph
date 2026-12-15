@@ -356,6 +356,15 @@ fn write_derived(
 /// files mentioning changed names. Clean outcomes are reconstructed from the
 /// image and are exact because files outside the (expanded) dirty set have no
 /// resolution input that changed.
+///
+/// Tier 3 (no plan, whole-root resolve on the same mapped data) fires when any of
+/// these holds: a rebuild is pending; files were added or deleted; a changed file
+/// can carry manifest facts (by file kind, parseable or not); a file's role or
+/// file type changed; a tier-2 dirty file carries re-exports; the fresh module
+/// assignment differs from the image; or any image section the plan reads fails
+/// verification. There is no dirty-share threshold: at a full seed the tier-2
+/// path resolves everything the full path resolves and skips only the clean
+/// reconstruction, so a threshold would save nothing measurable.
 struct Tier1 {
     derived: derived::Derived,
     dirty: BTreeSet<u32>,

@@ -37,3 +37,5 @@ Considered and deliberately not in `docs/spec.md`. Each entry names the evidence
 | Attention excerpt in `find`: excerpt lines chosen by their edges to other shown hits instead of the first lines | a proof-chain or behavior miss traced to the excerpt lines |
 | Typo-tolerant search | evaluation misses caused by misspelled terms |
 | Media durations of WebM, Matroska, MP3 and Ogg | agent questions that need these durations (format is reported) |
+| Refresh semantic delta persisted for `impact --diff` (surface and edge diff of the last refresh, answering without git) | measured demand on non-git roots, where `impact --diff` errors today, or the git path above 500 ms on the reference corpus; measured 235 ms including refresh for a one-file change on this repository 2026-12-15 (load about 3), and the tier machinery records no delta today |
+| Persisted resolver tables read instead of rebuilt per refresh (sorted name/module columns in the image) | resolve-index above 25 % of one-file refresh wall at quiet load on the reference corpus; measured 14-15 ms of about 100 ms under load 2026-12-15; revisit with TASK 232 per-segment search |
