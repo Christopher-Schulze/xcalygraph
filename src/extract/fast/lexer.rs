@@ -205,6 +205,7 @@ impl<'a> Iterator for Lexer<'a> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

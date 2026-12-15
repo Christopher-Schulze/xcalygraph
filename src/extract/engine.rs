@@ -4204,7 +4204,7 @@ fn signature_identity_with_exclusion(
 /// A signature over `max` characters keeps its parameter list whole: each parameter shrinks to
 /// its label and name (`for _`, `columns = …`), so the parameter count and the defaults survive
 /// clipping. Shorter signatures stay as written.
-fn compact_parameters(signature: &str, name: &str, max: usize) -> String {
+pub(in crate::extract) fn compact_parameters(signature: &str, name: &str, max: usize) -> String {
     if signature.chars().count() <= max {
         return signature.to_owned();
     }
@@ -4321,7 +4321,7 @@ fn top_level_byte(text: &str, wanted: u8) -> Option<usize> {
 }
 
 /// Removes the spaces and trailing commas that line breaks leave inside brackets.
-fn tidy_brackets(text: &str) -> String {
+pub(in crate::extract) fn tidy_brackets(text: &str) -> String {
     let mut out = text.to_owned();
     for (from, to) in [
         ("( ", "("),

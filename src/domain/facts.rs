@@ -1016,6 +1016,9 @@ pub fn clip(text: &str, max: usize) -> String {
 /// [`normalize_space`] then [`clip`], with one string unless the text is too long.
 pub fn clip_space(text: &str, max: usize) -> String {
     let normalized = normalize_space(text);
+    if normalized.len() <= max && normalized.is_ascii() {
+        return normalized;
+    }
     if normalized.chars().count() <= max {
         return normalized;
     }
@@ -1024,6 +1027,30 @@ pub fn clip_space(text: &str, max: usize) -> String {
 
 /// Collapses whitespace runs to one space and trims.
 pub fn normalize_space(text: &str) -> String {
+    // Fast path: already-normalized ASCII text (no leading, trailing, or
+    // repeated whitespace and no other ASCII whitespace) is returned as is.
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut prev_space = true;
+        let mut normalized = true;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte == b' ' {
+                if prev_space || index + 1 == bytes.len() {
+                    normalized = false;
+                    break;
+                }
+                prev_space = true;
+            } else if byte.is_ascii_whitespace() {
+                normalized = false;
+                break;
+            } else {
+                prev_space = false;
+            }
+        }
+        if normalized {
+            return text.to_owned();
+        }
+    }
     let mut out = String::with_capacity(text.len());
     for word in text.split_whitespace() {
         if !out.is_empty() {

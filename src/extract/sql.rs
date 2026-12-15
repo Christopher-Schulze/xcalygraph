@@ -164,7 +164,20 @@ pub fn embedded_queries(text: &str, root: Option<Node<'_>>, facts: &mut Facts) {
     if !may_quote_a_statement(text.as_bytes()) {
         return;
     }
-    for (offset, full) in string_literals(text, root) {
+    embedded_from_literals(text, &string_literals(text, root), facts);
+}
+
+/// The per-literal half of [`embedded_queries`], over caller-supplied `(content offset,
+/// inner text)` literals in document order. The fast skim passes its lexer string tokens.
+pub(in crate::extract) fn embedded_from_literals(
+    text: &str,
+    literals: &[(usize, &str)],
+    facts: &mut Facts,
+) {
+    if !may_quote_a_statement(text.as_bytes()) {
+        return;
+    }
+    for &(offset, full) in literals {
         // Leading `-- name: X :many` lines (sqlc and similar generators) precede the statement.
         let skipped: usize = full
             .split_inclusive('\n')

@@ -158,7 +158,7 @@ fn patterns(mut text: &str) -> Option<Vec<Vec<u8>>> {
     }
 }
 
-fn literal(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn literal(text: &str) -> Option<Vec<u8>> {
     if let Some(raw) = text
         .strip_prefix('`')
         .and_then(|text| text.strip_suffix('`'))
