@@ -31,6 +31,16 @@ pub(super) trait OutputFact {
     fn json_line(&self) -> String;
 }
 
+/// Opaque [`Writer`] state restored by [`Writer::restore`].
+pub struct Snapshot {
+    out_len: usize,
+    limit: usize,
+    cut: usize,
+    full: bool,
+    current_file: Option<String>,
+    last_location: Option<String>,
+}
+
 pub struct Writer {
     json: bool,
     capacity: usize,
@@ -68,6 +78,29 @@ impl Writer {
 
     pub fn is_full(&self) -> bool {
         self.full
+    }
+
+    /// Writer state before an item, for rolling back a partially written
+    /// one (a hit whose file line fits but whose own line does not).
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            out_len: self.out.len(),
+            limit: self.limit,
+            cut: self.cut,
+            full: self.full,
+            current_file: self.current_file.clone(),
+            last_location: self.last_location.clone(),
+        }
+    }
+
+    /// Restores a [`Writer::snapshot`], discarding everything written since.
+    pub fn restore(&mut self, snapshot: Snapshot) {
+        self.out.truncate(snapshot.out_len);
+        self.limit = snapshot.limit;
+        self.cut = snapshot.cut;
+        self.full = snapshot.full;
+        self.current_file = snapshot.current_file;
+        self.last_location = snapshot.last_location;
     }
 
     /// Counts an item that was not written because the budget is exhausted.

@@ -116,6 +116,7 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
     candidates.sort_unstable();
     candidates.dedup();
     candidates.retain(|&node| filter.node(index, node));
+    crate::infra::alloc_stats::stage("find-candidates");
     let raw = query.trim().to_lowercase().replace([' ', '_', '-'], "");
     let ascii_query = raw.is_ascii();
     let qualified_query =
@@ -190,6 +191,7 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
             }
         }
     }
+    crate::infra::alloc_stats::stage("find-score");
     let mut hits: Vec<Hit> = candidates
         .into_iter()
         .zip(scores)
@@ -272,6 +274,7 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
         let is_file = hit.node >= symbol_count;
         shown_files.insert(file) || !is_file
     });
+    crate::infra::alloc_stats::stage("find-finalize");
     hits
 }
 
@@ -298,33 +301,33 @@ fn posting(list: &[PostingRecord], node: u32) -> Option<&PostingRecord> {
 /// Renders the best hits that fit the budget in score order; adjacent hits of one file share
 /// its path line, so a weak sibling never pushes a stronger hit of another file down.
 pub fn render(index: &Index, hits: &[Hit], json: bool, budget: usize) -> String {
-    let write = |writer: &mut Writer, count: usize, detailed: usize| {
-        for (position, hit) in hits[..count].iter().enumerate() {
-            index.write_hit(
-                writer,
-                hit.node,
-                json.then_some(hit.score),
-                position < detailed,
-            );
-        }
-    };
-    let fits = |count: usize| {
-        let mut writer = Writer::new(json, budget);
-        write(&mut writer, count, detailed_hits(json));
-        !writer.is_full()
-    };
-    let (mut low, mut high) = (0, hits.len());
-    while low < high {
-        let middle = (low + high).div_ceil(2);
-        if fits(middle) {
-            low = middle
-        } else {
-            high = middle - 1
+    // Single pass (TASK 232): the former binary search re-rendered every
+    // probe prefix from scratch, which dominated common-word queries. The
+    // count stops where the search stopped: before the first hit that
+    // overflows the budget, rolled back when it wrote half a hit. A first
+    // hit that alone overflows keeps its partial write, as the search's
+    // at-least-one rule did.
+    let detailed = detailed_hits(json);
+    let mut writer = Writer::new(json, budget);
+    let mut count = hits.len();
+    for (position, hit) in hits.iter().enumerate() {
+        let snapshot = writer.snapshot();
+        index.write_hit(
+            &mut writer,
+            hit.node,
+            json.then_some(hit.score),
+            position < detailed,
+        );
+        if writer.is_full() {
+            if position == 0 {
+                count = 1;
+            } else {
+                writer.restore(snapshot);
+                count = position;
+            }
+            break;
         }
     }
-    let count = low.max(usize::from(!hits.is_empty()));
-    let mut writer = Writer::new(json, budget);
-    write(&mut writer, count, detailed_hits(json));
     writer.skip(hits.len() - count);
     writer.finish()
 }
@@ -346,36 +349,33 @@ fn render_connected(
 ) -> String {
     let leading: Vec<u32> = hits.iter().take(CHAIN_HITS).map(|hit| hit.node).collect();
     let chains = path::chains(index, filter, &leading, MAX_CHAINS);
-    let write = |writer: &mut Writer, count: usize, detailed: usize| {
-        for (start, links) in &chains {
-            path::write_chain(index, writer, *start, links);
-        }
-        for (position, hit) in hits[..count].iter().enumerate() {
+    crate::infra::alloc_stats::stage("answer-chains");
+    // Single pass after the chains, like [`render`]: stop before the first
+    // hit that overflows (no at-least-one rule here, as before).
+    let detailed = detailed_hits(json);
+    let mut writer = Writer::new(json, budget);
+    for (start, links) in &chains {
+        path::write_chain(index, &mut writer, *start, links);
+    }
+    let mut count = 0;
+    if !writer.is_full() {
+        count = hits.len();
+        for (position, hit) in hits.iter().enumerate() {
+            let snapshot = writer.snapshot();
             index.write_hit(
-                writer,
+                &mut writer,
                 hit.node,
                 json.then_some(hit.score),
                 position < detailed,
             );
-        }
-    };
-    let fits = |count: usize| {
-        let mut writer = Writer::new(json, budget);
-        write(&mut writer, count, detailed_hits(json));
-        !writer.is_full()
-    };
-    let (mut low, mut high) = (0, hits.len());
-    while low < high {
-        let middle = (low + high).div_ceil(2);
-        if fits(middle) {
-            low = middle
-        } else {
-            high = middle - 1
+            if writer.is_full() {
+                writer.restore(snapshot);
+                count = position;
+                break;
+            }
         }
     }
-    let mut writer = Writer::new(json, budget);
-    write(&mut writer, low, detailed_hits(json));
-    writer.skip(hits.len() - low);
+    writer.skip(hits.len() - count);
     writer.finish()
 }
 
@@ -399,6 +399,7 @@ pub fn render_answer(
         return probe.finish();
     }
     let mut reply = probe.finish();
+    crate::infra::alloc_stats::stage("answer-probe");
     let body = render_answer_body(
         index,
         filter,
@@ -432,51 +433,51 @@ fn render_answer_body(
         return render_connected(index, filter, hits, json, budget);
     }
     let lines = excerpt(index, root, first.node, query);
-    let write = |writer: &mut Writer, count: usize, detailed: usize| {
-        for (position, hit) in hits[..count].iter().enumerate() {
-            index.write_hit(
-                writer,
-                hit.node,
-                json.then_some(hit.score),
-                position < detailed,
-            );
-            if position == 0 {
-                for (line, text) in &lines {
-                    let shown = match line {
-                        Some(line) => format!("    {line} {text}"),
-                        None => format!("    {text}"),
-                    };
-                    writer.line(
-                        &shown,
-                        &[
-                            ("t", Value::Str("source")),
-                            ("line", Value::Int(u64::from(line.unwrap_or(0)))),
-                            ("text", Value::Str(text)),
-                        ],
-                    );
-                }
-                show::neighbours(index, filter, writer, hit.node, NEIGHBOURS);
-                show::verification(index, filter, writer, hit.node, TESTS, CARD_INDENT);
+    // Single pass (TASK 232), like [`render`]: the former binary search
+    // re-rendered every probe prefix, neighbours and verification included.
+    // The first hit (with its excerpt block) is always kept, as the
+    // search's low bound of one did; later hits roll back on overflow.
+    let detailed = detailed_hits(json);
+    let mut writer = Writer::new(json, budget);
+    let mut count = hits.len();
+    for (position, hit) in hits.iter().enumerate() {
+        let snapshot = writer.snapshot();
+        index.write_hit(
+            &mut writer,
+            hit.node,
+            json.then_some(hit.score),
+            position < detailed,
+        );
+        if position == 0 {
+            for (line, text) in &lines {
+                let shown = match line {
+                    Some(line) => format!("    {line} {text}"),
+                    None => format!("    {text}"),
+                };
+                writer.line(
+                    &shown,
+                    &[
+                        ("t", Value::Str("source")),
+                        ("line", Value::Int(u64::from(line.unwrap_or(0)))),
+                        ("text", Value::Str(text)),
+                    ],
+                );
             }
+            show::neighbours(index, filter, &mut writer, hit.node, NEIGHBOURS);
+            show::verification(index, filter, &mut writer, hit.node, TESTS, CARD_INDENT);
         }
-    };
-    let fits = |count: usize| {
-        let mut writer = Writer::new(json, budget);
-        write(&mut writer, count, detailed_hits(json));
-        !writer.is_full()
-    };
-    let (mut low, mut high) = (1, hits.len());
-    while low < high {
-        let middle = (low + high).div_ceil(2);
-        if fits(middle) {
-            low = middle
-        } else {
-            high = middle - 1
+        if writer.is_full() {
+            if position == 0 {
+                count = 1;
+            } else {
+                writer.restore(snapshot);
+                count = position;
+            }
+            break;
         }
     }
-    let mut writer = Writer::new(json, budget);
-    write(&mut writer, low, detailed_hits(json));
-    writer.skip(hits.len() - low);
+    crate::infra::alloc_stats::stage("answer-body-search");
+    writer.skip(hits.len() - count);
     writer.finish()
 }
 
