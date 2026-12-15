@@ -8,11 +8,13 @@ use std::ops::Range;
 use std::path::Path;
 
 use memmap2::Mmap;
-use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+use xxhash_rust::xxh3::xxh3_64;
 
 pub const MAGIC: [u8; 8] = *b"XCALYGR\x00";
 /// Bumped on every incompatible change of any index file layout.
-pub const FORMAT_VERSION: u32 = 30;
+pub const FORMAT_VERSION: u32 = 31;
+/// Block size of the per-section checksum table (the last directory entry).
+const BLOCK: usize = 64 * 1024;
 const HEADER_LEN: usize = 64;
 const ALIGN: usize = 64;
 
@@ -45,31 +47,65 @@ impl fmt::Display for OpenError {
 }
 
 /// Serializes sections into one container image.
-pub fn build(kind: Kind, sections: &[&[u8]]) -> Vec<u8> {
-    let table_len = align(sections.len() * 16);
-    let mut offset = HEADER_LEN + table_len;
-    let mut table = Vec::with_capacity(table_len);
+/// Per-section block checksums: for each section a `u32` block count followed by
+/// one `xxh3` per [`BLOCK`] chunk (the last chunk may be short).
+fn block_table(sections: &[&[u8]]) -> Vec<u8> {
+    let mut table = Vec::new();
     for section in sections {
-        table.extend_from_slice(&(offset as u64).to_le_bytes());
-        table.extend_from_slice(&(section.len() as u64).to_le_bytes());
-        offset = align(offset + section.len());
+        let count = section.len().div_ceil(BLOCK);
+        table.extend_from_slice(&(count as u32).to_le_bytes());
+        for chunk in section.chunks(BLOCK) {
+            table.extend_from_slice(&xxh3_64(chunk).to_le_bytes());
+        }
     }
-    table.resize(table_len, 0);
-    let mut image = Vec::with_capacity(offset);
+    table
+}
+
+/// Directory (padded to alignment) and block table for `sections`, with the
+/// directory entry ranges in order, the block table last.
+fn layout(sections: &[&[u8]]) -> (Vec<u8>, Vec<u8>, Vec<(u64, u64)>) {
+    let entries = sections.len() + 1;
+    let table_len = align(entries * 16);
+    let mut offset = (HEADER_LEN + table_len) as u64;
+    let mut ranges = Vec::with_capacity(entries);
+    for section in sections {
+        ranges.push((offset, section.len() as u64));
+        offset = align(offset as usize + section.len()) as u64;
+    }
+    let blocks = block_table(sections);
+    ranges.push((offset, blocks.len() as u64));
+    let mut directory = vec![0u8; table_len];
+    for (index, &(start, len)) in ranges.iter().enumerate() {
+        directory[index * 16..index * 16 + 8].copy_from_slice(&start.to_le_bytes());
+        directory[index * 16 + 8..index * 16 + 16].copy_from_slice(&len.to_le_bytes());
+    }
+    (directory, blocks, ranges)
+}
+
+pub fn build(kind: Kind, sections: &[&[u8]]) -> Vec<u8> {
+    let (directory, blocks, ranges) = layout(sections);
+    let total = align(
+        ranges
+            .last()
+            .map_or(0, |&(start, len)| (start + len) as usize),
+    );
+    let mut image = Vec::with_capacity(total);
     image.resize(HEADER_LEN, 0);
-    image.extend_from_slice(&table);
+    image.extend_from_slice(&directory);
     for section in sections {
         image.extend_from_slice(section);
         image.resize(align(image.len()), 0);
     }
-    let checksum = xxh3_64(&image[HEADER_LEN..]);
+    image.extend_from_slice(&blocks);
+    image.resize(total, 0);
     let payload_len = (image.len() - HEADER_LEN) as u64;
     image[0..8].copy_from_slice(&MAGIC);
     image[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
     image[12..16].copy_from_slice(&(kind as u32).to_le_bytes());
     image[16..20].copy_from_slice(&(sections.len() as u32).to_le_bytes());
     image[24..32].copy_from_slice(&payload_len.to_le_bytes());
-    image[32..40].copy_from_slice(&checksum.to_le_bytes());
+    image[32..40].copy_from_slice(&xxh3_64(&blocks).to_le_bytes());
+    image[40..48].copy_from_slice(&xxh3_64(&directory).to_le_bytes());
     image
 }
 
@@ -87,36 +123,35 @@ pub fn write(path: &Path, image: &[u8]) -> io::Result<u64> {
 /// Streams a large image: the same bytes as [`build`] plus [`write`] without a second copy of the
 /// sections in memory. An existing byte-identical image is left untouched.
 pub fn write_sections(path: &Path, kind: Kind, sections: &[&[u8]]) -> io::Result<u64> {
-    let table_len = align(sections.len() * 16);
-    let mut offset = HEADER_LEN + table_len;
-    let mut table = Vec::with_capacity(table_len);
-    for section in sections {
-        table.extend_from_slice(&(offset as u64).to_le_bytes());
-        table.extend_from_slice(&(section.len() as u64).to_le_bytes());
-        offset = align(offset + section.len());
-    }
-    table.resize(table_len, 0);
+    let (directory, blocks, ranges) = layout(sections);
     let padding = [0u8; ALIGN];
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(sections.len() * 2 + 1);
-    parts.push(&table);
-    let mut end = HEADER_LEN + table_len;
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(sections.len() * 2 + 3);
+    parts.push(&directory);
+    let mut end = HEADER_LEN + directory.len();
     for section in sections {
         parts.push(section);
         end += section.len();
         parts.push(&padding[..align(end) - end]);
         end = align(end);
     }
-    let mut checksum = Xxh3::new();
-    for part in &parts {
-        checksum.update(part);
-    }
+    parts.push(&blocks);
+    end += blocks.len();
+    parts.push(&padding[..align(end) - end]);
+    end = align(end);
+    debug_assert_eq!(
+        ranges
+            .last()
+            .map_or(0, |&(start, len)| align((start + len) as usize)),
+        end
+    );
     let mut header = [0u8; HEADER_LEN];
     header[0..8].copy_from_slice(&MAGIC);
     header[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
     header[12..16].copy_from_slice(&(kind as u32).to_le_bytes());
     header[16..20].copy_from_slice(&(sections.len() as u32).to_le_bytes());
     header[24..32].copy_from_slice(&((end - HEADER_LEN) as u64).to_le_bytes());
-    header[32..40].copy_from_slice(&checksum.digest().to_le_bytes());
+    header[32..40].copy_from_slice(&xxh3_64(&blocks).to_le_bytes());
+    header[40..48].copy_from_slice(&xxh3_64(&directory).to_le_bytes());
     parts.insert(0, &header);
     if same_parts(path, &parts, end as u64) {
         return Ok(0);
@@ -273,25 +308,32 @@ fn patch_clone(existing: &Container, temp: &Path, sections: &[&[u8]]) -> io::Res
             written += 16;
         }
     }
-    file.set_len(align(end) as u64)?;
-    let mut checksum = Xxh3::new();
-    file.seek(SeekFrom::Start(HEADER_LEN as u64))?;
-    let mut buffer = [0u8; 64 * 1024];
-    let mut remaining = align(end) - HEADER_LEN;
-    while remaining > 0 {
-        let take = remaining.min(buffer.len());
-        let read = file.read(&mut buffer[..take])?;
-        if read == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "clone"));
-        }
-        checksum.update(&buffer[..read]);
-        remaining -= read;
+    let blocks = block_table(sections);
+    let table_offset = align(end);
+    if table_offset > end {
+        file.write_all_at(&padding[..table_offset - end], end as u64)?;
+        written += (table_offset - end) as u64;
     }
-    let mut header = [0u8; 16];
-    header[..8].copy_from_slice(&((align(end) - HEADER_LEN) as u64).to_le_bytes());
-    header[8..].copy_from_slice(&checksum.digest().to_le_bytes());
-    file.write_all_at(&header, 24)?;
+    file.write_all_at(&blocks, table_offset as u64)?;
+    written += blocks.len() as u64;
+    let count = sections.len();
+    let mut entry = [0u8; 16];
+    entry[..8].copy_from_slice(&(table_offset as u64).to_le_bytes());
+    entry[8..].copy_from_slice(&(blocks.len() as u64).to_le_bytes());
+    file.write_all_at(&entry, (HEADER_LEN + count * 16) as u64)?;
     written += 16;
+    let new_len = align(table_offset + blocks.len());
+    file.set_len(new_len as u64)?;
+    let directory_len = align((count + 1) * 16);
+    let mut directory = vec![0u8; directory_len];
+    file.seek(SeekFrom::Start(HEADER_LEN as u64))?;
+    file.read_exact(&mut directory)?;
+    let mut header = [0u8; 24];
+    header[0..8].copy_from_slice(&((new_len - HEADER_LEN) as u64).to_le_bytes());
+    header[8..16].copy_from_slice(&xxh3_64(&blocks).to_le_bytes());
+    header[16..24].copy_from_slice(&xxh3_64(&directory).to_le_bytes());
+    file.write_all_at(&header, 24)?;
+    written += 24;
     Ok(written)
 }
 
@@ -361,6 +403,10 @@ pub struct Container {
     map: Mmap,
     sections: Vec<Range<usize>>,
     kind: Kind,
+    /// First flat block-checksum index of each section (empty for legacy versions).
+    block_starts: Vec<usize>,
+    checksums: Vec<u64>,
+    verified: std::sync::Mutex<Vec<u64>>,
 }
 
 impl Container {
@@ -380,11 +426,15 @@ impl Container {
         // SAFETY: index files are never modified in place; writers replace them by rename, so the
         // mapped inode stays immutable for the lifetime of this mapping.
         let map = unsafe { Mmap::map(&file) }.map_err(OpenError::Io)?;
-        let sections = validate(&map, kind, version)?;
+        let (sections, block_starts, checksums) = validate(&map, kind, version)?;
+        let words = checksums.len().div_ceil(64);
         Ok(Self {
             map,
             sections,
             kind,
+            block_starts,
+            checksums,
+            verified: std::sync::Mutex::new(vec![0; words]),
         })
     }
 
@@ -407,9 +457,53 @@ impl Container {
             .and_then(|range| self.map.get(range.clone()))
             .unwrap_or_default()
     }
+
+    /// Verifies the blocks overlapping `range` of section `index` against the block
+    /// table, once per block per process. Legacy containers without a table and
+    /// out-of-range requests over empty sections pass trivially.
+    pub fn verify_range(&self, index: usize, range: Range<usize>) -> bool {
+        if self.block_starts.is_empty() || range.is_empty() {
+            return true;
+        }
+        let (Some(range_of), Some(&start)) =
+            (self.sections.get(index), self.block_starts.get(index))
+        else {
+            return true;
+        };
+        let section = self.section(index);
+        let first = range.start / BLOCK;
+        let last = (range.end.saturating_sub(1)) / BLOCK;
+        let blocks = (range_of.end - range_of.start).div_ceil(BLOCK);
+        let mut words = match self.verified.lock() {
+            Ok(words) => words,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for block in first..=last.min(blocks.saturating_sub(1)) {
+            let global = start + block;
+            let (word, bit) = (global / 64, 1u64 << (global % 64));
+            if words.get(word).is_some_and(|value| value & bit != 0) {
+                continue;
+            }
+            let chunk_start = block * BLOCK;
+            let chunk_end = (chunk_start + BLOCK).min(section.len());
+            let Some(chunk) = section.get(chunk_start..chunk_end) else {
+                return false;
+            };
+            if xxh3_64(chunk) != self.checksums[global] {
+                return false;
+            }
+            if let Some(slot) = words.get_mut(word) {
+                *slot |= bit;
+            }
+        }
+        true
+    }
 }
 
-fn validate(bytes: &[u8], kind: Kind, version: u32) -> Result<Vec<Range<usize>>, OpenError> {
+/// `(section ranges, per-section first block index, flat block checksums)`.
+type Validated = (Vec<Range<usize>>, Vec<usize>, Vec<u64>);
+
+fn validate(bytes: &[u8], kind: Kind, version: u32) -> Result<Validated, OpenError> {
     let read_u32 =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     let read_u64 = |at: usize| {
@@ -433,28 +527,84 @@ fn validate(bytes: &[u8], kind: Kind, version: u32) -> Result<Vec<Range<usize>>,
     if read_u64(24) != (bytes.len() - HEADER_LEN) as u64 {
         return Err(OpenError::Invalid("length"));
     }
-    if read_u64(32) != xxh3_64(&bytes[HEADER_LEN..]) {
-        return Err(OpenError::Invalid("checksum"));
+    if version != FORMAT_VERSION {
+        if read_u64(32) != xxh3_64(&bytes[HEADER_LEN..]) {
+            return Err(OpenError::Invalid("checksum"));
+        }
+        if HEADER_LEN + count * 16 > bytes.len() {
+            return Err(OpenError::Invalid("section table"));
+        }
+        let sections = (0..count)
+            .map(|index| {
+                let entry = HEADER_LEN + index * 16;
+                let start =
+                    usize::try_from(read_u64(entry)).map_err(|_| OpenError::Invalid("offset"))?;
+                let len = usize::try_from(read_u64(entry + 8))
+                    .map_err(|_| OpenError::Invalid("length"))?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or(OpenError::Invalid("section bounds"))?;
+                if end > bytes.len() || start % ALIGN != 0 {
+                    return Err(OpenError::Invalid("section bounds"));
+                }
+                Ok(start..end)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok((sections, Vec::new(), Vec::new()));
     }
-    if HEADER_LEN + count * 16 > bytes.len() {
+    let entries = count + 1;
+    let directory_len = align(entries * 16);
+    if HEADER_LEN + directory_len > bytes.len() {
         return Err(OpenError::Invalid("section table"));
     }
-    (0..count)
-        .map(|index| {
-            let entry = HEADER_LEN + index * 16;
-            let start =
-                usize::try_from(read_u64(entry)).map_err(|_| OpenError::Invalid("offset"))?;
-            let len =
-                usize::try_from(read_u64(entry + 8)).map_err(|_| OpenError::Invalid("length"))?;
-            let end = start
-                .checked_add(len)
-                .ok_or(OpenError::Invalid("section bounds"))?;
-            if end > bytes.len() || start % ALIGN != 0 {
-                return Err(OpenError::Invalid("section bounds"));
-            }
-            Ok(start..end)
-        })
-        .collect()
+    if read_u64(40) != xxh3_64(&bytes[HEADER_LEN..HEADER_LEN + directory_len]) {
+        return Err(OpenError::Invalid("directory checksum"));
+    }
+    let mut ranges = Vec::with_capacity(entries);
+    for index in 0..entries {
+        let entry = HEADER_LEN + index * 16;
+        let start = usize::try_from(read_u64(entry)).map_err(|_| OpenError::Invalid("offset"))?;
+        let len = usize::try_from(read_u64(entry + 8)).map_err(|_| OpenError::Invalid("length"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or(OpenError::Invalid("section bounds"))?;
+        if end > bytes.len() || start % ALIGN != 0 {
+            return Err(OpenError::Invalid("section bounds"));
+        }
+        ranges.push(start..end);
+    }
+    let table = &bytes[ranges[count].clone()];
+    if read_u64(32) != xxh3_64(table) {
+        return Err(OpenError::Invalid("checksum"));
+    }
+    let (mut starts, mut checksums) = (Vec::with_capacity(count), Vec::new());
+    let mut position = 0usize;
+    for range in &ranges[..count] {
+        let expected = (range.end - range.start).div_ceil(BLOCK);
+        let Some(raw_count) = table.get(position..position + 4) else {
+            return Err(OpenError::Invalid("block table"));
+        };
+        position += 4;
+        if u32::from_le_bytes([raw_count[0], raw_count[1], raw_count[2], raw_count[3]]) as usize
+            != expected
+        {
+            return Err(OpenError::Invalid("block table"));
+        }
+        starts.push(checksums.len());
+        for _ in 0..expected {
+            let Some(raw) = table.get(position..position + 8) else {
+                return Err(OpenError::Invalid("block table"));
+            };
+            let mut buffer = [0u8; 8];
+            buffer.copy_from_slice(raw);
+            checksums.push(u64::from_le_bytes(buffer));
+            position += 8;
+        }
+    }
+    if position != table.len() {
+        return Err(OpenError::Invalid("block table"));
+    }
+    Ok((ranges[..count].to_vec(), starts, checksums))
 }
 
 const fn align(value: usize) -> usize {
@@ -556,6 +706,20 @@ mod tests {
         let last = flipped.len() - 60;
         flipped[last] ^= 1;
         assert!(invalid(&flipped, Kind::Image)?);
+        // A flipped payload byte opens (header and directory are intact) but
+        // fails block verification on touch.
+        let mut payload_flipped = image.clone();
+        let entry = HEADER_LEN;
+        let section_start = u64::from_le_bytes(
+            payload_flipped[entry..entry + 8]
+                .try_into()
+                .unwrap_or_default(),
+        ) as usize;
+        payload_flipped[section_start] ^= 1;
+        fs::write(&path, &payload_flipped)?;
+        let opened = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
+        assert!(!opened.verify_range(0, 0..7));
+        assert!(opened.verify_range(0, 0..0));
         assert!(invalid(&image[..image.len() - 1], Kind::Image)?);
         assert!(invalid(&image[..10], Kind::Image)?);
         assert!(invalid(&image, Kind::Facts)?);
@@ -571,8 +735,24 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("container-old-format")?;
         let path = dir.path().join("meta");
-        let mut image = build(Kind::Meta, &[b"payload"]);
+        // Hand-built legacy image: no block table, whole-payload checksum.
+        let mut image = vec![0u8; HEADER_LEN];
+        image[0..8].copy_from_slice(&MAGIC);
         image[8..12].copy_from_slice(&9_u32.to_le_bytes());
+        image[12..16].copy_from_slice(&(Kind::Meta as u32).to_le_bytes());
+        image[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        let start = (HEADER_LEN + align(16)) as u64;
+        let mut directory = Vec::new();
+        directory.extend_from_slice(&start.to_le_bytes());
+        directory.extend_from_slice(&7u64.to_le_bytes());
+        directory.resize(align(16), 0);
+        image.extend_from_slice(&directory);
+        image.extend_from_slice(b"payload");
+        image.resize(align(image.len()), 0);
+        let payload_len = (image.len() - HEADER_LEN) as u64;
+        image[24..32].copy_from_slice(&payload_len.to_le_bytes());
+        let checksum = xxh3_64(&image[HEADER_LEN..]);
+        image[32..40].copy_from_slice(&checksum.to_le_bytes());
         fs::write(&path, image)?;
 
         assert!(matches!(

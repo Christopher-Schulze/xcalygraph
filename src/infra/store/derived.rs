@@ -1093,6 +1093,7 @@ impl Derived {
                 || (derived.forward_offsets().len() == derived.node_count() + 1
                     && derived.reverse_offsets().len() == derived.node_count() + 1))
             && derived.lengths().len() == derived.node_count()
+            && derived.verify_open_sections()
             && derived.valid_interface_groups();
         valid.then_some(derived)
     }
@@ -1175,12 +1176,67 @@ impl Derived {
         self.ranges.partition_point(|range| key(range) <= node)
     }
 
+    /// Block-verifies the sections every query reads at open: the global tables
+    /// (not the string blob or postings, verified on use) and the segment symbol
+    /// sections. Segment adjacency verifies on access.
+    fn verify_open_sections(&self) -> bool {
+        use section::SEG_SYMBOLS as SYMBOLS_BY_SEGMENT;
+        const GLOBALS: [usize; 15] = [
+            section::STRING_OFFSETS,
+            section::FILES,
+            section::MODULES,
+            section::MODULE_EDGES,
+            section::EXTERNALS,
+            section::ENVS,
+            section::SITES,
+            section::FIELDS,
+            section::TOKENS,
+            section::LENGTHS,
+            section::AVERAGES,
+            section::MEMBERS,
+            section::STALE,
+            section::AMBIGUOUS,
+            section::INTERFACE_GROUPS,
+        ];
+        if !GLOBALS.iter().all(|&index| {
+            self.container
+                .verify_range(index, 0..self.container.section(index).len())
+        }) {
+            return false;
+        }
+        if self.is_image() {
+            (0..STABLE_SEGMENTS).all(|segment| {
+                let index = section::segment_section(segment, SYMBOLS_BY_SEGMENT);
+                self.container
+                    .verify_range(index, 0..self.container.section(index).len())
+            })
+        } else {
+            self.container.verify_range(
+                section::SYMBOLS,
+                0..self.container.section(section::SYMBOLS).len(),
+            )
+        }
+    }
+
     pub fn string(&self, id: u32) -> &str {
+        let entry = id as usize * 4;
+        if !self
+            .container
+            .verify_range(section::STRING_OFFSETS, entry..entry + 8)
+        {
+            return "";
+        }
         let offsets = self.slice::<u32>(section::STRING_OFFSETS);
         let (Some(&start), Some(&end)) = (offsets.get(id as usize), offsets.get(id as usize + 1))
         else {
             return "";
         };
+        if !self
+            .container
+            .verify_range(section::STRINGS, start as usize..end as usize)
+        {
+            return "";
+        }
         let blob = self.container.section(section::STRINGS);
         blob.get(start as usize..end as usize)
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
@@ -1244,6 +1300,35 @@ impl Derived {
         self.slice(section::REVERSE)
     }
 
+    /// Segment adjacency slice with block verification of the offset pair and the
+    /// records it addresses; empty when verification fails.
+    fn verified_segment_slice<'a>(
+        &self,
+        records_section: usize,
+        records: &'a [EdgeRecord],
+        offsets_section: usize,
+        offsets: &[u32],
+        local: usize,
+    ) -> &'a [EdgeRecord] {
+        if !self
+            .container
+            .verify_range(offsets_section, local * 4..local * 4 + 8)
+        {
+            return &[];
+        }
+        let (Some(&start), Some(&end)) = (offsets.get(local), offsets.get(local + 1)) else {
+            return &[];
+        };
+        let record_bytes = std::mem::size_of::<EdgeRecord>();
+        if !self.container.verify_range(
+            records_section,
+            start as usize * record_bytes..end as usize * record_bytes,
+        ) {
+            return &[];
+        }
+        segment_slice(records, offsets, local)
+    }
+
     /// Outgoing edges of a node (`node` field = target).
     pub fn outgoing(&self, node: u32) -> &[EdgeRecord] {
         if self.is_image() {
@@ -1275,7 +1360,13 @@ impl Derived {
             ) else {
                 return &[];
             };
-            return segment_slice(records, offsets, local);
+            return self.verified_segment_slice(
+                section::segment_section(segment, records_kind),
+                records,
+                section::segment_section(segment, offsets_kind),
+                offsets,
+                local,
+            );
         }
         self.adjacent(node, self.forward_records(), self.forward_offsets())
     }
@@ -1304,7 +1395,13 @@ impl Derived {
             ) else {
                 return &[];
             };
-            return segment_slice(records, offsets, local);
+            return self.verified_segment_slice(
+                section::segment_section(segment, section::SEG_INCOMING),
+                records,
+                section::segment_section(segment, section::SEG_INCOMING_OFFSETS),
+                offsets,
+                local,
+            );
         }
         self.adjacent(node, self.reverse_records(), self.reverse_offsets())
     }
@@ -1505,6 +1602,18 @@ impl Derived {
             return Vec::new();
         };
         let record = tokens[found];
+        // Two varints per posting, at most five bytes each: verify the blocks the
+        // decoded range can overlap before the bytes are scored.
+        let section_len = self.container.section(section::POSTINGS).len();
+        let end = (record.start as usize)
+            .saturating_add(record.count as usize * 10)
+            .min(section_len);
+        if !self
+            .container
+            .verify_range(section::POSTINGS, record.start as usize..end)
+        {
+            return Vec::new();
+        }
         let bytes = self
             .container
             .section(section::POSTINGS)

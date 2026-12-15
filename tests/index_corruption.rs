@@ -114,7 +114,10 @@ fn assert_success(output: &Output) {
 /// Section contents in table order. Extents and free space may differ after
 /// clone-patched publication; the section bytes are the contract.
 fn canonical_derived(path: &Path) -> io::Result<Vec<u8>> {
-    let image = fs::read(path)?;
+    canonical_image(&fs::read(path)?)
+}
+
+fn canonical_image(image: &[u8]) -> io::Result<Vec<u8>> {
     let count = u32::from_le_bytes(image[16..20].try_into().unwrap_or_default()) as usize;
     let mut canonical = Vec::with_capacity(image.len());
     for index in 0..count {
@@ -188,8 +191,15 @@ fn corrupt(path: &Path, kind: &str) -> io::Result<()> {
         "length-overflow" => image[24..32].fill(0xff),
         "checksum" => image[32] ^= 1,
         "payload" => {
-            let last = image.len() - 1;
-            image[last] ^= 1;
+            // Last byte of the TOKENS section (directory entry 13), which open
+            // verifies whole: detection must not depend on the flipped position.
+            let entry = 64 + 13 * 16;
+            let offset =
+                u64::from_le_bytes(image[entry..entry + 8].try_into().unwrap_or_default()) as usize;
+            let length =
+                u64::from_le_bytes(image[entry + 8..entry + 16].try_into().unwrap_or_default())
+                    as usize;
+            image[offset + length - 1] ^= 1;
         }
         "truncated" => {
             image.pop();
@@ -252,7 +262,7 @@ fn writable_query_and_index_recover_every_corrupt_derived_image() -> TestResult 
             assert_success(&actual);
             assert_eq!(actual.stdout, expected.stdout, "{recovery} {kind}");
             assert!(
-                fs::read(&path)? == fresh,
+                canonical_derived(&path)? == canonical_image(&fresh)?,
                 "recovered image differs from fresh build: {recovery} {kind}"
             );
         }

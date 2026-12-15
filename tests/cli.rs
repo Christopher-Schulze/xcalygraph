@@ -573,6 +573,47 @@ fn clean_preserves_symlinked_shards_and_their_target() -> TestResult {
     Ok(())
 }
 
+/// Rebuilds a current-format container image in the legacy layout (no block
+/// table, whole-payload checksum) at `version`.
+fn to_legacy_container(content: &[u8], version: u32) -> Vec<u8> {
+    let count = u32::from_le_bytes(content[16..20].try_into().unwrap_or_default()) as usize;
+    let mut sections = Vec::with_capacity(count);
+    for index in 0..count {
+        let entry = 64 + index * 16;
+        let offset =
+            u64::from_le_bytes(content[entry..entry + 8].try_into().unwrap_or_default()) as usize;
+        let length = u64::from_le_bytes(
+            content[entry + 8..entry + 16]
+                .try_into()
+                .unwrap_or_default(),
+        ) as usize;
+        sections.push(content[offset..offset + length].to_vec());
+    }
+    let mut image = vec![0u8; 64];
+    image[0..8].copy_from_slice(&content[0..8]);
+    image[8..12].copy_from_slice(&version.to_le_bytes());
+    image[12..16].copy_from_slice(&content[12..16]);
+    image[16..20].copy_from_slice(&content[16..20]);
+    let mut directory = Vec::new();
+    let mut offset = 64 + sections.len().div_ceil(4) * 64;
+    for section in &sections {
+        directory.extend_from_slice(&(offset as u64).to_le_bytes());
+        directory.extend_from_slice(&(section.len() as u64).to_le_bytes());
+        offset += section.len().div_ceil(64) * 64;
+    }
+    directory.resize(directory.len().div_ceil(64) * 64, 0);
+    image.extend_from_slice(&directory);
+    for section in &sections {
+        image.extend_from_slice(section);
+        image.resize(image.len().div_ceil(64) * 64, 0);
+    }
+    let payload_len = (image.len() - 64) as u64;
+    image[24..32].copy_from_slice(&payload_len.to_le_bytes());
+    let checksum = xxhash_rust::xxh3::xxh3_64(&image[64..]);
+    image[32..40].copy_from_slice(&checksum.to_le_bytes());
+    image
+}
+
 fn verified_previous_format_cleanup() -> TestResult {
     for legacy_format in [8_u32] {
         let dir = TempDir::new(&format!("clean-previous-format-{legacy_format}"))?;
@@ -582,10 +623,9 @@ fn verified_previous_format_cleanup() -> TestResult {
         assert!(run_in(&root, &base, &["index"])?.status.success());
         let store = index_for(&base, "repo")?;
         let mut converted = 0;
-        for (path, mut content, _) in index_snapshot(&store)? {
+        for (path, content, _) in index_snapshot(&store)? {
             if content.starts_with(b"XCALYGR\0") {
-                content[8..12].copy_from_slice(&legacy_format.to_le_bytes());
-                fs::write(path, content)?;
+                fs::write(path, to_legacy_container(&content, legacy_format))?;
                 converted += 1;
             }
         }
@@ -622,10 +662,9 @@ fn unsupported_previous_format_is_not_listed_or_cleaned() -> TestResult {
     assert!(run_in(&root, &base, &["index"])?.status.success());
     let store = index_for(&base, "repo")?;
     let mut converted = 0;
-    for (path, mut content, _) in index_snapshot(&store)? {
+    for (path, content, _) in index_snapshot(&store)? {
         if content.starts_with(b"XCALYGR\0") {
-            content[8..12].copy_from_slice(&7_u32.to_le_bytes());
-            fs::write(path, content)?;
+            fs::write(path, to_legacy_container(&content, 7))?;
             converted += 1;
         }
     }
