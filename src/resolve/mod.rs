@@ -41,7 +41,7 @@ use crate::domain::role::Role;
 use modules::ModuleMap;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 172;
+pub const RESOLVE_VERSION: u32 = 173;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2437,10 +2437,41 @@ impl<'a> Index<'a> {
     /// A literal relative path: relative to the referring file, then to the root.
     /// Contract `implements` edges (inferred): code functions and methods whose normalized name
     /// equals an OpenAPI `operationId`, a Protobuf rpc or a GraphQL root field (`Query`,
-    /// `Mutation`, `Subscription`; also `resolve<Field>`). Several matches narrow to handlers whose
-    /// owner names the service; otherwise no edge.
+    /// `Mutation`, `Subscription`). A Protobuf rpc additionally requires the handler's owning
+    /// type to be named after the service; a GraphQL `resolve<Field>` handler additionally
+    /// requires resolver evidence (an owner or a resolver-named file). Ambiguous or
+    /// unevidenced matches produce no edge.
     fn contract_edges(&self) -> Vec<Edge> {
         let normalize = |name: &str| name.to_ascii_lowercase().replace(['_', '-'], "");
+        // Identifier words for owner/service affinity: `UserServiceHandler` is
+        // [user, service, handler], `NotUserService` is [not, user, service].
+        let words = |name: &str| -> Vec<String> {
+            let chars: Vec<char> = name.chars().collect();
+            let mut words = Vec::new();
+            let mut current = String::new();
+            for (index, &ch) in chars.iter().enumerate() {
+                if !ch.is_alphanumeric() {
+                    if !current.is_empty() {
+                        words.push(std::mem::take(&mut current));
+                    }
+                    continue;
+                }
+                let previous = index.checked_sub(1).and_then(|i| chars.get(i)).copied();
+                let next = chars.get(index + 1).copied();
+                let boundary = ch.is_uppercase()
+                    && (previous.is_some_and(|p| p.is_lowercase() || p.is_numeric())
+                        || (previous.is_some_and(|p| p.is_uppercase())
+                            && next.is_some_and(|n| n.is_lowercase())));
+                if boundary && !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+                current.push(ch);
+            }
+            if !current.is_empty() {
+                words.push(current);
+            }
+            words.iter().map(|word| word.to_ascii_lowercase()).collect()
+        };
         let contract_file = |file: u32| {
             matches!(
                 self.file_type(file),
@@ -2448,6 +2479,7 @@ impl<'a> Index<'a> {
             )
         };
         let mut handlers: HashMap<String, Vec<u32>> = HashMap::default();
+        let mut resolvers: HashMap<String, Vec<u32>> = HashMap::default();
         for (id, symbol) in self.symbols.iter().enumerate() {
             let code = self
                 .file_type(symbol.file)
@@ -2460,12 +2492,25 @@ impl<'a> Index<'a> {
                     .source_identity_of_symbol(id as u32)
                     .is_some_and(|identity| identity.starts_with("js-expression:"))
             {
-                let key = normalize(&symbol.name);
-                let key = key
+                handlers
+                    .entry(normalize(&symbol.name))
+                    .or_default()
+                    .push(id as u32);
+                let field = symbol
+                    .name
                     .strip_prefix("resolve")
-                    .filter(|rest| !rest.is_empty())
-                    .map_or(key.clone(), str::to_owned);
-                handlers.entry(key).or_default().push(id as u32);
+                    .or_else(|| symbol.name.strip_prefix("Resolve"))
+                    .filter(|rest| rest.starts_with(char::is_uppercase));
+                if let Some(field) = field {
+                    let owner = self.owner_name(id as u32);
+                    let path = &self.input.files[symbol.file as usize].path;
+                    if !owner.is_empty() || path.to_ascii_lowercase().contains("resolver") {
+                        resolvers
+                            .entry(normalize(field))
+                            .or_default()
+                            .push(id as u32);
+                    }
+                }
             }
         }
         let mut edges = Vec::new();
@@ -2486,23 +2531,79 @@ impl<'a> Index<'a> {
                 }
                 _ => continue,
             };
-            let Some(candidates) = handlers.get(&normalize(&contract.name)) else {
-                continue;
+            let key = normalize(&contract.name);
+            let usable = |index: &HashMap<String, Vec<u32>>| -> Ids {
+                index
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&handler| !contract_file(self.symbols[handler as usize].file))
+                    .collect()
             };
-            let candidates: Ids = candidates
-                .iter()
-                .copied()
-                .filter(|&handler| !contract_file(self.symbols[handler as usize].file))
-                .collect();
-            let chosen: Ids = if candidates.len() == 1 {
-                candidates
-            } else if !service.is_empty() {
-                let wanted = normalize(&service);
+            let candidates = usable(&handlers);
+            let graphql = self.file_type(contract.file) == Some(FileType::GraphQl);
+            let chosen: Ids = if !service.is_empty() {
+                // Protobuf: the owning type's words must start with the service
+                // words (`OrderServiceHandler` serves `OrderService`;
+                // `NotOrderService` does not).
+                let service_words = words(&service);
                 let owned: Ids = candidates
                     .into_iter()
-                    .filter(|&handler| normalize(&self.owner_name(handler)).contains(&wanted))
+                    .filter(|&handler| {
+                        let owner = self.owner_name(handler);
+                        let owner_words = words(&owner);
+                        let named = owner_words.len() >= service_words.len()
+                            && owner_words
+                                .iter()
+                                .zip(&service_words)
+                                .all(|(owner, service)| owner == service);
+                        // A handler type that embeds a generated type named after
+                        // the service (`server` embedding
+                        // `UnimplementedUserServiceServer`) also serves it. The
+                        // owning type comes from the parent symbol or, for
+                        // languages whose methods carry no type parent, from the
+                        // module's type index under the owner name.
+                        let handler_symbol = &self.symbols[handler as usize];
+                        let mut owner_types: Ids = Ids::new();
+                        if handler_symbol.parent != NONE
+                            && self.symbols[handler_symbol.parent as usize].kind.is_type()
+                        {
+                            owner_types.push(handler_symbol.parent);
+                        }
+                        if !owner.is_empty() {
+                            let module = self.module_of(handler_symbol.file);
+                            if let Some(types) = self.types.get(&(module, owner.as_str())) {
+                                owner_types.extend(types.iter().copied());
+                            }
+                        }
+                        owner_types.sort_unstable();
+                        owner_types.dedup();
+                        let embedded = !service_words.is_empty()
+                            && owner_types.iter().any(|&owner_type| {
+                                self.supertypes.get(&owner_type).into_iter().flatten().any(
+                                    |&supertype| {
+                                        let supertype_words =
+                                            words(&self.symbols[supertype as usize].name);
+                                        supertype_words
+                                            .windows(service_words.len())
+                                            .any(|window| window == service_words.as_slice())
+                                    },
+                                )
+                            });
+                        named || embedded
+                    })
                     .collect();
                 if owned.len() == 1 { owned } else { Ids::new() }
+            } else if graphql && candidates.is_empty() {
+                let resolvers = usable(&resolvers);
+                if resolvers.len() == 1 {
+                    resolvers
+                } else {
+                    Ids::new()
+                }
+            } else if candidates.len() == 1 {
+                candidates
             } else {
                 Ids::new()
             };

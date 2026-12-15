@@ -43,7 +43,7 @@ if bash "${REPO_ROOT}/scripts/benchmarks/compare-binaries.sh" --runs 1 "${binary
   exit 1
 fi
 grep -q 'exit 1' "${work}/failed-refresh.out" || { echo "refresh failed before the intended control" >&2; exit 1; }
-if find "${work}/out" -type d -name 'root.*' -print -quit | grep -q .; then
+if grep -q . < <(find "${work}/out" -type d -name 'root.*' -print -quit); then
   echo "failed comparison left its working copy behind" >&2
   exit 1
 fi
@@ -58,14 +58,14 @@ for metric in refresh_body refresh_signature find_common quiet; do
   grep -q "^root	${metric}	median_ms" <<<"${same}" || { echo "missing ${metric}" >&2; exit 1; }
 done
 # A body edit that shifts lines must reach the index in every run.
-awk -F'\t' '$2 == "refresh_body" && $3 == "changed_index_bytes" && $4 > 2000' <<<"${same}" | grep -q . || {
+grep -q . < <(awk -F'\t' '$2 == "refresh_body" && $3 == "changed_index_bytes" && $4 > 2000' <<<"${same}") || {
   echo "body edit did not reach the index" >&2; exit 1; }
-if awk -F'\t' '$3 == "median_ms" && $7 == "slower" && $5 - $4 > 300' <<<"${same}" | grep -q .; then
+if grep -q . < <(awk -F'\t' '$3 == "median_ms" && $7 == "slower" && $5 - $4 > 300' <<<"${same}"); then
   echo "same binary reported as slower" >&2; exit 1
 fi
 slow="$(bash "${REPO_ROOT}/scripts/benchmarks/compare-binaries.sh" --runs 3 "${binary}" "${work}/slow" "${work}/root" 2>/dev/null)"
 for metric in build quiet find_common; do
-  awk -F'\t' -v metric="${metric}" '$2 == metric && $3 == "median_ms" && $7 == "slower"' <<<"${slow}" | grep -q . || {
+  grep -q . < <(awk -F'\t' -v metric="${metric}" '$2 == metric && $3 == "median_ms" && $7 == "slower"' <<<"${slow}") || {
     echo "slowed copy not detected on ${metric}" >&2; exit 1; }
 done
 noisy="$(COMPARE_LOAD_LIMIT=0 bash "${REPO_ROOT}/scripts/benchmarks/compare-binaries.sh" --runs 1 "${binary}" "${binary}" "${work}/root" 2>/dev/null)"
