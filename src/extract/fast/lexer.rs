@@ -117,7 +117,7 @@ impl<'a> Lexer<'a> {
 
     /// C mode: the base scan (line/block comments, quoted strings, char literals) with
     /// physical lines counted through backslash-newline splices inside literals.
-    #[cfg(feature = "lang-c")]
+    #[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
     pub fn new_c(src: &'a [u8]) -> Self {
         Lexer {
             c: true,
