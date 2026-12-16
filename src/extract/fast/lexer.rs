@@ -56,6 +56,9 @@ pub struct Lexer<'a> {
     c: bool,
     /// Erlang mode: `%` line comments and `@` inside atoms.
     erl: bool,
+    /// Kotlin mode: nested block comments, `"""` raw strings, backtick
+    /// identifiers, `$`-templates split like Python f-strings.
+    kt: bool,
     prev: Prev,
     /// Inside a template literal segment (between backticks and `${` opens).
     in_template: bool,
@@ -66,6 +69,10 @@ pub struct Lexer<'a> {
     fstr_stack: Vec<PyFStr>,
     /// Brace depth per open f-string interpolation, innermost last.
     interp_depths: Vec<usize>,
+    /// Open Kotlin string literals, outermost first; an interpolation of the
+    /// innermost one is being scanned exactly when
+    /// `interp_depths.len() + 1 == kt_stack.len()`.
+    kt_stack: Vec<KtStr>,
 }
 
 /// One open Python f-string literal: its quote and prefix shape.
@@ -73,6 +80,12 @@ pub struct Lexer<'a> {
 struct PyFStr {
     quote: u8,
     triple: bool,
+    raw: bool,
+}
+
+/// One open Kotlin string literal: raw (`"""`) or regular (`"`).
+#[derive(Clone, Copy)]
+struct KtStr {
     raw: bool,
 }
 
@@ -87,11 +100,13 @@ impl<'a> Lexer<'a> {
             rs: false,
             c: false,
             erl: false,
+            kt: false,
             prev: Prev::Start,
             in_template: false,
             subst_depths: Vec::new(),
             fstr_stack: Vec::new(),
             interp_depths: Vec::new(),
+            kt_stack: Vec::new(),
         }
     }
 
@@ -133,6 +148,18 @@ impl<'a> Lexer<'a> {
     pub fn new_erl(src: &'a [u8]) -> Self {
         Lexer {
             erl: true,
+            ..Lexer::new(src)
+        }
+    }
+
+    /// Kotlin mode: nested block comments; regular and `"""` raw strings with
+    /// `$`-templates split into literal segments (the `${` rides at the end of
+    /// its segment, the closing `}` at the start of the next) around
+    /// interpolation expression tokens; backtick identifiers as single words.
+    #[cfg(feature = "lang-kotlin")]
+    pub fn new_kt(src: &'a [u8]) -> Self {
+        Lexer {
+            kt: true,
             ..Lexer::new(src)
         }
     }
@@ -664,6 +691,92 @@ impl<'a> Lexer<'a> {
         }
         self.emit(Tok::Str, start, line, bad)
     }
+
+    /// Whether the next token is a Kotlin string literal segment: a string is
+    /// open and none of its interpolations is being scanned.
+    fn in_kt_string(&self) -> bool {
+        self.kt && !self.kt_stack.is_empty() && self.kt_stack.len() == self.interp_depths.len() + 1
+    }
+
+    /// One Kotlin string segment from `start` (`self.pos` is just past the
+    /// opening quotes or on the `}` that closed an interpolation, which rides
+    /// at the start of this segment) up to the closing quotes or the next
+    /// `${`, which rides at the end of this segment.
+    fn kt_segment(&mut self, start: usize) -> Option<Token> {
+        let ctx = *self.kt_stack.last()?;
+        let line = self.line;
+        let mut bad = false;
+        loop {
+            match self.src.get(self.pos) {
+                None => {
+                    bad = true;
+                    self.kt_stack.pop();
+                    break;
+                }
+                Some(&b'\n') if !ctx.raw => {
+                    bad = true;
+                    self.kt_stack.pop();
+                    break;
+                }
+                Some(&b'\n') => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                Some(&b'\\') if !ctx.raw => {
+                    self.pos += 1;
+                    match self.src.get(self.pos) {
+                        Some(&escaped) => {
+                            if escaped == b'\n' {
+                                self.line += 1;
+                                bad = true;
+                                self.kt_stack.pop();
+                                break;
+                            }
+                            self.pos += 1;
+                        }
+                        None => {
+                            bad = true;
+                            self.kt_stack.pop();
+                            break;
+                        }
+                    }
+                }
+                Some(&b'$') => match self.src.get(self.pos + 1) {
+                    Some(&b'{') => {
+                        self.pos += 2;
+                        self.interp_depths.push(1);
+                        break;
+                    }
+                    Some(&next) if is_word_start(next) => {
+                        self.pos += 1;
+                        while self.src.get(self.pos).is_some_and(|&b| is_word_part(b)) {
+                            self.pos += 1;
+                        }
+                    }
+                    _ => {
+                        bad = true;
+                        self.pos += 1;
+                    }
+                },
+                Some(&b'"') => {
+                    if ctx.raw
+                        && !(self.src.get(self.pos + 1) == Some(&b'"')
+                            && self.src.get(self.pos + 2) == Some(&b'"'))
+                    {
+                        self.pos += 1;
+                    } else {
+                        self.pos += if ctx.raw { 3 } else { 1 };
+                        self.kt_stack.pop();
+                        break;
+                    }
+                }
+                Some(_) => {
+                    self.pos += 1;
+                }
+            }
+        }
+        Some(self.emit(Tok::Str, start, line, bad))
+    }
 }
 
 fn is_word_start(byte: u8) -> bool {
@@ -685,6 +798,10 @@ impl<'a> Iterator for Lexer<'a> {
         if self.in_py_fstring() {
             let start = self.pos;
             return self.py_segment(start);
+        }
+        if self.in_kt_string() {
+            let start = self.pos;
+            return self.kt_segment(start);
         }
         loop {
             let byte = *self.src.get(self.pos)?;
@@ -732,7 +849,9 @@ impl<'a> Iterator for Lexer<'a> {
                         if b == b'\n' {
                             self.line += 1;
                             self.pos += 1;
-                        } else if self.rs && b == b'/' && self.src.get(self.pos + 1) == Some(&b'*')
+                        } else if (self.rs || self.kt)
+                            && b == b'/'
+                            && self.src.get(self.pos + 1) == Some(&b'*')
                         {
                             depth += 1;
                             self.pos += 2;
@@ -799,6 +918,56 @@ impl<'a> Iterator for Lexer<'a> {
                         *depth -= 1;
                     }
                     return Some(token);
+                }
+                b'{' if self.kt && !self.kt_stack.is_empty() => {
+                    if let Some(depth) = self.interp_depths.last_mut() {
+                        *depth += 1;
+                    }
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    return Some(self.emit(Tok::Punct, start, line, false));
+                }
+                b'}' if self.kt && !self.kt_stack.is_empty() => {
+                    let start = self.pos;
+                    if self.kt_stack.len() == self.interp_depths.len()
+                        && self.interp_depths.last().is_some_and(|depth| *depth == 1)
+                    {
+                        self.interp_depths.pop();
+                        return self.kt_segment(start);
+                    }
+                    if let Some(depth) = self.interp_depths.last_mut() {
+                        *depth -= 1;
+                    }
+                    let line = self.line;
+                    self.pos += 1;
+                    return Some(self.emit(Tok::Punct, start, line, false));
+                }
+                b'"' if self.kt => {
+                    let start = self.pos;
+                    let raw = self.src.get(self.pos + 1) == Some(&b'"')
+                        && self.src.get(self.pos + 2) == Some(&b'"');
+                    self.pos += if raw { 3 } else { 1 };
+                    self.kt_stack.push(KtStr { raw });
+                    return self.kt_segment(start);
+                }
+                b'`' if self.kt => {
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    let mut bad = true;
+                    while let Some(&b) = self.src.get(self.pos) {
+                        if b == b'`' {
+                            self.pos += 1;
+                            bad = false;
+                            break;
+                        }
+                        if b == b'\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    return Some(self.emit(Tok::Word, start, line, bad));
                 }
                 b'`' if self.ts => {
                     let start = self.pos;
@@ -899,6 +1068,23 @@ impl<'a> Iterator for Lexer<'a> {
                         }
                     }
                     return Some(self.emit(Tok::Word, start, line, false));
+                }
+                _ if self.kt && byte.is_ascii_digit() => {
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    while let Some(&b) = self.src.get(self.pos) {
+                        if b.is_ascii_alphanumeric()
+                            || b == b'_'
+                            || (b == b'.'
+                                && self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit))
+                        {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    return Some(self.emit(Tok::Number, start, line, false));
                 }
                 _ if byte.is_ascii_digit() => {
                     let start = self.pos;

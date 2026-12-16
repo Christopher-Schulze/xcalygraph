@@ -16,11 +16,14 @@ pub mod erlang;
 pub mod go;
 #[cfg(feature = "lang-java")]
 pub mod java;
+#[cfg(feature = "lang-kotlin")]
+pub mod kotlin;
 #[cfg(any(
     feature = "lang-c",
     feature = "lang-erlang",
     feature = "lang-go",
     feature = "lang-java",
+    feature = "lang-kotlin",
     feature = "lang-php",
     feature = "lang-python",
     feature = "lang-typescript"
