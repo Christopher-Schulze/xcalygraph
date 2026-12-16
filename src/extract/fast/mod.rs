@@ -761,7 +761,6 @@ mod tests {
         ("x.ts", "const { x };\n"),
         ("x.ts", "const s = \"a\0b\";\n"),
         ("x.ts", "a > (b).c<D>();\n"),
-        ("x.mjs", "const a = 1 // c\nconst b = 2\n"),
         ("x.mjs", "await (0, a.b)(c);\n"),
         ("x.mjs", "import { a as import } from \"x\";\n"),
     ];
@@ -779,7 +778,17 @@ mod tests {
         let file_type = ts_file_type(path).expect("TS fixture path");
         let (pack, language, query) =
             super::super::lang::lookup_for_source(file_type, path, Some(source)).expect("TS pack");
-        let post_parse = Some(super::super::sql::post_parse as engine::PostParse);
+        // Mirror the production dispatch (`extract/mod.rs`): CommonJS facts precede SQL on
+        // JavaScript files except `.mjs`; every other pack shape gets SQL only.
+        let post_parse: engine::PostParse =
+            if file_type == FileType::JavaScript && !path.ends_with(".mjs") {
+                |source, root, parsed, capture_identities| {
+                    super::super::commonjs::post_parse(source, root, parsed, capture_identities);
+                    super::super::sql::post_parse(source, root, parsed, capture_identities);
+                }
+            } else {
+                super::super::sql::post_parse
+            };
         engine::extract_with_post_parse(
             &language,
             query,
@@ -787,7 +796,7 @@ mod tests {
             path,
             source,
             false,
-            post_parse,
+            Some(post_parse),
         )
     }
 
@@ -801,10 +810,16 @@ mod tests {
         else {
             return Ok(false);
         };
+        let engine = engine_parsed_ts(path, source);
+        if std::env::var_os("TS_DUMP").is_some() {
+            eprintln!("engine {path}: {:#?}", engine.facts);
+        }
         let Some(fast) = super::typescript::extract(path, source, false, true, &pack.hooks) else {
             return Ok(false);
         };
-        let engine = engine_parsed_ts(path, source);
+        if std::env::var_os("TS_DUMP").is_some() {
+            eprintln!("fast {path}: {:#?}", fast.facts);
+        }
         match first_difference(&fast, &engine) {
             None => Ok(true),
             Some(diff) => Err(diff),
@@ -845,6 +860,61 @@ mod tests {
         }
         files.sort();
         files
+    }
+
+    /// Capture probe: `TS_PROBE_FILE=path cargo test -- --ignored ts_capture_probe` prints
+    /// every javascript.scm capture with node kind and byte range.
+    #[test]
+    #[ignore = "development probe"]
+    fn ts_capture_probe() {
+        let path = std::env::var("TS_PROBE_FILE").expect("TS_PROBE_FILE");
+        let source = std::fs::read(&path).expect("read probe file");
+        let language: tree_sitter::Language = tree_sitter_javascript::LANGUAGE.into();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).expect("language");
+        let tree = parser.parse(&source, None).expect("parse");
+        let query = tree_sitter::Query::new(
+            &language,
+            concat!(
+                include_str!("../queries/javascript.scm"),
+                include_str!("../queries/jsx.scm")
+            ),
+        )
+        .expect("query");
+        let names = query.capture_names();
+        let mut cursor = tree_sitter::QueryCursor::new();
+        use tree_sitter::StreamingIterator as _;
+        let mut matches = cursor.matches(&query, tree.root_node(), source.as_slice());
+        while let Some(found) = matches.next() {
+            for capture in found.captures() {
+                let node = capture.node;
+                eprintln!(
+                    "pat{} {} [{}..{}] {} `{}`",
+                    found.pattern_index,
+                    names[capture.index as usize],
+                    node.start_byte(),
+                    node.end_byte(),
+                    node.kind(),
+                    node.utf8_text(&source)
+                        .unwrap_or("")
+                        .chars()
+                        .take(40)
+                        .collect::<String>()
+                        .replace('\n', " ")
+                );
+            }
+        }
+    }
+
+    /// Single-file probe: `TS_PROBE_FILE=path cargo test -- --ignored ts_probe_file` prints
+    /// both fact sets with TS_DUMP and the verdict.
+    #[test]
+    #[ignore = "development probe"]
+    fn ts_probe_file() {
+        let path = std::env::var("TS_PROBE_FILE").expect("TS_PROBE_FILE");
+        let source = std::fs::read(&path).expect("read probe file");
+        let result = check_ts(&path, &source);
+        eprintln!("verdict: {result:?}");
     }
 
     #[test]
