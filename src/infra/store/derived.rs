@@ -335,20 +335,6 @@ fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]
     let index = search_index(graph, &used_by);
     crate::infra::alloc_stats::stage("derive-search");
     drop(used_by);
-    rayon::join(
-        || {
-            graph
-                .symbols
-                .par_iter_mut()
-                .for_each(|symbol| symbol.terms = String::new());
-        },
-        || {
-            graph
-                .files
-                .par_iter_mut()
-                .for_each(|file| file.terms = String::new());
-        },
-    );
     let mut strings =
         Interner::new(graph.files.len() + graph.symbols.len() * 2 + dirs.len() + inputs.len());
     let mut sorted_dirs: Vec<&DirFingerprint> = dirs.iter().collect();
@@ -984,77 +970,117 @@ impl ChunkTokens {
     }
 }
 
-fn search_index(graph: &Graph, used_by: &[String]) -> SearchIndex {
+/// Tokenizes one node's fields into the chunk builder and counts them per field. Body terms are
+/// stored as normalized tokens (src/extract/terms.rs).
+fn tokenize_fields(
+    fields: &[&str; FIELDS],
+    node: u32,
+    builder: &mut ChunkBuilder,
+    record: &mut LengthRecord,
+) {
+    for (field, text) in fields.iter().enumerate() {
+        let mut count = 0u8;
+        let tokens = &mut builder.tokens;
+        let mut add = |token: &str| {
+            count = count.saturating_add(1);
+            tokens.add(token, node, field);
+        };
+        if field == search::BODY || field == search::TEXT {
+            text.split(' ')
+                .filter(|token| !token.is_empty())
+                .for_each(&mut add);
+        } else {
+            search::for_each_token(text, &mut builder.buffer, add);
+        }
+        record.lengths[field] = count;
+    }
+}
+
+fn search_index(graph: &mut Graph, used_by: &[String]) -> SearchIndex {
     let nodes = graph.node_count();
     let symbol_count = graph.symbols.len();
-    // Node texts per field; files first so symbols can take their file's path length.
-    let texts = |node: usize| -> [&str; FIELDS] {
-        if node >= symbol_count {
-            let file = &graph.files[node - symbol_count];
-            let mut fields = [""; FIELDS];
-            fields[search::NAME] = file.path.rsplit('/').next().unwrap_or(&file.path);
-            fields[search::PATH] = &file.path;
-            fields[search::DOC] = &file.doc;
-            // Config key paths and env names weigh like a signature.
-            fields[search::SIGNATURE] = &file.keys;
-            fields[search::BODY] = &file.terms;
-            return fields;
-        }
-        let symbol = &graph.symbols[node];
-        // `mod name;` declarations repeat the module file's own path match.
-        if symbol.kind == SymKind::Mod && symbol.line == symbol.end_line {
-            return [""; FIELDS];
-        }
-        let parent = symbol
-            .qualified
-            .strip_suffix(symbol.name.as_str())
-            .unwrap_or_default();
-        let mut fields = [""; FIELDS];
-        fields[search::NAME] = &symbol.name;
-        fields[search::PARENT] = parent;
-        fields[search::SIGNATURE] = &symbol.signature;
-        fields[search::DOC] = &symbol.doc;
-        let field = if symbol.kind == SymKind::Heading {
-            search::TEXT
-        } else {
-            search::BODY
-        };
-        fields[field] = &symbol.terms;
-        fields[search::USED_BY] = &used_by[node];
-        fields
-    };
     const CHUNK: usize = 4096;
-    let chunk_results: Vec<(Chunk, Vec<LengthRecord>)> = (0..nodes.div_ceil(CHUNK))
-        .into_par_iter()
-        .map_init(ChunkBuilder::default, |builder, chunk| {
-            let range = chunk * CHUNK..((chunk + 1) * CHUNK).min(nodes);
-            let mut lengths = Vec::with_capacity(range.len());
-            for node in range {
+    // Symbols in node order, then files: each chunk frees its terms right after tokenizing
+    // (terms are search-only input), so they leave the derive-search peak progressively
+    // instead of after the whole index is built (TASK 223).
+    let mut chunk_results: Vec<(Chunk, Vec<LengthRecord>)> =
+        Vec::with_capacity(nodes.div_ceil(CHUNK));
+    let mut symbol_chunks: Vec<(usize, Chunk, Vec<LengthRecord>)> = graph
+        .symbols
+        .par_chunks_mut(CHUNK)
+        .enumerate()
+        .map_init(ChunkBuilder::default, |builder, (chunk_index, symbols)| {
+            let base = chunk_index * CHUNK;
+            let mut lengths = Vec::with_capacity(symbols.len());
+            for (offset, symbol) in symbols.iter_mut().enumerate() {
+                let node = base + offset;
                 let mut record = LengthRecord {
                     lengths: [0; FIELDS],
                 };
-                for (field, text) in texts(node).iter().enumerate() {
-                    let mut count = 0u8;
-                    let tokens = &mut builder.tokens;
-                    let mut add = |token: &str| {
-                        count = count.saturating_add(1);
-                        tokens.add(token, node as u32, field);
-                    };
-                    // Body terms are stored as normalized tokens (src/extract/terms.rs).
-                    if field == search::BODY || field == search::TEXT {
-                        text.split(' ')
-                            .filter(|token| !token.is_empty())
-                            .for_each(&mut add);
+                // `mod name;` declarations repeat the module file's own path match.
+                if !(symbol.kind == SymKind::Mod && symbol.line == symbol.end_line) {
+                    let parent = symbol
+                        .qualified
+                        .strip_suffix(symbol.name.as_str())
+                        .unwrap_or_default();
+                    let mut fields = [""; FIELDS];
+                    fields[search::NAME] = &symbol.name;
+                    fields[search::PARENT] = parent;
+                    fields[search::SIGNATURE] = &symbol.signature;
+                    fields[search::DOC] = &symbol.doc;
+                    let field = if symbol.kind == SymKind::Heading {
+                        search::TEXT
                     } else {
-                        search::for_each_token(text, &mut builder.buffer, add);
-                    }
-                    record.lengths[field] = count;
+                        search::BODY
+                    };
+                    fields[field] = &symbol.terms;
+                    fields[search::USED_BY] = &used_by[node];
+                    tokenize_fields(&fields, node as u32, builder, &mut record);
                 }
                 lengths.push(record);
+                symbol.terms = String::new();
             }
-            (builder.tokens.finish(), lengths)
+            (chunk_index, builder.tokens.finish(), lengths)
         })
         .collect();
+    symbol_chunks.sort_unstable_by_key(|(index, _, _)| *index);
+    chunk_results.extend(
+        symbol_chunks
+            .into_iter()
+            .map(|(_, chunk, lengths)| (chunk, lengths)),
+    );
+    let mut file_chunks: Vec<(usize, Chunk, Vec<LengthRecord>)> = graph
+        .files
+        .par_chunks_mut(CHUNK)
+        .enumerate()
+        .map_init(ChunkBuilder::default, |builder, (chunk_index, files)| {
+            let base = symbol_count + chunk_index * CHUNK;
+            let mut lengths = Vec::with_capacity(files.len());
+            for (offset, file) in files.iter_mut().enumerate() {
+                let node = base + offset;
+                let mut record = LengthRecord {
+                    lengths: [0; FIELDS],
+                };
+                let mut fields = [""; FIELDS];
+                fields[search::NAME] = file.path.rsplit('/').next().unwrap_or(&file.path);
+                fields[search::PATH] = &file.path;
+                fields[search::DOC] = &file.doc;
+                // Config key paths and env names weigh like a signature.
+                fields[search::SIGNATURE] = &file.keys;
+                fields[search::BODY] = &file.terms;
+                tokenize_fields(&fields, node as u32, builder, &mut record);
+                lengths.push(record);
+                file.terms = String::new();
+            }
+            (chunk_index, builder.tokens.finish(), lengths)
+        })
+        .collect();
+    file_chunks.sort_unstable_by_key(|(index, _, _)| *index);
+    chunk_results.extend(
+        file_chunks
+            .into_iter()
+            .map(|(_, chunk, lengths)| (chunk, lengths)),
+    );
     let mut lengths: Vec<LengthRecord> = Vec::with_capacity(nodes);
     let mut chunks = Vec::with_capacity(chunk_results.len());
     for (chunk, chunk_lengths) in chunk_results {
