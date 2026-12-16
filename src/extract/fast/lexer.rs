@@ -94,7 +94,6 @@ impl<'a> Lexer<'a> {
     /// segments (`Tok::Str`, the opening `{` rides at the end of its segment),
     /// interpolation expression tokens, and `}` punctuation tokens.
     #[cfg(feature = "lang-python")]
-    #[cfg(test)]
     pub fn new_py(src: &'a [u8]) -> Self {
         Lexer {
             py: true,
@@ -106,7 +105,6 @@ impl<'a> Lexer<'a> {
     /// `b".."`, `c".."` quoted strings (newlines allowed, counted); `b'.'` byte chars; a
     /// lone `'` before an identifier is lifetime punctuation, a closed `'x'` a rune token.
     #[cfg(feature = "lang-rust")]
-    #[cfg(test)]
     pub fn new_rs(src: &'a [u8]) -> Self {
         Lexer {
             rs: true,

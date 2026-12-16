@@ -4587,9 +4587,11 @@ impl<'a> Parser<'a> {
                 _ => return false,
             }
         }
-        // No write retargets the receiver or its `__class__`.
+        // No write retargets the receiver or its `__class__`. The first
+        // body statement starts exactly at `body_start`, so the bound is
+        // inclusive (a leading `self = ...` rebind must count).
         for write in &self.pp_writes[writes_before..] {
-            if write.position > body_start && write.names.iter().any(|written| written == receiver)
+            if write.position >= body_start && write.names.iter().any(|written| written == receiver)
             {
                 return false;
             }
@@ -6152,6 +6154,7 @@ impl<'a> Parser<'a> {
             byte: u32,
             arity: u8,
             in_list: bool,
+            identity: Option<String>,
         }
         let mut facts_refs: Vec<FoldedRef> = Vec::with_capacity(folded.len());
         for raw in folded {
@@ -6179,6 +6182,7 @@ impl<'a> Parser<'a> {
                 byte: raw.byte,
                 arity: raw.arity,
                 in_list: raw.in_list,
+                identity: None,
             });
         }
 
@@ -6290,7 +6294,7 @@ impl<'a> Parser<'a> {
                     field.type_name = callee;
                 }
             }
-            facts_refs.retain(|entry| {
+            facts_refs.retain_mut(|entry| {
                 if entry.kind != RefKind::Value || entry.qualifier.is_some() || !entry.in_list {
                     return true;
                 }
@@ -6307,6 +6311,7 @@ impl<'a> Parser<'a> {
                         return false;
                     }
                     if globals.contains(&(scope, entry.name.clone())) {
+                        entry.identity = Some("python-list-global".to_owned());
                         return true;
                     }
                     if definitions
@@ -6322,6 +6327,11 @@ impl<'a> Parser<'a> {
                 }
             });
         }
+        let list_global_bytes: Vec<u32> = facts_refs
+            .iter()
+            .filter(|entry| entry.identity.is_some())
+            .map(|entry| entry.byte)
+            .collect();
         let mut refs: Vec<Ref> = facts_refs
             .iter()
             .map(|entry| Ref {
@@ -6508,6 +6518,28 @@ impl<'a> Parser<'a> {
             collect_ids.sort_unstable_by_key(|item| (item.kind, item.index));
             if !collect_ids.is_empty() {
                 facts.source_identities = Some(collect_ids.into_boxed_slice());
+            }
+        }
+        if !list_global_bytes.is_empty() {
+            let mut ids: Vec<SourceIdentity> = facts
+                .source_identities
+                .take()
+                .map_or_else(Vec::new, |items| items.into_vec());
+            for (index, reference) in facts.refs.iter().enumerate() {
+                if list_global_bytes.contains(&reference.byte)
+                    && let Ok(index) = u32::try_from(index)
+                {
+                    ids.push(SourceIdentity {
+                        kind: SourceIdentityKind::Reference,
+                        index,
+                        identity: "python-list-global".to_owned(),
+                    });
+                }
+            }
+            ids.sort_unstable_by_key(|item| (item.kind, item.index));
+            ids.dedup_by_key(|item| (item.kind, item.index));
+            if !ids.is_empty() {
+                facts.source_identities = Some(ids.into_boxed_slice());
             }
         }
         if capture_sql {

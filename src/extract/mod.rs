@@ -49,7 +49,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 188;
+const EXTRACTION_VERSION: u32 = 189;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -243,6 +243,32 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             #[cfg(feature = "lang-go")]
             if pack.file_type == FileType::Go
                 && let Some(parsed) = fast::go::extract(
+                    &record.path,
+                    content,
+                    capture_identities,
+                    capture_sql,
+                    &pack.hooks,
+                )
+            {
+                return parsed;
+            }
+            #[cfg(feature = "lang-rust")]
+            if pack.file_type == FileType::Rust
+                && record.path.ends_with(".rs")
+                && let Some(parsed) = fast::rust::extract(
+                    &record.path,
+                    content,
+                    capture_identities,
+                    capture_sql,
+                    &pack.hooks,
+                )
+            {
+                return parsed;
+            }
+            #[cfg(feature = "lang-python")]
+            if pack.file_type == FileType::Python
+                && record.path.ends_with(".py")
+                && let Some(parsed) = fast::python::extract(
                     &record.path,
                     content,
                     capture_identities,

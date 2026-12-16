@@ -754,16 +754,27 @@ impl<'a> Parser<'a> {
     /// Doc comment lines directly above the token at `start_tok`, mirroring
     /// the engine `doc_comment` sibling walk over comments and attributes.
     fn doc_comment(&self, start_tok: usize) -> String {
+        // Row-adjacency walk mirroring the engine `doc_comment`. Engine
+        // end rows are exclusive; tree-sitter spans for `///` doc comments
+        // include the trailing newline, so an outer-doc line comment
+        // tolerates one blank line, while plain line comments, block
+        // comments and attribute groups tolerate none. Skim end rows are
+        // inclusive (probed against the tree shape, TASK 227).
         let mut expected_row = self.row0(start_tok);
         let mut lines: Vec<String> = Vec::new();
         let mut current = self.prev_any(start_tok);
         while let Some(at) = current {
             let token = &self.toks[at];
             if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
-                if self.end_row0(at) + 1 < expected_row {
+                let text = self.tok_text(at);
+                let slack = if token.kind == Tok::LineComment && text.starts_with("///") {
+                    2
+                } else {
+                    1
+                };
+                if self.end_row0(at) + slack < expected_row {
                     break;
                 }
-                let text = self.tok_text(at);
                 if text.starts_with("//!") || text.starts_with("/*!") {
                     break;
                 }
@@ -857,6 +868,16 @@ impl<'a> Parser<'a> {
         Some(clip_space(&raw, QUALIFIER_BUDGET))
     }
 
+    /// Token index of a leading `::` path root directly before `tok`.
+    fn rooted_start(&self, tok: usize) -> Option<usize> {
+        let c2 = self.prev_code(tok)?;
+        if !self.is_punct(c2, b':') {
+            return None;
+        }
+        let c1 = self.prev_code(c2)?;
+        self.is_punct(c1, b':').then_some(c1)
+    }
+
     /// Qualifier for a path whose segments are `segs`: text before the last
     /// segment, with the `self::` rule for scoped-identifier parents.
     fn path_qualifier(&self, segs: &[Seg], scoped_ident_parent: bool) -> Option<Option<String>> {
@@ -899,7 +920,15 @@ impl<'a> Parser<'a> {
             let Some(next) = closed else { break };
             end = next;
         }
-        let raw = self.tok_range_text(init[0].tok, end);
+        // Scoped (call/value/macro) qualifiers keep a leading `::` path
+        // root (the engine records `::std::panic` for
+        // `::std::panic::catch_unwind`); type qualifiers strip it.
+        let start = if scoped_ident_parent {
+            self.rooted_start(init[0].tok).unwrap_or(init[0].tok)
+        } else {
+            init[0].tok
+        };
+        let raw = self.tok_range_text(start, end);
         if scoped_ident_parent && raw == "self" {
             return Some(Some("self::".to_owned()));
         }
@@ -2402,7 +2431,9 @@ impl<'a> Parser<'a> {
     ) -> Option<()> {
         let last = *segs.last()?;
         let qualifier = if segs.len() >= 2 {
-            if !root_ref_suppressed(self.tok_text(segs[0].tok)) {
+            if !root_ref_suppressed(self.tok_text(segs[0].tok))
+                && self.rooted_start(segs[0].tok).is_none()
+            {
                 self.emit_type(segs[0].tok, None);
             }
             self.path_qualifier(segs, true)?
@@ -3187,7 +3218,10 @@ impl<'a> Parser<'a> {
             let close = self.expect_punct(b'}')?;
             return Some((Atom::StructLit { segs }, first, close + 1));
         }
-        if segs.len() >= 2 && !root_ref_suppressed(self.tok_text(segs[0].tok)) {
+        if segs.len() >= 2
+            && !root_ref_suppressed(self.tok_text(segs[0].tok))
+            && self.rooted_start(segs[0].tok).is_none()
+        {
             self.emit_type(segs[0].tok, None);
         }
         Some((
@@ -3394,7 +3428,8 @@ impl<'a> Parser<'a> {
                             let Some(next) = closed else { break };
                             text_end = next;
                         }
-                        Some(normalize_space(&self.tok_range_text(segs[0].tok, text_end)))
+                        let text_start = self.rooted_start(segs[0].tok).unwrap_or(segs[0].tok);
+                        Some(normalize_space(&self.tok_range_text(text_start, text_end)))
                     }
                     _ => None,
                 };
@@ -3796,7 +3831,10 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_punct(b')')?;
-            if segs.len() >= 2 && !root_ref_suppressed(self.tok_text(segs[0].tok)) {
+            if segs.len() >= 2
+                && !root_ref_suppressed(self.tok_text(segs[0].tok))
+                && self.rooted_start(segs[0].tok).is_none()
+            {
                 self.emit_type(segs[0].tok, None);
             }
             let path_end = segs.last().map_or(first, |seg| seg.tok + 1);
@@ -3906,7 +3944,10 @@ impl<'a> Parser<'a> {
             self.expect_punct(b'}')?;
             return Some(PatternInfo { plain_ident: None });
         }
-        if segs.len() >= 2 && !root_ref_suppressed(self.tok_text(segs[0].tok)) {
+        if segs.len() >= 2
+            && !root_ref_suppressed(self.tok_text(segs[0].tok))
+            && self.rooted_start(segs[0].tok).is_none()
+        {
             self.emit_type(segs[0].tok, None);
         }
         let plain = if segs.len() == 1 && !wrapped {
@@ -4270,7 +4311,7 @@ impl<'a> Parser<'a> {
         if let Some(ident) = pattern.plain_ident {
             let (ctor_type, call_text, call_try) = match &value_atom {
                 Some(Atom::StructLit { segs }) => {
-                    let first = segs[0].tok;
+                    let first = self.rooted_start(segs[0].tok).unwrap_or(segs[0].tok);
                     let last = segs[segs.len() - 1].tok + 1;
                     let text = self.tok_range_text(first, last);
                     (Some(crate::extract::engine::type_name(&text)), None, false)
@@ -5521,7 +5562,7 @@ pub fn extract(
     path: &str,
     source: &[u8],
     capture_identities: bool,
-    _capture_sql: bool,
+    capture_sql: bool,
     hooks: &Hooks,
 ) -> Option<Parsed> {
     if capture_identities {
@@ -5530,9 +5571,7 @@ pub fn extract(
     if !matches!(hooks.expand_import, ImportExpansion::Text(_)) {
         return None;
     }
-    if std::str::from_utf8(source).is_err() {
-        return None;
-    }
+    let text = std::str::from_utf8(source).ok()?;
     if source.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return None;
     }
@@ -5542,7 +5581,32 @@ pub fn extract(
     let len = u32::try_from(source.len()).unwrap_or(u32::MAX);
     parser.frames[file_frame].end = len;
     parser.pop_frame(file_frame, len);
-    parser.assemble(path)
+    let literals: Vec<(usize, &str)> = if capture_sql {
+        parser
+            .toks
+            .iter()
+            .filter(|token| matches!(token.kind, Tok::Str | Tok::RawStr))
+            .filter_map(|token| {
+                let raw = text.get(token.start as usize..token.end as usize)?;
+                let open = raw.find('"')?;
+                let close = raw.rfind('"')?;
+                if close <= open {
+                    return None;
+                }
+                let inner_start = token.start as usize + open + 1;
+                let inner_end = token.start as usize + close;
+                text.get(inner_start..inner_end)
+                    .map(|inner| (inner_start, inner))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut parsed = parser.assemble(path)?;
+    if capture_sql {
+        crate::extract::sql::embedded_from_literals(text, &literals, &mut parsed.facts);
+    }
+    Some(parsed)
 }
 
 fn reference_priority(kind: Option<RefKind>) -> u8 {

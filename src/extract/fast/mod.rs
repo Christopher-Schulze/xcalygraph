@@ -10,12 +10,8 @@
 pub mod go;
 pub mod lexer;
 #[cfg(feature = "lang-python")]
-// Python skim: oracle-tested, undispatched until the 10x gate decision (TASK 227).
-#[cfg(test)]
 pub mod python;
 #[cfg(feature = "lang-rust")]
-// Rust skim: oracle-tested, undispatched until the 10x gate decision (TASK 227).
-#[cfg(test)]
 pub mod rust;
 #[cfg(feature = "lang-typescript")]
 pub mod typescript;
@@ -1095,6 +1091,14 @@ mod tests_python {
             "x.py",
             "def outer():\n    class Inner:\n        def method(self):\n            return helper()\n\n    return Inner\n\n\ndef typed(items: list[dict]) -> dict[str, int]:\n    return {str(k): v for k, v in items}\n",
         ),
+        (
+            "x.py",
+            "class C:\n    def __enter__(self) -> C:\n        self = C()\n        return self\n\n    def __exit__(self, kind, value, trace):\n        return False\n\n\ndef f():\n    with C() as value:\n        return value.missing\n",
+        ),
+        (
+            "callbacks.py",
+            "def target(): pass\ndef outer():\n    def target(): pass\n    def inner():\n        global target\n        dispatch([target])\n    def other():\n        nonlocal target\n        dispatch([target])\ndef change():\n    global target\n    target = 1\n    dispatch([target])\ndef replaced(): pass\nreplaced = 1\ndef use_replaced():\n    global replaced\n    dispatch([replaced])\n",
+        ),
     ];
 
     /// Sources the skim must refuse (Ok(false)): constructs outside its grammar subset.
@@ -1343,7 +1347,10 @@ mod tests_rust {
     ];
 
     /// Sources the skim must refuse (Ok(false)): constructs outside its grammar subset.
-    const RS_QUIRKS: &[&str] = &[];
+    // Rooted type paths (`::std::vec::Vec<u8>` in type position) bail to
+    // the engine; the skim type parser does not consume a leading `::`.
+    const RS_QUIRKS: &[&str] =
+        &["pub fn rooted_type(v: ::std::vec::Vec<u8>) -> ::std::vec::Vec<u8> {\n    v\n}\n"];
 
     fn engine_parsed_rs(path: &str, source: &[u8]) -> Parsed {
         let (pack, language, query) =
@@ -1419,6 +1426,18 @@ mod tests_rust {
         (
             "x.rs",
             "pub fn qualified<T>(value: T) -> T\nwhere\n    <T as std::fmt::Display>::Err: Clone,\n{\n    value\n}\n\npub fn typed_lets(items: Vec<String>) -> Vec<String> {\n    let owned: Vec<String> = items.clone();\n    let slice: &[String] = &owned;\n    let first = slice[0].clone();\n    let made = String::from(first);\n    let tried = make_thing().unwrap();\n    let chained = make_thing()?;\n    let plain = fallback;\n    owned\n}\n\nfn make_thing() -> Result<String, String> {\n    Ok(String::new())\n}\n",
+        ),
+        (
+            "x.rs",
+            "pub fn hosted() {\n    let result = ::std::panic::catch_unwind(|| {});\n    result\n}\n",
+        ),
+        (
+            "x.rs",
+            "/// Detached doc sentence.\n/// Second line follows.\n\n#[test]\nfn detached() {}\n",
+        ),
+        (
+            "x.rs",
+            "struct F;\n\nimpl F {\n    // Section plain one.\n    // Section plain two.\n\n    #[inline(always)]\n    fn find_small(&self) {}\n}\n",
         ),
     ];
 
