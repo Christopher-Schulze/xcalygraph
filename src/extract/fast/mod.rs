@@ -10,12 +10,15 @@
 pub mod bash;
 #[cfg(feature = "lang-c")]
 pub mod c;
+#[cfg(feature = "lang-erlang")]
+pub mod erlang;
 #[cfg(feature = "lang-go")]
 pub mod go;
 #[cfg(feature = "lang-java")]
 pub mod java;
 #[cfg(any(
     feature = "lang-c",
+    feature = "lang-erlang",
     feature = "lang-go",
     feature = "lang-java",
     feature = "lang-php",

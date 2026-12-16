@@ -54,6 +54,8 @@ pub struct Lexer<'a> {
     rs: bool,
     /// C mode: physical lines counted through backslash-newline splices in literals.
     c: bool,
+    /// Erlang mode: `%` line comments and `@` inside atoms.
+    erl: bool,
     prev: Prev,
     /// Inside a template literal segment (between backticks and `${` opens).
     in_template: bool,
@@ -84,6 +86,7 @@ impl<'a> Lexer<'a> {
             py: false,
             rs: false,
             c: false,
+            erl: false,
             prev: Prev::Start,
             in_template: false,
             subst_depths: Vec::new(),
@@ -121,6 +124,15 @@ impl<'a> Lexer<'a> {
     pub fn new_c(src: &'a [u8]) -> Self {
         Lexer {
             c: true,
+            ..Lexer::new(src)
+        }
+    }
+
+    /// Erlang mode: `%` line comments; `@` continues an atom word.
+    #[cfg(feature = "lang-erlang")]
+    pub fn new_erl(src: &'a [u8]) -> Self {
+        Lexer {
+            erl: true,
             ..Lexer::new(src)
         }
     }
@@ -740,6 +752,17 @@ impl<'a> Iterator for Lexer<'a> {
                 b'/' if self.regex_allowed() => {
                     return Some(self.regex_token());
                 }
+                b'%' if self.erl => {
+                    let start = self.pos;
+                    let line = self.line;
+                    while let Some(&b) = self.src.get(self.pos) {
+                        if b == b'\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    return Some(self.emit(Tok::LineComment, start, line, false));
+                }
                 b'#' if self.py => {
                     let start = self.pos;
                     let line = self.line;
@@ -869,7 +892,7 @@ impl<'a> Iterator for Lexer<'a> {
                     let line = self.line;
                     self.pos += 1;
                     while let Some(&b) = self.src.get(self.pos) {
-                        if is_word_part(b) || (self.ts && b == b'$') {
+                        if is_word_part(b) || (self.ts && b == b'$') || (self.erl && b == b'@') {
                             self.pos += 1;
                         } else {
                             break;
@@ -885,7 +908,7 @@ impl<'a> Iterator for Lexer<'a> {
                         if b.is_ascii_alphanumeric()
                             || b == b'_'
                             || (b == b'.'
-                                && (!self.rs
+                                && ((!self.rs && !self.erl)
                                     || self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit)))
                         {
                             self.pos += 1;
