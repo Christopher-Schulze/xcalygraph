@@ -6,10 +6,18 @@
 //! the gate (small fixed sample) and over the frozen corpora with `--ignored` (in
 //! `cargo test --locked --bins -- --ignored differential_oracle`).
 
+#[cfg(feature = "lang-bash")]
+pub mod bash;
 #[cfg(feature = "lang-c")]
 pub mod c;
 #[cfg(feature = "lang-go")]
 pub mod go;
+#[cfg(any(
+    feature = "lang-c",
+    feature = "lang-go",
+    feature = "lang-python",
+    feature = "lang-typescript"
+))]
 pub mod lexer;
 #[cfg(feature = "lang-python")]
 pub mod python;

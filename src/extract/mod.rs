@@ -10,6 +10,7 @@ mod contracts;
 mod documents;
 pub mod engine;
 #[cfg(any(
+    feature = "lang-bash",
     feature = "lang-go",
     feature = "lang-python",
     feature = "lang-rust",
@@ -49,7 +50,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 191;
+const EXTRACTION_VERSION: u32 = 192;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -305,6 +306,18 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             #[cfg(feature = "lang-cpp")]
             if pack.file_type == FileType::Cpp
                 && let Some(parsed) = fast::c::extract_cpp(
+                    &record.path,
+                    content,
+                    capture_identities,
+                    capture_sql,
+                    &pack.hooks,
+                )
+            {
+                return parsed;
+            }
+            #[cfg(feature = "lang-bash")]
+            if pack.file_type == FileType::Bash
+                && let Some(parsed) = fast::bash::extract(
                     &record.path,
                     content,
                     capture_identities,
