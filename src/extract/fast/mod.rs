@@ -15,10 +15,13 @@ pub mod go;
 #[cfg(any(
     feature = "lang-c",
     feature = "lang-go",
+    feature = "lang-php",
     feature = "lang-python",
     feature = "lang-typescript"
 ))]
 pub mod lexer;
+#[cfg(feature = "lang-php")]
+pub mod php;
 #[cfg(feature = "lang-python")]
 pub mod python;
 #[cfg(feature = "lang-rust")]
