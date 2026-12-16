@@ -50,7 +50,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 197;
+const EXTRACTION_VERSION: u32 = 198;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -366,6 +366,18 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             #[cfg(feature = "lang-kotlin")]
             if pack.file_type == FileType::Kotlin
                 && let Some(parsed) = fast::kotlin::extract(
+                    &record.path,
+                    content,
+                    capture_identities,
+                    capture_sql,
+                    &pack.hooks,
+                )
+            {
+                return parsed;
+            }
+            #[cfg(feature = "lang-swift")]
+            if pack.file_type == FileType::Swift
+                && let Some(parsed) = fast::swift::extract(
                     &record.path,
                     content,
                     capture_identities,

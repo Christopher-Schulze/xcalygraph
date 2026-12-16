@@ -59,6 +59,9 @@ pub struct Lexer<'a> {
     /// Kotlin mode: nested block comments, `"""` raw strings, backtick
     /// identifiers, `$`-templates split like Python f-strings.
     kt: bool,
+    /// Swift mode: nested block comments, `"""` multiline and `#`-raw
+    /// strings, `\(`-interpolation split like Kotlin templates.
+    sw: bool,
     prev: Prev,
     /// Inside a template literal segment (between backticks and `${` opens).
     in_template: bool,
@@ -73,6 +76,10 @@ pub struct Lexer<'a> {
     /// innermost one is being scanned exactly when
     /// `interp_depths.len() + 1 == kt_stack.len()`.
     kt_stack: Vec<KtStr>,
+    /// Open Swift string literals, outermost first; an interpolation of the
+    /// innermost one is being scanned exactly when
+    /// `interp_depths.len() == sw_stack.len()`.
+    sw_stack: Vec<SwStr>,
 }
 
 /// One open Python f-string literal: its quote and prefix shape.
@@ -89,6 +96,14 @@ struct KtStr {
     raw: bool,
 }
 
+/// One open Swift string literal: its `#` count (0 for ordinary strings) and
+/// whether it is a `"""` multiline literal.
+#[derive(Clone, Copy)]
+struct SwStr {
+    hashes: u8,
+    multiline: bool,
+}
+
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a [u8]) -> Self {
         Lexer {
@@ -101,12 +116,14 @@ impl<'a> Lexer<'a> {
             c: false,
             erl: false,
             kt: false,
+            sw: false,
             prev: Prev::Start,
             in_template: false,
             subst_depths: Vec::new(),
             fstr_stack: Vec::new(),
             interp_depths: Vec::new(),
             kt_stack: Vec::new(),
+            sw_stack: Vec::new(),
         }
     }
 
@@ -160,6 +177,19 @@ impl<'a> Lexer<'a> {
     pub fn new_kt(src: &'a [u8]) -> Self {
         Lexer {
             kt: true,
+            ..Lexer::new(src)
+        }
+    }
+
+    /// Swift mode: nested block comments; regular, `"""` multiline and
+    /// `#`-raw string literals with `\(` interpolations split into literal
+    /// segments (the `\(` rides at the end of its segment, the closing `)`
+    /// at the start of the next) around interpolation expression tokens;
+    /// backtick identifiers as single words.
+    #[cfg(feature = "lang-swift")]
+    pub fn new_sw(src: &'a [u8]) -> Self {
+        Lexer {
+            sw: true,
             ..Lexer::new(src)
         }
     }
@@ -777,6 +807,111 @@ impl<'a> Lexer<'a> {
         }
         Some(self.emit(Tok::Str, start, line, bad))
     }
+
+    /// Whether the next token is a Swift string literal segment: a string is
+    /// open and none of its interpolations is being scanned.
+    fn in_sw_string(&self) -> bool {
+        self.sw && !self.sw_stack.is_empty() && self.sw_stack.len() == self.interp_depths.len() + 1
+    }
+
+    /// At `at`: a Swift raw-string opening, `#` repeated `hashes` times then
+    /// `"` (or `"""`). Returns `(hashes, multiline)` when it matches.
+    fn sw_raw_opening(&self, at: usize) -> Option<(u8, bool)> {
+        let mut pos = at;
+        let mut hashes = 0u8;
+        while self.src.get(pos) == Some(&b'#') {
+            hashes = hashes.checked_add(1)?;
+            pos += 1;
+        }
+        if hashes == 0 || self.src.get(pos) != Some(&b'"') {
+            return None;
+        }
+        let multiline =
+            self.src.get(pos + 1) == Some(&b'"') && self.src.get(pos + 2) == Some(&b'"');
+        Some((hashes, multiline))
+    }
+
+    /// The `#` count when the bytes at `pos` are `byte` repeated then the
+    /// interpolation opener for a raw string with `hashes` hashes: the caller
+    /// checks the exact shape. Returns the hashes after a backslash at `pos`.
+    fn sw_interp_hashes(&self, pos: usize) -> Option<usize> {
+        let mut at = pos + 1;
+        let mut hashes = 0usize;
+        while self.src.get(at) == Some(&b'#') {
+            hashes += 1;
+            at += 1;
+        }
+        (self.src.get(at) == Some(&b'(')).then_some(hashes)
+    }
+
+    /// One Swift string segment from `start` (`self.pos` is just past the
+    /// opening quotes or on the `)` that closed an interpolation, which rides
+    /// at the start of this segment) up to the closing quotes or the next
+    /// interpolation opener, which rides at the end of this segment.
+    fn sw_segment(&mut self, start: usize) -> Option<Token> {
+        let ctx = *self.sw_stack.last()?;
+        let line = self.line;
+        let mut bad = false;
+        loop {
+            match self.src.get(self.pos) {
+                None => {
+                    bad = true;
+                    self.sw_stack.pop();
+                    break;
+                }
+                Some(&b'\n') if !ctx.multiline => {
+                    bad = true;
+                    self.sw_stack.pop();
+                    break;
+                }
+                Some(&b'\n') => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                Some(&b'\\') => {
+                    if ctx.hashes == 0 {
+                        match self.src.get(self.pos + 1) {
+                            Some(&b'(') => {
+                                self.pos += 2;
+                                self.interp_depths.push(1);
+                                break;
+                            }
+                            Some(_) => {
+                                self.pos += 2;
+                            }
+                            None => {
+                                bad = true;
+                                self.sw_stack.pop();
+                                break;
+                            }
+                        }
+                    } else if self.sw_interp_hashes(self.pos) == Some(ctx.hashes as usize) {
+                        self.pos += 2 + ctx.hashes as usize;
+                        self.interp_depths.push(1);
+                        break;
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                Some(&b'"') => {
+                    let quotes = if ctx.multiline { 3 } else { 1 };
+                    let closes = (0..quotes).all(|q| self.src.get(self.pos + q) == Some(&b'"'))
+                        && (0..ctx.hashes as usize)
+                            .all(|h| self.src.get(self.pos + quotes + h) == Some(&b'#'));
+                    if closes {
+                        self.pos += quotes + ctx.hashes as usize;
+                        self.sw_stack.pop();
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                Some(_) => {
+                    self.pos += 1;
+                }
+            }
+        }
+        Some(self.emit(Tok::Str, start, line, bad))
+    }
 }
 
 fn is_word_start(byte: u8) -> bool {
@@ -802,6 +937,10 @@ impl<'a> Iterator for Lexer<'a> {
         if self.in_kt_string() {
             let start = self.pos;
             return self.kt_segment(start);
+        }
+        if self.in_sw_string() {
+            let start = self.pos;
+            return self.sw_segment(start);
         }
         loop {
             let byte = *self.src.get(self.pos)?;
@@ -849,7 +988,7 @@ impl<'a> Iterator for Lexer<'a> {
                         if b == b'\n' {
                             self.line += 1;
                             self.pos += 1;
-                        } else if (self.rs || self.kt)
+                        } else if (self.rs || self.kt || self.sw)
                             && b == b'/'
                             && self.src.get(self.pos + 1) == Some(&b'*')
                         {
@@ -951,7 +1090,49 @@ impl<'a> Iterator for Lexer<'a> {
                     self.kt_stack.push(KtStr { raw });
                     return self.kt_segment(start);
                 }
-                b'`' if self.kt => {
+                b'"' if self.sw => {
+                    let start = self.pos;
+                    let multiline = self.src.get(self.pos + 1) == Some(&b'"')
+                        && self.src.get(self.pos + 2) == Some(&b'"');
+                    self.pos += if multiline { 3 } else { 1 };
+                    self.sw_stack.push(SwStr {
+                        hashes: 0,
+                        multiline,
+                    });
+                    return self.sw_segment(start);
+                }
+                b'#' if self.sw && self.sw_raw_opening(self.pos).is_some() => {
+                    let start = self.pos;
+                    let (hashes, multiline) = self.sw_raw_opening(self.pos).unwrap_or((0, false));
+                    self.pos += hashes as usize + if multiline { 3 } else { 1 };
+                    self.sw_stack.push(SwStr { hashes, multiline });
+                    return self.sw_segment(start);
+                }
+                b'(' if self.sw && !self.sw_stack.is_empty() => {
+                    if let Some(depth) = self.interp_depths.last_mut() {
+                        *depth += 1;
+                    }
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    return Some(self.emit(Tok::Punct, start, line, false));
+                }
+                b')' if self.sw && !self.sw_stack.is_empty() => {
+                    let start = self.pos;
+                    if self.sw_stack.len() == self.interp_depths.len()
+                        && self.interp_depths.last().is_some_and(|depth| *depth == 1)
+                    {
+                        self.interp_depths.pop();
+                        return self.sw_segment(start);
+                    }
+                    if let Some(depth) = self.interp_depths.last_mut() {
+                        *depth -= 1;
+                    }
+                    let line = self.line;
+                    self.pos += 1;
+                    return Some(self.emit(Tok::Punct, start, line, false));
+                }
+                b'`' if self.kt || self.sw => {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 1;
@@ -1094,7 +1275,7 @@ impl<'a> Iterator for Lexer<'a> {
                         if b.is_ascii_alphanumeric()
                             || b == b'_'
                             || (b == b'.'
-                                && ((!self.rs && !self.erl)
+                                && ((!self.rs && !self.erl && !self.sw)
                                     || self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit)))
                         {
                             self.pos += 1;
