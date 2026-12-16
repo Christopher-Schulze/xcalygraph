@@ -26,6 +26,7 @@ pub mod kotlin;
     feature = "lang-kotlin",
     feature = "lang-php",
     feature = "lang-python",
+    feature = "lang-ruby",
     feature = "lang-swift",
     feature = "lang-typescript"
 ))]
@@ -34,6 +35,8 @@ pub mod lexer;
 pub mod php;
 #[cfg(feature = "lang-python")]
 pub mod python;
+#[cfg(feature = "lang-ruby")]
+pub mod ruby;
 #[cfg(feature = "lang-rust")]
 pub mod rust;
 #[cfg(feature = "lang-swift")]
