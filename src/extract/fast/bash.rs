@@ -2168,15 +2168,22 @@ impl<'a> Skim<'a> {
             (a.start, std::cmp::Reverse(a.end)).cmp(&(b.start, std::cmp::Reverse(b.end)))
         });
         let ranges: Vec<(usize, usize)> = defs.iter().map(|def| (def.start, def.end)).collect();
+        let mut line_starts: Vec<usize> = vec![0];
+        for (index, byte) in src.as_bytes().iter().enumerate() {
+            if *byte == b'\n' {
+                line_starts.push(index + 1);
+            }
+        }
         let line_at = |byte: usize| -> u32 {
-            1 + src.as_bytes()[..byte.min(src.len())]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count() as u32
+            line_starts.partition_point(|&start| start <= byte.min(src.len())) as u32
         };
         let scope_of = |position: usize| -> Option<usize> {
             let mut best: Option<usize> = None;
-            for (index, &(start, end)) in ranges.iter().enumerate() {
+            for (index, &(start, end)) in ranges
+                [..ranges.partition_point(|&(start, _)| start <= position)]
+                .iter()
+                .enumerate()
+            {
                 if start <= position && position < end {
                     let better = match best {
                         None => true,
