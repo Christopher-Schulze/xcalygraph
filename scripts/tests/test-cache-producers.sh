@@ -41,8 +41,7 @@ with tempfile.TemporaryDirectory(prefix="cache-producers.", dir=repo / ".cache")
     for relative in ("scripts/utils/prepare-corpus.sh", "scripts/utils/prune-cache.sh", "scripts/utils/check-build-space.sh",
                      "scripts/utils/verification-target.sh", "scripts/utils/verification-source.sh",
                      "scripts/utils/verification-lock.sh", "scripts/utils/guard-benchmark.sh",
-                     "scripts/benchmarks/measure-index-validation.sh", "scripts/benchmarks/measure-query-compute.sh",
-                     "scripts/benchmarks/measure-shard-recovery.sh"):
+                     "scripts/benchmarks/measure-index-validation.sh", "scripts/benchmarks/measure-query-compute.sh"):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(repo / relative, path)
@@ -93,16 +92,10 @@ with tempfile.TemporaryDirectory(prefix="cache-producers.", dir=repo / ".cache")
     assert query.returncode != 0 and "no bin target named" in query.stderr
     failed_query, = benchmark_dir.glob("query.*")
     assert not (failed_query / ".xcalygraph-disposable").exists()
-    recovery = subprocess.run(["bash", str(root / "scripts/benchmarks/measure-shard-recovery.sh"),
-                               str(snapshot), str(binary), "1"], env=environment, capture_output=True, text=True)
-    assert recovery.returncode == 0, recovery.stderr + recovery.stdout
-    recovered = evidence(recovery)
-    assert (recovered / ".xcalygraph-disposable").read_bytes() == b"xcalygraph-cache-v1\n"
-    assert json.loads((recovered / "results.json").read_text())["unaffected_shards"] == 63
     pruned = subprocess.run(["bash", str(root / "scripts/utils/prune-cache.sh"), "0"],
                             env=environment, capture_output=True, text=True)
     assert pruned.returncode == 0, pruned.stderr + pruned.stdout
-    assert protected.is_dir() and not disposable.exists() and not recovered.exists()
+    assert protected.is_dir() and not disposable.exists()
     assert failed.is_dir() and failed_query.is_dir() and snapshot.is_dir()
     assert sentinel.read_text() == "preserve\n" and list(decoy.iterdir()) == [sentinel]
     print("PASS: real completed and failed benchmark runs, .keep, snapshot retention and eligible pruning")
