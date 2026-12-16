@@ -49,7 +49,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 189;
+const EXTRACTION_VERSION: u32 = 190;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -281,6 +281,18 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             #[cfg(feature = "lang-typescript")]
             if matches!(pack.file_type, FileType::TypeScript | FileType::JavaScript)
                 && let Some(parsed) = fast::typescript::extract(
+                    &record.path,
+                    content,
+                    capture_identities,
+                    capture_sql,
+                    &pack.hooks,
+                )
+            {
+                return parsed;
+            }
+            #[cfg(feature = "lang-c")]
+            if pack.file_type == FileType::C
+                && let Some(parsed) = fast::c::extract(
                     &record.path,
                     content,
                     capture_identities,

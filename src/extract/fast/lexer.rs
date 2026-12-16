@@ -52,6 +52,8 @@ pub struct Lexer<'a> {
     py: bool,
     /// Rust mode: nested block comments, raw and byte/C strings, char-vs-lifetime quotes.
     rs: bool,
+    /// C mode: physical lines counted through backslash-newline splices in literals.
+    c: bool,
     prev: Prev,
     /// Inside a template literal segment (between backticks and `${` opens).
     in_template: bool,
@@ -81,6 +83,7 @@ impl<'a> Lexer<'a> {
             ts: false,
             py: false,
             rs: false,
+            c: false,
             prev: Prev::Start,
             in_template: false,
             subst_depths: Vec::new(),
@@ -108,6 +111,16 @@ impl<'a> Lexer<'a> {
     pub fn new_rs(src: &'a [u8]) -> Self {
         Lexer {
             rs: true,
+            ..Lexer::new(src)
+        }
+    }
+
+    /// C mode: the base scan (line/block comments, quoted strings, char literals) with
+    /// physical lines counted through backslash-newline splices inside literals.
+    #[cfg(feature = "lang-c")]
+    pub fn new_c(src: &'a [u8]) -> Self {
+        Lexer {
+            c: true,
             ..Lexer::new(src)
         }
     }
@@ -671,6 +684,20 @@ impl<'a> Iterator for Lexer<'a> {
                     self.pos += 1;
                     self.line += 1;
                 }
+                // C line splice between tokens: whitespace (physical lines still count).
+                b'\\'
+                    if self.c
+                        && (self.src.get(self.pos + 1) == Some(&b'\n')
+                            || (self.src.get(self.pos + 1) == Some(&b'\r')
+                                && self.src.get(self.pos + 2) == Some(&b'\n'))) =>
+                {
+                    self.pos += if self.src.get(self.pos + 1) == Some(&b'\r') {
+                        3
+                    } else {
+                        2
+                    };
+                    self.line += 1;
+                }
                 b'/' if !self.py && self.src.get(self.pos + 1) == Some(&b'/') => {
                     let start = self.pos;
                     let line = self.line;
@@ -772,7 +799,9 @@ impl<'a> Iterator for Lexer<'a> {
                     while let Some(&b) = self.src.get(self.pos) {
                         if kind != Tok::RawStr && b == b'\\' {
                             self.pos += 1;
-                            if (self.ts || self.rs) && self.src.get(self.pos) == Some(&b'\n') {
+                            if (self.ts || self.rs || self.c)
+                                && self.src.get(self.pos) == Some(&b'\n')
+                            {
                                 self.line += 1;
                             }
                             self.pos += 1;
