@@ -5887,7 +5887,11 @@ impl<'a> Skim<'a> {
                 &engine::compact_parameters(&format!("{prefix}{signature_text}"), &def.name, 160),
                 160,
             );
-            let line = self.line_at(def.start);
+            let line = self.line_at(if kind == SymKind::Alias {
+                def.name_byte
+            } else {
+                def.start
+            });
             let symbol_index = symbols.len();
             symbols.push(crate::domain::facts::Symbol {
                 kind: Some(kind),

@@ -66,7 +66,7 @@ pub fn index_text<'a>(facts: &mut Facts, lines: impl Iterator<Item = (u32, &'a s
                 if open.seen.len() > SECTION_TERMS {
                     open.last_line = line;
                     open.flush(facts, line);
-                    open.start(line, token, owner);
+                    open.start(line, text, owner);
                     open.seen.insert(xxh3_64(token.as_bytes()));
                 }
                 if !open.terms.is_empty() {
@@ -140,6 +140,39 @@ mod tests {
         index_lines(&mut facts, "##\n# User Database\n##\n");
         assert_eq!(facts.symbols[0].name, "# User Database");
         assert_eq!(facts.symbols[0].line, 2);
+    }
+
+    #[test]
+    fn overflow_section_is_named_by_its_line_not_the_trigger_token() {
+        let words: Vec<String> = (0..250u32).map(|index| format!("tok{index:03}")).collect();
+        let text = format!(
+            "# Head\n{}\nDEEP_MODE alpha beta gamma delta epsilon zeta\n",
+            words.join(" ")
+        );
+        let mut facts = Facts {
+            lines: 3,
+            ..Facts::default()
+        };
+        index_lines(&mut facts, &text);
+        assert!(
+            facts
+                .symbols
+                .iter()
+                .any(|symbol| symbol.name.contains("DEEP_MODE")),
+            "no section named by its line: {:?}",
+            facts
+                .symbols
+                .iter()
+                .map(|symbol| symbol.name)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !facts
+                .symbols
+                .iter()
+                .any(|symbol| symbol.name == "deep" || symbol.name == "epsilon"),
+            "trigger token still names a section"
+        );
     }
 
     #[test]

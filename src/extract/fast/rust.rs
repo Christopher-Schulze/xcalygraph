@@ -4555,7 +4555,11 @@ impl<'a> Parser<'a> {
             start: self.byte_of(start_tok),
             end,
             name_tok: name_tok as u32,
-            line: self.toks[start_tok].line,
+            line: if kind == SymKind::Alias {
+                self.toks[name_tok].line
+            } else {
+                self.toks[start_tok].line
+            },
             body_start,
             owner,
             impl_id,

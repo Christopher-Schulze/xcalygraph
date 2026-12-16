@@ -5113,7 +5113,11 @@ impl<'a> Skim<'a> {
                 name: def.name.into(),
                 parent: parent.and_then(|p| u32::try_from(p).ok()),
                 owner: owner.into(),
-                line: line_at(def.start),
+                line: line_at(if kind == SymKind::Alias {
+                    def.name_start
+                } else {
+                    def.start
+                }),
                 // A node ending on its terminating newline (macro definitions)
                 // reports the following row as its end line.
                 end_line: line_at(
@@ -5412,6 +5416,10 @@ mod tests {
         "unsigned long hash(void);\n",
         "int add(int a, char *b);\nint sub(int a, int b) {}\n",
         "typedef struct {} Hidden;\n",
+        "typedef struct {\n  int x;\n  char *label;\n} RanState;\n",
+        "typedef enum {\n  RED,\n  GREEN\n} Color;\n",
+        "typedef union {\n  int i;\n  float f;\n} Value;\n",
+        "typedef struct { int x; } *PointPtr;\n",
         "int f(void) { return 1; }\n",
         "int f(int x) { return x; }\n",
         "int calls(void) { sink(1); }\n",
@@ -5464,6 +5472,35 @@ mod tests {
     ];
 
     #[test]
+    fn typedef_name_line_is_the_declarator_line() {
+        let parsed = engine_parsed(
+            "fixture.c",
+            b"typedef struct {\n  int x;\n} RanState;\ntypedef enum {\n  RED\n} Color;\n",
+        );
+        let mut lines = Vec::new();
+        for symbol in &parsed.facts.symbols {
+            if symbol.name == "RanState" || symbol.name == "Color" {
+                lines.push((symbol.name, symbol.line));
+            }
+        }
+        assert_eq!(
+            lines,
+            vec![
+                ("RanState".to_owned().into(), 3),
+                ("Color".to_owned().into(), 6)
+            ]
+        );
+        let parsed = engine_parsed_cpp("fixture.cc", b"typedef struct {\n  int x;\n} Point;\n");
+        let mut found = None;
+        for symbol in &parsed.facts.symbols {
+            if symbol.name == "Point" {
+                found = Some(symbol.line);
+            }
+        }
+        assert_eq!(found, Some(3));
+    }
+
+    #[test]
     fn differential_oracle_c_fixtures_match() {
         let mut diffs = Vec::new();
         for (index, source) in MATCH_FIXTURES.iter().enumerate() {
@@ -5491,6 +5528,8 @@ mod tests {
 
     const CPP_MATCH_FIXTURES: &[&str] = &[
         "class A : public B {};\n",
+        "typedef struct {\n  int x;\n} Point;\n",
+        "typedef enum {\n  A,\n  B\n} Kind;\n",
         "class A : public ns::B<T> {};\n",
         "struct S { virtual ~S(); };\n",
         "void f(void) { delete p; }\n",

@@ -141,6 +141,9 @@ struct RawDef<'tree> {
     name: Name,
     source_identity: Option<String>,
     name_node: usize,
+    /// Name node's line for type definitions: the declarator name can sit far
+    /// below the node start (`typedef struct { ... } Name;`).
+    name_line: u32,
     owner: Option<String>,
     /// Last clause of a multi-clause definition (Elixir `def f(nil)` then `def f(x)`).
     last_clause: Option<Node<'tree>>,
@@ -1090,6 +1093,9 @@ fn collect(
             entry.source_identity =
                 source_definition_identity(path, primary_node, &entry.name, source);
             entry.name_node = name.id();
+            if kind == "type" {
+                entry.name_line = row(name);
+            }
             if let Some(owner) = get("owner") {
                 entry.owner = Some(type_name(text(owner)));
             } else if let Some(owner) = rust_associated_type_owner(primary_node, path) {
@@ -2277,7 +2283,11 @@ fn assemble(assembly: Assembly) -> Parsed {
             name: def.name,
             parent: parent.and_then(|p| u32::try_from(p).ok()),
             owner: owner.into(),
-            line: row(node),
+            line: if def.name_line > 0 {
+                def.name_line
+            } else {
+                row(node)
+            },
             end_line: def.last_clause.unwrap_or(node).end_position().row as u32 + 1,
             signature: signature.into(),
             doc: doc_comment(node, source).into(),
