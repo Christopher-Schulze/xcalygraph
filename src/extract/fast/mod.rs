@@ -10,6 +10,8 @@
 pub mod bash;
 #[cfg(feature = "lang-c")]
 pub mod c;
+#[cfg(feature = "lang-elixir")]
+pub mod elixir;
 #[cfg(feature = "lang-erlang")]
 pub mod erlang;
 #[cfg(feature = "lang-go")]

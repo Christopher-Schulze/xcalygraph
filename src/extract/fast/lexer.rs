@@ -67,6 +67,10 @@ pub struct Lexer<'a> {
     /// and heredocs rejected as bad, `@`/`$` variables as words, newline
     /// tokens, and `?`/`!` identifier suffixes.
     rb: bool,
+    /// Elixir mode: `#` comments, newline tokens, quoted strings with
+    /// `#{}` interpolations, triple heredocs, sigils as opaque tokens,
+    /// `?x` char literals and qualified aliases as single words.
+    el: bool,
     prev: Prev,
     /// Inside a template literal segment (between backticks and `${` opens).
     in_template: bool,
@@ -87,6 +91,8 @@ pub struct Lexer<'a> {
     sw_stack: Vec<SwStr>,
     /// Open Ruby double-quoted/backtick string literals, outermost first.
     rb_stack: Vec<RbStr>,
+    /// Open Elixir string/charlist literals, outermost first.
+    el_stack: Vec<ElStr>,
 }
 
 /// One open Python f-string literal: its quote and prefix shape.
@@ -118,6 +124,13 @@ struct RbStr {
     quote: u8,
 }
 
+/// One open Elixir quoted literal: quote byte and whether it is triple-quoted.
+#[derive(Clone, Copy)]
+struct ElStr {
+    quote: u8,
+    triple: bool,
+}
+
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a [u8]) -> Self {
         Lexer {
@@ -132,6 +145,7 @@ impl<'a> Lexer<'a> {
             kt: false,
             sw: false,
             rb: false,
+            el: false,
             prev: Prev::Start,
             in_template: false,
             subst_depths: Vec::new(),
@@ -140,6 +154,7 @@ impl<'a> Lexer<'a> {
             kt_stack: Vec::new(),
             sw_stack: Vec::new(),
             rb_stack: Vec::new(),
+            el_stack: Vec::new(),
         }
     }
 
@@ -219,6 +234,18 @@ impl<'a> Lexer<'a> {
     pub fn new_rb(src: &'a [u8]) -> Self {
         Lexer {
             rb: true,
+            ..Lexer::new(src)
+        }
+    }
+
+    /// Elixir mode: `#` line comments, newline tokens, double/single quoted
+    /// strings and heredocs split at `#{` interpolations, sigils as opaque
+    /// tokens (lowercase interpolated sigils parsed by the skim), `?x` char
+    /// literals, and qualified aliases (`Plug.HTML`) as one word.
+    #[cfg(feature = "lang-elixir")]
+    pub fn new_el(src: &'a [u8]) -> Self {
+        Lexer {
+            el: true,
             ..Lexer::new(src)
         }
     }
@@ -959,6 +986,269 @@ impl<'a> Lexer<'a> {
         Some(self.emit(Tok::Str, start, line, bad))
     }
 
+    fn in_el_string(&self) -> bool {
+        self.el && !self.el_stack.is_empty() && self.el_stack.len() == self.interp_depths.len() + 1
+    }
+
+    fn el_segment(&mut self, start: usize) -> Option<Token> {
+        let ctx = *self.el_stack.last()?;
+        let line = self.line;
+        let mut bad = false;
+        loop {
+            match self.src.get(self.pos) {
+                None => {
+                    bad = true;
+                    self.el_stack.pop();
+                    break;
+                }
+                Some(&b'\\') => {
+                    self.pos += 1;
+                    match self.src.get(self.pos) {
+                        Some(&b'\n') => {
+                            self.line += 1;
+                            self.pos += 1;
+                        }
+                        Some(_) => self.pos += 1,
+                        None => {
+                            bad = true;
+                            self.el_stack.pop();
+                            break;
+                        }
+                    }
+                }
+                Some(&b'\n') => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                Some(&b'#') if self.src.get(self.pos + 1) == Some(&b'{') => {
+                    self.pos += 2;
+                    self.interp_depths.push(1);
+                    break;
+                }
+                Some(&byte) if byte == ctx.quote => {
+                    if ctx.triple {
+                        if self.src.get(self.pos + 1) == Some(&ctx.quote)
+                            && self.src.get(self.pos + 2) == Some(&ctx.quote)
+                        {
+                            self.pos += 3;
+                            self.el_stack.pop();
+                            break;
+                        }
+                        self.pos += 1;
+                    } else {
+                        self.pos += 1;
+                        self.el_stack.pop();
+                        break;
+                    }
+                }
+                Some(_) => self.pos += 1,
+            }
+        }
+        Some(self.emit(Tok::Str, start, line, bad))
+    }
+
+    /// Elixir char literal `?x` or `?\n`: one token, else a plain `?`.
+    fn el_char_or_punct(&mut self) -> Token {
+        let start = self.pos;
+        let line = self.line;
+        match self.src.get(start + 1) {
+            Some(&b'\\') => {
+                self.pos = start + 2;
+                if let Some(&next) = self.src.get(self.pos) {
+                    let len = if next < 0x80 {
+                        1
+                    } else if next < 0xe0 {
+                        2
+                    } else if next < 0xf0 {
+                        3
+                    } else {
+                        4
+                    };
+                    self.pos += len;
+                }
+                self.emit(Tok::Rune, start, line, false)
+            }
+            Some(&next) if !next.is_ascii_whitespace() => {
+                let len = if next < 0x80 {
+                    1
+                } else if next < 0xe0 {
+                    2
+                } else if next < 0xf0 {
+                    3
+                } else {
+                    4
+                };
+                self.pos = start + 1 + len;
+                self.emit(Tok::Rune, start, line, false)
+            }
+            _ => {
+                self.pos += 1;
+                self.emit(Tok::Punct, start, line, false)
+            }
+        }
+    }
+
+    /// Elixir sigil from `~`: opaque token with paired-delimiter nesting;
+    /// lowercase sigils with interpolation are marked bad so the engine parses.
+    fn el_sigil(&mut self) -> Option<Token> {
+        let start = self.pos;
+        let line = self.line;
+        if start > 0 && matches!(self.src[start - 1], b'=' | b'<') {
+            return None;
+        }
+        let first = *self.src.get(start + 1)?;
+        if !first.is_ascii_alphabetic() {
+            return None;
+        }
+        let lower = first.is_ascii_lowercase();
+        let mut at = start + 2;
+        if !lower {
+            while self
+                .src
+                .get(at)
+                .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                at += 1;
+            }
+        }
+        let mut triple = false;
+        let mut open = *self.src.get(at)?;
+        let mut content_start = at + 1;
+        if matches!(open, b'"' | b'\'')
+            && self.src.get(at + 1) == Some(&open)
+            && self.src.get(at + 2) == Some(&open)
+        {
+            triple = true;
+            content_start = at + 3;
+        }
+        let close = match open {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            b'<' => b'>',
+            other => other,
+        };
+        if !matches!(
+            open,
+            b'"' | b'\'' | b'(' | b'[' | b'{' | b'<' | b'|' | b'/' | b'`'
+        ) {
+            return None;
+        }
+        let mut opening_bad = false;
+        if triple && !matches!(self.src.get(content_start), Some(b'\n' | b'\r')) {
+            opening_bad = true;
+        }
+        self.pos = content_start;
+        let mut depth = 1usize;
+        let mut bad = true;
+        let mut bad_close = false;
+        while let Some(&byte) = self.src.get(self.pos) {
+            if !triple && open != close && byte == open {
+                depth += 1;
+                self.pos += 1;
+            } else if !triple && byte == close {
+                depth -= 1;
+                self.pos += 1;
+                if depth == 0 {
+                    bad = false;
+                    break;
+                }
+            } else if triple {
+                if byte == close
+                    && self.src.get(self.pos + 1) == Some(&close)
+                    && self.src.get(self.pos + 2) == Some(&close)
+                {
+                    let line_start = self.src[..self.pos]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |index| index + 1);
+                    let clean = self.src[line_start..self.pos]
+                        .iter()
+                        .all(|b| matches!(b, b' ' | b'\t' | b'\r'));
+                    if clean {
+                        self.pos += 3;
+                        bad = false;
+                        break;
+                    }
+                    bad_close = true;
+                    self.pos += 1;
+                    continue;
+                }
+                if byte == b'\\' {
+                    self.pos += 1;
+                }
+                if self.src.get(self.pos) == Some(&b'\n') {
+                    self.line += 1;
+                }
+                self.pos += 1;
+            } else if byte == b'\\' {
+                self.pos += 1;
+                if let Some(&next) = self.src.get(self.pos) {
+                    if next == b'\n' {
+                        self.line += 1;
+                    }
+                    self.pos += 1;
+                }
+            } else {
+                if byte == b'\n' {
+                    self.line += 1;
+                }
+                self.pos += 1;
+            }
+        }
+        let _ = &mut open;
+        while self
+            .src
+            .get(self.pos)
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        {
+            self.pos += 1;
+        }
+        Some(self.emit(Tok::RawStr, start, line, bad || opening_bad || bad_close))
+    }
+
+    fn el_word(&mut self, start: usize) -> Token {
+        let line = self.line;
+        let first = self.src.get(start).copied().unwrap_or_default();
+        let after_atom_colon =
+            start > 0 && self.src[start - 1] == b':' && (start < 2 || self.src[start - 2] != b':');
+        if first.is_ascii_uppercase() && !after_atom_colon {
+            self.pos = start + 1;
+            while self.src.get(self.pos).is_some_and(|&b| is_word_part(b)) {
+                self.pos += 1;
+            }
+            while self.src.get(self.pos) == Some(&b'.')
+                && self
+                    .src
+                    .get(self.pos + 1)
+                    .is_some_and(|b| b.is_ascii_uppercase())
+            {
+                self.pos += 2;
+                while self.src.get(self.pos).is_some_and(|&b| is_word_part(b)) {
+                    self.pos += 1;
+                }
+            }
+            return self.emit(Tok::Word, start, line, false);
+        }
+        self.pos = start + 1;
+        while self.src.get(self.pos).is_some_and(|&b| is_word_part(b)) {
+            self.pos += 1;
+        }
+        if matches!(self.src.get(self.pos), Some(b'?' | b'!')) {
+            let suffix_end = self.pos + 1;
+            if self
+                .src
+                .get(suffix_end)
+                .is_some_and(|&b| is_word_part(b) || matches!(b, b'?' | b'!'))
+            {
+                self.pos = suffix_end;
+                return self.emit(Tok::Word, start, line, true);
+            }
+            self.pos += 1;
+        }
+        self.emit(Tok::Word, start, line, false)
+    }
+
     fn rb_at_line_start(&self, pos: usize) -> bool {
         let mut at = pos;
         while at > 0 {
@@ -1278,13 +1568,17 @@ impl<'a> Iterator for Lexer<'a> {
             let start = self.pos;
             return self.rb_segment(start);
         }
+        if self.in_el_string() {
+            let start = self.pos;
+            return self.el_segment(start);
+        }
         loop {
             let byte = *self.src.get(self.pos)?;
             match byte {
                 b' ' | b'\t' | b'\r' => {
                     self.pos += 1;
                 }
-                b'\n' if self.rb => {
+                b'\n' if self.rb || self.el => {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 1;
@@ -1297,7 +1591,7 @@ impl<'a> Iterator for Lexer<'a> {
                     self.line += 1;
                 }
                 b'\\'
-                    if self.rb
+                    if (self.rb || self.el)
                         && (self.src.get(self.pos + 1) == Some(&b'\n')
                             || (self.src.get(self.pos + 1) == Some(&b'\r')
                                 && self.src.get(self.pos + 2) == Some(&b'\n'))) =>
@@ -1323,7 +1617,11 @@ impl<'a> Iterator for Lexer<'a> {
                     };
                     self.line += 1;
                 }
-                b'/' if !self.py && !self.rb && self.src.get(self.pos + 1) == Some(&b'/') => {
+                b'/' if !self.py
+                    && !self.rb
+                    && !self.el
+                    && self.src.get(self.pos + 1) == Some(&b'/') =>
+                {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 2;
@@ -1335,7 +1633,11 @@ impl<'a> Iterator for Lexer<'a> {
                     }
                     return Some(self.emit(Tok::LineComment, start, line, false));
                 }
-                b'/' if !self.py && !self.rb && self.src.get(self.pos + 1) == Some(&b'*') => {
+                b'/' if !self.py
+                    && !self.rb
+                    && !self.el
+                    && self.src.get(self.pos + 1) == Some(&b'*') =>
+                {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 2;
@@ -1472,6 +1774,40 @@ impl<'a> Iterator for Lexer<'a> {
                     let start = self.pos;
                     return Some(self.rb_block_comment(start));
                 }
+                b'#' if self.el => {
+                    let start = self.pos;
+                    let line = self.line;
+                    while let Some(&b) = self.src.get(self.pos) {
+                        if b == b'\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    return Some(self.emit(Tok::LineComment, start, line, false));
+                }
+                b'"' | b'\'' if self.el => {
+                    let start = self.pos;
+                    let triple = self.src.get(self.pos + 1) == Some(&byte)
+                        && self.src.get(self.pos + 2) == Some(&byte);
+                    self.pos += if triple { 3 } else { 1 };
+                    self.el_stack.push(ElStr {
+                        quote: byte,
+                        triple,
+                    });
+                    return self.el_segment(start);
+                }
+                b'~' if self.el => {
+                    if let Some(token) = self.el_sigil() {
+                        return Some(token);
+                    }
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    return Some(self.emit(Tok::Punct, start, line, false));
+                }
+                b'?' if self.el => {
+                    return Some(self.el_char_or_punct());
+                }
                 b'#' if self.rb => {
                     let start = self.pos;
                     let line = self.line;
@@ -1521,6 +1857,30 @@ impl<'a> Iterator for Lexer<'a> {
                 b'"' | b'\'' if self.py => {
                     let start = self.pos;
                     return Some(self.py_string(start, false, false));
+                }
+                b'{' if self.el => {
+                    if let Some(depth) = self.interp_depths.last_mut() {
+                        *depth += 1;
+                    }
+                    let start = self.pos;
+                    let line = self.line;
+                    self.pos += 1;
+                    return Some(self.emit(Tok::Punct, start, line, false));
+                }
+                b'}' if self.el => {
+                    let start = self.pos;
+                    if self.el_stack.len() == self.interp_depths.len()
+                        && self.interp_depths.last().is_some_and(|depth| *depth == 1)
+                    {
+                        self.interp_depths.pop();
+                        return self.el_segment(start);
+                    }
+                    if let Some(depth) = self.interp_depths.last_mut() {
+                        *depth -= 1;
+                    }
+                    let line = self.line;
+                    self.pos += 1;
+                    return Some(self.emit(Tok::Punct, start, line, false));
                 }
                 b'{' if self.rb => {
                     if let Some(depth) = self.interp_depths.last_mut() {
@@ -1748,6 +2108,9 @@ impl<'a> Iterator for Lexer<'a> {
                 _ if self.rs && is_word_start(byte) => {
                     return Some(self.rs_word());
                 }
+                _ if self.el && is_word_start(byte) => {
+                    return Some(self.el_word(self.pos));
+                }
                 _ if self.rb && (is_word_start(byte) || byte == b'@' || byte == b'$') => {
                     return Some(self.rb_word(self.pos));
                 }
@@ -1789,7 +2152,7 @@ impl<'a> Iterator for Lexer<'a> {
                         if b.is_ascii_alphanumeric()
                             || b == b'_'
                             || (b == b'.'
-                                && ((!self.rs && !self.erl && !self.sw && !self.rb)
+                                && ((!self.rs && !self.erl && !self.sw && !self.rb && !self.el)
                                     || self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit)))
                         {
                             self.pos += 1;
