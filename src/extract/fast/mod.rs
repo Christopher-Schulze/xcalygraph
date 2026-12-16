@@ -12,9 +12,12 @@ pub mod bash;
 pub mod c;
 #[cfg(feature = "lang-go")]
 pub mod go;
+#[cfg(feature = "lang-java")]
+pub mod java;
 #[cfg(any(
     feature = "lang-c",
     feature = "lang-go",
+    feature = "lang-java",
     feature = "lang-php",
     feature = "lang-python",
     feature = "lang-typescript"
