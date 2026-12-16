@@ -18,6 +18,8 @@ pub mod erlang;
 pub mod go;
 #[cfg(feature = "lang-java")]
 pub mod java;
+#[cfg(feature = "lang-julia")]
+pub mod julia;
 #[cfg(feature = "lang-kotlin")]
 pub mod kotlin;
 #[cfg(any(
@@ -47,6 +49,19 @@ pub mod swift;
 pub mod typescript;
 
 /// One comment's text with its markers removed, per line (mirrors the engine).
+#[cfg(any(
+    feature = "lang-bash",
+    feature = "lang-c",
+    feature = "lang-elixir",
+    feature = "lang-erlang",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-php",
+    feature = "lang-ruby",
+    feature = "lang-swift",
+    feature = "lang-typescript"
+))]
 fn strip_comment(text: &str) -> String {
     // Byte-wise twin of the engine's trim chain: every `trim_*_matches` with a
     // string pattern builds a searcher, which dominated doc extraction.
@@ -174,6 +189,20 @@ mod support {
             return Some(diff);
         }
         if let Some(diff) = vec_diff("refs", &a.refs, &b.refs) {
+            return Some(diff);
+        }
+        if let Some(diff) = vec_diff(
+            "julia_builtin_calls",
+            &a.julia_builtin_calls,
+            &b.julia_builtin_calls,
+        ) {
+            return Some(diff);
+        }
+        if let Some(diff) = vec_diff(
+            "julia_call_arguments",
+            &a.julia_call_arguments,
+            &b.julia_call_arguments,
+        ) {
             return Some(diff);
         }
         if let Some(diff) = vec_diff("bindings", &a.bindings, &b.bindings) {
