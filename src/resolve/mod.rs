@@ -45,7 +45,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 173;
+pub const RESOLVE_VERSION: u32 = 174;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1628,13 +1628,13 @@ impl<'a> Index<'a> {
     /// A bare Rust type name is a generic parameter or a type in scope, never an associated type.
     fn without_rust_associated_types(
         &self,
-        file: u32,
+        file_type: Option<FileType>,
         reference: &Ref,
         outcome: Outcome,
     ) -> Outcome {
         if reference.kind != RefKind::Type
             || reference.qualifier.is_some()
-            || self.file_type(file) != Some(FileType::Rust)
+            || file_type != Some(FileType::Rust)
         {
             return outcome;
         }
@@ -2178,6 +2178,9 @@ impl<'a> Index<'a> {
         };
         let file_node = self.symbols.len() as u32 + file;
         let is_document = self.input.files[file as usize].role == Role::Doc;
+        // Loop-invariant: loading it per reference repeated the bounds check and indexed
+        // load for every ref of this file (TASK 223 profile).
+        let file_type = self.input.files[file as usize].file_type;
         if !is_document {
             for key in &facts.config_keys {
                 resolved.evidence.push((
@@ -2193,7 +2196,7 @@ impl<'a> Index<'a> {
         let mut mention_owner: Option<(u32, u32)> = None;
         // Taken, not borrowed: dropped when this file is done.
         let references = std::mem::take(&mut *lock(&self.input.refs[file as usize]));
-        let linked_chains = (self.file_type(file) == Some(FileType::Rust))
+        let linked_chains = (file_type == Some(FileType::Rust))
             .then(|| self.linked_rust_chains(file, imports, &references));
         for (reference_index, reference) in references.iter().enumerate() {
             let local_reference = u32::try_from(reference_index).ok();
@@ -2217,24 +2220,23 @@ impl<'a> Index<'a> {
             if reference.kind == RefKind::EnvMention {
                 continue;
             }
-            let source_rust_cfg = if self.file_type(file) == Some(FileType::Rust)
-                && source < self.symbols.len() as u32
-            {
-                self.symbols[source as usize].flags
-                    & (facts::FLAG_RUST_CFG_UNIX | facts::FLAG_RUST_CFG_NOT_UNIX)
-            } else {
-                0
-            };
+            let source_rust_cfg =
+                if file_type == Some(FileType::Rust) && source < self.symbols.len() as u32 {
+                    self.symbols[source as usize].flags
+                        & (facts::FLAG_RUST_CFG_UNIX | facts::FLAG_RUST_CFG_NOT_UNIX)
+                } else {
+                    0
+                };
             let source_identity = local_reference
                 .and_then(|index| facts.source_identity(SourceIdentityKind::Reference, index));
             let julia_builtin = local_reference.filter(|&index| {
-                self.file_type(file) == Some(FileType::Julia) && facts.is_julia_builtin_call(index)
+                file_type == Some(FileType::Julia) && facts.is_julia_builtin_call(index)
             });
-            let python_shadowed = self.file_type(file) == Some(FileType::Python)
+            let python_shadowed = file_type == Some(FileType::Python)
                 && local_reference.and_then(|index| {
                     facts.source_identity(SourceIdentityKind::PythonShadowedImport, index)
                 }) == Some("shadowed");
-            let python_fallback = (self.file_type(file) == Some(FileType::Python))
+            let python_fallback = (file_type == Some(FileType::Python))
                 .then(|| {
                     local_reference.and_then(|index| {
                         facts.source_identity(
@@ -2258,7 +2260,7 @@ impl<'a> Index<'a> {
                     });
                 (!receiver_bound).then_some(Outcome::Ambiguous)
             } else {
-                (self.file_type(file) == Some(FileType::Python)
+                (file_type == Some(FileType::Python)
                     && source_identity != Some("python-list-global"))
                 .then(|| self.python_import_reference(file, facts, imports, reference))
                 .flatten()
@@ -2284,7 +2286,7 @@ impl<'a> Index<'a> {
                                     },
                                 )
                             });
-                        self.without_rust_associated_types(file, reference, outcome)
+                        self.without_rust_associated_types(file_type, reference, outcome)
                     }
                     // A value reference only counts when it certainly names a symbol: no fallback,
                     // no ambiguity count (most identifiers are locals).
@@ -2393,14 +2395,14 @@ impl<'a> Index<'a> {
             }
             match outcome {
                 Outcome::Targets(targets, confidence) => {
-                    let source_is_test =
-                        if self.file_type(file) == Some(FileType::Rust) && source < file_node {
-                            let flags = self.symbols[source as usize].flags;
-                            flags & (facts::FLAG_TEST | facts::FLAG_ENTRY)
-                                == facts::FLAG_TEST | facts::FLAG_ENTRY
-                        } else {
-                            file_is_test || (source < file_node && self.is_test(source))
-                        };
+                    let source_is_test = if file_type == Some(FileType::Rust) && source < file_node
+                    {
+                        let flags = self.symbols[source as usize].flags;
+                        flags & (facts::FLAG_TEST | facts::FLAG_ENTRY)
+                            == facts::FLAG_TEST | facts::FLAG_ENTRY
+                    } else {
+                        file_is_test || (source < file_node && self.is_test(source))
+                    };
                     let mut kind = match reference.kind {
                         RefKind::Call => EdgeKind::Calls,
                         RefKind::Value => EdgeKind::Uses,
@@ -2443,7 +2445,7 @@ impl<'a> Index<'a> {
                     for (target, target_confidence) in targets {
                         // Go T(x) converts a value when T resolves to a type; it does not call T.
                         let kind = if reference.kind == RefKind::Call
-                            && self.file_type(file) == Some(FileType::Go)
+                            && file_type == Some(FileType::Go)
                             && self
                                 .symbols
                                 .get(target as usize)
@@ -2468,12 +2470,9 @@ impl<'a> Index<'a> {
                             EdgeKind::Implements
                         } else if kind == EdgeKind::Uses
                             && reference.kind == RefKind::Value
-                            && matches!(
-                                self.file_type(file),
-                                Some(FileType::Pascal | FileType::Ruby)
-                            )
+                            && matches!(file_type, Some(FileType::Pascal | FileType::Ruby))
                             && self.symbols[target as usize].kind.is_callable()
-                            && (self.file_type(file) != Some(FileType::Pascal)
+                            && (file_type != Some(FileType::Pascal)
                                 || parameter_count(
                                     &self.symbols[target as usize].signature,
                                     &self.symbols[target as usize].name,
@@ -2491,14 +2490,14 @@ impl<'a> Index<'a> {
                         };
                         // Julia `Base.length(q::Queue)` extends a generic function: a call of
                         // `length` reaches it only for arguments of that type.
-                        let dispatch = self.file_type(file) == Some(FileType::Julia)
+                        let dispatch = file_type == Some(FileType::Julia)
                             && reference.qualifier.is_none()
                             && self.symbols[target as usize]
                                 .signature
                                 .contains(&format!("Base.{}(", reference.name));
                         // C++: an unqualified name reaches a namespace that encloses the
                         // reference; another namespace needs a `using` the graph does not track.
-                        let foreign_namespace = self.file_type(file) == Some(FileType::Cpp)
+                        let foreign_namespace = file_type == Some(FileType::Cpp)
                             && reference.qualifier.is_none()
                             && source < file_node
                             && !self
