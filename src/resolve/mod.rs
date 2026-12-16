@@ -1870,15 +1870,13 @@ impl<'a> Index<'a> {
         let facts = self.facts(file)?;
         let base = self.base[file as usize];
         // An object literal of this file: `const config = { total() {} }`, `config.total()`.
-        if let Some(object) = facts
-            .symbols
-            .iter()
-            .position(|symbol| symbol.parent.is_none() && *symbol.name == *qualifier)
+        if let Some(object) = self
+            .named_symbols(file, facts, qualifier)
+            .find(|(_, symbol)| symbol.parent.is_none() && *symbol.name == *qualifier)
+            .map(|(local, _)| local)
         {
-            let members: Ids = facts
-                .symbols
-                .iter()
-                .enumerate()
+            let members: Ids = self
+                .named_symbols(file, facts, &reference.name)
                 .filter(|(_, symbol)| {
                     symbol.parent == Some(object as u32) && *symbol.name == *reference.name
                 })
@@ -1909,10 +1907,8 @@ impl<'a> Index<'a> {
             qualifier
         };
 
-        let found: Ids = facts
-            .symbols
-            .iter()
-            .enumerate()
+        let found: Ids = self
+            .named_symbols(file, facts, &reference.name)
             .filter(|(_, symbol)| {
                 *symbol.name == *reference.name
                     && owner_of(&symbol.signature, &symbol.name)
