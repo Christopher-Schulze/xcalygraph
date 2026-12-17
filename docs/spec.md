@@ -2,6 +2,7 @@
 
 ## 1. Scope
 
+- Purpose: Agent Context Intelligence, verified structural context for AI agents.
 - Input: one root directory. Output: a persistent index per root plus command output on stdout.
 - Offline and deterministic: no LLM, no network except `update`; the same index and arguments yield byte-identical output.
 - Consumer: AI agents through the CLI and the embedded skill (section 10).

@@ -1,4 +1,5 @@
-//! SilphScope: dense, agent-readable code graphs and analyses for AI agents.
+//! SilphScope, Agent Context Intelligence: dense, agent-readable code graphs and analyses for
+//! AI agents.
 
 mod app;
 mod cli;

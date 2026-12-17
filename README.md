@@ -1,6 +1,6 @@
 # SilphScope
 
-**The code graph built for AI agents.**
+**Agent Context Intelligence: the code graph built for AI agents.**
 
 One static binary turns any repository into a precise, verifiable map of symbols, calls, imports, implementations and tests, and answers an agent's structural questions in a few hundred tokens. No LLM, no service, no runtime dependencies.
 
