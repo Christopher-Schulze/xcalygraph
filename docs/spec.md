@@ -400,7 +400,7 @@ Location: `<index-dir>/<root basename>-<XXH3-64 hex of the canonical root path>/
 | item | value |
 |------|-------|
 | source | `skills/xcalygraph/SKILL.md`, embedded in the binary |
-| content | purpose; which command fits which question and when `rg` or direct reads are better; every command; NAME forms; useful flags; output markers; exit codes |
+| content | purpose; how the index comes into being; how far facts and empty answers can be trusted; which command fits which question and when `rg` or direct reads are better; every command; NAME forms; useful flags; output markers; exit codes |
 | size | max 1000 tokens |
 | install | running binary -> `~/.local/bin/xcalygraph` (`$XCALYGRAPH_INSTALL_DIR`) by temp file plus rename unless it runs from there; skill -> `~/.agents/skills/xcalygraph/SKILL.md` plus `.version` stamp, written atomically; symlink `~/.claude/skills/xcalygraph` -> skill directory when `~/.claude` exists and the link is absent (`--no-link` skips it; foreign entries are reported, never replaced); `--skill-only` skips the binary; PATH problems (directory missing from PATH, another binary first) reported, shell files never edited |
 | update source | GitHub Releases of the project repository; assets `xcalygraph-<version>-<os>-<arch>.tar.gz` and `SHA256SUMS` |

@@ -722,7 +722,18 @@ mod tests {
         // Shrink the only section: patching appends the small replacement and
         // abandons the big extent, leaving the file mostly free space.
         let small: [&[u8]; 1] = [b"tiny"];
-        assert!(patch_sections(&path, Kind::Image, &small).is_ok());
+        let patched = patch_sections(&path, Kind::Image, &small);
+        if cfg!(target_os = "macos") {
+            assert!(patched.is_ok());
+        }
+        if patched.is_err() {
+            // No cloning on this file system: the same patch on a plain copy.
+            let copy = dir.path().join("copy");
+            fs::copy(&path, &copy)?;
+            let existing = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
+            patch_clone(&existing, &copy, &small)?;
+            fs::rename(&copy, &path)?;
+        }
         let fragmented = fs::metadata(&path)?.len();
         assert!(
             fragmented >= bloated,
@@ -731,7 +742,8 @@ mod tests {
         // The next change past the half-free mark refuses to patch; the caller
         // rewrites whole and the file shrinks back.
         let changed: [&[u8]; 1] = [b"tiny!"];
-        assert!(patch_sections(&path, Kind::Image, &changed).is_err());
+        let refused = patch_sections(&path, Kind::Image, &changed).map_err(|e| e.to_string());
+        assert_eq!(refused, Err("image mostly free space".to_owned()));
         write_sections(&path, Kind::Image, &changed)?;
         let compact = fs::metadata(&path)?.len();
         assert!(

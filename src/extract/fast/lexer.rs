@@ -72,6 +72,13 @@ pub struct Lexer<'a> {
     /// `?x` char literals and qualified aliases as single words.
     el: bool,
     prev: Prev,
+    /// TypeScript/JavaScript mode, per open parenthesis: the head of `if`, `while`, `for` or
+    /// `with`, behind which a statement and so a regex may start.
+    heads: Vec<bool>,
+    /// The previous significant token is such a keyword.
+    head: bool,
+    /// The previous significant token is a dot.
+    dot: bool,
     /// Inside a template literal segment (between backticks and `${` opens).
     in_template: bool,
     /// Brace depth per open `${` substitution, innermost last.
@@ -147,6 +154,9 @@ impl<'a> Lexer<'a> {
             rb: false,
             el: false,
             prev: Prev::Start,
+            heads: Vec::new(),
+            head: false,
+            dot: false,
             in_template: false,
             subst_depths: Vec::new(),
             fstr_stack: Vec::new(),
@@ -436,9 +446,12 @@ impl<'a> Lexer<'a> {
     /// and the closing `}` switch resumes segment scanning).
     #[cfg(feature = "lang-typescript")]
     pub fn new_ts(src: &'a [u8]) -> Self {
-        // `#!/usr/bin/env node` is a line of its own, not a comment.
+        // `#!/usr/bin/env node` is a line of its own, not a comment; the grammar skips a byte
+        // order mark.
         let pos = if src.starts_with(b"#!") {
             memchr::memchr(b'\n', src).unwrap_or(src.len())
+        } else if src.starts_with(b"\xef\xbb\xbf") {
+            3
         } else {
             0
         };
@@ -457,9 +470,12 @@ impl<'a> Lexer<'a> {
         if matches!(kind, Tok::LineComment | Tok::BlockComment) {
             return;
         }
+        let head = std::mem::replace(&mut self.head, false);
+        let dot = std::mem::replace(&mut self.dot, false);
         self.prev = match kind {
             Tok::Word => {
                 let word = &self.src[start..end];
+                self.head = self.ts && !dot && matches!(word, b"if" | b"while" | b"for" | b"with");
                 if matches!(
                     word,
                     b"return"
@@ -501,7 +517,13 @@ impl<'a> Lexer<'a> {
             }
             Tok::Punct => {
                 let byte = self.src[start];
-                if matches!(byte, b')' | b']' | b'}') {
+                self.dot = byte == b'.';
+                if self.ts && byte == b'(' {
+                    self.heads.push(head);
+                }
+                if self.ts && byte == b')' && self.heads.pop() == Some(true) {
+                    Prev::Operator
+                } else if matches!(byte, b')' | b']' | b'}') {
                     Prev::Operand
                 } else {
                     Prev::Operator
@@ -2289,6 +2311,19 @@ mod tests {
                 (Tok::Punct, 1, false),
             ]
         );
+    }
+
+    #[test]
+    fn ts_regex_follows_statement_heads_but_not_calls() {
+        let regexes = |src: &[u8]| {
+            kinds_ts(src)
+                .iter()
+                .filter(|token| token.0 == Tok::Regex)
+                .count()
+        };
+        assert_eq!(regexes(b"for (const i of f(r)) /a/.test(i)"), 1);
+        assert_eq!(regexes(b"if (a) /b/.test(c); while (d) /e/g.exec(f)"), 2);
+        assert_eq!(regexes(b"f(x) / y / z; (a) / b / c; a.if(x) / y / z"), 0);
     }
 
     #[test]

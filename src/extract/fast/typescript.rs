@@ -5,11 +5,10 @@
 //! differential oracle in `super::tests` over fixtures, mutations and the
 //! frozen TS/JS corpora.
 //!
-//! Coverage boundary: `.ts`/`.mts`/`.cts` and `.mjs` files skim; `.tsx` and
-//! `.jsx` bail (JSX shapes follow tree-sitter leaf boundaries), `.js`/`.cjs`
-//! bail (the CommonJS post-parse is tree-based), ambient module/global
-//! augmentations bail (their evidence walk is tree-based), and
-//! `capture_identities` bails like every fast extractor.
+//! Coverage boundary: `.ts`/`.mts`/`.cts` and `.mjs`/`.js`/`.cjs` files skim;
+//! `.tsx` and `.jsx` bail (JSX shapes follow tree-sitter leaf boundaries),
+//! ambient module/global augmentations bail (their evidence walk is
+//! tree-based), and `capture_identities` bails like every fast extractor.
 
 use crate::domain::facts;
 use crate::domain::facts::{
@@ -28,7 +27,7 @@ const MAX_MATCHES: usize = 4_000_000;
 
 #[cfg(test)]
 thread_local! {
-    /// Line of the last token read before the last syntax bail, for the oracle report.
+    /// Start byte of the last token read before the last syntax bail, for the oracle report.
     pub(super) static LAST_BAIL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
@@ -40,6 +39,8 @@ pub fn extract(
     capture_sql: bool,
     hooks: &Hooks,
 ) -> Option<Parsed> {
+    #[cfg(test)]
+    LAST_BAIL.set(None);
     // A NUL byte ends the grammar's scanner early.
     if capture_identities || !skim_extension(path) || memchr::memchr(0, source).is_some() {
         return None;
@@ -148,7 +149,7 @@ pub fn extract(
         LAST_BAIL.set(
             skim.tokens
                 .get(skim.pos.saturating_sub(1))
-                .map(|token| token.line),
+                .map(|token| token.start),
         );
         return None;
     }
@@ -231,6 +232,8 @@ fn refused_tokens(tokens: &[Token], source: &[u8]) -> bool {
                 || last.kind == Tok::Word
                     && token.line > last.line
                     && !member
+                    // Before these the word is a name, never a modifier.
+                    && !matches!(text(token), b"}" | b")" | b"]" | b"," | b";" | b":")
                     && matches!(
                         text(last),
                         b"export"
@@ -1535,6 +1538,9 @@ impl<'a> Skim<'a> {
     /// next raw token: comments that follow on the same line lie before it and so belong to the
     /// statement. `None` where the scanner refuses a semicolon.
     fn automatic_semicolon(&self, mut index: usize, mut end: usize, ends: Ends) -> Option<usize> {
+        if !self.is_ts {
+            return self.javascript_semicolon(index, end, ends);
+        }
         let bytes = self.src.as_bytes();
         let mut gap = end;
         loop {
@@ -1551,10 +1557,7 @@ impl<'a> Skim<'a> {
             }
             if Self::is_comment(token) {
                 gap = token.end as usize;
-                // The JavaScript scanner ends the semicolon before the comments.
-                if self.is_ts {
-                    end = gap;
-                }
+                end = gap;
                 index += 1;
                 continue;
             }
@@ -1595,6 +1598,130 @@ impl<'a> Skim<'a> {
         (!refused).then_some(end)
     }
 
+    /// `automatic_semicolon` of the JavaScript grammar: its scanner runs at `end` and, when it
+    /// refuses, again behind each comment the parser then reads as an extra. Every run reads the
+    /// whole gap, so a long row of comments leaves the file to the engine.
+    fn javascript_semicolon(&self, mut index: usize, mut end: usize, ends: Ends) -> Option<usize> {
+        const MAX_COMMENTS: usize = 64;
+        for _ in 0..MAX_COMMENTS {
+            if self.javascript_scanner(end, ends == Ends::Expression) {
+                return Some(end);
+            }
+            while self
+                .tokens
+                .get(index)
+                .is_some_and(|token| (token.start as usize) < end)
+            {
+                index += 1;
+            }
+            end = self
+                .tokens
+                .get(index)
+                .filter(|token| Self::is_comment(token))?
+                .end as usize;
+        }
+        self.unsupported.set(true);
+        None
+    }
+
+    /// `scan_automatic_semicolon` of tree-sitter-javascript at byte `at`; `operators` tells
+    /// whether a binary operator could follow there.
+    fn javascript_scanner(&self, mut at: usize, operators: bool) -> bool {
+        let bytes = self.src.as_bytes();
+        loop {
+            let Some(mut byte) = bytes.get(at).copied() else {
+                return true;
+            };
+            if byte == b'/' {
+                let Some((decided, next)) = self.javascript_gap(at, false) else {
+                    return false;
+                };
+                at = next;
+                let following = bytes.get(at).copied();
+                if decided && !operators && !matches!(following, Some(b',' | b'=')) {
+                    return true;
+                }
+                let Some(following) = following else {
+                    return false;
+                };
+                byte = following;
+            }
+            match byte {
+                b'}' => return true,
+                b'\n' => break,
+                _ if self.scanner_space(at) => at += 1,
+                _ => return false,
+            }
+        }
+        let Some((_, at)) = self.javascript_gap(at + 1, true) else {
+            return false;
+        };
+        let after = bytes.get(at + 1).copied();
+        match bytes.get(at) {
+            Some(
+                b'`' | b',' | b':' | b';' | b'*' | b'%' | b'>' | b'<' | b'=' | b'[' | b'(' | b'?'
+                | b'^' | b'|' | b'&' | b'/',
+            ) => false,
+            Some(b'.') => after.is_some_and(|digit| digit.is_ascii_digit()),
+            Some(sign @ (b'+' | b'-')) => after == Some(*sign),
+            Some(b'!') => after != Some(b'='),
+            Some(b'i') => !["in", "instanceof"].iter().any(|operator| {
+                self.src[at..]
+                    .strip_prefix(operator)
+                    .is_some_and(|rest| !rest.starts_with(char::is_alphabetic))
+            }),
+            _ => true,
+        }
+    }
+
+    /// `scan_whitespace_and_comments`: where white space and comments from `at` on end, and
+    /// whether they decide for a semicolon; `None` at a lone slash.
+    fn javascript_gap(&self, mut at: usize, consume: bool) -> Option<(bool, usize)> {
+        let bytes = self.src.as_bytes();
+        let mut newline = false;
+        loop {
+            while self.scanner_space(at) {
+                at += 1;
+            }
+            if bytes.get(at) != Some(&b'/') {
+                return Some((true, at));
+            }
+            match bytes.get(at + 1) {
+                Some(b'/') => {
+                    at = memchr::memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |line| at + line);
+                }
+                Some(b'*') => {
+                    let length = memchr::memmem::find(&bytes[at + 2..], b"*/")?;
+                    let close = at + 2 + length + 2;
+                    newline |= memchr::memchr(b'\n', &bytes[at..close]).is_some();
+                    at = close;
+                    if bytes.get(at) != Some(&b'/') && !consume {
+                        return Some((newline, at));
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// White space for the grammar's scanner; what it makes of other Unicode spaces and line
+    /// separators depends on the platform, so they leave the file to the engine.
+    fn scanner_space(&self, at: usize) -> bool {
+        match self.src.as_bytes().get(at) {
+            Some(b' ' | b'\t'..=b'\r') => true,
+            Some(byte) if !byte.is_ascii() => {
+                let foreign = self.src.get(at..).is_none_or(|rest| {
+                    rest.starts_with(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+                });
+                if foreign {
+                    self.unsupported.set(true);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Comments before the automatic semicolon at `end` are children of the statement, not
     /// documentation of the next one.
     fn extend_to(&mut self, end: usize) {
@@ -1623,51 +1750,55 @@ impl<'a> Skim<'a> {
         if self.eat_punct(b';') {
             return Ok(());
         }
+        let content_end = self.last_end;
         let end = self
-            .automatic_semicolon(self.pos, self.last_end, ends)
+            .automatic_semicolon(self.pos, content_end, ends)
             .ok_or(())?;
         self.extend_to(end);
-        self.mark_trailing_comments(end);
+        if !self.is_ts && end > content_end {
+            self.doc_kills.push(content_end);
+        }
         Ok(())
     }
 
-    /// The JavaScript grammar attaches comments after a statement's end on the same line
-    /// to the statement itself: they can never document the next definition. TypeScript
-    /// covers them by the extended semicolon end already.
-    fn mark_trailing_comments(&mut self, end: usize) {
-        let bytes = self.src.as_bytes();
-        let mut gap = end;
-        let mut absorbed = false;
-        for index in self.pos..self.tokens.len() {
-            let token = self.tokens[index];
-            let start = token.start as usize;
-            if start < gap {
-                continue;
-            }
-            if !Self::is_comment(&token)
-                || bytes[gap..start].contains(&b'\n')
-                || matches!(token.kind, Tok::BlockComment) && self.newlines(&token) > 0
-            {
-                break;
-            }
-            if self.inner_comments.last() != Some(&index) {
-                self.inner_comments.push(index);
-            }
-            absorbed = true;
-            gap = token.end as usize;
-        }
-        if absorbed {
-            self.doc_kills.push(end);
-        }
+    /// End of a statement that holds no expression at its end.
+    fn end_bare_statement(&mut self) -> SkimResult<()> {
+        // The TypeScript skim leaves a following `(` or `[` to the engine.
+        self.end_statement(if self.is_ts {
+            Ends::Expression
+        } else {
+            Ends::Type
+        })
     }
 
     /// The optional automatic semicolon after the `}` of a statement block or class declaration.
-    fn end_block(&mut self) {
+    /// `operators`: the JavaScript grammar could read a binary operator there, because the same
+    /// construct is an expression elsewhere.
+    fn end_block(&mut self, operators: bool) {
+        let ends = if self.is_ts || operators {
+            Ends::Expression
+        } else {
+            Ends::Type
+        };
         if self.tokens.get(self.pos).is_some_and(Self::is_comment)
-            && let Some(end) = self.automatic_semicolon(self.pos, self.last_end, Ends::Expression)
+            && let Some(end) = self.automatic_semicolon(self.pos, self.last_end, ends)
         {
             self.extend_to(end);
         }
+    }
+
+    /// The declaration whose keyword starts at `keyword` stands behind a plain `export`.
+    fn plain_export(&self, keyword: usize) -> bool {
+        !self.wrappers.is_empty()
+            && self
+                .token_index_at(keyword)
+                .and_then(|index| {
+                    self.tokens[..index]
+                        .iter()
+                        .rev()
+                        .find(|token| !Self::is_comment(token))
+                })
+                .is_some_and(|before| self.text(before) != "default")
     }
 
     /// A class or type member ends at a separator, a line break or the closing brace. The
@@ -1685,7 +1816,9 @@ impl<'a> Skim<'a> {
         self.bump()?;
         let direct = std::mem::replace(&mut self.direct, false);
         if self.at_punct(b'{') {
-            return self.parse_block();
+            // `{}` could be an object literal.
+            let empty = self.peek_punct2(b'}');
+            return self.parse_block(empty);
         }
         if self.eat_punct(b';') {
             return Ok(());
@@ -1742,8 +1875,9 @@ impl<'a> Skim<'a> {
                 {
                     let shape = self.parse_sequence()?;
                     self.emit_value(&shape)?;
+                    return self.end_statement(Ends::Expression);
                 }
-                self.end_statement(Ends::Expression)
+                self.end_bare_statement()
             }
             Some("throw") => {
                 self.next_code()?;
@@ -1761,11 +1895,11 @@ impl<'a> Skim<'a> {
                 {
                     self.next_code()?;
                 }
-                self.end_statement(Ends::Expression)
+                self.end_bare_statement()
             }
             Some("debugger") => {
                 self.next_code()?;
-                self.end_statement(Ends::Expression)
+                self.end_bare_statement()
             }
             _ => {
                 // Labeled statement: `name: stmt`.
@@ -1857,12 +1991,13 @@ impl<'a> Skim<'a> {
         }
     }
 
-    fn parse_block(&mut self) -> SkimResult<()> {
-        self.parse_block_of(None)
+    /// Statement block; `operators` as in `end_block`.
+    fn parse_block(&mut self, operators: bool) -> SkimResult<()> {
+        self.parse_block_of(None, operators)
     }
 
     /// Statement block, of the namespace `module_name` if given.
-    fn parse_block_of(&mut self, module_name: Option<String>) -> SkimResult<()> {
+    fn parse_block_of(&mut self, module_name: Option<String>, operators: bool) -> SkimResult<()> {
         let start = self.expect_punct(b'{')?.start as usize;
         let frame = self.push_frame(FrameKind::StatementBlock, start);
         self.frames[frame].module_name = module_name;
@@ -1878,7 +2013,7 @@ impl<'a> Skim<'a> {
         self.in_stmt_expr = expression;
         self.wrappers = wrappers;
         self.expect_punct(b'}')?;
-        self.end_block();
+        self.end_block(operators);
         self.pop_frame(self.last_end);
         Ok(())
     }
@@ -1924,7 +2059,7 @@ impl<'a> Skim<'a> {
         self.parse_condition()?;
         self.cond_depth -= 1;
         self.loop_depth -= 1;
-        self.end_statement(Ends::Expression)
+        self.end_bare_statement()
     }
 
     fn parse_switch_stmt(&mut self) -> SkimResult<()> {
@@ -1952,7 +2087,7 @@ impl<'a> Skim<'a> {
     fn parse_try_stmt(&mut self) -> SkimResult<()> {
         self.next_code()?;
         self.cond_depth += 1;
-        self.parse_block()?;
+        self.parse_block(false)?;
         if self.at_word("catch") {
             let start = self.next_code()?.start as usize;
             let frame = self.push_frame(FrameKind::Catch, start);
@@ -1972,12 +2107,12 @@ impl<'a> Skim<'a> {
                 self.record_pattern_locals(&parameter, true, Some(frame), None);
             }
             self.frames[frame].body_start = self.peek_code().ok_or(())?.start as usize;
-            self.parse_block()?;
+            self.parse_block(false)?;
             self.frames[frame].body_end = self.last_end;
             self.pop_frame(self.last_end);
         }
         if self.eat_word("finally") {
-            self.parse_block()?;
+            self.parse_block(false)?;
         }
         self.cond_depth -= 1;
         Ok(())
@@ -2114,8 +2249,19 @@ impl<'a> Skim<'a> {
                 _ => Err(()),
             };
         }
-        let name = self.next_name()?;
-        if self.text(&name) == "as" {
+        // `undefined` is a name of its own kind for the JavaScript grammar; only a declarator or
+        // a catch clause takes it as an identifier.
+        let undefined = !self.is_ts && self.at_word("undefined");
+        if undefined && (depth > 0 || assign) {
+            self.next_code()?;
+            return Ok(PatternOut::default());
+        }
+        let name = if undefined {
+            self.next_code()?
+        } else {
+            self.next_name()?
+        };
+        if self.is_ts && self.text(&name) == "as" {
             return Err(());
         }
         Ok(PatternOut {
@@ -2221,12 +2367,16 @@ impl<'a> Skim<'a> {
                 && self.frames[self.current_frame()].kind == FrameKind::StatementBlock,
         };
         let first_def = self.defs.len();
-        let (first_start, first_end) = self.parse_declarator(scope, None)?;
+        let (first_start, first_end, mut valued) = self.parse_declarator(scope, None)?;
         let single = !self.at_punct(b',');
         while self.eat_punct(b',') {
-            self.parse_declarator(scope, None)?;
+            (_, _, valued) = self.parse_declarator(scope, None)?;
         }
-        self.end_statement(Ends::Expression)?;
+        if valued {
+            self.end_statement(Ends::Expression)?;
+        } else {
+            self.end_bare_statement()?;
+        }
         // The documentation of a sole declarator sits above its statement.
         if single
             && self.line_at(start) == self.line_at(first_start)
@@ -2243,12 +2393,29 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
-    /// One declarator after `const`, `let` or `var`; a `for` header passes its parsed pattern.
+    /// A comment over several lines behind a declared name ends the declaration for the
+    /// JavaScript grammar; what continues it is then a syntax error.
+    fn refuse_ended_declaration(&self) -> SkimResult<()> {
+        if !self.is_ts
+            && self.tokens.get(self.pos).is_some_and(Self::is_comment)
+            && (self.at_punct(b'=')
+                || self.at_punct(b',')
+                || self.at_word("of")
+                || self.at_word("in"))
+            && self.javascript_scanner(self.last_end, false)
+        {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// One declarator after `const`, `let` or `var`: its span and whether it has a value. A `for`
+    /// header passes its parsed pattern.
     fn parse_declarator(
         &mut self,
         scope: VarScope,
         parsed: Option<(usize, PatternOut)>,
-    ) -> SkimResult<(usize, usize)> {
+    ) -> SkimResult<(usize, usize, bool)> {
         let (start, pattern) = match parsed {
             Some(parsed) => parsed,
             None => {
@@ -2261,7 +2428,9 @@ impl<'a> Skim<'a> {
                 if let Some(cjs) = &mut self.cjs {
                     cjs.decl_depth -= 1;
                 }
-                (start, pattern?)
+                let pattern = pattern?;
+                self.refuse_ended_declaration()?;
+                (start, pattern)
             }
         };
         if self.is_ts && self.at_punct(b'!') && self.peek_punct2(b':') {
@@ -2282,8 +2451,9 @@ impl<'a> Skim<'a> {
             return Err(());
         }
         let end = self.last_end;
+        let valued = value.is_some();
         self.record_declarator(scope, &pattern, type_info, value, (start, end))?;
-        Ok((start, end))
+        Ok((start, end, valued))
     }
 
     fn record_declarator(
@@ -2558,7 +2728,7 @@ impl<'a> Skim<'a> {
             .then(|| self.peek_code().map(|token| token.start as usize))
             .flatten();
         if body_start.is_some() {
-            self.parse_block()?;
+            self.parse_block(!declaration || !self.plain_export(start))?;
         } else if declaration && !generator && self.is_ts {
             self.end_statement(Ends::Type)?;
         } else {
@@ -3371,9 +3541,15 @@ impl<'a> Skim<'a> {
             return Ok(first);
         }
         while self.eat_punct(b',') {
-            self.parse_assignment_expr()?;
+            self.nested(Self::parse_assignment_expr)?;
         }
         Ok(Shape::Other)
+    }
+
+    /// The expression parsed last is the whole expression of a direct statement: an operand of a
+    /// comma sequence is no child of the statement.
+    fn whole_statement(&self) -> bool {
+        self.in_stmt_expr && self.nest_depth == 0 && !self.at_punct(b',')
     }
 
     fn parse_assignment_expr(&mut self) -> SkimResult<Shape> {
@@ -3594,8 +3770,8 @@ impl<'a> Skim<'a> {
                 }
                 _ => CjsAssignKind::Other,
             };
-            let top_level = (self.at_program() && self.in_stmt_expr && self.nest_depth == 0)
-                || self.cjs_rhs_chain_valid();
+            let top_level = self.at_program() && self.whole_statement()
+                || self.cjs_rhs_chain_valid() && !self.at_punct(b',');
             if let Some(cjs) = &mut self.cjs {
                 if compound {
                     cjs.export_dead = true;
@@ -3700,13 +3876,22 @@ impl<'a> Skim<'a> {
         else {
             return;
         };
-        if self.is_ts || !self.at_program() || !self.in_stmt_expr || self.nest_depth > 0 {
+        if self.is_ts || !self.at_program() || !self.whole_statement() {
             return;
         }
         let Some((start, end, node_kind, body_start)) = callback(rhs) else {
             return;
         };
-        let qualifier = self.slice(qualifier.0, qualifier.1);
+        // White space and comments inside the qualifier are no part of its names.
+        let qualifier: String = self
+            .token_index_at(qualifier.0)
+            .map(|first| &self.tokens[first..])
+            .unwrap_or_default()
+            .iter()
+            .take_while(|token| (token.start as usize) < qualifier.1)
+            .filter(|token| !Self::is_comment(token))
+            .map(|token| self.text(token))
+            .collect();
         // `module.exports = function`: the generic member assignment defines `exports` of
         // `module`; a named function expression additionally defines the function itself.
         if let Some((_, object)) = object_ident
@@ -3772,7 +3957,7 @@ impl<'a> Skim<'a> {
 
     /// Callback frame of a direct env assignment statement, if any.
     fn setup_mark(&self) -> Option<usize> {
-        if !self.in_stmt_expr || self.nest_depth > 0 {
+        if !self.whole_statement() {
             return None;
         }
         let block = *self.frame_stack.last()?;
@@ -3892,7 +4077,7 @@ impl<'a> Skim<'a> {
         }
         let body_start = self.peek_code().ok_or(())?.start as usize;
         if self.at_punct(b'{') {
-            self.parse_block()?;
+            self.parse_block(true)?;
         } else {
             self.nested(Self::parse_assignment_expr)?;
         }
@@ -3923,7 +4108,11 @@ impl<'a> Skim<'a> {
         if !self.at_punct(b'?') || self.op_at(b"??") {
             return Ok(condition);
         }
-        self.next_code()?;
+        // `a ?.5 : 1` is an optional chain for the TypeScript grammar.
+        let question = self.next_code()?.end as usize;
+        if self.is_ts && self.src.as_bytes().get(question) == Some(&b'.') {
+            return Err(());
+        }
         let owner = self.owner_key();
         for binding in &mut self.bindings[first_binding..] {
             binding.conditional |= binding.owner == owner;
@@ -4007,20 +4196,13 @@ impl<'a> Skim<'a> {
         self.bump()?;
         let start = self.peek_code().ok_or(())?.start as usize;
         let inner_group = Some(group.unwrap_or(start));
-        if self.at_word("await") {
+        if self.at_word("await") && !self.await_call() {
             // A name for the grammar, an operator for the language.
             if !self.await_ahead() {
                 return Err(());
             }
+            let group = !self.is_ts && self.peek_punct2(b'(');
             self.next_code()?;
-            // tree-sitter-javascript resolves `await (x).y` as a call of an identifier
-            // `await` whenever postfix operators continue after the parenthesized group
-            // (measured: `await (foo()).text()` is a `call_expression` of `await`, plain
-            // `await (foo())` stays an `await_expression`). The skim cannot split the two
-            // reads without restructuring the unary operand parse, so it bails.
-            if !self.is_ts && self.at_punct(b'(') {
-                return Err(());
-            }
             self.nest_depth += 1;
             let mut inner = self.parse_unary(inner_group)?;
             self.nest_depth -= 1;
@@ -4029,6 +4211,10 @@ impl<'a> Skim<'a> {
             }
             while self.eat_type_assertion()? {
                 inner = Shape::Other;
+            }
+            // At the end of the file the JavaScript grammar reads a call of the name `await`.
+            if group && self.peek_code().is_none() {
+                return Err(());
             }
             return Ok(Shape::Await(Box::new(inner)));
         }
@@ -4069,6 +4255,26 @@ impl<'a> Skim<'a> {
         Ok(Shape::Other)
     }
 
+    /// `await (x).y`: the JavaScript grammar reads a call of the name `await` when a postfix
+    /// operator follows the parenthesis; `await (x)` alone stays an `await_expression`.
+    fn await_call(&self) -> bool {
+        if self.is_ts || !self.peek_punct2(b'(') {
+            return false;
+        }
+        self.cursor()
+            .and_then(|keyword| self.code_after(keyword))
+            .and_then(|open| self.code_after(self.pairs[open] as usize))
+            .is_some_and(|next| {
+                let token = &self.tokens[next];
+                let rest = &self.src.as_bytes()[token.start as usize..];
+                token.kind == Tok::RawStr
+                    || token.kind == Tok::Punct
+                        && (matches!(rest[0], b'.' | b'[' | b'(')
+                            || rest.starts_with(b"?.")
+                                && !rest.get(2).is_some_and(u8::is_ascii_digit))
+            })
+    }
+
     fn await_ahead(&self) -> bool {
         match self.peek_code2() {
             None => false,
@@ -4084,7 +4290,9 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_postfix(&mut self, allow_calls: bool, mut group: Option<usize>) -> SkimResult<Shape> {
-        let mut start = self.peek_code().ok_or(())?.start as usize;
+        let first = self.cursor().ok_or(())?;
+        let await_call = self.at_word("await") && self.await_call();
+        let mut start = self.tokens[first].start as usize;
         let mut shape = if allow_calls && self.at_word("new") && !self.peek_punct2(b'.') {
             self.parse_new_expr()?
         } else {
@@ -4117,6 +4325,16 @@ impl<'a> Skim<'a> {
                 continue;
             }
             let next = if self.at_punct(b'(') && allow_calls {
+                // `async(await (x))` could be the parameters of an arrow function.
+                if !self.is_ts
+                    && matches!(&shape, Shape::Ident { name, .. } if name == "async")
+                    && let Some(open) = self.cursor()
+                    && self.tokens[open..self.pairs[open] as usize]
+                        .iter()
+                        .any(|token| self.text(token) == "await")
+                {
+                    return Err(());
+                }
                 self.finish_call(shape, start, object_end)?
             } else if self.at_punct(b'[') {
                 self.finish_subscript(shape, start)?
@@ -4197,6 +4415,20 @@ impl<'a> Skim<'a> {
         }
         // Arguments hold operands of their own, so the result is known only here.
         self.lifted = lifted;
+        // Where a pattern or a parameter could stand, the grammar reads `await (x).y` as an
+        // `await_expression` after all.
+        if await_call && !matches!(self.src.as_bytes()[self.last_end - 1], b')' | b'`') {
+            let pattern = self.tokens[..first]
+                .iter()
+                .rev()
+                .find(|token| !Self::is_comment(token))
+                .is_some_and(|before| {
+                    matches!(self.text(before), "(" | "[" | "{" | "," | ":" | ".")
+                });
+            if pattern {
+                return Err(());
+            }
+        }
         if !self.newline_before_next() && (self.op_at(b"++") || self.op_at(b"--")) {
             if let Shape::Member { env: Some(env), .. } | Shape::EnvSubscript { env } = shape {
                 self.envs[env].write = true;
@@ -4328,8 +4560,17 @@ impl<'a> Skim<'a> {
         start: usize,
         function_end: usize,
     ) -> SkimResult<Shape> {
+        let open = self.cursor().ok_or(())?;
         let arguments = self.parse_call_args()?;
         let argc = u8::try_from(arguments.len()).unwrap_or(254);
+        // A comment is a child of the argument list, which the `require` rules count.
+        if matches!(&function, Shape::Ident { name, .. } if name == "require")
+            && self.tokens[open..self.pairs[open] as usize]
+                .iter()
+                .any(Self::is_comment)
+        {
+            return Err(());
+        }
         if let Shape::Ident {
             start: callee,
             name,
@@ -4398,7 +4639,7 @@ impl<'a> Skim<'a> {
 
     /// Test definitions, hooks and suites at a completed call.
     fn register_call_roles(&mut self, function: &Shape, arguments: &[ArgInfo]) {
-        let statement = self.in_stmt_expr && self.nest_depth == 0;
+        let statement = self.whole_statement();
         let block = self.current_frame();
         let [.., last] = arguments else {
             return;
@@ -4513,7 +4754,7 @@ impl<'a> Skim<'a> {
         self.next_code()?;
         let ctor_start = self.peek_code().ok_or(())?.start as usize;
         let constructor = self.parse_postfix(false, None)?;
-        if matches!(constructor, Shape::Target)
+        if self.is_ts && matches!(constructor, Shape::Target)
             || self.tokens.get(self.pos).is_some_and(Self::is_comment)
         {
             return Err(());
@@ -4591,7 +4832,7 @@ impl<'a> Skim<'a> {
                     self.next_code()?;
                     Ok(Shape::Other)
                 }
-                "await" => Err(()),
+                "await" if !self.await_call() => Err(()),
                 "function" => self.parse_function_expression(),
                 "async" if self.peek2_word("function") => self.parse_function_expression(),
                 "class" => {
@@ -4628,6 +4869,10 @@ impl<'a> Skim<'a> {
                         return Err(());
                     }
                     self.has_module_syntax = true;
+                    // `meta_property` for the JavaScript grammar, a member for TypeScript.
+                    if !self.is_ts {
+                        return Ok(Shape::Other);
+                    }
                     Ok(Shape::Member {
                         start,
                         name: "meta".to_owned(),
@@ -4638,8 +4883,12 @@ impl<'a> Skim<'a> {
                         env: None,
                     })
                 }
-                _ => {
-                    let name = self.next_name()?;
+                word => {
+                    let name = if word == "await" {
+                        self.next_code()?
+                    } else {
+                        self.next_name()?
+                    };
                     self.cjs_leaf(name.start as usize);
                     Ok(Shape::Ident {
                         start,
@@ -4839,7 +5088,7 @@ impl<'a> Skim<'a> {
             .then(|| self.peek_code().map(|token| token.start as usize))
             .flatten();
         if body_start.is_some() {
-            self.parse_block()?;
+            self.parse_block(false)?;
         } else if body_required {
             return Err(());
         }
@@ -4954,7 +5203,7 @@ impl<'a> Skim<'a> {
             && declaration
         {
             if !is_abstract {
-                self.end_block();
+                self.end_block(!self.plain_export(keyword));
             }
             let def = RawDef {
                 body_start: Some(body_start),
@@ -4992,7 +5241,7 @@ impl<'a> Skim<'a> {
         self.parse_decorators()?;
         if self.at_word("static") && self.peek_punct2(b'{') {
             self.next_code()?;
-            return self.parse_block();
+            return self.parse_block(false);
         }
         let start = self.peek_code().ok_or(())?.start as usize;
         let mut is_abstract = false;
@@ -5420,7 +5669,7 @@ impl<'a> Skim<'a> {
             return Err(());
         }
         let body_start = self.peek_code().ok_or(())?.start as usize;
-        self.parse_block_of(Some(text.to_owned()))?;
+        self.parse_block_of(Some(text.to_owned()), true)?;
         let def = RawDef {
             name: text.to_owned(),
             body_start: Some(body_start),
@@ -5482,6 +5731,7 @@ impl<'a> Skim<'a> {
                         name == "typeof"
                     } else {
                         is_reserved_word(name)
+                            && !matches!(name, "await" | "enum" | "undefined" | "yield")
                     }
             };
             if keyword(self.text(&name)) || alias.as_deref().is_some_and(keyword) {
@@ -5561,7 +5811,7 @@ impl<'a> Skim<'a> {
             }
         }
         let spec = self.parse_source()?;
-        self.end_statement(Ends::Expression)?;
+        self.end_bare_statement()?;
         self.import_statements
             .push((keyword.start as usize, self.last_end));
         let import = |alias: Option<String>, names: Vec<Name>, name_type_only: bool| Import {
@@ -5681,7 +5931,7 @@ impl<'a> Skim<'a> {
                 reexport: true,
                 type_only,
             });
-            return self.end_statement(Ends::Expression);
+            return self.end_bare_statement();
         }
         let specifiers = self.parse_specifiers()?;
         let spec = if self.at_word("from") {
@@ -5721,7 +5971,7 @@ impl<'a> Skim<'a> {
                 type_only: type_only || name_type_only,
             });
         }
-        self.end_statement(Ends::Expression)
+        self.end_bare_statement()
     }
 
     fn parse_for_stmt(&mut self) -> SkimResult<()> {
@@ -5790,6 +6040,7 @@ impl<'a> Skim<'a> {
             cjs.decl_depth -= 1;
         }
         let pattern = pattern?;
+        self.refuse_ended_declaration()?;
         if self.at_word("of") || self.at_word("in") {
             let of = self.at_word("of");
             self.next_code()?;
@@ -6191,19 +6442,20 @@ impl<'a> Skim<'a> {
             let resolved = self.resolved_binding_type(&info);
             self.bindings[index].type_name = Some(resolved);
         }
-        // Test retain pass 1: shadowed `it`/`test` callees are not tests.
-        let mut defs = std::mem::take(&mut self.defs);
-        defs.retain(|def| {
-            !def.test_declaration || !self.js_bound(def.test_callee_name, def.test_callee_byte)
-        });
         // Env retain: assigned names and bound `process` reads vanish.
         let mut envs = std::mem::take(&mut self.envs);
         envs.retain(|env| !self.js_bound("process", env.byte));
         self.envs = envs;
+        // Test retain pass 1: shadowed `it`/`test` callees are not tests.
+        let (tests, defs) = std::mem::take(&mut self.defs)
+            .into_iter()
+            .partition(|def| def.test_declaration);
+        self.defs = defs;
+        let mut tests: Vec<RawDef> = tests;
+        tests.retain(|def| !self.js_bound(def.test_callee_name, def.test_callee_byte));
         // Setup suites from retained tests.
-        let test_suites: HashSet<usize> = defs
+        let test_suites: HashSet<usize> = tests
             .iter()
-            .filter(|def| def.test_declaration)
             .filter_map(|def| def.suite_span.map(|span| span.0))
             .collect();
         let mut setup_suites: HashMap<usize, String> = HashMap::new();
@@ -6241,6 +6493,7 @@ impl<'a> Skim<'a> {
         for env_index in setup_envs {
             self.envs[env_index].setup = true;
         }
+        let mut suites: Vec<RawDef> = Vec::new();
         for (suite_start, title) in &setup_suites {
             let Some(frame) = self.frames.iter().find(|frame| {
                 frame.start == *suite_start
@@ -6253,7 +6506,7 @@ impl<'a> Skim<'a> {
             } else {
                 "function_expression"
             };
-            defs.push(self.raw_def(
+            suites.push(self.raw_def(
                 SymKind::Mod,
                 title,
                 (frame.start, frame.end),
@@ -6264,10 +6517,7 @@ impl<'a> Skim<'a> {
         // Test retain pass 2: inside a setup suite or an env access.
         let mut env_positions: Vec<usize> = self.envs.iter().map(|env| env.byte).collect();
         env_positions.sort_unstable();
-        defs.retain(|def| {
-            if !def.test_declaration {
-                return true;
-            }
+        tests.retain(|def| {
             if def
                 .suite_span
                 .is_some_and(|span| setup_suites.contains_key(&span.0))
@@ -6278,7 +6528,8 @@ impl<'a> Skim<'a> {
                 .get(env_positions.partition_point(|&pos| pos < def.start))
                 .is_some_and(|&pos| pos < def.end)
         });
-        self.defs = defs;
+        self.defs.append(&mut tests);
+        self.defs.append(&mut suites);
         // Repeated interfaces need group identities the skim does not prove.
         {
             let mut counts: HashMap<(Vec<String>, String), usize> = HashMap::new();
@@ -7369,7 +7620,12 @@ fn template_children(fragment: &str) -> SkimResult<usize> {
                 }
                 close + 1
             }
-            Some(b'x' | b'u' | b'0'..=b'7' | b'\r') => return Err(()),
+            Some(b'0'..=b'7') => part
+                .bytes()
+                .take(3)
+                .take_while(|digit| matches!(digit, b'0'..=b'7'))
+                .count(),
+            Some(b'x' | b'u' | b'\r') => return Err(()),
             Some(_) => part.chars().next().map_or(0, char::len_utf8),
         };
         children += 1 + usize::from(part.len() > escape);

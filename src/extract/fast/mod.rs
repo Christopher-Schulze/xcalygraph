@@ -218,8 +218,13 @@ mod support {
             return Some(diff);
         }
         if fast.spans != engine.spans {
+            let first = fast
+                .spans
+                .iter()
+                .zip(&engine.spans)
+                .find(|(fast, engine)| fast != engine);
             return Some(format!(
-                "spans: len {} (fast) != {} (engine)",
+                "spans: len {} (fast) != {} (engine); first diff {first:?}",
                 fast.spans.len(),
                 engine.spans.len()
             ));
@@ -733,6 +738,84 @@ mod tests {
             "x.ts",
             "const a: H = { run() {}, ...patch };\nconst b: H = { ...patch, run() {} };\nconst c: H = { run: () => 1, [key]: 2, stop() {} };\nconst d: H = { run() {}, [key]() {} };\nconst e: H = { run: () => 1, x: { ...patch } };\n",
         ),
+        (
+            "x.js",
+            "function a() {\n  let q = f();\n} // tail\nclass B {} // b\nconst c = () => { q(); } /* d */ // e\nlet d = 1 /* Tab */\nconst e = () => {}\n//# sourceMappingURL=x.js.map",
+        ),
+        (
+            "x.mjs",
+            "export function a() { let q = f(); } // a\nexport class B {} // b\nexport default function c() { let q = f(); } // c\n/* d */ const e = () => {};\n",
+        ),
+        (
+            "x.js",
+            "if (a) { let q = f(); } // c\nfor (;;) {} // d\ntry { let r = f(); } catch { let s = f(); } // e\nvar t // f\n= 1;\nreturn_: while (a) { break } // g\n",
+        ),
+        (
+            "x.js",
+            "var u // c\n/* d */ function v() {}\nvar w = f() // c\n(x)\nvar y = 1 // c\n++z\n",
+        ),
+        (
+            "x.js",
+            "class K { a = () => { q } // c\n  b() {}\n  c() { let r = f() } // d\n}\n",
+        ),
+        (
+            "x.js",
+            "exports.a = function () {}, exports.b = () => 1;\nexports.c = 1, exports.d = class {};\ng(), module.exports = function h() {};\n",
+        ),
+        ("x.js", "module.exports = { a() {} }, b();\n"),
+        (
+            "x.mjs",
+            "export const { a, b: c, d = 1, ...e } = f;\nexport let { g } = h;\nexport var i = function () {}, j = () => 1;\n",
+        ),
+        (
+            "x.mjs",
+            "let process;\nprocess = (await import(\"node:process\")).default;\nprocess.env.HOME;\n",
+        ),
+        ("x.mjs", "function process() {}\nprocess.env.HOME;\n"),
+        (
+            "x.mjs",
+            "const a = f(import.meta, b.c);\ng(import.meta.url);\n",
+        ),
+        (
+            "x.js",
+            "var as = function (a) { return a.b };\nas.prototype.c = function () {};\nfunction g(href, as) { return as(href) }\nconst { as: x } = y;\n",
+        ),
+        (
+            "x.js",
+            "(function (window, undefined) { var undefined; return undefined })(this);\ntry { a } catch (undefined) { b }\n",
+        ),
+        ("x.js", "const t = `${e}\\0${f}`;\ntag`\\0${a}\\012b\\7`;\n"),
+        (
+            "x.mjs",
+            "async function h() {\n  const r = await (a(b) ? c : d(e)).json();\n  await (x)[0]; await (x)`z`; await (x)?.y; !await (x).y;\n  return await (this.l[r] = load(r));\n}\n",
+        ),
+        (
+            "x.mjs",
+            "async function h() { f(await (c)); (await (c)(d)).e; g(a, await (c)) }\n",
+        ),
+        (
+            "x.js",
+            "const a = new b[c](d);\nconst e = new f[g];\nnew this.p[process.env.X](r);\n",
+        ),
+        (
+            "x.mjs",
+            "export { _a as undefined, _b as enum, _c as yield };\n",
+        ),
+        (
+            "x.js",
+            "for (const i of r) /^ *\"$/.test(i) ? a : b;\nif (f(x)) /a'b/.test(y);\na.if(x) / y / z;\n",
+        ),
+        (
+            "x.js",
+            "const x = { get, set\n};\nfor (const { types, set\n} of y) f(set\n);\n",
+        ),
+        ("x.js", "\u{feff}var TL = { a: 1 };\n"),
+        ("x.js", "\u{feff}/* doc */\nfunction f() {}\n"),
+        ("x.mjs", "await (0, a.b)(c);\n"),
+        (
+            "x.js",
+            "module.\nexports.fetch = function fetch() {};\nmodule /* c */.exports.b = () => 1;\nA.\nprototype.c = function () {};\n",
+        ),
     ];
 
     /// Text the grammar reads differently from the language; the skim leaves it to the engine.
@@ -761,7 +844,13 @@ mod tests {
         ("x.ts", "const { x };\n"),
         ("x.ts", "const s = \"a\0b\";\n"),
         ("x.ts", "a > (b).c<D>();\n"),
-        ("x.mjs", "await (0, a.b)(c);\n"),
+        ("x.ts", "const a = b ?.5 : 1;\n"),
+        ("x.mjs", "async function h() { (await (c).d); }\n"),
+        ("x.mjs", "async function h() { [await (c).d]; }\n"),
+        ("x.mjs", "x = await (a, b)"),
+        ("x.js", "const a = require('./s' /* c */);\n"),
+        ("x.js", "const a /*\n*/ = 1;\n"),
+        ("x.mjs", "async function h() { async(await (c)); }\n"),
         ("x.mjs", "import { a as import } from \"x\";\n"),
     ];
 
@@ -1006,17 +1095,7 @@ mod tests {
                         .unwrap_or("?")
                         .to_owned();
                     if std::env::var_os("TS_BAILS").is_some() {
-                        let line = super::typescript::LAST_BAIL.take();
-                        let text = line
-                            .and_then(|line| {
-                                let source = String::from_utf8_lossy(&source);
-                                source
-                                    .lines()
-                                    .nth(line as usize - 1)
-                                    .map(|text| text.trim().to_owned())
-                            })
-                            .unwrap_or_default();
-                        eprintln!("bail {name}:{} {text}", line.unwrap_or(0));
+                        eprintln!("bail {name}: {}", bail_context(&source));
                     }
                     *bail_ext.entry(ext).or_default() += 1;
                 }
@@ -1036,15 +1115,34 @@ mod tests {
         assert!(diffs.is_empty(), "{}", diffs.join("\n"));
     }
 
+    /// Source around the last token the skim read before it bailed, marked `>>`; a file refused
+    /// before or after parsing has none.
+    fn bail_context(source: &[u8]) -> String {
+        let Some(byte) = super::typescript::LAST_BAIL.take() else {
+            return "outside the parser".to_owned();
+        };
+        let byte = byte as usize;
+        let text = |from: usize, to: usize| {
+            String::from_utf8_lossy(&source[from..to.min(source.len())])
+                .replace(['\n', '\t', '\r'], " ")
+        };
+        format!(
+            "{}>>{}",
+            text(byte.saturating_sub(60), byte),
+            text(byte, byte + 60)
+        )
+    }
+
     /// Real-world JavaScript recall/correctness measurement on the large tree: byte-weighted
-    /// skim verdicts over every `.js`/`.cjs`/`.mjs` file under `/Applications`, with bail
-    /// classes grouped by the source line at the bail position. Measurement harness for the
-    /// skim recall tasks; ignored by default.
+    /// skim verdicts over every `.js`/`.cjs`/`.mjs` file under `/Applications` or the directory
+    /// `JS_PROBE_ROOT`, with bail classes grouped by the source around the bail position.
+    /// Measurement harness for the skim recall tasks; ignored by default.
     #[test]
     #[ignore = "large-tree measurement probe; run with --ignored"]
     fn probe_js_bails_applications() {
         use rayon::prelude::*;
-        let root = std::path::Path::new("/Applications");
+        let root = std::env::var_os("JS_PROBE_ROOT").unwrap_or_else(|| "/Applications".into());
+        let root = std::path::Path::new(&root);
         let mut paths: Vec<std::path::PathBuf> = Vec::new();
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1090,17 +1188,7 @@ mod tests {
                 match check_ts(&name, &source) {
                     Ok(true) => format!("identical\t{bytes}\t{name}"),
                     Ok(false) => {
-                        let line = super::typescript::LAST_BAIL.take();
-                        let text = line
-                            .and_then(|line| {
-                                let source = String::from_utf8_lossy(&source);
-                                source
-                                    .lines()
-                                    .nth(line as usize - 1)
-                                    .map(|text| text.trim().chars().take(160).collect::<String>())
-                            })
-                            .unwrap_or_default();
-                        format!("bail\t{bytes}\t{}\t{}\t{}", line.unwrap_or(0), text, name)
+                        format!("bail\t{bytes}\t{}\t{name}", bail_context(&source))
                     }
                     Err(diff) => format!("diff\t{bytes}\t{diff}\t{name}"),
                 }
@@ -1120,9 +1208,8 @@ mod tests {
             *counts.entry(tag.clone()).or_default() += 1;
             *bytecounts.entry(tag.clone()).or_default() += bytes;
             if tag == "bail" {
-                let line = parts.next().unwrap_or("0").to_owned();
                 let text = parts.next().unwrap_or("").to_owned();
-                let entry = classes.entry(format!("{line} {text}")).or_default();
+                let entry = classes.entry(text).or_default();
                 entry.0 += 1;
                 entry.1 += bytes;
                 bails.push(row.clone());
@@ -1164,10 +1251,10 @@ mod tests {
         for (class, (count, bytes)) in classes.iter().take(30) {
             eprintln!("bail-class {count}x {bytes}B: {class}");
         }
-        for diff in diffs.iter().take(10) {
+        for diff in &diffs {
             eprintln!("DIFF: {diff}");
         }
-        for bail in bails.iter().take(8) {
+        for bail in &bails {
             eprintln!("example {bail}");
         }
     }

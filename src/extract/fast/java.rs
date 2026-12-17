@@ -4688,6 +4688,7 @@ mod differential_oracle {
     }
 
     #[test]
+    #[ignore = "needs the local corpus snapshot; the gate runs it where snapshots exist"]
     fn corpus_sample_matches_engine() -> Result<(), String> {
         let files = corpus_java_files();
         if files.is_empty() {

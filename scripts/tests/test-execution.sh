@@ -24,6 +24,11 @@ bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 cargo clippy --all-targets --locked -- -D warnings
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 cargo test --locked
+if [[ -d "${REPO_ROOT}/.cache/corpus-snapshots" ]]; then
+  cargo test --locked --bin xcalygraph corpus_sample_matches_engine -- --ignored
+else
+  echo "test-execution.sh: no local corpus snapshots; corpus samples unchecked" >&2
+fi
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 cargo build --locked --bin xcalygraph --message-format=json > "${work}/build.jsonl"
 binary="$(python3 -I - "${work}/build.jsonl" <<'PYTHON'

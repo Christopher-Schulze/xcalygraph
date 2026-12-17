@@ -2,6 +2,7 @@
 
 ((lexical_declaration (variable_declarator name: (identifier) @name) @definition.constant) @_top (#parent? @_top "program"))
 ((export_statement (lexical_declaration (variable_declarator name: (identifier) @name) @definition.constant)) @_top (#parent? @_top "program"))
+((export_statement (lexical_declaration (variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @name @definition.constant)))) @_top (#parent? @_top "program"))
 (function_declaration name: (identifier) @name) @definition.function
 ; Bound at engine collection to `it`, `test` and direct `it.each`, with a decoded string title.
 (call_expression
@@ -17,6 +18,7 @@
 ((lexical_declaration (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function) @_top (#parent? @_top "program"))
 ((export_statement (lexical_declaration (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function)) @_top (#parent? @_top "program"))
 ((variable_declaration (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function) @_top (#parent? @_top "program"))
+((export_statement (variable_declaration (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function)) @_top (#parent? @_top "program"))
 (class_declaration name: (identifier) @name) @definition.class
 ; The name of an exported function expression is private to its body.
 ((expression_statement (assignment_expression
