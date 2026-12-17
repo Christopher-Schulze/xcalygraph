@@ -1,4 +1,4 @@
-//! .NET module rules (`docs/spec.md` section 6): namespaces shared by C# and VB.NET; `using`
+//! .NET module rules (`docs/documentation.md`, Languages): namespaces shared by C# and VB.NET; `using`
 //! and `Imports` make whole namespaces visible, aliases name one type or namespace, `global
 //! using` applies to every file; enclosing namespaces are visible; extension methods
 //! (`static T M(this R r)`) serve member calls on their receiver.

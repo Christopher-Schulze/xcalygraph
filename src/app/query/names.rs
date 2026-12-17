@@ -1,4 +1,4 @@
-//! NAME forms of `show`, `impact` and `path` (`docs/spec.md` section 2): `qualified.name`,
+//! NAME forms of `show`, `impact` and `path` (`docs/documentation.md`, Command line): `qualified.name`,
 //! `path:line`, `path::name`, bare name.
 
 use std::borrow::Cow;

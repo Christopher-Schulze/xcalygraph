@@ -1,6 +1,6 @@
-//! Structural languages (`docs/spec.md` sections 3 and 5): symbols, includes and calls from line
+//! Structural languages (`docs/documentation.md`, Corpus model and Facts): symbols, includes and calls from line
 //! patterns for Apex, Razor, Blade, EJS, Jinja, COBOL and XAML. Includes are path
-//! references to the included file; calls resolve by unique name (section 6, inferred).
+//! references to the included file; calls resolve by unique name (inferred).
 
 use crate::domain::name::Name;
 use std::sync::OnceLock;

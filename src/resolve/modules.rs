@@ -1,4 +1,4 @@
-//! Module units per language (`docs/spec.md` section 6, module unit column).
+//! Module units per language (`docs/documentation.md`, Languages, module unit column).
 
 use std::collections::{HashMap, HashSet};
 

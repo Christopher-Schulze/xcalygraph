@@ -1,5 +1,5 @@
 # Runs on version tags only: full gate with script regressions and supply-chain audit, then the
-# platform archives of docs/spec.md section 10, published with SHA256SUMS and the installer.
+# platform archives of docs/documentation.md (Installation and releases), published with SHA256SUMS and the installer.
 name: release
 
 on:

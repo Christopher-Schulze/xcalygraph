@@ -1,4 +1,4 @@
-//! `show`: the card of one symbol or file (`docs/spec.md` section 7.4).
+//! `show`: the card of one symbol or file (`docs/documentation.md`, Query semantics).
 
 use std::collections::{HashMap, HashSet};
 

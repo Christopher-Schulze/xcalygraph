@@ -498,7 +498,8 @@ fn sample_environment(name: &str) -> io::Result<String> {
 /// Development-only precision manifest sampler. The corpus is already a verified immutable
 /// snapshot; output is JSONL, stratified by the actual source file type, and created exclusively.
 /// `scripts/benchmarks/sample-precision.sh` builds its debug test binary once and supplies all
-/// source identities. Its sampler schema and selection contract are in `docs/spec.md` section 12.
+/// source identities. Its sampler schema and selection contract are in
+/// `docs/documentation.md`, Evaluation.
 #[test]
 #[ignore = "development tool; use scripts/benchmarks/sample-precision.sh"]
 fn sample_edges() -> Result<(), Box<dyn std::error::Error>> {

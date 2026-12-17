@@ -1,5 +1,5 @@
 //! `audit`: dead code, unused exports, cycles, stale doc references, env drift, hidden coupling
-//! and hotspots (`docs/spec.md` sections 6 and 7.7).
+//! and hotspots (`docs/documentation.md`, Resolution and Command line).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 

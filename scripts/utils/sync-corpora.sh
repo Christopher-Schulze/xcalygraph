@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetch the pinned public reference corpora (docs/spec.md section 12) into research/corpora/.
+# Fetch the pinned public reference corpora (docs/documentation.md, Evaluation) into research/corpora/.
 # Usage: scripts/utils/sync-corpora.sh [NAME...]
 #   Reads scripts/benchmarks/corpora.tsv (name, url, commit, languages) and checks out each
 #   pinned commit with a depth-1 fetch; existing corpora at the pinned commit are left as is.

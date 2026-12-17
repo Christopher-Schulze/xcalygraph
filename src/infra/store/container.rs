@@ -1,5 +1,5 @@
 //! Index file container: 64-byte header with magic, format version, kind and XXH3-64 checksum,
-//! a section table and 64-byte aligned sections (`docs/spec.md` section 9).
+//! a section table and 64-byte aligned sections (`docs/documentation.md`, Architecture, index files).
 
 use std::fmt;
 use std::fs::File;

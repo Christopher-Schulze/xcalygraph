@@ -1,6 +1,6 @@
 # SilphScope Deferred Features
 
-Considered and not in `docs/spec.md`, in two groups.
+Considered and not built, in two groups.
 
 ## Open language work
 

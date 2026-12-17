@@ -1,4 +1,4 @@
-//! Assets (`docs/spec.md` section 5): image dimensions, audio and video durations from container
+//! Assets (`docs/documentation.md`, Facts): image dimensions, audio and video durations from container
 //! headers (MP4/MOV family, WAV, AVI), SVG ids, text and links. The summary (`png 512x512`,
 //! `mp4 1280x720 92.4s`) becomes the file doc, so `show` and `find` carry it.
 

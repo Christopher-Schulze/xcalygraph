@@ -1,4 +1,4 @@
-//! C, C++ and Objective-C module rules (`docs/spec.md` section 6): every file is a module;
+//! C, C++ and Objective-C module rules (`docs/documentation.md`, Languages): every file is a module;
 //! `#include` and `#import` resolve relative to the file, the root, manifest include directories
 //! (`CMakeLists.txt`, `compile_commands.json`) and `include/`, `src/`; included headers are
 //! visible transitively; references to declarations prefer their definition, the header's paired

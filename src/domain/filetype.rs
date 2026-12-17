@@ -1,4 +1,4 @@
-//! File types: languages and formats with their ids, depth and suffixes (`docs/spec.md` section 3).
+//! File types: languages and formats with their ids, depth and suffixes (`docs/documentation.md`, Corpus model).
 
 /// Every language and non-code format the corpus model knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -90,7 +90,7 @@ pub enum Class {
     Asset,
 }
 
-/// Suffixes that need content markers to pick a file type (section 3, Detection).
+/// Suffixes that need content markers to pick a file type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ambiguous {
     /// `.h`: C, C++ or Objective-C.
@@ -110,7 +110,7 @@ pub enum Ambiguous {
 pub enum Detection {
     Known(FileType),
     Ambiguous(Ambiguous),
-    /// Extensionless file: a `sh`, `bash` or `zsh` shebang makes it Bash.
+    /// File without an extension: [`shebang_type`] decides.
     Shebang,
     Unknown,
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build release archives and checksums for GitHub Releases (docs/spec.md section 10).
+# Build release archives and checksums for GitHub Releases (docs/documentation.md, Installation and releases).
 # Usage: scripts/build/build-release.sh [TARGET...]
 #   TARGET is a Rust target triple (default: the host). Writes dist/silphscope-<version>-<os>-<arch>.tar.gz
 #   (binary, licenses, third-party license notices) and dist/SHA256SUMS.

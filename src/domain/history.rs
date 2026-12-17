@@ -1,4 +1,4 @@
-//! Git history analyses (`docs/spec.md` section 6, git items): churn and co-change.
+//! Git history analyses (`docs/documentation.md`, Resolution): churn and co-change.
 
 use std::collections::BTreeMap;
 

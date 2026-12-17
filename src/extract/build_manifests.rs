@@ -1,5 +1,5 @@
-//! Manifests of the JVM, .NET, Python, Swift, PHP, Ruby and Elixir build tools (`docs/spec.md`
-//! section 5, manifest): module name, dependencies, members and declared entrypoints. Line and
+//! Manifests of the JVM, .NET, Python, Swift, PHP, Ruby and Elixir build tools
+//! (`docs/documentation.md`, Facts, manifest): module name, dependencies, members and declared entrypoints. Line and
 //! tag scanners, no build tool evaluation: values computed by build scripts are skipped.
 
 use crate::domain::facts::Manifest;

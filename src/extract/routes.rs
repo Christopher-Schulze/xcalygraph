@@ -1,4 +1,4 @@
-//! File-based framework routes (`docs/spec.md` section 5): Next.js App Router and Pages Router,
+//! File-based framework routes (`docs/documentation.md`, Facts): Next.js App Router and Pages Router,
 //! SvelteKit and Astro endpoints. Each route becomes an `op` symbol named `<kind> <path>`
 //! (`page /dashboard`, `GET /api/posts/[id]`, `load /article/[slug]`) on the line of its
 //! handler, with a call to the handler, so `impact` of a component reaches the routes rendering

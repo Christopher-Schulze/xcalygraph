@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Answer quality and tokens per question against the rg and upstream Graphify baselines
-# (docs/spec.md section 12).
+# (docs/documentation.md, Evaluation).
 # Usage: scripts/benchmarks/run-evaluation.sh [--no-upstream] [--set NAME] [--phase final|development] [--budget N] [--reuse-graphify RUN] [--validate] [CORPUS...]
 #   --set NAME: the question sets of scripts/benchmarks/questions/NAME/ (held-out rounds heldout,
 #   heldout2, ...: written before a tuning round, evaluated once at its end).
@@ -174,7 +174,7 @@ tokens() {
 }
 
 # Prints "<file hit> <symbol hit> <file anywhere>" for the JSON Lines records: the expected file
-# among the first five (docs/spec.md section 12, hit@5), the expected symbol name in that file,
+# among the first five (docs/documentation.md, Evaluation, hit@5), the expected symbol name in that file,
 # and the expected file anywhere in the answer (Graphify's hit criterion).
 json_hit() {
   local path="$1" name="$2"

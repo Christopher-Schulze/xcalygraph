@@ -1,4 +1,4 @@
-//! Root and index directory resolution (`docs/spec.md` section 2, `-C` and `--index-dir`).
+//! Root and index directory resolution (`docs/documentation.md`, Command line, `-C` and `--index-dir`).
 
 use std::env;
 use std::path::{Path, PathBuf};

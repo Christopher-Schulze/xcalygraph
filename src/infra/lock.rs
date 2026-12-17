@@ -1,4 +1,4 @@
-//! Exclusive writer lock on `<index>/lock` (`docs/spec.md` section 4, Locking).
+//! Exclusive writer lock on `<index>/lock` (`docs/documentation.md`, Architecture).
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;

@@ -1,5 +1,5 @@
-//! Global resolution: facts of all files to the symbol graph (`docs/spec.md` section 6,
-//! resolution order steps 1 to 8). Pure; recomputed from cached facts on every change (D6).
+//! Global resolution: facts of all files to the symbol graph (`docs/documentation.md`,
+//! Resolution, steps 1 to 8). Pure; recomputed from cached facts on every change (D6).
 
 mod bash;
 mod cfamily;

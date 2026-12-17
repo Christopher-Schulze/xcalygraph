@@ -1,4 +1,4 @@
-//! Config facts (`docs/spec.md` section 5): dotted key paths (max depth 6) with value kind and
+//! Config facts (`docs/documentation.md`, Facts): dotted key paths (max depth 6) with value kind and
 //! line for JSON, YAML, TOML, XML, INI and properties files; env definitions (names only) from
 //! `.env.example`, Dockerfiles, compose files, GitHub Actions workflows and Kubernetes manifests.
 //! Values are never stored.

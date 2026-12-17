@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Agent benchmark (docs/spec.md section 12): headless Codex (`codex exec`, model gpt-6-luna,
+# Agent benchmark (docs/documentation.md, Evaluation): headless Codex (`codex exec`, model gpt-6-luna,
 # reasoning effort max; owner decision 2026-11-03) answers each question in three arms (no tool,
 # Graphify skill, SilphScope skill); reports agent success and agent cost.
 # Usage: scripts/benchmarks/run-agent-benchmark.sh [--run] [--runs N] CORPUS...

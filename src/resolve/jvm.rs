@@ -1,4 +1,4 @@
-//! JVM module rules (`docs/spec.md` section 6): packages from the package declaration, shared by
+//! JVM module rules (`docs/documentation.md`, Languages): packages from the package declaration, shared by
 //! Java, Kotlin, Scala and Groovy; single-type, wildcard and static imports; members of the
 //! enclosing class visible without `this`.
 

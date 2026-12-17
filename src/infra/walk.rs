@@ -1,4 +1,4 @@
-//! Parallel directory walk with ignore rules and pruning (`docs/spec.md` section 3).
+//! Parallel directory walk with ignore rules and pruning (`docs/documentation.md`, Corpus model).
 
 use std::fs::Metadata;
 use std::io;

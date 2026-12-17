@@ -1,4 +1,4 @@
-//! `find`: ranked symbols and files, one line each (`docs/spec.md` section 7.2).
+//! `find`: ranked symbols and files, one line each (`docs/documentation.md`, Query semantics).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

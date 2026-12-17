@@ -1,4 +1,4 @@
-//! Terraform and HCL facts (`docs/spec.md` sections 5 and 6): blocks as symbols named by their
+//! Terraform and HCL facts (`docs/documentation.md`, Facts and Resolution): blocks as symbols named by their
 //! Terraform address (`var.region`, `local.tags`, `module.network`, `output.id`,
 //! `aws_s3_bucket.logs`, `data.aws_ami.base`), references to such addresses in expressions as
 //! value references, and local `module` sources as imports. A line scanner: HCL blocks are

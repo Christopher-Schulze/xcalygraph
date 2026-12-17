@@ -1,4 +1,4 @@
-//! `impact`: changed and affected symbols, tests and run commands (`docs/spec.md` section 7.5).
+//! `impact`: changed and affected symbols, tests and run commands (`docs/documentation.md`, Query semantics).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;

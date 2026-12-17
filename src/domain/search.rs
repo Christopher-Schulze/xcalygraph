@@ -1,4 +1,4 @@
-//! Tokenization and BM25F fields of the search index (`docs/spec.md` sections 6 and 7.2).
+//! Tokenization and BM25F fields of the search index (`docs/documentation.md`, Resolution and Query semantics).
 
 /// Indexed fields of a node, in posting order.
 /// Ordered by posting frequency: term frequencies are packed 4 bits per field into a varint, so

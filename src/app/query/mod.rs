@@ -1,4 +1,4 @@
-//! Query commands over the mapped derived index (`docs/spec.md` section 7).
+//! Query commands over the mapped derived index (`docs/documentation.md`, Query semantics).
 
 pub mod audit;
 mod evidence;
@@ -300,7 +300,7 @@ impl Index {
         self.string(self.file_of(node).path)
     }
 
-    /// Role weight of a node's file (section 7.2).
+    /// Role weight of a node's file.
     pub fn role_weight(&self, node: u32) -> f32 {
         let weight = self.file_of(node).role().weight();
         match self.node(node) {

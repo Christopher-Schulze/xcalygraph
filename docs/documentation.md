@@ -2,12 +2,18 @@
 
 - [Overview](#overview)
 - [Command line](#command-line)
+- [Corpus model](#corpus-model)
 - [Languages](#languages)
+- [Facts](#facts)
+- [Resolution](#resolution)
+- [Query semantics](#query-semantics)
 - [Agent skill](#agent-skill)
 - [Installation and releases](#installation-and-releases)
 - [Output format](#output-format)
 - [What an agent sees](#what-an-agent-sees)
 - [Measured results](#measured-results)
+- [Performance targets](#performance-targets)
+- [Evaluation](#evaluation)
 - [Architecture](#architecture)
 - [Build and test](#build-and-test)
 - [Upstream reference](#upstream-reference)
@@ -16,13 +22,13 @@
 
 SilphScope is Agent Context Intelligence: a single-binary CLI for AI agents. It turns any directory (code repository, server filesystem, document corpus) into a dense, agent-readable knowledge graph plus precomputed analyses, so an agent gets verified structural context with few tokens and little orchestration work. It ships with one compact agent skill that the binary installs and updates together with itself.
 
-It is a clean-room rewrite of a selected subset of Graphify, without LLM calls, without visualization, without runtime dependencies and optimized for build speed, incremental updates and token efficiency of its output. Target blueprint: `docs/spec.md`; open language work and deferred features: `docs/deferred.md`.
+It is a clean-room rewrite of a selected subset of Graphify, without LLM calls, without visualization, without runtime dependencies and optimized for build speed, incremental updates and token efficiency of its output. Input is one root directory; output is a persistent index per root plus the answer on stdout. Everything works offline except `update`, and the same index and arguments yield byte-identical output. Open language work and deferred features: `docs/deferred.md`.
 
 License: MIT (`LICENSE`).
 
 ## Command line
 
-Implemented commands; the full target surface is `docs/spec.md` section 2. `silphscope help` is the syntax reference.
+Syntax: `silphscope <command> [args] [flags]`; flags may also stand before the command, with the same result. `silphscope help` is the syntax reference.
 
 | command | budget | output |
 |---------|--------|--------|
@@ -40,10 +46,25 @@ Implemented commands; the full target surface is `docs/spec.md` section 2. `silp
 | `version` | none | `silphscope <version>`, `index format <n>`, `skill <version>` or `skill not installed`, and one `!` line when the installed skill stamp or content differs, with `silphscope install` as repair; aliases `-V`, `--version` |
 | `help [COMMAND]` | none | syntax overview or one command with its flags; aliases `-h`, `--help`, `<command> --help` |
 
+| flag | default | effect |
+|------|---------|--------|
+| `-C, --root PATH` | nearest ancestor of cwd containing `.git`, else cwd | index root |
+| `-b, --budget N` | per command, see above | output budget in tokens, estimated as bytes / 3 (see [Output format](#output-format)) |
+| `--json` | off | JSON Lines instead of text |
+| `--read-only` | off | never create or refresh the index; exit 5 if it is missing or stale |
+| `--index-dir PATH` | `$SILPHSCOPE_INDEX_DIR`, else the system temp directory | index base; see [Architecture](#architecture) for the fallback |
+| `-p, --path GLOB` | whole root | keep results whose root-relative path matches GLOB (gitignore syntax); repeatable |
+| `-l, --lang LIST` | all | comma-separated language ids (see [Corpus model](#corpus-model)) |
+| `-k, --kind LIST` | all | comma-separated symbol kinds (see [Facts](#facts)) |
+| `-d, --depth N` | `show` 1, `impact` 3 | traversal depth of callers and callees, or of dependents |
+| `--exact` | off | drop inferred facts |
+| `--no-tests` | off | drop the roles `test`, `gen` and `fixture` |
+| `--all` | off | `show`: lift the per-section caps |
+
 - A `find` query naming an uppercase environment variable or a qualified configuration key can prepend `~ NAME` with `<definition`, `<read`, `<write`, `<t`, `<doc` and a runnable test command. `?` marks inferred associations. `<t2` cites a test through one caller. `<t3` cites two callers when a JavaScript or TypeScript test and a unique direct assignment in a setup callback share a named suite. The setup association is inferred. The same facts are available as JSON Lines `evidence` records with `name`, `roles` and optional `unavailable`. A second caller contributes `reader_call_path` and `reader_call_line`. Missing roles mean no evidence selected under the active filters. `--exact` omits inferred joins. Duplicate eligible definitions are not guessed. A same-spelling config key is not evidence of an environment read. The `show` card prints `w` for environment writes (`env_write` in JSON).
 - Rust symbol-level test facts and run filters identify explicitly attributed test functions; calls through helpers remain traversable, and test functions do not appear as production `map` entrypoints. Test-file and `#[cfg(test)]` filtering still includes helpers.
 - Search also looks up related query-only forms (`validation`/`validate`, `token`/`tokenize`, `retrieval`/`get`) at half the original term's weight. Exact terms remain indexed and are never replaced; the higher contribution per query term is used.
-- Query flags: `-C, --root PATH`, `-b, --budget N` (tokens, bytes / 3), `--json`, `--read-only`, `--index-dir PATH`, `-p, --path GLOB` (gitignore syntax, repeatable), `-l, --lang LIST`, `-k, --kind LIST`, `--exact`, `--no-tests`; `show` adds `-d, --depth N` and `--all`. One inclusion rule (`Filter::includes`, `src/app/query/mod.rs`) governs every stage: NAME resolution in all forms, `path` hops (induced subgraph), `impact` dependents, tests and run lines (traversal itself crosses excluded nodes), `show` tests and `map` module sections; `-k` limits symbols only, so files stay resolvable. Text output doubles backslashes, writes LF/CR/TAB as `\n`, `\r`, `\t`, and encodes other C0/C1 controls as four-digit lowercase hexadecimal `\uNNNN`; escapes are reversible and budgeted by rendered UTF-8 bytes.
+- Filters (`-p`, `-l`, `-k`, `--exact`, `--no-tests`) restrict seeds, expansions and listed facts of every query command alike. One inclusion rule (`Filter::includes`, `src/app/query/mod.rs`) governs every stage: NAME resolution in all forms, `path` hops (induced subgraph), `impact` dependents, tests and run lines (traversal itself crosses excluded nodes), `show` tests and `map` module sections, which show only modules with an included file; the cycles of `map` and `audit` are recomputed on that smaller module graph, so an excluded module never creates a reported cycle. `-k` limits symbols only, so files stay resolvable. Text output doubles backslashes, writes LF/CR/TAB as `\n`, `\r`, `\t`, and encodes other C0/C1 controls as four-digit lowercase hexadecimal `\uNNNN`; escapes are reversible and budgeted by rendered UTF-8 bytes.
 - NAME forms: `qualified.name` or `qualified::name`, a qualified suffix (`Store.Get`), `path:line` (innermost symbol containing the line), `path::name`, a file path, or a bare name. A file-path match wins a locator collision, including through the existing `./` alias; SilphScope checks the input spelling first, then its surrounding-whitespace-trimmed form before locator syntax. On a normal NAME miss, `show` also resolves local ECMAScript export aliases; multiple eligible declarations are reported as ambiguous and `path::name` selects a file. A damaged fact shard reports an error rather than a false absence.
 - Proven compatible top-level or reopened same-path TypeScript interface declarations in one file are one logical type for lookup, search, context, paths, impact and audit. Within the same proven `tsconfig.json` project, global-script interfaces and `declare global` contributions at the same namespace path also merge when their complete headers and supported members are compatible; imports can add excluded local TypeScript files to that project. `show` keeps every physical declaration, path, line, field and method. External modules, declaration-file pairing, incompatible parts and unproven project or scope evidence remain distinct.
 - Use `exact symbol NAME` in a `find` query when semantic alternatives are unsafe. The case-insensitive cue resolves a bare or qualified symbol name exactly and returns exit 4 when absent;
@@ -59,8 +80,81 @@ Implemented commands; the full target surface is `docs/spec.md` section 2. `silp
 - Query commands refresh the index first; `--read-only` never creates, probes or writes anything under the root, HOME or index base (also for a non-writable index) and exits 5 whenever a rebuild would be needed: index missing, sources changed, derived image corrupt, required `impact --diff` facts missing or inconsistent with source hashes, or another extraction, resolver or binary version.
 - Exit codes: 0 answer, 1 runtime error, 2 usage error, 3 ambiguous NAME (candidates on stdout), 4 no match, 5 index missing or stale under `--read-only`.
 - Usage errors print one stderr line `silphscope: <error>; run 'silphscope help'` and nothing on stdout. A reader that closes stdout early (`| head`) is not an error.
-- Analysis coverage: every file has a status (complete, parse errors, match limit, no grammar, failed, unreadable). `! coverage: N of T files incomplete (classes): p1 p2 p3 +M; absence unproven` appears in `audit` whenever a filtered file is incomplete, in `show` for a symbol without incoming edges and in `impact` without dependents (only files of the target's language family count), and in `map` for match limit or worse. Complete repositories print nothing; JSON uses a `note` record.
+- Analysis coverage: every file has a status (complete; parse errors, where facts outside the error regions stand; match limit, where query matches were cut short; no grammar in this build; failed, a parser failure or panic; unreadable, permission denied). `! coverage: N of T files incomplete (classes): p1 p2 p3 +M; absence unproven` appears in `audit` whenever a filtered file is incomplete, in `show` for a symbol without incoming edges and in `impact` without dependents (only files of the target's language family count), and in `map` for match limit or worse. Complete repositories print nothing; JSON uses a `note` record.
 - Shell commands use Bash command nodes for invocation positions: quoted separators, comments and literal here-document bodies do not run scripts; actual command substitutions do. A shared YAML reader decodes quoting, folded/literal blocks and explicit indentation before extracting configuration facts and workflow commands. Aliases, complex keys and unsupported tags qualify coverage. Compose string/list commands are process arguments; shell operators remain arguments unless a shell is explicitly invoked with `-c`/`--command`. Make dollar escaping and `$(MAKE)` are handled before shell parsing, while other Make expansions stay dynamic. Interpreter and task-runner arguments retain their positions, including quoted paths with spaces. A missing Bash grammar or a parse failure marks shell command coverage incomplete.
+
+## Corpus model
+
+Every file below the root gets one role:
+
+| role | detection | indexing |
+|------|-----------|----------|
+| `src` | file of a language in the table below | extraction per language depth |
+| `test` | test convention of the language, table below | as `src`; rank weight 0.3 |
+| `gen` | first 1 KiB contains `generated` together with `do not edit` in any case, or `@generated` | as `src`; rank weight 0.2; `map` counts it but lists none of its symbols, `audit` reports none as dead |
+| `fixture` | path segment `testdata`, `fixtures`, `__fixtures__` or `__snapshots__` | path only |
+| `manifest` | `go.mod`, `go.work`, `Cargo.toml`, `package.json`, `pnpm-workspace.yaml`, `pyproject.toml`, `requirements*.txt`, `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle`, `settings.gradle.kts`, `*.csproj`, `*.fsproj`, `*.vbproj`, `*.sln`, `*.slnx`, `Gemfile`, `*.gemspec`, `composer.json`, `Package.swift`, `pubspec.yaml`, `mix.exs`, `rebar.config`, `Project.toml`, `DESCRIPTION`, `dune-project`, `build.zig`, `build.zig.zon`, `foundry.toml`, `remappings.txt`, `CMakeLists.txt`, `compile_commands.json`, `tsconfig.json`, `jsconfig.json` | module metadata, dependencies, workspace members, source roots, include directories, entrypoints |
+| `config` | `.json`, `.jsonc`, `.yaml`, `.yml`, `.toml`, `.xml`, `.ini`, `.properties`, `.proto`, `.graphql`, `.gql`; `.conf`, `.cfg`, `.cnf`, `.config`, `.service`, `.socket`, `.timer`, `.rules`, extensionless `config` and names ending in `_config`; `Dockerfile`, `Containerfile`, `*.dockerfile`, `Makefile`, `GNUmakefile`, `*.mk`; `.env.example` | key paths and schema facts; server text also keeps full-text search |
+| `doc` | `.md`, `.mdx`, `.qmd`, `.markdown`, `.skill`, `.txt`, `.text`, `.rst`, `.org`, `.adoc`, `.tex`, `.html`, `.htm`, `.pdf`, `.docx`, `.docm`, `.dotx`, `.xlsx`, `.xlsm`, `.pptx`, `.pptm`, `.potx`, `.odt`, `.ods`, `.odp`, `.rtf`, `.doc`, `.xls`, `.ppt`, `.csv`, `.tsv`; readable text without an extension | headings, links, mentions, searchable text |
+| `asset` | `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.ico`, `.mp4`, `.mov`, `.webm`, `.mkv`, `.avi`, `.m4v`, `.mp3`, `.wav`, `.m4a`, `.ogg` | header metadata; SVG ids and text; incoming references |
+| `sensitive` | `.env*` except `.env.example`; `*.pem`, `*.key`, `*.p12`, `id_rsa*`, `id_ed25519*`; anything under `.ssh/`, `.aws/`, `.gnupg/` | path only; content never read |
+| `large` | size > 8 MiB; PDF, OOXML, OpenDocument, RTF and legacy Office > 64 MiB | path only |
+| `binary` | NUL byte in the first 8 KiB of a file without another role | path only |
+| `other` | everything else; JavaScript whose lines of at least 4 KiB hold 90 % of its bytes (bundles) | path only |
+
+- Role precedence, first match wins: `sensitive`, `fixture`, `large`, `manifest`, `gen`, `test`, `src`, `config`, `doc`, `asset`, `binary`, `other`.
+- Language depth: `structural` are Apex, Razor, Blade, EJS, Jinja, COBOL and XAML, all other languages are `deep`. `deep` means facts from a grammar or a dedicated parser, module-aware import resolution and the full resolution order, a test map and run commands where a runner is known. `structural` means symbols, includes and calls from line patterns, imports by literal path and calls by unique name, inferred.
+
+| language | id | extensions | test convention |
+|----------|----|------------|-----------------|
+| Go | `go` | `.go` | `_test.go` files; `Test*`, `Benchmark*`, `Fuzz*`, `Example*` functions |
+| Rust | `rust` | `.rs` | `#[test]` functions, `#[cfg(test)]` modules, files under `tests/` |
+| TypeScript | `typescript` | `.ts`, `.tsx`, `.mts`, `.cts`, `.ets` | `*.test.*`, `*.spec.*`, `*.stories.*`, files under `__tests__/`, `__mocks__/`, `test/`, `tests/`, `e2e/`, `mocks/` |
+| JavaScript | `javascript` | `.js`, `.jsx`, `.mjs`, `.cjs` | as TypeScript |
+| Vue, Svelte, Astro | `vue`, `svelte`, `astro` | `.vue`, `.svelte`, `.astro` | as TypeScript |
+| Python | `python` | `.py`, `.pyi` | `test_*.py`, `*_test.py`, files under `tests/`; `test_*` functions, `Test*` classes |
+| Java | `java` | `.java` | files under `src/test/`; classes `*Test`, `*Tests`, `*IT`; `@Test` methods |
+| Kotlin | `kotlin` | `.kt`, `.kts` | as Java |
+| Scala | `scala` | `.scala` | as Java; classes `*Spec`, `*Suite` |
+| Groovy | `groovy` | `.groovy`, `.gradle` | as Java; Spock classes `*Spec` |
+| C# | `csharp` | `.cs` | `[Fact]`, `[Theory]`, `[Test]`, `[TestCase]`, `[TestMethod]` methods; classes named `*Test`, `*Tests`; files under `tests/`, `test/`, `Tests/` and directories ending in `.Tests`, `.UnitTests`, `.IntegrationTests` |
+| Visual Basic .NET | `vbnet` | `.vb` | as C# with `<...>` attributes |
+| C | `c` | `.c`, `.h` | files `*_test.*`, `test_*.*`, `*_unittest.*`, files under `test/`, `tests/` |
+| C++ | `cpp` | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h`, `.cu`, `.cuh`, `.metal` | as C; GoogleTest `TEST`, `TEST_F`, `TEST_P`; Catch2 `TEST_CASE` |
+| Objective-C | `objc` | `.m`, `.mm`, `.h` | files `*Tests.m`, `*Tests.mm`; `XCTestCase` subclasses |
+| Swift | `swift` | `.swift` | files under `Tests/`, `*Tests.swift`; `XCTestCase` subclasses, `@Test` functions |
+| Ruby | `ruby` | `.rb`, `.rake` | `*_spec.rb`, `*_test.rb`, `test_*.rb`, files under `spec/`, `test/` |
+| PHP | `php` | `.php` | `*Test.php`, files under `tests/`; PHPUnit `test*` methods, Pest `test()`, `it()` |
+| Lua | `lua` | `.lua`, `.luau`, `.toc` | `*_spec.lua`, files under `spec/`, `test/`, `tests/` |
+| Zig | `zig` | `.zig` | `test` blocks |
+| Elixir | `elixir` | `.ex`, `.exs` | `*_test.exs`, files under `test/` |
+| Erlang | `erlang` | `.erl`, `.hrl`, `.escript` | `*_SUITE.erl`, `*_tests.erl`, files under `test/` |
+| Dart | `dart` | `.dart` | `*_test.dart`, files under `test/` |
+| Julia | `julia` | `.jl` | files under `test/`; `@testset` blocks |
+| R | `r` | `.r`, `.R` | `tests/testthat/test-*.R` |
+| OCaml | `ocaml` | `.ml`, `.mli` | files under `test/`, `tests/` |
+| Fortran | `fortran` | `.f`, `.F`, `.f90`, `.F90`, `.f95`, `.F95`, `.f03`, `.F03`, `.f08`, `.F08` | files under `test/`, `tests/` |
+| Pascal, Delphi | `pascal` | `.pas`, `.pp`, `.dpr`, `.dpk`, `.lpr`, `.inc`, `.dfm`, `.lfm`, `.lpk` | DUnit `Test*` methods |
+| Common Lisp | `lisp` | `.lisp`, `.cl`, `.lsp`, `.asd` | files under `test/`, `tests/`, `t/` |
+| Solidity | `solidity` | `.sol` | `*.t.sol`, files under `test/` |
+| PowerShell | `powershell` | `.ps1`, `.psm1`, `.psd1` | `*.Tests.ps1` |
+| Bash | `bash` | `.sh`, `.bash`, `.bats` | `.bats` files |
+| SQL | `sql` | `.sql` | none |
+| Terraform, HCL | `terraform` | `.tf`, `.tfvars`, `.hcl` | `*.tftest.hcl` |
+| Robot Framework | `robot` | `.robot`, `.resource` | test cases of `.robot` files |
+| Apex | `apex` | `.cls`, `.trigger` | `@isTest` classes and methods |
+| Razor | `razor` | `.razor`, `.cshtml` | none |
+| Blade | `blade` | `.blade.php` | none |
+| EJS | `ejs` | `.ejs` | none |
+| Jinja | `jinja` | `.j2`, `.jinja`, `.jinja2` | none |
+| COBOL | `cobol` | `.cbl`, `.cob`, `.cobol`, `.cpy` | none |
+| XAML | `xaml` | `.xaml` | none |
+
+- Detection: suffixes match in any case, the longest wins (`.blade.php` before `.php`). A file without an extension follows its shebang: `sh`, `bash`, `zsh`, `dash`, `ksh`, `bats` are Bash, `lua` and `luajit` Lua, `python` Python, `node`, `nodejs` and `bun` JavaScript, `ruby` Ruby.
+- Ambiguous suffixes are decided by the first 8 KiB, else the file is `other`: `.h` (Objective-C on `@interface` or `#import`; C++ on `class`, `namespace`, `template` or a C++ sibling with the same stem; else C), `.m` (Objective-C on `#import`, `@interface` or `@implementation`), `.inc` and `.pp` (Pascal on `unit`, `procedure`, `function` or `begin`), `.cl` (Common Lisp on a leading `(`), `.cls` (Apex on `class` or `interface` with an access modifier).
+- Ignore rules, lowest to highest precedence: global git excludes (`$XDG_CONFIG_HOME/git/ignore`), `.git/info/exclude`, nested `.gitignore`, nested `.xcalygraphignore` (the former name), nested `.silphscopeignore`; all in gitignore syntax.
+- Always pruned: `.git`, `.hg`, `.svn`, `node_modules`, `__pycache__`, `graphify-out`, directories containing `CACHEDIR.TAG` or `pyvenv.cfg`, and `vendor` next to `go.mod` when `vendor/modules.txt` exists.
+- Hidden files are indexed; symlinks are not followed.
 
 ## Languages
 
@@ -91,9 +185,9 @@ JavaScript runtime files keep separate module identities, including `.js` and `.
 | language | extraction | module unit and imports |
 |----------|-----------|-------------------------|
 | Go | fast token skim (`src/extract/fast/go.rs`) first, tree-sitter query (`src/extract/queries/go.scm`) as fallback, facts identical either way: functions, methods with receiver, structs, interfaces and their methods, type aliases, top-level const and var, calls, nominal composite-literal receivers (including parentheses, address-taking and type arguments), type uses, embedding (struct and interface), bindings, fields, method values (`f := rw.Read`), locals and parameters shadowing package names, `os.Getenv`/`LookupEnv` | package directory; import paths from `go.mod` (nested modules supported), aliases and dot imports; unqualified names never leave the package; resolved `T(x)` type conversions are `uses`, not `calls`; interfaces satisfied by direct and promoted method sets (inferred); promoted members resolve at the shallowest unique embedding depth, a field at a shallower depth shadows them, and same-depth ambiguity resolves to nothing |
-| Rust | fast token skim (`src/extract/fast/rust.rs`) first, `rust.scm` as fallback, facts identical either way: items, impl and trait methods, use trees, function and impl generic parameters with source-backed inline/`where` trait bounds, block-scoped local bindings, enum variant tuple fields, macros, `#[test]` and `#[cfg(test)]`, direct target-family gates (Unix versus `not(unix)`/Windows/wasm), `env::var`, `env!`; calls inside macro arguments (`assert_eq!(parse(x), Store::open(p))`, `recv.method(..)`, `Path::f(..)`) with the argument count of their parenthesized group; macro token groups that are not calls stay unclassified | module tree from conventional file layout and Cargo target roots; external `#[path]` declarations resolve to the exact in-root source file and the logical path declared by `mod`, using the actual crate-root and nested inline-module bases; missing or out-of-root paths do not fall back to a same-named file; `crate::`, `self::`, `super::`, workspace crates, `use` leaves, globs, child modules, paths into inline `mod x { }` of the same file; `impl Trait for Type`; closure calls on a bounded generic receiver reach the trait method exactly and implementation fan-out is inferred; contradictory direct Unix/non-Unix gates are excluded from Rust relations while unguarded alternatives remain; member calls need receiver or trait-bound evidence and never fall back to a crate-wide same-name method; `Type::new()`, `Type::default()`, `Type::with_*`/`from_*` results are typed `Type` (inferred) when the constructor has no source; names bound by tuple-struct patterns (`Variant(x)`) take the declared variant-field type through the pattern path or the `match` scrutinee, so their method calls resolve |
+| Rust | fast token skim (`src/extract/fast/rust.rs`) first, `rust.scm` as fallback, facts identical either way: items, impl and trait methods, use trees, function and impl generic parameters with source-backed inline/`where` trait bounds, block-scoped local bindings, enum variant tuple fields, macros, `#[test]` and `#[cfg(test)]`, direct target-family gates (Unix versus `not(unix)`/Windows/wasm), `env::var`, `env::var_os`, `env!`, `option_env!`; calls inside macro arguments (`assert_eq!(parse(x), Store::open(p))`, `recv.method(..)`, `Path::f(..)`) with the argument count of their parenthesized group; macro token groups that are not calls stay unclassified | module tree from conventional file layout and Cargo target roots; external `#[path]` declarations resolve to the exact in-root source file and the logical path declared by `mod`, using the actual crate-root and nested inline-module bases; missing or out-of-root paths do not fall back to a same-named file; `crate::`, `self::`, `super::`, workspace crates, `use` leaves, globs, child modules, paths into inline `mod x { }` of the same file; `impl Trait for Type`; closure calls on a bounded generic receiver reach the trait method exactly and implementation fan-out is inferred; contradictory direct Unix/non-Unix gates are excluded from Rust relations while unguarded alternatives remain; member calls need receiver or trait-bound evidence and never fall back to a crate-wide same-name method; `Type::new()`, `Type::default()`, `Type::with_*`/`from_*` results are typed `Type` (inferred) when the constructor has no source; names bound by tuple-struct patterns (`Variant(x)`) take the declared variant-field type through the pattern path or the `match` scrutinee, so their method calls resolve |
 | Python | for `.py` files a fast token skim (`src/extract/fast/python.rs`) first, `python.scm` as fallback, facts identical either way; extensionless scripts with a `python` shebang use `python.scm` (`node` and `ruby` shebangs select JavaScript and Ruby): functions, classes, methods, module variables, docstrings, decorators (calls from the decorated definition), annotated class attributes as fields (dataclasses, attrs, pydantic), `with`/`async with` bindings through the declared `__enter__`/`__aenter__` result (inferred; nominal types, simple quoted forward references and `Self`); annotated protocols proven to return the unchanged receiver retain its call-site type, including subclasses and generic self annotations; missing and other unsupported union/generic results remain unknown; attribute reads as value references (`account.label` reaches a declared property; unambiguous members of known context results retain inferred confidence), imports per name, `os.getenv`/`os.environ`, `__main__` entry, `test_*` and `Test*` | dotted module per file (`src/` root stripped, `__init__` names the package); absolute and relative imports, aliases, globs, dotted qualifiers through packages; a name a module only imports itself (`__init__.py` and facade re-exports) is followed to its definition, up to three modules deep |
-| TypeScript, JavaScript | for `.ts`, `.mts`, `.cts`, `.mjs`, `.js` and `.cjs` a fast token skim (`src/extract/fast/typescript.rs`) first, facts identical either way; as fallback and for `.jsx`, `.tsx` and `.ets` the tree-sitter queries `typescript.scm`, `javascript.scm` (+ `jsx.scm` for `.tsx`, `.jsx`): functions, arrow constants, names of an exported destructuring (`export const { a, b } = c`), classes, methods, functions in an object literal bound at module level (`export const actions = { save: async () => ... }`) as methods of that constant, interfaces, type aliases, enums, ES imports and re-exports, `require`, JSX components, `process.env` | file module; relative specifiers with extension and `index` probing (`.js` stands in for `.ts`), `tsconfig.json`/`jsconfig.json` `paths` and `baseUrl`, workspace packages from `package.json`, re-exports followed, external packages otherwise; `<ThemeContext.Provider>` uses `ThemeContext`; private methods (`#evict()`) are definitions and `this.#evict()` calls; a package importing its own name or subpath (`hono`, `hono/utils/encode`) resolves to the package's `src/` when the exports map points at build output; CommonJS: `exports.f = function`, `module.exports.f = ...` and `obj.f = function` define exported functions, `Type.prototype.m = function` methods of `Type`, `const util = require("./util")` binds the module and `require("./util").f` one member; `this.f()` and `obj.f()` resolve to `obj.f = function` of the same file; overload signatures declare the implementation; `namespace X { }` members resolve as `X.member` (also through imports and re-exports); object-literal methods resolve through their object (`config.total()`); methods of an interface-annotated literal (`const h: Handler = { close() {} }`) implement the same-named interface member and dispatch calls through the interface; calls may target constants holding functions (`const isFunction = typeOfTest("function")`) |
+| TypeScript, JavaScript | for `.ts`, `.mts`, `.cts`, `.mjs`, `.js` and `.cjs` a fast token skim (`src/extract/fast/typescript.rs`) first, facts identical either way; as fallback and for `.jsx`, `.tsx` and `.ets` the tree-sitter queries `typescript.scm`, `javascript.scm` (+ `jsx.scm` for `.tsx`, `.jsx`): functions, arrow constants, names of an exported destructuring (`export const { a, b } = c`), classes, methods, functions in an object literal bound at module level (`export const actions = { save: async () => ... }`) as methods of that constant, interfaces, type aliases, enums, ES imports and re-exports, `require`, JSX components, `process.env`, `import.meta.env` | file module; relative specifiers with extension and `index` probing (`.js` stands in for `.ts`), `tsconfig.json`/`jsconfig.json` `paths` and `baseUrl`, workspace packages from `package.json`, re-exports followed, external packages otherwise; `<ThemeContext.Provider>` uses `ThemeContext`; private methods (`#evict()`) are definitions and `this.#evict()` calls; a package importing its own name or subpath (`hono`, `hono/utils/encode`) resolves to the package's `src/` when the exports map points at build output; CommonJS: `exports.f = function`, `module.exports.f = ...` and `obj.f = function` define exported functions, `Type.prototype.m = function` methods of `Type`, `const util = require("./util")` binds the module and `require("./util").f` one member; `this.f()` and `obj.f()` resolve to `obj.f = function` of the same file; overload signatures declare the implementation; `namespace X { }` members resolve as `X.member` (also through imports and re-exports); object-literal methods resolve through their object (`config.total()`); methods of an interface-annotated literal (`const h: Handler = { close() {} }`) implement the same-named interface member and dispatch calls through the interface; calls may target constants holding functions (`const isFunction = typeOfTest("function")`) |
 | Vue, Svelte, Astro | actual script blocks outside HTML comments and styles, plus Astro frontmatter, parsed as TypeScript or JavaScript in place; component tags outside HTML comments and script/style blocks (`<UserCard>`, `<app-footer>`) as calls; the file as a component symbol (`ArticleList/index.svelte` is `ArticleList`, SvelteKit `+page.svelte` is `Page`); Svelte markup expressions (`{format(x)}`, `onclick={save}`, `{#if ready}`, `{#each items as item}`) parsed in place, `use:`, `transition:`, `in:`, `out:` and `animate:` directives as values, `$store` reads as uses of `store`, runes (`$state`, `$props`) dropped; top-level script code and markup belong to the component | as TypeScript; SvelteKit `$lib/` resolves to `src/lib/` next to `svelte.config.*` |
 | Bash | fast token skim (`src/extract/fast/bash.rs`) first, `bash.scm` as fallback, facts identical either way: functions, commands as calls, `source`/`.` and Bats `load` paths, reads of variables the file never assigns as env reads; literal `trap` actions naming simple handlers as calls; static `getopts` specifications as `option` symbols with required-argument and same-variable `case` handler facts | file; sourced files are visible like a glob import; functions lost to a grammar error region (unparsable `case` patterns) are recovered from column-0 headers with the commands in their body; `\. file` sources like `.`, `\name` calls like `name`; source paths resolve `..`; a path below the script's own directory (`$(dirname "$0")`, `${BASH_SOURCE[0]%/*}`, `$(cd DIR && pwd)`, a variable assigned once to one of them) is exact, a path below any other expansion names the single file of the root with that end and is inferred; sourced files of sourced files are visible, the last definition of a name wins; a function named as an argument is an inferred call when the command runs its arguments (`"$@"`, also after `shift`, or `"$1"`) or is Bats `run`; not covered: `bats_pipe a \| b`, functions the Bats runtime itself provides, quoted command names, `eval` of literal text; top-level commands calling the file's own functions are edges (test scripts); dynamic or malformed `getopts` specifications are omitted and unsupported case patterns are marked ambiguous |
 | Java | fast token skim (`src/extract/fast/java.rs`) first, `java.scm` as fallback, facts identical either way: classes, records, interfaces, annotation types, enums and constants, methods and constructors, `static final` constants, fields, parameters and locals (including `var x = new T()`), calls with argument counts, `new`, method references, annotations, `extends`/`implements`, `System.getenv`; `public`/`protected` and interface members exported; `@Test` and friends, `*Test`/`*Tests`/`*IT` classes in test files; `static main` and framework-annotated classes and methods (`@RestController`, `@Bean`, `@GetMapping`) as entrypoints | package declaration (shared by all JVM languages, independent of directories); single-type, wildcard, nested-class and static imports, with nested types restricted to the named outer class; members of the enclosing class and its supertypes without `this`, fields without `this` typed for member calls; no root-wide name guesses; `java.*`, `javax.*` and other platform packages are not dependencies; `impact` run lines `./gradlew test --tests <class>` or `mvn test -Dtest=<class>` from the nearest build file |
@@ -145,7 +239,80 @@ Python structural Protocol matches are inferred only for undecorated top-level c
 
 TypeScript interface cards include direct identifier-named properties, with valid Unicode escapes decoded to their identifier value, including optional and readonly properties, simple unescaped alphanumeric, `_`, `$` and `-` string keys, and canonical safe-integer keys. Direct flat unions and intersections of named source types on interface and class fields are preserved for receiver method calls: every union arm must prove the member, while any intersection constituent may provide it. Missing or ambiguous type names, optional fields and unsupported forms, including arrays, tuples, parenthesized or nested combinations, remain unresolved; this is not a general TypeScript type checker. Same-file declarations merge when complete source evidence proves member compatibility, including supported string and number index signatures with assignable member values. Type names resolve through their enclosing lexical scopes before file-level declarations and imports; unrelated nested types are not visible. Generic parameters that may shadow a name prevent guessing a concrete type. Nested object members, computed keys and other literal-key forms are not treated as direct properties of the enclosing interface; a syntactically erroneous interface yields no property facts.
 
-Resolution order for all of them is `docs/spec.md` section 6: lexical scope, imports, qualified names, same module, member calls through receiver types (self, declared bindings, constructor and call results, field chains, member reads through inferred call results when the member exists on the type, conditional expressions whose branches agree on the callee, interface dispatch extended to methods of interface-annotated object literals), interface dispatch to non-test implementations (inferred, max 10), overloads narrowed by argument count (the single overload taking the count is exact, several are inferred), unique-name fallback within the own and imported modules for every language (root-wide only for languages without module rules), inferred, else an ambiguity count. Python calls use the latest same-module definition available at runtime; function-body global lookup is inferred, module- and class-body lookup uses the latest definition before the call. Python methods whose complete executable body is an optional docstring plus `raise NotImplementedError` dispatch to known local concrete overrides (inferred, max 10); no known override stays unresolved. Calls with unresolved receivers do not use unique-name fallback for member names common on builtin types such as `get` or `match`. JavaScript and TypeScript class-value calls select static methods, while instance receivers select instance methods. A qualifier chain whose head is an external import (`std.heap.ArenaAllocator.init`) stays external. Test symbols are targets only for test callers. Rust macro invocations select macro definitions independently of ordinary functions and local values.
+## Facts
+
+Extraction turns the bytes of one file into facts, without looking at other files. Each fact carries its line.
+
+| fact | fields |
+|------|--------|
+| symbol | kind, name, parent symbol, line start, line end, signature (one line, whitespace-normalized, body removed, max 160 chars), doc (first sentence of the attached doc comment, max 120 chars; leading shebang directives are excluded), visibility (exported or private), flags (test, entry, generated, Python `NotImplementedError` contract stub) |
+| import | module specifier, alias, imported names, line, re-export flag, explicit type-only flag |
+| ref | name (identifier or last two segments of a member chain), kind (call, type, inherit, implement), enclosing symbol, line, source byte when known, call arity; Rust records function and impl generic parameters and their source-backed trait bounds; Julia also stores sparse positional direct-variable arguments and marks retained unqualified builtins |
+| binding | variable name, declared type as written, enclosing symbol, declaration line, source byte for RHS lookup and optional half-open byte visibility range; captured Rust and ECMAScript locals activate after their initializer, with lexical block/function/closure limits and ECMAScript function-scoped `var`; declared ECMAScript arrays and standard iterables retain their element type for `for...of`; Rust untyped local names may be retained with an empty type for lexical call shadowing; Julia typed parameters retain their full annotation |
+| env | variable name, enclosing symbol, line |
+| fields | owning type, field names (card content only, no graph nodes) |
+| mention | doc heading, backticked identifier or relative path, line |
+| link | doc heading, target path, line |
+| manifest | module name; dependency name and version requirement; workspace members; source roots; include directories (`compile_commands.json`, `CMakeLists.txt` `include_directories`); entrypoints (package.json `bin` and `scripts`, pyproject `[project.scripts]`, Cargo `[[bin]]`, `src/main.rs`, `src/bin/*.rs`, Gradle `application.mainClass`, `.csproj` `OutputType` `Exe`, SwiftPM executable targets, Dart `bin/`) |
+| config | key path (dotted, max depth 6), value kind, line; structured key facts omit values; server text supports INI sections, line directives and semicolon/block directives, with continuation handling and incomplete coverage for malformed or unsupported syntax |
+| schema | GitHub Actions jobs and steps (`run`, `uses`); compose services (image, ports, `environment` names, `depends_on`); Kubernetes objects (kind, name, images, env names); OpenAPI operations (method, path, `operationId`); Dockerfile stages (base image, `ENV`, `ARG`, `EXPOSE`, `ENTRYPOINT`, `CMD`); Makefile targets and prerequisites; Protobuf messages, enums, services, rpcs; GraphQL types, interfaces, fields; SQL tables, views, columns, functions, procedures, triggers |
+| env def | variable name (never its value), source (`.env.example`, compose, Dockerfile, CI workflow, Kubernetes), line |
+| text | text segment with heading path and page, sheet or line, for the search index only |
+| asset | format; width and height, or duration |
+| asset ref | literal path from code, doc, template or config to an existing file of the root, line |
+
+- Symbol kinds: `mod`, `struct`, `class`, `enum`, `iface`, `trait`, `alias`, `fn`, `method`, `const`, `var`, `macro`, `heading`, `table`, `view`, `task` (Makefile target, package script, CI job), `svc` (compose service, Kubernetes workload), `op` (OpenAPI operation; framework route `<kind> <route>` from Next.js App and Pages Router, SvelteKit route files, Next.js middleware, SvelteKit hooks and `"use server"` actions, calling its handler), `option` (Bash short option declared by `getopts`). Protobuf and GraphQL map to `struct`, `enum`, `iface` (service) and `method` (rpc, field resolver).
+- Never emitted: locals, parameters, generic type parameters, anonymous functions (their calls count for the enclosing symbol), fields as nodes, symbols without a source location.
+- Bash: a literal `getopts` command in a `while` condition emits one `option` symbol per unique ASCII graphic character except `:` and `?`; a single following `:` marks a required argument, and an initial `:` only selects silent error handling. Dynamic or malformed specifications are omitted. The symbol is named `-x`, uses the `getopts` line, and has signature `arg=none|required;case=<line|*:line|none|ambiguous>`; a case line is recorded only for the same option variable, unsupported patterns that may shadow it and multiple matching case statements yield `ambiguous`, and no matching case yields `none`. A literal `trap` action that is one simple name becomes a `calls` reference at the action line; compound action strings are omitted, and signal operands are never references.
+- Env reads are recorded where the language table names a reader. Bash counts an unassigned variable only when it is written like an environment variable (`HOME`, `API_TOKEN`). Swift, Dart and Zig have no reader yet.
+
+## Resolution
+
+Resolution joins the facts of all files to one graph. Module units and import rules per language are in the language table. For a reference, the first hit wins:
+
+1. Lexical scope of the file: enclosing and nested definitions, exact. Locals and parameters shadow item names to the end of their block.
+2. Name bound by an import, use, include or require: the exported symbol of the resolved module, exact. A captured local receiver hides an import of the same name; an unknown receiver type does not bring the import back.
+3. Qualified name (`pkg.Name`, `Type::name`, `Namespace.Type`, `Module:fun`) through the module map, exact. JavaScript and TypeScript calls through a class name consider only static methods of that class or its supertypes. A qualifier chain whose head is an external import (`std.heap.ArenaAllocator.init`) stays external.
+4. Same module unit, visible without an import (Go package, Java package, C# namespace, Swift module), exact. For repeated Python definitions, function bodies use the final module binding (inferred), module and class bodies the latest earlier definition (exact).
+5. Member call `x.m()`: the receiver type comes from `self`, `this` or `super`, declared types of parameters, fields and variables, constructor and call results, field chains and member reads, or a conditional whose branches agree on the callee. The target is the method of that type or its supertypes: exact for declared types, inferred for results of functions. JavaScript and TypeScript instance receivers exclude static methods. A receiver proven external never falls through to same-name matching.
+6. Method of an interface, trait, protocol or abstract type: edges to every non-test implementation, inferred, at most 10, otherwise one ambiguity notice. This includes methods of object literals annotated with the interface. A Python method whose whole body is an optional docstring plus `raise NotImplementedError` counts as such a contract; without a known override it stays unresolved.
+7. Unique name among the own and imported modules, inferred; the whole root only for languages without module rules; non-test targets preferred. A call with an unresolved receiver stays unresolved when its name is common on builtin types (`get`, `len`, `match`).
+8. Otherwise no edge; the file's ambiguity count grows.
+
+- Overloads are narrowed by argument count: the single overload taking the count is exact, several are inferred. Test symbols are targets only for test callers. Rust macro invocations select macro definitions, independent of functions and local values.
+- Confidence is `exact` or `inferred`. Edges are unique per source, target and kind; exact wins. A target outside the root is an external dependency of the module (name, use count), never a node.
+- Implementation edges: `impl Trait for Type`, `implements`, `extends`, base and conformance lists, categories and extensions are exact. A Go type implements an interface when its method set contains every method name with the same parameter count, inferred.
+
+| edge kind | meaning |
+|-----------|---------|
+| `calls` | call |
+| `uses` | value or type reference, including resolved Go conversions `T(x)` |
+| `inherits`, `implements` | type hierarchy; `implements` also joins an API operation and its handler |
+| `imports` | file to file or module |
+| `mentions` | document to symbol or file |
+| `tests` | test symbol to the symbol it calls |
+| `references` | code, document, template or config to a file or asset |
+| `runs` | task to script, entrypoint or task |
+| `queries` | symbol to a SQL object named in a string literal with a SQL keyword |
+
+Derived once per index:
+
+| derived item | definition |
+|--------------|------------|
+| rank | PageRank, damping 0.85, 30 iterations, edge weight exact 1.0 and inferred 0.5; test and generated symbols excluded |
+| module graph | cross-module edges with their counts |
+| cycles | strongly connected components of the module import graph with more than one module |
+| layers | longest-path level per module on the condensed module graph |
+| entrypoints | Go `main` in package `main`; Rust `main` of binary targets; `main` of Java, Kotlin, Scala, C#, C, C++, Dart and Zig; Swift `@main`; Python `if __name__ == "__main__"`; programs of Fortran, Pascal and COBOL; entrypoints declared in manifests; framework handlers of the language table |
+| env surface | per variable its definition and read sites |
+| named sites | owner and line of configuration keys and inferred document mentions, sorted by name; no symbols and no further search postings |
+| test map | symbol to the tests reaching it within two `calls` hops |
+| search postings | token to symbols by field, and token to files from text segments, configuration key paths and words of top-level code |
+| churn, co-change | from the last 1000 non-merge commits, only with `git` on the PATH and a work tree; a hotspot scores churn x (1 + highest symbol rank of the file) |
+
+Search tokens split at non-alphanumerics, camelCase and PascalCase humps and between letters and digits, in lower case, for indexed text and queries alike. ASCII words longer than four letters lose light English suffixes. Common abbreviations and spelled-out words share one form (`dir`, `config`, `repo`, `env`, `error`, `context`). English stopwords are dropped from queries only. A file's leading comment is indexed as its doc.
+
+### Receivers, paths and module details
 
 Receiver bindings prefer the nearest enclosing symbol, then the latest visible declaration within that scope. A same-named outer parameter cannot override an inner typed parameter.
 
@@ -160,6 +327,37 @@ Deno chooses configuration from the invocation directory, which the indexed file
 CommonJS bare calls and construction through a literal `require` can reach a unique local function exported by a direct top-level `module.exports = name`, including `exports = module.exports = name`, or through literal `module.exports = require(...)` forwarding (at most eight modules). Sparse export and import identities retain this proof in fact shards. The importing binding must be unique, top-level and unchanged, and `require` and `module` must be unshadowed in their respective files. Incomplete parsing, conditional or repeated export writes, mutated function bindings, ES module syntax and ambiguous targets establish no callable edge through this rule. `.cjs` uses CommonJS scope; `.mjs`, a nearest `package.json` with `type: module`, and unproven package metadata do not. Existing namespace-member resolution remains separate; forwarding adds a file dependency without exposing private declarations as star exports.
 
 Bare doc mentions accept ASCII capitalization variants of lowercase Common Lisp declarations; other languages keep case-sensitive matching and cross-language collisions remain ambiguous.
+
+## Query semantics
+
+An agent goes from `find` (ranked hits) over `show` (one card) to reading the source at the cited lines. What each command prints is in the [command table](#command-line); the rules behind it:
+
+`map`:
+
+- `areas` lists at most 12 top-level folders by file count (`.` for files in the root) as `NAME Nf Ns SIZE KIND:COUNT...` with their top 3 contents, then `excluded NAME...` for top-level folders without an indexed file (version control folders left out); only without `-p`, `-l` and `--no-tests`.
+- Section priority: root line, `modules`, `entry`, `tasks`, `hubs`, `api`, `cycles`, `layers`, `ext`, `env`. `modules` holds at most 40 lines, `ext` 15, the others 10.
+
+`find`:
+
+1. The query is tokenized; exact names are looked up for the whole query and for each term. Query-only forms: `-ization` becomes `-iz`, `-ation` becomes `-at`, `retrieval` becomes `get`, other ASCII terms of at least 4 letters also try the term plus `iz`.
+2. Candidates are the union of the postings.
+3. Score = BM25F (k1 1.2, b 0.75) x share of the query terms the node matches, + 5 when the whole query names the symbol, x role weight, + 2 x normalized log rank. Field weights: name 3, body 1.8, document text 1.8, parent 1.5, path 1, doc 1, signature 0.5, used by 0.5. Role weights: `src` 1, `doc`, `config` and `manifest` 0.5, `test` and `asset` 0.3, `gen` 0.2, path-only files 0.1; document sections count half their role weight.
+4. Hits are ordered by score, then path, line and node id. A hit below 5 % of the top score is dropped.
+
+- Connections (`~` lines without a clear top hit): at most two directed paths of at most 3 edges between the 6 leading hits, over `calls`, `tests`, `inherits`, `implements`, `mentions`, `references`, `runs` and `queries`; those joining most hits come first. `>site` is the line of the relation in the node before. A search visits at most 512 nodes per hit.
+- Source of a clear top hit: a body of at most 8 non-empty lines whole, otherwise its first 4 lines and up to 4 lines naming a query word, then `+N lines`; each line is clipped to 100 characters.
+- Setup evidence (`<t3`): the writer is a unique direct assignment in `before`, `beforeAll` or `beforeEach` of a JavaScript or TypeScript suite that has a name and contains the test.
+
+`show`: the card keeps the order of the command table; edges are sorted by rank, at most 10 lines per section without `--all`, and follow `--depth` hops, indented per hop. The confidence of a test covers every edge on the path shown; an exact alternative wins, and `--exact` requires every edge to be exact.
+
+`impact`:
+
+1. A current and a revision definition match by complete declaration tokens first, then as a unique remaining pair. Git runs with `--no-renames`.
+2. A unique cross-file match is `moved?` when one of these supports it: a package of the same directory, Git rename detection, identical deleted and added content, or similar files of a file-scoped language with the same nonempty signature. Similar means at least 75 % of the bytes in equal lines at the same positions, without lines under 3 bytes, and a longer file of at least 32 bytes.
+3. Dependents are ordered by depth, then rank. A symbol that names a removed definition comes from the fact shards; no index of the revision is built.
+4. Run commands get their budget first, at most half of it. A line keeps its test names only while every later line still fits in its package-level form (`go test ./pkg`, `pytest <path>`, the bare runner); a line fitting in neither form counts in `+<n> more`.
+
+`path`: breadth-first by layers over `calls`, `uses`, `inherits`, `implements` and `imports`; ties go by adjacency order.
 
 ## Agent skill
 
@@ -241,13 +439,55 @@ rm -r ~/.agents/skills/silphscope ~/.claude/skills/silphscope
 
 - Field lists in `show` use comma-separated names. After decoding the text or JSON transport, names requiring disambiguation are JSON-quoted strings; `\u` escapes preserve unpaired UTF-16 surrogates. Ordinary names remain unquoted.
 - TypeScript interface numeric keys use ECMAScript Number values and property-key spelling. Decimal literals with more than 20 significant digits are omitted when permitted implementation-dependent rounding choices yield different numbers.
+- Paths are relative to the root, with `/`. There are no headers, banners or empty fields; `map` and `audit` open each section with one keyword line.
 - Symbol lines are grouped under their file line and indented two spaces: `<line> <signature>`, or `<line> <kind> <name>` for symbols without a signature.
 - Bash `option` symbols are named `-x`; the symbol line is the literal `getopts` line, with `arg=none|required;case=<line|*:line|none|ambiguous>` as its signature.
 - Relation lines: `<marker> <qualified name> <path>:<line>`; incoming edges cite the reference line, outgoing ones the target definition; edge kinds other than calls and type hierarchy are appended (`uses`, `imports`); a trailing `?` marks an inferred edge. `path` marks each inferred hop (inferred edge or reversed direction) and prefers the equally short path with fewer inferred hops; `impact` marks a dependent inferred unless a shortest chain to a target is all exact, so uncertainty carries to every later depth; `--exact` drops both, and `path` then never falls back to an undirected route.
 - `impact --diff` matches definitions by file, package, kind, lexical parents and receiver before considering evidence-backed cross-file moves; duplicate names in unrelated files do not by themselves hide a removal.
 - Budget: stdout never exceeds `3 x -b` bytes, including truncation, ambiguity candidate lists (at most 600 tokens) and `impact` run commands (reserved before notices and changes, package-level form when the precise one does not fit). Truncation ends with `+<n> more` or JSON `{"t":"more","n":<n>}`; if that cannot fit, text uses `+<n>` or `+`, JSON uses `{"t":"more"}` or `{}`. An empty JSON object always means truncation. Grouping never lets a lower-ranked hit displace a higher-ranked one: the best hits that fit are chosen first, then grouped.
-- `--json` writes JSON Lines with the fields of `docs/spec.md` section 8; empty fields are omitted. Every record repeats its path and full name, so at an equal budget it holds fewer hits than text (sealed: 166 against 195 of 216 at 600 tokens); agents read text.
-- Map JSON keeps file/symbol counts, task targets, API signatures and handlers, cycle/layer members, and environment read locations in typed fields. Audit JSON keeps finding names, source paths and lines separate; drift records also expose direction and status.
+- Every `--json` record repeats its path and full name, so at an equal budget it holds fewer hits than text (sealed: 166 against 195 of 216 at 600 tokens); agents read text.
+
+Text markers:
+
+| marker | meaning |
+|--------|---------|
+| `<` | incoming: caller, user, importer |
+| `>` | outgoing: callee, used value or type, import |
+| `^` | supertype or implemented interface or trait |
+| `v` | subtype or implementation |
+| `m`, `f` | member, field names |
+| `t`, `t2`, `t3` | test: direct, through one caller, through two |
+| `e`, `w` | environment variable read, written |
+| `r` | run command |
+| `c` | file that often changed together with a target's file |
+| `~` | changed symbol in `impact`; evidence or connection in `find` |
+| `!` | notice: ambiguity, stale reference, unavailable data, incomplete analysis |
+| trailing `?` | inferred fact |
+| `+<n> more`, `+<n>`, `+` | truncated remainder; the count is missing only when it does not fit |
+
+JSON Lines (`--json`), one object per line, absent fields omitted:
+
+| field | type | description |
+|-------|------|-------------|
+| `t` | string | record type: `sym`, `file`, `source`, `edge`, `chain`, `evidence`, `sec`, `note`, `more`, `root`, `mod`, `cycle`, `layer`, `ext`, `env` |
+| `path` | string | root-relative path |
+| `text` | string | source line (`source` records) |
+| `line`, `end`, `new_line` | int | 1-based source or current line |
+| `kind` | string | symbol kind, edge kind or audit drift direction |
+| `name` | string | symbol, root/module, reference or finding name |
+| `sig` | string | signature or record-specific summary |
+| `new_path` | string | current path of an inferred moved definition |
+| `sig_change` | string | `changed` when an inferred move also changed its exported signature |
+| `doc` | string | doc sentence |
+| `rel` | string | edge role (`in`, `out`, `sup`, `sub`, `member`, `fields`, `test`, `env`, `env_write`, `run`, `chg`, `cochange`), map relation (`entry`, `task`, `hub`, `api`) or audit section |
+| `conf` | string | `exact` or `inferred` |
+| `score` | float | ranking score (`find`) |
+| `n` | int | record-specific count or depth |
+| `symbols`, `files`, `commits` | int | symbol, file or commit count |
+| `status`, `other_path` | string | audit drift status; second path in a coupling pair |
+| `runs`, `handlers`, `members` | string[] | task targets, API handlers, cycle or layer members |
+
+Fields by record: `root` uses `n` for files and `symbols` for symbols; `mod` uses `n` for symbols and `files` for files; `task.runs` lists run targets; `api.sig` is the operation signature and `handlers` lists implementations; `cycle` and `layer` expose `members`; `env` uses `n` for reads, `sig` for definition sources and `path`/`line` for the first read; audit `note` records keep source `path`/`line` separate from `name`, and drift adds `kind` (`read` or `defined`) and `status` (`undefined` or `unread`); coupling uses `path`, `other_path` and `n` (shared commits); hotspots use `path` and `commits`. `chain` lists its `hops`.
 
 ## What an agent sees
 
@@ -363,6 +603,45 @@ The retained timing artifacts and exact source identities are required when comp
 
 `scripts/benchmarks/compare-depth.sh` checks, for each language corpus, which of Graphify's relations between files of the corpus SilphScope also finds. Across the 26 public corpora with at least 50 such calls (pinned in `scripts/benchmarks/corpora.tsv`), the median match is 95 % for calls (lowest 74 %) and 97 % for inheritance and implementation. Spot checks of the misses against the source show they are mostly Graphify errors (library methods bound to same-named local functions), recursion (SilphScope drops self-loops) or generated files left out on purpose.
 
+## Performance targets
+
+Acceptance limits, never the goal. Reference: Apple Silicon laptop, warm filesystem cache, corpus of 8,000 tracked files. Each paired measurement records the input identity, baseline, target and regression boundary justified by the guard or measured variation. Compare like operations and counters.
+
+| metric | target |
+|--------|--------|
+| full index build | max 6 s |
+| freshness check without changes | max 60 ms |
+| refresh after a single-file change | max 500 ms |
+| query compute (`find`, `show`) | max 10 ms |
+| index size | max 30 MB |
+| bytes written per single-file change | changed fact shard + file table + patched `derived` sections; max 20 MB |
+| peak RSS, full build | max 400 MB |
+| skill size | max 1000 tokens |
+
+## Evaluation
+
+The scripts are described under [Build and test](#build-and-test); this section defines what they measure.
+
+Reference corpora: SilphScope itself, the upstream Graphify clone at the pinned commit (Python), one public repository per deep language, pinned by commit under `research/corpora/`, private corpora evaluated locally. Edge precision targets per deep language: exact at least 95 %, inferred at least 85 %; structural languages: at least 85 %.
+
+- Tool comparisons share one verified source snapshot identified by paths, content hashes and executable bits. Upstream graph reuse additionally validates package source/version, extraction mode and graph checksum.
+- Every evaluation retains source, question and binary identities plus raw observations in an isolated run directory. Failed extraction or queries invalidate the run; existing evidence is preserved.
+- Edge-precision strata are `(corpus, source language, edge kind, confidence)`. Source language is the `FileType` of the `GraphFile` containing the edge source; missing types use `unknown`, and target language is recorded separately.
+- Precision manifests are JSON Lines. Each populated stratum records its full edge population and selects the 50 lowest SHA-256 ranks, or every edge when the population is smaller. The sample ID is that rank over ordered, length-prefixed fields for schema, corpus and revision, source snapshot, SilphScope and sampler source/binary identities, edge classification, source and target graph-node IDs, and source and target locators/signatures. The complete source-line SHA-256 and byte length are recorded separately and do not affect the rank; source text previews contain at most 500 Unicode scalar values. Corpus paths are root-relative.
+
+| metric | definition |
+|--------|------------|
+| hit@5 | share of questions whose expected symbol or file appears in the first 5 results of `find` |
+| tokens per answer | output tokens of the command that answers the question |
+| rg baseline | tokens of `rg` output plus the file reads an agent needs to reach the expected location |
+| upstream baseline | hit@5 and tokens of `graphify query` on the same corpus |
+| edge precision | share of judged emitted edges a compiler index confirms (`scripts/benchmarks/measure-edge-oracle.sh`, per corpus, language, edge kind and confidence); kinds without a compiler oracle use source inspection of sampled strata |
+| edge recall | share of compiler-resolved in-repo references (distinct source file and callable or type target) that have an edge; Rust enum variants report apart as `recall-variants` |
+| agent success | share of questions a headless Codex run (`codex exec`, `gpt-6-luna`, reasoning effort `max`) answers with the expected location and symbol; arms: no tool (`rg` and reads), Graphify skill, SilphScope skill; 3 runs per question and arm |
+| agent cost | tokens (input, output, reasoning), tool calls and wall time per agent run, from the `--json` trace |
+
+Sealed evaluation: `scripts/benchmarks/questions/sealed/manifest.json` records corpus revisions/content hashes, case hashes, prior tuning exposure and answer budgets. JSON Lines cases carry id, question, family and required locator groups; each group contains acceptable source alternatives with path, declaration line, name and file/evidence hashes. Multi-location success requires every group; absent-symbol negatives count returned locators as false positives. File hit@5, exact locator coverage and final agent-answer correctness remain separate metrics. Same-author exposure and question correlation are explicit limitations; inspected sealed sets become development data.
+
 ## Architecture
 
 Single binary crate. Layers and modules under `src/`:
@@ -380,11 +659,37 @@ Single binary crate. Layers and modules under `src/`:
 
 Refresh pipeline: lock -> walk (`ignore` crate, parallel) -> stat diff against the file table (an unchanged `.h` whose C++ sibling appeared or vanished is reclassified, the only classification input outside a file; checked by binary search in the sorted file table) -> read, hash, classify and extract candidates from one buffer (parallel, each source read once; a parser fault is isolated per file, which keeps its path and coverage status `failed`; a permission-denied source is classified by path and recorded `unreadable`, other read errors abort the refresh) -> rewrite only the affected fact shards -> resolve by tier (changed files only when every changed surface is unchanged; plus files mentioning a changed name and their module mates/importers when a surface changed; all facts when a tier-3 trigger fires: pending rebuild, added/deleted files, manifest-bearing changed files, role/file-type changes, re-export-bearing dirty files, module reassignments, or failed image verification) -> write `derived` -> write file table and meta. Writers reject symlinked or hard-linked lock files; an existing regular lock is opened without creation or truncation and verified before use. The lock is advisory and cannot protect against processes that disregard it. An empty change set writes nothing. On macOS the empty case is usually proven without walking entries: stored per-directory bulk-listing fingerprints are re-hashed and consulted rule files (in-tree, ancestor, global gitignore and its config-candidate inputs) are re-stated and re-hashed, and any mismatch runs the entry-level walk. `derived` is rebuilt when content changed, when its header is invalid, or when it was written by another binary or resolver version; a checksum or content failure found by a query or `index` re-derives it once from stored facts. Equal headers and lengths do not suppress a write unless the existing image is byte-identical. When rebuilding `derived`, missing, corrupt, incomplete or source-hash-mismatched required fact shards are re-extracted from their source files; writable `impact --diff` uses this locked recovery path and retries, while read-only reports stale without writing. Walk and read errors or content changes during extraction abort the update. Before changing shards, the writer invalidates metadata so interrupted updates force a rebuild instead of mixing generations. Each language query compiles lazily, only when a file of that language is extracted.
 
+Freshness rules:
+
+- A file counts as unchanged when path, size, mtime and filesystem identity equal its record and both timestamps are more than 2 s older than the stored index write time. Otherwise the XXH3-128 hash of its content decides; an equal hash only updates the record.
+- There is no threshold from which a partial refresh becomes a full one: with every file seeded, the partial tier resolves what the full one resolves. A version mismatch rebuilds the index.
+- Quiet check on macOS: the image stores, per walked directory, the hash of its raw `getattrlistbulk` buffers, except inside the 2 s window or after a denied listing, and one record per consulted rule file: ignore files in the tree and in every ancestor, `.git/info/exclude`, the global excludes file and the Git configuration files that name it. A different buffer order only costs the normal walk.
+- Writers wait at most 30 s for the lock, then exit 1. Readers never lock and map the files current at open time.
+- Walk, hashing, extraction and per-file resolution share one work-stealing pool; each worker keeps its parser and read buffer. Source files are read, only index files are memory-mapped.
+
 Freshness compares size and mtime together with device, inode and status-change time on Unix; both times must be outside the two-second racy window. Missing or unusable identity forces content-eligible files to be hashed; sensitive and oversized files remain path-only. This detects ordinary edits and replacements that restore mtime, but metadata cannot prove freshness if a filesystem repeats or rewinds its identity and status-change values, and a scan does not freeze concurrent source edits.
 
 Missing-root listing and cleanup require confirmed absence or a confirmed non-directory path. Permission and other metadata errors preserve the index in both automatic orphan pruning and `clean --missing`; they do not mark its root missing.
 
 Index location: disposable by design (`src/app/workspace.rs`; building a new index in the default base also removes verified indexes whose root is gone, and each writing refresh removes temporary files of killed writers): `--index-dir`, else a nonempty `$SILPHSCOPE_INDEX_DIR`, else `<system temp directory>/silphscope-<user>` (new base mode at most 0700), so the operating system's temp cleanup bounds their number and repositories stay clean. No temporary writability probe is created: an existing shared index works even when its base cannot create entries. If implicit shared-index preparation or a required write fails because of its location, the index goes to `<root>/.silphscope/` with a notice to ignore it in git; explicit locations, source errors and lock contention do not fall back. Both implicit index locations are excluded from the walk. Read-only discovery writes nothing and can use a current local index when the shared one is absent, stale or unreadable. A lost index costs one full build; shards are extracted, deflated and written in parallel. Index files (`<index-dir>/<root name>-<hash>/`): `meta`, `files` (front-coded paths, stat, XXH3-128, role, file type), `facts/00..63` (varint-coded per-file source hashes and facts with sparse Swift/Objective-C and exported top-level TypeScript callable identities, referencing a shard-local string table; both sections deflated; shards are inflated in parallel when `derived` is rebuilt), `derived` (fixed-size records cast in place from the memory map: string table, files, symbols with rank (qualified names stored as a shared prefix string plus the name), forward and reverse CSR adjacency, modules, module import graph, externals, env sites, fields, type members, stale doc references, ambiguous names; search postings with per-field term frequencies as delta-varint pairs, decoded per query term), `git` (churn and co-change of the last 1000 non-merge commits, with NUL-delimited UTF-8 paths, keyed by HEAD and analysis version, written on the first `audit` after either changes). Every file carries a header with magic, format version, kind and XXH3-64 checksum and is replaced by temp file plus rename.
+
+Index files and when they are written:
+
+| file | content | rewritten when |
+|------|---------|----------------|
+| `meta` | format version, extraction version, binary version, canonical root, write time | a refresh has changes |
+| `files` | per file: path, size, mtime_ns, optional device/inode/status-change time, content hash, role, language, shard | file set or stat records change |
+| `facts/NN` (64 shards by path hash) | per-file source hash and fact records, shard-local string table | a file of the shard changes or its stored facts do not match the file table |
+| `derived` | segmented image: interned strings, file and symbol tables, CSR graph, ranks, modules, search index, test map, audit data | derived content changes |
+| `used` | empty; its mtime is the last use for `ls` | a writing query when older than an hour |
+| `git` | churn, co-change, hotspots keyed by HEAD and analysis version | key changes and git data is requested |
+| `lock` | writer lock | never |
+
+- Encoding: little-endian fixed-size records, strings as offset and length into string tables, sections aligned to 64 bytes. The header holds magic, format version, payload length and the checksums of the block table and of the directory; the last directory entry is a table with one XXH3-64 per 64 KiB block of every section.
+- `derived` has 128 segments by the top 7 bits of a 40-bit path hash, each with its symbols, outgoing symbol and file edges and incoming edges, plus global sections: strings, files, modules, search postings, per-file surface hashes and ambiguous names, the index from a name to the files mentioning it (it drives partial refreshes), directory fingerprints and rule-file records. Files are ordered by segment, symbols keep their order within a file, and node numbers count symbols first, then files.
+- Writes go to an exclusively created temporary file in the same directory and are renamed, without fsync; an existing entry or symlink is skipped, never opened. `derived` clones the current image (`clonefile` or `FICLONE`), patches the changed sections and renames the clone; it is rewritten whole when no valid image or clone is available or more than half of the file would be free space.
+- Reads are zero-copy. Opening checks header, directory, section bounds and block table; a query then verifies the blocks it touches, each once.
+- Listing and cleaning know the current format only; queries rebuild an older index.
 
 Top-level TypeScript interfaces and exported namespace interfaces retain complete source-token headers and supported member identities in fact shards. TypeScript files also retain parse completeness, source module-syntax evidence, and supported `declare global` interface identities with namespace ancestry. `tsconfig.json` facts retain validated project-membership and compiler-scope options, while `package.json` facts retain `type`; the resolver consumes these facts to prove file membership and module scope. Within that proven project scope, compatible global-script and `declare global` contributions with the same namespace path share a sparse group identity in a validated derived-index section; physical declarations remain addressable. Relative local imports add their resolved TypeScript files even when excluded from direct inclusion. Top-level exported functions in `.d.ts` pair with a unique `.ts` or `.tsx` implementation only when resolver module identity, callable kind and complete normalized signature-token identity match; normalization ignores formatting and comments and removes only the terminal declaration semicolon. Both physical symbols remain searchable, while unproven overloads and other unsupported declarations remain distinct. External modules and unsupported project configurations remain distinct. Supported equivalent identifier, string-literal and numeric-literal property keys use their canonical key identity while retaining complete type and modifier tokens; valid Unicode escapes in bare identifier keys use their decoded value, malformed escapes are omitted, and escaped declaration names that may denote a matching group, base or type argument prevent a merge. For private declarations in external modules without export clauses or expressions, uniquely declared private nongeneric local interface bases, including distinct, multiple and transitive bases, are supported when overlapping properties have identical signatures and overriding methods include every inherited signature; matching method signatures across bases must be identical. Private generic local bases, including multiple and transitive bases, are supported when all declarations have the same base application, their parameters receive simple local type or primitive arguments or simple defaults referring to those types or earlier parameters, any constraint equals its argument and default after substitution, and their properties use parameters as direct types or array elements. A single direct exported nongeneric base imported from another TypeScript file is supported when all indexed TypeScript files parse completely, embedded-component files and other same-module declarations of either type are absent, the declarations have identical plain base headers and their members do not overlap the imported base or its supported augmentations. Direct relative module augmentations with uniquely resolved exported targets and mutually disjoint supported members join the original interface with their source locations; unsupported or global augmentations prevent this proof. Verified direct-type bindings support inherited field lookup without relocating the original field. Cyclic, unsupported or otherwise unproven inheritance remains distinct, and matching headers alone do not establish a merge. Member and field lookup for a verified group traverses its transitive bases; generic base names are recorded as inheritance references.
 

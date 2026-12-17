@@ -1,4 +1,4 @@
-//! Index store: location, meta, file table and fact shards (`docs/spec.md` section 9).
+//! Index store: location, meta, file table and fact shards (`docs/documentation.md`, Architecture, index files).
 
 pub mod codec;
 pub mod container;

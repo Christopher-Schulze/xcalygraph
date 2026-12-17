@@ -1,4 +1,4 @@
-//! `install` and the version check of the embedded skill (`docs/spec.md` section 10).
+//! `install` and the version check of the embedded skill (`docs/documentation.md`, Installation and releases).
 
 use std::fs;
 use std::io;
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn skill_stays_within_budget() {
-        // docs/spec.md section 10: max 1000 tokens at 3 bytes per token.
+        // Skill budget (`docs/documentation.md`, Performance targets): max 1000 tokens at 3 bytes per token.
         assert!(SKILL.len() <= 1000 * 3, "skill has {} bytes", SKILL.len());
         assert!(SKILL.starts_with("---\nname: silphscope\n"));
     }

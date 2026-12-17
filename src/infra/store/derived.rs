@@ -1,5 +1,5 @@
 //! `derived` file: fixed-size little-endian records read zero-copy from the memory map
-//! (`docs/spec.md` section 9). Strings are ids into one interned string table.
+//! (`docs/documentation.md`, Architecture, index files). Strings are ids into one interned string table.
 
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;

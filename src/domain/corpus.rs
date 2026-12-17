@@ -1,4 +1,4 @@
-//! Corpus records and change detection (`docs/spec.md` section 4, Freshness).
+//! Corpus records and change detection (`docs/documentation.md`, Architecture, Freshness rules).
 
 use super::facts::Facts;
 use super::filetype::FileType;

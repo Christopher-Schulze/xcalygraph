@@ -1,7 +1,7 @@
 //! Single-file components (Vue, Svelte, Astro): script blocks and Astro frontmatter are parsed
 //! as TypeScript or JavaScript in place (other bytes blanked, so lines stay exact); component
 //! tags outside comments, scripts and styles count as calls; the file itself is a component
-//! symbol named after its stem (`docs/spec.md` section 3, embedded code). Svelte markup expressions (`{format(x)}`,
+//! symbol named after its stem (`docs/documentation.md`, Languages). Svelte markup expressions (`{format(x)}`,
 //! `onclick={save}`, `{#if ready}`) are parsed in place as statements and `use:enhance`
 //! directives count as values, all scoped to the component, so script functions used only by
 //! the markup are not dead; `$store` reads name the store.

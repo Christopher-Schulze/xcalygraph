@@ -1,4 +1,4 @@
-//! File roles and their classification (`docs/spec.md` section 3, Corpus model).
+//! File roles and their classification (`docs/documentation.md`, Corpus model).
 
 use super::filetype::{self, Class, Detection, FileType};
 
@@ -76,7 +76,7 @@ impl Role {
         )
     }
 
-    /// Ranking weight of `find` (section 7.2).
+    /// Ranking weight of `find`.
     pub const fn weight(self) -> f32 {
         match self {
             Self::Src => 1.0,

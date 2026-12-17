@@ -1,4 +1,4 @@
-//! Fact extraction: content bytes to per-file facts (`docs/spec.md` section 5). Pure; no IO.
+//! Fact extraction: content bytes to per-file facts (`docs/documentation.md`, Facts). Pure; no IO.
 
 mod assets;
 mod bindings;

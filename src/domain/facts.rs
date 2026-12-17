@@ -1,8 +1,8 @@
-//! Per-file facts produced by extraction (`docs/spec.md` section 5).
+//! Per-file facts produced by extraction (`docs/documentation.md`, Facts).
 
 use crate::domain::name::Name;
 
-/// Symbol kinds (section 5).
+/// Symbol kinds (`docs/documentation.md`, Facts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum SymKind {

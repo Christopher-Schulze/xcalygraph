@@ -1,4 +1,4 @@
-//! Command-line interface: argument parsing, help text and exit statuses (`docs/spec.md` section 2).
+//! Command-line interface: argument parsing, help text and exit statuses (`docs/documentation.md`, Command line).
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -382,7 +382,7 @@ impl fmt::Display for UsageError {
     }
 }
 
-/// Process exit statuses (`docs/spec.md` section 2).
+/// Process exit statuses (`docs/documentation.md`, Command line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitStatus {
     Answer,

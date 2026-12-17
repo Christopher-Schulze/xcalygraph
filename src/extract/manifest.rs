@@ -1,5 +1,5 @@
 //! Manifest facts: module names, dependencies, workspace members and entrypoints
-//! (`docs/spec.md` section 5, manifest).
+//! (`docs/documentation.md`, Facts, manifest).
 
 use super::build_manifests;
 use super::json::{self, Value};

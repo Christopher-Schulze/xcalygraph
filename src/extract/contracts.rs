@@ -1,4 +1,4 @@
-//! API contracts (`docs/spec.md` sections 5 and 6): OpenAPI operations as `op` symbols (name =
+//! API contracts (`docs/documentation.md`, Facts and Resolution): OpenAPI operations as `op` symbols (name =
 //! `operationId`, else `METHOD /path`; signature `METHOD /path`), Protobuf messages, enums,
 //! services and rpcs, GraphQL types, interfaces, inputs, enums and fields. Handlers are matched
 //! in the resolver. Scanners instead of grammars: the needed structure is shallow.

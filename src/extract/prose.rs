@@ -1,4 +1,4 @@
-//! Prose documents other than Markdown (`docs/spec.md` sections 5 and 6): plain text,
+//! Prose documents other than Markdown (`docs/documentation.md`, Facts and Resolution): plain text,
 //! reStructuredText, Org, AsciiDoc, LaTeX and HTML. Headings become symbols, relative links and
 //! includes path references, inline code identifiers and paths mentions. Line scanners: no
 //! grammar, tolerant of malformed input. `sections.rs` turns all their text into search terms;

@@ -1,4 +1,4 @@
-//! Body words of symbols for search (`docs/spec.md` section 6), stored as normalized search
+//! Body words of symbols for search (`docs/documentation.md`, Resolution), stored as normalized search
 //! tokens so the derived index only splits them: the tokens of the distinct identifier-like
 //! words of each symbol's lines outside nested symbols (identifiers, string contents, comments,
 //! markup text), so a question in behavior words ("store the session cookie") finds the handler

@@ -284,7 +284,6 @@ paths = (
     "Cargo.lock",
     "rust-toolchain.toml",
     "docs/documentation.md",
-    "docs/spec.md",
     "scripts/benchmarks/corpora.tsv",
     "scripts/benchmarks/sample-precision.sh",
     "src/resolve/tests.rs",

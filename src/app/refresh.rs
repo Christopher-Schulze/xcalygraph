@@ -1,5 +1,5 @@
 //! Index refresh: lock, scan, extract changed files, rewrite changed shards, file table and meta
-//! (`docs/spec.md` section 4).
+//! (`docs/documentation.md`, Architecture).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};

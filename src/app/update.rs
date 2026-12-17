@@ -1,5 +1,5 @@
 //! `update`: self-update from GitHub Releases with checksum verification and atomic replace
-//! (`docs/spec.md` section 10).
+//! (`docs/documentation.md`, Installation and releases).
 
 use std::fs;
 use std::io::{Read, Write};

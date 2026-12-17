@@ -1,4 +1,4 @@
-//! SQL facts (`docs/spec.md` sections 5 and 6): tables, views, functions, procedures and
+//! SQL facts (`docs/documentation.md`, Facts and Resolution): tables, views, functions, procedures and
 //! triggers from DDL statements (columns as field lists), and `queries` references from SQL
 //! statements, both inside `.sql` files and inside string literals of code. Statement scanners
 //! instead of a grammar: robust across dialects and without query compilation.

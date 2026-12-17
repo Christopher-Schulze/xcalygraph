@@ -1,4 +1,4 @@
-//! `path`: shortest dependency path between two nodes (`docs/spec.md` section 7.6).
+//! `path`: shortest dependency path between two nodes (`docs/documentation.md`, Query semantics).
 
 use std::collections::HashMap;
 

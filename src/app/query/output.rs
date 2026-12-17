@@ -1,9 +1,9 @@
-//! Budgeted output in the text and JSON Lines formats (`docs/spec.md` section 8).
+//! Budgeted output in the text and JSON Lines formats (`docs/documentation.md`, Output format).
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-/// Bytes per estimated token (`docs/spec.md` section 2, `--budget`).
+/// Bytes per estimated token (`docs/documentation.md`, Command line, `--budget`).
 pub const BYTES_PER_TOKEN: usize = 3;
 
 /// Bytes kept free for the truncation line (`+999999 more` / `{"t":"more","n":999999}`), so

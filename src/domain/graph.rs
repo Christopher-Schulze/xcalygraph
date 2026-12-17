@@ -1,4 +1,4 @@
-//! Resolved knowledge graph: files, symbols, edges and derived data (`docs/spec.md` section 6).
+//! Resolved knowledge graph: files, symbols, edges and derived data (`docs/documentation.md`, Resolution).
 
 use super::facts::{EnvAccess, FieldName, SymKind};
 use super::filetype::FileType;

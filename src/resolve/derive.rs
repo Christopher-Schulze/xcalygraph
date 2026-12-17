@@ -1,4 +1,4 @@
-//! Derived data: rank, module graph, cycles and layers (`docs/spec.md` section 6, derived items).
+//! Derived data: rank, module graph, cycles and layers (`docs/documentation.md`, Resolution, derived items).
 
 use super::Ids;
 use super::modules::ModuleMap;

@@ -1,4 +1,4 @@
-//! `map`: orientation on an unknown tree (`docs/spec.md` section 7.1).
+//! `map`: orientation on an unknown tree (`docs/documentation.md`, Query semantics).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;

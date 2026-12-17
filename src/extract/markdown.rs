@@ -1,5 +1,5 @@
 //! Markdown and other prose documents: headings as symbols, relative links as path references,
-//! backticked identifiers and paths as mentions (`docs/spec.md` sections 5 and 6).
+//! backticked identifiers and paths as mentions (`docs/documentation.md`, Facts and Resolution).
 
 use crate::domain::facts::{self, Facts, Ref, RefKind, SymKind, Symbol};
 

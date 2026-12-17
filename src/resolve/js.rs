@@ -1,4 +1,4 @@
-//! TypeScript and JavaScript module rules (`docs/spec.md` section 6): relative specifiers with
+//! TypeScript and JavaScript module rules (`docs/documentation.md`, Languages): relative specifiers with
 //! extension and index probing, `tsconfig.json` and `jsconfig.json` `paths` and `baseUrl`,
 //! workspace packages from `package.json`, the SvelteKit `$lib` alias, external packages
 //! otherwise.

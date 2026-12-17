@@ -1,4 +1,4 @@
-//! Tasks and services (`docs/spec.md` sections 5 and 6): Makefile targets, `package.json`
+//! Tasks and services (`docs/documentation.md`, Facts and Resolution): Makefile targets, `package.json`
 //! scripts and GitHub Actions jobs as `task` symbols, compose services and Kubernetes workloads as
 //! `svc` symbols, Dockerfile stages as `task` symbols, with `runs` references to the scripts,
 //! entrypoints and tasks they run.

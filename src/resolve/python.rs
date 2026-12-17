@@ -1,4 +1,4 @@
-//! Python module rules (`docs/spec.md` section 6): absolute and relative imports, package
+//! Python module rules (`docs/documentation.md`, Languages): absolute and relative imports, package
 //! `__init__` modules, dotted qualifiers through the package tree.
 
 use super::Ids;
