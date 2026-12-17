@@ -421,9 +421,10 @@ where
             })
         })
         .collect::<Result<_, _>>()?;
-    let (first, rest) = args.split_first().ok_or(UsageError::MissingCommand)?;
-    let command = parse_command_name(first)?;
-    if let [flag] = rest
+    let at = command_position(&args)?;
+    let (leading, after) = (&args[..at], &args[at + 1..]);
+    let command = parse_command_name(&args[at])?;
+    if let [flag] = after
         && is_help_flag(flag)
     {
         return Ok(help_for(Some(command)));
@@ -433,7 +434,7 @@ where
         args: Vec::new(),
         options: Options::default(),
     };
-    let mut rest = rest.iter();
+    let mut rest = leading.iter().chain(after);
     let mut positional_only = false;
     while let Some(arg) = rest.next() {
         if positional_only || !arg.starts_with('-') || arg == "-" {
@@ -607,6 +608,29 @@ fn overview() -> String {
     text
 }
 
+/// Position of the command behind any leading flags (`-C DIR map`, as in `git -C DIR`).
+fn command_position(args: &[String]) -> Result<usize, UsageError> {
+    let mut at = 0;
+    loop {
+        let arg = args.get(at).ok_or(UsageError::MissingCommand)?;
+        if !arg.starts_with('-') || parse_command_name(arg).is_ok() {
+            return Ok(at);
+        }
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (arg.as_str(), false),
+        };
+        let flag = Flag::from_arg(name).ok_or_else(|| UsageError::UnknownFlag(arg.clone()))?;
+        at += 1;
+        if flag.value_name().is_some() && !inline {
+            if at == args.len() {
+                return Err(UsageError::MissingValue(flag.long()));
+            }
+            at += 1;
+        }
+    }
+}
+
 fn parse_command_name(arg: &str) -> Result<CommandName, UsageError> {
     match arg {
         "-h" | "--help" => Ok(CommandName::Help),
@@ -710,6 +734,45 @@ mod tests {
             parse_strs(&["index", "--bogus"]),
             Err(UsageError::UnknownFlag("--bogus".to_owned()))
         );
+    }
+
+    #[test]
+    fn flags_before_the_command_equal_flags_after_it() {
+        let pairs: [(&[&str], &[&str]); 5] = [
+            (&["-C", "/r", "map"], &["map", "-C", "/r"]),
+            (
+                &["--json", "--budget=9", "find", "a", "-C", "/r"],
+                &["find", "a", "--json", "-b", "9", "-C", "/r"],
+            ),
+            (&["-C", "map", "show", "x"], &["show", "x", "-C", "map"]),
+            (&["--diff", "impact"], &["impact", "--diff"]),
+            (&["-C", "/r", "map", "--help"], &["map", "--help"]),
+        ];
+        for (before, after) in pairs {
+            let parsed = parse_strs(before);
+            assert!(parsed.is_ok(), "{before:?}: {parsed:?}");
+            assert_eq!(parsed, parse_strs(after), "{before:?}");
+        }
+        let errors: [(&[&str], UsageError); 6] = [
+            (&["-C", "/r"], UsageError::MissingCommand),
+            (&["-C"], UsageError::MissingValue("--root")),
+            (&["-x", "map"], UsageError::UnknownFlag("-x".to_owned())),
+            (
+                &["-C", "/r", "nope"],
+                UsageError::UnknownCommand("nope".to_owned()),
+            ),
+            (
+                &["--json", "index"],
+                UsageError::FlagNotAccepted("--json", "index"),
+            ),
+            (
+                &["-C=/r", "map"],
+                UsageError::UnknownFlag("-C=/r".to_owned()),
+            ),
+        ];
+        for (args, want) in errors {
+            assert_eq!(parse_strs(args), Err(want), "{args:?}");
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@
 
 ## 2. Command line
 
-Syntax: `silphscope <command> [args] [flags]`.
+Syntax: `silphscope <command> [args] [flags]`; flags may also stand before the command, with the same result.
 
 | flag | default | description |
 |------|---------|-------------|
