@@ -33,3 +33,4 @@
 
 # Private control-plane history (scripts/utils/sync-control-plane.sh)
 /.control.git/
+/.opencode/
