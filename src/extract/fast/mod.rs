@@ -1009,6 +1009,116 @@ mod tests {
         assert!(diffs.is_empty(), "{}", diffs.join("\n"));
     }
 
+    /// Real-world JavaScript recall/correctness measurement on the large tree: byte-weighted
+    /// skim verdicts over every `.js`/`.cjs`/`.mjs` file under `/Applications`, with bail
+    /// classes grouped by the source line at the bail position. Measurement harness for the
+    /// skim recall tasks; ignored by default.
+    #[test]
+    #[ignore = "large-tree measurement probe; run with --ignored"]
+    fn probe_js_bails_applications() {
+        use rayon::prelude::*;
+        let root = std::path::Path::new("/Applications");
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("js" | "cjs" | "mjs")
+                ) {
+                    out.push(path);
+                }
+            }
+        }
+        walk(root, &mut paths);
+        paths.sort();
+        let sample: Vec<&std::path::PathBuf> = paths.iter().collect();
+        let results: Vec<String> = sample
+            .par_iter()
+            .map(|path| {
+                let name = path.to_string_lossy().into_owned();
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                if size > crate::domain::role::large_limit(&name) {
+                    return format!("skip-large\t{size}\t{name}");
+                }
+                let Ok(source) = std::fs::read(path) else {
+                    return format!("skip-unreadable\t0\t{name}");
+                };
+                let bytes = source.len();
+                let classification = crate::domain::role::classify(&crate::domain::role::FileFacts {
+                    path: &name,
+                    size,
+                    content: Some(&source),
+                    cpp_sibling: false,
+                });
+                if !classification.role.is_extracted() {
+                    return format!("skip-not-extracted\t{bytes}\t{name}");
+                }
+                match check_ts(&name, &source) {
+                    Ok(true) => format!("identical\t{bytes}\t{name}"),
+                    Ok(false) => {
+                        let line = super::typescript::LAST_BAIL.take();
+                        let text = line
+                            .and_then(|line| {
+                                let source = String::from_utf8_lossy(&source);
+                                source
+                                    .lines()
+                                    .nth(line as usize - 1)
+                                    .map(|text| text.trim().chars().take(160).collect::<String>())
+                            })
+                            .unwrap_or_default();
+                        format!("bail\t{bytes}\t{}\t{}\t{}", line.unwrap_or(0), text, name)
+                    }
+                    Err(diff) => format!("diff\t{bytes}\t{diff}\t{name}"),
+                }
+            })
+            .collect();
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut bytecounts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut classes: std::collections::HashMap<String, (usize, usize)> =
+            std::collections::HashMap::new();
+        let mut diffs = Vec::new();
+        let mut bails = Vec::new();
+        for row in &results {
+            let mut parts = row.split('\t');
+            let tag = parts.next().unwrap_or("?").to_owned();
+            let bytes: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            *counts.entry(tag.clone()).or_default() += 1;
+            *bytecounts.entry(tag.clone()).or_default() += bytes;
+            if tag == "bail" {
+                let line = parts.next().unwrap_or("0").to_owned();
+                let text = parts.next().unwrap_or("").to_owned();
+                let entry = classes.entry(format!("{line} {text}")).or_default();
+                entry.0 += 1;
+                entry.1 += bytes;
+                bails.push(row.clone());
+            }
+            if tag == "diff" {
+                diffs.push(row.clone());
+            }
+        }
+        let mut classes: Vec<(String, (usize, usize))> = classes.into_iter().collect();
+        classes.sort_by_key(|row| std::cmp::Reverse(row.1 .1));
+        eprintln!("apps js probe: {} walked, {} sampled", paths.len(), sample.len());
+        eprintln!("verdicts files: {:?}", counts);
+        eprintln!("verdicts bytes: {:?}", bytecounts);
+        for (class, (count, bytes)) in classes.iter().take(30) {
+            eprintln!("bail-class {count}x {bytes}B: {class}");
+        }
+        for diff in diffs.iter().take(10) {
+            eprintln!("DIFF: {diff}");
+        }
+        for bail in bails.iter().take(8) {
+            eprintln!("example {bail}");
+        }
+    }
+
     #[test]
     fn differential_oracle_ts_mutations() {
         let mut diffs = Vec::new();
