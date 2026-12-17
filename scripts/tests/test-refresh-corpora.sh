@@ -23,7 +23,7 @@ if not target.is_absolute():
     target = repo / target
 binary = Path(sys.argv[2]).resolve(strict=True) if sys.argv[2] else (target / "debug/silphscope").resolve(strict=True)
 
-CORPORA = ["ripgrep", "hono", "httpx", "cobra", "xcalygraph"]
+CORPORA = ["ripgrep", "hono", "httpx", "cobra", "silphscope"]
 BLACKLIST = {"main", "test", "new", "run", "get", "set", "init", "load", "parse", "build", "create", "setup"}
 PATTERNS = {
     ".rs": re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),

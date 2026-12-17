@@ -40,7 +40,7 @@ def restore_source(repo, work, corpus, environment):
     if source.exists():
         return source
     name = corpus["name"]
-    origin = repo if name == "xcalygraph" else repo / "research/corpora" / name
+    origin = repo if name == "silphscope" else repo / "research/corpora" / name
     if name == "graphify":
         origin = repo / "research/upstream/graphify"
     # A nested corpus archives its subtree; never checkout or modify the live tree.

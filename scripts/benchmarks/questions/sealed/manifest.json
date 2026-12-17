@@ -12,7 +12,7 @@
   "reference_budget": 600,
   "corpora": [
     {
-      "name": "xcalygraph",
+      "name": "silphscope",
       "commit": "125379ed20e229dbbd24661424477f382f58364b",
       "source_sha256": "3c81909f1de4c41b09749d81b47364fb178ebf0684ef26f4fcea32cc1196af3e",
       "snapshot": ".cache/corpus-snapshots/3c81909f1de4c41b09749d81b47364fb178ebf0684ef26f4fcea32cc1196af3e/7face28a8927a8f56671b1269827fc3bc1dffe28ceb026e0531226bea8010641/source",
@@ -29,8 +29,8 @@
         ],
         "version": "0.9.97"
       },
-      "cases": "xcalygraph.jsonl",
-      "cases_sha256": "fbf983c193800240a10a665314043c6a169d4ae25d38da54ddf9058b8752ca76",
+      "cases": "silphscope.jsonl",
+      "cases_sha256": "66a1ed6333531bd6a2e702b4112ac72c05842b55dcf267965c414c717550916e",
       "count": 30,
       "families": {
         "symbol": 6,

@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache
     commit = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], env=environment,
                             capture_output=True, text=True, check=True).stdout.strip()
     manifest = {"schema": 1, "budgets": [200, 600], "exposure": "isolated real-tool regression",
-                "corpora": [{"name": "xcalygraph", "commit": commit,
+                "corpora": [{"name": "silphscope", "commit": commit,
                              "snapshot": str(frozen.relative_to(root)),
                              "source_sha256": metadata["source_sha256"], "upstream": metadata["upstream"],
                              "cases": "fixture.jsonl", "cases_sha256": hashlib.sha256(case_data).hexdigest(), "count": 5}]}
@@ -185,16 +185,16 @@ with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache
     assert public["manifest_sha256"] == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     assert public["binary_sha256"] == hashlib.sha256(binary.read_bytes()).hexdigest()
     assert public["corpora"] == report["corpora"] and json.dumps(str(root))[1:-1] not in json.dumps(public)
-    assert report["exposure"]["xcalygraph"]["first_evaluation"]
+    assert report["exposure"]["silphscope"]["first_evaluation"]
     for arm in ("find-text", "find-json"):
-        scores = [json.loads(line) for line in (final_evidence / "xcalygraph" / (arm + "-600.scores.jsonl")).read_text().splitlines()]
+        scores = [json.loads(line) for line in (final_evidence / "silphscope" / (arm + "-600.scores.jsonl")).read_text().splitlines()]
         correct, wrong, partial, relationship, negative = scores
         assert correct["complete"] and correct["complete5"], scores
         assert wrong["file5"] and not wrong["complete"], scores
         assert partial["covered"] == 1 and partial["required"] == 2 and not partial["complete"], scores
         assert relationship["required"] == 2 and not relationship["complete"], scores
         assert negative["false_positive"], scores
-    metrics = report["corpora"]["xcalygraph"]["metrics"]
+    metrics = report["corpora"]["silphscope"]["metrics"]
     assert metrics["find-text-600"]["multi_total"] == 1
     assert metrics["find-text-600"]["multi_location_total"] == 2
     existing = set((root / ".cache/evaluation").glob("sealed.*"))
@@ -220,13 +220,13 @@ with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache
     focused_public = json.loads((focused_evidence / "public-report.json").read_text())
     assert identity["budgets"] == [600]
     assert identity["manifest_sha256"] == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-    assert not focused_report["exposure"]["xcalygraph"]["first_evaluation"]
-    assert focused_public["prior_exposure"]["xcalygraph"] and focused_public["graphify_baseline_reused"]
-    metrics = focused_report["corpora"]["xcalygraph"]["metrics"]
+    assert not focused_report["exposure"]["silphscope"]["first_evaluation"]
+    assert focused_public["prior_exposure"]["silphscope"] and focused_public["graphify_baseline_reused"]
+    metrics = focused_report["corpora"]["silphscope"]["metrics"]
     assert "find-text-600" in metrics and "find-text-200" not in metrics
     assert "graphify-legacy-2000" in metrics
-    baseline = final_evidence / "xcalygraph/correct/graphify-legacy.stdout"
-    reused = focused_evidence / "xcalygraph/correct/graphify-legacy.stdout"
+    baseline = final_evidence / "silphscope/correct/graphify-legacy.stdout"
+    reused = focused_evidence / "silphscope/correct/graphify-legacy.stdout"
     observation = json.loads(reused.with_suffix(".json").read_text())
     assert reused.read_bytes() == baseline.read_bytes()
     assert observation["reused_from"] == str(baseline.with_suffix(""))
