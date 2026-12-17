@@ -438,6 +438,9 @@ pub fn detect(name: &str) -> Detection {
         "inc" | "pp" => return Detection::Ambiguous(Ambiguous::PascalInclude),
         "cl" => return Detection::Ambiguous(Ambiguous::Cl),
         "cls" => return Detection::Ambiguous(Ambiguous::Cls),
+        // Names written as a sentence (`Sourcing nvm.sh with --no-use`, `shows version 0.0.2`)
+        // have no extension.
+        _ if bytes.contains(&b' ') => return Detection::Shebang,
         _ => return Detection::Unknown,
     };
     Detection::Known(file_type)
@@ -485,7 +488,7 @@ pub fn resolve_ambiguous(ambiguous: Ambiguous, head: &[u8], cpp_sibling: bool) -
     }
 }
 
-/// Language of an extensionless script by its `#!` interpreter: shells, Python, Node and Ruby.
+/// Language of an extensionless script by its `#!` interpreter: shells, Python, Node, Ruby and Lua.
 pub fn shebang_type(head: &[u8]) -> Option<FileType> {
     let rest = head.strip_prefix(b"#!")?;
     let line_end = rest
@@ -503,7 +506,8 @@ pub fn shebang_type(head: &[u8]) -> Option<FileType> {
     };
     let base = interpreter.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
     match base {
-        "sh" | "bash" | "zsh" => Some(FileType::Bash),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "bats" => Some(FileType::Bash),
+        "lua" | "luajit" => Some(FileType::Lua),
         "python" => Some(FileType::Python),
         "node" | "nodejs" | "bun" => Some(FileType::JavaScript),
         "ruby" => Some(FileType::Ruby),
@@ -617,6 +621,15 @@ mod tests {
             Some(FileType::Python)
         );
         assert_eq!(shebang_type(b"#!/usr/bin/perl\n"), None);
+        assert_eq!(shebang_type(b"#!/usr/bin/env bats\n"), Some(FileType::Bash));
+        assert_eq!(
+            shebang_type(b"#!/usr/bin/env lua5.4\n"),
+            Some(FileType::Lua)
+        );
+        assert_eq!(detect("Sourcing nvm.sh with --no-use"), Detection::Shebang);
+        assert_eq!(detect("shows only version 0.0.2"), Detection::Shebang);
+        assert_eq!(detect("a b.sh"), Detection::Known(FileType::Bash));
+        assert_eq!(detect("notes.draft"), Detection::Unknown);
         assert_eq!(shebang_type(b"echo hi"), None);
     }
 }

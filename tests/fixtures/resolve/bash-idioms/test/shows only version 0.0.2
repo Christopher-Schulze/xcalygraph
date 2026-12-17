@@ -1,0 +1,22 @@
+#!/bin/sh
+
+try() {
+  OUTPUT="$("$@")"
+}
+
+retry() {
+  count="$1"
+  shift
+  "$@"
+}
+
+say() {
+  echo "$@"
+}
+
+: prepare
+\. ../lib/tool.sh
+
+try tool_run "x"
+retry 3 tool_check
+say base_log

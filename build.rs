@@ -331,7 +331,9 @@ fn process_grammar(cfg: &GrammarCfg, out_dir: &Path) -> Result<GrammarResult, St
         .cargo_metadata(false)
         .std("c11")
         .include(&src_dir)
-        .flag_if_supported("-Wno-unused-value")
+        // Third-party sources: their warnings would hide ours in every build.
+        .warnings(false)
+        .flag_if_supported("-w")
         .file(&stub_path);
     let renamed_entry = renames
         .iter()

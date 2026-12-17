@@ -25,7 +25,11 @@ try:
         namespace, target = base / category, base / category / identity
     if namespace.is_symlink():
         raise ValueError("verification target namespace is a symlink")
-    namespace.mkdir(parents=True, exist_ok=True)
+    # Cargo tags only a target directory it creates itself and refuses to clean an untagged one.
+    if not base.exists():
+        base.mkdir(parents=True)
+        (base / "CACHEDIR.TAG").write_bytes(b"Signature: 8a477f597d28d172789f06886806bc55\n")
+    namespace.mkdir(exist_ok=True)
     try:
         target.mkdir()
         created = True

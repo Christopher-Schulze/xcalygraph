@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/../lib/tool.sh" --quiet
+
+tool_run "x"
+base_log "transitive"

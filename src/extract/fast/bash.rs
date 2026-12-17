@@ -43,10 +43,7 @@ pub fn extract(
     skim.program().ok()?;
     let traps = std::mem::take(&mut skim.traps);
     let mut parsed = skim.assemble(path, hooks);
-    crate::extract::lang::bash::recover_functions(
-        &String::from_utf8_lossy(source),
-        &mut parsed.facts,
-    );
+    crate::extract::lang::bash::complete(text, &mut parsed.facts);
     for (name, line) in traps {
         if !trap_name(&name) || (hooks.builtin)(&name) {
             continue;
@@ -1235,12 +1232,11 @@ impl<'a> Skim<'a> {
                 break;
             }
             // Patterns until the `)` at depth zero. Segments of one alternative are
-            // byte-adjacent; a gap inside an alternative, or a quoted segment holding
-            // a space right after a `*`-ending word segment, is a grammar error
-            // region in the engine (`--*' '*`), so the skim bails on both.
+            // byte-adjacent; a gap inside an alternative bails. A quoted space after `*`
+            // (`--*' '*`) is valid Bash that the grammar loses in an error region: there
+            // the skim is the better reading and deliberately differs.
             let mut depth = 0u32;
             let mut prev_end: Option<usize> = None;
-            let mut prev_word: Option<String> = None;
             loop {
                 let at = self.peek();
                 if self.at_end(at) {
@@ -1249,7 +1245,6 @@ impl<'a> Skim<'a> {
                 let tok_start = self.toks[at].start as usize;
                 if self.is_punct(at, b'|') && depth == 0 {
                     prev_end = None;
-                    prev_word = None;
                     self.pos = at + 1;
                     continue;
                 }
@@ -1257,7 +1252,6 @@ impl<'a> Skim<'a> {
                     depth += 1;
                     self.pos = at + 1;
                     prev_end = Some(self.token_end(at));
-                    prev_word = None;
                     continue;
                 }
                 if self.is_punct(at, b')') {
@@ -1268,7 +1262,6 @@ impl<'a> Skim<'a> {
                     depth -= 1;
                     self.pos = at + 1;
                     prev_end = Some(self.token_end(at));
-                    prev_word = None;
                     continue;
                 }
                 if let Some(prev) = prev_end
@@ -1276,56 +1269,20 @@ impl<'a> Skim<'a> {
                 {
                     return Err(());
                 }
-                if self.toks[at].kind == Bk::Word {
-                    prev_word = Some(self.text(at).to_owned());
-                    prev_end = Some(self.token_end(at));
-                    self.pos = at + 1;
-                } else if matches!(self.toks[at].kind, Bk::RawStr | Bk::AnsiStr) {
-                    let text = self.text(at);
-                    let inner = if self.toks[at].kind == Bk::AnsiStr {
-                        &text[2..text.len() - 1]
-                    } else {
-                        &text[1..text.len() - 1]
-                    };
-                    if inner.contains(' ')
-                        && prev_word
-                            .as_deref()
-                            .is_some_and(|word| word.len() >= 2 && word.ends_with('*'))
-                    {
-                        return Err(());
-                    }
-                    prev_word = None;
+                if matches!(self.toks[at].kind, Bk::Word | Bk::RawStr | Bk::AnsiStr) {
                     prev_end = Some(self.token_end(at));
                     self.pos = at + 1;
                 } else if self.is_punct(at, b'"') {
-                    let mut close = at + 1;
-                    while close < self.toks.len() && !self.is_punct(close, b'"') {
-                        close += 1;
-                    }
-                    if close >= self.toks.len() {
-                        return Err(());
-                    }
-                    let inner = &self.src[tok_start + 1..self.toks[close].start as usize];
-                    if inner.contains(' ')
-                        && prev_word
-                            .as_deref()
-                            .is_some_and(|word| word.len() >= 2 && word.ends_with('*'))
-                    {
-                        return Err(());
-                    }
-                    prev_word = None;
-                    prev_end = Some(self.token_end(close));
-                    self.pos = close + 1;
+                    self.pos = at;
+                    self.string_consume()?;
+                    prev_end = Some(self.token_end(self.pos - 1));
                 } else if self.subst_ahead(at) {
                     self.subst()?;
-                    prev_word = None;
                     prev_end = Some(self.token_end(self.pos - 1));
                 } else if self.is_punct(at, b'`') {
                     self.backtick()?;
-                    prev_word = None;
                     prev_end = Some(self.token_end(self.pos - 1));
                 } else {
-                    prev_word = None;
                     prev_end = Some(self.token_end(at));
                     self.pos = at + 1;
                 }
@@ -1452,24 +1409,6 @@ impl<'a> Skim<'a> {
         }
         lines.reverse();
         facts::first_sentence(&lines.join(" "))
-    }
-
-    /// Whether token `tok` starts its line (the previous significant token is a newline).
-    /// If the first token after the run of newlines starting at `nl` is the
-    /// word `\.`, return its index and `nl`. The grammar glues such a word
-    /// onto the preceding command instead of starting a new one; a comment in
-    /// between breaks the glue.
-    fn dot_glue(&self, nl: usize) -> Option<(usize, usize)> {
-        let mut index = nl + 1;
-        while index < self.toks.len() && self.toks[index].kind == Bk::Newline {
-            index += 1;
-        }
-        if index < self.toks.len() && self.toks[index].kind == Bk::Word && self.text(index) == "\\."
-        {
-            Some((index, nl))
-        } else {
-            None
-        }
     }
 
     /// Whether token `index` opens a `$(` substitution (adjacent puncts).
@@ -1862,7 +1801,7 @@ impl<'a> Skim<'a> {
     fn simple_command(&mut self) -> ParseResult<()> {
         let mut cmd_name: Option<(String, usize, u32)> = None;
         // Assignment prefixes (the command may consist of assignments alone).
-        'assign: loop {
+        loop {
             let index = self.peek();
             if self.at_end(index) || self.toks[index].kind != Bk::Word {
                 break;
@@ -1881,20 +1820,6 @@ impl<'a> Skim<'a> {
                     Bk::Punct(b';' | b'&' | b'|' | b')' | b'}')
                 )
             {
-                // After an assignment-only command a `\.` word opening the
-                // next line becomes this command's name, newline included.
-                if self.toks[next].kind == Bk::Newline
-                    && let Some((dot, nl)) = self.dot_glue(next)
-                {
-                    cmd_name = Some((
-                        self.src[self.toks[nl].start as usize..self.toks[dot].end as usize]
-                            .to_owned(),
-                        nl,
-                        self.token_line(nl),
-                    ));
-                    self.pos = dot + 1;
-                    break 'assign;
-                }
                 self.redirects()?;
                 return Ok(());
             }
@@ -1950,7 +1875,6 @@ impl<'a> Skim<'a> {
                 _ => return Err(()),
             }
         }
-        let mut last_candidate: Option<(usize, usize)> = None;
         let mut first_group: Option<(usize, usize)> = None;
         loop {
             let index = self.peek();
@@ -1961,18 +1885,7 @@ impl<'a> Skim<'a> {
                 Bk::Comment => {
                     self.pos = index + 1;
                 }
-                Bk::Newline => {
-                    // A `\.` word opening the next line glues onto this named
-                    // command as a plain argument in the grammar.
-                    if cmd_name.is_some()
-                        && let Some((dot, _)) = self.dot_glue(index)
-                    {
-                        self.pos = dot + 1;
-                        continue;
-                    }
-                    break;
-                }
-                Bk::Punct(b';' | b'&' | b'|') => break,
+                Bk::Newline | Bk::Punct(b';' | b'&' | b'|') => break,
                 Bk::Punct(b')' | b'}' | b'`') => break,
                 Bk::Punct(b'<') | Bk::Punct(b'>') => {
                     self.consume_redirect()?;
@@ -1994,10 +1907,6 @@ impl<'a> Skim<'a> {
                     if first_group.is_none() {
                         first_group = Some((g0, g1));
                     }
-                    if group_candidate(self, g0, g1) {
-                        last_candidate =
-                            Some((self.toks[g0].start as usize, self.toks[g1 - 1].end as usize));
-                    }
                 }
                 Bk::Punct(_) => {
                     self.pos = index + 1;
@@ -2013,9 +1922,10 @@ impl<'a> Skim<'a> {
         }
         if let Some((word, _, line)) = &cmd_name
             && matches!(word.as_str(), "source" | "." | "\\.")
-            && let Some((start, end)) = last_candidate
+            && let Some((g0, g1)) = first_group
+            && group_candidate(self, g0, g1)
         {
-            let text = &self.src[start..end];
+            let text = &self.src[self.toks[g0].start as usize..self.toks[g1 - 1].end as usize];
             self.pending_imports.push((text.to_owned(), *line));
         }
         if trap_pending
@@ -2512,6 +2422,7 @@ mod tests {
         "x=1\n\n\\. foo.sh --no-use",
         "true\n# c\n\\. foo.sh --no-use",
         "mkdir -p \"$MOCKS_DIR\"\n\\. \"$NVM_DIR/nvm.sh\" --no-use",
+        "case $x in \"$(one)\") two;; \"a $(three) b\" | c) four;; esac\n",
         "true x\n\\. foo.sh --no-use",
         "echo hi\n\\. foo.sh --no-use",
     ];
@@ -2520,11 +2431,6 @@ mod tests {
         "mycmd <<<\"herestring $x\"\n",
         "while getopts \"ab:\" opt; do case $opt in a) run_a;; b) run_b $OPTARG;; esac; done\n",
         "if getopts \"ab\" opt; then run; fi\n",
-        "case $x in --*' '*) g;; esac\n",
-        "case $x in --*'a b'*) g;; esac\n",
-        "case $x in x*' '*) g;; esac\n",
-        "case $x in ab*' '*) g;; esac\n",
-        "case $x in -*' '*) g;; esac\n",
         "cat <<EOF\n$(cat)\nEOF\n",
     ];
 
@@ -2554,7 +2460,36 @@ mod tests {
         assert!(diffs.is_empty(), "{}", diffs.join("\n"));
     }
 
+    #[test]
+    fn quoted_spaces_after_a_star_keep_the_rest_of_the_file() -> Result<(), String> {
+        for pattern in ["--*' '*", "--*'a b'*", "x*' '*", "--only=*\" \"*"] {
+            let source = format!("f() {{\n  case $x in {pattern}) g;; esac\n  h\n}}\nf\n");
+            let parsed = super::extract(
+                "x.sh",
+                source.as_bytes(),
+                false,
+                false,
+                &crate::extract::lang::bash::PACK.hooks,
+            )
+            .ok_or_else(|| format!("{pattern}: bail"))?;
+            let calls: Vec<(&str, Option<u32>, u32)> = parsed
+                .facts
+                .refs
+                .iter()
+                .map(|call| (call.name.as_str(), call.scope, call.line))
+                .collect();
+            assert_eq!(
+                calls,
+                [("g", Some(0), 2), ("h", Some(0), 3), ("f", None, 5)],
+                "{pattern}"
+            );
+        }
+        Ok(())
+    }
+
     fn check_bash(path: &str, source: &[u8]) -> Result<bool, String> {
+        let rewritten = crate::extract::lang::bash::unescape_source_commands(source);
+        let source = rewritten.as_deref().unwrap_or(source);
         let (pack, _, _) =
             crate::extract::lang::lookup_for_source(FileType::Bash, path, Some(source))
                 .ok_or_else(|| "Bash pack".to_owned())?;

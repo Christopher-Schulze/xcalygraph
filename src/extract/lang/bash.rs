@@ -30,13 +30,21 @@ pub fn post_parse(
     parsed: &mut engine::Parsed,
     capture_identities: bool,
 ) {
-    recover_functions(&String::from_utf8_lossy(source), &mut parsed.facts);
+    complete(&String::from_utf8_lossy(source), &mut parsed.facts);
     if capture_identities {
         parsed.identities.resize(parsed.facts.symbols.len(), None);
     }
     let identities = capture_identities.then_some(&mut parsed.identities);
     extract_constructs(source, root, &mut parsed.facts, identities);
 }
+
+/// Facts both extraction paths add from the source text.
+pub fn complete(source: &str, facts: &mut crate::domain::facts::Facts) {
+    recover_functions(source, facts);
+    super::bash_idioms::complete(source, facts, builtin);
+}
+
+pub use super::bash_idioms::unescape_source_commands;
 
 #[derive(Clone, Copy)]
 struct OptionSpec {
@@ -414,7 +422,7 @@ fn source_line(node: Node<'_>) -> u32 {
 /// `case` patterns such as `--*' '*)` and swallows what follows): column-0 headers `name() {`
 /// and `function name {` without a parsed symbol become functions up to the next column-0 `}`,
 /// and the words in command position inside them become calls.
-pub fn recover_functions(source: &str, facts: &mut crate::domain::facts::Facts) {
+fn recover_functions(source: &str, facts: &mut crate::domain::facts::Facts) {
     use crate::domain::facts::{NO_ARITY, Ref, RefKind, SymKind, Symbol};
     let lines: Vec<&str> = source.lines().collect();
     let mut index = 0;
@@ -557,10 +565,14 @@ fn command_words(line: &str) -> Vec<&str> {
     words
 }
 
-/// `source` and `.` with literal paths only (section 6); expansions are not resolvable.
+/// `source` and `.` paths; one with an expansion stays as written until `bash_idioms` proves it.
 fn expand_import(path: &str, line: u32, reexport: bool) -> Vec<crate::domain::facts::Import> {
     if path.contains('$') || path.contains('`') {
-        return Vec::new();
+        return vec![crate::domain::facts::Import {
+            spec: path.into(),
+            line,
+            ..Default::default()
+        }];
     }
     engine::single_import(path, line, reexport)
 }

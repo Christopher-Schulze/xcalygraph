@@ -1,6 +1,7 @@
 //! Global resolution: facts of all files to the symbol graph (`docs/spec.md` section 6,
 //! resolution order steps 1 to 8). Pure; recomputed from cached facts on every change (D6).
 
+mod bash;
 mod cfamily;
 mod chains;
 pub mod derive;
@@ -45,7 +46,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 174;
+pub const RESOLVE_VERSION: u32 = 175;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -846,7 +847,7 @@ impl<'a> Index<'a> {
             Some(FileType::Go) => self.go_imports(file, facts, &mut imports),
             Some(FileType::Rust) => self.rust_imports(file, facts, &mut imports),
             Some(FileType::Python) => self.python_imports(file, facts, &mut imports),
-            Some(FileType::Bash) => self.path_imports(file, facts, &mut imports),
+            Some(FileType::Bash) => self.bash_imports(file, &mut imports),
             file_type if jvm::is_jvm(file_type) || file_type == Some(FileType::Php) => {
                 self.jvm_imports(file, facts, &mut imports)
             }
@@ -1338,36 +1339,6 @@ impl<'a> Index<'a> {
             imports.modules.push(module);
             for (other, &other_module) in self.modules.file_module.iter().enumerate() {
                 if other_module == module && other as u32 != file {
-                    imports.files.push((file, other as u32));
-                }
-            }
-        }
-    }
-
-    /// Literal relative imports (Bash `source`): relative to the file, then to the root. The
-    /// sourced file's names become visible like a glob import.
-    fn path_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
-        let dir = modules::parent_dir(&self.input.files[file as usize].path);
-        for import in &facts.imports {
-            let spec = import.spec.trim_start_matches("./");
-            let candidates = [
-                normalize_path(&if dir.is_empty() {
-                    spec.to_owned()
-                } else {
-                    format!("{dir}/{spec}")
-                }),
-                normalize_path(spec),
-            ];
-            let Some(target) = candidates
-                .iter()
-                .find_map(|path| self.modules.get(&format!("file:{path}")))
-            else {
-                continue;
-            };
-            imports.globs.push(target);
-            imports.modules.push(target);
-            for (other, &module) in self.modules.file_module.iter().enumerate() {
-                if module == target {
                     imports.files.push((file, other as u32));
                 }
             }
@@ -3413,6 +3384,13 @@ impl<'a> Index<'a> {
             } else {
                 pick_members(self, modules, Confidence::Exact, facts::NO_ARITY)
             };
+        }
+        if let Some(command) = reference
+            .qualifier
+            .as_deref()
+            .and_then(|qualifier| qualifier.strip_prefix(facts::BASH_ARGUMENT))
+        {
+            return self.bash_argument(file, imports, reference, command);
         }
         match reference.qualifier.as_deref() {
             None => self.resolve_plain(file, imports, reference, wants_type, false, false),

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+source "$TOOL_HOME/lib/tool.sh"
+
+tool_run "x"

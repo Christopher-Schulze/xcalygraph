@@ -110,6 +110,11 @@ pub const FLAG_DECLARATION: u8 = 8;
 pub const FLAG_TYPESCRIPT_AUGMENTATION: u8 = 16;
 /// A Python method whose body consists only of an optional docstring and `raise NotImplementedError`.
 pub const FLAG_PYTHON_ABSTRACT_STUB: u8 = 32;
+/// A Bash function that runs its argument at `position` (0 to 2) as a command; the three bits are
+/// shared with the Python and Rust flags below.
+pub const fn bash_wrapper_flag(position: usize) -> u8 {
+    32 << position
+}
 /// A Rust item directly gated to the Unix target family (`unix`, a Unix `target_os`).
 pub const FLAG_RUST_CFG_UNIX: u8 = 64;
 /// A decorated Python function; this bit is shared with Rust's language-specific Unix flag.
@@ -229,6 +234,14 @@ pub const NO_ARITY: u8 = u8::MAX;
 /// Qualifier of a path literal below a computed base (`root / "src/main.rs"`): the same-named
 /// repository file is an inference, a missing one proves nothing.
 pub const COMPUTED_BASE: &str = "silphscope:computed-base";
+
+/// Import path prefix of a Bash `source` below a directory the script does not prove
+/// (`"$LIB/log.sh"`): the single file of the root with that path end is an inference.
+pub const COMPUTED_SOURCE: &str = "silphscope:computed-source/";
+
+/// Qualifier prefix of a Bash word that names a function as an argument; the command follows
+/// (`try parse` has `parse` with `silphscope:argument-of:try`), the position is the arity.
+pub const BASH_ARGUMENT: &str = "silphscope:argument-of:";
 
 /// Binding type of a name bound by a destructuring pattern: its value exists, its type is unknown.
 pub const PATTERN_BINDING: &str = "pattern:";

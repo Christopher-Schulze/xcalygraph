@@ -1,0 +1,3 @@
+fixture() {
+  echo "$1"
+}

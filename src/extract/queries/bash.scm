@@ -4,7 +4,8 @@
 
 (command
   name: (command_name (word) @_source)
-  argument: [(word) (string) (raw_string)] @import.tree
+  .
+  argument: [(word) (string) (raw_string) (concatenation)] @import.tree
   (#any-of? @_source "source" "." "\\.")) @import
 
 (command name: (command_name (word) @name)) @reference.call

@@ -97,7 +97,7 @@ Syntax: `silphscope <command> [args] [flags]`; flags may also stand before the c
 | Swift | `swift` | `.swift` | deep | files under `Tests/`, `*Tests.swift`; `XCTestCase` subclasses, `@Test` functions |
 | Ruby | `ruby` | `.rb`, `.rake` | deep | `*_spec.rb`, `*_test.rb`, `test_*.rb`, files under `spec/`, `test/` |
 | PHP | `php` | `.php` | deep | `*Test.php`, files under `tests/`; PHPUnit `test*` methods, Pest `test()`, `it()` |
-| Lua | `lua` | `.lua`, `.luau`, `.toc` | deep | `*_spec.lua`, files under `spec/`, `test/`, `tests/` |
+| Lua | `lua` | `.lua`, `.luau`, `.toc`; extensionless files with `lua` or `luajit` shebang | deep | `*_spec.lua`, files under `spec/`, `test/`, `tests/` |
 | Zig | `zig` | `.zig` | deep | `test` blocks |
 | Elixir | `elixir` | `.ex`, `.exs` | deep | `*_test.exs`, files under `test/` |
 | Erlang | `erlang` | `.erl`, `.hrl`, `.escript` | deep | `*_SUITE.erl`, `*_tests.erl`, files under `test/` |
@@ -110,7 +110,7 @@ Syntax: `silphscope <command> [args] [flags]`; flags may also stand before the c
 | Common Lisp | `lisp` | `.lisp`, `.cl`, `.lsp`, `.asd` | deep | files under `test/`, `tests/`, `t/` |
 | Solidity | `solidity` | `.sol` | deep | `*.t.sol`, files under `test/` |
 | PowerShell | `powershell` | `.ps1`, `.psm1`, `.psd1` | deep | `*.Tests.ps1` |
-| Bash | `bash` | `.sh`, `.bash`, `.bats`; extensionless files with `sh`, `bash` or `zsh` shebang | deep | `.bats` files |
+| Bash | `bash` | `.sh`, `.bash`, `.bats`; extensionless files with `sh`, `bash`, `zsh`, `dash`, `ksh` or `bats` shebang | deep | `.bats` files |
 | SQL | `sql` | `.sql` | deep | none |
 | Terraform, HCL | `terraform` | `.tf`, `.tfvars`, `.hcl` | deep | `*.tftest.hcl` |
 | Robot Framework | `robot` | `.robot`, `.resource` | deep | test cases of `.robot` files |
@@ -206,7 +206,7 @@ Freshness:
 | Common Lisp | `defpackage` and `in-package`; systems from `.asd` | `package:symbol`, `:use` lists, `.asd` components |
 | Solidity | file | `import` paths with `remappings.txt` and `foundry.toml` remappings |
 | PowerShell | file; module manifests | dot-sourcing and `Import-Module` with literal paths |
-| Bash | file | `source` and `.` with literal relative paths |
+| Bash | file | `source` and `.` with literal paths and paths below the script's own directory, transitive; below an unproven directory the single file with that path end, inferred; Bats `load` |
 | SQL | schema object | object names in DDL and DML |
 | Terraform, HCL | module directory | `module` blocks with local `source`; `var.`, `local.`, `module.`, `data.` and resource address references |
 | Robot Framework | file | `Resource` and `Library` imports; keyword calls |

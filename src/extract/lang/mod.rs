@@ -2,6 +2,8 @@
 
 #[cfg(feature = "lang-bash")]
 pub mod bash;
+#[cfg(feature = "lang-bash")]
+mod bash_idioms;
 #[cfg(any(feature = "lang-elixir", feature = "lang-erlang"))]
 pub mod beam;
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]

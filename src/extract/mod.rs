@@ -52,7 +52,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 204;
+const EXTRACTION_VERSION: u32 = 205;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -196,6 +196,17 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     {
         masked = rewritten;
         masked.as_slice()
+    } else {
+        content
+    };
+    #[cfg(feature = "lang-bash")]
+    let unescaped;
+    #[cfg(feature = "lang-bash")]
+    let content = if record.file_type == Some(FileType::Bash)
+        && let Some(rewritten) = lang::bash::unescape_source_commands(content)
+    {
+        unescaped = rewritten;
+        unescaped.as_slice()
     } else {
         content
     };

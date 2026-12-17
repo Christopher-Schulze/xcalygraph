@@ -128,7 +128,7 @@ impl Index<'_> {
     /// Header search paths the tree does not declare (Xcode targets, framework-style
     /// `<Kit/Header.h>`): the unique file whose path ends with the include path. System includes
     /// qualify only with a directory part, so `<string.h>` never binds to a local `string.h`.
-    fn include_by_suffix(&self, system: bool, path: &str) -> Option<u32> {
+    pub(super) fn include_by_suffix(&self, system: bool, path: &str) -> Option<u32> {
         let path = normalize(path);
         if system && !path.contains('/') {
             return None;

@@ -61,6 +61,11 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     assert first_target != second_target and first_target.is_dir() and second_target.is_dir()
     assert (first_target / "CACHEDIR.TAG").is_file() and (second_target / "CACHEDIR.TAG").is_file()
     assert resolve(first, first_helper).stdout.strip() == str(first_target)
+    untagged, untagged_helper = project("untagged")
+    fresh = dict(environment, CARGO_TARGET_DIR=str(work / "fresh-target"), CARGO_BUILD_BUILD_DIR=str(work / "fresh-target"))
+    assert resolve(untagged, untagged_helper, fresh).returncode == 0
+    subprocess.run(["cargo", "clean", "--locked", "--target-dir", fresh["CARGO_TARGET_DIR"]],
+                   cwd=untagged, env=fresh, capture_output=True, text=True, check=True)
     derived_environment = dict(environment, CARGO_TARGET_DIR=str(first_target))
     assert resolve(first, first_helper, derived_environment).stdout.strip() == str(first_target)
     alias = work / "alias"
