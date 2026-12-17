@@ -27,6 +27,21 @@ pub fn exclusive_dir(label: &str) -> io::Result<PathBuf> {
     }
 }
 
+/// Puts an executable copy of `source` at `target`, for a test that starts it. A separate process
+/// writes it: a file this process holds open for writing leaks into a child another test thread
+/// forks at that moment, and Linux then refuses to start the program ("Text file busy").
+#[allow(dead_code)]
+pub fn place_program(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let output = Command::new("/bin/cp").arg(source).arg(target).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755))
+}
+
 /// Starts a test subprocess inside its fixture, without inherited product or Git overrides.
 pub fn command(program: impl AsRef<OsStr>, fixture: &Path) -> Command {
     let mut command = Command::new(program);

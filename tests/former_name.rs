@@ -6,7 +6,7 @@ mod support;
 use std::error::Error;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -43,8 +43,9 @@ impl Home {
 
     fn script(&self, name: &str, output: &str) -> io::Result<PathBuf> {
         let path = self.bin.join(name);
-        fs::write(&path, format!("#!/bin/sh\necho '{output}'\n"))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        let text = self.dir.join("script-text");
+        fs::write(&text, format!("#!/bin/sh\necho '{output}'\n"))?;
+        support::place_program(&text, &path)?;
         Ok(path)
     }
 
@@ -92,7 +93,7 @@ fn the_updater_of_the_former_name_ends_with_the_new_command() -> TestResult {
     // calls `install --skill-only` on it.
     let candidate = home.bin.join(".xcalygraph.update.4711.0");
     let former = home.bin.join("xcalygraph");
-    fs::copy(BINARY, &candidate)?;
+    support::place_program(Path::new(BINARY), &candidate)?;
     let reported = home.run(&candidate, &["version"])?;
     assert!(
         String::from_utf8(reported.stdout)?.starts_with(&format!("xcalygraph {VERSION}\n")),
@@ -156,7 +157,7 @@ fn foreign_parts_under_the_former_name_stay() -> TestResult {
 fn an_update_keeps_the_former_installation_when_the_new_name_is_taken() -> TestResult {
     let home = Home::new()?;
     let former = home.bin.join("xcalygraph");
-    fs::copy(BINARY, &former)?;
+    support::place_program(Path::new(BINARY), &former)?;
     let taken = home.script("silphscope", "asset extractor 1.4")?;
     let before = fs::read(&taken)?;
     for args in [&["install", "--skill-only"][..], &["install"]] {

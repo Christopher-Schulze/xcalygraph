@@ -1580,7 +1580,7 @@ fn update_reports_a_failed_skill_phase_after_replacing_the_binary() -> TestResul
         let latest = fake_release_at(&release, &delegate, "99.0.0")?;
         let exe = dir.0.join("bin/silphscope");
         fs::create_dir_all(dir.0.join("bin"))?;
-        fs::copy(BINARY, &exe)?;
+        support::place_program(Path::new(BINARY), &exe)?;
         let home = dir.0.join("home");
         let skills = home.join(".agents/skills");
         fs::create_dir_all(&skills)?;
@@ -1651,15 +1651,13 @@ struct GitProbe {
 
 #[cfg(unix)]
 fn install_git_probe(dir: &TempDir) -> Result<GitProbe, Box<dyn Error>> {
-    use std::os::unix::fs::PermissionsExt;
-
     let path = std::env::var_os("PATH").ok_or("PATH unavailable")?;
     let real_git = std::env::split_paths(&path)
         .map(|directory| directory.join("git"))
         .find(|candidate| candidate.is_file())
         .ok_or("git unavailable")?;
     dir.write(
-        "bin/git",
+        "bin/git-text",
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$TRACE_PATH"
 case "$3" in
@@ -1676,8 +1674,7 @@ rm -f "$capture"
 exit "$status"
 "#,
     )?;
-    let shim = dir.0.join("bin/git");
-    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
+    support::place_program(&dir.0.join("bin/git-text"), &dir.0.join("bin/git"))?;
     let search_path = std::env::join_paths(
         std::iter::once(dir.0.join("bin")).chain(std::env::split_paths(&path)),
     )?;
