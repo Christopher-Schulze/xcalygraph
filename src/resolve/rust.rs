@@ -2,7 +2,16 @@
 
 use super::Ids;
 use super::*;
-use crate::domain::name::Name;
+
+/// The variable or path behind `(*x)` and `(&x)`; any other receiver stays as written.
+pub(super) fn borrowed_place(receiver: &str) -> &str {
+    receiver
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+        .map(|inner| inner.trim_start_matches(['*', '&']))
+        .filter(|place| place.split('.').all(is_identifier))
+        .unwrap_or(receiver)
+}
 
 /// Parsed tuple-struct pattern identity: `PATH#INDEX` plus the match scrutinee.
 struct VariantPattern<'a> {
@@ -57,7 +66,21 @@ impl<'a> Index<'a> {
                 self.rust_root_segment(file, name)
                     .map(|target| (target, true))
             } else {
-                self.rust_path(file, &segments)
+                // An import inside `mod tests { .. }` counts `super` from that module.
+                let depth = if segments[0] == "super" {
+                    facts
+                        .symbols
+                        .iter()
+                        .filter(|symbol| {
+                            symbol.kind() == SymKind::Mod
+                                && symbol.line < import.line
+                                && import.line <= symbol.end_line
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                self.rust_path_within(file, depth, &segments)
                     .map(|target| (target, false))
             };
             let Some((base, is_leaf)) = base else {
@@ -86,6 +109,24 @@ impl<'a> Index<'a> {
                             .push(self.module_of(self.symbols[symbol as usize].file));
                     }
                 }
+            }
+            if let Some(bound) = imports.names.get(local.as_str())
+                && *bound != target
+            {
+                let lines = imports
+                    .rust_names
+                    .get_or_insert_default()
+                    .entry(local.to_string())
+                    .or_default();
+                if lines.is_empty() {
+                    let previous = facts
+                        .imports
+                        .iter()
+                        .filter(|known| known.line <= import.line)
+                        .find(|known| known.alias.as_ref().or(known.names.first()) == Some(&local));
+                    lines.push((previous.map_or(0, |known| known.line), bound.clone()));
+                }
+                lines.push((import.line, target.clone()));
             }
             imports.names.insert(local.to_string(), target);
         }
@@ -134,6 +175,127 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// The imports as the reference sees them, when its first name is bound by several `use`
+    /// lines: the innermost function or module around both the line and the reference decides.
+    pub(super) fn rust_visible_imports(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+    ) -> Option<Imports> {
+        let bound = imports.rust_names.as_ref()?;
+        let path = reference
+            .qualifier
+            .as_deref()
+            .unwrap_or(reference.name.as_str());
+        let path = path
+            .strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)
+            .unwrap_or(path);
+        let head = path.split([':', '.', ',', '(', '?']).next()?;
+        let lines = bound.get(head)?;
+        let facts = self.facts(file)?;
+        let block = |line: u32| {
+            facts
+                .symbols
+                .iter()
+                .filter(|symbol| {
+                    (symbol.kind().is_callable() || symbol.kind() == SymKind::Mod)
+                        && symbol.line <= line
+                        && line <= symbol.end_line
+                })
+                .map(|symbol| (symbol.line, symbol.end_line))
+                .max()
+                .unwrap_or((0, u32::MAX))
+        };
+        let target = lines
+            .iter()
+            .map(|(line, target)| (block(*line), target))
+            .filter(|((start, end), _)| (*start..=*end).contains(&reference.line))
+            .max_by_key(|(range, _)| *range)
+            .map(|(_, target)| target.clone());
+        let mut visible = imports.clone();
+        visible.rust_names = None;
+        match target {
+            Some(target) => visible.names.insert(head.to_owned(), target),
+            None => visible.names.remove(head),
+        };
+        Some(visible)
+    }
+
+    /// Inline modules of `file` around the symbol `scope`.
+    pub(super) fn rust_inline_depth(&self, file: u32, scope: Option<u32>) -> usize {
+        self.facts(file).map_or(0, |facts| {
+            scope_chain(facts, scope)
+                .filter(|&local| facts.symbols[local as usize].kind() == SymKind::Mod)
+                .count()
+        })
+    }
+
+    /// `rust_path` from inside `depth` inline modules: each of them takes one leading `super`.
+    pub(super) fn rust_path_within(
+        &self,
+        file: u32,
+        depth: usize,
+        segments: &[&str],
+    ) -> Option<Target> {
+        let supers = segments
+            .iter()
+            .take(depth)
+            .take_while(|segment| **segment == "super")
+            .count();
+        if supers == 0 || supers < depth {
+            return self.rust_path(file, segments);
+        }
+        let mut path: smallvec::SmallVec<[&str; 8]> = smallvec::smallvec!["self"];
+        path.extend_from_slice(&segments[supers..]);
+        self.rust_path(
+            file,
+            if path.get(1) == Some(&"super") {
+                &path[1..]
+            } else {
+                &path
+            },
+        )
+    }
+
+    pub(super) fn rust_scoped_path(
+        &self,
+        file: u32,
+        scope: Option<u32>,
+        segments: &[&str],
+    ) -> Option<Target> {
+        let depth = if segments.first() == Some(&"super") {
+            self.rust_inline_depth(file, scope)
+        } else {
+            0
+        };
+        self.rust_path_within(file, depth, segments)
+    }
+
+    /// Members reached through `type Range = Match;`.
+    pub(super) fn rust_alias_members(&self, symbol: u32, name: &str) -> Ids {
+        let record = &self.symbols[symbol as usize];
+        if record.kind != SymKind::Alias || self.file_type(record.file) != Some(FileType::Rust) {
+            return Ids::new();
+        }
+        let Some(_guard) = DepthGuard::enter() else {
+            return Ids::new();
+        };
+        let Some((_, aliased)) = record.signature.split_once('=') else {
+            return Ids::new();
+        };
+        let aliased = crate::extract::engine::type_name(aliased.trim().trim_end_matches(';'));
+        self.resolve_type(record.file, None, None, &aliased)
+            .map(|(types, _)| {
+                types
+                    .into_iter()
+                    .filter(|&target| target != symbol)
+                    .flat_map(|target| self.members(target, name))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Resolves a Rust path prefix (`crate::a::b`, `super::x`, `other_crate::y`).
     pub(super) fn rust_path(&self, file: u32, segments: &[&str]) -> Option<Target> {
         let module = self.module_of(file);
@@ -173,7 +335,8 @@ impl<'a> Index<'a> {
                         })
                     })
                     .map_or(first, |import| import.spec.as_str());
-                if self.rust_crate_root(first).is_some() && first != crate_name {
+                let library = self.rust_crate_root(first).is_some();
+                if library && first != crate_name {
                     crate_name = first.to_owned();
                     path = Vec::new();
                     rest = &segments[1..];
@@ -192,6 +355,10 @@ impl<'a> Index<'a> {
                         .is_some()
                     {
                         path = Vec::new();
+                    } else if library {
+                        // Binaries, tests, benches and examples name the library of their package.
+                        path = Vec::new();
+                        rest = &segments[1..];
                     } else if let Some((types, _)) = self.resolve_type(file, None, None, first) {
                         let mut target = Target::Symbols(types);
                         for segment in &segments[1..] {
@@ -498,47 +665,6 @@ impl<'a> Index<'a> {
             self.rust_path(file, &segments)
         };
         matches!(target, Some(Target::External(_)))
-    }
-
-    /// Pending Rust result layers of a source-resolved call. Ambiguous returns stay unknown.
-    pub(super) fn call_result_layers(
-        &self,
-        file: u32,
-        imports: &Imports,
-        reference: &Ref,
-        callee: &str,
-    ) -> Option<usize> {
-        let (qualifier, name) = split_qualified(callee)
-            .map_or((None, callee), |(qualifier, name)| (Some(qualifier), name));
-        let call = Ref {
-            kind: RefKind::Call,
-            qualifier: qualifier.map(Name::from),
-            name: name.into(),
-            scope: reference.scope,
-            line: reference.line,
-            arity: facts::NO_ARITY,
-            byte: reference.byte,
-        };
-        let _guard = DepthGuard::enter()?;
-        let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &call) else {
-            // Existing constructor inference may still establish a plain type without a
-            // local method declaration; binding_type independently checks that evidence.
-            return Some(0);
-        };
-        let mut layers = None;
-        for (symbol, _) in targets {
-            let owner = self.symbols[symbol as usize].file;
-            let scope = Some(symbol - self.base[owner as usize]);
-            let next = self
-                .returns
-                .get(&symbol)
-                .map_or(0, |result| self.rust_result(owner, scope, result).1);
-            if layers.is_some_and(|previous| previous != next) {
-                return None;
-            }
-            layers = Some(next);
-        }
-        layers
     }
 
     /// Keep standard result layers apart from methods declared on a local type of the same name.

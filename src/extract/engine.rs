@@ -11,7 +11,9 @@
 //!   `@import.reexport`.
 //! - `@binding` with `@binding.name` and one of `@binding.type` (declared), `@binding.ctor`
 //!   (constructed type), `@binding.call` (result of a call), `@binding.range` (element of the
-//!   named collection), or only a name for Rust local shadowing.
+//!   named collection), `@binding.chain` (Rust value recorded as a chain), or only a name for
+//!   Rust local shadowing; `@binding.leaf` marks a Rust pattern name typed by its position in
+//!   the value, `@binding.macro` a typed closure parameter inside macro arguments.
 //! - `@return` with `@return.type` inside a definition: its declared result type.
 //! - `@field` with `@field.name` and `@field.type` inside a type definition.
 //! - `@env` with `@env.name`; `@package` for the declared package or namespace.
@@ -704,7 +706,7 @@ fn chain_kinds(path: &str) -> Option<ChainKinds> {
 
 /// Whether `text` is a bare chain step (identifier or `::` path): anything else would need the
 /// source-text form with its quoting and bracket rules.
-fn is_chain_step(text: &str) -> bool {
+pub(super) fn is_chain_step(text: &str) -> bool {
     !text.is_empty()
         && text.bytes().all(|byte| {
             byte.is_ascii_alphanumeric()
@@ -792,6 +794,39 @@ fn rust_chain_link(mut node: Node, source: &[u8]) -> Option<String> {
 
 /// Head-first steps for a pure member-call chain. Unsupported syntax keeps the text form.
 fn tagged_chain(path: &str, qualifier: Node, source: &[u8]) -> Option<String> {
+    tagged_chain_of(path, qualifier, source, 2, usize::MAX)
+}
+
+/// Tagged chain of a Rust value that types a variable, behind any `&` and `&mut`.
+#[cfg(feature = "lang-rust")]
+pub(super) fn rust_value_chain(value: Node, source: &[u8]) -> Option<String> {
+    let mut value = value;
+    while value.kind() == "reference_expression" {
+        value = value.child_by_field_name("value")?;
+    }
+    if !matches!(
+        value.kind(),
+        "identifier"
+            | "self"
+            | "scoped_identifier"
+            | "call_expression"
+            | "field_expression"
+            | "try_expression"
+            | "await_expression"
+            | "index_expression"
+    ) {
+        return None;
+    }
+    tagged_chain_of("x.rs", value, source, 1, facts::VALUE_CHAIN_STEPS)
+}
+
+fn tagged_chain_of(
+    path: &str,
+    qualifier: Node,
+    source: &[u8],
+    shortest: usize,
+    longest: usize,
+) -> Option<String> {
     let kinds = chain_kinds(path)?;
     let rust = path.ends_with(".rs");
     // (name, call, tries), tail first.
@@ -799,7 +834,7 @@ fn tagged_chain(path: &str, qualifier: Node, source: &[u8]) -> Option<String> {
     let mut tries = 0usize;
     let mut node = qualifier;
     loop {
-        if !rust && steps.len() >= FLAT_CHAIN_STEP_BUDGET {
+        if !rust && steps.len() >= FLAT_CHAIN_STEP_BUDGET || steps.len() >= longest {
             return None;
         }
         let kind = node.kind();
@@ -839,6 +874,16 @@ fn tagged_chain(path: &str, qualifier: Node, source: &[u8]) -> Option<String> {
             node = node.named_child(0)?;
         } else if rust && kind == "await_expression" {
             node = node.named_child(0)?;
+        } else if rust && kind == "index_expression" {
+            // `x[0]` is an element of `x`, `x[1..]` is `x` again.
+            if node
+                .named_child(1)
+                .is_none_or(|index| index.kind() != "range_expression")
+            {
+                steps.push((facts::STEP_INDEX.to_owned(), false, tries));
+                tries = 0;
+            }
+            node = node.named_child(0)?;
         } else {
             steps.push((
                 node.utf8_text(source).unwrap_or_default().into(),
@@ -848,7 +893,7 @@ fn tagged_chain(path: &str, qualifier: Node, source: &[u8]) -> Option<String> {
             break;
         }
     }
-    if steps.len() < 2 || steps.iter().any(|(name, _, _)| !is_chain_step(name)) {
+    if steps.len() < shortest || steps.iter().any(|(name, _, _)| !is_chain_step(name)) {
         return None;
     }
     let mut tagged = String::from(facts::CHAIN_QUALIFIER_PREFIX);
@@ -865,6 +910,50 @@ fn tagged_chain(path: &str, qualifier: Node, source: &[u8]) -> Option<String> {
         }
     }
     Some(tagged)
+}
+
+/// Zero-based place of a tuple field in its declaration list.
+fn ordered_field_position(field: Node) -> Option<u32> {
+    let parent = field.parent()?;
+    let mut cursor = parent.walk();
+    let mut position = 0u32;
+    for child in parent.children(&mut cursor) {
+        if child.id() == field.id() {
+            return Some(position);
+        }
+        if child.is_named()
+            && !child.is_extra()
+            && child.kind() != "attribute_item"
+            && child.kind() != "visibility_modifier"
+        {
+            position += 1;
+        }
+    }
+    None
+}
+
+/// Full path before `name` inside a Rust token tree (`a::b` of `a::b::f(x)`, `super` of
+/// `super::f(x)`); one plain segment needs no path.
+fn token_tree_path(name: Node, source: &[u8]) -> Option<String> {
+    let mut segments = Vec::new();
+    let mut head = name;
+    while let Some(separator) = head.prev_sibling().filter(|node| node.kind() == "::")
+        && let Some(parent) = separator.prev_sibling()
+    {
+        if !matches!(parent.kind(), "identifier" | "self" | "super" | "crate") {
+            return None;
+        }
+        segments.push(parent.utf8_text(source).ok()?);
+        head = parent;
+    }
+    if head.prev_sibling().is_some_and(|node| node.kind() == "$")
+        || segments.len() < 2 && !matches!(segments.first(), Some(&("super" | "crate")))
+    {
+        return None;
+    }
+    segments.reverse();
+    let path = segments.join("::");
+    (path.len() <= facts::QUALIFIER_TEXT_BUDGET).then_some(path)
 }
 
 /// `(#parent? @capture "kind" "grandparent kind"...)`: a pattern rooted at the declaration with
@@ -1144,15 +1233,25 @@ fn collect(
             // before `::default()` must not be mistaken for the called identifier.
             if path.ends_with(".rs")
                 && primary_node.kind() == "token_tree"
-                && get("qualifier").is_none()
+                && (get("qualifier").is_none()
+                    || name
+                        .prev_sibling()
+                        .is_some_and(|previous| previous.kind() == "."))
                 && name
                     .next_sibling()
                     .is_none_or(|next| next.id() != primary_node.id())
             {
                 continue;
             }
+            #[cfg(feature = "lang-rust")]
+            let macro_receiver = (path.ends_with(".rs") && primary_node.kind() == "token_tree")
+                .then(|| super::lang::rust::macro_receiver(name, source))
+                .flatten();
+            #[cfg(not(feature = "lang-rust"))]
+            let macro_receiver: Option<String> = None;
             if primary_node.kind() == "token_tree"
                 && get("qualifier").is_none()
+                && macro_receiver.is_none()
                 && name
                     .prev_sibling()
                     .is_some_and(|previous| previous.kind() == ".")
@@ -1165,7 +1264,16 @@ fn collect(
             if lisp && kind == "call" && is_slot_specification(name, source) {
                 continue;
             }
-            let reference = refs.entry(name.id()).or_default();
+            // Bounds of a Rust `impl` hold in every function of the block.
+            let mut reference_key = name.id();
+            if let Some(scope) = get("generic.scope")
+                && refs.get(&reference_key).is_some_and(|known| {
+                    known.kind == Some(RefKind::Implement) && known.position != scope.start_byte()
+                })
+            {
+                reference_key ^= scope.id().rotate_left(usize::BITS / 2);
+            }
+            let reference = refs.entry(reference_key).or_default();
             let kind = ref_kind(kind);
             if priority(kind) < priority(reference.kind) {
                 continue;
@@ -1264,6 +1372,12 @@ fn collect(
                         })
                         .into(),
                 );
+            }
+            if path.ends_with(".rs")
+                && primary_node.kind() == "token_tree"
+                && let Some(scoped) = macro_receiver.or_else(|| token_tree_path(name, source))
+            {
+                reference.qualifier = Some(scoped.into());
             }
             if path.ends_with(".jl")
                 && kind == Some(RefKind::Call)
@@ -1401,13 +1515,14 @@ fn collect(
                     } else if get("binding.pattern").is_some() {
                         #[cfg(feature = "lang-rust")]
                         let coded = if path.ends_with(".rs") {
-                            get("binding.variant").and_then(|variant| {
-                                super::lang::rust::variant_pattern_binding(
-                                    source,
-                                    primary_node,
-                                    variant,
-                                )
-                            })
+                            super::lang::rust::wrapped_pattern_binding(primary_node, source)
+                                .or_else(|| {
+                                    super::lang::rust::variant_pattern_binding(
+                                        source,
+                                        primary_node,
+                                        get("binding.variant")?,
+                                    )
+                                })
                         } else {
                             None
                         };
@@ -1447,6 +1562,41 @@ fn collect(
                                 .and_then(|call| call.parent())
                                 .is_some_and(|parent| parent.kind() == "try_expression");
                         entry.declared = false;
+                    } else if let Some(node) = get("binding.chain") {
+                        #[cfg(feature = "lang-rust")]
+                        if entry.type_name.is_none() {
+                            entry.type_name =
+                                super::lang::rust::value_binding(primary_node, node, source)
+                                    .map(Name::from);
+                        }
+                        // A loop variable without a known source binds nothing.
+                        if entry.type_name.is_none() && primary_node.kind() == "for_expression" {
+                            entry.name = None;
+                        }
+                        #[cfg(not(feature = "lang-rust"))]
+                        let _ = node;
+                    } else if get("binding.macro").is_some() {
+                        #[cfg(feature = "lang-rust")]
+                        {
+                            entry.type_name =
+                                super::lang::rust::macro_parameter_type(primary_node, source)
+                                    .and_then(|declared| declared_type(path, &declared))
+                                    .map(Name::from);
+                            entry.declared = true;
+                        }
+                        if entry.type_name.is_none() {
+                            entry.name = None;
+                        }
+                    } else if get("binding.leaf").is_some() {
+                        #[cfg(feature = "lang-rust")]
+                        {
+                            entry.type_name =
+                                super::lang::rust::pattern_binding(primary_node, source)
+                                    .map(Name::from);
+                        }
+                        if entry.type_name.is_none() {
+                            entry.name = None;
+                        }
                     } else if let Some(node) = get("binding.cond")
                         && let Some(callee) = agreeing_callee(node, source)
                     {
@@ -1480,6 +1630,10 @@ fn collect(
                         .unwrap_or(primary_node);
                     let entry = fields.entry(position.id()).or_default();
                     entry.position = position.start_byte();
+                    if path.ends_with(".rs") && name.is_none() {
+                        entry.name = ordered_field_position(primary_node)
+                            .map(|index| FieldName::Text(index.to_string()));
+                    }
                     if let Some(node) = name {
                         if let Some(literal) = get("field.literal") {
                             #[cfg(feature = "lang-typescript")]
@@ -1528,23 +1682,7 @@ fn collect(
                         entry.variant = normalize_captured_name(path, node, text(node));
                     }
                     entry.type_name = declared_type(path, text(primary_node)).unwrap_or_default();
-                    if let Some(parent) = primary_node.parent() {
-                        let mut cursor = parent.walk();
-                        let mut position = 0u32;
-                        for child in parent.children(&mut cursor) {
-                            if child.id() == key {
-                                entry.index = Some(position);
-                                break;
-                            }
-                            if child.is_named()
-                                && !child.is_extra()
-                                && child.kind() != "attribute_item"
-                                && child.kind() != "visibility_modifier"
-                            {
-                                position += 1;
-                            }
-                        }
-                    }
+                    entry.index = ordered_field_position(primary_node);
                 }
                 "env" => {
                     if let Some(node) = get("env.name") {
@@ -3983,6 +4121,9 @@ fn is_null_alternative(path: &str, alternative: &str) -> bool {
 /// type proves none. `Some("elements:T")` for an array left over from such a union.
 pub fn declared_type(path: &str, text: &str) -> Option<String> {
     let normalized = facts::normalize_space(text);
+    if path.ends_with(".rs") && full_rust_type(&normalized) {
+        return Some(format!("{}{normalized}", facts::FULL_TYPE_PREFIX));
+    }
     let mut trimmed = normalized.trim();
     while let Some(inner) = trimmed.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
         if inner.contains(['(', ')']) {
@@ -4019,6 +4160,36 @@ pub fn declared_type(path: &str, text: &str) -> Option<String> {
 #[cfg(not(feature = "lang-typescript"))]
 fn composite_type_identity(_: &str, _: &str) -> Option<String> {
     None
+}
+
+/// Whether a Rust type keeps its arguments: a tuple, slice, array or standard container.
+fn full_rust_type(text: &str) -> bool {
+    if text.len() > facts::QUALIFIER_TEXT_BUDGET * 2 {
+        return false;
+    }
+    let mut rest = text;
+    loop {
+        let before = rest;
+        rest = rest.trim_start_matches(['&', ' ']);
+        if rest.starts_with('\'') {
+            rest = rest.split_once(' ').map_or("", |(_, tail)| tail);
+        }
+        for prefix in ["mut ", "dyn ", "impl ", "Box<", "Arc<", "Rc<"] {
+            rest = rest.strip_prefix(prefix).unwrap_or(rest);
+        }
+        if rest == before {
+            break;
+        }
+    }
+    if rest.starts_with('[') {
+        return true;
+    }
+    if let Some(tuple) = rest.strip_prefix('(') {
+        return tuple.contains(',');
+    }
+    rest.split_once('<').is_some_and(|(head, _)| {
+        facts::RUST_CONTAINERS.contains(&head.rsplit("::").next().unwrap_or(head))
+    })
 }
 
 /// Identity of a TypeScript union or intersection of plain names, resolved branch by branch.

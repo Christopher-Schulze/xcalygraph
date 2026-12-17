@@ -147,7 +147,11 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
     }
     map.rust_path_targets =
         resolve_rust_path_targets(files, facts, &map, &base_infos, &rust_path_refs);
-    let (mut infos, valid_modules) = rust_module_overrides(
+    let RustModuleOverrides {
+        mut infos,
+        valid: valid_modules,
+        aliases,
+    } = rust_module_overrides(
         files,
         &map,
         &base_infos,
@@ -160,6 +164,10 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
     for info in infos {
         let id = insert_module(&mut map, info);
         push_file_module(&mut map, id);
+    }
+    for (key, target) in aliases {
+        let module = map.file_module[target];
+        map.by_key.entry(key).or_insert(module);
     }
     for reference in &rust_path_refs {
         let (Ok(source), Ok(reference_index)) = (
@@ -562,7 +570,7 @@ fn rust_module_overrides(
     base_infos: &[ModuleInfo],
     references: &[RustModulePathRef<'_>],
     path_targets: &HashMap<(u32, u32), u32>,
-) -> (Vec<ModuleInfo>, Vec<bool>) {
+) -> RustModuleOverrides {
     let mut incoming = vec![Vec::<(usize, String)>::new(); files.len()];
     for reference in references {
         let (Ok(source), Ok(reference_index)) = (
@@ -598,6 +606,16 @@ fn rust_module_overrides(
                 suffixes[target] = Some(suffix.clone());
             }
             [] => {}
+            // Several names beside each other (`#[cfg(unix)] mod unix;`, `#[cfg(windows)] mod
+            // windows;`): `super` means the same in all of them, the first one names the module.
+            [(parent, suffix), others @ ..]
+                if others.iter().all(|(other, name)| {
+                    other == parent && parent_module(name) == parent_module(suffix)
+                }) =>
+            {
+                parents[target] = Some(*parent);
+                suffixes[target] = Some(suffix.clone());
+            }
             _ => ambiguous[target] = true,
         }
     }
@@ -697,7 +715,32 @@ fn rust_module_overrides(
         info.name = physical_module.clone();
         info.method_scope = physical_module;
     }
-    (infos, valid)
+    let mut aliases: Vec<(String, usize)> = path_claims
+        .into_iter()
+        .filter_map(|(key, targets)| {
+            let target = targets.into_iter().next()?;
+            (valid[target] && infos[target].key != key).then_some((key, target))
+        })
+        .collect();
+    aliases.sort_unstable();
+    RustModuleOverrides {
+        infos,
+        valid,
+        aliases,
+    }
+}
+
+/// Modules of the Rust files after their `#[path]` declarations.
+struct RustModuleOverrides {
+    infos: Vec<ModuleInfo>,
+    valid: Vec<bool>,
+    /// Further module keys of a file that several declarations name.
+    aliases: Vec<(String, usize)>,
+}
+
+/// `a::b` of the module path `a::b::c`.
+fn parent_module(path: &str) -> &str {
+    path.rsplit_once("::").map_or("", |(parent, _)| parent)
 }
 
 struct RustModuleInfoResolver<'a> {
@@ -1226,10 +1269,15 @@ mod tests {
                 graph.symbols.iter().any(|symbol| symbol.qualified == decoy),
                 "missing quarantined decoy {decoy}"
             );
-            let wrong = format!("{alias}::Thing");
+            // The claimed module belongs to the declared file, never to the layout file.
+            let claimed = format!("{alias}::Thing");
             assert!(
-                graph.symbols.iter().all(|symbol| symbol.qualified != wrong),
-                "a layout decoy acquired claimed module {wrong}"
+                graph
+                    .symbols
+                    .iter()
+                    .filter(|symbol| symbol.qualified == claimed)
+                    .all(|symbol| graph.files[symbol.file as usize].path == "src/shared.rs"),
+                "a layout decoy acquired claimed module {claimed}"
             );
         }
         Ok(())

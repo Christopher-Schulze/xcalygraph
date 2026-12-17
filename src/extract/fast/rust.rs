@@ -98,13 +98,15 @@ struct RawDef {
     node_kind: &'static str,
 }
 
+#[derive(Clone)]
 struct RawRefObs {
     kind: RefKind,
     name: String,
     qualifier: Option<String>,
     /// Dedup key: name token index plus 0 for the name token itself, 1 for a
-    /// path/generic node starting at that token.
-    key: (u32, u8),
+    /// path/generic node starting at that token, 2 and up for the further functions an
+    /// `impl` bound covers.
+    key: (u32, u32),
     position: u32,
     line: u32,
     arity: u8,
@@ -311,6 +313,21 @@ struct Parser<'a> {
     inline_mods: Vec<(String, Option<String>)>,
     ticks: u32,
     suppress_or_pattern: bool,
+    /// Steps from the current pattern up to its root; `None` blocks typing the names below.
+    pattern_steps: Vec<Option<String>>,
+    /// Names bound by the patterns of the open statements.
+    leaves: Vec<PatternLeaf>,
+    /// Receiver range and name of the method call whose argument starts with a closure.
+    closure_host: Option<(usize, usize)>,
+}
+
+/// One name bound inside a pattern.
+struct PatternLeaf {
+    tok: usize,
+    /// Steps from the pattern root, outermost first; `None` when the type cannot follow them.
+    steps: Option<String>,
+    /// Existing variant binding of the name.
+    binding: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -350,6 +367,9 @@ impl<'a> Parser<'a> {
             inline_mods: Vec::new(),
             ticks: 0,
             suppress_or_pattern: false,
+            pattern_steps: Vec::new(),
+            leaves: Vec::new(),
+            closure_host: None,
             impl_stack: Vec::new(),
         })
     }
@@ -1070,14 +1090,149 @@ impl<'a> Parser<'a> {
         Some(link)
     }
 
+    fn add_leaf(&mut self, tok: usize, binding: Option<usize>) {
+        let mut steps = String::new();
+        let mut known = true;
+        for step in &self.pattern_steps {
+            match step {
+                Some(step) => {
+                    steps.push(',');
+                    steps.push_str(step);
+                }
+                None => known = false,
+            }
+        }
+        self.leaves.push(PatternLeaf {
+            tok,
+            steps: known.then_some(steps),
+            binding,
+        });
+    }
+
+    /// Types the names of a pattern from the `chain` of the value it takes apart. A name without
+    /// a known type gets a binding only with `hides` (closure parameters hide outer variables).
+    fn bind_leaves(&mut self, from: usize, chain: Option<&str>, hides: bool) {
+        if self.leaves.len() == from {
+            return;
+        }
+        let ancestors = self.ancestors();
+        for leaf in self.leaves.split_off(from) {
+            let typed = chain
+                .zip(leaf.steps.as_deref())
+                .map(|(chain, steps)| format!("{chain}{steps}"));
+            if let Some(binding) = leaf.binding {
+                if let Some(typed) =
+                    typed.filter(|typed| typed.ends_with(crate::domain::facts::STEP_INNER))
+                {
+                    self.bindings[binding].variant = false;
+                    self.bindings[binding].range_type = Some(typed);
+                }
+                continue;
+            }
+            let range_type = match typed {
+                Some(typed) => Some(typed),
+                None if hides => Some(PATTERN_BINDING.to_owned()),
+                None => continue,
+            };
+            self.bindings.push(RawBinding {
+                name: self.tok_text(leaf.tok).to_owned(),
+                typed: None,
+                ctor_type: None,
+                range_type,
+                variant: false,
+                variant_path: None,
+                variant_index: 0,
+                variant_scrutinee: None,
+                call_text: None,
+                call_try: false,
+                position: self.byte_of(leaf.tok),
+                line: self.toks[leaf.tok].line,
+                vis: Vis::Pattern {
+                    name_end: self.end_of(leaf.tok),
+                    ancestors: ancestors.clone(),
+                },
+            });
+        }
+    }
+
+    /// Tagged member chain of the value `[start, end)`, behind any `&` and `&mut`.
+    fn value_chain(&self, start: usize, end: usize) -> Option<String> {
+        // `None::<Store>` names a generic item, not a variable.
+        if self
+            .next_code(end)
+            .is_some_and(|next| self.is_punct(next, b':'))
+            || self
+                .prev_code(end)
+                .is_some_and(|last| self.is_punct(last, b'>'))
+        {
+            return None;
+        }
+        self.borrowed_chain(start, end)
+    }
+
+    fn borrowed_chain(&self, mut start: usize, end: usize) -> Option<String> {
+        while self.is_punct(start, b'&') {
+            start = self.next_code(start + 1)?;
+            if self.is_word(start, "mut") {
+                start = self.next_code(start + 1)?;
+            }
+        }
+        let single = self.next_code(start + 1).is_none_or(|next| next >= end);
+        if single
+            && (self.toks[start].kind != Tok::Word
+                || is_hard_keyword(self.tok_text(start)) && !self.is_word(start, "self"))
+        {
+            return None;
+        }
+        self.tagged_chain_of(start, end, 1, crate::domain::facts::VALUE_CHAIN_STEPS)
+    }
+
     /// Engine `tagged_chain` over the receiver token range `[start, end)`.
     fn tagged_chain(&self, start: usize, end: usize) -> Option<String> {
+        self.tagged_chain_of(start, end, 2, usize::MAX)
+    }
+
+    /// Opening bracket of the index ending at `close` and whether the index is a range.
+    fn index_back(&self, close: usize, start: usize) -> Option<(usize, bool)> {
+        let mut depth = 0usize;
+        let mut range = false;
+        let mut at = close;
+        loop {
+            let tok = self.prev_code(at).filter(|&tok| tok >= start)?;
+            if self.is_punct(tok, b']') || self.is_punct(tok, b')') || self.is_punct(tok, b'}') {
+                depth += 1;
+            } else if self.is_punct(tok, b'[')
+                || self.is_punct(tok, b'(')
+                || self.is_punct(tok, b'{')
+            {
+                if depth == 0 {
+                    return self.is_punct(tok, b'[').then_some((tok, range));
+                }
+                depth -= 1;
+            } else if depth == 0
+                && self.is_punct(tok, b'.')
+                && self.is_punct(at, b'.')
+                && self.adjacent(tok, at)
+            {
+                range = true;
+            }
+            at = tok;
+        }
+    }
+
+    fn tagged_chain_of(
+        &self,
+        start: usize,
+        end: usize,
+        shortest: usize,
+        longest: usize,
+    ) -> Option<String> {
         let mut steps: Vec<(String, bool, usize)> = Vec::new();
         let mut tries = 0usize;
         let mut pos = end;
         'steps: loop {
             let last = self.prev_code(pos)?;
-            if last < start {
+            if last < start || steps.len() >= longest {
                 return None;
             }
             if self.is_punct(last, b'?') {
@@ -1090,6 +1245,17 @@ impl<'a> Parser<'a> {
                 && self.prev_code(last).is_some_and(|d| self.is_punct(d, b'.'))
             {
                 pos = self.prev_code(last)?;
+                continue;
+            }
+            if self.is_punct(last, b']')
+                && let Some((open, range)) = self.index_back(last, start)
+                && open > start
+            {
+                if !range {
+                    steps.push((crate::domain::facts::STEP_INDEX.to_owned(), false, tries));
+                    tries = 0;
+                }
+                pos = open;
                 continue;
             }
             if self.is_punct(last, b')') {
@@ -1120,7 +1286,7 @@ impl<'a> Parser<'a> {
             steps.push((self.tok_range_text(start, pos), false, tries));
             break 'steps;
         }
-        if steps.len() < 2 || steps.iter().any(|(name, _, _)| !is_chain_step(name)) {
+        if steps.len() < shortest || steps.iter().any(|(name, _, _)| !is_chain_step(name)) {
             return None;
         }
         let mut tagged = String::from(crate::domain::facts::CHAIN_QUALIFIER_PREFIX);
@@ -1336,7 +1502,7 @@ impl<'a> Parser<'a> {
             kind: RefKind::Implement,
             name: crate::extract::engine::type_name(&raw),
             qualifier,
-            key: (bound.start_tok as u32, bound.tag),
+            key: (bound.start_tok as u32, u32::from(bound.tag)),
             position,
             line: self.toks[bound.start_tok].line,
             arity,
@@ -1352,7 +1518,7 @@ impl<'a> Parser<'a> {
             kind: RefKind::Inherit,
             name: self.tok_range_text(bound.text_range.0, bound.text_range.1),
             qualifier: None,
-            key: (bound.start_tok as u32, bound.tag),
+            key: (bound.start_tok as u32, u32::from(bound.tag)),
             position: self.byte_of(bound.start_tok),
             line: self.toks[bound.start_tok].line,
             arity: 0,
@@ -2166,6 +2332,255 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// Full path ending at the segment `last` inside a token tree (`a::b` of `a::b::f(x)`,
+    /// `super` of `super::f(x)`); one plain segment needs no path.
+    fn token_tree_path(&self, last: usize, first: usize) -> Option<String> {
+        let segment = |at: usize| {
+            self.toks[at].kind == Tok::Word
+                && (is_macro_ident(self.tok_text(at))
+                    || matches!(self.tok_text(at), "self" | "Self" | "super" | "crate"))
+        };
+        let previous = |at: usize| self.prev_code(at).filter(|&found| found >= first);
+        let mut segments = vec![last];
+        let mut head = last;
+        while let Some(second) = previous(head).filter(|&at| self.is_punct(at, b':'))
+            && let Some(colon) = previous(second).filter(|&at| self.is_punct(at, b':'))
+            && self.adjacent(colon, second)
+            && let Some(parent) = previous(colon)
+        {
+            if !segment(parent) {
+                return None;
+            }
+            segments.push(parent);
+            head = parent;
+        }
+        if previous(head).is_some_and(|at| self.is_punct(at, b'$'))
+            || !segment(last)
+            || segments.len() == 1 && !matches!(self.tok_text(last), "super" | "crate")
+        {
+            return None;
+        }
+        let path = segments
+            .iter()
+            .rev()
+            .map(|&at| self.tok_text(at))
+            .collect::<Vec<_>>()
+            .join("::");
+        (path.len() <= QUALIFIER_BUDGET).then_some(path)
+    }
+
+    /// Receiver of `.name(..)` inside macro arguments (the pack's `macro_receiver`).
+    fn macro_receiver(&self, name: usize, first: usize) -> Option<String> {
+        let previous = |at: usize| self.prev_code(at).filter(|&found| found >= first);
+        let member = |at: usize| {
+            self.toks[at].kind == Tok::Word
+                && (is_macro_ident(self.tok_text(at))
+                    || matches!(self.tok_text(at), "self" | "Self" | "super" | "crate"))
+        };
+        // `..x` is a range, no member access.
+        let dot = |at: usize| {
+            self.is_punct(at, b'.')
+                && previous(at).is_none_or(|before| {
+                    !(self.is_punct(before, b'.') && self.adjacent(before, at))
+                })
+        };
+        let mut steps = crate::extract::lang::rust::MacroSteps::default();
+        let mut at = previous(name).filter(|&at| dot(at))?;
+        loop {
+            let mut token = previous(at)?;
+            while self.is_punct(token, b'?') {
+                steps.tries += 1;
+                token = previous(token)?;
+            }
+            while self.is_punct(token, b']') {
+                let (open, range) = self.index_back(token, first)?;
+                steps.index(range)?;
+                token = previous(open)?;
+            }
+            let call = self.is_punct(token, b')');
+            if call {
+                token = previous(self.match_paren_back(token, first)?)?;
+            }
+            if !member(token) {
+                return None;
+            }
+            let mut text = self.tok_text(token).to_owned();
+            let mut before = previous(token);
+            while let Some(second) = before.filter(|&at| self.is_punct(at, b':'))
+                && let Some(colon) = previous(second)
+                    .filter(|&at| self.is_punct(at, b':') && self.adjacent(at, second))
+            {
+                let parent = previous(colon).filter(|&at| member(at))?;
+                text = format!("{}::{text}", self.tok_text(parent));
+                before = previous(parent);
+            }
+            steps.member(text, call)?;
+            match before {
+                Some(before) if dot(before) => at = before,
+                Some(before) if self.is_punct(before, b'$') => return None,
+                _ => return steps.finish(),
+            }
+        }
+    }
+
+    /// Binds `name` of a closure parameter `|.., name: Type, ..|` inside macro arguments (the
+    /// pack's `macro_parameter_type`).
+    fn bind_macro_parameter(&mut self, name: usize, first: usize, last_excl: usize) {
+        if !is_macro_ident(self.tok_text(name)) {
+            return;
+        }
+        let Some(colon) = self
+            .next_code(name + 1)
+            .filter(|&at| at < last_excl && self.is_punct(at, b':'))
+        else {
+            return;
+        };
+        let Some((from, to)) = self.macro_parameter_type(name, colon, first, last_excl) else {
+            return;
+        };
+        let text = self.tok_range_text(from, to);
+        let Some(declared) = crate::extract::engine::declared_type("x.rs", &text) else {
+            return;
+        };
+        let end = self
+            .next_code(last_excl)
+            .map_or_else(|| self.end_of(last_excl - 1), |close| self.end_of(close));
+        self.bindings.push(RawBinding {
+            name: self.tok_text(name).to_owned(),
+            typed: None,
+            ctor_type: Some(declared),
+            range_type: None,
+            variant: false,
+            variant_path: None,
+            variant_index: 0,
+            variant_scrutinee: None,
+            call_text: None,
+            call_try: false,
+            position: self.byte_of(name),
+            line: self.toks[name].line,
+            vis: Vis::ForBody {
+                body_start: self.end_of(name),
+                end,
+            },
+        });
+    }
+
+    fn macro_parameter_type(
+        &self,
+        name: usize,
+        colon: usize,
+        first: usize,
+        last_excl: usize,
+    ) -> Option<(usize, usize)> {
+        let budget = crate::extract::lang::rust::MACRO_PARAMETER_TOKENS;
+        let previous = |at: usize| self.prev_code(at).filter(|&found| found >= first);
+        let doubled = |at: usize, byte: u8| {
+            previous(at)
+                .is_some_and(|before| self.is_punct(before, byte) && self.adjacent(before, at))
+                || self
+                    .next_code(at + 1)
+                    .is_some_and(|after| self.is_punct(after, byte) && self.adjacent(at, after))
+        };
+        let arrow = |at: usize| {
+            self.is_punct(at, b'>')
+                && previous(at)
+                    .is_some_and(|before| self.is_punct(before, b'=') && self.adjacent(before, at))
+        };
+        let mut before = previous(name)?;
+        if self.is_word(before, "mut") {
+            before = previous(before)?;
+        }
+        if !self.is_punct(before, b'|') && !self.is_punct(before, b',') {
+            return None;
+        }
+        let mut steps = 0;
+        while !self.is_punct(before, b'|') {
+            steps += 1;
+            if steps > budget || self.is_punct(before, b';') || arrow(before) {
+                return None;
+            }
+            before = previous(match self.toks[before].kind {
+                Tok::Punct
+                    if matches!(
+                        self.src[self.toks[before].start as usize],
+                        b')' | b']' | b'}'
+                    ) =>
+                {
+                    self.group_open_back(before, first)?
+                }
+                _ => before,
+            })?;
+        }
+        if doubled(before, b'|') {
+            return None;
+        }
+        let opens = previous(before).is_none_or(|token| {
+            self.is_punct(token, b',')
+                || self.is_punct(token, b';')
+                || self.is_punct(token, b'=')
+                || arrow(token)
+                || self.is_word(token, "move")
+        });
+        if !opens {
+            return None;
+        }
+        let start = self.next_code(colon + 1).filter(|&at| at < last_excl)?;
+        // `name::path` and `name: :path` differ in adjacency only.
+        if self.is_punct(start, b':') && self.adjacent(colon, start) {
+            return None;
+        }
+        let mut depth = 0i32;
+        let mut token = start;
+        let mut end = start;
+        for _ in 0..budget {
+            if self.is_punct(token, b'<') {
+                depth += 1;
+            } else if self.is_punct(token, b'>') {
+                let thin = previous(token)
+                    .is_some_and(|at| self.is_punct(at, b'-') && self.adjacent(at, token));
+                depth -= i32::from(!thin);
+            } else if depth == 0 && (self.is_punct(token, b'|') || self.is_punct(token, b',')) {
+                return (!doubled(token, b'|') && end > start).then_some((start, end));
+            } else if self.is_punct(token, b';')
+                || self.is_punct(token, b'=')
+                || self.is_punct(token, b'|') && doubled(token, b'|')
+            {
+                return None;
+            }
+            let last = match self.src[self.toks[token].start as usize] {
+                b'(' | b'[' | b'{' if self.toks[token].kind == Tok::Punct => {
+                    self.group_close(token, last_excl)?
+                }
+                _ => token,
+            };
+            end = last + 1;
+            token = self.next_code(last + 1).filter(|&at| at < last_excl)?;
+        }
+        None
+    }
+
+    /// Opening bracket of the group ending at `close`.
+    fn group_open_back(&self, close: usize, first: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut at = close;
+        while at >= first {
+            if self.toks[at].kind == Tok::Punct {
+                match self.src[self.toks[at].start as usize] {
+                    b')' | b']' | b'}' => depth += 1,
+                    b'(' | b'[' | b'{' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(at);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            at = at.checked_sub(1)?;
+        }
+        None
+    }
+
     fn scan_tokens_in_group(
         &mut self,
         first: usize,
@@ -2203,6 +2618,7 @@ impl<'a> Parser<'a> {
                     || is_primitive(self.tok_text(tok))
                     || matches!(self.tok_text(tok), "self" | "Self" | "super" | "crate"))
             {
+                self.bind_macro_parameter(tok, first, last_excl);
                 let n1 = tok + 1;
                 let n2 = tok + 2;
                 let n3 = tok + 3;
@@ -2274,7 +2690,11 @@ impl<'a> Parser<'a> {
                         arity: crate::domain::facts::NO_ARITY,
                         identity: Some("rust:item".to_owned()),
                     });
-                } else if !self_head
+                } else if let bang = usize::from(
+                    n2 < last_excl && self.is_punct(n1, b'!') && self.is_punct(n2, b':'),
+                ) && let (n1, n2, n3, n4) = (n1 + bang, n2 + bang, n3 + bang, n4 + bang)
+                    // The query's anchors skip the `!` of `Name!::f(` like any anonymous token.
+                    && !self_head
                     && n4 < last_excl
                     && self.is_punct(n1, b':')
                     && self.is_punct(n2, b':')
@@ -2289,8 +2709,10 @@ impl<'a> Parser<'a> {
                     self.emit_ref(RawRefObs {
                         kind: RefKind::Call,
                         name: self.tok_text(n3).to_owned(),
-                        qualifier: (!(dollar_prev && in_macro_rules) && !head_suppressed)
-                            .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET)),
+                        qualifier: self.token_tree_path(tok, first).or_else(|| {
+                            (!(dollar_prev && in_macro_rules) && !head_suppressed)
+                                .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET))
+                        }),
                         key: (n3 as u32, 0),
                         position: self.byte_of(n3),
                         line: self.toks[n3].line,
@@ -2396,7 +2818,18 @@ impl<'a> Parser<'a> {
                             .and_then(|p| self.prev_code(p))
                             .and_then(|c2| self.prev_code(c2))
                             .is_some_and(|c1| self.is_punct(c1, b':'));
-                    if !prev_is_dot
+                    if let Some(receiver) = self.macro_receiver(tok, first) {
+                        self.emit_ref(RawRefObs {
+                            kind: RefKind::Call,
+                            name: self.tok_text(tok).to_owned(),
+                            qualifier: Some(receiver),
+                            key: (tok as u32, 0),
+                            position: self.byte_of(tok),
+                            line: self.toks[tok].line,
+                            arity: crate::domain::facts::NO_ARITY,
+                            identity: Some("rust:item".to_owned()),
+                        });
+                    } else if !prev_is_dot
                         && !turbo_prev
                         && !scoped_prev
                         && !fragment_prev
@@ -2984,6 +3417,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_closure(&mut self) -> Option<usize> {
+        let host = self.closure_host.take();
         // Optional `async` / `move` keywords precede the parameter bar.
         while matches!(self.peek(), Some(at) if self.toks[at].kind == Tok::Word)
             && (self.peek_word("async") || self.peek_word("move"))
@@ -2999,8 +3433,15 @@ impl<'a> Parser<'a> {
         if self.peek_is_punct(b'|') {
             self.bump()?;
         } else {
+            // `recv.method(|x| ..)`: the receiver chain with the call types the parameters.
+            let host = host.and_then(|(receiver, open)| {
+                self.borrowed_chain(receiver, self.strip_turbofish(open))
+                    .map(|chain| format!("{chain}()"))
+            });
+            let mut parameter = 0usize;
             loop {
                 self.tick()?;
+                let leaves = self.leaves.len();
                 let ancestors = self.ancestors();
                 let saved_suppress = self.suppress_or_pattern;
                 self.suppress_or_pattern = true;
@@ -3018,6 +3459,17 @@ impl<'a> Parser<'a> {
                         scope_frames: ancestors.clone(),
                     });
                 }
+                if typed.is_none() {
+                    let chain = host.as_ref().map(|chain| {
+                        format!(
+                            "{chain},{}{parameter}",
+                            crate::domain::facts::STEP_CLOSURE_PARAMETER
+                        )
+                    });
+                    self.bind_leaves(leaves, chain.as_deref(), true);
+                }
+                self.leaves.truncate(leaves);
+                parameter += 1;
                 if let Some(ident) = pattern.plain_ident {
                     let param_end = match &typed {
                         Some(tb) if tb.range.1 > tb.range.0 => self.end_of(tb.range.1 - 1),
@@ -3254,6 +3706,18 @@ impl<'a> Parser<'a> {
                 if !self.peek_is_punct(b')') {
                     loop {
                         let arg_first = self.peek()?;
+                        self.closure_host = match &atom {
+                            Atom::FieldAccess { recv_start, .. }
+                                if self.is_punct(arg_first, b'|')
+                                    || self.is_word(arg_first, "move")
+                                        && self
+                                            .next_code(arg_first + 1)
+                                            .is_some_and(|next| self.is_punct(next, b'|')) =>
+                            {
+                                Some((*recv_start, at))
+                            }
+                            _ => None,
+                        };
                         let (arg_atom, _, _) = self.parse_expr(0, false)?;
                         args.push((arg_atom, arg_first));
                         if self.peek_is_punct(b',') {
@@ -3442,10 +3906,9 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.is_punct(at, b'[') {
+                // An index is never empty: `x[]` is no Rust.
                 self.bump()?;
-                if !self.peek_is_punct(b']') {
-                    self.parse_expr(0, false)?;
-                }
+                self.parse_expr(0, false)?;
                 let close = self.expect_punct(b']')?;
                 atom = Atom::Other;
                 end = close + 1;
@@ -3601,6 +4064,7 @@ impl<'a> Parser<'a> {
 
     fn parse_pattern(&mut self, scrutinee: Option<String>) -> Option<PatternInfo> {
         let bindings_before = self.bindings.len();
+        let leaves_before = self.leaves.len();
         let first = self.parse_single_pattern(scrutinee)?;
         if !self.suppress_or_pattern
             && self.peek_is_punct(b'|')
@@ -3612,6 +4076,9 @@ impl<'a> Parser<'a> {
             while self.peek_is_punct(b'|') {
                 self.bump()?;
                 self.parse_single_pattern(None)?;
+            }
+            for leaf in &mut self.leaves[leaves_before..] {
+                leaf.steps = None;
             }
             return Some(PatternInfo { plain_ident: None });
         }
@@ -3656,7 +4123,9 @@ impl<'a> Parser<'a> {
         {
             self.bump()?;
             self.bump()?;
+            self.pattern_steps.push(None);
             self.parse_single_pattern(None)?;
+            self.pattern_steps.pop();
             return Some(PatternInfo { plain_ident: None });
         }
         let mut wrapped = false;
@@ -3714,8 +4183,17 @@ impl<'a> Parser<'a> {
                     b'(' => {
                         self.bump()?;
                         if !self.peek_is_punct(b')') {
+                            let mut part = Some(0usize);
                             loop {
+                                if self.peek_is_punct(b'.') {
+                                    part = None;
+                                }
+                                self.pattern_steps.push(part.map(|part| {
+                                    format!("{}{part}", crate::domain::facts::STEP_TUPLE_PART)
+                                }));
                                 self.parse_pattern(None)?;
+                                self.pattern_steps.pop();
+                                part = part.map(|part| part + 1);
                                 if self.peek_is_punct(b',') {
                                     self.bump()?;
                                     if self.peek_is_punct(b')') {
@@ -3733,7 +4211,10 @@ impl<'a> Parser<'a> {
                         self.bump()?;
                         if !self.peek_is_punct(b']') {
                             loop {
+                                self.pattern_steps
+                                    .push(Some(crate::domain::facts::STEP_ITEM.to_owned()));
                                 self.parse_pattern(None)?;
+                                self.pattern_steps.pop();
                                 if self.peek_is_punct(b',') {
                                     self.bump()?;
                                     if self.peek_is_punct(b']') {
@@ -3801,6 +4282,9 @@ impl<'a> Parser<'a> {
         if self.peek_is_punct(b'(') {
             // Tuple struct pattern.
             self.bump()?;
+            let wraps = segs.len() == 1
+                && self.rooted_start(segs[0].tok).is_none()
+                && matches!(self.tok_text(segs[0].tok), "Some" | "Ok");
             let mut elems: Vec<PatElem> = Vec::new();
             if !self.peek_is_punct(b')') {
                 loop {
@@ -3817,7 +4301,12 @@ impl<'a> Parser<'a> {
                     } else if let Some(ident) = self.try_ident_element() {
                         elems.push(PatElem::Ident(ident));
                     } else {
+                        self.pattern_steps.push(
+                            (wraps && elems.is_empty())
+                                .then(|| crate::domain::facts::STEP_INNER.to_owned()),
+                        );
                         self.parse_single_pattern(None)?;
+                        self.pattern_steps.pop();
                         elems.push(PatElem::Other);
                     }
                     if self.peek_is_punct(b',') {
@@ -3888,6 +4377,12 @@ impl<'a> Parser<'a> {
                             ancestors: ancestors.clone(),
                         },
                     });
+                    if wraps && slot == 0 {
+                        self.pattern_steps
+                            .push(Some(crate::domain::facts::STEP_INNER.to_owned()));
+                        self.add_leaf(*ident, Some(self.bindings.len() - 1));
+                        self.pattern_steps.pop();
+                    }
                 }
             }
             return Some(PatternInfo { plain_ident: None });
@@ -3910,7 +4405,7 @@ impl<'a> Parser<'a> {
                 }
                 if self.peek_is_punct(b'.') {
                     self.bump()?;
-                    self.bump()?;
+                    self.expect_punct(b'.')?;
                 } else if self
                     .peek()
                     .is_some_and(|at| self.toks[at].kind == Tok::Word)
@@ -3923,7 +4418,9 @@ impl<'a> Parser<'a> {
                 {
                     self.bump()?;
                     self.bump()?;
+                    self.pattern_steps.push(None);
                     self.parse_single_pattern(None)?;
+                    self.pattern_steps.pop();
                 } else if self
                     .peek()
                     .is_some_and(|at| self.toks[at].kind == Tok::Word)
@@ -3950,6 +4447,13 @@ impl<'a> Parser<'a> {
         {
             self.emit_type(segs[0].tok, None);
         }
+        if segs.len() == 1
+            && !self.peek_is_punct(b'.')
+            && is_binding_ident(self.tok_text(segs[0].tok))
+            && self.tok_text(segs[0].tok) != "_"
+        {
+            self.add_leaf(segs[0].tok, None);
+        }
         let plain = if segs.len() == 1 && !wrapped {
             let tok = segs[0].tok;
             let text = self.tok_text(tok);
@@ -3972,9 +4476,16 @@ impl<'a> Parser<'a> {
             if self.peek_word("let") {
                 let let_tok = self.bump()?;
                 let cond_frame = self.push_frame(FKind::LetCond, self.byte_of(let_tok));
-                self.parse_pattern(None)?;
+                let leaves = self.leaves.len();
+                let plain = self.parse_pattern(None)?.plain_ident.is_some();
                 self.expect_punct(b'=')?;
-                let (_, _, end) = self.parse_expr(5, true)?;
+                let (_, start, end) = self.parse_expr(5, true)?;
+                if plain {
+                    self.leaves.truncate(leaves);
+                } else if self.leaves.len() > leaves {
+                    let chain = self.value_chain(start, end);
+                    self.bind_leaves(leaves, chain.as_deref(), false);
+                }
                 let end_byte = if end > 0 { self.end_of(end - 1) } else { 0 };
                 self.pop_frame(cond_frame, end_byte);
             } else {
@@ -4034,6 +4545,7 @@ impl<'a> Parser<'a> {
         let (atom, scrut_first, scrut_last) = self.parse_expr(0, true)?;
         let _ = atom;
         let scrutinee_text = normalize_space(&self.tok_range_text(scrut_first, scrut_last));
+        let scrutinee_chain = self.value_chain(scrut_first, scrut_last);
         self.expect_punct(b'{')?;
         loop {
             self.tick()?;
@@ -4049,7 +4561,15 @@ impl<'a> Parser<'a> {
             if self.peek_is_punct(b'|') {
                 self.bump()?;
             }
-            self.parse_pattern(Some(scrutinee_text.clone()))?;
+            let leaves = self.leaves.len();
+            let plain = self
+                .parse_pattern(Some(scrutinee_text.clone()))?
+                .plain_ident
+                .is_some();
+            if plain {
+                self.leaves.truncate(leaves);
+            }
+            self.bind_leaves(leaves, scrutinee_chain.as_deref(), false);
             if self.peek_word("if") {
                 self.bump()?;
                 self.parse_expr(0, false)?;
@@ -4088,9 +4608,17 @@ impl<'a> Parser<'a> {
     fn parse_for(&mut self) -> Option<(Atom, usize, usize)> {
         let first = self.bump()?;
         let frame = self.push_frame(FKind::ForExpr, self.byte_of(first));
+        let leaves = self.leaves.len();
         let pattern = self.parse_pattern(None)?;
         self.expect_word("in")?;
         let (atom, value_first, value_last) = self.parse_expr(0, true)?;
+        let item_chain = self
+            .value_chain(value_first, value_last)
+            .map(|chain| format!("{chain},{}", crate::domain::facts::STEP_ITEM));
+        if pattern.plain_ident.is_some() {
+            self.leaves.truncate(leaves);
+        }
+        self.bind_leaves(leaves, item_chain.as_deref(), false);
         let (open, close) = self.parse_block_expr()?;
         self.frames[frame].body_start = self.byte_of(open);
         let end_byte = self.end_of(close);
@@ -4130,7 +4658,8 @@ impl<'a> Parser<'a> {
                 .then(|| format!("range:{}", self.tok_text(recv[0])))
             } else {
                 None
-            };
+            }
+            .or(item_chain);
             if range_type.is_some() {
                 self.bindings.push(RawBinding {
                     name: self.tok_text(ident).to_owned(),
@@ -4271,6 +4800,7 @@ impl<'a> Parser<'a> {
         let let_tok = self.bump()?;
         let outer_ancestors = self.ancestors();
         let frame = self.push_frame(FKind::LetDecl, self.byte_of(let_tok));
+        let leaves = self.leaves.len();
         let pattern = self.parse_pattern(None)?;
         let mut typed: Option<TypedBinding> = None;
         if self.peek_is_punct(b':') && self.peek2().is_none_or(|next| !self.is_punct(next, b':')) {
@@ -4283,10 +4813,23 @@ impl<'a> Parser<'a> {
             });
         }
         let mut value_atom: Option<Atom> = None;
+        let mut value_chain = None;
         let mut end_tok = let_tok;
         if self.peek_is_punct(b'=') {
             self.bump()?;
-            let (atom, _, value_end) = self.parse_expr(0, false)?;
+            let (atom, value_start, value_end) = self.parse_expr(0, false)?;
+            if typed.is_none() && (pattern.plain_ident.is_some() || self.leaves.len() > leaves) {
+                value_chain = self.value_chain(value_start, value_end);
+            }
+            if pattern.plain_ident.is_none() {
+                self.bind_leaves(leaves, value_chain.as_deref(), false);
+            } else {
+                // A call alone is recorded as a call result, a path names an item.
+                value_chain = value_chain.filter(|chain| {
+                    let first = &chain[crate::domain::facts::CHAIN_QUALIFIER_PREFIX.len()..];
+                    first.contains(',') || !first.contains(['(', ':'])
+                });
+            }
             if let Atom::Path { segs, turbo, .. } = &atom
                 && !turbo
                 && segs.len() == 1
@@ -4305,6 +4848,7 @@ impl<'a> Parser<'a> {
                 end_tok = close;
             }
         }
+        self.leaves.truncate(leaves);
         let semi = self.expect_punct(b';')?;
         let end_byte = self.end_of(semi);
         self.pop_frame(frame, end_byte);
@@ -4344,7 +4888,7 @@ impl<'a> Parser<'a> {
                 name: self.tok_text(ident).to_owned(),
                 typed,
                 ctor_type,
-                range_type: None,
+                range_type: value_chain,
                 variant: false,
                 variant_path: None,
                 variant_index: 0,
@@ -4873,6 +5417,7 @@ impl<'a> Parser<'a> {
         } else if self.peek_is_punct(b'(') {
             let open = self.bump()?;
             if !self.peek_is_punct(b')') {
+                let mut index = 0usize;
                 loop {
                     if self.peek_word("pub") {
                         self.bump()?;
@@ -4880,7 +5425,15 @@ impl<'a> Parser<'a> {
                             self.consume_group()?;
                         }
                     }
-                    self.parse_type()?;
+                    let (from, to, _) = self.parse_type()?;
+                    let text = self.tok_range_text(from, to);
+                    self.fields.push(RawField {
+                        name: index.to_string(),
+                        type_name: crate::extract::engine::declared_type("x.rs", &text)
+                            .unwrap_or_default(),
+                        position: self.byte_of(from),
+                    });
+                    index += 1;
                     if self.peek_is_punct(b',') {
                         self.bump()?;
                         if self.peek_is_punct(b')') {
@@ -5419,10 +5972,19 @@ impl<'a> Parser<'a> {
                 index += 1;
                 keep
             });
-        } else if let Some(scope) = starts.last().copied() {
+        } else if let Some((&scope, others)) = starts.split_last() {
+            // Every function of the block sees its bounds.
             for &obs_index in &self.impls[impl_id].pending_obs.clone() {
-                if let Some(obs) = self.refs.get_mut(obs_index) {
-                    obs.position = scope;
+                let Some(obs) = self.refs.get_mut(obs_index) else {
+                    continue;
+                };
+                obs.position = scope;
+                let shared = obs.clone();
+                for (ordinal, &position) in (2..).zip(others) {
+                    let mut other = shared.clone();
+                    other.position = position;
+                    other.key.1 = ordinal;
+                    self.refs.push(other);
                 }
             }
         }
@@ -5753,6 +6315,10 @@ impl<'a> Parser<'a> {
             let frame = &self.frames[frame_index];
             let limit = match frame.kind {
                 FKind::MatchArm => return range(name_end, frame.end),
+                FKind::ForExpr if scrutinee_end.is_none() => {
+                    return range(frame.body_start, frame.end);
+                }
+                FKind::Closure if scrutinee_end.is_none() => return range(name_end, frame.end),
                 FKind::LetCond | FKind::LetDecl => {
                     scrutinee_end.get_or_insert(frame.end);
                     None
@@ -5771,7 +6337,7 @@ impl<'a> Parser<'a> {
     fn assemble(&mut self, path: &str) -> Option<Parsed> {
         use crate::domain::facts::Symbol;
         // Fold reference observations by name-node key with priority.
-        let mut folded: HashMap<(u32, u8), RawRef> = HashMap::new();
+        let mut folded: HashMap<(u32, u32), RawRef> = HashMap::new();
         for obs in std::mem::take(&mut self.refs) {
             let entry = folded.entry(obs.key).or_insert_with(|| RawRef {
                 kind: None,

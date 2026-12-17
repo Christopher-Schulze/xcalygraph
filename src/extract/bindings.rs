@@ -55,15 +55,25 @@ pub(super) fn visibility(path: &str, binding: Node<'_>) -> Option<Range<u32>> {
 }
 
 /// A pattern name lives from the end of its pattern's value to the end of the arm, consequence,
-/// loop body or, for `let ... else`, of the enclosing block.
+/// loop body, closure or, for `let ... else`, of the enclosing block.
 fn pattern_visibility(name: Node<'_>) -> Option<Range<u32>> {
     let mut node = name.parent();
     let mut scrutinee_end = None;
     while let Some(current) = node {
         let limit = match current.kind() {
+            "token_tree" => return bytes(name.end_byte(), current.end_byte()),
             "match_arm" => {
                 let start = name.end_byte();
                 return bytes(start, current.end_byte());
+            }
+            "for_expression" if scrutinee_end.is_none() => {
+                return bytes(
+                    current.child_by_field_name("body")?.start_byte(),
+                    current.end_byte(),
+                );
+            }
+            "closure_expression" if scrutinee_end.is_none() => {
+                return bytes(name.end_byte(), current.end_byte());
             }
             "let_condition" => {
                 scrutinee_end.get_or_insert(current.end_byte());

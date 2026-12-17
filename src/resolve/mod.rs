@@ -14,6 +14,7 @@ mod jvm;
 pub mod modules;
 mod python;
 mod rust;
+mod rust_values;
 mod surface;
 #[cfg(feature = "lang-typescript")]
 mod typescript;
@@ -46,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 175;
+pub const RESOLVE_VERSION: u32 = 176;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -146,7 +147,7 @@ enum Target {
 }
 
 /// Per-file import environment.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Imports {
     /// Local name -> target (Go package aliases, Rust `use` leaves).
     names: HashMap<String, Target>,
@@ -163,7 +164,12 @@ struct Imports {
     inferred_names: Option<Box<HashMap<String, (Ids, bool)>>>,
     /// Python import candidates retain lexical ownership and visibility.
     python_names: Option<Box<HashMap<String, Vec<python::PythonImport>>>>,
+    /// Rust names that several `use` lines of one file bind to different targets, by line.
+    rust_names: Option<Box<HashMap<String, Vec<RustUseLine>>>>,
 }
+
+/// Line of a `use` and the target it binds.
+type RustUseLine = (u32, Target);
 
 struct Resolved {
     edges: Vec<Edge>,
@@ -1448,6 +1454,9 @@ impl<'a> Index<'a> {
                         found.extend(inherited);
                     }
                 }
+                if found.is_empty() {
+                    found = self.rust_alias_members(type_symbol, name);
+                }
             }
         }
         found.sort_unstable();
@@ -1576,6 +1585,11 @@ impl<'a> Index<'a> {
         scope: Option<u32>,
         name: &str,
     ) -> Option<(Ids, Confidence)> {
+        // A container kept with its arguments is found by its own name.
+        let container = name
+            .strip_prefix(facts::FULL_TYPE_PREFIX)
+            .map(crate::extract::engine::type_name);
+        let name = container.as_deref().unwrap_or(name);
         // Forward declarations (Pascal `TCore = class;`, C `struct s;` prototypes) stand for the
         // definition next to them.
         self.resolve_type_candidates(file, imports, scope, name)
@@ -2064,7 +2078,19 @@ impl<'a> Index<'a> {
         }
         if rust && qualifier.contains("::") {
             let segments: Vec<&str> = qualifier.split("::").collect();
-            let base = self.rust_path(file, &segments).or_else(|| {
+            // `super::inner::f` from `mod tests` reaches the inline module `inner` of this file.
+            let supers = segments
+                .iter()
+                .take_while(|segment| **segment == "super")
+                .count();
+            if supers > 0
+                && supers == self.rust_inline_depth(file, scope)
+                && let Some(found) =
+                    self.rust_inline_module(file, &segments[supers..].join("::"), name)
+            {
+                return Some(found);
+            }
+            let base = self.rust_scoped_path(file, scope, &segments).or_else(|| {
                 imports.and_then(|imports| {
                     let first = imports.names.get(segments[0])?.clone();
                     segments[1..].iter().try_fold(first, |target, segment| {
@@ -3392,6 +3418,8 @@ impl<'a> Index<'a> {
         {
             return self.bash_argument(file, imports, reference, command);
         }
+        let visible = self.rust_visible_imports(file, imports, reference);
+        let imports = visible.as_ref().unwrap_or(imports);
         match reference.qualifier.as_deref() {
             None => self.resolve_plain(file, imports, reference, wants_type, false, false),
             Some(qualifier) => self.resolve_qualified(file, imports, reference, qualifier),
@@ -4071,6 +4099,12 @@ impl<'a> Index<'a> {
                 None => Outcome::Unresolved,
             };
         }
+        // `(*self).f()` calls the method of `self`.
+        let qualifier = if rust {
+            rust::borrowed_place(qualifier)
+        } else {
+            qualifier
+        };
         if let Some(outcome) = self.beam_qualified(file, imports, reference, qualifier) {
             return outcome;
         }
@@ -4130,18 +4164,35 @@ impl<'a> Index<'a> {
                 .collect();
             return pick_members(self, static_methods, confidence, reference.arity);
         }
-        if (plain_head || (rust && qualifier.contains("::")))
+        // `x.f()` and `x::f()` share their qualifier in Rust: a visible local `x` whose type
+        // declares `f` is the receiver, whatever module or import has its name.
+        let rust_local = rust
+            && plain_head
+            && self
+                .binding(file, reference.scope, head, reference.line, reference.byte)
+                .is_some();
+        let rust_receiver = rust_local
+            && reference.kind == RefKind::Call
+            && matches!(
+                self.receiver_type(file, imports, reference, &chain),
+                Receiver::Known(types, _)
+                    if types.iter().any(|&owner| !self.members(owner, name).is_empty())
+            );
+        if ((plain_head && !rust_receiver) || (rust && qualifier.contains("::")))
             && let Some(found) =
                 self.qualified_symbols(file, Some(imports), reference.scope, qualifier, name)
         {
             return pick_members(self, found, Confidence::Exact, reference.arity);
         }
-        if plain_head && let Some(Target::External(_) | Target::Module(_)) = imports.names.get(head)
+        if plain_head
+            && !rust_local
+            && let Some(Target::External(_) | Target::Module(_)) = imports.names.get(head)
         {
             return Outcome::External;
         }
         // `std.heap.ArenaAllocator.init`: a chain through an external import stays external.
         if !shadowed
+            && !rust_local
             && is_identifier(head)
             && let Some(Target::External(_)) = imports.names.get(head)
         {
@@ -4225,7 +4276,15 @@ impl<'a> Index<'a> {
             }
         }
         // 5. Member call: receiver type from self, bindings or fields.
-        if chain.iter().all(|segment| is_identifier(segment)) {
+        // `self.0` reads a field of a Rust tuple struct.
+        let tuple_field = |segment: &str| {
+            rust && !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
+        };
+        if is_identifier(head)
+            && chain[1..]
+                .iter()
+                .all(|segment| is_identifier(segment) || tuple_field(segment))
+        {
             let receiver = self.receiver_type(file, imports, reference, &chain);
             #[cfg(feature = "lang-typescript")]
             let receiver = match receiver {
@@ -4714,6 +4773,21 @@ impl<'a> Index<'a> {
                     types = next;
                     confidence = confidence.max(next_confidence);
                 }
+                None if self.file_type(file) == Some(FileType::Rust) => {
+                    let steps: Vec<chains::Step> = chain
+                        .iter()
+                        .map(|&name| chains::Step {
+                            name,
+                            call: false,
+                            tries: 0,
+                        })
+                        .collect();
+                    let value = self.rust_chain(file, imports, reference, &steps);
+                    return match self.rust_project_types(value) {
+                        Ok(types) => Receiver::Known(types, Confidence::Inferred),
+                        Err(_) => Receiver::External,
+                    };
+                }
                 None => return Receiver::External,
             }
         }
@@ -4771,7 +4845,10 @@ impl<'a> Index<'a> {
                 return self.resolve_type(file, Some(imports), scope, element);
             }
             if self.file_type(file) == Some(FileType::Rust) {
-                return None;
+                return self
+                    .rust_project_types(self.rust_binding(file, imports, scope, binding))
+                    .ok()
+                    .map(|types| (types, Confidence::Inferred));
             }
             return self
                 .binding_type(file, imports, scope, source)
@@ -4785,6 +4862,12 @@ impl<'a> Index<'a> {
             && let Some(types) = self.python_context_manager_result(file, imports, scope, binding)
         {
             return Some((types, Confidence::Inferred));
+        }
+        if binding.type_name.starts_with(facts::CHAIN_QUALIFIER_PREFIX) {
+            return self
+                .rust_project_types(self.rust_binding(file, imports, scope, binding))
+                .ok()
+                .map(|types| (types, Confidence::Inferred));
         }
         let awaited = binding.type_name.strip_prefix("await:");
         if let Some((call, _)) = chains::call_binding(awaited.unwrap_or(&binding.type_name)) {

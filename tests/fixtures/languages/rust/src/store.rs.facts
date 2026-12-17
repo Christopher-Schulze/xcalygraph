@@ -81,10 +81,10 @@ bind 57 "id": Id declared scope=get
 bind 61 "": usize declared scope=len
 bind 66 "": usize declared scope=load
 bind 66 "reader": Reader declared scope=load
-bind 67 "store":  inferred scope=load
+bind 67 "store": silphscope:chain:Store::open(),unwrap_or_default() inferred scope=load
 bind 68 "other": Store declared scope=load
 bind 69 "row":  inferred scope=load
 bind 80 "store": Store::open() inferred scope=opens
-fields Store rows:HashMap client:Client
+fields Store rows:type:HashMap<Id, Row> client:Client
 env 45 DB_URL access=read scope=open
 env 46 BUILD_TAG access=read scope=open

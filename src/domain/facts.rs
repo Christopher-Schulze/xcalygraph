@@ -261,6 +261,40 @@ pub const QUALIFIER_TEXT_BUDGET: usize = 80;
 /// `?` per try operator. A Rust payload starting with `@byte:tries` shares a preceding
 /// method reference and appends any intervening field steps.
 pub const CHAIN_QUALIFIER_PREFIX: &str = "silphscope:chain:";
+/// Longest value chain recorded for a Rust variable.
+#[cfg(feature = "lang-rust")]
+pub const VALUE_CHAIN_STEPS: usize = 16;
+/// Standard Rust types whose values are reached through their arguments.
+pub const RUST_CONTAINERS: [&str; 18] = [
+    "Option",
+    "Result",
+    "Vec",
+    "VecDeque",
+    "BinaryHeap",
+    "LinkedList",
+    "SmallVec",
+    "HashSet",
+    "BTreeSet",
+    "HashMap",
+    "BTreeMap",
+    "FxHashMap",
+    "FxHashSet",
+    "Iterator",
+    "IntoIterator",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "Peekable",
+];
+/// Marks a declared Rust type kept with its arguments, because a standard container or tuple
+/// says nothing without them (`type:Option<Store>`).
+pub const FULL_TYPE_PREFIX: &str = "type:";
+/// Chain steps that are no member access: an item of a loop, an indexed element, the value inside
+/// `Some` or `Ok`, the parameter N of a closure passed to the call before it, the tuple part N.
+pub const STEP_ITEM: &str = "#item";
+pub const STEP_INDEX: &str = "#index";
+pub const STEP_INNER: &str = "#some";
+pub const STEP_CLOSURE_PARAMETER: &str = "#arg";
+pub const STEP_TUPLE_PART: &str = "#part";
 
 pub fn rust_module_path_ref_qualifier(module_path: &str, inline_path: &str) -> String {
     let mut qualifier = String::with_capacity(

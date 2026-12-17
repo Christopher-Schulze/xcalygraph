@@ -121,7 +121,46 @@
   value: [(call_expression function: (identifier) @binding.call)
           (try_expression (call_expression function: (identifier) @binding.call))]) @binding
 
+; `let x = recv.method()?;`: a member chain whose result types the variable.
+(let_declaration
+  pattern: (identifier) @binding.name
+  value: [(call_expression) (field_expression) (try_expression) (await_expression)
+          (reference_expression) (index_expression) (identifier) (self)] @binding.chain) @binding
+(for_expression pattern: (identifier) @binding.name value: (_) @binding.chain) @binding
+(for_expression pattern: (mut_pattern (identifier) @binding.name) value: (_) @binding.chain) @binding
+; Names inside tuple, slice, field and reference patterns and untyped closure parameters: typed by the value the
+; pattern takes apart.
+(tuple_pattern [
+  (identifier) @binding.name @binding.leaf @binding
+  (ref_pattern (identifier) @binding.name @binding.leaf @binding)
+  (mut_pattern (identifier) @binding.name @binding.leaf @binding)
+  (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
+])
+(slice_pattern [
+  (identifier) @binding.name @binding.leaf @binding
+  (ref_pattern (identifier) @binding.name @binding.leaf @binding)
+  (mut_pattern (identifier) @binding.name @binding.leaf @binding)
+  (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
+])
+(field_pattern pattern: [
+  (identifier) @binding.name @binding.leaf @binding
+  (ref_pattern (identifier) @binding.name @binding.leaf @binding)
+  (mut_pattern (identifier) @binding.name @binding.leaf @binding)
+  (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
+])
+(reference_pattern (identifier) @binding.name @binding.leaf @binding)
+; `|dir: Dir, mut cmd: Command| ..` inside macro arguments.
+(token_tree (identifier) @binding.name @binding.macro @binding . ":")
+(closure_parameters [
+  (identifier) @binding.name @binding.leaf @binding
+  (ref_pattern (identifier) @binding.name @binding.leaf @binding)
+  (mut_pattern (identifier) @binding.name @binding.leaf @binding)
+  (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
+])
+
 (field_declaration name: (field_identifier) @field.name type: (_) @field.type) @field
+; Fields of `struct Wrapper(Inner)`, named by position.
+(struct_item body: (ordered_field_declaration_list type: (_) @field.type @field))
 
 (call_expression
   function: (scoped_identifier path: (_) @_path name: (identifier) @_fn)

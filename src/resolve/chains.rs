@@ -2,6 +2,7 @@
 //! flows through declared return and field types; every such edge is inferred.
 
 use super::Ids;
+use super::rust_values::RustValue;
 use super::*;
 
 /// One step of a receiver expression.
@@ -18,10 +19,11 @@ pub(super) enum ChainFailure {
     External,
 }
 
+/// Value reached by the steps so far. Rust values keep their written type with its arguments.
 #[derive(Clone)]
-pub(super) struct ChainState {
-    types: Ids,
-    layers: usize,
+pub(super) enum ChainState {
+    Types(Ids),
+    Rust(RustValue),
 }
 
 fn linked_qualifier(qualifier: &str) -> Option<(u32, usize, &str)> {
@@ -191,13 +193,6 @@ impl Index<'_> {
         }
     }
 
-    fn member_result_symbol(&self, types: &[u32], name: &str) -> Option<u32> {
-        types.iter().find_map(|&symbol| {
-            let member = *self.members(symbol, name).first()?;
-            self.returns.contains_key(&member).then_some(member)
-        })
-    }
-
     /// The declared result type of a member named `name` of one of `types`, in its own file.
     pub(super) fn member_result(&self, types: &[u32], name: &str) -> Option<Ids> {
         types.iter().find_map(|&type_symbol| {
@@ -210,8 +205,7 @@ impl Index<'_> {
         })
     }
 
-    /// Type of a receiver expression containing a call, step by step. A Rust unwrap/expect
-    /// consumes a pending Option/Result layer; on a plain type it is an ordinary declared method.
+    /// Type of a receiver expression containing a call, step by step.
     pub(super) fn chain_type(
         &self,
         file: u32,
@@ -219,11 +213,13 @@ impl Index<'_> {
         reference: &Ref,
         steps: &[Step],
     ) -> Result<Ids, ChainFailure> {
-        let state = self.chain_state(file, imports, reference, steps)?;
-        if state.layers == 0 {
-            Ok(state.types)
-        } else {
-            Err(ChainFailure::External)
+        self.chain_types(self.chain_state(file, imports, reference, steps))
+    }
+
+    fn chain_types(&self, state: Result<ChainState, ChainFailure>) -> Result<Ids, ChainFailure> {
+        match state? {
+            ChainState::Types(types) => Ok(types),
+            ChainState::Rust(value) => self.rust_project_types(Ok(value)),
         }
     }
 
@@ -234,29 +230,12 @@ impl Index<'_> {
         reference: &Ref,
         steps: &[Step],
     ) -> Result<ChainState, ChainFailure> {
+        if self.file_type(file) == Some(FileType::Rust) {
+            return self
+                .rust_chain(file, imports, reference, steps)
+                .map(ChainState::Rust);
+        }
         let (first, rest) = steps.split_first().ok_or(ChainFailure::Unknown)?;
-        let rust = self.file_type(file) == Some(FileType::Rust);
-        let mut layers = if rust && first.call {
-            self.call_result_layers(file, imports, reference, first.name)
-                .ok_or(ChainFailure::Unknown)?
-        } else if rust {
-            self.binding(
-                file,
-                reference.scope,
-                first.name,
-                reference.line,
-                reference.byte,
-            )
-            .and_then(|binding| call_binding(&binding.type_name))
-            .map(|(callee, tries)| {
-                self.call_result_layers(file, imports, reference, callee)?
-                    .checked_sub(tries)
-            })
-            .unwrap_or(Some(0))
-            .ok_or(ChainFailure::Unknown)?
-        } else {
-            0
-        };
         let types = if first.call {
             let binding = Binding {
                 scope: reference.scope,
@@ -290,31 +269,15 @@ impl Index<'_> {
                 _ => return Err(ChainFailure::Unknown),
             }
         };
-        if rust {
-            layers = layers
-                .checked_sub(first.tries)
-                .ok_or(ChainFailure::Unknown)?;
-        }
         rest.iter()
-            .try_fold(ChainState { types, layers }, |state, step| {
-                self.advance_chain(state, *step, rust)
-            })
+            .try_fold(types, |types, step| self.advance_chain(&types, *step))
+            .map(ChainState::Types)
     }
 
-    fn advance_chain(
-        &self,
-        mut state: ChainState,
-        step: Step<'_>,
-        rust: bool,
-    ) -> Result<ChainState, ChainFailure> {
-        if rust && state.layers > 0 {
-            if !step.call || !matches!(step.name, "unwrap" | "expect") {
-                return Err(ChainFailure::External);
-            }
-            state.layers -= 1;
-        } else if let Some(field) = (!step.call)
+    fn advance_chain(&self, types: &Ids, step: Step<'_>) -> Result<Ids, ChainFailure> {
+        (!step.call)
             .then(|| {
-                state.types.iter().find_map(|&part| {
+                types.iter().find_map(|&part| {
                     let field_type = *self.field_types.get(&(part, step.name))?;
                     let owner = self.symbols[part as usize].file;
                     self.resolve_type(owner, None, None, field_type)
@@ -322,31 +285,8 @@ impl Index<'_> {
                 })
             })
             .flatten()
-        {
-            state.types = field;
-        } else if rust {
-            let member = self
-                .member_result_symbol(&state.types, step.name)
-                .ok_or(ChainFailure::Unknown)?;
-            let owner = self.symbols[member as usize].file;
-            let scope = Some(member - self.base[owner as usize]);
-            let result = self.returns.get(&member).ok_or(ChainFailure::Unknown)?;
-            state.layers = self.rust_result(owner, scope, result).1;
-            state.types = self
-                .member_result(&state.types, step.name)
-                .ok_or(ChainFailure::External)?;
-        } else {
-            state.types = self
-                .member_result(&state.types, step.name)
-                .ok_or(ChainFailure::Unknown)?;
-        }
-        if rust {
-            state.layers = state
-                .layers
-                .checked_sub(step.tries)
-                .ok_or(ChainFailure::Unknown)?;
-        }
-        Ok(state)
+            .or_else(|| self.member_result(types, step.name))
+            .ok_or(ChainFailure::Unknown)
     }
 
     /// Linked Rust receivers are evaluated once in lexical byte order. The anchor uses the
@@ -393,22 +333,24 @@ impl Index<'_> {
                         self.chain_state(file, imports, parent, &steps)?
                     }
                 };
-                let state = self.advance_chain(
+                let ChainState::Rust(receiver) = receiver else {
+                    return Err(ChainFailure::Unknown);
+                };
+                let value = self.rust_step(
                     receiver,
                     Step {
                         name: parent.name.as_str(),
                         call: true,
                         tries,
                     },
-                    true,
+                    (file, reference.scope),
                 )?;
                 if fields.is_empty() {
-                    return Ok(state);
+                    return Ok(ChainState::Rust(value));
                 }
-                tagged_steps(fields)
-                    .ok_or(ChainFailure::Unknown)?
-                    .into_iter()
-                    .try_fold(state, |state, step| self.advance_chain(state, step, true))
+                let steps = tagged_steps(fields).ok_or(ChainFailure::Unknown)?;
+                self.rust_steps(value, &steps, (file, reference.scope))
+                    .map(ChainState::Rust)
             })();
             states.insert(reference.byte, state);
         }
@@ -420,9 +362,9 @@ impl Index<'_> {
         state: &Result<ChainState, ChainFailure>,
         name: &str,
     ) -> Option<Outcome> {
-        match state {
-            Ok(state) if state.layers == 0 => self.chain_targets(&state.types, name),
-            Ok(_) | Err(ChainFailure::External) => Some(Outcome::External),
+        match self.chain_types(state.clone()) {
+            Ok(types) => self.chain_targets(&types, name),
+            Err(ChainFailure::External) => Some(Outcome::External),
             Err(ChainFailure::Unknown) => None,
         }
     }
@@ -439,6 +381,9 @@ impl Index<'_> {
 
 /// Callee and try operations retained in a call-result binding, without argument contents.
 pub(super) fn call_binding(type_name: &str) -> Option<(&str, usize)> {
+    if type_name.starts_with(facts::CHAIN_QUALIFIER_PREFIX) {
+        return None;
+    }
     let call = type_name.trim_end_matches('?');
     let tries = type_name.len() - call.len();
     Some((call.strip_suffix("()")?, tries))

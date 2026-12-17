@@ -1,0 +1,815 @@
+//! Types of Rust values behind standard containers: `Option<Store>`, `&[Store]`, the items of an
+//! iterator and the parameters of a closure. A value keeps its written type with the arguments
+//! until a step reaches a declared type of the project.
+
+use super::Ids;
+use super::chains::{ChainFailure, Step};
+use super::*;
+
+/// What the steps so far prove about a value.
+#[derive(Clone)]
+pub(super) enum RustValue {
+    /// Declared types of the project.
+    Project(Ids),
+    /// Type as written in `file`, read from `scope`; `Self` there is the type `this`.
+    Written {
+        text: String,
+        file: u32,
+        scope: Option<u32>,
+        this: Option<Ids>,
+    },
+    /// A standard value whose arguments no source states, such as the result of `map`.
+    Standard,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Container {
+    Wrapper,
+    Sequence,
+    Set,
+    Map,
+    Iterator,
+    Tuple,
+}
+
+/// Splits `text` at commas outside any bracket.
+fn arguments(text: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0i32;
+    let mut previous = ' ';
+    text.split(move |ch: char| {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' if previous == '-' => {}
+            '>' | ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        previous = ch;
+        ch == ',' && depth == 0
+    })
+    .map(str::trim)
+    .filter(|part| !part.is_empty() && !part.starts_with('\''))
+}
+
+/// The type behind references, lifetimes, `dyn`, `impl` and owning pointers.
+fn pointee(text: &str) -> &str {
+    let mut rest = text.trim();
+    loop {
+        let before = rest;
+        rest = rest.trim_start_matches(['&', '*', ' ']);
+        if rest.starts_with('\'') {
+            rest = rest.split_once(' ').map_or("", |(_, tail)| tail);
+        }
+        for prefix in ["mut ", "const ", "dyn ", "impl "] {
+            rest = rest.strip_prefix(prefix).unwrap_or(rest);
+        }
+        if let Some((head, inner)) = rest.split_once('<')
+            && matches!(
+                head.rsplit("::").next(),
+                Some("Box" | "Arc" | "Rc" | "Pin" | "Cow")
+            )
+            && let Some(inner) = inner.strip_suffix('>')
+            && let Some(first) = arguments(inner).next()
+        {
+            rest = first;
+        }
+        if rest == before {
+            return rest;
+        }
+    }
+}
+
+/// Container kind and arguments of a type that names one.
+fn container(text: &str) -> Option<(Container, Vec<&str>)> {
+    let text = pointee(text);
+    if let Some(inner) = text.strip_prefix('(') {
+        let parts: Vec<&str> = arguments(inner.strip_suffix(')')?).collect();
+        return (parts.len() > 1).then_some((Container::Tuple, parts));
+    }
+    if let Some(inner) = text.strip_prefix('[') {
+        let inner = inner.strip_suffix(']')?;
+        let element = match inner.rsplit_once(';') {
+            Some((element, length)) if !length.contains([')', ']', '>']) => element,
+            _ => inner,
+        };
+        return Some((Container::Sequence, vec![element.trim()]));
+    }
+    let (head, inner) = text.split_once('<')?;
+    // `Iterator<Item = T> + 'a` ends at its own bracket.
+    let close = {
+        let mut depth = 1i32;
+        let mut previous = ' ';
+        inner.char_indices().find_map(|(at, ch)| {
+            match ch {
+                '<' => depth += 1,
+                '>' if previous != '-' => depth -= 1,
+                _ => {}
+            }
+            previous = ch;
+            (depth == 0).then_some(at)
+        })?
+    };
+    let mut parts: Vec<&str> = arguments(&inner[..close]).collect();
+    let kind = match head.trim().rsplit("::").next()? {
+        "Option" | "Result" => Container::Wrapper,
+        "Vec" | "VecDeque" | "BinaryHeap" | "LinkedList" => Container::Sequence,
+        "SmallVec" => {
+            let (_, array) = container(parts.first()?)?;
+            return Some((Container::Sequence, array));
+        }
+        "HashSet" | "BTreeSet" | "FxHashSet" => Container::Set,
+        "HashMap" | "BTreeMap" | "FxHashMap" => Container::Map,
+        "Iterator" | "IntoIterator" | "DoubleEndedIterator" | "ExactSizeIterator" => {
+            for part in &mut parts {
+                *part = part.strip_prefix("Item")?.trim().strip_prefix('=')?.trim();
+            }
+            Container::Iterator
+        }
+        _ => return None,
+    };
+    (!parts.is_empty()).then_some((kind, parts))
+}
+
+/// Type that a call of `method` on the container gives, `None` when its arguments are lost.
+fn method_result(kind: Container, parts: &[&str], method: &str) -> Option<String> {
+    let first = *parts.first()?;
+    let option = |inner: &str| Some(format!("Option<{inner}>"));
+    let iterator = |item: &str| Some(format!("Iterator<Item = {item}>"));
+    match kind {
+        Container::Wrapper => match method {
+            "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
+            | "unwrap_unchecked" | "get_or_insert" | "get_or_insert_with" | "insert"
+            | "flatten" => Some(first.to_owned()),
+            "ok" | "replace" => option(first),
+            "ok_or" | "ok_or_else" => Some(format!("Result<{first}>")),
+            "err" => option(parts.get(1)?),
+            "unwrap_err" | "expect_err" => Some((*parts.get(1)?).to_owned()),
+            "iter" | "iter_mut" | "into_iter" => iterator(first),
+            // An error conversion keeps the value and loses the error.
+            "context" | "with_context" | "map_err" | "or_else" => Some(format!("Result<{first}>")),
+            "as_deref" | "as_deref_mut" | "as_mut" | "as_ref" | "clone" | "cloned" | "copied"
+            | "filter" | "inspect" | "inspect_err" | "or" | "take" | "take_if" | "xor" => {
+                Some(format!("Result<{}>", parts.join(", ")))
+            }
+            _ => None,
+        },
+        Container::Sequence | Container::Set => match method {
+            "iter"
+            | "iter_mut"
+            | "into_iter"
+            | "drain"
+            | "extract_if"
+            | "par_iter"
+            | "par_iter_mut"
+            | "into_par_iter"
+            | "union"
+            | "intersection"
+            | "difference"
+            | "symmetric_difference"
+            | "range" => iterator(first),
+            "get" | "first" | "last" | "pop" | "pop_first" | "pop_last" | "take" | "get_mut"
+            | "first_mut" | "last_mut" | "pop_front" | "pop_back" | "front" | "back"
+            | "front_mut" | "back_mut" | "peek" => option(first),
+            "remove" | "swap_remove" if kind == Container::Sequence => Some(first.to_owned()),
+            "split_first" | "split_last" => option(&format!("({first}, [{first}])")),
+            "chunks" | "chunks_exact" | "windows" | "split" => iterator(&format!("[{first}]")),
+            "split_at" => Some(format!("([{first}], [{first}])")),
+            "clone" | "as_slice" | "as_mut_slice" | "as_ref" | "as_mut" | "to_vec" | "to_owned"
+            | "into_boxed_slice" | "into_vec" | "split_off" => Some(format!("[{first}]")),
+            _ => None,
+        },
+        Container::Map => {
+            let value = *parts.get(1)?;
+            match method {
+                "get" | "get_mut" | "remove" | "insert" => option(value),
+                "values" | "values_mut" | "into_values" => iterator(value),
+                "keys" | "into_keys" => iterator(first),
+                "iter" | "iter_mut" | "into_iter" | "drain" | "range" | "par_iter" => {
+                    iterator(&format!("({first}, {value})"))
+                }
+                "get_key_value" | "first_key_value" | "last_key_value" | "pop_first"
+                | "pop_last" | "remove_entry" => option(&format!("({first}, {value})")),
+                "clone" | "as_ref" | "as_mut" | "to_owned" => {
+                    Some(format!("HashMap<{first}, {value}>"))
+                }
+                _ => None,
+            }
+        }
+        Container::Iterator => match method {
+            "next" | "next_back" | "last" | "nth" | "max" | "min" | "max_by" | "min_by"
+            | "max_by_key" | "min_by_key" | "find" | "rfind" | "reduce" | "peek" | "next_if" => {
+                option(first)
+            }
+            "filter" | "skip" | "take" | "rev" | "chain" | "peekable" | "cloned" | "copied"
+            | "by_ref" | "skip_while" | "take_while" | "step_by" | "fuse" | "inspect"
+            | "into_iter" | "iter" => iterator(first),
+            "enumerate" => iterator(&format!("(usize, {first})")),
+            "flatten" => iterator(&item(first)?),
+            _ => None,
+        },
+        Container::Tuple => match method {
+            "clone" | "to_owned" => Some(format!("({})", parts.join(", "))),
+            _ => None,
+        },
+    }
+}
+
+/// Item type of a loop over `text`.
+fn item(text: &str) -> Option<String> {
+    let (kind, parts) = container(text)?;
+    match kind {
+        Container::Map => Some(format!("({}, {})", parts.first()?, parts.get(1)?)),
+        Container::Tuple => None,
+        _ => Some((*parts.first()?).to_owned()),
+    }
+}
+
+/// Type of parameter `index` of the closure given to `method`.
+fn closure_parameter(
+    kind: Container,
+    parts: &[&str],
+    method: &str,
+    index: usize,
+) -> Option<String> {
+    let first = *parts.first()?;
+    let part = match (kind, index) {
+        (Container::Wrapper, 0) => match method {
+            "map" | "and_then" | "filter" | "inspect" | "is_some_and" | "is_ok_and"
+            | "is_none_or" | "map_or" | "map_or_else" | "take_if" => first,
+            "map_err" | "or_else" | "unwrap_or_else" | "inspect_err" | "is_err_and" => {
+                parts.get(1)?
+            }
+            _ => return None,
+        },
+        (Container::Map, 0 | 1) if method == "retain" => parts.get(index)?,
+        (Container::Sequence | Container::Set, 0)
+            if matches!(
+                method,
+                "sort_by_key"
+                    | "sort_unstable_by_key"
+                    | "sort_by_cached_key"
+                    | "retain"
+                    | "retain_mut"
+                    | "dedup_by_key"
+                    | "partition_point"
+                    | "binary_search_by"
+                    | "binary_search_by_key"
+                    | "is_sorted_by_key"
+                    | "select_nth_unstable_by_key"
+                    | "par_sort_by_key"
+                    | "par_sort_unstable_by_key"
+            ) =>
+        {
+            first
+        }
+        (Container::Sequence, 0 | 1)
+            if matches!(
+                method,
+                "sort_by"
+                    | "sort_unstable_by"
+                    | "dedup_by"
+                    | "is_sorted_by"
+                    | "select_nth_unstable_by"
+                    | "chunk_by"
+                    | "par_sort_by"
+                    | "par_sort_unstable_by"
+            ) =>
+        {
+            first
+        }
+        (Container::Iterator, 0)
+            if matches!(
+                method,
+                "filter"
+                    | "map"
+                    | "for_each"
+                    | "any"
+                    | "all"
+                    | "find"
+                    | "rfind"
+                    | "position"
+                    | "rposition"
+                    | "filter_map"
+                    | "flat_map"
+                    | "inspect"
+                    | "skip_while"
+                    | "take_while"
+                    | "map_while"
+                    | "partition"
+                    | "find_map"
+                    | "max_by_key"
+                    | "min_by_key"
+                    | "try_for_each"
+                    | "next_if"
+            ) =>
+        {
+            first
+        }
+        (Container::Iterator, 0 | 1) if matches!(method, "max_by" | "min_by" | "reduce") => first,
+        (Container::Iterator, 1) if matches!(method, "fold" | "try_fold" | "scan") => first,
+        _ => return None,
+    };
+    Some(part.to_owned())
+}
+
+/// Conversions that keep the type when the type declares no method of that name.
+fn keeps_type(method: &str) -> bool {
+    matches!(
+        method,
+        "as_deref"
+            | "as_mut"
+            | "as_ref"
+            | "borrow"
+            | "borrow_mut"
+            | "by_ref"
+            | "clone"
+            | "deref"
+            | "to_owned"
+    )
+}
+
+impl Index<'_> {
+    /// The written type as a project type or a standard container with its arguments.
+    fn rust_value(
+        &self,
+        text: &str,
+        file: u32,
+        scope: Option<u32>,
+        this: Option<&Ids>,
+    ) -> Result<RustValue, ChainFailure> {
+        let text = text.strip_prefix(facts::FULL_TYPE_PREFIX).unwrap_or(text);
+        let bare = pointee(text);
+        if let Some(this) = this
+            && bare == "Self"
+        {
+            return Ok(RustValue::Project(this.clone()));
+        }
+        let named = if bare.starts_with(['(', '[']) {
+            None
+        } else {
+            let name = crate::extract::engine::type_name(text);
+            if let Some(types) = self.rust_owner_bound(file, scope, &name) {
+                return if types.is_empty() {
+                    Err(ChainFailure::External)
+                } else {
+                    Ok(RustValue::Project(types))
+                };
+            }
+            self.resolve_type(file, None, scope, &name)
+        };
+        // A path through a module of the project (`crate::custom::Vec<T>`, a local `mod std`)
+        // names the project's type, never the standard one.
+        if let Some((root, _)) = bare.split('<').next().unwrap_or(bare).split_once("::") {
+            let root = root.trim();
+            let project_root = matches!(root, "crate" | "self" | "super")
+                || self.facts(file).is_some_and(|facts| {
+                    facts
+                        .symbols
+                        .iter()
+                        .any(|symbol| symbol.kind() == SymKind::Mod && *symbol.name == *root)
+                })
+                || matches!(self.rust_path(file, &[root]), Some(Target::Module(_)));
+            if project_root {
+                return match named {
+                    Some((types, Confidence::Exact)) => Ok(RustValue::Project(types)),
+                    _ => Err(ChainFailure::External),
+                };
+            }
+        }
+        if let Some((kind, _)) = container(text) {
+            let standard = match &named {
+                None => true,
+                // A fallback by name alone cannot shadow the standard type.
+                Some((_, Confidence::Inferred)) => true,
+                Some((types, _)) => {
+                    kind == Container::Wrapper
+                        && types.iter().all(|&symbol| self.rust_result_alias(symbol))
+                }
+            };
+            if standard {
+                return Ok(RustValue::Written {
+                    text: text.to_owned(),
+                    file,
+                    scope,
+                    this: this.cloned(),
+                });
+            }
+        }
+        named
+            .map(|(types, _)| RustValue::Project(types))
+            .ok_or(ChainFailure::External)
+    }
+
+    /// `type Result<T> = std::result::Result<T, Error>` stays a standard result.
+    fn rust_result_alias(&self, symbol: u32) -> bool {
+        let record = &self.symbols[symbol as usize];
+        record.kind == SymKind::Alias
+            && record
+                .signature
+                .split_once('=')
+                .is_some_and(|(left, right)| {
+                    let parameter = left
+                        .split_once('<')
+                        .and_then(|(_, inner)| inner.split([',', '>', '=', ':']).next())
+                        .map(str::trim);
+                    container(right.trim().trim_end_matches(';')).is_some_and(|(kind, parts)| {
+                        kind == Container::Wrapper && parts.first().copied() == parameter
+                    })
+                })
+    }
+
+    /// Trait bounds of a generic parameter declared by the item at `scope` or around it.
+    fn rust_owner_bound(&self, file: u32, scope: Option<u32>, name: &str) -> Option<Ids> {
+        let imports = self.file_imports.get(file as usize)?;
+        let mut current = scope;
+        while let Some(scope) = current {
+            if let Some(types) = self.rust_generic_bound_types(file, imports, Some(scope), name) {
+                return Some(types);
+            }
+            current = self.facts(file)?.symbols.get(scope as usize)?.parent;
+        }
+        None
+    }
+
+    /// Declared result of `symbol` with `Self` read as `this`.
+    fn rust_declared_result(
+        &self,
+        symbol: u32,
+        this: Option<&Ids>,
+    ) -> Result<RustValue, ChainFailure> {
+        let result = *self.returns.get(&symbol).ok_or(ChainFailure::Unknown)?;
+        let file = self.symbols[symbol as usize].file;
+        let scope = Some(symbol - self.base[file as usize]);
+        self.rust_value(result, file, scope, this)
+    }
+
+    /// Follows the steps behind the first one; a closure parameter reads the call before it.
+    /// `site` is the file and scope of the expression.
+    pub(super) fn rust_steps(
+        &self,
+        mut value: RustValue,
+        steps: &[Step<'_>],
+        site: (u32, Option<u32>),
+    ) -> Result<RustValue, ChainFailure> {
+        let mut rest = steps;
+        while let Some((step, tail)) = rest.split_first() {
+            if let Some(next) = tail.first()
+                && let Some(index) = next.name.strip_prefix(facts::STEP_CLOSURE_PARAMETER)
+            {
+                let index = index.parse().map_err(|_| ChainFailure::Unknown)?;
+                value = self.rust_part(&value, |kind, parts| {
+                    closure_parameter(kind, parts, step.name, index)
+                })?;
+                rest = &tail[1..];
+                continue;
+            }
+            value = self.rust_step(value, *step, site)?;
+            rest = tail;
+        }
+        Ok(value)
+    }
+
+    /// Reads one part of a container value.
+    fn rust_part(
+        &self,
+        value: &RustValue,
+        part: impl Fn(Container, &[&str]) -> Option<String>,
+    ) -> Result<RustValue, ChainFailure> {
+        let RustValue::Written {
+            text,
+            file,
+            scope,
+            this,
+        } = value
+        else {
+            return Err(ChainFailure::Unknown);
+        };
+        let (kind, parts) = container(text).ok_or(ChainFailure::Unknown)?;
+        let text = part(kind, &parts).ok_or(ChainFailure::Unknown)?;
+        if text == "_" {
+            return Err(ChainFailure::Unknown);
+        }
+        self.rust_value(&text, *file, *scope, this.as_ref())
+    }
+
+    pub(super) fn rust_step(
+        &self,
+        value: RustValue,
+        step: Step<'_>,
+        site: (u32, Option<u32>),
+    ) -> Result<RustValue, ChainFailure> {
+        let mut value = if let Some(position) = step.name.strip_prefix(facts::STEP_TUPLE_PART) {
+            self.rust_tuple_part(&value, position)?
+        } else if !step.call && step.name.bytes().all(|byte| byte.is_ascii_digit()) {
+            match &value {
+                RustValue::Project(types) => self.rust_field(types, step.name, site)?,
+                _ => self.rust_tuple_part(&value, step.name)?,
+            }
+        } else if step.name == facts::STEP_ITEM {
+            self.rust_part(&value, |kind, parts| match kind {
+                Container::Map => Some(format!("({}, {})", parts.first()?, parts.get(1)?)),
+                Container::Tuple => None,
+                _ => parts.first().map(|part| (*part).to_owned()),
+            })?
+        } else if step.name == facts::STEP_INDEX {
+            self.rust_part(&value, |kind, parts| match kind {
+                Container::Map => parts.get(1).map(|part| (*part).to_owned()),
+                Container::Sequence => parts.first().map(|part| (*part).to_owned()),
+                _ => None,
+            })?
+        } else if step.name == facts::STEP_INNER {
+            self.rust_part(&value, |kind, parts| {
+                (kind == Container::Wrapper)
+                    .then(|| parts.first().map(|part| (*part).to_owned()))
+                    .flatten()
+            })?
+        } else {
+            match &value {
+                RustValue::Project(types) if step.call => self.rust_method(types, step.name)?,
+                RustValue::Project(types) => self.rust_field(types, step.name, site)?,
+                RustValue::Standard => return Err(ChainFailure::Unknown),
+                RustValue::Written { .. } if !step.call => return Err(ChainFailure::External),
+                RustValue::Written {
+                    text,
+                    file,
+                    scope,
+                    this,
+                } => {
+                    let (kind, parts) = container(text).ok_or(ChainFailure::Unknown)?;
+                    match method_result(kind, &parts, step.name) {
+                        Some(text) => self.rust_value(&text, *file, *scope, this.as_ref())?,
+                        None => RustValue::Standard,
+                    }
+                }
+            }
+        };
+        for _ in 0..step.tries {
+            value = self.rust_part(&value, |kind, parts| {
+                (kind == Container::Wrapper)
+                    .then(|| parts.first().map(|part| (*part).to_owned()))
+                    .flatten()
+            })?;
+        }
+        Ok(value)
+    }
+
+    fn rust_tuple_part(
+        &self,
+        value: &RustValue,
+        position: &str,
+    ) -> Result<RustValue, ChainFailure> {
+        let position: usize = position.parse().map_err(|_| ChainFailure::Unknown)?;
+        self.rust_part(value, |kind, parts| {
+            (kind == Container::Tuple)
+                .then(|| parts.get(position).map(|part| (*part).to_owned()))
+                .flatten()
+        })
+    }
+
+    fn rust_field(
+        &self,
+        types: &Ids,
+        name: &str,
+        (site, site_scope): (u32, Option<u32>),
+    ) -> Result<RustValue, ChainFailure> {
+        let (owner, declared) = types
+            .iter()
+            .find_map(|&owner| Some((owner, *self.field_types.get(&(owner, name))?)))
+            .ok_or(ChainFailure::Unknown)?;
+        let file = self.symbols[owner as usize].file;
+        let scope = Some(owner - self.base[file as usize]);
+        let value = self.rust_value(declared, file, scope, Some(types));
+        // `impl<M: Matcher> Core<M>` bounds the parameter that the type leaves open.
+        if matches!(value, Err(ChainFailure::External))
+            && let Some(bound) = self.rust_owner_bound(site, site_scope, pointee(declared))
+            && !bound.is_empty()
+            && self
+                .owner_type(site, site_scope)
+                .is_some_and(|owners| owners.contains(&owner))
+        {
+            return Ok(RustValue::Project(bound));
+        }
+        value
+    }
+
+    fn rust_method(&self, types: &Ids, name: &str) -> Result<RustValue, ChainFailure> {
+        let member = types
+            .iter()
+            .find_map(|&owner| self.members(owner, name).first().copied());
+        match member {
+            Some(member) => self.rust_declared_result(member, Some(types)),
+            None if keeps_type(name) => Ok(RustValue::Project(types.clone())),
+            None => Err(ChainFailure::Unknown),
+        }
+    }
+
+    /// Value of the first step of a chain: a variable, a constant, a call or `self`.
+    pub(super) fn rust_head(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        first: Step<'_>,
+    ) -> Result<RustValue, ChainFailure> {
+        let scope = reference.scope;
+        let value = if first.call {
+            self.rust_call(
+                file,
+                imports,
+                scope,
+                (reference.line, reference.byte),
+                first.name,
+            )?
+        } else if let Some(binding) =
+            self.binding(file, scope, first.name, reference.line, reference.byte)
+        {
+            self.rust_binding(file, imports, scope, binding)?
+        } else if matches!(first.name, "self" | "Self") {
+            RustValue::Project(self.owner_type(file, scope).ok_or(ChainFailure::Unknown)?)
+        } else {
+            match self.rust_constant(file, imports, first.name) {
+                Some(value) => value?,
+                None => self
+                    .resolve_type(file, Some(imports), scope, first.name)
+                    .map(|(types, _)| RustValue::Project(types))
+                    .ok_or(ChainFailure::Unknown)?,
+            }
+        };
+        // The marks behind the first step unwrap its value.
+        (0..first.tries).try_fold(value, |value, _| {
+            self.rust_part(&value, |kind, parts| {
+                (kind == Container::Wrapper)
+                    .then(|| parts.first().map(|part| (*part).to_owned()))
+                    .flatten()
+            })
+        })
+    }
+
+    /// Value of a variable from what its declaration records.
+    pub(super) fn rust_binding(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+    ) -> Result<RustValue, ChainFailure> {
+        let _guard = DepthGuard::enter().ok_or(ChainFailure::Unknown)?;
+        let recorded = binding.type_name.as_str();
+        if let Some(text) = recorded.strip_prefix(facts::FULL_TYPE_PREFIX) {
+            let this = self.owner_type(file, scope);
+            return self.rust_value(text, file, scope, this.as_ref());
+        }
+        if let Some(element) = recorded.strip_prefix("elements:") {
+            let element = element
+                .strip_prefix(facts::FULL_TYPE_PREFIX)
+                .unwrap_or(element);
+            return Ok(RustValue::Written {
+                text: format!("[{element}]"),
+                file,
+                scope,
+                this: self.owner_type(file, scope),
+            });
+        }
+        let reference = receiver_call("", scope, binding.line, binding.value_byte);
+        if let Some(collection) = recorded.strip_prefix("range:") {
+            let head = Step {
+                name: collection,
+                call: false,
+                tries: 0,
+            };
+            let item = Step {
+                name: facts::STEP_ITEM,
+                ..head
+            };
+            return self.rust_step(
+                self.rust_head(file, imports, &reference, head)?,
+                item,
+                (file, scope),
+            );
+        }
+        if recorded.starts_with(facts::CHAIN_QUALIFIER_PREFIX) {
+            let steps = chains::receiver_steps(recorded).ok_or(ChainFailure::Unknown)?;
+            return self.rust_chain(file, imports, &reference, &steps);
+        }
+        if let Some((callee, tries)) = chains::call_binding(recorded) {
+            let call = Step {
+                name: callee,
+                call: true,
+                tries,
+            };
+            return self.rust_head(file, imports, &reference, call);
+        }
+        if recorded.is_empty() {
+            return Err(ChainFailure::External);
+        }
+        match self.binding_type(file, imports, scope, binding) {
+            Some((types, _)) => Ok(RustValue::Project(types)),
+            None if recorded.starts_with(facts::PATTERN_BINDING) => Err(ChainFailure::Unknown),
+            None => Err(ChainFailure::External),
+        }
+    }
+
+    pub(super) fn rust_chain(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        steps: &[Step<'_>],
+    ) -> Result<RustValue, ChainFailure> {
+        let (first, rest) = steps.split_first().ok_or(ChainFailure::Unknown)?;
+        let head = self.rust_head(file, imports, reference, *first)?;
+        self.rust_steps(head, rest, (file, reference.scope))
+    }
+
+    /// Result of `callee()`: the declared result, the type of a constructor call.
+    fn rust_call(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        (line, byte): (u32, u32),
+        callee: &str,
+    ) -> Result<RustValue, ChainFailure> {
+        let _guard = DepthGuard::enter().ok_or(ChainFailure::Unknown)?;
+        let call = receiver_call(callee, scope, line, byte);
+        if let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &call)
+            && let Some(&(target, _)) = targets.first()
+        {
+            if self.symbols[target as usize].kind.is_type() {
+                return Ok(RustValue::Project(smallvec::smallvec![target]));
+            }
+            if let Some(result) = self.returns.get(&target) {
+                // Several candidates answer only when they agree.
+                if targets
+                    .iter()
+                    .any(|(other, _)| self.returns.get(other) != Some(result))
+                {
+                    return Err(ChainFailure::Unknown);
+                }
+                let this = self.rust_owner_of(target);
+                return self.rust_declared_result(target, this.as_ref());
+            }
+        }
+        let binding = Binding {
+            scope,
+            name: String::new().into(),
+            type_name: format!("{callee}()").into(),
+            line,
+            visibility: None,
+            value_byte: byte,
+            declared: false,
+        };
+        match self.binding_type(file, imports, scope, &binding) {
+            Some((types, _)) => Ok(RustValue::Project(types)),
+            None if self.call_result_is_external(file, imports, scope, line, byte, callee) => {
+                Err(ChainFailure::External)
+            }
+            None => Err(ChainFailure::Unknown),
+        }
+    }
+
+    /// Type whose `impl` holds the function.
+    fn rust_owner_of(&self, symbol: u32) -> Option<Ids> {
+        let file = self.symbols[symbol as usize].file;
+        self.owner_type(file, Some(symbol - self.base[file as usize]))
+    }
+
+    /// Declared type of a `const` or `static` of this module or an import.
+    fn rust_constant(
+        &self,
+        file: u32,
+        imports: &Imports,
+        name: &str,
+    ) -> Option<Result<RustValue, ChainFailure>> {
+        let symbol = match imports.names.get(name) {
+            Some(Target::Symbols(symbols)) => symbols.first().copied(),
+            _ => self
+                .module_symbol(self.module_of(file), name, None)
+                .first()
+                .copied(),
+        }?;
+        let record = &self.symbols[symbol as usize];
+        let local = symbol - self.base[record.file as usize];
+        let signature = &self
+            .facts(record.file)?
+            .symbols
+            .get(local as usize)?
+            .signature;
+        if !matches!(record.kind, SymKind::Const | SymKind::Var) {
+            return None;
+        }
+        let (_, declared) = signature.split_once(':')?;
+        let declared = declared.split('=').next()?.trim().trim_end_matches(';');
+        Some(self.rust_value(declared, record.file, None, None))
+    }
+
+    /// Project types of a finished value; a standard container has no project member.
+    pub(super) fn rust_project_types(
+        &self,
+        value: Result<RustValue, ChainFailure>,
+    ) -> Result<Ids, ChainFailure> {
+        match value? {
+            RustValue::Project(types) => Ok(types),
+            RustValue::Written { .. } | RustValue::Standard => Err(ChainFailure::External),
+        }
+    }
+}

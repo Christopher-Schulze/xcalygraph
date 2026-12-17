@@ -2,12 +2,13 @@
 
 use super::Pack;
 use crate::domain::facts::{
-    FLAG_ENTRY, FLAG_RUST_CFG_NOT_UNIX, FLAG_RUST_CFG_UNIX, FLAG_TEST, Import, PATTERN_BINDING,
-    SymKind, normalize_space,
+    CHAIN_QUALIFIER_PREFIX, FLAG_ENTRY, FLAG_RUST_CFG_NOT_UNIX, FLAG_RUST_CFG_UNIX, FLAG_TEST,
+    Import, PATTERN_BINDING, QUALIFIER_TEXT_BUDGET, STEP_CLOSURE_PARAMETER, STEP_INDEX, STEP_INNER,
+    STEP_ITEM, STEP_TUPLE_PART, SymKind, VALUE_CHAIN_STEPS, normalize_space,
 };
 use crate::domain::filetype::FileType;
 use crate::domain::name::Name;
-use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
+use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion, is_chain_step};
 use tree_sitter::Node;
 
 pub static PACK: Pack = Pack {
@@ -322,6 +323,359 @@ pub fn variant_pattern_binding(source: &[u8], binding: Node, variant: Node) -> O
         }
     }
     Some(coded)
+}
+
+/// Recorded chain of the value a `let` or `for` gives its plain variable.
+pub fn value_binding(statement: Node, value: Node, source: &[u8]) -> Option<String> {
+    let chain = crate::extract::engine::rust_value_chain(value, source)?;
+    if statement.kind() == "for_expression" {
+        return Some(format!("{chain},{STEP_ITEM}"));
+    }
+    // A call alone is recorded as a call result, a path names an item and no variable.
+    let first = chain.strip_prefix(CHAIN_QUALIFIER_PREFIX)?;
+    (first.contains(',') || !first.contains(['(', ':'])).then_some(chain)
+}
+
+/// Binding of a name inside a tuple, slice, field or reference pattern or of an untyped closure parameter.
+/// A closure parameter of unknown type still hides outer variables of its name.
+pub fn pattern_binding(name: Node, source: &[u8]) -> Option<String> {
+    match pattern_source(name, source) {
+        PatternSource::Chain(chain) => Some(chain),
+        PatternSource::ClosureParameter => Some(PATTERN_BINDING.to_owned()),
+        PatternSource::Unknown => None,
+    }
+}
+
+/// Binding of `x` in `Some(x)` or `Ok(x)` when the value of the pattern is a recorded chain.
+pub fn wrapped_pattern_binding(name: Node, source: &[u8]) -> Option<String> {
+    match pattern_source(name, source) {
+        PatternSource::Chain(chain) if chain.ends_with(STEP_INNER) => Some(chain),
+        _ => None,
+    }
+}
+
+enum PatternSource {
+    Chain(String),
+    ClosureParameter,
+    Unknown,
+}
+
+/// Walks from a pattern name to the value its pattern takes apart, collecting the steps between.
+fn pattern_source(name: Node, source: &[u8]) -> PatternSource {
+    let mut steps: Vec<String> = Vec::new();
+    let mut known = true;
+    let mut node = name;
+    while let Some(parent) = node.parent() {
+        let value = match parent.kind() {
+            "ref_pattern" | "mut_pattern" | "reference_pattern" | "match_pattern" => None,
+            "tuple_pattern" => {
+                match pattern_position(parent, node, None) {
+                    Some(position) => steps.push(format!("{STEP_TUPLE_PART}{position}")),
+                    None => known = false,
+                }
+                None
+            }
+            "slice_pattern" => {
+                steps.push(STEP_ITEM.to_owned());
+                None
+            }
+            "tuple_struct_pattern" => {
+                let variant = parent.child_by_field_name("type");
+                let wrapped = variant.is_some_and(|variant| {
+                    matches!(variant.utf8_text(source), Ok("Some" | "Ok"))
+                        && pattern_position(parent, node, Some(variant)) == Some(0)
+                });
+                if wrapped {
+                    steps.push(STEP_INNER.to_owned());
+                } else {
+                    known = false;
+                }
+                None
+            }
+            "let_condition" | "let_declaration" => {
+                if parent
+                    .child_by_field_name("pattern")
+                    .is_none_or(|pattern| pattern.id() != node.id())
+                    || parent.child_by_field_name("type").is_some()
+                {
+                    return PatternSource::Unknown;
+                }
+                parent.child_by_field_name("value")
+            }
+            "match_arm" => parent
+                .parent()
+                .and_then(|block| block.parent())
+                .and_then(|matched| matched.child_by_field_name("value")),
+            "for_expression" => {
+                steps.push(STEP_ITEM.to_owned());
+                parent.child_by_field_name("value")
+            }
+            "closure_parameters" => {
+                return closure_parameter_chain(parent, node, source)
+                    .filter(|_| known)
+                    .and_then(|chain| join_steps(chain, &steps))
+                    .map_or(PatternSource::ClosureParameter, PatternSource::Chain);
+            }
+            "or_pattern" => {
+                known = false;
+                None
+            }
+            _ => {
+                known = false;
+                if !parent.kind().ends_with("_pattern") {
+                    return PatternSource::Unknown;
+                }
+                None
+            }
+        };
+        if let Some(value) = value {
+            return known
+                .then(|| crate::extract::engine::rust_value_chain(value, source))
+                .flatten()
+                .and_then(|chain| join_steps(chain, &steps))
+                .map_or(PatternSource::Unknown, PatternSource::Chain);
+        }
+        node = parent;
+    }
+    PatternSource::Unknown
+}
+
+/// `chain` followed by the steps collected from the name outwards.
+fn join_steps(mut chain: String, steps: &[String]) -> Option<String> {
+    for step in steps.iter().rev() {
+        chain.push(',');
+        chain.push_str(step);
+    }
+    Some(chain)
+}
+
+/// Zero-based place of `element` among the parts of a pattern; unknown behind `..`.
+fn pattern_position(pattern: Node, element: Node, skipped: Option<Node>) -> Option<usize> {
+    let mut position = 0;
+    let mut cursor = pattern.walk();
+    for child in pattern.children(&mut cursor) {
+        if child.id() == element.id() {
+            return Some(position);
+        }
+        if matches!(child.kind(), "remaining_field_pattern" | "..") {
+            return None;
+        }
+        if child.is_extra()
+            || (!child.is_named() && child.kind() != "_")
+            || skipped.is_some_and(|skipped| skipped.id() == child.id())
+        {
+            continue;
+        }
+        position += 1;
+    }
+    None
+}
+
+/// `recv,method(),#argN` for parameter N of a closure passed to a method call.
+fn closure_parameter_chain(parameters: Node, element: Node, source: &[u8]) -> Option<String> {
+    let closure = parameters.parent()?;
+    let head = closure.utf8_text(source).ok()?;
+    if !(head.starts_with('|')
+        || head
+            .strip_prefix("move")
+            .is_some_and(|rest| rest.trim_start().starts_with('|')))
+    {
+        return None;
+    }
+    let arguments = closure.parent().filter(|node| node.kind() == "arguments")?;
+    let call = arguments
+        .parent()
+        .filter(|node| node.kind() == "call_expression")?;
+    if call.child_by_field_name("function").is_none_or(|function| {
+        !matches!(function.kind(), "field_expression" | "generic_function")
+            || function.kind() == "generic_function"
+                && function
+                    .child_by_field_name("function")
+                    .is_none_or(|inner| inner.kind() != "field_expression")
+    }) {
+        return None;
+    }
+    let position = pattern_position(parameters, element, None)?;
+    let chain = crate::extract::engine::rust_value_chain(call, source)?;
+    Some(format!("{chain},{STEP_CLOSURE_PARAMETER}{position}"))
+}
+
+/// Token before `node` inside a token tree.
+fn previous_token(node: Node<'_>) -> Option<Node<'_>> {
+    let mut previous = node.prev_sibling()?;
+    while previous.is_extra() {
+        previous = previous.prev_sibling()?;
+    }
+    Some(previous)
+}
+
+/// Receiver of `.name(..)` inside macro arguments, read back from the unparsed tokens: `a.b` for
+/// plain members, else the tagged chain.
+pub fn macro_receiver(name: Node, source: &[u8]) -> Option<String> {
+    let mut dot = previous_token(name).filter(|token| token.kind() == ".")?;
+    let mut steps = MacroSteps::default();
+    loop {
+        let mut token = previous_token(dot)?;
+        while token.kind() == "?" {
+            steps.tries += 1;
+            token = previous_token(token)?;
+        }
+        while token.kind() == "token_tree" && source.get(token.start_byte()) == Some(&b'[') {
+            let range = {
+                let mut cursor = token.walk();
+                token
+                    .children(&mut cursor)
+                    .any(|child| matches!(child.kind(), ".." | "..="))
+            };
+            steps.index(range)?;
+            token = previous_token(token)?;
+        }
+        let call = token.kind() == "token_tree" && source.get(token.start_byte()) == Some(&b'(');
+        if call {
+            token = previous_token(token)?;
+        }
+        if !matches!(token.kind(), "identifier" | "self" | "super" | "crate") {
+            return None;
+        }
+        let mut text = token.utf8_text(source).ok()?.to_owned();
+        let mut before = previous_token(token);
+        while let Some(separator) = before.filter(|token| token.kind() == "::") {
+            let parent = previous_token(separator)?;
+            if !matches!(parent.kind(), "identifier" | "self" | "super" | "crate") {
+                return None;
+            }
+            text = format!("{}::{text}", parent.utf8_text(source).ok()?);
+            before = previous_token(parent);
+        }
+        steps.member(text, call)?;
+        match before.map(|token| token.kind()) {
+            Some(".") => dot = before?,
+            Some("$") => return None,
+            _ => return steps.finish(),
+        }
+    }
+}
+
+/// Steps of a macro receiver, collected from the last one to the head.
+#[derive(Default)]
+pub struct MacroSteps {
+    steps: Vec<(String, bool, usize)>,
+    /// `?` marks read before the step they follow.
+    pub tries: usize,
+}
+
+impl MacroSteps {
+    fn push(&mut self, name: String, call: bool) -> Option<()> {
+        if self.steps.len() >= VALUE_CHAIN_STEPS {
+            return None;
+        }
+        self.steps
+            .push((name, call, std::mem::take(&mut self.tries)));
+        Some(())
+    }
+
+    /// `[..]` behind a value: an element, or the value again for a range.
+    pub fn index(&mut self, range: bool) -> Option<()> {
+        if range {
+            return Some(());
+        }
+        self.push(STEP_INDEX.to_owned(), false)
+    }
+
+    pub fn member(&mut self, name: String, call: bool) -> Option<()> {
+        // `.await` gives the value the future resolves to.
+        if name == "await" && !call {
+            return Some(());
+        }
+        self.push(name, call)
+    }
+
+    pub fn finish(self) -> Option<String> {
+        let mut steps = self.steps;
+        steps.reverse();
+        let head = &steps.first()?.0;
+        if head == STEP_INDEX || steps.iter().any(|(name, _, _)| !is_chain_step(name)) {
+            return None;
+        }
+        let plain = steps
+            .iter()
+            .all(|(name, call, tries)| !call && *tries == 0 && name != STEP_INDEX);
+        if plain {
+            let names: Vec<&str> = steps.iter().map(|(name, _, _)| name.as_str()).collect();
+            let text = names.join(".");
+            if text.len() <= QUALIFIER_TEXT_BUDGET {
+                return Some(text);
+            }
+        }
+        let mut tagged = String::from(CHAIN_QUALIFIER_PREFIX);
+        for (index, (name, call, tries)) in steps.iter().enumerate() {
+            if index > 0 {
+                tagged.push(',');
+            }
+            tagged.push_str(name);
+            if *call {
+                tagged.push_str("()");
+            }
+            tagged.extend(std::iter::repeat_n('?', *tries));
+        }
+        Some(tagged)
+    }
+}
+
+/// Longest closure parameter list read from macro tokens.
+pub const MACRO_PARAMETER_TOKENS: usize = 64;
+
+/// Written type of `name` when it is a closure parameter `|.., name: Type, ..|` inside macro
+/// arguments.
+pub fn macro_parameter_type(name: Node, source: &[u8]) -> Option<String> {
+    let mut before = previous_token(name)?;
+    if before.kind() == "mutable_specifier" || before.kind() == "mut" {
+        before = previous_token(before)?;
+    }
+    if !matches!(before.kind(), "|" | ",") {
+        return None;
+    }
+    let mut steps = 0;
+    while before.kind() != "|" {
+        steps += 1;
+        if steps > MACRO_PARAMETER_TOKENS || matches!(before.kind(), ";" | "=>") {
+            return None;
+        }
+        before = previous_token(before)?;
+    }
+    // Only a bar at the start of an expression opens parameters.
+    let opens = previous_token(before).is_none_or(|token| {
+        matches!(
+            token.kind(),
+            "(" | "[" | "{" | "," | "=" | "=>" | "move" | ";"
+        )
+    });
+    if !opens {
+        return None;
+    }
+    let colon = name.next_sibling()?;
+    let mut depth = 0i32;
+    let mut token = colon.next_sibling()?;
+    let start = token.start_byte();
+    let mut end = start;
+    for _ in 0..MACRO_PARAMETER_TOKENS {
+        match token.kind() {
+            "<" => depth += 1,
+            ">" => depth -= 1,
+            ">>" => depth -= 2,
+            "|" | "," if depth == 0 => {
+                return std::str::from_utf8(source.get(start..end)?)
+                    .ok()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned);
+            }
+            ";" | "=>" | "=" | "||" => return None,
+            _ => {}
+        }
+        end = token.end_byte();
+        token = token.next_sibling()?;
+    }
+    None
 }
 
 /// Scrutinee of the `match` whose arm directly holds `tuple`, if that chain is exact.

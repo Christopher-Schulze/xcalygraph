@@ -9,6 +9,7 @@ use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
 use crate::domain::hash::FastSet as HashSet;
 
+#[derive(Clone)]
 pub(super) struct PythonImport {
     index: u32,
     owner: Option<u32>,

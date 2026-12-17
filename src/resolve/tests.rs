@@ -1769,3 +1769,103 @@ fn a_standalone_owner_mention_is_evidence_for_its_member() -> Result<(), Box<dyn
     );
     Ok(())
 }
+
+#[test]
+fn rust_receivers_follow_values_aliases_and_own_library_paths() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-receiver-values")?;
+    fs::create_dir_all(root.path().join("src/imp"))?;
+    fs::create_dir_all(root.path().join("benches"))?;
+    fs::write(
+        root.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\nname = \"demo\"\nbench = false\n",
+    )?;
+    fs::write(
+        root.path().join("src/lib.rs"),
+        concat!(
+            "#[path = \"imp/shared.rs\"]\npub mod unix;\n",
+            "#[path = \"imp/shared.rs\"]\npub mod windows;\n",
+            "pub mod lowargs;\npub mod other;\n",
+            "pub struct Item;\nimpl Item { pub fn hit(&self) {} }\n",
+            "pub struct Builder { items: Vec<Item> }\n",
+            "impl Builder {\n",
+            "    pub fn new() -> Builder { Builder { items: Vec::new() } }\n",
+            "    pub fn first(&self) -> Option<&Item> { self.items.first() }\n",
+            "    pub fn deref_call(&self) { (*self).walk(); }\n",
+            "    pub fn walk(&self) {}\n}\n",
+            "pub type Alias = Builder;\npub use crate::lowargs::Separator;\n",
+            "pub fn by_alias() { Alias::new().walk(); }\n",
+            "pub fn by_let(b: &Builder) { let first = b.first(); first.unwrap().hit(); }\n",
+            "pub fn by_loop(b: &Builder) { for item in b.items.iter() { item.hit(); } }\n",
+            "pub fn by_closure(b: &Builder) { b.items.iter().for_each(|item| item.hit()); }\n",
+            "pub fn by_local_use() { use crate::lowargs::Separator as Sep; Sep::new(); }\n",
+            "pub fn by_other_use() { use crate::other::Separator as Sep; Sep::new(); }\n",
+            "pub fn by_second_name() { crate::windows::shared(); }\n",
+        ),
+    )?;
+    fs::write(
+        root.path().join("src/imp/shared.rs"),
+        "pub fn shared() {}\n",
+    )?;
+    let separator =
+        "pub struct Separator;\nimpl Separator {\n    pub fn new() -> Separator { Separator }\n}\n";
+    fs::write(root.path().join("src/lowargs.rs"), separator)?;
+    fs::write(root.path().join("src/other.rs"), separator)?;
+    fs::write(
+        root.path().join("benches/bench.rs"),
+        "use demo::{Builder, Separator};\nfn bench() { Builder::new(); Separator::new(); }\n",
+    )?;
+    let text = render(&graph_of(root.path())?);
+    for edge in [
+        "by_alias -calls-> demo::Builder::new",
+        "by_let -calls?-> demo::Item::hit",
+        "by_loop -calls?-> demo::Item::hit",
+        "by_closure -calls?-> demo::Item::hit",
+        "deref_call -calls-> demo::Builder::walk",
+        "by_local_use -calls-> lowargs::Separator::new",
+        "by_other_use -calls-> other::Separator::new",
+        "by_second_name -calls-> unix::shared",
+        "bench -calls-> demo::Builder::new",
+        "bench -calls-> lowargs::Separator::new",
+    ] {
+        assert!(text.contains(edge), "{edge}\n{text}");
+    }
+    for wrong in [
+        "by_local_use -calls-> other::Separator::new",
+        "by_other_use -calls-> lowargs::Separator::new",
+    ] {
+        assert!(!text.contains(wrong), "{wrong}\n{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_macro_closures_tuple_fields_and_method_bounds_type_receivers() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-macro-receivers")?;
+    fs::write(
+        root.path().join("lib.rs"),
+        concat!(
+            "pub struct Dir;\nimpl Dir { pub fn path(&self) {} }\n",
+            "pub struct Item;\nimpl Item { pub fn hit(&self) {} }\n",
+            "pub trait Matcher { fn find(&self); }\n",
+            "pub trait Printer { fn find(&self); }\n",
+            "pub struct Pair(pub Item);\n",
+            "impl Pair { pub fn first(&self) { self.0.hit(); } }\n",
+            "pub struct Host<M> { m: M }\n",
+            "impl<M: Matcher> Host<M> {\n",
+            "    pub fn by_bound(&self) { self.m.find(); }\n",
+            "    pub fn last(&self) {}\n}\n",
+            "macro_rules! suite { ($name:ident, $body:expr) => {}; }\n",
+            "suite!(case, |dir: Dir, item: Item| { dir.path(); item.hit(); });\n",
+        ),
+    )?;
+    let text = render(&graph_of(root.path())?);
+    for edge in [
+        "Pair::first -calls-> crate::Item::hit",
+        "Host::by_bound -calls?-> crate::Matcher::find",
+        "-calls-> crate::Dir::path",
+    ] {
+        assert!(text.contains(edge), "{edge}\n{text}");
+    }
+    assert!(!text.contains("crate::Printer::find"), "{text}");
+    Ok(())
+}

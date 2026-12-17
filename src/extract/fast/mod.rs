@@ -1816,6 +1816,10 @@ mod tests_rust {
         ),
         (
             "x.rs",
+            "pub struct Pair(pub Item, Option<Vec<Item>>);\n\npub fn patterns(b: &Builder, pairs: &[(u8, Item)], opt: Option<Item>) {\n    for (_, item) in pairs.iter() { item.hit(); }\n    for mut item in b.items()[1..].iter().skip(1) { item.hit(); }\n    for &(ref a, b) in pairs { a.x(); b.hit(); }\n    let (left, .., right) = b.three()?;\n    let [first, rest @ ..] = b.slice() else { return };\n    if let Some(item) = b.maybe() && let Ok((x, _)) = b.parts() { item.hit(); x.y(); }\n    while let Some(Some(ref mut node)) = b.stack[0].pop() { node.hit(); }\n    let Some(item) = &mut b.inner.opt else { return };\n    match b.next().await? { Some(item) | Ok(item) => item.hit(), Ok(item) if item.ok() => {}, Other(Some(y)) => y.hit(), z => z.hit() }\n    pairs.iter().map(|(index, item)| item.hit()).for_each(move |x| drop(x));\n    pairs.iter().fold::<u8, _>(0, |sum, &(_, ref item)| sum + item.hit());\n    opt.map_or_else(|| 0, |Wrapper { item, edge: renamed, .. }| renamed.hit());\n    call(|x, y: &Item| x.hit());\n    let none = None::<String>; let copy = opt; let zero = 0; let me = &b.inner.list[2]; let part = &b.inner.list[..2];\n    let deep = b.a().b().c().d().e().f().g().h().i().j().k().l().m().n().o().p().q();\n}\n\nsuite!(named, |dir: Dir, mut cmd: &mut Command, map: HashMap<Vec<u8>, (A, B)>| {\n    cmd.arg(\"x\"); dir.path().join(map.len()).hit(); self.0.hit(); a.b.c.hit(); x[0].hit(); x[1..2].y().hit();\n    vec![1].hit(); (a + b).hit(); crate::a::make(1)?.await?.hit(); 0..x.hit(); a || b: C; let f = |q: fn(u8) -> Item| q.hit();\n    match x { A | b: T => 1 } ; f(x, b: U | c); $m.hit(); $m.x.hit(); r#type.hit(); Self::make().hit(); self.hit(); x.f::<T>().hit();\n});\n",
+        ),
+        (
+            "x.rs",
             "struct F;\n\nimpl F {\n    // Section plain one.\n    // Section plain two.\n\n    #[inline(always)]\n    fn find_small(&self) {}\n}\n",
         ),
     ];
