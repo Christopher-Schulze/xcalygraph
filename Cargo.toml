@@ -130,6 +130,9 @@ codegen-units = 1
 debug = "line-tables-only"
 incremental = false
 
+[profile.dev.build-override]
+opt-level = 3
+
 [profile.dev.package."*"]
 debug = false
 

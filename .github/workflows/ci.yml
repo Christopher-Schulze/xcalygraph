@@ -1,11 +1,14 @@
-# Runs the product gate (format, feature subsets, clippy, tests, debug build) on every push to
-# main and every pull request; script regressions run in the release workflow (test.sh --all).
+# Runs the product gate (format, feature subsets, clippy, tests, debug build) on pushes to main and
+# pull requests that change more than documentation; script regressions run in the release workflow
+# (test.sh --all).
 name: ci
 
 on:
   push:
     branches: [main]
+    paths-ignore: &documentation ['docs/**', README.md, LICENSE, NOTICE]
   pull_request:
+    paths-ignore: *documentation
 
 permissions:
   contents: read
@@ -25,7 +28,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: gate-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: gate-${{ runner.os }}-
+          key: gate-dependencies-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml') }}
+          restore-keys: gate-dependencies-${{ runner.os }}-
       - name: Gate
         run: scripts/tests/test.sh

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the gate: safe cache pruning and Rust checks; --all adds ShellCheck and the script regressions.
 # Usage: scripts/tests/test.sh [--all]
-# Run --all when scripts/ changed and before a release.
+# Run --all before a release.
 set -euo pipefail
 
 mode=product
@@ -56,8 +56,11 @@ CARGO_BUILD_BUILD_DIR="${CARGO_TARGET_DIR}"
 export CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
 bash "${REPO_ROOT}/scripts/utils/verification-source.sh" \
   bash "${REPO_ROOT}/scripts/tests/test-execution.sh" "${work}" "${mode}"
-# Green: the verification build is done with and costs disk until the next gate. After a failure it
-# stays, so the fix does not rebuild everything.
-case "${CARGO_TARGET_DIR}" in
-  */.silphscope-verification/*) rm -rf -- "${CARGO_TARGET_DIR}" ;;
-esac
+# The verification build stays, so the next gate compiles only what changed; a green gate removes it
+# when less than 8 GiB of disk are free.
+free_kib="$(df -Pk "${CARGO_TARGET_DIR}" | awk 'NR == 2 { print $4 }')"
+if (( free_kib < 8 * 1024 * 1024 )); then
+  case "${CARGO_TARGET_DIR}" in
+    */.silphscope-verification/*) rm -rf -- "${CARGO_TARGET_DIR}" ;;
+  esac
+fi
