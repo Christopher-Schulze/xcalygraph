@@ -13,7 +13,7 @@ if ! (( $# >= 1 && $# <= 2 )) || ! [[ -x "$1" ]]; then
   exit 2
 fi
 readonly binary="$1" budget="${2:-600}"
-work="$(mktemp -d "${TMPDIR:-/tmp}/xcalygraph-chains.XXXXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/silphscope-chains.XXXXXXXX")"
 trap 'rm -rf -- "${work}"' EXIT
 
 python3 -I - "${REPO_ROOT}" "${binary}" "${budget}" "${work}" <<'PY'
@@ -23,7 +23,7 @@ import subprocess
 import sys
 
 repo, binary, budget, work = sys.argv[1:]
-environment = dict(os.environ, XCALYGRAPH_INDEX_DIR=work)
+environment = dict(os.environ, SILPHSCOPE_INDEX_DIR=work)
 shown = required = tokens = 0
 for row in open(os.path.join(repo, "scripts/benchmarks/questions/proof-chains.tsv"), encoding="utf-8"):
     corpus, question, links = row.rstrip("\n").split("\t")

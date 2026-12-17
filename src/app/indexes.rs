@@ -14,24 +14,9 @@ use crate::infra::file_access;
 use crate::infra::store::container::{Container, FORMAT_VERSION, Kind};
 use crate::infra::store::{self, SHARDS, Store};
 
-// Formats with an unchanged envelope and meta encoding for ownership checks.
-const CLEANUP_FORMATS: [u32; 15] = [
-    FORMAT_VERSION,
-    33,
-    32,
-    31,
-    24,
-    22,
-    21,
-    15,
-    14,
-    13,
-    12,
-    11,
-    10,
-    9,
-    8,
-];
+/// Formats whose envelope and meta encoding this binary reads for ownership checks; a later
+/// `FORMAT_VERSION` adds 35 here when both stay unchanged.
+const CLEANUP_FORMATS: [u32; 1] = [FORMAT_VERSION];
 
 struct Entry {
     dir: PathBuf,
@@ -396,58 +381,6 @@ mod tests {
         assert!(!listing?.contains(" missing\n"));
         assert_eq!(cleaned?, "nothing to delete\n");
         assert_eq!(fs::read_to_string(source)?, "package main\n");
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_indexes_remain_verifiable_for_cleanup() -> Result<(), Box<dyn std::error::Error>> {
-        for version in [22_u32, 21, 11, 9, 8] {
-            let dir = TestDir::new(&format!("indexes-format-{version}"))?;
-            let root = dir.path().join("repo");
-            fs::create_dir(&root)?;
-            let base = dir.path().join("indexes");
-            let store = Store::new(store::index_dir(&base, &root));
-            store.create_dirs()?;
-            store.write_meta(&store::Meta {
-                extraction_version: 1,
-                binary_version: "0.1.0+r1".to_owned(),
-                root: root.to_string_lossy().into_owned(),
-                write_time_ns: 1,
-            })?;
-            let path = store.dir.join("meta");
-            // Rebuild the current image in the legacy layout (no block table,
-            // whole-payload checksum) at the target version.
-            let current = store::container::Container::open(&path, Kind::Meta)
-                .map_err(|error| error.to_string())?;
-            let sections: Vec<Vec<u8>> = (0..current.section_count())
-                .map(|index| current.section(index).to_vec())
-                .collect();
-            let mut image = vec![0u8; 64];
-            image[0..8].copy_from_slice(&store::container::MAGIC);
-            image[8..12].copy_from_slice(&version.to_le_bytes());
-            image[12..16].copy_from_slice(&(Kind::Meta as u32).to_le_bytes());
-            image[16..20].copy_from_slice(&(sections.len() as u32).to_le_bytes());
-            let mut directory = Vec::new();
-            let mut offset = 64 + sections.len().div_ceil(4) * 64;
-            for section in &sections {
-                directory.extend_from_slice(&(offset as u64).to_le_bytes());
-                directory.extend_from_slice(&(section.len() as u64).to_le_bytes());
-                offset += section.len().div_ceil(64) * 64;
-            }
-            directory.resize(directory.len().div_ceil(64) * 64, 0);
-            image.extend_from_slice(&directory);
-            for section in &sections {
-                image.extend_from_slice(section);
-                image.resize(image.len().div_ceil(64) * 64, 0);
-            }
-            let payload_len = (image.len() - 64) as u64;
-            image[24..32].copy_from_slice(&payload_len.to_le_bytes());
-            let checksum = xxhash_rust::xxh3::xxh3_64(&image[64..]);
-            image[32..40].copy_from_slice(&checksum.to_le_bytes());
-            fs::write(&path, image)?;
-            assert_eq!(known_meta(&store).map(|(_, found)| found), Some(version));
-            assert_eq!(owned_root(&store.dir), Some(root));
-        }
         Ok(())
     }
 }

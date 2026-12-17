@@ -33,7 +33,7 @@ pub fn command(program: impl AsRef<OsStr>, fixture: &Path) -> Command {
     for (name, _) in std::env::vars_os() {
         let name_text = name.to_string_lossy();
         if name_text.starts_with("GIT_")
-            || name_text.starts_with("XCALYGRAPH_")
+            || name_text.starts_with("SILPHSCOPE_")
             || matches!(
                 name_text.as_ref(),
                 "BASH_ENV" | "ENV" | "CDPATH" | "TAR_OPTIONS"

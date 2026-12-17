@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-inputs.", dir=repo / ".cache"
         (tools / name).write_text("#!" + shell + "\nexec " + shlex.quote(executable) + ' "$@"\n')
         (tools / name).chmod(0o755)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), TMPDIR=str(temporary_directory), XDG_CONFIG_HOME=str(home / "config"),
                        PATH=str(tools))
@@ -56,31 +56,31 @@ with tempfile.TemporaryDirectory(prefix="benchmark-inputs.", dir=repo / ".cache"
         private_path = os.path.relpath(private, root)
         missing_path = os.path.relpath(work / "missing", root)
     private_list.write_text(f"private-name\t{private_path}\nabsent\t{missing_path}\n")
-    questions = root / "scripts/benchmarks/questions/xcalygraph.tsv"
+    questions = root / "scripts/benchmarks/questions/silphscope.tsv"
     questions.write_text("question\texpected\n")
 
     def invoke(script, *args):
         return subprocess.run([shell, str(script), *args], cwd=root, env=environment, capture_output=True, text=True)
 
-    unknown = invoke(benchmark, "xcalygraph", "unknown-corpus")
+    unknown = invoke(benchmark, "silphscope", "unknown-corpus")
     assert unknown.returncode != 0 and "unknown corpus" in unknown.stderr, unknown.stderr
     absent = invoke(benchmark, "absent")
     assert absent.returncode != 0 and "missing" in absent.stderr, absent.stderr
-    for name in ("xcalygraph", "hono", "private-name"):
+    for name in ("silphscope", "hono", "private-name"):
         accepted = invoke(benchmark, name)
         assert accepted.returncode != 0 and "hyperfine missing" in accepted.stderr, accepted.stderr
     default = invoke(benchmark)
     assert default.returncode != 0 and "hyperfine missing" in default.stderr, default.stderr
     assert "absent" in default.stderr
-    empty = invoke(evaluation, "--no-upstream", "xcalygraph")
+    empty = invoke(evaluation, "--no-upstream", "silphscope")
     assert empty.returncode != 0 and "no questions" in empty.stderr, empty.stderr
     missing = invoke(evaluation, "--no-upstream", "unknown-corpus")
     assert missing.returncode != 0 and "missing corpus or questions" in missing.stderr, missing.stderr
     questions.write_text("question\texpected\nFind Create\n")
-    malformed = invoke(evaluation, "--no-upstream", "xcalygraph")
+    malformed = invoke(evaluation, "--no-upstream", "silphscope")
     assert malformed.returncode != 0 and "no expected location" in malformed.stderr, malformed.stderr
     questions.write_text("question\texpected\nFind Create\tmain.go::Create")
-    accepted = invoke(evaluation, "--no-upstream", "xcalygraph")
+    accepted = invoke(evaluation, "--no-upstream", "silphscope")
     assert accepted.returncode != 0 and "jq missing" in accepted.stderr, accepted.stderr
     assert not (root / ".cache").exists()
     print("PASS: known, unknown and missing corpora, empty questions and final unterminated question before any build")

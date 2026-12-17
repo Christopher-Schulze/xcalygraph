@@ -26,7 +26,7 @@ jobs:
           shellcheck --version
       - name: Graphify
         run: |
-          graphify_venv="$RUNNER_TEMP/xcalygraph-graphify"
+          graphify_venv="$RUNNER_TEMP/silphscope-graphify"
           python3 -m venv "$graphify_venv"
           "$graphify_venv/bin/python" -m pip install "graphifyy==0.9.97"
           test "$(head -n 1 "$graphify_venv/bin/graphify")" = "#!$graphify_venv/bin/python"
@@ -41,9 +41,9 @@ jobs:
           import sys
 
           packages = json.load(sys.stdin)["packages"]
-          versions = [package["version"] for package in packages if package["name"] == "xcalygraph"]
+          versions = [package["version"] for package in packages if package["name"] == "silphscope"]
           if len(versions) != 1:
-              raise SystemExit("expected exactly one xcalygraph Cargo package")
+              raise SystemExit("expected exactly one silphscope Cargo package")
           print(versions[0])
           ')"
           bash scripts/utils/validate-release-tag.sh "${GITHUB_REF_NAME}" "${version}"

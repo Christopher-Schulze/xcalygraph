@@ -40,7 +40,7 @@ fn rust_helpers_are_not_reported_as_runnable_tests() -> Result<(), Box<dyn Error
         "fn target() {}\nfn helper() { target(); }\n#[test]\nfn actual_test() { helper(); }\n",
     )?;
 
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["impact", "target", "-C"])
         .arg(&root)
         .arg("--index-dir")
@@ -71,7 +71,7 @@ fn rust_helpers_are_not_reported_as_runnable_tests() -> Result<(), Box<dyn Error
             .all(|line| !line.contains("helper")),
         "helper is not a runnable test: {text}"
     );
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["show", "target", "-C"])
         .arg(&root)
         .arg("--index-dir")
@@ -97,7 +97,7 @@ fn rust_helpers_are_not_reported_as_runnable_tests() -> Result<(), Box<dyn Error
             .any(|line| line.contains(" test ") && line.contains("helper")),
         "{show}"
     );
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["map", "--json", "-C"])
         .arg(&root)
         .arg("--index-dir")

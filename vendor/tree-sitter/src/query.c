@@ -1739,7 +1739,7 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset, bo
     }
   }
 
-  // xcalygraph: the parse-table walk below costs most of Query::new and would run on every refresh
+  // silphscope: the parse-table walk below costs most of Query::new and would run on every refresh
   // of a language. It rejects impossible patterns and proves match shortcuts: without it no step
   // may claim one, or the cursor drops states and loses matches. `ts_query_new_analyzed` runs it.
   if (!analyze) {

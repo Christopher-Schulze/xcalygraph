@@ -36,12 +36,12 @@ def source_environment():
     return environment
 
 target = Path(os.environ["CARGO_TARGET_DIR"])
-if (not target.is_absolute() or target.name != identity or target.parent.name != ".xcalygraph-verification"
+if (not target.is_absolute() or target.name != identity or target.parent.name != ".silphscope-verification"
         or target.is_symlink() or target.parent.is_symlink()
         or Path(os.environ["CARGO_BUILD_BUILD_DIR"]) != target):
     raise SystemExit("verification-source.sh: target ownership or build directory is invalid")
-marker = target / ".xcalygraph-verification-owner"
-expected = ("xcalygraph-verification-v1\n" + identity + "\n").encode()
+marker = target / ".silphscope-verification-owner"
+expected = ("silphscope-verification-v1\n" + identity + "\n").encode()
 info = marker.lstat()
 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or marker.read_bytes() != expected:
     raise SystemExit("verification-source.sh: target ownership is unverified")
@@ -138,7 +138,7 @@ def append(stream, record):
     stream.flush()
     os.fsync(stream.fileno())
 
-state_path = target / ".xcalygraph-verification-source"
+state_path = target / ".silphscope-verification-source"
 flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
 try:
     descriptor = os.open(state_path, flags | os.O_CREAT | os.O_EXCL, 0o600)
@@ -154,7 +154,7 @@ with os.fdopen(descriptor, "r+b") as state:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise SystemExit("verification-source.sh: state ownership is unverified")
     fcntl.flock(state.fileno(), fcntl.LOCK_EX)
-    header = b"xcalygraph-verification-source-v1\n"
+    header = b"silphscope-verification-source-v1\n"
     if created:
         append(state, header.rstrip(b"\n"))
     state.seek(0)
@@ -192,11 +192,11 @@ with os.fdopen(descriptor, "r+b") as state:
             subprocess.run(["cargo", "clean", "--locked", *arguments],
                            cwd=root, env=source_environment(), check=True, pass_fds=(state.fileno(),))
         child_env = source_environment()
-        child_env.pop("XCALYGRAPH_VERIFICATION_FD", None)
+        child_env.pop("SILPHSCOPE_VERIFICATION_FD", None)
         child_fd = state.fileno()
         if export_lock:
             child_fd = fcntl.fcntl(state.fileno(), fcntl.F_DUPFD, 100)
-            child_env["XCALYGRAPH_VERIFICATION_FD"] = str(child_fd)
+            child_env["SILPHSCOPE_VERIFICATION_FD"] = str(child_fd)
         try:
             result = subprocess.run(sys.argv[3:], cwd=root, env=child_env, pass_fds=(child_fd,))
         finally:

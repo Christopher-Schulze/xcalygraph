@@ -493,7 +493,7 @@ fn surviving_references(
         }
         let files = store.read_shard(shard).map_err(|error| {
             AppError::RecoverFacts(format!(
-                "fact shard {shard:02} cannot be read ({error}); run 'xcalygraph index'"
+                "fact shard {shard:02} cannot be read ({error}); run 'silphscope index'"
             ))
         })?;
         if files.len() != expected_files.len()
@@ -505,13 +505,13 @@ fn surviving_references(
                 })
         {
             return Err(AppError::RecoverFacts(format!(
-                "fact shard {shard:02} does not match indexed sources; run 'xcalygraph index'"
+                "fact shard {shard:02} does not match indexed sources; run 'silphscope index'"
             )));
         }
         for (path, _, facts) in &files {
             let Some(&position) = positions.get(path.as_str()) else {
                 return Err(AppError::RecoverFacts(format!(
-                    "fact shard {shard:02} references a file missing from derived data; run 'xcalygraph index'"
+                    "fact shard {shard:02} references a file missing from derived data; run 'silphscope index'"
                 )));
             };
             let record = &index.derived.files()[position];
@@ -826,7 +826,7 @@ fn collect_changes(
                 if let std::collections::hash_map::Entry::Vacant(entry) = shards.entry(shard) {
                     let entries = store.read_shard(shard).map_err(|error| {
                         AppError::RecoverFacts(format!(
-                            "cannot read index facts for '{}': {error}; run 'xcalygraph index'",
+                            "cannot read index facts for '{}': {error}; run 'silphscope index'",
                             diff.path
                         ))
                     })?;
@@ -843,7 +843,7 @@ fn collect_changes(
                         .map(|(_, _, facts)| facts)
                         .ok_or_else(|| {
                             AppError::RecoverFacts(format!(
-                                "index facts for '{}' do not match the source; run 'xcalygraph index'",
+                                "index facts for '{}' do not match the source; run 'silphscope index'",
                                 diff.path
                             ))
                         })?,
@@ -874,7 +874,7 @@ fn collect_changes(
                     None if parsed.facts.symbols.is_empty() => Vec::new(),
                     _ => {
                         return Err(AppError::Invalid(format!(
-                            "index facts disagree for '{}'; run 'xcalygraph index'",
+                            "index facts disagree for '{}'; run 'silphscope index'",
                             diff.path
                         )));
                     }
@@ -885,7 +885,7 @@ fn collect_changes(
             };
             if symbols.len() != record.symbol_count as usize {
                 return Err(AppError::Invalid(format!(
-                    "index facts disagree for '{}'; run 'xcalygraph index'",
+                    "index facts disagree for '{}'; run 'silphscope index'",
                     diff.path
                 )));
             }
@@ -896,7 +896,7 @@ fn collect_changes(
                         .symbol_at(record.first_symbol as usize + offset)
                         .ok_or_else(|| {
                             AppError::Invalid(format!(
-                                "index facts disagree for '{}'; run 'xcalygraph index'",
+                                "index facts disagree for '{}'; run 'silphscope index'",
                                 diff.path
                             ))
                         })?;
@@ -917,7 +917,7 @@ fn collect_changes(
                         || Some(derived.parent) != parent
                     {
                         return Err(AppError::Invalid(format!(
-                            "index facts disagree for '{}'; run 'xcalygraph index'",
+                            "index facts disagree for '{}'; run 'silphscope index'",
                             diff.path
                         )));
                     }

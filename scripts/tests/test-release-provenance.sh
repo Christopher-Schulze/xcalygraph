@@ -24,8 +24,8 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
     dist = root / "dist"
     for directory in (root / "src", root / "scripts/build", root / "scripts/utils", home, target, dist, extracted):
         directory.mkdir(parents=True)
-    (root / "Cargo.toml").write_text('[package]\nname="xcalygraph"\nversion="0.0.0"\nedition="2024"\n')
-    (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "xcalygraph"\nversion = "0.0.0"\n')
+    (root / "Cargo.toml").write_text('[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n')
+    (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "silphscope"\nversion = "0.0.0"\n')
     (root / ".gitignore").write_text('/dist/\n')
     (root / "LICENSE").write_text("fixture license\n")
     source = root / "src/main.rs"
@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
                  "check-build-space.sh", "cargo-artifact.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "GITHUB_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                   if not key.startswith(("GIT_", "GITHUB_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")}
     environment.update(HOME=str(home), CARGO_TARGET_DIR=str(target), CARGO_NET_OFFLINE="true",
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
     triple = next(line.removeprefix("host: ") for line in rustc.stdout.splitlines() if line.startswith("host: "))
     platform = subprocess.run(["bash", "-c", 'source "$1"; platform "$2"', "platform", str(release), triple],
                               cwd=root, env=environment, capture_output=True, text=True, check=True).stdout.strip()
-    name = f"xcalygraph-0.0.0-{platform}"
+    name = f"silphscope-0.0.0-{platform}"
     guard = root / "scripts/utils/guard-benchmark.sh"
 
     missing_tar_path = work / "path-without-tar"
@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
                                   "build", str(release), triple], cwd=root,
                                  env=dict(environment, PATH=str(missing_tar_path)), capture_output=True, text=True)
     assert missing_tar.returncode != 0 and "required command missing: tar" in missing_tar.stderr
-    assert list(dist.iterdir()) == [sentinel] and not list(dist.glob(".xcalygraph-release.*"))
+    assert list(dist.iterdir()) == [sentinel] and not list(dist.glob(".silphscope-release.*"))
 
     def disk():
         subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
 
     def direct_build():
         disk()
-        result = subprocess.run(["cargo", "build", "-v", "--locked", "--bin", "xcalygraph", "--target", triple,
+        result = subprocess.run(["cargo", "build", "-v", "--locked", "--bin", "silphscope", "--target", triple,
                                  "--message-format=json"], cwd=root, env=environment, capture_output=True, check=True)
         selected = subprocess.run(["bash", str(root / "scripts/utils/cargo-artifact.sh")], cwd=root, env=environment,
                                   input=result.stdout, capture_output=True, check=True)
@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
     source.write_text('fn main() { println!("OTHER"); }\n')
     os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
     stale, log = direct_build()
-    assert stale == first and "Fresh xcalygraph" in log
+    assert stale == first and "Fresh silphscope" in log
     assert subprocess.check_output([str(stale)], text=True).strip() == "FIRST"
 
     def stage_command(stage, suffix="", version="0.0.0"):
@@ -121,14 +121,14 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
                               env=dict(environment, GITHUB_REF_NAME="v9.9.9"), capture_output=True, text=True)
     assert mismatch.returncode != 0
     assert "tag v9.9.9 does not match Cargo package version 0.0.0 (expected v0.0.0)" in mismatch.stderr
-    assert list(dist.iterdir()) == [sentinel] and not list(dist.glob(".xcalygraph-release.*"))
+    assert list(dist.iterdir()) == [sentinel] and not list(dist.glob(".silphscope-release.*"))
 
     staged = work / "staged"
     result = stage_run(staged)
     assert result.returncode == 0, result.stderr
     archive = staged / (name + ".tar.gz")
     subprocess.run(["tar", "-xzf", str(archive), "-C", str(extracted)], check=True)
-    assert subprocess.check_output([str(extracted / name / "xcalygraph")], text=True).strip() == "OTHER"
+    assert subprocess.check_output([str(extracted / name / "silphscope")], text=True).strip() == "OTHER"
     assert sentinel.read_text() == "preserve\n" and list(dist.iterdir()) == [sentinel]
 
     mismatch = stage_run(work / "wrong-version", version="9.9.9")
@@ -187,7 +187,7 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
                                           "build", str(release), triple], cwd=root, env=environment,
                                          capture_output=True, text=True)
         assert missing_license.returncode != 0 and "LICENSE" in missing_license.stderr
-        assert list(dist.iterdir()) == [sentinel] and not list(dist.glob(".xcalygraph-release.*"))
+        assert list(dist.iterdir()) == [sentinel] and not list(dist.glob(".silphscope-release.*"))
     finally:
         saved_license.rename(license_file)
     assert not saved_license.exists() and license_file.read_bytes() == original_license
@@ -202,7 +202,7 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
                                    capture_output=True, text=True)
     assert changed_build.returncode != 0 and "verification inputs changed during the gate" in changed_build.stderr
     assert generated.read_text() == "new input\n" and list(dist.iterdir()) == [sentinel]
-    assert not list(dist.glob(".xcalygraph-release.*"))
+    assert not list(dist.glob(".silphscope-release.*"))
     generated.unlink()
     build_script.unlink()
     disk()
@@ -212,17 +212,23 @@ with tempfile.TemporaryDirectory(prefix="release-provenance.", dir=repo / ".cach
     assert complete.returncode == 0, complete.stderr
     published = dist / (name + ".tar.gz")
     assert published.is_file() and sentinel.read_text() == "preserve\n"
-    checksum = hashlib.sha256(published.read_bytes()).hexdigest()
-    assert (dist / "SHA256SUMS").read_text() == f"{checksum}  {published.name}\n"
-    assert not list(dist.glob(".xcalygraph-release.*"))
+    # The updater of 0.2.0 asks for the archive and the program under the former name.
+    former = dist / f"xcalygraph-0.0.0-{platform}.tar.gz"
+    contents = published.read_bytes()
+    assert (dist / "SHA256SUMS").read_text() == "".join(
+        f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n" for archive in (published, former))
+    assert not list(dist.glob(".silphscope-release.*"))
     published_extracted = work / "published-extracted"
     published_extracted.mkdir()
-    subprocess.run(["tar", "-xzf", str(published), "-C", str(published_extracted)], check=True)
-    assert subprocess.check_output([str(published_extracted / name / "xcalygraph")], text=True).strip() == "OTHER"
+    for archive in (published, former):
+        subprocess.run(["tar", "-xzf", str(archive), "-C", str(published_extracted)], check=True)
+    assert (published_extracted / f"xcalygraph-0.0.0-{platform}/xcalygraph").read_bytes() == \
+        (published_extracted / name / "silphscope").read_bytes()
+    assert subprocess.check_output([str(published_extracted / name / "silphscope")], text=True).strip() == "OTHER"
     conflict = subprocess.run(["bash", "-c", 'source "$1"; build_archives --debug "$2"',
                                "build", str(release), triple], cwd=root,
                               env=dict(environment, GITHUB_REF_NAME="v0.0.0"), capture_output=True, text=True)
     assert conflict.returncode != 0 and "output already exists" in conflict.stderr
-    assert hashlib.sha256(published.read_bytes()).hexdigest() == checksum and sentinel.read_text() == "preserve\n"
+    assert published.read_bytes() == contents and sentinel.read_text() == "preserve\n"
     print("PASS: release tag validation, stale Cargo reproduction, guarded target-triple archive, interrupted and concurrent stages, safe local output")
 PYTHON

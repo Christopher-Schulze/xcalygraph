@@ -69,6 +69,9 @@ pub fn quiet<'a>(
     }
 }
 
+/// Own ignore files of a directory, lowest precedence first.
+pub(super) const IGNORE_FILES: [&str; 2] = [super::former_name::IGNORE_FILE, ".silphscopeignore"];
+
 fn walk_portable(root: &Path, excluded: &[PathBuf]) -> io::Result<Vec<Stat>> {
     let excluded: Arc<Vec<PathBuf>> = Arc::new(excluded.to_vec());
     let mut builder = WalkBuilder::new(root);
@@ -80,8 +83,10 @@ fn walk_portable(root: &Path, excluded: &[PathBuf]) -> io::Result<Vec<Stat>> {
         .git_global(true)
         .git_exclude(true)
         .git_ignore(true)
-        .require_git(false)
-        .add_custom_ignore_filename(".xcalygraphignore");
+        .require_git(false);
+    for file in IGNORE_FILES {
+        builder.add_custom_ignore_filename(file);
+    }
     builder.current_dir(root.to_path_buf());
     builder.filter_entry(move |entry| keep(entry, &excluded));
     let found: Mutex<Vec<Stat>> = Mutex::new(Vec::new());
@@ -287,7 +292,7 @@ mod tests {
     fn ignore_rules_apply_in_precedence_order() -> std::io::Result<()> {
         let dir = TestDir::new("walk-ignore")?;
         dir.write(".gitignore", "*.log\nbuild/\n!keep.log\n")?;
-        dir.write(".xcalygraphignore", "keep.log\nsecret/\n")?;
+        dir.write(".silphscopeignore", "keep.log\nsecret/\n")?;
         dir.write("a.log", "")?;
         dir.write("keep.log", "")?;
         dir.write("build/out.go", "")?;
@@ -303,12 +308,33 @@ mod tests {
             [
                 ".gitignore",
                 ".hidden/visible.go",
-                ".xcalygraphignore",
+                ".silphscopeignore",
                 "main.go",
                 "sub/.gitignore",
                 "sub/kept.go"
             ]
         );
+        Ok(())
+    }
+
+    /// The ignore file of the former name still excludes; the new one decides where both speak.
+    #[test]
+    fn former_ignore_file_applies_below_the_new_one() -> std::io::Result<()> {
+        let former = crate::infra::former_name::IGNORE_FILE;
+        let dir = TestDir::new("walk-former-ignore")?;
+        dir.write(former, "secret.go\nboth.go\n")?;
+        dir.write(".silphscopeignore", "!both.go\n")?;
+        dir.write(&format!("sub/{former}"), "nested.go\n")?;
+        for path in ["secret.go", "both.go", "main.go", "sub/nested.go"] {
+            dir.write(path, "")?;
+        }
+        for files in [walk(dir.path(), &[])?, walk_portable(dir.path(), &[])?] {
+            let seen: Vec<&str> = paths(&files)
+                .into_iter()
+                .filter(|path| path.ends_with(".go"))
+                .collect();
+            assert_eq!(seen, ["both.go", "main.go"]);
+        }
         Ok(())
     }
 
@@ -319,7 +345,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = TestDir::new("walk-routes")?;
         dir.write(".gitignore", "*.log\nbuild/\n!keep.log\n/anchored.go\n")?;
-        dir.write(".xcalygraphignore", "keep.log\nsecret/\n")?;
+        dir.write(".silphscopeignore", "keep.log\nsecret/\n")?;
         for path in [
             "a.log",
             "keep.log",
@@ -381,12 +407,12 @@ mod tests {
         Ok(())
     }
 
-    /// Compares both routes on a real tree: `XCALYGRAPH_WALK_ROOT=path`.
+    /// Compares both routes on a real tree: `SILPHSCOPE_WALK_ROOT=path`.
     #[cfg(target_os = "macos")]
     #[test]
-    #[ignore = "development tool; needs XCALYGRAPH_WALK_ROOT"]
+    #[ignore = "development tool; needs SILPHSCOPE_WALK_ROOT"]
     fn walk_routes_agree_on_a_tree() -> std::io::Result<()> {
-        let root = PathBuf::from(std::env::var_os("XCALYGRAPH_WALK_ROOT").unwrap_or_default());
+        let root = PathBuf::from(std::env::var_os("SILPHSCOPE_WALK_ROOT").unwrap_or_default());
         let bulk = crate::infra::walk_bulk::walk(&root, &[])
             .ok_or_else(|| std::io::Error::other("bulk route declined"))?;
         let portable = walk_portable(&root, &[])?;

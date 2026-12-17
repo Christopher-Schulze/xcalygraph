@@ -9,7 +9,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
 patterns=()
 if [[ "${1:-}" == "--patterns" ]]; then
-  patterns=(XCALYGRAPH_COST_PATTERNS=1)
+  patterns=(SILPHSCOPE_COST_PATTERNS=1)
   shift
 fi
 if ! (( $# == 1 )) || ! [[ -d "$1" ]]; then
@@ -18,6 +18,6 @@ if ! (( $# == 1 )) || ! [[ -d "$1" ]]; then
 fi
 
 cd "${REPO_ROOT}"
-env "${patterns[@]}" XCALYGRAPH_COST_ROOT="$1" \
-  cargo test --release --locked --quiet --bin xcalygraph query_cost -- --ignored --nocapture |
+env "${patterns[@]}" SILPHSCOPE_COST_ROOT="$1" \
+  cargo test --release --locked --quiet --bin silphscope query_cost -- --ignored --nocapture |
   grep -v -e '^$' -e '^running ' -e '^test result' -e '^\.$'

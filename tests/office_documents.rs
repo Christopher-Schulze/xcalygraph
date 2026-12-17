@@ -6,7 +6,7 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 
-const BINARY: &str = env!("CARGO_BIN_EXE_xcalygraph");
+const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
 
 #[test]
 fn real_office_exports_find_their_text() -> Result<(), Box<dyn Error>> {

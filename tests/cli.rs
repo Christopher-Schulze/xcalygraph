@@ -10,7 +10,7 @@ use std::process::{Output, Stdio};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const BINARY: &str = env!("CARGO_BIN_EXE_xcalygraph");
+const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
 
 /// Runs the binary with a HOME that never points at the real one.
 fn run(args: &[&str]) -> io::Result<Output> {
@@ -26,7 +26,7 @@ fn version_prints_binary_index_and_skill_versions() -> TestResult {
         let text = String::from_utf8(output.stdout)?;
         assert!(
             text.starts_with(&format!(
-                "xcalygraph {}\nindex format ",
+                "silphscope {}\nindex format ",
                 env!("CARGO_PKG_VERSION")
             )),
             "{text}"
@@ -43,14 +43,14 @@ fn help_prints_overview_and_command_entries() -> TestResult {
     assert_eq!(overview.status.code(), Some(0));
     assert!(
         String::from_utf8(overview.stdout)?
-            .starts_with("xcalygraph <command> [args] [flags]\ncommands:\n")
+            .starts_with("silphscope <command> [args] [flags]\ncommands:\n")
     );
 
     let entry = run(&["version", "--help"])?;
     assert_eq!(entry.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(entry.stdout)?,
-        "xcalygraph version\n  binary, index format and installed skill versions; also -V, --version\n"
+        "silphscope version\n  binary, index format and installed skill versions; also -V, --version\n"
     );
     Ok(())
 }
@@ -58,18 +58,18 @@ fn help_prints_overview_and_command_entries() -> TestResult {
 #[test]
 fn usage_errors_exit_2_with_one_stderr_line() -> TestResult {
     let cases: [(&[&str], &str); 4] = [
-        (&[], "xcalygraph: missing command; run 'xcalygraph help'\n"),
+        (&[], "silphscope: missing command; run 'silphscope help'\n"),
         (
             &["nope"],
-            "xcalygraph: unknown command 'nope'; run 'xcalygraph help'\n",
+            "silphscope: unknown command 'nope'; run 'silphscope help'\n",
         ),
         (
             &["find"],
-            "xcalygraph: 'find' needs an argument; run 'xcalygraph help'\n",
+            "silphscope: 'find' needs an argument; run 'silphscope help'\n",
         ),
         (
             &["version", "x"],
-            "xcalygraph: unexpected argument 'x'; run 'xcalygraph help'\n",
+            "silphscope: unexpected argument 'x'; run 'silphscope help'\n",
         ),
     ];
     for (args, message) in cases {
@@ -112,7 +112,7 @@ impl TempDir {
 
     fn new_in(base: &Path, label: &str) -> io::Result<Self> {
         let base = base.canonicalize()?;
-        let prefix = format!("xcalygraph-it-{}-{label}", std::process::id());
+        let prefix = format!("silphscope-it-{}-{label}", std::process::id());
         for sequence in 0..1000 {
             let name = if sequence == 0 {
                 prefix.clone()
@@ -165,10 +165,10 @@ fn temporary_directory_is_created_in_repository_cache() -> TestResult {
 #[test]
 fn temporary_directory_preserves_colliding_entries() -> TestResult {
     let root = std::env::temp_dir();
-    if std::env::var_os("XCALYGRAPH_CLI_COLLISION_CHILD")
+    if std::env::var_os("SILPHSCOPE_CLI_COLLISION_CHILD")
         .is_some_and(|path| Path::new(&path) == root.as_path())
     {
-        let prefix = format!("xcalygraph-it-{}-collision", std::process::id());
+        let prefix = format!("silphscope-it-{}-collision", std::process::id());
         let directory = root.join(&prefix);
         let file = root.join(format!("{prefix}-1"));
         fs::create_dir(&directory)?;
@@ -207,7 +207,7 @@ fn temporary_directory_preserves_colliding_entries() -> TestResult {
     let output = support::command(std::env::current_exe()?, &fixture.0)
         .args(["--exact", "temporary_directory_preserves_colliding_entries"])
         .env("TMPDIR", &fixture.0)
-        .env("XCALYGRAPH_CLI_COLLISION_CHILD", &fixture.0)
+        .env("SILPHSCOPE_CLI_COLLISION_CHILD", &fixture.0)
         .output()?;
     assert!(
         output.status.success(),
@@ -368,10 +368,10 @@ fn clean_in(dir: &TempDir, base: &Path, args: &[&str]) -> io::Result<Output> {
 fn clean_keeps_foreign_local_entries_and_removes_both_indexes() -> TestResult {
     let dir = TempDir::new("clean-local-ownership")?;
     dir.write("repo/main.go", "package main\n")?;
-    dir.write("repo/.xcalygraph/notes.txt", "keep local notes")?;
+    dir.write("repo/.silphscope/notes.txt", "keep local notes")?;
     let root = dir.0.join("repo");
     let shared = dir.0.join("shared");
-    let local = root.join(".xcalygraph");
+    let local = root.join(".silphscope");
     assert!(run_in(&root, &shared, &["index"])?.status.success());
     assert!(run_in(&root, &local, &["index"])?.status.success());
     let shared_store = index_for(&shared, "repo")?;
@@ -491,7 +491,7 @@ fn clean_preserves_linked_entries_and_reports_them() -> TestResult {
     assert!(run_in(&root, &base, &["index"])?.status.success());
     let store = index_for(&base, "repo")?;
     fs::hard_link(store.join("meta"), dir.0.join("outside/meta"))?;
-    symlink(dir.0.join("outside"), root.join(".xcalygraph"))?;
+    symlink(dir.0.join("outside"), root.join(".silphscope"))?;
     let output = clean_in(&dir, &base, &["repo"])?;
     assert!(
         output.status.success(),
@@ -501,7 +501,7 @@ fn clean_preserves_linked_entries_and_reports_them() -> TestResult {
     let text = String::from_utf8(output.stdout)?;
     assert!(store.is_dir(), "{text}");
     assert!(
-        fs::symlink_metadata(root.join(".xcalygraph"))?
+        fs::symlink_metadata(root.join(".silphscope"))?
             .file_type()
             .is_symlink()
     );
@@ -573,83 +573,26 @@ fn clean_preserves_symlinked_shards_and_their_target() -> TestResult {
     Ok(())
 }
 
-/// Rebuilds a current-format container image in the legacy layout (no block
-/// table, whole-payload checksum) at `version`.
-fn to_legacy_container(content: &[u8], version: u32) -> Vec<u8> {
-    let count = u32::from_le_bytes(content[16..20].try_into().unwrap_or_default()) as usize;
-    let mut sections = Vec::with_capacity(count);
-    for index in 0..count {
-        let entry = 64 + index * 16;
-        let offset =
-            u64::from_le_bytes(content[entry..entry + 8].try_into().unwrap_or_default()) as usize;
-        let length = u64::from_le_bytes(
-            content[entry + 8..entry + 16]
-                .try_into()
-                .unwrap_or_default(),
-        ) as usize;
-        sections.push(content[offset..offset + length].to_vec());
-    }
-    let mut image = vec![0u8; 64];
-    image[0..8].copy_from_slice(&content[0..8]);
-    image[8..12].copy_from_slice(&version.to_le_bytes());
-    image[12..16].copy_from_slice(&content[12..16]);
-    image[16..20].copy_from_slice(&content[16..20]);
-    let mut directory = Vec::new();
-    let mut offset = 64 + sections.len().div_ceil(4) * 64;
-    for section in &sections {
-        directory.extend_from_slice(&(offset as u64).to_le_bytes());
-        directory.extend_from_slice(&(section.len() as u64).to_le_bytes());
-        offset += section.len().div_ceil(64) * 64;
-    }
-    directory.resize(directory.len().div_ceil(64) * 64, 0);
-    image.extend_from_slice(&directory);
-    for section in &sections {
-        image.extend_from_slice(section);
-        image.resize(image.len().div_ceil(64) * 64, 0);
-    }
-    let payload_len = (image.len() - 64) as u64;
-    image[24..32].copy_from_slice(&payload_len.to_le_bytes());
-    let checksum = xxhash_rust::xxh3::xxh3_64(&image[64..]);
-    image[32..40].copy_from_slice(&checksum.to_le_bytes());
-    image
-}
-
-fn verified_previous_format_cleanup() -> TestResult {
-    for legacy_format in [8_u32] {
-        let dir = TempDir::new(&format!("clean-previous-format-{legacy_format}"))?;
-        dir.write("repo/main.go", "package main\n")?;
-        let root = dir.0.join("repo");
-        let base = dir.0.join("index");
-        assert!(run_in(&root, &base, &["index"])?.status.success());
-        let store = index_for(&base, "repo")?;
-        let mut converted = 0;
-        for (path, content, _) in index_snapshot(&store)? {
-            if content.starts_with(b"XCALYGR\0") {
-                fs::write(path, to_legacy_container(&content, legacy_format))?;
-                converted += 1;
-            }
-        }
-        assert!(converted > 2);
-        let listed = support::command(BINARY, &dir.0)
-            .arg("ls")
-            .arg("--index-dir")
-            .arg(&base)
-            .env("HOME", dir.0.join("home"))
-            .output()?;
-        assert!(
-            String::from_utf8(listed.stdout)?.contains(&root.canonicalize()?.display().to_string()),
-            "format {legacy_format}"
-        );
-        let foreign = store.join("foreign");
-        fs::write(&foreign, b"preserve")?;
-        let skipped = clean_in(&dir, &base, &["repo"])?;
-        assert!(String::from_utf8(skipped.stdout)?.contains("skipped "));
-        assert_eq!(fs::read(&foreign)?, b"preserve");
-        fs::remove_file(foreign)?;
-        let removed = clean_in(&dir, &base, &["repo"])?;
-        assert!(String::from_utf8(removed.stdout)?.starts_with("deleted "));
-        assert!(!store.exists());
-    }
+#[test]
+fn cleanup_skips_an_index_with_a_foreign_file() -> TestResult {
+    let dir = TempDir::new("clean-foreign-file")?;
+    dir.write("repo/main.go", "package main\n")?;
+    let base = dir.0.join("index");
+    assert!(
+        run_in(&dir.0.join("repo"), &base, &["index"])?
+            .status
+            .success()
+    );
+    let store = index_for(&base, "repo")?;
+    let foreign = store.join("foreign");
+    fs::write(&foreign, b"preserve")?;
+    let skipped = clean_in(&dir, &base, &["repo"])?;
+    assert!(String::from_utf8(skipped.stdout)?.contains("skipped "));
+    assert_eq!(fs::read(&foreign)?, b"preserve");
+    fs::remove_file(foreign)?;
+    let removed = clean_in(&dir, &base, &["repo"])?;
+    assert!(String::from_utf8(removed.stdout)?.starts_with("deleted "));
+    assert!(!store.exists());
     Ok(())
 }
 
@@ -662,9 +605,10 @@ fn unsupported_previous_format_is_not_listed_or_cleaned() -> TestResult {
     assert!(run_in(&root, &base, &["index"])?.status.success());
     let store = index_for(&base, "repo")?;
     let mut converted = 0;
-    for (path, content, _) in index_snapshot(&store)? {
-        if content.starts_with(b"XCALYGR\0") {
-            fs::write(path, to_legacy_container(&content, 7))?;
+    for (path, mut content, _) in index_snapshot(&store)? {
+        if content.starts_with(b"SILPHSC\0") {
+            content[8..12].copy_from_slice(&34_u32.to_le_bytes());
+            fs::write(path, content)?;
             converted += 1;
         }
     }
@@ -692,7 +636,7 @@ fn missing_root_is_a_runtime_error() -> TestResult {
     let output = run_in(&dir.0.join("absent"), &dir.0.join("index"), &["index"])?;
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8(output.stderr)?.starts_with("xcalygraph: root "));
+    assert!(String::from_utf8(output.stderr)?.starts_with("silphscope: root "));
     Ok(())
 }
 
@@ -709,7 +653,7 @@ fn confined_agents_get_the_index_inside_the_root() -> TestResult {
         .args(["index", "-C"])
         .arg(dir.0.join("root"))
         .env("TMPDIR", &locked)
-        .env_remove("XCALYGRAPH_INDEX_DIR")
+        .env_remove("SILPHSCOPE_INDEX_DIR")
         .output()?;
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
     assert_eq!(
@@ -722,8 +666,8 @@ fn confined_agents_get_the_index_inside_the_root() -> TestResult {
         String::from_utf8(output.stdout)?,
         "files 1 changed 1 deleted 0\n"
     );
-    assert!(String::from_utf8(output.stderr)?.contains(".xcalygraph/ to .gitignore"));
-    assert!(dir.0.join("root/.xcalygraph").is_dir());
+    assert!(String::from_utf8(output.stderr)?.contains(".silphscope/ to .gitignore"));
+    assert!(dir.0.join("root/.silphscope").is_dir());
     Ok(())
 }
 
@@ -752,13 +696,13 @@ fn install_writes_the_skill_and_version_reports_mismatches() -> TestResult {
         "{text}"
     );
     // The binary lands in ~/.local/bin and runs from there.
-    let copied = home.join(".local/bin/xcalygraph");
+    let copied = home.join(".local/bin/silphscope");
     let copied_version = support::command(&copied, &dir.0).arg("version").output()?;
-    assert!(String::from_utf8(copied_version.stdout)?.starts_with("xcalygraph "));
-    let skill = fs::read_to_string(home.join(".agents/skills/xcalygraph/SKILL.md"))?;
-    assert!(skill.starts_with("---\nname: xcalygraph\n"));
+    assert!(String::from_utf8(copied_version.stdout)?.starts_with("silphscope "));
+    let skill = fs::read_to_string(home.join(".agents/skills/silphscope/SKILL.md"))?;
+    assert!(skill.starts_with("---\nname: silphscope\n"));
     assert!(
-        fs::symlink_metadata(home.join(".claude/skills/xcalygraph"))?
+        fs::symlink_metadata(home.join(".claude/skills/silphscope"))?
             .file_type()
             .is_symlink()
     );
@@ -767,7 +711,7 @@ fn install_writes_the_skill_and_version_reports_mismatches() -> TestResult {
         version.ends_with(&format!("skill {}\n", env!("CARGO_PKG_VERSION"))),
         "{version}"
     );
-    fs::write(home.join(".agents/skills/xcalygraph/.version"), "0.0.1\n")?;
+    fs::write(home.join(".agents/skills/silphscope/.version"), "0.0.1\n")?;
     let stale = String::from_utf8(with_home(&["version"])?.stdout)?;
     assert!(stale.contains("! installed skill 0.0.1"), "{stale}");
     let bad = with_home(&["install", "--link", "vim"])?;
@@ -796,11 +740,11 @@ fn version_detects_and_install_repairs_skill_content_mismatches() -> TestResult 
     let installed = invoke(&["install", "--skill-only", "--no-link"])?;
     assert_eq!(installed.status.code(), Some(0));
 
-    let skill = home.join(".agents/skills/xcalygraph/SKILL.md");
-    let stamp = home.join(".agents/skills/xcalygraph/.version");
+    let skill = home.join(".agents/skills/silphscope/SKILL.md");
+    let stamp = home.join(".agents/skills/silphscope/.version");
     assert_eq!(
         fs::read(&skill)?,
-        include_bytes!("../skills/xcalygraph/SKILL.md")
+        include_bytes!("../skills/silphscope/SKILL.md")
     );
     assert_eq!(
         fs::read_to_string(&stamp)?.trim(),
@@ -815,7 +759,7 @@ fn version_detects_and_install_repairs_skill_content_mismatches() -> TestResult 
     let changed = String::from_utf8(changed.stdout)?;
     assert!(
         changed.contains(&format!(
-            "! installed skill content differs from binary {}; run 'xcalygraph install'",
+            "! installed skill content differs from binary {}; run 'silphscope install'",
             env!("CARGO_PKG_VERSION")
         )),
         "{changed}"
@@ -857,7 +801,7 @@ fn version_detects_and_install_repairs_skill_content_mismatches() -> TestResult 
     );
     assert_eq!(
         fs::read(&skill)?,
-        include_bytes!("../skills/xcalygraph/SKILL.md")
+        include_bytes!("../skills/silphscope/SKILL.md")
     );
     assert_eq!(
         fs::read_to_string(&stamp)?.trim(),
@@ -871,7 +815,7 @@ fn install_test_does_not_inherit_an_external_install_destination() -> TestResult
     let fixture = TempDir::new("inherited-install")?;
     let foreign = fixture.0.join("foreign");
     fs::create_dir(&foreign)?;
-    fs::write(foreign.join("xcalygraph"), b"preserve foreign binary")?;
+    fs::write(foreign.join("silphscope"), b"preserve foreign binary")?;
     let output = support::command(std::env::current_exe()?, &fixture.0)
         .args([
             "--exact",
@@ -879,9 +823,9 @@ fn install_test_does_not_inherit_an_external_install_destination() -> TestResult
         ])
         .env("HOME", fixture.0.join("home"))
         .env("TMPDIR", &fixture.0)
-        .env("XCALYGRAPH_INSTALL_DIR", &foreign)
+        .env("SILPHSCOPE_INSTALL_DIR", &foreign)
         .output()?;
-    let foreign_binary = foreign.join("xcalygraph");
+    let foreign_binary = foreign.join("silphscope");
     assert!(
         fs::metadata(&foreign_binary)?.len() == b"preserve foreign binary".len() as u64
             && fs::read(&foreign_binary)? == b"preserve foreign binary",
@@ -899,7 +843,7 @@ fn install_test_does_not_inherit_an_external_install_destination() -> TestResult
 #[test]
 fn installer_test_ignores_inherited_shell_startup_and_tar_options() -> TestResult {
     let root = std::env::temp_dir();
-    if std::env::var_os("XCALYGRAPH_ENV_INSPECTION_CHILD")
+    if std::env::var_os("SILPHSCOPE_ENV_INSPECTION_CHILD")
         .is_some_and(|path| Path::new(&path) == root.as_path())
     {
         let environment = support::command("/bin/sh", &root)
@@ -920,7 +864,7 @@ fn installer_test_ignores_inherited_shell_startup_and_tar_options() -> TestResul
             "installer_without_skill_preserves_foreign_temporary_entries",
         ])
         .env("BASH_ENV", fixture.0.join("startup.sh"))
-        .env("TAR_OPTIONS", "--xcalygraph-invalid-option")
+        .env("TAR_OPTIONS", "--silphscope-invalid-option")
         .env("TEST_SHELL_MARKER", &marker)
         .output()?;
     assert!(!marker.exists(), "inherited shell startup file ran");
@@ -935,9 +879,9 @@ fn installer_test_ignores_inherited_shell_startup_and_tar_options() -> TestResul
             "--exact",
             "installer_test_ignores_inherited_shell_startup_and_tar_options",
         ])
-        .env("XCALYGRAPH_ENV_INSPECTION_CHILD", &fixture.0)
+        .env("SILPHSCOPE_ENV_INSPECTION_CHILD", &fixture.0)
         .env("BASH_ENV", fixture.0.join("startup.sh"))
-        .env("TAR_OPTIONS", "--xcalygraph-invalid-option")
+        .env("TAR_OPTIONS", "--silphscope-invalid-option")
         .output()?;
     assert!(
         inspection.status.success(),
@@ -970,10 +914,10 @@ fn gate_refuses_blessing_before_running_checks() -> TestResult {
     for value in ["1", ""] {
         let output = support::command("bash", &fixture.0)
             .arg(root.join("scripts/tests/test.sh"))
-            .env("XCALYGRAPH_BLESS", value)
+            .env("SILPHSCOPE_BLESS", value)
             .output()?;
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("XCALYGRAPH_BLESS"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("SILPHSCOPE_BLESS"));
         assert!(
             output.stdout.is_empty(),
             "checks ran before rejecting blessing"
@@ -1013,7 +957,7 @@ fn update_check_compares_with_the_latest_release() -> TestResult {
         .args(["update", "--check"])
         .env("HOME", dir.0.join("home"))
         .env(
-            "XCALYGRAPH_UPDATE_URL",
+            "SILPHSCOPE_UPDATE_URL",
             format!("file://{}", dir.0.join("latest.json").display()),
         )
         .output()?;
@@ -1026,14 +970,14 @@ fn update_check_compares_with_the_latest_release() -> TestResult {
     let text = String::from_utf8(output.stdout)?;
     assert!(text.contains("is current"), "{text}");
     // Without --check an up-to-date binary still refreshes a stale skill.
-    let skill = dir.0.join("home/.agents/skills/xcalygraph");
+    let skill = dir.0.join("home/.agents/skills/silphscope");
     fs::create_dir_all(&skill)?;
     fs::write(skill.join(".version"), "0.0.1\n")?;
     let refreshed = support::command(BINARY, &dir.0)
         .arg("update")
         .env("HOME", dir.0.join("home"))
         .env(
-            "XCALYGRAPH_UPDATE_URL",
+            "SILPHSCOPE_UPDATE_URL",
             format!("file://{}", dir.0.join("latest.json").display()),
         )
         .output()?;
@@ -1041,7 +985,7 @@ fn update_check_compares_with_the_latest_release() -> TestResult {
     assert!(refreshed_text.contains("written"), "{refreshed_text}");
     assert_eq!(
         fs::read(skill.join("SKILL.md"))?,
-        include_bytes!("../skills/xcalygraph/SKILL.md")
+        include_bytes!("../skills/silphscope/SKILL.md")
     );
     assert_eq!(
         fs::read_to_string(skill.join(".version"))?.trim(),
@@ -1052,7 +996,7 @@ fn update_check_compares_with_the_latest_release() -> TestResult {
         .arg("update")
         .env("HOME", dir.0.join("home"))
         .env(
-            "XCALYGRAPH_UPDATE_URL",
+            "SILPHSCOPE_UPDATE_URL",
             format!("file://{}", dir.0.join("latest.json").display()),
         )
         .output()?;
@@ -1060,14 +1004,14 @@ fn update_check_compares_with_the_latest_release() -> TestResult {
     assert!(String::from_utf8(content_refreshed.stdout)?.contains("written"));
     assert_eq!(
         fs::read(skill.join("SKILL.md"))?,
-        include_bytes!("../skills/xcalygraph/SKILL.md")
+        include_bytes!("../skills/silphscope/SKILL.md")
     );
     dir.write("latest.json", "{\"tag_name\": \"v99.0.0\", \"assets\": []}")?;
     let newer = support::command(BINARY, &dir.0)
         .args(["update", "--check"])
         .env("HOME", dir.0.join("home"))
         .env(
-            "XCALYGRAPH_UPDATE_URL",
+            "SILPHSCOPE_UPDATE_URL",
             format!("file://{}", dir.0.join("latest.json").display()),
         )
         .output()?;
@@ -1086,7 +1030,7 @@ fn update_check_rejects_malformed_metadata_and_decodes_escaped_fields() -> TestR
             .args(["update", "--check"])
             .env("HOME", &home)
             .env(
-                "XCALYGRAPH_UPDATE_URL",
+                "SILPHSCOPE_UPDATE_URL",
                 format!("file://{}", metadata.display()),
             )
             .output()
@@ -1172,7 +1116,7 @@ fn fake_release_at(
 ) -> Result<PathBuf, Box<dyn Error>> {
     use sha2::Digest;
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'xcalygraph {reported_version}'; exit 0; fi\n{delegate}\n"
+        "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'silphscope {reported_version}'; exit 0; fi\n{delegate}\n"
     );
     let os = if std::env::consts::OS == "macos" {
         "darwin"
@@ -1194,11 +1138,11 @@ fn fake_release_at(
     header.set_cksum();
     builder.append_data(
         &mut header,
-        format!("xcalygraph-99.0.0-{os}-{arch}/xcalygraph"),
+        format!("silphscope-99.0.0-{os}-{arch}/silphscope"),
         script.as_bytes(),
     )?;
     let archive = builder.into_inner()?.finish()?;
-    let name = format!("xcalygraph-99.0.0-{os}-{arch}.tar.gz");
+    let name = format!("silphscope-99.0.0-{os}-{arch}.tar.gz");
     fs::create_dir_all(release)?;
     fs::write(release.join(&name), &archive)?;
     let sum: String = sha2::Sha256::digest(&archive)
@@ -1250,8 +1194,8 @@ fn install_without_skill(dir: &TempDir) -> io::Result<Output> {
     support::command("bash", &dir.0)
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/utils/install.sh"))
         .args(["--version", "99.0.0", "--no-skill"])
-        .env("XCALYGRAPH_RELEASE_BASE", release_url)
-        .env("XCALYGRAPH_INSTALL_DIR", dir.0.join("bin"))
+        .env("SILPHSCOPE_RELEASE_BASE", release_url)
+        .env("SILPHSCOPE_INSTALL_DIR", dir.0.join("bin"))
         .env("HOME", dir.0.join("home"))
         .env("TMPDIR", dir.0.join("tmp"))
         .output()
@@ -1271,7 +1215,7 @@ fn installer_without_skill_preserves_foreign_temporary_entries() -> TestResult {
         let dir = TempDir::new(label)?;
         installer_release(&dir, "99.0.0")?;
         fs::create_dir(dir.0.join("bin"))?;
-        let temporary = dir.0.join("bin/.xcalygraph.new");
+        let temporary = dir.0.join("bin/.silphscope.new");
         let foreign = dir.0.join("foreign");
         fs::write(&foreign, b"preserve foreign target")?;
         if linked {
@@ -1279,14 +1223,14 @@ fn installer_without_skill_preserves_foreign_temporary_entries() -> TestResult {
         } else {
             fs::write(&temporary, b"preserve foreign temporary")?;
         }
-        fs::write(dir.0.join("bin/xcalygraph"), b"old binary")?;
+        fs::write(dir.0.join("bin/silphscope"), b"old binary")?;
         let output = install_without_skill(&dir)?;
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(fs::read_to_string(dir.0.join("bin/xcalygraph"))?.contains("xcalygraph 99.0.0"));
+        assert!(fs::read_to_string(dir.0.join("bin/silphscope"))?.contains("silphscope 99.0.0"));
         assert_eq!(fs::read(&foreign)?, b"preserve foreign target");
         if linked {
             assert!(fs::symlink_metadata(&temporary)?.file_type().is_symlink());
@@ -1298,7 +1242,7 @@ fn installer_without_skill_preserves_foreign_temporary_entries() -> TestResult {
                 !entry?
                     .file_name()
                     .to_string_lossy()
-                    .starts_with(".xcalygraph.new.")
+                    .starts_with(".silphscope.new.")
             );
         }
     }
@@ -1311,8 +1255,8 @@ fn installer_without_skill_preserves_existing_output_on_failure() -> TestResult 
         let dir = TempDir::new(&format!("installer-failure-{case}"))?;
         installer_release(&dir, if case == "smoke" { "0.0.1" } else { "99.0.0" })?;
         fs::create_dir(dir.0.join("bin"))?;
-        let binary = dir.0.join("bin/xcalygraph");
-        let temporary = dir.0.join("bin/.xcalygraph.new");
+        let binary = dir.0.join("bin/silphscope");
+        let temporary = dir.0.join("bin/.silphscope.new");
         fs::write(&temporary, b"keep temporary")?;
         if case == "directory" {
             fs::create_dir(&binary)?;
@@ -1348,7 +1292,7 @@ fn installer_without_skill_preserves_existing_output_on_failure() -> TestResult 
 fn release_builder_fixture(dir: &TempDir) -> io::Result<PathBuf> {
     dir.write(
         "project/Cargo.toml",
-        "[package]\nname = \"xcalygraph\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nxcalygraph_absent_fixture_dependency = \"=0.0.0\"\n",
+        "[package]\nname = \"silphscope\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nsilphscope_absent_fixture_dependency = \"=0.0.0\"\n",
     )?;
     dir.write(
         "project/src/main.rs",
@@ -1424,7 +1368,7 @@ fn release_builder_preserves_foreign_dist_on_preparation_failure() -> TestResult
     };
     let conflict = dir
         .0
-        .join(format!("project/dist/xcalygraph-0.0.0-{os}-{arch}.tar.gz"));
+        .join(format!("project/dist/silphscope-0.0.0-{os}-{arch}.tar.gz"));
     fs::write(&conflict, b"keep conflicting archive")?;
     let output = support::command("/bin/bash", &dir.0)
         .arg(&script)
@@ -1479,7 +1423,7 @@ fn release_packaging_preserves_foreign_files_and_rejects_conflicts() -> TestResu
     fs::create_dir(&dist)?;
     fs::write(stage.join("THIRD-PARTY-LICENSES.txt"), b"fixture notices")?;
     fs::write(dist.join("foreign.tar.gz"), b"preserve unrelated archive")?;
-    let name = "xcalygraph-0.0.0-darwin-arm64";
+    let name = "silphscope-0.0.0-darwin-arm64";
     let shell = "source \"$1\"; package_release \"$2\" \"$3\" \"$4\"; publish_releases \"$2\" \"$5\" \"$3.tar.gz\"";
     let package = |destination: &Path, staging: &Path| {
         support::command("/bin/bash", &dir.0)
@@ -1518,7 +1462,7 @@ fn release_packaging_preserves_foreign_files_and_rejects_conflicts() -> TestResu
         .output()?;
     assert!(listing.status.success());
     let listing = String::from_utf8(listing.stdout)?;
-    for file in ["xcalygraph", "LICENSE", "THIRD-PARTY-LICENSES.txt"] {
+    for file in ["silphscope", "LICENSE", "THIRD-PARTY-LICENSES.txt"] {
         assert!(listing.contains(&format!("{name}/{file}")), "{listing}");
     }
     let extracted = dir.0.join("extracted");
@@ -1535,7 +1479,7 @@ fn release_packaging_preserves_foreign_files_and_rejects_conflicts() -> TestResu
         support::command("cmp", &dir.0)
             .arg("-s")
             .arg(BINARY)
-            .arg(packaged.join("xcalygraph"))
+            .arg(packaged.join("silphscope"))
             .status()?
             .success()
     );
@@ -1621,7 +1565,7 @@ fn update_reports_a_failed_skill_phase_after_replacing_the_binary() -> TestResul
         ),
         (
             "child failure",
-            "echo 'xcalygraph: disk on fire' >&2; exit 7".to_owned(),
+            "echo 'silphscope: disk on fire' >&2; exit 7".to_owned(),
             false,
             Some(1),
         ),
@@ -1634,7 +1578,7 @@ fn update_reports_a_failed_skill_phase_after_replacing_the_binary() -> TestResul
             dir.0.join("release")
         };
         let latest = fake_release_at(&release, &delegate, "99.0.0")?;
-        let exe = dir.0.join("bin/xcalygraph");
+        let exe = dir.0.join("bin/silphscope");
         fs::create_dir_all(dir.0.join("bin"))?;
         fs::copy(BINARY, &exe)?;
         let home = dir.0.join("home");
@@ -1647,7 +1591,7 @@ fn update_reports_a_failed_skill_phase_after_replacing_the_binary() -> TestResul
             .arg("update")
             .env("HOME", &home)
             .env(
-                "XCALYGRAPH_UPDATE_URL",
+                "SILPHSCOPE_UPDATE_URL",
                 format!("file://{}", latest.display()),
             )
             .output()?;
@@ -1657,10 +1601,10 @@ fn update_reports_a_failed_skill_phase_after_replacing_the_binary() -> TestResul
         assert_eq!(output.status.code(), code, "{name}\n{stdout}\n{stderr}");
         // The binary is replaced in every case: the new script is in place.
         assert!(
-            fs::read_to_string(&exe)?.contains("xcalygraph 99.0.0"),
+            fs::read_to_string(&exe)?.contains("silphscope 99.0.0"),
             "{name}"
         );
-        let skill = skills.join("xcalygraph/SKILL.md");
+        let skill = skills.join("silphscope/SKILL.md");
         if code == Some(0) {
             assert!(stdout.starts_with("updated "), "{name}\n{stdout}");
             assert!(skill.exists(), "{name}: skill missing");
@@ -1669,7 +1613,7 @@ fn update_reports_a_failed_skill_phase_after_replacing_the_binary() -> TestResul
             assert!(
                 stderr.contains("binary updated to 99.0.0 at ")
                     && stderr.contains("but the skill was not installed")
-                    && stderr.contains("run 'xcalygraph install'"),
+                    && stderr.contains("run 'silphscope install'"),
                 "{name}\n{stderr}"
             );
             assert!(!skill.exists(), "{name}: skill unexpectedly written");
@@ -2910,7 +2854,7 @@ fn preserved_mtime_edits_and_replacements_invalidate_the_index() -> TestResult {
             assert_eq!(derived_image(&index)?, derived_image(&fresh)?);
         }
     }
-    verified_previous_format_cleanup()
+    Ok(())
 }
 
 #[test]
@@ -4573,13 +4517,13 @@ fn map_lists_only_external_dependencies_of_filtered_modules() -> TestResult {
 #[test]
 fn install_warns_when_another_binary_shadows_the_target() -> TestResult {
     let dir = TempDir::new("install-shadow")?;
-    dir.write("shadow/xcalygraph", "#!/bin/sh\nexit 0\n")?;
+    dir.write("shadow/silphscope", "#!/bin/sh\nexit 0\n")?;
     let bin = dir.0.join("bin");
     let path = std::env::join_paths([dir.0.join("shadow"), bin.clone()])?;
     let output = support::command(BINARY, &dir.0)
         .args(["install", "--no-link"])
         .env("HOME", dir.0.join("home"))
-        .env("XCALYGRAPH_INSTALL_DIR", &bin)
+        .env("SILPHSCOPE_INSTALL_DIR", &bin)
         .env("PATH", path)
         .output()?;
     assert_eq!(
@@ -4616,7 +4560,7 @@ fn building_a_new_index_removes_indexes_of_vanished_roots() -> TestResult {
         .into_iter()
         .find(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("xcalygraph-"))
+                .is_some_and(|name| name.to_string_lossy().starts_with("silphscope-"))
         })
         .ok_or("default base missing")?;
     fs::write(base.join("foreign-file"), "keep")?;

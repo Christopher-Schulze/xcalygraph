@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix="publication-scans.", dir=repo / ".cache
     home.mkdir()
     tmp.mkdir()
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), TMPDIR=str(tmp), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 

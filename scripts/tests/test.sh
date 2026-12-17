@@ -16,13 +16,13 @@ readonly mode
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
 
-if [[ -n "${XCALYGRAPH_BLESS+x}" ]]; then
-  echo "test.sh: XCALYGRAPH_BLESS is set; refusing to run the gate" >&2
+if [[ -n "${SILPHSCOPE_BLESS+x}" ]]; then
+  echo "test.sh: SILPHSCOPE_BLESS is set; refusing to run the gate" >&2
   exit 2
 fi
 readonly TOOLCHAIN_HOME="${RUSTUP_HOME:-${HOME}/.rustup}"
 readonly PACKAGE_HOME="${CARGO_HOME:-${HOME}/.cargo}"
-for variable in ${!GIT_@} ${!XCALYGRAPH_@}; do unset "${variable}"; done
+for variable in ${!GIT_@} ${!SILPHSCOPE_@}; do unset "${variable}"; done
 unset BASH_ENV ENV CDPATH TAR_OPTIONS
 
 cd "${REPO_ROOT}"
@@ -59,5 +59,5 @@ bash "${REPO_ROOT}/scripts/utils/verification-source.sh" \
 # Green: the verification build is done with and costs disk until the next gate. After a failure it
 # stays, so the fix does not rebuild everything.
 case "${CARGO_TARGET_DIR}" in
-  */.xcalygraph-verification/*) rm -rf -- "${CARGO_TARGET_DIR}" ;;
+  */.silphscope-verification/*) rm -rf -- "${CARGO_TARGET_DIR}" ;;
 esac

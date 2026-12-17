@@ -12,9 +12,9 @@ use crate::infra::store::Store;
 #[test]
 #[ignore = "requires an isolated prebuilt index and question set"]
 fn measure_query_compute() -> Result<(), Box<dyn Error>> {
-    let store = PathBuf::from(std::env::var_os("XCALYGRAPH_BENCH_STORE").ok_or("missing store")?);
-    let questions = std::env::var_os("XCALYGRAPH_BENCH_QUESTIONS").ok_or("missing questions")?;
-    let samples: usize = std::env::var("XCALYGRAPH_BENCH_SAMPLES")?.parse()?;
+    let store = PathBuf::from(std::env::var_os("SILPHSCOPE_BENCH_STORE").ok_or("missing store")?);
+    let questions = std::env::var_os("SILPHSCOPE_BENCH_QUESTIONS").ok_or("missing questions")?;
+    let samples: usize = std::env::var("SILPHSCOPE_BENCH_SAMPLES")?.parse()?;
     if !(1..=1000).contains(&samples) {
         return Err("samples must be between 1 and 1000".into());
     }

@@ -39,11 +39,11 @@ import time
 
 source, before, after = (Path(name).resolve(strict=True) for name in sys.argv[1:4])
 runs, work, mode = int(sys.argv[4]), Path(sys.argv[5]), sys.argv[6]
-index = work / "tmp/xcalygraph-xcalygraph-benchmark" if mode == "--default-index" else work / "index"
+index = work / "tmp/silphscope-silphscope-benchmark" if mode == "--default-index" else work / "index"
 environment = dict(os.environ, HOME=str(work / "home"), TMPDIR=str(work / "tmp"),
-                   XDG_CONFIG_HOME=str(work / "home/config"), USER="xcalygraph-benchmark",
+                   XDG_CONFIG_HOME=str(work / "home/config"), USER="silphscope-benchmark",
                    GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
-environment.pop("XCALYGRAPH_INDEX_DIR", None)
+environment.pop("SILPHSCOPE_INDEX_DIR", None)
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -107,4 +107,4 @@ print(json.dumps({key: value for key, value in report.items() if key != "observa
 PYTHON
 env HOME="${WORK}/home" bash "${REPO_ROOT}/scripts/utils/prepare-corpus.sh" --verify "$1" >/dev/null
 echo "evidence: ${WORK}"
-( set -o noclobber; printf 'xcalygraph-cache-v1\n' > "${WORK}/.xcalygraph-disposable" )
+( set -o noclobber; printf 'silphscope-cache-v1\n' > "${WORK}/.silphscope-disposable" )

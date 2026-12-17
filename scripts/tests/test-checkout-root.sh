@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix="checkout-root.", dir=repo / ".cache") a
     sentinel = decoy / "sentinel"
     sentinel.write_text("preserve\n")
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "GITHUB_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                   if not key.startswith(("GIT_", "GITHUB_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")}
     environment.update(HOME=str(home), TMPDIR=str(tmp), CARGO_TARGET_DIR=str(target), CARGO_NET_OFFLINE="true",
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -53,12 +53,12 @@ with tempfile.TemporaryDirectory(prefix="checkout-root.", dir=repo / ".cache") a
     for count in (1, 2):
         root = work / ("project" + "\n" * count)
         (root / "src").mkdir(parents=True)
-        (root / "skills/xcalygraph").mkdir(parents=True)
-        (root / "Cargo.toml").write_text('[package]\nname="xcalygraph"\nversion="0.0.0"\nedition="2024"\n')
-        (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "xcalygraph"\nversion = "0.0.0"\n')
+        (root / "skills/silphscope").mkdir(parents=True)
+        (root / "Cargo.toml").write_text('[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n')
+        (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "silphscope"\nversion = "0.0.0"\n')
         (root / ".gitignore").write_text('/.cache/\n/dist/\n/research/\n')
         (root / "src/main.rs").write_text('fn main() { println!("CURRENT_CHECKOUT"); }\n')
-        (root / "skills/xcalygraph/SKILL.md").write_text("fixture skill\n")
+        (root / "skills/silphscope/SKILL.md").write_text("fixture skill\n")
         for relative in files:
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix="checkout-root.", dir=repo / ".cache") a
         assert json.loads(capture.stdout)["binary_sha256"] == hashlib.sha256(binary.read_bytes()).hexdigest()
         assert subprocess.check_output([str(binary)], text=True).strip() == "CURRENT_CHECKOUT"
         identity = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
-        assert (target / ".xcalygraph-verification" / identity).is_dir()
+        assert (target / ".silphscope-verification" / identity).is_dir()
         assert sentinel.read_text() == "preserve\n" and list(decoy.iterdir()) == [sentinel]
     print("PASS: exact newline-ending checkout roots, real guarded debug builds and script-tier ShellCheck failures")
 PYTHON

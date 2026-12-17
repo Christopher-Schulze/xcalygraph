@@ -705,7 +705,7 @@ impl<'a> Skim<'a> {
     }
 
     /// The engine's tagged-chain qualifier for an over-budget operand: head-first
-    /// `xcalygraph:chain:` steps when the operand is a pure member/call chain of
+    /// `silphscope:chain:` steps when the operand is a pure member/call chain of
     /// chain-step names (mirrors `tagged_chain` in the engine).
     fn chain_tag(&self, tokens: &[&Token]) -> Option<String> {
         fn is_step(text: &str) -> bool {

@@ -1,5 +1,5 @@
 //! Resolution golden tests: every directory under `tests/fixtures/resolve/` is a small root;
-//! its edges are compared with `<case>.edges`. `XCALYGRAPH_BLESS=1` rewrites them; every
+//! its edges are compared with `<case>.edges`. `SILPHSCOPE_BLESS=1` rewrites them; every
 //! blessed edge must be checked against the fixture source before commit.
 
 use std::collections::BTreeMap;
@@ -132,7 +132,7 @@ fn cases() -> Vec<PathBuf> {
 
 #[test]
 fn golden_edges_match() -> Result<(), Box<dyn std::error::Error>> {
-    let bless = std::env::var_os("XCALYGRAPH_BLESS").is_some();
+    let bless = std::env::var_os("SILPHSCOPE_BLESS").is_some();
     let mut failures = Vec::new();
     let all = cases();
     assert!(!all.is_empty(), "no resolution fixtures");

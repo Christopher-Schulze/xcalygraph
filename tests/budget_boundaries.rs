@@ -91,7 +91,7 @@ impl Fixture {
     }
 
     fn query(&self, args: &[&str], json: bool) -> io::Result<Output> {
-        let mut command = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &self.directory);
+        let mut command = support::command(env!("CARGO_BIN_EXE_silphscope"), &self.directory);
         command
             .args(args)
             .arg("-C")

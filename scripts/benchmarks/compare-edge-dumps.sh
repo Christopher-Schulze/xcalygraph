@@ -19,8 +19,8 @@ cd "${REPO_ROOT}"
 bash scripts/utils/check-build-space.sh
 # Facts do not depend on link-time optimization; the guard keeps its quick build.
 producer="$(CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-  cargo test --locked --release --no-run --bin xcalygraph --message-format=json 2>/dev/null |
-  jq -r 'select(.reason == "compiler-artifact" and .target.name == "xcalygraph" and .executable != null
+  cargo test --locked --release --no-run --bin silphscope --message-format=json 2>/dev/null |
+  jq -r 'select(.reason == "compiler-artifact" and .target.name == "silphscope" and .executable != null
     and (.target.kind | index("bin")) and .profile.test) | .executable' | tail -n 1)"
 [[ -x "${producer}" ]] || { echo "compare-edge-dumps.sh: no test binary" >&2; exit 1; }
 
@@ -29,7 +29,7 @@ export producer OUTPUT
 # One dump per corpus; parallel per corpus, because most corpora are small.
 # shellcheck disable=SC2016  # the inner shell expands its own arguments
 cut -f1,4 "${ROOTS}" | xargs -P 4 -L 1 bash -c '
-  XCALYGRAPH_DUMP_ROOT="$1" XCALYGRAPH_DUMP_FILE="${OUTPUT}/$0.edges.tsv" \
+  SILPHSCOPE_DUMP_ROOT="$1" SILPHSCOPE_DUMP_FILE="${OUTPUT}/$0.edges.tsv" \
     "${producer}" --ignored --exact resolve::tests::precision_tools::dump_edges >/dev/null 2>&1 ||
     { echo "compare-edge-dumps.sh: dump failed for $0" >&2; exit 255; }'
 

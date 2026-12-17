@@ -5,7 +5,7 @@ mod support;
 use std::error::Error;
 use std::fs;
 
-const BINARY: &str = env!("CARGO_BIN_EXE_xcalygraph");
+const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
 
 /// Path, length, modification time and mode of everything below `root`.
 fn tree_state(root: &std::path::Path) -> Result<Vec<String>, Box<dyn Error>> {
@@ -171,7 +171,7 @@ fn anchored_global_ignore_rules_do_not_depend_on_the_working_directory()
         let output = support::command(BINARY, &base)
             .current_dir(cwd)
             .env("GIT_CONFIG_GLOBAL", &config)
-            .env("XCALYGRAPH_INDEX_DIR", base.join(index))
+            .env("SILPHSCOPE_INDEX_DIR", base.join(index))
             .args(["map", "-C"])
             .arg(&root)
             .output()?;

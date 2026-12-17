@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
     home = work / "home"
     home.mkdir()
     base_environment = {key: value for key, value in os.environ.items()
-                        if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                        if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                         and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS", "RUSTC_WRAPPER",
                                         "RUSTC_WORKSPACE_WRAPPER")}
     base_environment.update(HOME=str(home), XDG_CONFIG_HOME=str(home / "config"), LC_ALL="C",
@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
         "printf 'writer payload\\n'\n"
         "if finish_output_writer; then\n"
         "  [[ \"${mode}\" != failure ]] || exit 98\n"
-        "  ( set -o noclobber; printf 'xcalygraph-cache-v1\\n' > \"${marker}\" )\n"
+        "  ( set -o noclobber; printf 'silphscope-cache-v1\\n' > \"${marker}\" )\n"
         "else\n"
         "  writer_status=$?\n"
         "  [[ \"${mode}\" == failure ]] || exit \"${writer_status}\"\n"
@@ -111,17 +111,17 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
         existing_output.write_bytes(b"pre-existing evidence\n")
         existing = subprocess.run(
             [shell, str(runner), str(writer_source), str(existing_case),
-             str(existing_case / ".xcalygraph-disposable"), "existing"],
+             str(existing_case / ".silphscope-disposable"), "existing"],
             env=shell_environment, capture_output=True)
         assert existing.returncode == 0, (version, existing.returncode, existing.stderr)
         assert existing_output.read_bytes() == b"pre-existing evidence\n", version
-        assert not (existing_case / ".xcalygraph-disposable").exists(), version
+        assert not (existing_case / ".silphscope-disposable").exists(), version
         assert not (existing_case / "results.txt.fifo").exists(), version
 
         for mode, writer_status in (("success", "0"), ("failure", "23")):
             case = work / f"{mode}-{number}"
             case.mkdir()
-            marker = case / ".xcalygraph-disposable"
+            marker = case / ".silphscope-disposable"
             observation = case / "writer-observation"
             finished = case / "writer-finished"
             environment = dict(shell_environment, WRITER_MARKER=str(marker),
@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
             assert finished.is_file(), (version, mode)
             if mode == "success":
                 assert result.returncode == 0, (version, result.returncode, result.stderr)
-                assert marker.read_bytes() == b"xcalygraph-cache-v1\n", version
+                assert marker.read_bytes() == b"silphscope-cache-v1\n", version
             else:
                 assert result.returncode == 23, (version, result.returncode, result.stderr)
                 assert not marker.exists(), version
@@ -147,7 +147,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
         mutant.write_text(original_helper.replace(wait_line, "  : # mutation: skip the writer wait\n", 1))
         mutant_case = work / f"mutation-{number}"
         mutant_case.mkdir()
-        marker = mutant_case / ".xcalygraph-disposable"
+        marker = mutant_case / ".silphscope-disposable"
         observation = mutant_case / "writer-observation"
         finished = mutant_case / "writer-finished"
         environment = dict(shell_environment, WRITER_MARKER=str(marker), WRITER_OBSERVATION=str(observation),
@@ -156,7 +156,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
                                   env=environment, capture_output=True)
         assert mutation.returncode == 0, (version, mutation.returncode, mutation.stderr)
         assert (mutant_case / "results.txt").read_bytes() == b"writer payload\n", version
-        assert marker.read_bytes() == b"xcalygraph-cache-v1\n", version
+        assert marker.read_bytes() == b"silphscope-cache-v1\n", version
         assert observation.read_bytes() == b"marker-present", version
         assert finished.is_file(), version
 
@@ -173,17 +173,17 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
             "printf 'legacy payload\\n'\n"
             "exec >&3 3>&-\n"
             "wait \"${tee_pid}\"\n"
-            "( set -o noclobber; printf 'xcalygraph-cache-v1\\n' > \"${work}/.xcalygraph-disposable\" )\n"
+            "( set -o noclobber; printf 'silphscope-cache-v1\\n' > \"${work}/.silphscope-disposable\" )\n"
         )
         legacy_result = subprocess.run([shell, str(legacy), str(legacy_case)],
                                        env=base_environment, capture_output=True)
         assert legacy_result.stdout == b"legacy payload\n", (version, legacy_result.stdout)
         assert (legacy_case / "results.txt").read_bytes() == legacy_result.stdout, version
         if version.startswith("3.2."):
-            assert legacy_result.returncode != 0 and not (legacy_case / ".xcalygraph-disposable").exists(), \
+            assert legacy_result.returncode != 0 and not (legacy_case / ".silphscope-disposable").exists(), \
                 (version, legacy_result.returncode, legacy_result.stderr)
         else:
-            assert legacy_result.returncode == 0 and (legacy_case / ".xcalygraph-disposable").is_file(), \
+            assert legacy_result.returncode == 0 and (legacy_case / ".silphscope-disposable").is_file(), \
                 (version, legacy_result.returncode, legacy_result.stderr)
 
     def tools_for_entrypoint(shell, label):
@@ -195,7 +195,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
         assert match, (label, result.stdout)
         evidence = Path(os.fsdecode(match.group(1)))
         assert (evidence / "results.txt").read_bytes() == result.stdout, label
-        assert (evidence / ".xcalygraph-disposable").read_bytes() == b"xcalygraph-cache-v1\n", label
+        assert (evidence / ".silphscope-disposable").read_bytes() == b"silphscope-cache-v1\n", label
         assert not (evidence / "results.txt.fifo").exists(), label
         return evidence
 
@@ -203,7 +203,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
     old_build = (
         'build_binary() {\n'
         '  bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"\n'
-        '  RUSTFLAGS="-Dwarnings" cargo build --release --locked --bin xcalygraph --message-format=json -q \\\n'
+        '  RUSTFLAGS="-Dwarnings" cargo build --release --locked --bin silphscope --message-format=json -q \\\n'
         '    | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh"\n'
         '}\n'
     )
@@ -219,7 +219,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
         (project / "src").mkdir()
         (project / ".gitignore").write_text(".cache/\n")
         (project / "src/main.rs").write_text('pub fn answer() -> &\'static str { "ok" }\n')
-        (questions / "xcalygraph.tsv").write_text("question\texpected\nfind answer\tsrc/main.rs::answer\n")
+        (questions / "silphscope.tsv").write_text("question\texpected\nfind answer\tsrc/main.rs::answer\n")
         (project / "scripts/benchmarks/run-evaluation.sh").write_text(evaluation_source)
         shutil.copyfile(writer_source, project / "scripts/benchmarks/output-writer.sh")
         utilities = project / "scripts/utils"
@@ -229,7 +229,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
         environment = tools_for_entrypoint(shell, f"evaluation-{number}")
         environment["EVALUATION_TEST_BINARY"] = str(binary)
         run = subprocess.run([shell, str(project / "scripts/benchmarks/run-evaluation.sh"),
-                              "--no-upstream", "--set", "writer-set", "xcalygraph"],
+                              "--no-upstream", "--set", "writer-set", "silphscope"],
                              cwd=project, env=environment, capture_output=True, timeout=120)
         verify_evidence(run, rb"evidence: ([^\s]+) \(identity\.tsv, misses-<corpus>\.txt, upstream-errors\.log\)",
                         f"run-evaluation Bash {version}")
@@ -237,7 +237,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
     original_depth = (repo / "scripts/benchmarks/compare-depth.sh").read_text()
     cargo_command = (
         '  env CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-${HOME}/.rustup}" \\\n'
-        '    HOME="${BENCHMARK_HOME}" XCALYGRAPH_DUMP_ROOT="${copy}" XCALYGRAPH_DUMP_FILE="${ours}" \\\n'
+        '    HOME="${BENCHMARK_HOME}" SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${ours}" \\\n'
         '    cargo test -q --release --locked dump_edges -- --ignored >/dev/null'
     )
     assert original_depth.count(cargo_command) == 1

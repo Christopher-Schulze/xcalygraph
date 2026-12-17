@@ -17,7 +17,7 @@ readonly REPO_ROOT
 readonly CACHE="${REPO_ROOT}/.cache"
 readonly AGE_HOURS="${1:-1}"
 readonly LIMIT_KIB=$((23 * 1024 * 1024 / 10))
-readonly MARKER=".xcalygraph-disposable"
+readonly MARKER=".silphscope-disposable"
 readonly KEEP_RUNS=2
 readonly SMALL_KIB=1024
 
@@ -57,7 +57,7 @@ prune_children() {
     done
     (( matched )) || continue
     [[ -f "${entry}/${MARKER}" && ! -L "${entry}/${MARKER}" ]] || continue
-    cmp -s "${entry}/${MARKER}" <(printf 'xcalygraph-cache-v1\n') || continue
+    cmp -s "${entry}/${MARKER}" <(printf 'silphscope-cache-v1\n') || continue
     if ! protected="$(find "${entry}" -name .keep -print -quit 2>/dev/null)"; then
       echo "prune-cache.sh: cannot inspect ${entry}; preserving it" >&2
       continue
@@ -116,7 +116,7 @@ for name in sorted(names, key=lambda name: os.stat(os.path.join(base, name)).st_
     entry="${runs[index]}"
     [[ -d "${entry}" && ! -L "${entry}" && ! -e "${entry}/.keep-full" && ! -e "${entry}/.compacted" ]] || continue
     [[ -f "${entry}/${MARKER}" && ! -L "${entry}/${MARKER}" ]] || continue
-    cmp -s "${entry}/${MARKER}" <(printf 'xcalygraph-cache-v1\n') || continue
+    cmp -s "${entry}/${MARKER}" <(printf 'silphscope-cache-v1\n') || continue
     if (( age_hours > 0 )); then
       aged="$(find "${entry}" -maxdepth 0 ${age_filter[@]+"${age_filter[@]}"} -print)" || return 1
       [[ -n "${aged}" ]] || continue

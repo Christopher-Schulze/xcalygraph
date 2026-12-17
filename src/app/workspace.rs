@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::error::AppError;
 use crate::cli::Options;
+use crate::infra::former_name;
 use crate::infra::store::{self, Store};
 
 /// The root being indexed and its index store.
@@ -35,7 +36,7 @@ impl Workspace {
         }
         let base = index_base(options.index_dir.as_deref(), &cwd);
         let default_base = (options.index_dir.is_none()
-            && env::var_os("XCALYGRAPH_INDEX_DIR").is_none_or(|value| value.is_empty()))
+            && env::var_os("SILPHSCOPE_INDEX_DIR").is_none_or(|value| value.is_empty()))
         .then(|| base.clone());
         Ok(Self {
             store: Store::new(store::index_dir(&base, &root)),
@@ -78,7 +79,11 @@ impl Workspace {
             }
         }
         if let Some(base) = &self.default_base {
-            for path in [base.clone(), self.root.join(LOCAL_DIR)] {
+            for path in [
+                base.clone(),
+                self.root.join(LOCAL_DIR),
+                self.root.join(former_name::LOCAL_DIR),
+            ] {
                 if path.starts_with(&self.root) && path != self.root && !excluded.contains(&path) {
                     excluded.push(path);
                 }
@@ -97,23 +102,23 @@ pub fn detect_root(cwd: &Path) -> PathBuf {
 }
 
 /// Index directory inside the root when the shared location is not writable.
-pub const LOCAL_DIR: &str = ".xcalygraph";
+pub const LOCAL_DIR: &str = ".silphscope";
 
-/// Index base: `--index-dir`, else `$XCALYGRAPH_INDEX_DIR`, else a per-user directory in the
+/// Index base: `--index-dir`, else `$SILPHSCOPE_INDEX_DIR`, else a per-user directory in the
 /// system temp directory. Indexes are disposable: a full build takes seconds, so the operating
 /// system's temp cleanup (reboot, unused files) bounds their number without a cleanup policy.
 pub fn index_base(flag: Option<&Path>, cwd: &Path) -> PathBuf {
     if let Some(dir) = flag {
         return absolute(cwd, dir);
     }
-    if let Some(dir) = env::var_os("XCALYGRAPH_INDEX_DIR").filter(|value| !value.is_empty()) {
+    if let Some(dir) = env::var_os("SILPHSCOPE_INDEX_DIR").filter(|value| !value.is_empty()) {
         return absolute(cwd, &PathBuf::from(dir));
     }
     let user = ["USER", "LOGNAME", "USERNAME"]
         .iter()
         .find_map(|name| env::var(name).ok().filter(|value| !value.is_empty()))
         .unwrap_or_else(|| "user".to_owned());
-    absolute(cwd, &env::temp_dir()).join(format!("xcalygraph-{user}"))
+    absolute(cwd, &env::temp_dir()).join(format!("silphscope-{user}"))
 }
 
 /// Creates the index base readable by its owner only (the temp directory may be shared).
@@ -221,7 +226,9 @@ mod tests {
             .ok_or_else(|| std::io::Error::other("missing fallback"))?;
         for workspace in [&shared, &local] {
             assert!(workspace.excluded().contains(&base));
-            assert!(workspace.excluded().contains(&root.join(LOCAL_DIR)));
+            for local in [LOCAL_DIR, former_name::LOCAL_DIR] {
+                assert!(workspace.excluded().contains(&root.join(local)));
+            }
         }
         assert!(local.local_fallback().is_none());
         Ok(())

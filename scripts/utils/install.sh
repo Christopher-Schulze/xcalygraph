@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Install xcalygraph from a GitHub release: verified binary in ~/.local/bin, agent skill in
-# ~/.agents/skills/xcalygraph, linked for Claude Code when ~/.claude exists.
+# Install SilphScope from a GitHub release: verified binary in ~/.local/bin, agent skill in
+# ~/.agents/skills/silphscope, linked for Claude Code when ~/.claude exists.
 # Usage (attached to every release, never fetched from main):
 #   curl -fsSL https://github.com/Christopher-Schulze/xcalygraph/releases/latest/download/install.sh | bash
 #   bash install.sh [--version X.Y.Z] [--no-skill]
-#   XCALYGRAPH_INSTALL_DIR=DIR   install directory (default ~/.local/bin)
-#   XCALYGRAPH_RELEASE_BASE=URL  release download base (default GitHub; file:// for tests)
+#   SILPHSCOPE_INSTALL_DIR=DIR   install directory (default ~/.local/bin)
+#   SILPHSCOPE_RELEASE_BASE=URL  release download base (default GitHub; file:// for tests)
 # Verifies the archive against SHA256SUMS and smoke-tests the binary before it replaces an
 # existing one. Shell profiles are never edited: a missing PATH entry is reported.
 # Requires: curl, tar, and shasum or sha256sum.
 set -euo pipefail
 
 readonly REPOSITORY="Christopher-Schulze/xcalygraph"
-readonly RELEASE_BASE="${XCALYGRAPH_RELEASE_BASE:-https://github.com/${REPOSITORY}/releases/download}"
-readonly BIN_DIR="${XCALYGRAPH_INSTALL_DIR:-${HOME}/.local/bin}"
+readonly RELEASE_BASE="${SILPHSCOPE_RELEASE_BASE:-https://github.com/${REPOSITORY}/releases/download}"
+readonly BIN_DIR="${SILPHSCOPE_INSTALL_DIR:-${HOME}/.local/bin}"
 
 say() { printf '>> %s\n' "$1" >&2; }
 die() { printf 'install.sh: %s\n' "$1" >&2; exit 1; }
@@ -48,8 +48,11 @@ if [[ -z "${version}" ]]; then
   [[ -n "${version}" ]] || die "no published release found"
 fi
 [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || die "invalid version ${version}"
+case "${version}" in
+  0.1.0 | 0.1.1 | 0.2.0) die "release ${version} carries the former name xcalygraph and no silphscope archive" ;;
+esac
 
-name="xcalygraph-${version}-${os}-${arch}"
+name="silphscope-${version}-${os}-${arch}"
 base="${RELEASE_BASE}/v${version}"
 work="$(mktemp -d)"
 temporary=""
@@ -72,28 +75,28 @@ fi
 [[ "${expected}" == "${actual}" ]] || die "checksum mismatch for ${name}.tar.gz"
 
 tar -C "${work}" -xzf "${work}/${name}.tar.gz"
-candidate="${work}/${name}/xcalygraph"
-[[ -x "${candidate}" ]] || die "archive contains no xcalygraph binary"
+candidate="${work}/${name}/silphscope"
+[[ -x "${candidate}" ]] || die "archive contains no silphscope binary"
 
 say "smoke test"
 reported="$("${candidate}" version 2>/dev/null | head -n 1 || true)"
-[[ "${reported}" == "xcalygraph ${version}" ]] \
+[[ "${reported}" == "silphscope ${version}" ]] \
   || die "downloaded binary failed its smoke test (reported '${reported}'); nothing was replaced"
 
 if (( skill )); then
   # The binary installs itself, the skill and the Claude Code link, and reports PATH problems.
-  XCALYGRAPH_INSTALL_DIR="${BIN_DIR}" "${candidate}" install
+  SILPHSCOPE_INSTALL_DIR="${BIN_DIR}" "${candidate}" install
 else
   mkdir -p "${BIN_DIR}"
-  [[ ! -d "${BIN_DIR}/xcalygraph" ]] || die "installation target is a directory: ${BIN_DIR}/xcalygraph"
-  temporary="$(mktemp "${BIN_DIR}/.xcalygraph.new.XXXXXXXX")" || die "cannot create a temporary binary in ${BIN_DIR}"
+  [[ ! -d "${BIN_DIR}/silphscope" ]] || die "installation target is a directory: ${BIN_DIR}/silphscope"
+  temporary="$(mktemp "${BIN_DIR}/.silphscope.new.XXXXXXXX")" || die "cannot create a temporary binary in ${BIN_DIR}"
   install -m 0755 "${candidate}" "${temporary}"
-  mv "${temporary}" "${BIN_DIR}/xcalygraph"
+  mv "${temporary}" "${BIN_DIR}/silphscope"
   temporary=""
-  echo "binary ${BIN_DIR}/xcalygraph installed"
+  echo "binary ${BIN_DIR}/silphscope installed"
   case ":${PATH}:" in
     *":${BIN_DIR}:"*) ;;
     *) echo "! ${BIN_DIR} is not on PATH; add: export PATH=\"${BIN_DIR}:\$PATH\"" ;;
   esac
 fi
-say "xcalygraph ${version} installed"
+say "silphscope ${version} installed"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compare two xcalygraph binaries on the same inputs: alternating runs, one index directory per
+# Compare two SilphScope binaries on the same inputs: alternating runs, one index directory per
 # binary, one private copy per refresh. Every later performance claim of the plan comes from here.
 # Usage: scripts/benchmarks/compare-binaries.sh [--runs N] [--rare WORD] [--common WORD] OLD NEW ROOT...
 #   Build, quiet query, rare-word and common-word find, show, one-file refresh after a body edit and
@@ -55,7 +55,7 @@ COUNTERS = {"rss": r"(\d+)\s+maximum resident set size", "footprint": r"(\d+)\s+
             "instructions": r"(\d+)\s+instructions retired"}
 
 def measured(tag, index, command, root, allowed=None):
-    environment = dict(os.environ, HOME=home, XCALYGRAPH_INDEX_DIR=index)
+    environment = dict(os.environ, HOME=home, SILPHSCOPE_INDEX_DIR=index)
     full = [binaries[tag], *command, "-C", root]
     if TIME:
         full = TIME + full
@@ -147,12 +147,12 @@ def manifest(root):
     return files, total, largest
 
 COMMENT = {".py": "# {}\n", ".rb": "# {}\n", ".sh": "# {}\n"}
-ADDED = {".go": "\nfunc XcalygraphEdit() {{}}\n", ".py": "\ndef xcalygraph_edit():\n    pass\n",
-         ".rs": "\npub fn xcalygraph_edit() {{}}\n", ".ts": "\nexport function xcalygraphEdit() {{}}\n",
-         ".js": "\nfunction xcalygraphEdit() {{}}\n", ".php": "\nfunction xcalygraphEdit() {{}}\n"}
+ADDED = {".go": "\nfunc SilphscopeEdit() {{}}\n", ".py": "\ndef silphscope_edit():\n    pass\n",
+         ".rs": "\npub fn silphscope_edit() {{}}\n", ".ts": "\nexport function silphscopeEdit() {{}}\n",
+         ".js": "\nfunction silphscopeEdit() {{}}\n", ".php": "\nfunction silphscopeEdit() {{}}\n"}
 
-NAMES = {".go": "XcalygraphEdit", ".py": "xcalygraph_edit", ".rs": "xcalygraph_edit",
-         ".ts": "xcalygraphEdit", ".js": "xcalygraphEdit", ".php": "xcalygraphEdit"}
+NAMES = {".go": "SilphscopeEdit", ".py": "silphscope_edit", ".rs": "silphscope_edit",
+         ".ts": "silphscopeEdit", ".js": "silphscopeEdit", ".php": "silphscopeEdit"}
 
 def edit_candidates(root):
     # Typical source sizes: the largest files are often generated or above the extraction limits.
@@ -250,7 +250,7 @@ for root in args.roots:
                     # Each run of one binary differs from its last: a line shift (body) or a new name.
                     counter[tag] += 1
                     if kind == "body":
-                        lines = comment.format("xcalygraph edit") * (1 + counter[tag] % 2)
+                        lines = comment.format("silphscope edit") * (1 + counter[tag] % 2)
                         edited = original[:head_end] + lines.encode() + original[head_end:]
                     else:
                         name = NAMES[extension]

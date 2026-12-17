@@ -88,7 +88,7 @@ for run in range(runs):
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
             start = time.perf_counter()
             subprocess.run([binary, "index", "-C", root], check=True, stdout=subprocess.DEVNULL,
-                           env=dict(os.environ, XCALYGRAPH_INDEX_DIR=index))
+                           env=dict(os.environ, SILPHSCOPE_INDEX_DIR=index))
             wall = time.perf_counter() - start
             after = resource.getrusage(resource.RUSAGE_CHILDREN)
         row = (wall, after.ru_utime - before.ru_utime, after.ru_stime - before.ru_stime)

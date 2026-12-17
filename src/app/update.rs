@@ -10,6 +10,7 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 
 use crate::extract::json::{self, Value};
+use crate::infra::former_name;
 
 use super::error::AppError;
 use super::install::VERSION;
@@ -26,9 +27,9 @@ pub struct Release {
     pub assets: Vec<(String, String)>,
 }
 
-/// Release metadata URL; `XCALYGRAPH_UPDATE_URL` overrides it (also `file://` paths).
+/// Release metadata URL; `SILPHSCOPE_UPDATE_URL` overrides it (also `file://` paths).
 fn latest_url() -> String {
-    std::env::var("XCALYGRAPH_UPDATE_URL").unwrap_or_else(|_| LATEST.to_owned())
+    std::env::var("SILPHSCOPE_UPDATE_URL").unwrap_or_else(|_| LATEST.to_owned())
 }
 
 /// Reads a URL (or `file://` path) in chunks, reporting the bytes to `progress` when given.
@@ -41,7 +42,7 @@ fn fetch(url: &str, progress: Option<&Progress>) -> Result<Vec<u8>, AppError> {
         let response = ureq::get(url)
             .header(
                 "User-Agent",
-                concat!("xcalygraph/", env!("CARGO_PKG_VERSION")),
+                concat!("silphscope/", env!("CARGO_PKG_VERSION")),
             )
             .call()
             .map_err(|error| AppError::Invalid(format!("download {url}: {error}")))?;
@@ -113,7 +114,7 @@ fn newer(candidate: &str, current: &str) -> bool {
     parse(candidate) > parse(current)
 }
 
-/// Asset name of this platform: `xcalygraph-<version>-<os>-<arch>.tar.gz`.
+/// Asset name of this platform: `silphscope-<version>-<os>-<arch>.tar.gz`.
 pub fn asset_name(version: &str) -> String {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
@@ -124,7 +125,7 @@ pub fn asset_name(version: &str) -> String {
         "x86_64" => "amd64",
         other => other,
     };
-    format!("xcalygraph-{version}-{os}-{arch}.tar.gz")
+    format!("silphscope-{version}-{os}-{arch}.tar.gz")
 }
 
 /// Checks the latest release; installs a newer one (download, checksum, smoke test, atomic
@@ -152,11 +153,11 @@ pub fn update(check: bool, progress: &mut Progress) -> Result<String, AppError> 
     if check {
         return Ok(if available {
             format!(
-                "update available: {VERSION} -> {}; run 'xcalygraph update'\n",
+                "update available: {VERSION} -> {}; run 'silphscope update'\n",
                 release.version
             )
         } else {
-            format!("xcalygraph {VERSION} is current\n")
+            format!("silphscope {VERSION} is current\n")
         });
     }
     let home = super::install::home()?;
@@ -165,7 +166,7 @@ pub fn update(check: bool, progress: &mut Progress) -> Result<String, AppError> 
         let line =
             super::install::install_skill(&home).inspect_err(|_| progress.fail("not written"))?;
         progress.pass(line.trim_end().trim_start_matches("skill "));
-        return Ok(format!("xcalygraph {VERSION} is current\n{line}"));
+        return Ok(format!("silphscope {VERSION} is current\n{line}"));
     }
     let exe = std::env::current_exe()
         .and_then(|path| path.canonicalize())
@@ -194,22 +195,22 @@ fn skill_with_new_binary(
         .map_err(|error| {
             progress.fail("new binary did not run");
             AppError::Invalid(format!(
-                "{replaced}, but it could not run to install the skill ({error}); run 'xcalygraph install'"
+                "{replaced}, but it could not run to install the skill ({error}); run 'silphscope install'"
             ))
         })?;
     let lines = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {
-        progress.fail("run 'xcalygraph install'");
+        progress.fail("run 'silphscope install'");
         let stderr = String::from_utf8_lossy(&output.stderr);
         let reason = stderr
             .lines()
             .find(|line| !line.trim().is_empty())
             .map_or_else(
                 || format!("exit {}", output.status.code().unwrap_or(-1)),
-                |line| line.trim().trim_start_matches("xcalygraph: ").to_owned(),
+                |line| line.trim().trim_start_matches("silphscope: ").to_owned(),
             );
         return Err(AppError::Invalid(format!(
-            "{replaced}, but the skill was not installed ({reason}); run 'xcalygraph install'"
+            "{replaced}, but the skill was not installed ({reason}); run 'silphscope install'"
         )));
     }
     progress.pass(
@@ -287,7 +288,7 @@ pub fn replace_binary(
         progress.fail("old binary kept");
         return Err(error);
     }
-    progress.pass(&format!("xcalygraph {} runs", release.version));
+    progress.pass(&format!("silphscope {} runs", release.version));
     progress.start("Publish");
     fs::rename(&temp, exe).map_err(|error| {
         let _ = fs::remove_file(&temp);
@@ -309,11 +310,12 @@ fn smoke_test(candidate: &Path, version: &str) -> Result<(), AppError> {
         .next()
         .unwrap_or_default()
         .to_owned();
-    if output.status.success() && first == format!("xcalygraph {version}") {
+    let expected = format!("{} {version}", former_name::reported(candidate));
+    if output.status.success() && first == expected {
         Ok(())
     } else {
         Err(AppError::Invalid(format!(
-            "downloaded binary failed its smoke test (reported '{first}', expected 'xcalygraph {version}')"
+            "downloaded binary failed its smoke test (reported '{first}', expected '{expected}')"
         )))
     }
 }
@@ -328,7 +330,7 @@ fn extract_binary(archive: &[u8]) -> Result<Vec<u8>, AppError> {
         let is_binary = entry
             .path()
             .ok()
-            .and_then(|path| path.file_name().map(|name| name == "xcalygraph"))
+            .and_then(|path| path.file_name().map(|name| name == "silphscope"))
             .unwrap_or(false);
         if is_binary {
             let mut bytes = Vec::new();
@@ -339,7 +341,7 @@ fn extract_binary(archive: &[u8]) -> Result<Vec<u8>, AppError> {
         }
     }
     Err(AppError::Invalid(
-        "release archive contains no xcalygraph binary".to_owned(),
+        "release archive contains no silphscope binary".to_owned(),
     ))
 }
 
@@ -356,7 +358,7 @@ mod tests {
         header.set_size(content.len() as u64);
         header.set_mode(0o755);
         header.set_cksum();
-        builder.append_data(&mut header, "xcalygraph-9.9.9/xcalygraph", content)?;
+        builder.append_data(&mut header, "silphscope-9.9.9/silphscope", content)?;
         builder.into_inner()?.finish()
     }
 
@@ -380,9 +382,9 @@ mod tests {
     #[test]
     fn verified_archive_replaces_the_binary() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("update")?;
-        let exe = dir.write("bin/xcalygraph", "old")?;
+        let exe = dir.write("bin/silphscope", "old")?;
         // The smoke test runs the candidate: a script that reports the release version.
-        let script = b"#!/bin/sh\necho 'xcalygraph 9.9.9'\n";
+        let script = b"#!/bin/sh\necho 'silphscope 9.9.9'\n";
         let bytes = archive(script)?;
         let sum: String = Sha256::digest(&bytes)
             .iter()
@@ -400,7 +402,7 @@ mod tests {
     #[test]
     fn checksum_mismatch_keeps_the_old_binary() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("update-bad")?;
-        let exe = dir.write("bin/xcalygraph", "old")?;
+        let exe = dir.write("bin/silphscope", "old")?;
         let bytes = archive(b"tampered")?;
         let result = replace_binary(
             &release(&dir, &bytes, &"0".repeat(64))?,
@@ -417,8 +419,8 @@ mod tests {
     #[test]
     fn failed_smoke_test_keeps_the_old_binary() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("update-smoke")?;
-        let exe = dir.write("bin/xcalygraph", "old")?;
-        let bytes = archive(b"#!/bin/sh\necho 'xcalygraph 0.0.0'\n")?;
+        let exe = dir.write("bin/silphscope", "old")?;
+        let bytes = archive(b"#!/bin/sh\necho 'silphscope 0.0.0'\n")?;
         let sum: String = Sha256::digest(&bytes)
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -439,7 +441,7 @@ mod tests {
     fn skill_phase_spawn_failure_reports_the_replaced_binary()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("update-spawn")?;
-        let missing = dir.path().join("bin/xcalygraph");
+        let missing = dir.path().join("bin/silphscope");
         let result = skill_with_new_binary(&missing, "9.9.9", &mut Progress::new(false, false));
         let Err(AppError::Invalid(message)) = result else {
             return Err("spawn failure must be an error".into());
@@ -448,13 +450,13 @@ mod tests {
             message.starts_with("binary updated to 9.9.9 at "),
             "{message}"
         );
-        assert!(message.ends_with("run 'xcalygraph install'"), "{message}");
+        assert!(message.ends_with("run 'silphscope install'"), "{message}");
         Ok(())
     }
 
     #[test]
     fn release_metadata_and_versions_parse() {
-        let json = r#"{"tag_name": "v1.2.3", "assets": [{"name": "a", "browser_download_url": "https://x/dl/xcalygraph-1.2.3-darwin-arm64.tar.gz"}, {"browser_download_url": "https://x/dl/SHA256SUMS"}]}"#;
+        let json = r#"{"tag_name": "v1.2.3", "assets": [{"name": "a", "browser_download_url": "https://x/dl/silphscope-1.2.3-darwin-arm64.tar.gz"}, {"browser_download_url": "https://x/dl/SHA256SUMS"}]}"#;
         let release = parse_release(json);
         assert_eq!(
             release,
@@ -462,8 +464,8 @@ mod tests {
                 version: "1.2.3".to_owned(),
                 assets: vec![
                     (
-                        "xcalygraph-1.2.3-darwin-arm64.tar.gz".to_owned(),
-                        "https://x/dl/xcalygraph-1.2.3-darwin-arm64.tar.gz".to_owned()
+                        "silphscope-1.2.3-darwin-arm64.tar.gz".to_owned(),
+                        "https://x/dl/silphscope-1.2.3-darwin-arm64.tar.gz".to_owned()
                     ),
                     (
                         "SHA256SUMS".to_owned(),
@@ -480,15 +482,15 @@ mod tests {
 
     #[test]
     fn release_metadata_uses_root_fields_and_typed_asset_urls() {
-        let json = r#"{"notes":"escaped \"tag_name\":\"v99.0.0\"","release":{"tag_name":"v88.0.0"},"tag_name":"v1.2.3","assets":[{"name":"archive","browser_download_url":"https:\/\/x.invalid/releases/xcalygraph-1.2.3-darwin-arm64.tar.gz"},{"browser_download_url":"file:///tmp/release\nwith-newline/SHA256SUMS"}]}"#;
+        let json = r#"{"notes":"escaped \"tag_name\":\"v99.0.0\"","release":{"tag_name":"v88.0.0"},"tag_name":"v1.2.3","assets":[{"name":"archive","browser_download_url":"https:\/\/x.invalid/releases/silphscope-1.2.3-darwin-arm64.tar.gz"},{"browser_download_url":"file:///tmp/release\nwith-newline/SHA256SUMS"}]}"#;
         assert_eq!(
             parse_release(json),
             Some(Release {
                 version: "1.2.3".to_owned(),
                 assets: vec![
                     (
-                        "xcalygraph-1.2.3-darwin-arm64.tar.gz".to_owned(),
-                        "https://x.invalid/releases/xcalygraph-1.2.3-darwin-arm64.tar.gz"
+                        "silphscope-1.2.3-darwin-arm64.tar.gz".to_owned(),
+                        "https://x.invalid/releases/silphscope-1.2.3-darwin-arm64.tar.gz"
                             .to_owned()
                     ),
                     (

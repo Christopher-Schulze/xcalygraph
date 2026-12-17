@@ -14,11 +14,11 @@ trap 'rm -rf -- "${work}"' EXIT
 mkdir "${work}/raw"
 CFLAGS_aarch64_apple_darwin="-fprofile-instr-generate" \
   RUSTFLAGS="-C link-arg=-fprofile-instr-generate" CARGO_TARGET_DIR="${work}/target" \
-  cargo build --release --locked --bin xcalygraph
+  cargo build --release --locked --bin silphscope
 while IFS=$'\t' read -r name _ _ root; do
   [[ "${name}" =~ ^(hono|ripgrep|httpx|cobra|gson|laravel\.io|axios)$ ]] || continue
-  LLVM_PROFILE_FILE="${work}/raw/%p.profraw" XCALYGRAPH_INDEX_DIR="${work}/index" \
-    "${work}/target/release/xcalygraph" index -C "${root}" > /dev/null
+  LLVM_PROFILE_FILE="${work}/raw/%p.profraw" SILPHSCOPE_INDEX_DIR="${work}/index" \
+    "${work}/target/release/silphscope" index -C "${root}" > /dev/null
   rm -rf -- "${work}/index"
 done < .cache/edge-baseline/roots.tsv
 xcrun llvm-profdata merge -o scripts/build/c-parser.profdata "${work}"/raw/*.profraw

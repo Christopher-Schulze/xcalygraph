@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Agent benchmark (docs/spec.md section 12): headless Codex (`codex exec`, model gpt-6-luna,
 # reasoning effort max; owner decision 2026-11-03) answers each question in three arms (no tool,
-# Graphify skill, xcalygraph skill); reports agent success and agent cost.
+# Graphify skill, SilphScope skill); reports agent success and agent cost.
 # Usage: scripts/benchmarks/run-agent-benchmark.sh [--run] [--runs N] CORPUS...
 #   Without --run it prints the planned invocations only (dry run). Real runs use the owner's
 #   ChatGPT login and need owner approval per milestone (AGENTS.md, Loop protocol).
@@ -20,7 +20,7 @@ readonly REPO_ROOT
 readonly WORK_BASE="${REPO_ROOT}/.cache/agent-benchmark"
 readonly QUESTIONS="${REPO_ROOT}/scripts/benchmarks/questions"
 readonly PRIVATE_LIST="${QUESTIONS}/private/corpora.tsv"
-readonly ARMS=(none graphify xcalygraph)
+readonly ARMS=(none graphify silphscope)
 readonly PROMPT_SUFFIX="Answer with the file path and the symbol name that answer the question, then stop."
 
 run=0
@@ -61,7 +61,7 @@ agent_flags=(exec --json --ephemeral --skip-git-repo-check --dangerously-bypass-
 corpus_root() {
   local private
   case "$1" in
-    xcalygraph) printf '%s' "${REPO_ROOT}" ;;
+    silphscope) printf '%s' "${REPO_ROOT}" ;;
     graphify) printf '%s' "${REPO_ROOT}/research/upstream/graphify" ;;
     *) if [[ "$1" =~ ^[A-Za-z0-9._/-]+$ && "$1" != *..* && -d "${REPO_ROOT}/research/corpora/$1" ]]; then
          printf '%s' "${REPO_ROOT}/research/corpora/$1"
@@ -226,7 +226,7 @@ prepare_home() {
   fi
   case "${arm}" in
     graphify) HOME="${home}" CODEX_HOME="${home}/.codex" graphify install --platform codex >/dev/null || return ;;
-    xcalygraph) HOME="${home}" "${binary}" install --skill-only >/dev/null || return ;;
+    silphscope) HOME="${home}" "${binary}" install --skill-only >/dev/null || return ;;
   esac
   echo "${home}"
 }
@@ -253,7 +253,7 @@ if sys.argv[4] == "--content":
             digest.update(block)
     if digest.hexdigest() != identity["binary_sha256"]:
         raise SystemExit("run-agent-benchmark.sh: captured binary content changed")
-skill_dir = home / ".agents/skills/xcalygraph"
+skill_dir = home / ".agents/skills/silphscope"
 if hashlib.sha256((skill_dir / "SKILL.md").read_bytes()).hexdigest() != identity["skill_sha256"]:
     raise SystemExit("run-agent-benchmark.sh: installed skill changed")
 PYTHON
@@ -262,7 +262,7 @@ PYTHON
 invoke_agent() {
   local arm="$1" home="$2" binary="$3" directory=""
   shift 3
-  if [[ "${arm}" == xcalygraph ]]; then directory="${binary%/*}"; fi
+  if [[ "${arm}" == silphscope ]]; then directory="${binary%/*}"; fi
   python3 -I -c '
 import os
 import shutil
@@ -275,15 +275,15 @@ program = shutil.which(sys.argv[4])
 if program is None:
     raise SystemExit("run-agent-benchmark.sh: " + sys.argv[4] + " missing")
 environment = {key: value for key, value in os.environ.items()
-               if not key.startswith(("BASH_FUNC_", "GIT_", "XCALYGRAPH_"))
+               if not key.startswith(("BASH_FUNC_", "GIT_", "SILPHSCOPE_"))
                and key not in ("BASH_ENV", "ENV", "ZDOTDIR", "CDPATH")}
 environment["HOME"] = home
 environment["CODEX_HOME"] = os.path.join(home, ".codex")
 environment["GIT_CONFIG_GLOBAL"] = os.devnull
 environment["GIT_CONFIG_NOSYSTEM"] = "1"
 # Only the arm tool may be reachable: drop PATH entries that provide another arm tool.
-foreign = {"none": ("xcalygraph", "graphify"), "xcalygraph": ("xcalygraph", "graphify"),
-           "graphify": ("xcalygraph",)}[arm]
+foreign = {"none": ("silphscope", "graphify"), "silphscope": ("silphscope", "graphify"),
+           "graphify": ("silphscope",)}[arm]
 entries = [entry for entry in environment.get("PATH", os.defpath).split(os.pathsep)
            if entry and not any(os.path.exists(os.path.join(entry, tool)) for tool in foreign)]
 if directory:
@@ -321,7 +321,7 @@ for line in open(trace, encoding="utf-8", errors="replace"):
         failed = True
 messages = [item.get("text") or "" for item in items if item.get("type") == "agent_message"]
 tools = [item for item in items if item.get("type") not in ("agent_message", "reasoning")]
-foreign = {"none": ("xcalygraph", "graphify"), "xcalygraph": ("graphify",), "graphify": ("xcalygraph",)}[arm]
+foreign = {"none": ("silphscope", "graphify"), "silphscope": ("graphify",), "graphify": ("silphscope",)}[arm]
 
 def invokes_foreign(item):
     # A leak runs another arm's tool: its name in command position, not a path or argument that
@@ -385,15 +385,15 @@ if (( run )); then
   [[ "${WORK}/bin" != *:* ]] || { echo "run-agent-benchmark.sh: binary directory cannot be represented in PATH" >&2; exit 1; }
   mkdir "${WORK}/bin"
   ( set -o noclobber; bash "${REPO_ROOT}/scripts/utils/guard-benchmark.sh" \
-      bash "${REPO_ROOT}/scripts/utils/capture-benchmark-binary.sh" --release "${WORK}/bin/xcalygraph" \
+      bash "${REPO_ROOT}/scripts/utils/capture-benchmark-binary.sh" --release "${WORK}/bin/silphscope" \
       > "${WORK}/binary-identity.json" )
 else
   WORK="${WORK_BASE}/run.<new>"
 fi
 readonly WORK
-readonly BINARY="${WORK}/bin/xcalygraph"
+readonly BINARY="${WORK}/bin/silphscope"
 readonly IDENTITY="${WORK}/binary-identity.json"
-last_xcalygraph_home=""
+last_silphscope_home=""
 results="${WORK}/results.tsv"
 for corpus in "${selected_corpora[@]}"; do
   root="$(corpus_root "${corpus}" && printf '.')"
@@ -405,9 +405,9 @@ for corpus in "${selected_corpora[@]}"; do
     workspace="${WORK}/corpora/${corpus//\//-}-${arm}"
     if (( run )); then
       home="$(prepare_home "${arm}" "${WORK}" "${BINARY}")"
-      if [[ "${arm}" == xcalygraph ]]; then
+      if [[ "${arm}" == silphscope ]]; then
         verify_arm "${home}" "${BINARY}" "${IDENTITY}" --content
-        last_xcalygraph_home="${home}"
+        last_silphscope_home="${home}"
       fi
       # One copy per arm: tool output written into the tree (graphify-out/) must not reach another arm.
       snapshot_corpus "${root}" "${workspace}" || { echo "run-agent-benchmark.sh: ${corpus}: snapshot failed" >&2; exit 1; }
@@ -425,13 +425,13 @@ for corpus in "${selected_corpora[@]}"; do
           continue
         fi
         trace="${WORK}/traces/${corpus//\//-}-${arm}-q${number}-r${attempt}.jsonl"
-        if [[ "${arm}" == xcalygraph ]]; then verify_arm "${home}" "${BINARY}" "${IDENTITY}"; fi
+        if [[ "${arm}" == silphscope ]]; then verify_arm "${home}" "${BINARY}" "${IDENTITY}"; fi
         # A failed agent process is recorded as status error; its trace stays for inspection.
         started="$(python3 -I -c 'import time; print(time.monotonic_ns() // 1000000)')"
         ( cd "${workspace}" && invoke_agent "${arm}" "${home}" "${BINARY}" codex "${agent_flags[@]}" \
             "${question} ${PROMPT_SUFFIX}" < /dev/null ) > "${trace}" 2> "${trace%.jsonl}.stderr" || true
         elapsed=$(( $(python3 -I -c 'import time; print(time.monotonic_ns() // 1000000)') - started ))
-        if [[ "${arm}" == xcalygraph ]]; then verify_arm "${home}" "${BINARY}" "${IDENTITY}"; fi
+        if [[ "${arm}" == silphscope ]]; then verify_arm "${home}" "${BINARY}" "${IDENTITY}"; fi
         answer="$(answer_text "${trace}")"
         matched="$(score_answer "${path}" "${answer}" "${workspace}")" || exit 1
         measures="$(evaluate_trace "${trace}" "${arm}" "${matched}" "${expected}" "${elapsed}")" || exit 1
@@ -441,8 +441,8 @@ for corpus in "${selected_corpora[@]}"; do
   done
 done
 if (( run )); then
-  if [[ -n "${last_xcalygraph_home}" ]]; then
-    verify_arm "${last_xcalygraph_home}" "${BINARY}" "${IDENTITY}" --content
+  if [[ -n "${last_silphscope_home}" ]]; then
+    verify_arm "${last_silphscope_home}" "${BINARY}" "${IDENTITY}" --content
   fi
   # Evidence is results.tsv, traces/ and the identities; corpus copies, agent homes (tool caches,
   # indexes) and the binary copy are gigabytes and reproducible.

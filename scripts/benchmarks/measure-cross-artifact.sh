@@ -111,7 +111,7 @@ def score(case, answer):
 with (repo / 'scripts/benchmarks/questions/cross-artifact.tsv').open() as manifest:
     cases = list(csv.DictReader(manifest, delimiter='\t'))
 complete = false_joins = 0
-with tempfile.TemporaryDirectory(prefix='xcalygraph-cross-') as index:
+with tempfile.TemporaryDirectory(prefix='silphscope-cross-') as index:
     roots = {case['corpus']: repo / 'research/corpora' / case['corpus'] for case in cases}
     for root in roots.values():
         subprocess.run([binary, 'index', '-C', root, '--index-dir', index], check=True, stdout=subprocess.DEVNULL)

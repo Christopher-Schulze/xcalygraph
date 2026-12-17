@@ -21,7 +21,7 @@ repo = Path(sys.argv[1])
 target = Path(os.environ.get("CARGO_TARGET_DIR", repo / "target"))
 if not target.is_absolute():
     target = repo / target
-binary = Path(sys.argv[2]).resolve(strict=True) if sys.argv[2] else (target / "debug/xcalygraph").resolve(strict=True)
+binary = Path(sys.argv[2]).resolve(strict=True) if sys.argv[2] else (target / "debug/silphscope").resolve(strict=True)
 with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache") as temporary:
     work = Path(temporary)
     root = work / "repo\n\n"
@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache
     inherited = dict(os.environ, TEST_CARGO_PROBE=str(function_marker))
     inherited["BASH_FUNC_cargo%%"] = '() { printf invoked > "$TEST_CARGO_PROBE"; return 127; }'
     environment = {key: value for key, value in inherited.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), TMPDIR=str(temporary_directory), XDG_CONFIG_HOME=str(home / "config"),
                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
@@ -179,7 +179,7 @@ with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache
     run = subprocess.run(arguments, env=environment, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr + run.stdout
     final_evidence = evidence(run)
-    assert (final_evidence / ".xcalygraph-disposable").read_bytes() == b"xcalygraph-cache-v1\n"
+    assert (final_evidence / ".silphscope-disposable").read_bytes() == b"silphscope-cache-v1\n"
     report = json.loads((final_evidence / "report.json").read_text())
     public = json.loads((final_evidence / "public-report.json").read_text())
     assert public["manifest_sha256"] == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
@@ -201,20 +201,20 @@ with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache
     repeat = subprocess.run(arguments, env=environment, capture_output=True, text=True)
     assert repeat.returncode != 0 and "already evaluated" in repeat.stderr
     failed, = set((root / ".cache/evaluation").glob("sealed.*")) - existing
-    assert not (failed / ".xcalygraph-disposable").exists()
+    assert not (failed / ".silphscope-disposable").exists()
     assert len(list((root / ".cache/evaluation").glob("sealed.*/report.json"))) == 1
     validation = subprocess.run(arguments[:3] + ["validate", arguments[4]], env=environment,
                                 capture_output=True, text=True)
     assert validation.returncode == 0, validation.stderr + validation.stdout
     validated = evidence(validation)
-    assert (validated / ".xcalygraph-disposable").read_bytes() == b"xcalygraph-cache-v1\n"
-    assert not (root / ".cache/evaluation/exposure/.xcalygraph-disposable").exists()
+    assert (validated / ".silphscope-disposable").read_bytes() == b"silphscope-cache-v1\n"
+    assert not (root / ".cache/evaluation/exposure/.silphscope-disposable").exists()
     focused = subprocess.run(arguments[:3] + ["development", arguments[4], "--budget", "600",
                                               "--reuse-graphify", str(final_evidence)],
                              env=environment, capture_output=True, text=True)
     assert focused.returncode == 0, focused.stderr + focused.stdout
     focused_evidence = evidence(focused)
-    assert (focused_evidence / ".xcalygraph-disposable").read_bytes() == b"xcalygraph-cache-v1\n"
+    assert (focused_evidence / ".silphscope-disposable").read_bytes() == b"silphscope-cache-v1\n"
     identity = json.loads((focused_evidence / "identity.json").read_text())
     focused_report = json.loads((focused_evidence / "report.json").read_text())
     focused_public = json.loads((focused_evidence / "public-report.json").read_text())

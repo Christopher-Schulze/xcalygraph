@@ -44,10 +44,10 @@ fn milliseconds(duration: Duration) -> f64 {
 }
 
 #[test]
-#[ignore = "development measurement: needs XCALYGRAPH_COST_ROOT"]
+#[ignore = "development measurement: needs SILPHSCOPE_COST_ROOT"]
 fn query_cost() -> Result<(), Box<dyn std::error::Error>> {
-    let root = std::env::var("XCALYGRAPH_COST_ROOT")?;
-    let patterns = std::env::var_os("XCALYGRAPH_COST_PATTERNS").is_some();
+    let root = std::env::var("SILPHSCOPE_COST_ROOT")?;
+    let patterns = std::env::var_os("SILPHSCOPE_COST_PATTERNS").is_some();
     let changes = scan::scan(Path::new(&root), &[], &[], i64::MAX, None)?;
     let mut groups: BTreeMap<(String, usize), (&'static str, Language, Vec<String>)> =
         BTreeMap::new();

@@ -123,7 +123,7 @@ fn commonjs_callable_exports_keep_their_identity_and_namespace() -> Result<(), B
             directory.join("main.js"),
             "const renamed = require('./provider');\nfunction caller() { renamed(); }\n",
         )?;
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &root)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
             .args(["show", "caller", "--exact", "-C"])
             .arg(&directory)
             .output()?;
@@ -137,7 +137,7 @@ fn commonjs_callable_exports_keep_their_identity_and_namespace() -> Result<(), B
         directory.join("provider.js"),
         "module.exports = function selected() {};\nfunction unrelated() { selected(); }\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &root)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
         .args(["show", "unrelated", "--exact", "-C"])
         .arg(&directory)
         .output()?;
@@ -154,7 +154,7 @@ fn commonjs_callable_exports_keep_their_identity_and_namespace() -> Result<(), B
         directory.join("main.js"),
         "import { selected } from './provider.js';\nfunction caller() { selected(); }\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &root)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
         .args(["show", "caller", "--exact", "-C"])
         .arg(&directory)
         .output()?;
@@ -167,7 +167,7 @@ fn commonjs_callable_exports_keep_their_identity_and_namespace() -> Result<(), B
         directory.join("page.html"),
         "<h1>Guide</h1>\n<script>module.exports = function selected() {};</script>\n<script>function unrelated() { selected(); }</script>\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &root)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
         .args(["show", "unrelated", "--exact", "-C"])
         .arg(&directory)
         .output()?;
@@ -184,7 +184,7 @@ fn commonjs_callable_exports_keep_their_identity_and_namespace() -> Result<(), B
         directory.join("payment.proto"),
         "syntax = \"proto3\";\nservice Payment {\n  rpc Charge(Request) returns (Response);\n}\nmessage Request {}\nmessage Response {}\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &root)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
         .args(["show", "charge", "--json", "-C"])
         .arg(&directory)
         .output()?;
@@ -205,7 +205,7 @@ fn commonjs_callable_exports_keep_their_identity_and_namespace() -> Result<(), B
         directory.join("main.js"),
         "const renamed = require('./index');\nconst namespace = require('./provider');\nfunction caller() { renamed(); namespace.extra(); renamed.decoy(); }\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &root)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
         .args(["show", "caller", "--exact", "-C"])
         .arg(&directory)
         .output()?;
@@ -259,7 +259,7 @@ fn commonjs_callable_exports_keep_their_identity_and_namespace() -> Result<(), B
             "function selected() {}\nmodule.exports = selected;\n",
         )?;
         fs::write(directory.join("main.js"), main)?;
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &root)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
             .args(["show", "caller", "--exact", "-C"])
             .arg(&directory)
             .output()?;
@@ -299,7 +299,7 @@ fn commonjs_callable_exports_keep_their_identity_and_namespace() -> Result<(), B
             directory.join("main.js"),
             "var renamed = require('./provider');\nfunction caller() { renamed(); }\n",
         )?;
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &root)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
             .args(["show", "caller", "--exact", "-C"])
             .arg(&directory)
             .output()?;
@@ -380,7 +380,7 @@ fn commonjs_class_exports_require_constructor_syntax() -> Result<(), Box<dyn Err
                 "class Service {}\nmodule.exports = Service;\n",
             )?;
         }
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &root)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
             .args(["show", "caller", "--exact", "-C"])
             .arg(&directory)
             .output()?;

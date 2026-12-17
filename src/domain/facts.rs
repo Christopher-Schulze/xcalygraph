@@ -228,7 +228,7 @@ pub const NO_ARITY: u8 = u8::MAX;
 
 /// Qualifier of a path literal below a computed base (`root / "src/main.rs"`): the same-named
 /// repository file is an inference, a missing one proves nothing.
-pub const COMPUTED_BASE: &str = "xcalygraph:computed-base";
+pub const COMPUTED_BASE: &str = "silphscope:computed-base";
 
 /// Binding type of a name bound by a destructuring pattern: its value exists, its type is unknown.
 pub const PATTERN_BINDING: &str = "pattern:";
@@ -238,7 +238,7 @@ pub const NO_BYTE: u32 = u32::MAX;
 
 /// Internal qualifier tag for Rust `#[path] mod` facts. The payload is two UTF-8 byte-length
 /// prefixed fields: the declared logical module suffix and the inline path context.
-pub const RUST_MODULE_PATH_REF_PREFIX: &str = "xcalygraph:rust-module-path:";
+pub const RUST_MODULE_PATH_REF_PREFIX: &str = "silphscope:rust-module-path:";
 
 /// Qualifier source-text budget in characters; longer member-call chains are recorded as steps.
 pub const QUALIFIER_TEXT_BUDGET: usize = 80;
@@ -247,7 +247,7 @@ pub const QUALIFIER_TEXT_BUDGET: usize = 80;
 /// The payload is head-first steps joined by `,`: `name`, `name()` for calls and trailing
 /// `?` per try operator. A Rust payload starting with `@byte:tries` shares a preceding
 /// method reference and appends any intervening field steps.
-pub const CHAIN_QUALIFIER_PREFIX: &str = "xcalygraph:chain:";
+pub const CHAIN_QUALIFIER_PREFIX: &str = "silphscope:chain:";
 
 pub fn rust_module_path_ref_qualifier(module_path: &str, inline_path: &str) -> String {
     let mut qualifier = String::with_capacity(
@@ -1127,7 +1127,7 @@ mod tests {
         );
         assert_eq!(rust_module_path_ref_context("receiver"), None);
         assert_eq!(
-            rust_module_path_ref_context("xcalygraph:rust-module-path:99:x"),
+            rust_module_path_ref_context("silphscope:rust-module-path:99:x"),
             None
         );
     }

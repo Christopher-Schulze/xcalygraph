@@ -1,4 +1,4 @@
-# xcalygraph Specification
+# SilphScope Specification
 
 ## 1. Scope
 
@@ -8,7 +8,7 @@
 
 ## 2. Command line
 
-Syntax: `xcalygraph <command> [args] [flags]`.
+Syntax: `silphscope <command> [args] [flags]`.
 
 | flag | default | description |
 |------|---------|-------------|
@@ -16,7 +16,7 @@ Syntax: `xcalygraph <command> [args] [flags]`.
 | `-b, --budget N` | per command | output budget in tokens; estimate = ceil(bytes / 3); stdout of every query, truncation line, ambiguity candidates and `impact` run commands included, is at most 3N bytes; tiny budgets use a compact or count-free truncation marker, including `{}` for the smallest JSON budgets |
 | `--json` | off | JSON Lines instead of text (section 8) |
 | `--read-only` | off | never create or refresh the index; exit 5 if missing or stale |
-| `--index-dir PATH` | nonempty `$XCALYGRAPH_INDEX_DIR`, else `<system temp directory>/xcalygraph-<user>` (created mode at most 0700); on actual shared-index location failure, `<root>/.xcalygraph/` with a one-line notice | index base directory; explicit paths never fall back |
+| `--index-dir PATH` | nonempty `$SILPHSCOPE_INDEX_DIR`, else `<system temp directory>/silphscope-<user>` (created mode at most 0700); on actual shared-index location failure, `<root>/.silphscope/` with a one-line notice | index base directory; explicit paths never fall back |
 | `-p, --path GLOB` | whole root | keep results whose root-relative path matches GLOB (gitignore glob syntax); repeatable |
 | `-l, --lang LIST` | all | comma-separated language ids (section 3) |
 | `-k, --kind LIST` | all | comma-separated symbol kinds (section 5) |
@@ -34,7 +34,7 @@ Syntax: `xcalygraph <command> [args] [flags]`.
 | `audit` | none | 2000 | dead code, cycles, stale doc references, env drift, unreferenced assets, hidden coupling, hotspots (7.7) |
 | `index` | none | none | explicit build or refresh |
 | `ls` | none | none | indexes in the index base: root, size, last use, `missing` when the root is gone, totals |
-| `clean` | `[ROOT...] [--missing]` | none | delete verified indexes in the index base; with ROOTs only theirs (also their local index under `<root>/.xcalygraph/`); `--missing` only those whose root is gone; preserve and report unverified entries |
+| `clean` | `[ROOT...] [--missing]` | none | delete verified indexes in the index base; with ROOTs only theirs (also their local index under `<root>/.silphscope/`); `--missing` only those whose root is gone; preserve and report unverified entries |
 | `install` | `[--no-link] [--skill-only]` | none | install the running binary, the embedded skill and the Claude Code link (section 10) |
 | `update` | `[--check]` | none | self-update the binary, then refresh a stale skill |
 | `version` | none | none | binary, index format and installed skill versions |
@@ -45,7 +45,7 @@ Syntax: `xcalygraph <command> [args] [flags]`.
 - Filters (`-p`, `-l`, `-k`, `--exact`, `--no-tests`) apply to every query command and restrict seeds, expansions and listed facts alike: every NAME form (an excluded file or `path:line` is no match), `path` searches only the subgraph of included nodes, `impact` traverses the whole graph but lists only included dependents, tests and their run lines, and `map` module sections (cycles, layers, externals) show only modules with an included file. `map` and `audit` cycles are recomputed on that induced module graph so excluded intermediates cannot create a reported cycle. `-k` restricts symbols; a file NAME, file-level facts and import hops stay usable.
 - NAME forms: `qualified.name`; `path:line`; `path::name`; bare name (must be unique). Resolution checks the input as a file path first (including the existing `./` alias), then its surrounding-whitespace-trimmed form before locator syntax; a matching file path wins a collision. On a normal NAME miss, `show` resolves local ECMAScript export aliases, reporting ambiguity among eligible declarations and accepting file qualification; unreadable fact shards are errors.
 - Aliases: `-h`, `--help` = `help`; `<command> -h|--help` = `help <command>`; `-V`, `--version` = `version`.
-- Usage errors: one stderr line `xcalygraph: <error>; run 'xcalygraph help'`, exit 2. A reader that closes stdout early is not an error.
+- Usage errors: one stderr line `silphscope: <error>; run 'silphscope help'`, exit 2. A reader that closes stdout early is not an error.
 
 | exit code | meaning |
 |-----------|---------|
@@ -123,7 +123,7 @@ Syntax: `xcalygraph <command> [args] [flags]`.
 
 - Detection: longest suffix wins (`.blade.php` before `.php`). Ambiguous suffixes are decided by content markers in the first 8 KiB, else role `other`: `.h` (Objective-C on `@interface` or `#import`, C++ on `class`, `namespace`, `template` or a C++ sibling with the same stem, else C; a sibling appearing, disappearing, being renamed or ignored reclassifies the unchanged header, so an update equals a fresh build); `.m` (Objective-C on `#import`, `@interface` or `@implementation`); `.inc`, `.pp` (Pascal on `unit`, `procedure`, `function` or `begin`); `.cl` (Common Lisp on a leading `(`); `.cls` (Apex on `class` or `interface` with an access modifier).
 - Embedded code: HTML inline classic JavaScript (missing/empty `type`, a JavaScript MIME essence, or a legacy `language` value) and module scripts with literal attribute values are parsed per block with function body terms kept on their owning symbols; external `src`, data blocks, comments, declarations, CDATA, inert `<template>` and `<noscript>` contents, classic `nomodule` scripts and unclosed blocks are omitted. Vue, Svelte and Astro `<script>` blocks are extracted in their language; Markdown fenced code contributes mentions only.
-- Ignore rules, lowest to highest precedence: global git excludes (`$XDG_CONFIG_HOME/git/ignore`), `.git/info/exclude`, nested `.gitignore`, nested `.xcalygraphignore` (gitignore syntax).
+- Ignore rules, lowest to highest precedence: global git excludes (`$XDG_CONFIG_HOME/git/ignore`), `.git/info/exclude`, nested `.gitignore`, nested `.silphscopeignore` (gitignore syntax). `.xcalygraphignore`, the former name, still applies, directly below `.silphscopeignore`.
 - Always pruned: `.git`, `.hg`, `.svn`, `node_modules`, `__pycache__`, `graphify-out`, directories containing `CACHEDIR.TAG` or `pyvenv.cfg`, `vendor` next to `go.mod` when `vendor/modules.txt` exists.
 - Hidden files are indexed; symlinks are not followed.
 
@@ -138,7 +138,7 @@ Freshness:
 3. New, changed and deleted files form the change set; an empty change set answers from the existing index without writes.
 4. A format or extraction version mismatch triggers a full rebuild.
 5. Resolution tiers for a refresh against a valid previous image: tier 1 (every changed surface unchanged) resolves only the changed files; tier 2 (a surface changed) also resolves every file mentioning a changed name plus the module mates and importers of the seeded files; clean outcomes are reconstructed from the previous image. Tier 3, a whole-root resolve on the same mapped data, fires on: a pending rebuild; any added or deleted file; a changed file that can carry manifest facts (by file kind, parseable or not); a role or file-type change; a re-export-bearing changed file under tier 2; a module reassignment against the image; or any verification failure while planning or reconstructing. No dirty-share threshold: at a full seed tier 2 resolves what tier 3 resolves.
-6. Quiet fingerprint check (macOS bulk walk): the image stores each walked directory's XXH3-128 over its raw `getattrlistbulk` buffers with the walker's exact attribute set (no fingerprint inside the racy window or after a denied listing) and one record per consulted rule file (in-tree `.gitignore`, `.xcalygraphignore`, `.git/info/exclude`; every ancestor's rule candidates; the global-excludes resolution inputs — the resolved excludes file, captured before the walk via `gitconfig_excludes_path()`, plus the config candidate files the resolution consults (`GIT_CONFIG_GLOBAL`, `$HOME/.gitconfig`, the XDG git config, the system config, the default excludes path), whose stored candidate set and hashes stand in for re-resolving at check time). A quiet check re-hashes each directory buffer and re-stats and re-hashes each rule record, opening directories by component below the root descriptor; any mismatch or doubt runs the entry-level walk for the whole root. Buffer order is not contractual: a reordered buffer only costs the entry-level path. Other platforms always walk entry-level.
+6. Quiet fingerprint check (macOS bulk walk): the image stores each walked directory's XXH3-128 over its raw `getattrlistbulk` buffers with the walker's exact attribute set (no fingerprint inside the racy window or after a denied listing) and one record per consulted rule file (in-tree `.gitignore`, own ignore files, `.git/info/exclude`; every ancestor's rule candidates; the global-excludes resolution inputs — the resolved excludes file, captured before the walk via `gitconfig_excludes_path()`, plus the config candidate files the resolution consults (`GIT_CONFIG_GLOBAL`, `$HOME/.gitconfig`, the XDG git config, the system config, the default excludes path), whose stored candidate set and hashes stand in for re-resolving at check time). A quiet check re-hashes each directory buffer and re-stats and re-hashes each rule record, opening directories by component below the root descriptor; any mismatch or doubt runs the entry-level walk for the whole root. Buffer order is not contractual: a reordered buffer only costs the entry-level path. Other platforms always walk entry-level.
 
 - Locking: writers hold an exclusive advisory lock on an unshared regular `<index>/lock` file, waiting at most 30 s before exit 1; symlinks and hard-linked lock files are rejected; readers never lock and map the files current at open time.
 - Parallelism: walk, hashing, extraction and per-file resolution run on a work-stealing pool sized to the available cores; one parser and one reusable arena per worker, reset per file.
@@ -393,27 +393,28 @@ Location: `<index-dir>/<root basename>-<XXH3-64 hex of the canonical root path>/
 - Encoding: little-endian fixed-size records; strings as (offset, length) into string tables; 64-byte aligned sections; header with magic, format version, payload length, block-table checksum (offset 32) and directory checksum (offset 40); the directory has one entry per section plus a final block-checksum table entry (`u32` block count and one XXH3-64 per 64 KiB block per section); fact records include a per-file coverage status, the source XXH3-128 hash, sparse source identities, packed import re-export/type-only flags, exact reference/declaration byte positions, optional half-open binding visibility ranges and Rust Unix/non-Unix gate flags; derived records include validated sparse TypeScript interface groups; fact shard sections deflated; search postings as delta-varint (node, term frequencies) pairs. `derived` is a segmented image (kind `Image`, format 34): 128 segments by the top 7 bits of the 40-bit path hash, each with symbol, outgoing-symbol, outgoing-file and incoming sections (12-byte records, rebased offsets), plus global sections at legacy slots (symbol and adjacency slots empty) including per-file surface hashes, per-file ambiguous names and the persisted name-hash mention index (name hash to files over every reference kind) for tier-1/tier-2 incremental refresh (TASK 217), plus per-directory bulk-listing fingerprints and consulted rule-file records for the quiet freshness check (TASK 232); files are segment-major, symbols keep extraction order inside their file, node numbering stays symbol-first then files.
 - Writes: new exclusively created temp file in the same directory (`O_CREAT|O_EXCL`; an existing entry or symlink is skipped, never opened) -> rename; no fsync; unchanged files untouched; install and update use the same primitive. `derived` publication clones the current image (`clonefile`/`FICLONE` where available), patches changed sections (same-length in place, others appended with directory updates), recomputes the block table and checksums, and renames the clone over the original; a whole rewrite replaces patching when no valid image or clone is available or more than half of the file is free space. A checksum mismatch or truncation rebuilds that file.
 - Reads: memory-mapped, zero-copy. Open verifies header, directory checksum, section bounds and the block table only; every query block-verifies the global tables and segment symbol sections at open, and the string blob, postings and segment adjacency by touched range on use, memoized per block.
-- Listing and safe cleanup also recognize format-8 through format-15, format-21 and format-22 containers; queries require the current format and writable queries rebuild older indexes.
+- Listing and safe cleanup recognize the current format and, once there is one, earlier formats with the same envelope; queries require the current format and writable queries rebuild older indexes.
 
 ## 10. Skill, install, update
 
 | item | value |
 |------|-------|
-| source | `skills/xcalygraph/SKILL.md`, embedded in the binary |
+| source | `skills/silphscope/SKILL.md`, embedded in the binary |
 | content | purpose; how the index comes into being; how far facts and empty answers can be trusted; which command fits which question and when `rg` or direct reads are better; every command; NAME forms; useful flags; output markers; exit codes |
 | size | max 1000 tokens |
-| install | running binary -> `~/.local/bin/xcalygraph` (`$XCALYGRAPH_INSTALL_DIR`) by temp file plus rename unless it runs from there; skill -> `~/.agents/skills/xcalygraph/SKILL.md` plus `.version` stamp, written atomically; symlink `~/.claude/skills/xcalygraph` -> skill directory when `~/.claude` exists and the link is absent (`--no-link` skips it; foreign entries are reported, never replaced); `--skill-only` skips the binary; PATH problems (directory missing from PATH, another binary first) reported, shell files never edited |
-| update source | GitHub Releases of the project repository; assets `xcalygraph-<version>-<os>-<arch>.tar.gz` and `SHA256SUMS` |
+| install | running binary -> `~/.local/bin/silphscope` (`$SILPHSCOPE_INSTALL_DIR`) by temp file plus rename unless it runs from there; skill -> `~/.agents/skills/silphscope/SKILL.md` plus `.version` stamp, written atomically; symlink `~/.claude/skills/silphscope` -> skill directory when `~/.claude` exists and the link is absent (`--no-link` skips it; foreign entries are reported, never replaced); `--skill-only` skips the binary; PATH problems (directory missing from PATH, another binary first) reported, shell files never edited |
+| update source | GitHub Releases of the project repository; assets `silphscope-<version>-<os>-<arch>.tar.gz` and `SHA256SUMS` |
 | release tag | exactly `v<Cargo package version>`; mismatches fail before the release gate and archive build |
 | release build | stage version/platform archives; preserve unrelated destination entries and refuse occupied outputs; publish each output exclusively; checksum only this build's archives |
-| update flow | latest release metadata -> download asset -> verify SHA-256 -> smoke test (`version` reports the release) -> atomic replace of the running binary -> `install --skill-only` with the new binary (failure: exit 1 naming the replaced binary and `xcalygraph install` as the remaining step); when already current, the skill is rewritten if its stamp or content differs |
+| update flow | latest release metadata -> download asset -> verify SHA-256 -> smoke test (`version` reports the release) -> atomic replace of the running binary -> `install --skill-only` with the new binary (failure: exit 1 naming the replaced binary and `silphscope install` as the remaining step); when already current, the skill is rewritten if its stamp or content differs |
 | progress | phases on stderr when it is a terminal (spinner, download bar with bytes, speed and remaining time, one line per finished phase); off a terminal only the result lines on stdout |
 | installer | `install.sh` attached to every release (`releases/latest/download/install.sh`): latest or `--version X.Y.Z`, SHA-256 check, smoke test, then the binary installs itself, the skill and the link; `--no-skill` installs only the binary using an exclusive temporary file beside it and rejects directory targets |
-| version mismatch | `version` reports a differing skill stamp or embedded content with an `xcalygraph install` repair action; `install` and non-check `update` repair differing content; query commands stay silent |
+| version mismatch | `version` reports a differing skill stamp or embedded content with a `silphscope install` repair action; `install` and non-check `update` repair differing content; query commands stay silent |
+| former name | started as `xcalygraph` (also as the update candidate of 0.2.0), `version` reports that name and `install --skill-only`, the last step of its updater, also puts `silphscope` beside it; every install of the binary then removes the link, skill and binary of the former name once the new binary runs, each only when proven ours, others reported; a foreign `silphscope` in its place stops the migration and keeps the old installation; releases carry the same binary also as `xcalygraph-<version>-<os>-<arch>.tar.gz` |
 | platforms | darwin-arm64, darwin-amd64, linux-arm64, linux-amd64 |
-| binary location | `~/.local/bin/xcalygraph` |
+| binary location | `~/.local/bin/silphscope` |
 
-Environment: `XCALYGRAPH_INDEX_DIR` sets the index base; `HOME` determines install targets.
+Environment: `SILPHSCOPE_INDEX_DIR` sets the index base; `HOME` determines install targets.
 
 ## 11. Performance targets
 
@@ -432,13 +433,13 @@ Reference: Apple Silicon laptop, warm filesystem cache, corpus of 8,000 tracked 
 
 ## 12. Evaluation
 
-Reference corpora: xcalygraph itself, the upstream Graphify clone at the pinned commit (Python), one public repository per deep language pinned by commit under `research/corpora/`, private corpora evaluated locally. Edge precision targets per deep language: exact at least 95 %, inferred at least 85 %; structural languages: at least 85 %.
+Reference corpora: SilphScope itself, the upstream Graphify clone at the pinned commit (Python), one public repository per deep language pinned by commit under `research/corpora/`, private corpora evaluated locally. Edge precision targets per deep language: exact at least 95 %, inferred at least 85 %; structural languages: at least 85 %.
 
 - Tool comparisons share one verified source snapshot identified by paths, content hashes and executable bits. Upstream graph reuse additionally validates package source/version, extraction mode and graph checksum.
 - Every evaluation retains source, question and binary identities plus raw observations in an isolated run directory. Failed extraction or queries invalidate the run; existing evidence is preserved.
 - Edge-precision strata are `(corpus, source language, edge kind, confidence)`. Source language is the `FileType` of the `GraphFile` containing the edge source; missing types use `unknown`, and target language is recorded separately.
-- Precision manifests are JSON Lines. Each populated stratum records its full edge population and selects the 50 lowest SHA-256 ranks, or every edge when the population is smaller. The sample ID is that rank over ordered, length-prefixed fields for schema, corpus and revision, source snapshot, xcalygraph and sampler source/binary identities, edge classification, source and target graph-node IDs, and source and target locators/signatures. The complete source-line SHA-256 and byte length are recorded separately and do not affect the rank; source text previews contain at most 500 Unicode scalar values. Corpus paths are root-relative.
-- `scripts/benchmarks/sample-precision.sh` samples every public corpus configured in `scripts/benchmarks/corpora.tsv`, xcalygraph and the pinned Graphify source snapshot. It validates the exact configured cohort and retains verified source and sampler identities, one pending adjudication row per sample, raw JSONL, and logs in a new local `.cache/task192-manifests/run.*/` with `.keep`; existing output paths are never overwritten. Graphify remains comparison material and is not source evidence.
+- Precision manifests are JSON Lines. Each populated stratum records its full edge population and selects the 50 lowest SHA-256 ranks, or every edge when the population is smaller. The sample ID is that rank over ordered, length-prefixed fields for schema, corpus and revision, source snapshot, SilphScope and sampler source/binary identities, edge classification, source and target graph-node IDs, and source and target locators/signatures. The complete source-line SHA-256 and byte length are recorded separately and do not affect the rank; source text previews contain at most 500 Unicode scalar values. Corpus paths are root-relative.
+- `scripts/benchmarks/sample-precision.sh` samples every public corpus configured in `scripts/benchmarks/corpora.tsv`, SilphScope and the pinned Graphify source snapshot. It validates the exact configured cohort and retains verified source and sampler identities, one pending adjudication row per sample, raw JSONL, and logs in a new local `.cache/task192-manifests/run.*/` with `.keep`; existing output paths are never overwritten. Graphify remains comparison material and is not source evidence.
 - Non-oracle review: `sample-precision.sh --review RUN_DIRECTORY DECISIONS_JSONL NEW_OUTPUT_DIRECTORY` selects at most 100 frozen IDs per language/kind/confidence, balanced across available corpora by ID rank; verifies snapshots and source lines; applies explicit ID-bound verdicts and reasons into a new ledger. Reports retain sparse/single-corpus counts, pending rows and unknowns; source review does not imply current-binary or compiler proof.
 
 | metric | definition |
@@ -449,7 +450,7 @@ Reference corpora: xcalygraph itself, the upstream Graphify clone at the pinned 
 | upstream baseline | hit@5 and tokens of `graphify query` on the same corpus |
 | edge precision | share of judged emitted edges a compiler index confirms (`scripts/benchmarks/measure-edge-oracle.sh`, per corpus, language, edge kind and confidence); kinds without a compiler oracle use source inspection of sampled strata |
 | edge recall | share of compiler-resolved in-repo references (distinct source file and callable or type target) that have an edge; Rust enum variants report apart as `recall-variants` |
-| agent success | share of questions a headless Codex run (`codex exec`, `gpt-6-luna`, reasoning effort `max`) answers with the expected location and symbol; arms: no tool (`rg` and reads), Graphify skill, xcalygraph skill; 3 runs per question and arm |
+| agent success | share of questions a headless Codex run (`codex exec`, `gpt-6-luna`, reasoning effort `max`) answers with the expected location and symbol; arms: no tool (`rg` and reads), Graphify skill, SilphScope skill; 3 runs per question and arm |
 | agent cost | tokens (input, output, reasoning), tool calls and wall time per agent run, from the `--json` trace |
 
 Compiler-reference agreement requires a unique physical target and compiler source ranges proving caller ownership. Missing/ambiguous identities remain unknown; percentages exclude unknowns and report their denominators. Recall is source-file/target coverage across emitted edge kinds, with ambiguous pairs reported separately; references on their definition line remain eligible.

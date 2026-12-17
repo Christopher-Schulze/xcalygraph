@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix="prune-regression.", dir=base) as tempor
     home.mkdir()
     temporary_directory.mkdir()
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), TMPDIR=str(temporary_directory), XDG_CONFIG_HOME=str(home / "config"),
                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
@@ -35,9 +35,9 @@ with tempfile.TemporaryDirectory(prefix="prune-regression.", dir=base) as tempor
     shutil.copyfile(repo / "scripts/utils/prune-cache.sh", script)
     cache = root / ".cache"
     cache.mkdir()
-    marker = ".xcalygraph-disposable"
+    marker = ".silphscope-disposable"
 
-    def artifact(relative, content=b"xcalygraph-cache-v1\n"):
+    def artifact(relative, content=b"silphscope-cache-v1\n"):
         path = cache / relative
         path.mkdir(parents=True)
         if content is not None:
@@ -203,7 +203,7 @@ with tempfile.TemporaryDirectory(prefix="prune-regression.", dir=base) as tempor
         (run / "report.json").write_text("{}")
         (run / "index.bin").write_bytes(b"0" * (9 * 1024 * 1024))
         (run / ".keep").write_text("")
-        (run / marker).write_bytes(b"xcalygraph-cache-v1\n")
+        (run / marker).write_bytes(b"silphscope-cache-v1\n")
         stamp = time.time() - (60 * (age + 1) if age < 2 else 3600 * 48)
         os.utime(run, (stamp, stamp))
     (runs / "sealed.pinned/.keep-full").write_text("")
@@ -211,7 +211,7 @@ with tempfile.TemporaryDirectory(prefix="prune-regression.", dir=base) as tempor
     for name, completion, age_seconds in (
         ("sealed.incomplete", None, 3600 * 72),
         ("sealed.invalid", b"not completed\n", 3600 * 72),
-        ("sealed.fresh", b"xcalygraph-cache-v1\n", 300),
+        ("sealed.fresh", b"silphscope-cache-v1\n", 300),
     ):
         run = runs / name
         (run / "corpus").mkdir(parents=True)

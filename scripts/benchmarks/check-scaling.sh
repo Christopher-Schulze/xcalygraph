@@ -19,7 +19,7 @@ if ! /usr/bin/time -l true >/dev/null 2>&1; then
   exit 0
 fi
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/xcalygraph-scaling.XXXXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/silphscope-scaling.XXXXXXXX")"
 readonly work
 trap 'rm -rf -- "${work}"' EXIT
 
@@ -89,10 +89,10 @@ PYTHON
 measure() {
   rm -rf -- "${work}/index"
   local count answer
-  count="$(XCALYGRAPH_INDEX_DIR="${work}/index" /usr/bin/time -l "${binary}" index -C "$1" 2>&1 >/dev/null |
+  count="$(SILPHSCOPE_INDEX_DIR="${work}/index" /usr/bin/time -l "${binary}" index -C "$1" 2>&1 >/dev/null |
     awk '/instructions retired/ { print $1 }')" || return
   if [[ "$1" == "${work}"/rust-chains-* ]]; then
-    answer="$(XCALYGRAPH_INDEX_DIR="${work}/index" "${binary}" show run --json --all --read-only -C "$1")" || return
+    answer="$(SILPHSCOPE_INDEX_DIR="${work}/index" "${binary}" show run --json --all --read-only -C "$1")" || return
     if [[ "${answer}" != *'"kind":"calls","name":"crate::B::done"'* ]]; then
       echo "check-scaling.sh: missing Rust chain endpoint in $(basename -- "$1")" >&2
       return 1

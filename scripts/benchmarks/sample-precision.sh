@@ -244,9 +244,9 @@ PYTHON
     >> "${WORK}/roots.tsv"
 }
 
-xcalygraph_revision="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD)"
-add_root xcalygraph "${REPO_ROOT}" "${xcalygraph_revision}" 1
-readonly XCALYGRAPH_SOURCE_SHA256="${CORPUS_HASHES[0]}"
+silphscope_revision="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD)"
+add_root silphscope "${REPO_ROOT}" "${silphscope_revision}" 1
+readonly SILPHSCOPE_SOURCE_SHA256="${CORPUS_HASHES[0]}"
 
 readonly GRAPHIFY_ROOT="${REPO_ROOT}/research/upstream/graphify"
 graphify_pin="$(python3 -I - "${REPO_ROOT}/docs/documentation.md" <<'PYTHON'
@@ -316,7 +316,7 @@ with Path(sys.argv[2]).open("xb") as destination:
 PYTHON
 
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
-cargo test --locked --release --no-run --bin xcalygraph --message-format=json \
+cargo test --locked --release --no-run --bin silphscope --message-format=json \
   > "${WORK}/cargo-build.jsonl"
 sampler_binary="$(python3 -I - "${WORK}/cargo-build.jsonl" <<'PYTHON'
 import json
@@ -325,7 +325,7 @@ import sys
 artifacts = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
 executables = [item["executable"] for item in artifacts
                if item.get("reason") == "compiler-artifact"
-               and item["target"].get("name") == "xcalygraph"
+               and item["target"].get("name") == "silphscope"
                and "bin" in item["target"].get("kind", [])
                and item.get("profile", {}).get("test")
                and item.get("executable")]
@@ -352,15 +352,15 @@ for ((index = 0; index < ${#CORPUS_NAMES[@]}; index++)); do
   output="${WORK}/corpora/${name}.jsonl"
   bash "${REPO_ROOT}/scripts/utils/prepare-corpus.sh" --verify "${source}" >/dev/null
   env \
-    XCALYGRAPH_SAMPLE_ROOT="${source}" \
-    XCALYGRAPH_SAMPLE_CORPUS="${name}" \
-    XCALYGRAPH_SAMPLE_REVISION="${CORPUS_REVISIONS[index]}" \
-    XCALYGRAPH_SAMPLE_CORPUS_SHA256="${CORPUS_HASHES[index]}" \
-    XCALYGRAPH_SAMPLE_XCALYGRAPH_SHA256="${XCALYGRAPH_SOURCE_SHA256}" \
-    XCALYGRAPH_SAMPLE_SOURCE_SHA256="${sampler_source_sha256}" \
-    XCALYGRAPH_SAMPLE_BINARY_SHA256="${sampler_binary_sha256}" \
-    XCALYGRAPH_SAMPLE_SIZE=50 \
-    XCALYGRAPH_SAMPLE_OUTPUT="${output}" \
+    SILPHSCOPE_SAMPLE_ROOT="${source}" \
+    SILPHSCOPE_SAMPLE_CORPUS="${name}" \
+    SILPHSCOPE_SAMPLE_REVISION="${CORPUS_REVISIONS[index]}" \
+    SILPHSCOPE_SAMPLE_CORPUS_SHA256="${CORPUS_HASHES[index]}" \
+    SILPHSCOPE_SAMPLE_SILPHSCOPE_SHA256="${SILPHSCOPE_SOURCE_SHA256}" \
+    SILPHSCOPE_SAMPLE_SOURCE_SHA256="${sampler_source_sha256}" \
+    SILPHSCOPE_SAMPLE_BINARY_SHA256="${sampler_binary_sha256}" \
+    SILPHSCOPE_SAMPLE_SIZE=50 \
+    SILPHSCOPE_SAMPLE_OUTPUT="${output}" \
     "${sampler_binary}" sample_edges --ignored --nocapture \
     > "${WORK}/logs/${name}.log" 2>&1
 done
@@ -376,7 +376,7 @@ import sys
 work = Path(sys.argv[1])
 roots = list(csv.reader(open(work / "roots.tsv", encoding="utf-8"), delimiter="\t"))
 configured = list(csv.DictReader(open(work / "corpora.tsv", encoding="utf-8"), delimiter="\t"))
-expected_names = ["xcalygraph", "graphify"] + [row["name"] for row in configured]
+expected_names = ["silphscope", "graphify"] + [row["name"] for row in configured]
 if [row[0] for row in roots] != expected_names:
     raise SystemExit("sample-precision.sh: roots differ from the configured corpus cohort")
 manifest_path = work / "manifest.jsonl"
@@ -385,7 +385,7 @@ sample_ids = set()
 stratum_count = 0
 sample_count = 0
 identity_fields = (
-    "corpus_snapshot_sha256", "sampler_binary_sha256", "xcalygraph_source_sha256",
+    "corpus_snapshot_sha256", "sampler_binary_sha256", "silphscope_source_sha256",
     "sampler_source_sha256",
 )
 digest_pattern = re.compile(r"[0-9a-f]{64}")
@@ -423,7 +423,7 @@ with manifest_path.open("xb") as manifest, adjudication_path.open("x", encoding=
                         or record.get("corpus") != name or record.get("corpus_revision") != revision
                         or record.get("corpus_snapshot_sha256") != source_hash
                         or record.get("sample_limit") != 50
-                        or record.get("schema") != "xcalygraph-language-precision-v1"
+                        or record.get("schema") != "silphscope-language-precision-v1"
                         or any(not isinstance(record.get(field), str)
                                or not digest_pattern.fullmatch(record[field])
                                for field in identity_fields)):
@@ -532,7 +532,7 @@ if not sample_ids:
 print(f"roots={len(roots)} strata={stratum_count} samples={sample_count}")
 PYTHON
 
-( set -o noclobber; printf 'xcalygraph-cache-v1\n' > "${WORK}/.keep" )
+( set -o noclobber; printf 'silphscope-cache-v1\n' > "${WORK}/.keep" )
 echo "manifest: ${WORK}/manifest.jsonl"
 echo "adjudication: ${WORK}/adjudication.tsv"
-( set -o noclobber; printf 'xcalygraph-cache-v1\n' > "${WORK}/.xcalygraph-disposable" )
+( set -o noclobber; printf 'silphscope-cache-v1\n' > "${WORK}/.silphscope-disposable" )

@@ -5,7 +5,7 @@ mod support;
 use std::error::Error;
 use std::fs;
 
-const BINARY: &str = env!("CARGO_BIN_EXE_xcalygraph");
+const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
 
 fn fixture() -> Result<std::path::PathBuf, Box<dyn Error>> {
     let root = support::exclusive_dir("proof-chains")?;

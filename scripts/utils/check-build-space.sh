@@ -14,7 +14,7 @@ usage() {
 }
 
 profile=""
-clean_args=(--locked --package xcalygraph)
+clean_args=(--locked --package silphscope)
 if [[ "${1:-}" == --profile ]]; then
   case "${2:-}" in
     debug) clean_args+=(--profile dev) ;;

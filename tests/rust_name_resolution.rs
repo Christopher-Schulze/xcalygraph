@@ -5,7 +5,7 @@ mod support;
 use std::error::Error;
 use std::fs;
 
-const BINARY: &str = env!("CARGO_BIN_EXE_xcalygraph");
+const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
 
 #[test]
 fn rust_calls_preserve_their_macro_or_value_namespace() -> Result<(), Box<dyn Error>> {

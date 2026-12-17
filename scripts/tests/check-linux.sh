@@ -15,6 +15,6 @@ export RUSTFLAGS="-Dwarnings"
 bash scripts/utils/check-build-space.sh --profile debug
 cargo-zigbuild clippy --locked --all-targets --target "${TARGET}" -- -D warnings
 for features in "" lang-bash lang-javascript lang-typescript; do
-  cargo-zigbuild check --locked --no-default-features --features "${features}" --bin xcalygraph --target "${TARGET}"
+  cargo-zigbuild check --locked --no-default-features --features "${features}" --bin silphscope --target "${TARGET}"
 done
 echo "PASS: Linux lint and feature sets"

@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
     shell = shutil.which("bash")
     assert shell
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")}
     environment.update(HOME=str(home), XDG_CONFIG_HOME=str(home / "config"), CARGO_NET_OFFLINE="true",
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
     for directory in (project / "src", project / "scripts/benchmarks/questions/private", project / "scripts/utils",
                       invocation, target):
         directory.mkdir(parents=True)
-    (project / "Cargo.toml").write_text('[package]\nname="xcalygraph"\nversion="0.0.0"\nedition="2024"\n')
+    (project / "Cargo.toml").write_text('[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n')
     (project / "src/main.rs").write_text('fn main() { println!("fixture"); }\n')
     (project / ".gitignore").write_text('.cache/\n')
     for item in ("read-private-corpus.sh", "guard-benchmark.sh", "verification-target.sh", "verification-source.sh",
@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
     corpus = invocation / "source-repo"
     corpus.mkdir()
     subprocess.run(["git", "init", "-q", str(corpus)], env=environment, check=True)
-    (corpus / ".xcalygraphignore").write_text("aaa-ignored.rs\n")
+    (corpus / ".silphscopeignore").write_text("aaa-ignored.rs\n")
     (corpus / "aaa-ignored.rs").write_bytes(b"pub fn ignored() {}\n")
     (corpus / "testdata").mkdir()
     (corpus / "testdata/fixture.rs").write_bytes(b"pub fn fixture() {}\n")
@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
     ignored_corpus = invocation / "ignored-repo"
     ignored_corpus.mkdir()
     subprocess.run(["git", "init", "-q", str(ignored_corpus)], env=environment, check=True)
-    (ignored_corpus / ".xcalygraphignore").write_text("only-ignored.rs\n")
+    (ignored_corpus / ".silphscopeignore").write_text("only-ignored.rs\n")
     (ignored_corpus / "only-ignored.rs").write_bytes(b"pub fn ignored_only() {}\n")
     path_only_corpus = invocation / "path-only-repo"
     (path_only_corpus / "testdata").mkdir(parents=True)
@@ -133,7 +133,7 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
     path_only_snapshot = Path(os.fsdecode(path_only_prepared.stdout[:-1]))
 
     source = runner_source.read_text()
-    build = ('BINARY="$(cargo build --release --locked --bin xcalygraph --message-format=json -q \\\n'
+    build = ('BINARY="$(cargo build --release --locked --bin silphscope --message-format=json -q \\\n'
              '  | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh")"')
     cleanup = '    rm -rf "${copy}" "${copy_index}"'
     assert source.count(build) == 1 and source.count(cleanup) == 1
@@ -187,7 +187,7 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
     assert (path_only_copy / "id_rsa.rs").read_bytes() == b"pub fn sensitive() {}\n"
     assert len((path_only_copy / "large.rs").read_bytes()) == 8 * 1024 * 1024 + len(b"pub fn large() {}\n")
     expected = {Path(odd), Path("decoy.txt"), Path("aaa-ignored.rs"), Path("testdata/fixture.rs"),
-                Path("id_rsa.rs"), Path("large.rs"), Path(".xcalygraphignore")}
+                Path("id_rsa.rs"), Path("large.rs"), Path(".silphscopeignore")}
     assert {path.relative_to(copied) for path in copied.rglob("*") if path.is_file()} == expected
     assert (corpus / odd).read_bytes() == content and (corpus / "decoy.txt").read_bytes() == b"preserve\n"
     assert (ignored_corpus / "only-ignored.rs").read_bytes() == b"pub fn ignored_only() {}\n"

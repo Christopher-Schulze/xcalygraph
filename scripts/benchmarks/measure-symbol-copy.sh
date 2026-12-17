@@ -21,7 +21,7 @@ import sys
 import time
 
 data = Path(sys.argv[1]).read_bytes()
-if (len(data) < 384 or data[:8] != b"XCALYGR\x00"
+if (len(data) < 384 or data[:8] != b"SILPHSC\x00"
         or struct.unpack_from("<III", data, 8) != (7, 4, 20)
         or struct.unpack_from("<Q", data, 24)[0] != len(data) - 64):
     raise ValueError("unexpected derived index format")

@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix="build-space.", dir=repo / ".cache") as 
         (tools / name).write_text("#!" + shell + "\nexec " + shlex.quote(executable) + ' "$@"\n')
         (tools / name).chmod(0o755)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), TMPDIR=str(tmp), XDG_CONFIG_HOME=str(home / "config"), LC_ALL="C")
     restricted = dict(environment, PATH=str(tools))
@@ -50,10 +50,10 @@ with tempfile.TemporaryDirectory(prefix="build-space.", dir=repo / ".cache") as 
     assert failed.returncode != 0 and "Filesystem" in failed.stderr, failed.stderr
     assert not (root / ".cache").exists()
 
-    (root / "Cargo.toml").write_text('[package]\nname = "xcalygraph"\nversion = "0.0.0"\nedition = "2024"\n')
+    (root / "Cargo.toml").write_text('[package]\nname = "silphscope"\nversion = "0.0.0"\nedition = "2024"\n')
     (root / "src").mkdir()
     (root / "src/main.rs").write_text('fn main() { println!("fixture"); }\n')
-    (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "xcalygraph"\nversion = "0.0.0"\n')
+    (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "silphscope"\nversion = "0.0.0"\n')
     (root / ".cargo").mkdir()
     (root / ".cargo/config.toml").write_text('[build]\ntarget-dir = "configured-target"\n')
     target = root / "configured-target"
@@ -99,21 +99,21 @@ with tempfile.TemporaryDirectory(prefix="build-space.", dir=repo / ".cache") as 
     assert split_check.returncode == 0, split_check.stderr
     subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
     assert shutil.disk_usage(root).free > 2 * 1024**3 + 128 * 1024**2
-    subprocess.run(["cargo", "build", "--locked", "--bin", "xcalygraph"],
+    subprocess.run(["cargo", "build", "--locked", "--bin", "silphscope"],
                    cwd=root, env=split_environment, capture_output=True, text=True, check=True)
-    assert (split_target / "debug/xcalygraph").is_file() and (split_build / "debug").is_dir()
-    intermediate_artifacts = list((split_build / "debug/deps").glob("xcalygraph-*"))
+    assert (split_target / "debug/silphscope").is_file() and (split_build / "debug").is_dir()
+    intermediate_artifacts = list((split_build / "debug/deps").glob("silphscope-*"))
     assert intermediate_artifacts
-    subprocess.run(["cargo", "build", "--release", "--locked", "--bin", "xcalygraph"],
+    subprocess.run(["cargo", "build", "--release", "--locked", "--bin", "silphscope"],
                    cwd=root, env=split_environment, capture_output=True, text=True, check=True)
-    release_binary = split_target / "release/xcalygraph"
+    release_binary = split_target / "release/silphscope"
     assert release_binary.is_file()
     split_forced = subprocess.run([shell, str(check), "--profile", "debug",
                                    str(shutil.disk_usage(split_target).free // 1024 + 8 * 1024 * 1024)],
                                   cwd=root, env=split_environment, capture_output=True, text=True)
     assert split_forced.returncode != 0 and "build aborted" in split_forced.stderr, split_forced.stderr
     assert "could not safely clean" not in split_forced.stderr, split_forced.stderr
-    assert not (split_target / "debug/xcalygraph").exists()
+    assert not (split_target / "debug/silphscope").exists()
     assert all(not path.exists() for path in intermediate_artifacts)
     assert release_binary.is_file() and (split_build / "release").is_dir()
     assert all((directory / "unrelated").read_text() == "keep\n" for directory in (split_target, split_build))

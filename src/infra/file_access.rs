@@ -146,7 +146,7 @@ mod tests {
     fn created_file_has_the_requested_mode_and_failure_removes_only_it()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("replace-mode")?;
-        let target = dir.path().join("xcalygraph");
+        let target = dir.path().join("silphscope");
         let (temp, file) = create_beside(&target, "update", 0o755)?;
         drop(file);
         assert_eq!(fs::metadata(&temp)?.permissions().mode() & 0o111, 0o111);

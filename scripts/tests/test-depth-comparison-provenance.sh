@@ -27,9 +27,9 @@ with tempfile.TemporaryDirectory(prefix="depth-comparison.", dir=repo / ".cache"
 
     (root / ".gitignore").write_text("/.cache/\n/target/\n")
     (root / "Cargo.toml").write_text(
-        '[package]\nname = "xcalygraph"\nversion = "0.0.0"\nedition = "2024"\n')
+        '[package]\nname = "silphscope"\nversion = "0.0.0"\nedition = "2024"\n')
     (root / "Cargo.lock").write_text(
-        'version = 4\n\n[[package]]\nname = "xcalygraph"\nversion = "0.0.0"\n')
+        'version = 4\n\n[[package]]\nname = "silphscope"\nversion = "0.0.0"\n')
     shutil.copyfile(repo / "rust-toolchain.toml", root / "rust-toolchain.toml")
     (root / "research/corpora/fixture/main.py").write_text(
         "def answer():\n    return calculate()\n\ndef calculate():\n    return 42\n")
@@ -41,9 +41,9 @@ const BUILD_MARKER: &str = "BEFORE";
 #[test]
 #[ignore = "isolated depth provenance fixture"]
 fn dump_edges() -> Result<(), std::io::Error> {
-    let root = std::env::var_os("XCALYGRAPH_DUMP_ROOT")
+    let root = std::env::var_os("SILPHSCOPE_DUMP_ROOT")
         .ok_or_else(|| std::io::Error::other("missing dump root"))?;
-    let output = std::env::var_os("XCALYGRAPH_DUMP_FILE")
+    let output = std::env::var_os("SILPHSCOPE_DUMP_FILE")
         .ok_or_else(|| std::io::Error::other("missing dump file"))?;
     if !PathBuf::from(root).is_dir() {
         return Err(std::io::Error::other("dump root is not a directory"));
@@ -72,7 +72,7 @@ fn dump_edges() -> Result<(), std::io::Error> {
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
 
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("CARGO_", "RUSTUP_", "GIT_", "XCALYGRAPH_", "BASH_FUNC_"))
+                   if not key.startswith(("CARGO_", "RUSTUP_", "GIT_", "SILPHSCOPE_", "BASH_FUNC_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), TMPDIR=str(temporary_directory), XDG_CONFIG_HOME=str(home / "config"),
                        CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
@@ -116,10 +116,10 @@ fn dump_edges() -> Result<(), std::io::Error> {
         "depth runner reused stale dump_edges output after a same-mtime source edit"
 
     identity = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
-    target = root / "target/.xcalygraph-verification" / identity
-    assert (target / ".xcalygraph-verification-owner").read_text() == \
-        "xcalygraph-verification-v1\n" + identity + "\n"
-    assert (target / ".xcalygraph-verification-source").read_text().splitlines()[-1].startswith("ok ")
+    target = root / "target/.silphscope-verification" / identity
+    assert (target / ".silphscope-verification-owner").read_text() == \
+        "silphscope-verification-v1\n" + identity + "\n"
+    assert (target / ".silphscope-verification-source").read_text().splitlines()[-1].startswith("ok ")
 
     failed = invoke_depth({"DEPTH_MUTATE_SOURCE": str(root / "src/guard-input.txt")})
     assert failed.returncode != 0 and "inputs changed during the gate" in failed.stderr, \

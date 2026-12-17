@@ -24,7 +24,7 @@ fn field_call_does_not_resolve_to_a_promoted_method() -> Result<(), Box<dyn Erro
     )?;
     let mut outputs = Vec::new();
     for caller in ["ShadowCall", "MultiCall", "PromotedCall"] {
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), root)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), root)
             .args(["show", caller, "--json", "--all", "-C"])
             .arg(root)
             .output()?;

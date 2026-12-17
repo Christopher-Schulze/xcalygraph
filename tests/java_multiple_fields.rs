@@ -23,7 +23,7 @@ fn both_java_fields_resolve_to_the_declared_type() -> Result<(), Box<dyn Error>>
         "class Data { void execute() {} }\nclass Other { void execute() {} }\nclass Container {\n    Data first, second;\n    void firstCall() { first.execute(); }\n    void secondCall() { second.execute(); }\n}\n",
     )?;
     for caller in ["firstCall", "secondCall"] {
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), root)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), root)
             .args(["show", caller, "--json", "-C"])
             .arg(root)
             .output()?;

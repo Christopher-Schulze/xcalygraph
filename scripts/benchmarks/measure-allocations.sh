@@ -27,7 +27,7 @@ target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 index_dir="$(mktemp -d "${REPO_ROOT}/.cache/alloc-stats.XXXXXXXX")"
 trap 'rm -rf "${index_dir}"' EXIT
 
-XCALYGRAPH_INDEX_DIR="${index_dir}" "${target_dir}/release/xcalygraph" index -C "$1" 2>&1 >/dev/null |
+SILPHSCOPE_INDEX_DIR="${index_dir}" "${target_dir}/release/silphscope" index -C "$1" 2>&1 >/dev/null |
   awk -F '\t' -v OFS='\t' '
     $1 == "alloc-stats" {
       count += $3; bytes += $4; time += $7; if ($6 > peak) peak = $6

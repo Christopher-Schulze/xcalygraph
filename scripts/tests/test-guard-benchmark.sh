@@ -22,8 +22,8 @@ with tempfile.TemporaryDirectory(prefix="guard-benchmark.", dir=repo / ".cache")
     root, home = work / "project with spaces\nand quotes", work / "home"
     for directory in (root / "src", root / "scripts/utils", root / "build output", home):
         directory.mkdir(parents=True)
-    (root / "Cargo.toml").write_text('[package]\nname="xcalygraph"\nversion="0.0.0"\nedition="2024"\n')
-    (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "xcalygraph"\nversion = "0.0.0"\n')
+    (root / "Cargo.toml").write_text('[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n')
+    (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "silphscope"\nversion = "0.0.0"\n')
     source = root / "src/main.rs"
     source.write_text('fn main() { println!("FIRST"); }\n')
     sentinel = root / "build output/foreign"
@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix="guard-benchmark.", dir=repo / ".cache")
     for name in ("verification-target.sh", "verification-source.sh", "verification-lock.sh", "guard-benchmark.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")}
     environment.update(HOME=str(home), TMPDIR=str(work), XDG_CONFIG_HOME=str(home / "config"),
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix="guard-benchmark.", dir=repo / ".cache")
     guard = root / "scripts/utils/guard-benchmark.sh"
     lock = root / "scripts/utils/verification-lock.sh"
     fake = subprocess.run(["bash", str(lock)], cwd=root,
-                          env=dict(environment, XCALYGRAPH_VERIFICATION_FD="999"), capture_output=True)
+                          env=dict(environment, SILPHSCOPE_VERIFICATION_FD="999"), capture_output=True)
     assert fake.returncode != 0
 
     def guarded(*args):
@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix="guard-benchmark.", dir=repo / ".cache")
         return subprocess.run(["bash", str(guard), *args], cwd=root, env=environment,
                               capture_output=True, text=True)
 
-    command = 'set -e; exec 3>"$1"; bash "$2"; cargo build --locked -q; "$CARGO_TARGET_DIR/debug/xcalygraph"'
+    command = 'set -e; exec 3>"$1"; bash "$2"; cargo build --locked -q; "$CARGO_TARGET_DIR/debug/silphscope"'
     first = guarded("bash", "-c", command, "benchmark", str(work / "descriptor-3"), str(lock))
     assert first.returncode == 0 and first.stdout.strip() == "FIRST", first.stderr
     before = source.stat()

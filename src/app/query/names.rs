@@ -209,7 +209,7 @@ pub fn export_alias(
         }
         let records = store.read_shard(shard).map_err(|error| {
             AppError::RecoverFacts(format!(
-                "fact shard {shard:02} cannot be read ({error}); run 'xcalygraph index'"
+                "fact shard {shard:02} cannot be read ({error}); run 'silphscope index'"
             ))
         })?;
         for (file, _, facts) in records {

@@ -44,7 +44,7 @@ fn different_query_evidence_in_one_file_survives_duplicate_siblings() -> Result<
     {
         let verb = "find";
         for json in [false, true] {
-            let mut command = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &work.0);
+            let mut command = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0);
             command
                 .args([verb, "compress and decompress archive", "-b", "600", "-C"])
                 .arg(&root)
@@ -98,7 +98,7 @@ fn related_word_forms_find_definitions_without_hiding_exact_matches() -> Result<
     ] {
         {
             let verb = "find";
-            let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &work.0)
+            let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0)
                 .args([verb, question, "-b", "600", "-C"])
                 .arg(&root)
                 .arg("--index-dir")
@@ -128,7 +128,7 @@ fn related_word_forms_find_definitions_without_hiding_exact_matches() -> Result<
     let long_question = format!("validation {many_terms}");
     {
         let verb = "find";
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &work.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0)
             .args([verb, &long_question, "-b", "600", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -158,7 +158,7 @@ fn find_is_byte_identical_for_symbols_on_the_same_line() -> Result<(), Box<dyn E
     for json in [false, true] {
         let mut previous = None;
         for _ in 0..20 {
-            let mut command = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &work.0);
+            let mut command = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0);
             command
                 .args(["find", "read", "-b", "600", "-C"])
                 .arg(&root)
@@ -202,7 +202,7 @@ fn filtered_symbol_search_keeps_terms_inherited_from_its_file_path() -> Result<(
         "pub fn load_entry() -> usize { 3 }\n",
     )?;
     for json in [false, true] {
-        let mut command = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &work.0);
+        let mut command = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0);
         command
             .args([
                 "find",
@@ -249,7 +249,7 @@ fn exact_names_keep_their_bonus_for_ascii_and_unicode() -> Result<(), Box<dyn Er
          pub fn café_report_other() -> usize { 4 }\n",
     )?;
     for (question, expected) in [("READ-ENTRY", "Read_Entry"), ("CAFÉ_REPORT", "Café_report")] {
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &work.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0)
             .args(["find", question, "-b", "600", "--json", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -305,7 +305,7 @@ fn explicit_exact_symbol_queries_reject_semantic_neighbors_and_keep_behavioral_s
     )?;
     let index = work.0.join("index");
     let run = |verb: &str, query: &str, json: bool| {
-        let mut command = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &work.0);
+        let mut command = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0);
         command
             .args([verb, query, "-b", "600", "-C"])
             .arg(&root)
@@ -445,7 +445,7 @@ fn later_find_hits_print_their_name_and_stay_reachable() -> Result<(), Box<dyn s
     }
     fs::write(root.join("a.rs"), source)?;
     let run = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &root)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
             .args(args)
             .arg("-C")
             .arg(&root)

@@ -15,7 +15,7 @@ impl Fixture {
     }
 
     fn run(&self, arguments: &[&str]) -> Result<Output, Box<dyn Error>> {
-        Ok(support::command(env!("CARGO_BIN_EXE_xcalygraph"), &self.0)
+        Ok(support::command(env!("CARGO_BIN_EXE_silphscope"), &self.0)
             .args(arguments)
             .arg("-C")
             .arg(self.0.join("repo"))
@@ -1598,7 +1598,7 @@ fn merged_interfaces_are_deterministic_across_worker_counts() -> Result<(), Box<
         let index = fixture.0.join(format!("index-{workers}"));
         let run = |args: &[&str]| -> Result<Output, Box<dyn Error>> {
             Ok(
-                support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+                support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
                     .args(args)
                     .arg("-C")
                     .arg(&root)

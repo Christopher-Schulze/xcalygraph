@@ -52,7 +52,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 203;
+const EXTRACTION_VERSION: u32 = 204;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -684,12 +684,12 @@ mod tests {
     }
 
     /// Grammar exploration for query work: prints the syntax tree of the file in
-    /// `XCALYGRAPH_TREE_FILE` (type from its name). Development only:
-    /// `XCALYGRAPH_TREE_FILE=x.m cargo test --release dump_tree -- --ignored --nocapture`.
+    /// `SILPHSCOPE_TREE_FILE` (type from its name). Development only:
+    /// `SILPHSCOPE_TREE_FILE=x.m cargo test --release dump_tree -- --ignored --nocapture`.
     #[test]
-    #[ignore = "development tool; needs XCALYGRAPH_TREE_FILE"]
+    #[ignore = "development tool; needs SILPHSCOPE_TREE_FILE"]
     fn dump_tree() -> Result<(), Box<dyn std::error::Error>> {
-        let Some(path) = std::env::var_os("XCALYGRAPH_TREE_FILE") else {
+        let Some(path) = std::env::var_os("SILPHSCOPE_TREE_FILE") else {
             return Ok(());
         };
         let path = std::path::PathBuf::from(path);

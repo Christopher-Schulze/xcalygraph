@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use rayon::slice::ParallelSliceMut;
 use xxhash_rust::xxh3::Xxh3;
 
-use super::walk::PRUNED_NAMES;
+use super::walk::{IGNORE_FILES, PRUNED_NAMES};
 use crate::domain::corpus::{DirFingerprint, FileIdentity, RuleInput, Stat};
 use crate::infra::store::derived::{DirFpRecord, RuleInputRecord};
 
@@ -37,7 +37,7 @@ struct Level {
 }
 
 impl Level {
-    /// `.xcalygraphignore` wins over `.gitignore`, which wins over `.git/info/exclude`; within
+    /// `.silphscopeignore` wins over `.gitignore`, which wins over `.git/info/exclude`; within
     /// one kind the deepest directory decides, and Git's own rules stop at the repository root.
     fn matched(&self, path: &Path, is_dir: bool) -> Match<()> {
         let (mut custom, mut git, mut exclude) = (Match::None, Match::None, Match::None);
@@ -173,17 +173,25 @@ fn level_of(
     dir: &Path,
     parent: Option<Arc<Level>>,
     gitignore: bool,
-    custom: bool,
+    custom: [bool; 2],
     dot_git: Option<bool>,
     inputs: &Mutex<Vec<RuleInput>>,
 ) -> Option<Arc<Level>> {
-    let rules = |file: PathBuf| -> Option<Gitignore> {
+    let rules = |files: &[PathBuf]| -> Option<Gitignore> {
         let mut builder = GitignoreBuilder::new(dir);
-        if builder.add(file).is_some() {
-            return None;
+        for file in files {
+            if builder.add(file).is_some() {
+                return None;
+            }
         }
         builder.build().ok()
     };
+    let custom: Vec<PathBuf> = IGNORE_FILES
+        .iter()
+        .zip(custom)
+        .filter(|(_, present)| *present)
+        .map(|(name, _)| dir.join(name))
+        .collect();
     let exclude = match dot_git {
         // A `.git` file points to a linked work tree: the portable walker resolves it.
         Some(false) => return None,
@@ -191,7 +199,7 @@ fn level_of(
             let file = dir.join(".git/info/exclude");
             capture(inputs, file.clone(), false, false, true);
             if file.is_file() {
-                Some(rules(file)?)
+                Some(rules(&[file])?)
             } else {
                 None
             }
@@ -200,15 +208,17 @@ fn level_of(
     };
     Some(Arc::new(Level {
         parent,
-        custom: if custom {
-            capture(inputs, dir.join(".xcalygraphignore"), false, false, true);
-            Some(rules(dir.join(".xcalygraphignore"))?)
-        } else {
+        custom: if custom.is_empty() {
             None
+        } else {
+            for file in &custom {
+                capture(inputs, file.clone(), false, false, true);
+            }
+            Some(rules(&custom)?)
         },
         git: if gitignore {
             capture(inputs, dir.join(".gitignore"), false, false, true);
-            Some(rules(dir.join(".gitignore"))?)
+            Some(rules(&[dir.join(".gitignore")])?)
         } else {
             None
         },
@@ -229,11 +239,13 @@ fn ancestor_levels(root: &Path, inputs: &Mutex<Vec<RuleInput>>) -> Option<Option
             .ok()
             .map(|metadata| metadata.is_dir());
         let gitignore = dir.join(".gitignore").is_file();
-        let custom = dir.join(".xcalygraphignore").is_file();
+        let custom = IGNORE_FILES.map(|name| dir.join(name).is_file());
         capture(inputs, dir.join(".gitignore"), false, false, true);
-        capture(inputs, dir.join(".xcalygraphignore"), false, false, true);
+        for name in IGNORE_FILES {
+            capture(inputs, dir.join(name), false, false, true);
+        }
         capture(inputs, dir.join(".git"), false, false, false);
-        if git.is_some() || gitignore || custom {
+        if git.is_some() || gitignore || custom.contains(&true) {
             level = Some(level_of(dir, level, gitignore, custom, git, inputs)?);
         }
     }
@@ -317,8 +329,9 @@ impl Walk<'_> {
             .iter()
             .find(|entry| entry.name == b".git")
             .map(|entry| entry.kind == VDIR);
-        let (gitignore, custom) = (has(b".gitignore"), has(b".xcalygraphignore"));
-        let level = if dot_git.is_some() || gitignore || custom {
+        let gitignore = has(b".gitignore");
+        let custom = IGNORE_FILES.map(|name| has(name.as_bytes()));
+        let level = if dot_git.is_some() || gitignore || custom.contains(&true) {
             let Some(level) = level_of(&dir, parent, gitignore, custom, dot_git, &self.inputs)
             else {
                 return self.give_up();

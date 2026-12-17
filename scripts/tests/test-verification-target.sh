@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     foreign_build_sentinel = foreign_build / "sentinel"
     foreign_build_sentinel.write_text("preserve\n")
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), TMPDIR=str(tmp), XDG_CONFIG_HOME=str(home / "config"),
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
 
     blocked, blocked_helper = project("blocked")
     digest = hashlib.sha256(os.fsencode(blocked.resolve())).hexdigest()
-    occupied = shared / ".xcalygraph-verification" / digest
+    occupied = shared / ".silphscope-verification" / digest
     occupied.mkdir()
     sentinel = occupied / "sentinel"
     sentinel.write_text("preserve\n")
@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
     assert sentinel.read_text() == "preserve\n" and foreign.read_text() == "keep\n"
     linked_base = work / "linked-base"
     linked_base.mkdir()
-    (linked_base / ".xcalygraph-verification").symlink_to(shared, target_is_directory=True)
+    (linked_base / ".silphscope-verification").symlink_to(shared, target_is_directory=True)
     rejected_link = resolve(first, first_helper, dict(environment, CARGO_TARGET_DIR=str(linked_base)))
     assert rejected_link.returncode != 0 and "symlink" in rejected_link.stderr, rejected_link.stderr
     assert foreign.read_text() == "keep\n" and foreign_build_sentinel.read_text() == "preserve\n"

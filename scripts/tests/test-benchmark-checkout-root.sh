@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-checkout-root.", dir=repo / "
         assert executable, name
         (tools / name).symlink_to(executable)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), TMPDIR=str(tmp), XDG_CONFIG_HOME=str(home / "config"), PATH=str(tools))
     assert shutil.which("cargo", path=environment["PATH"]) is None

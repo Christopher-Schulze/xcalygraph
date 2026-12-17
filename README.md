@@ -1,4 +1,4 @@
-# xcalygraph
+# SilphScope
 
 **The code graph built for AI agents.**
 
@@ -12,7 +12,7 @@ One static binary turns any repository into a precise, verifiable map of symbols
 
 [Install](#install) · [Why](#why) · [Commands](#commands) · [Benchmarks](#benchmarks) · [Languages](#languages) · [How it works](#how-it-works) · [Documentation](docs/documentation.md) · [Releases](https://github.com/Christopher-Schulze/xcalygraph/releases)
 
-Coding agents spend most of their tokens finding things: grepping, opening whole files, and following calls by hand. xcalygraph does that work up front and hands the agent the facts it needs, each with `path:line` so it can verify instead of trust.
+Coding agents spend most of their tokens finding things: grepping, opening whole files, and following calls by hand. SilphScope does that work up front and hands the agent the facts it needs, each with `path:line` so it can verify instead of trust.
 
 ## Install
 
@@ -26,10 +26,10 @@ curl -fsSL https://github.com/Christopher-Schulze/xcalygraph/releases/latest/dow
 
 ```bash
 git clone https://github.com/Christopher-Schulze/xcalygraph && cd xcalygraph
-cargo build --release && target/release/xcalygraph install
+cargo build --release && target/release/silphscope install
 ```
 
-Both install the binary to `~/.local/bin`, the agent skill to `~/.agents/skills/xcalygraph/`, and link it for Claude Code when `~/.claude` exists. Your agent then uses xcalygraph on its own; the first query builds the index. Update with `xcalygraph update`. Pinned versions, uninstalling and the installer's checks: [documentation](docs/documentation.md#installation-and-releases).
+Both install the binary to `~/.local/bin`, the agent skill to `~/.agents/skills/silphscope/`, and link it for Claude Code when `~/.claude` exists. Your agent then uses SilphScope on its own; the first query builds the index. Update with `silphscope update`. Pinned versions, uninstalling and the installer's checks: [documentation](docs/documentation.md#installation-and-releases).
 
 ## Why
 
@@ -44,10 +44,10 @@ Both install the binary to `~/.local/bin`, the agent skill to `~/.agents/skills/
 ## Try it
 
 ```sh
-xcalygraph map                      # layout, entrypoints, tasks, hubs
-xcalygraph find "where are requests authenticated"
-xcalygraph find XCALYGRAPH_INDEX_DIR # configuration evidence in this repository
-xcalygraph impact --diff            # what your uncommitted changes affect
+silphscope map                      # layout, entrypoints, tasks, hubs
+silphscope find "where are requests authenticated"
+silphscope find SILPHSCOPE_INDEX_DIR # configuration evidence in this repository
+silphscope impact --diff            # what your uncommitted changes affect
 ```
 
 ## Commands
@@ -62,7 +62,7 @@ xcalygraph impact --diff            # what your uncommitted changes affect
 | `audit` | What should be cleaned up? Dead code, unused exports, cycles, stale doc references, env drift, unreferenced assets, files changed together without a static link, hotspots. |
 | `index`, `ls`, `clean`, `install`, `update`, `version`, `help` | Index control and housekeeping, installation, self-update, versions, syntax. |
 
-Every query takes a token budget (`-b N`), path, language and kind filters (`-p`, `-l`, `-k`) and `--exact` to drop inferred facts. `xcalygraph help` lists all flags; NAME accepts qualified names, `path:line`, file paths or a unique bare name.
+Every query takes a token budget (`-b N`), path, language and kind filters (`-p`, `-l`, `-k`) and `--exact` to drop inferred facts. `silphscope help` lists all flags; NAME accepts qualified names, `path:line`, file paths or a unique bare name.
 
 ## Benchmarks
 
@@ -70,19 +70,19 @@ Real agent runs: headless Codex (`gpt-6-luna`, reasoning `max`) answering 90 que
 
 | arm | correct | total tokens per answer | time per answer |
 |---|---|---|---|
-| **xcalygraph** | **83 to 87 %** | **70,000 to 78,000** | 16 to 21 s |
+| **SilphScope** | **83 to 87 %** | **70,000 to 78,000** | 16 to 21 s |
 | `rg` and reading files | 85 % | 71,000 to 72,000 | 14 to 18 s |
 | Graphify | 87 to 89 % | 119,000 to 150,000 | 22 to 48 s |
 
-So far xcalygraph answers these "where is X" questions about as well and as cheaply as plain search, at roughly half of Graphify's cost. On the largest of the three code bases it used about 40 % fewer tokens than `rg`; on the two smaller ones it cost the same or more. Questions about callers, impact and change planning, where search is weakest, are not part of this set yet.
+So far SilphScope answers these "where is X" questions about as well and as cheaply as plain search, at roughly half of Graphify's cost. On the largest of the three code bases it used about 40 % fewer tokens than `rg`; on the two smaller ones it cost the same or more. Questions about callers, impact and change planning, where search is weakest, are not part of this set yet.
 
 Building and updating the index, same files for both tools:
 
 | corpus | tool | full build | peak memory | index on disk | update after one edit |
 |---|---|---|---|---|---|
-| [hono](https://github.com/honojs/hono) (TypeScript, 577 files) | xcalygraph | **0.32 s** | **51 MB** | **1.44 MiB** | **94 ms** |
+| [hono](https://github.com/honojs/hono) (TypeScript, 577 files) | SilphScope | **0.32 s** | **51 MB** | **1.44 MiB** | **94 ms** |
 | | Graphify | 4.55 s | 202 MB | 7.46 MiB | 3.85 s |
-| [Graphify](https://github.com/Graphify-Labs/graphify) source (Python, 1,111 files) | xcalygraph | **0.56 s** | **102 MB** | **7.20 MiB** | **145 ms** |
+| [Graphify](https://github.com/Graphify-Labs/graphify) source (Python, 1,111 files) | SilphScope | **0.56 s** | **102 MB** | **7.20 MiB** | **145 ms** |
 | | Graphify | 18.70 s | 918 MB | 59.66 MiB | 12.65 s |
 
 Compiler-index comparisons report source-located target agreement, recall and unknown cases separately across ten corpora. On a frozen suite of 240 source-verified questions in eight corpora, a retained development run of `find` returned every required definition for 91 % of the positive questions at 600 tokens (Graphify at 2,000 tokens: 56 %) and no false hits on absent symbols (Graphify: 12 of 24). Method, limitations and reproduction: [documentation](docs/documentation.md#measured-results).
@@ -138,14 +138,14 @@ walk (gitignore aware, parallel) -> stat diff -> hash candidates -> extract chan
 
 - **Extraction** runs one generic tree-sitter query engine. Each language is a query file plus small hooks.
 - **Resolution** follows each language's module rules: lexical scope, imports, the same module, receiver typing through bindings, call results and field chains, then interface and trait dispatch.
-- **Storage**: indexes are disposable. They default to the system temp directory and fall back to `.xcalygraph/` in the repository when the shared location fails. `xcalygraph ls` lists indexes, and `xcalygraph clean` removes them. Writes are atomic and unchanged fact shards are reused.
+- **Storage**: indexes are disposable. They default to the system temp directory and fall back to `.silphscope/` in the repository when the shared location fails. `silphscope ls` lists indexes, and `silphscope clean` removes them. Writes are atomic and unchanged fact shards are reused.
 - **Correctness gates**: golden fact and edge fixtures per language, byte-identical output across thread counts, edge precision and recall against compiler indexes, and a retrieval evaluation against Graphify.
 
-xcalygraph is a clean-room Rust rewrite of a selected subset of [Graphify](https://github.com/Graphify-Labs/graphify), redesigned around one question: how much useful, verifiable context does the agent get per token?
+SilphScope is a clean-room Rust rewrite of a selected subset of [Graphify](https://github.com/Graphify-Labs/graphify), redesigned around one question: how much useful, verifiable context does the agent get per token?
 
 ## Status
 
-The release installer and `xcalygraph update` use published [GitHub Releases](https://github.com/Christopher-Schulze/xcalygraph/releases). Build from source to try work on `main` ahead of the latest release. Run `xcalygraph version` to see the binary, index format and installed skill versions. Format changes trigger an index rebuild.
+The release installer and `silphscope update` use published [GitHub Releases](https://github.com/Christopher-Schulze/xcalygraph/releases). Build from source to try work on `main` ahead of the latest release. Run `silphscope version` to see the binary, index format and installed skill versions. Format changes trigger an index rebuild.
 
 ## License
 

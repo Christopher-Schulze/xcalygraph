@@ -2,6 +2,7 @@
 
 pub mod alloc_stats;
 pub mod file_access;
+pub mod former_name;
 pub mod git;
 pub mod lock;
 pub mod scan;

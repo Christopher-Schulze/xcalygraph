@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix="invalidated-build-test.", dir=repo / ".
     outside.write_bytes(b"preserve")
     (source / "linked").symlink_to(outside)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH")}
     environment.update(HOME=str(work), TMPDIR=str(work), XDG_CONFIG_HOME=str(work / "config"),
                        INVALIDATED_INDEX_BASE=str(work), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")

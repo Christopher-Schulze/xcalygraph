@@ -16,7 +16,7 @@ readonly RUNS="${4:-7}"
 readonly MIN_FREE_KIB=$((2 * 1024 * 1024))
 readonly -a STRESS_SYMBOL_COUNTS=(256 1024 2048 4096 8000)
 
-for variable in ${!GIT_@} ${!XCALYGRAPH_@}; do unset "${variable}"; done
+for variable in ${!GIT_@} ${!SILPHSCOPE_@}; do unset "${variable}"; done
 unset BASH_ENV ENV CDPATH TAR_OPTIONS
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 LC_ALL=C
 

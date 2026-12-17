@@ -76,7 +76,7 @@ impl Fixture {
     }
 
     fn impact_format(&self, extra: &[&str], json: bool) -> io::Result<Output> {
-        let mut command = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &self.directory);
+        let mut command = support::command(env!("CARGO_BIN_EXE_silphscope"), &self.directory);
         command.args(["impact", "--diff"]);
         if json {
             command.arg("--json");

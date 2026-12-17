@@ -10,9 +10,9 @@ use std::path::Path;
 use memmap2::Mmap;
 use xxhash_rust::xxh3::xxh3_64;
 
-pub const MAGIC: [u8; 8] = *b"XCALYGR\x00";
+pub const MAGIC: [u8; 8] = *b"SILPHSC\x00";
 /// Bumped on every incompatible change of any index file layout.
-pub const FORMAT_VERSION: u32 = 34;
+pub const FORMAT_VERSION: u32 = 35;
 /// Block size of the per-section checksum table (the last directory entry).
 const BLOCK: usize = 64 * 1024;
 const HEADER_LEN: usize = 64;
@@ -426,7 +426,7 @@ pub struct Container {
     map: Mmap,
     sections: Vec<Range<usize>>,
     kind: Kind,
-    /// First flat block-checksum index of each section (empty for legacy versions).
+    /// First flat block-checksum index of each section.
     block_starts: Vec<usize>,
     checksums: Vec<u64>,
     verified: std::sync::Mutex<Vec<u64>>,
@@ -437,7 +437,7 @@ impl Container {
         Self::open_version(path, kind, FORMAT_VERSION)
     }
 
-    /// Opens a known container envelope at a specified version, for safe legacy-index cleanup.
+    /// Opens a container of another format version with the same envelope, for safe cleanup.
     pub fn open_version(path: &Path, kind: Kind, version: u32) -> Result<Self, OpenError> {
         let file = match File::open(path) {
             Ok(file) => file,
@@ -482,8 +482,8 @@ impl Container {
     }
 
     /// Verifies the blocks overlapping `range` of section `index` against the block
-    /// table, once per block per process. Legacy containers without a table and
-    /// out-of-range requests over empty sections pass trivially.
+    /// table, once per block per process. Out-of-range requests over empty
+    /// sections pass trivially.
     pub fn verify_range(&self, index: usize, range: Range<usize>) -> bool {
         if self.block_starts.is_empty() || range.is_empty() {
             return true;
@@ -549,32 +549,6 @@ fn validate(bytes: &[u8], kind: Kind, version: u32) -> Result<Validated, OpenErr
     let count = read_u32(16) as usize;
     if read_u64(24) != (bytes.len() - HEADER_LEN) as u64 {
         return Err(OpenError::Invalid("length"));
-    }
-    // Block-table layout since format 31; older versions carry one whole-payload checksum.
-    if version < 31 {
-        if read_u64(32) != xxh3_64(&bytes[HEADER_LEN..]) {
-            return Err(OpenError::Invalid("checksum"));
-        }
-        if HEADER_LEN + count * 16 > bytes.len() {
-            return Err(OpenError::Invalid("section table"));
-        }
-        let sections = (0..count)
-            .map(|index| {
-                let entry = HEADER_LEN + index * 16;
-                let start =
-                    usize::try_from(read_u64(entry)).map_err(|_| OpenError::Invalid("offset"))?;
-                let len = usize::try_from(read_u64(entry + 8))
-                    .map_err(|_| OpenError::Invalid("length"))?;
-                let end = start
-                    .checked_add(len)
-                    .ok_or(OpenError::Invalid("section bounds"))?;
-                if end > bytes.len() || start % ALIGN != 0 {
-                    return Err(OpenError::Invalid("section bounds"));
-                }
-                Ok(start..end)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok((sections, Vec::new(), Vec::new()));
     }
     let entries = count + 1;
     let directory_len = align(entries * 16);
@@ -828,31 +802,16 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("container-old-format")?;
         let path = dir.path().join("meta");
-        // Hand-built legacy image: no block table, whole-payload checksum.
-        let mut image = vec![0u8; HEADER_LEN];
-        image[0..8].copy_from_slice(&MAGIC);
-        image[8..12].copy_from_slice(&9_u32.to_le_bytes());
-        image[12..16].copy_from_slice(&(Kind::Meta as u32).to_le_bytes());
-        image[16..20].copy_from_slice(&1_u32.to_le_bytes());
-        let start = (HEADER_LEN + align(16)) as u64;
-        let mut directory = Vec::new();
-        directory.extend_from_slice(&start.to_le_bytes());
-        directory.extend_from_slice(&7u64.to_le_bytes());
-        directory.resize(align(16), 0);
-        image.extend_from_slice(&directory);
-        image.extend_from_slice(b"payload");
-        image.resize(align(image.len()), 0);
-        let payload_len = (image.len() - HEADER_LEN) as u64;
-        image[24..32].copy_from_slice(&payload_len.to_le_bytes());
-        let checksum = xxh3_64(&image[HEADER_LEN..]);
-        image[32..40].copy_from_slice(&checksum.to_le_bytes());
+        let previous = FORMAT_VERSION - 1;
+        let mut image = build(Kind::Meta, &[b"payload"]);
+        image[8..12].copy_from_slice(&previous.to_le_bytes());
         fs::write(&path, image)?;
 
         assert!(matches!(
             Container::open(&path, Kind::Meta),
             Err(OpenError::Invalid("format version"))
         ));
-        assert!(Container::open_version(&path, Kind::Meta, 9).is_ok());
+        assert!(Container::open_version(&path, Kind::Meta, previous).is_ok());
         Ok(())
     }
 }

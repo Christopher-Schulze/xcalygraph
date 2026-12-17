@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compare edge depth with upstream Graphify on one corpus: which of Graphify's in-corpus
-# relations (calls, inheritance, implementation, imports) xcalygraph also emits, and samples of
+# relations (calls, inheritance, implementation, imports) SilphScope also emits, and samples of
 # the ones it misses, for manual verification against source. Graphify output is a candidate
 # list, never evidence of correctness (AGENTS.md, Upstream reference).
 # Usage: scripts/benchmarks/compare-depth.sh CORPUS [SAMPLES]
@@ -59,7 +59,7 @@ ours="${WORK}/edges.tsv"
   cd "${REPO_ROOT}"
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
   env CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-${HOME}/.rustup}" \
-    HOME="${BENCHMARK_HOME}" XCALYGRAPH_DUMP_ROOT="${copy}" XCALYGRAPH_DUMP_FILE="${ours}" \
+    HOME="${BENCHMARK_HOME}" SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${ours}" \
     cargo test -q --release --locked dump_edges -- --ignored >/dev/null
 )
 
@@ -78,7 +78,7 @@ def line_of(location):
         return int(digits) if digits.isdigit() else 0
     return 0
 
-# Graphify relation -> xcalygraph edge kinds that express it.
+# Graphify relation -> SilphScope edge kinds that express it.
 families = {
     "calls": {"calls", "tests", "uses"},
     "inherits": {"inherits", "implements"},
@@ -111,7 +111,7 @@ def matched(relation, source, line, target, label):
     if any((source, kind, plain(label)) in ours_names for kind in families[relation]):
         return True
     for kind, our_line in ours.get((source, unit(target)), ()):
-        # File-level imports carry no line in xcalygraph, so only the file pair counts.
+        # File-level imports carry no line in silphscope, so only the file pair counts.
         if kind in families[relation] and (
             relation == "imports" or line == 0 or abs(our_line - line) <= 1
         ):
@@ -140,7 +140,7 @@ for link in graph["links"]:
     target = nodes.get(link["target"], {})
     source_file = link.get("source_file") or nodes.get(link["source"], {}).get("source_file")
     target_file = target.get("source_file")
-    # Only in-corpus targets: external libraries are not graph nodes in xcalygraph.
+    # Only in-corpus targets: external libraries are not graph nodes in silphscope.
     if not source_file or not target_file or source_file == target_file and relation == "imports":
         continue
     if external_stub(link, target, source_file):
@@ -159,7 +159,7 @@ print("graphify relation   confidence  in-corpus  matched")
 for key in sorted(totals):
     share = 100 * hits[key] // max(totals[key], 1)
     print(f"{key[0]:<19} {key[1]:<11} {totals[key]:>9}  {hits[key]:>6} ({share}%)")
-print("xcalygraph edges: " + ", ".join(f"{kind} {count}" for kind, count in sorted(ours_by_kind.items())))
+print("silphscope edges: " + ", ".join(f"{kind} {count}" for kind, count in sorted(ours_by_kind.items())))
 for relation, rows in sorted(misses.items()):
     step = max(len(rows) // samples, 1)
     print(f"== missed {relation}: {len(rows)}")
@@ -168,4 +168,4 @@ for relation, rows in sorted(misses.items()):
 PYTHON
 echo "evidence: ${WORK}; snapshot: ${copy}"
 finish_output_writer
-( set -o noclobber; printf 'xcalygraph-cache-v1\n' > "${WORK}/.xcalygraph-disposable" )
+( set -o noclobber; printf 'silphscope-cache-v1\n' > "${WORK}/.silphscope-disposable" )

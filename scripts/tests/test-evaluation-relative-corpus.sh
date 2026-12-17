@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix="evaluation-relative-corpus.", dir=repo 
     for directory in (root / "src", root / "scripts/benchmarks/questions/private", root / "scripts/utils",
                       caller / "relative", home, target):
         directory.mkdir(parents=True)
-    (root / "Cargo.toml").write_text('[package]\nname="xcalygraph"\nversion="0.0.0"\nedition="2024"\n')
+    (root / "Cargo.toml").write_text('[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n')
     (root / "src/main.rs").write_text(
         '#[cfg(debug_assertions)]\ncompile_error!("evaluation reached debug build");\n'
         '#[cfg(not(debug_assertions))]\ncompile_error!("evaluation reached release build");\n')
@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="evaluation-relative-corpus.", dir=repo 
                  "verification-lock.sh", "check-build-space.sh", "cargo-artifact.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")}
     environment.update(HOME=str(home), CARGO_TARGET_DIR=str(target), CARGO_NET_OFFLINE="true",
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),

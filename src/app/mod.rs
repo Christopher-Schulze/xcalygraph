@@ -10,6 +10,7 @@ pub mod update;
 pub mod workspace;
 
 use crate::cli::{CommandName, Invocation};
+use crate::infra::former_name;
 use error::AppError;
 use refresh::Mode;
 use workspace::Workspace;
@@ -112,7 +113,7 @@ fn prepare_workspace(
                 Ok((report, index)) => {
                     if mode == Mode::Write {
                         eprintln!(
-                            "xcalygraph: index in {} (shared index unavailable); add {}/ to .gitignore",
+                            "silphscope: index in {} (shared index unavailable); add {}/ to .gitignore",
                             local.root.join(workspace::LOCAL_DIR).display(),
                             workspace::LOCAL_DIR
                         );
@@ -175,7 +176,7 @@ fn open_index(workspace: &Workspace, mode: Mode) -> Result<query::Index, AppErro
             refresh::rederive(workspace)?;
             query::open(&workspace.store)
         }
-        Err(AppError::Invalid(_)) => Err(AppError::Stale("index corrupt; run 'xcalygraph index'")),
+        Err(AppError::Invalid(_)) => Err(AppError::Stale("index corrupt; run 'silphscope index'")),
         Err(error) => Err(error),
     }
 }
@@ -275,7 +276,7 @@ fn run_query(
                 let rev = args.first().map_or("HEAD", String::as_str);
                 return match query::impact::render_diff(index, filter, rev, &impact) {
                     Err(AppError::RecoverFacts(_)) if options.read_only => Err(AppError::Stale(
-                        "index facts damaged; run 'xcalygraph index'",
+                        "index facts damaged; run 'silphscope index'",
                     )),
                     Err(AppError::RecoverFacts(_)) => {
                         refresh::rederive(workspace)?;
@@ -359,7 +360,8 @@ fn audit_history(
 /// Binary version, index format and installed skill version; a mismatch adds one notice line.
 fn version() -> String {
     let mut out = format!(
-        "xcalygraph {}\nindex format {}\n",
+        "{} {}\nindex format {}\n",
+        std::env::current_exe().map_or(env!("CARGO_PKG_NAME"), |exe| former_name::reported(&exe)),
         install::VERSION,
         crate::infra::store::container::FORMAT_VERSION
     );
@@ -432,12 +434,12 @@ mod tests {
         });
         let configured = std::env::var_os("GIT_CONFIG_GLOBAL").is_some_and(|v| v == "/dev/null")
             && std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|v| v == "1");
-        if std::env::var_os("XCALYGRAPH_HISTORY_TEST_CHILD").is_none() || foreign_git || !configured
+        if std::env::var_os("SILPHSCOPE_HISTORY_TEST_CHILD").is_none() || foreign_git || !configured
         {
             let fixture = TestDir::new("history-isolated-child")?;
             let output = support::command(std::env::current_exe()?, fixture.path())
                 .args(["--exact", "app::tests::audit_recomputes_old_history_cache_without_writing_in_read_only_mode"])
-                .env("XCALYGRAPH_HISTORY_TEST_CHILD", "1")
+                .env("SILPHSCOPE_HISTORY_TEST_CHILD", "1")
                 .output()?;
             assert!(
                 output.status.success(),

@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
             assert executable, name
             (tools / name).symlink_to(executable)
         environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_"))
+                       if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_"))
                        and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
         environment.update(HOME=str(home), PATH=str(tools), XDG_CONFIG_HOME=str(home / "config"))
         assert shutil.which("cargo", path=environment["PATH"]) is None
@@ -70,11 +70,11 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
             invalid_list = subprocess.run([shell, str(root / "scripts/utils/read-private-corpus.sh"), "list", str(listing)],
                                           env=environment, capture_output=True)
             assert invalid_list.returncode != 0 and not invalid_list.stdout, invalid_list.stderr
-            rejected = invoke("xcalygraph")
+            rejected = invoke("silphscope")
             assert rejected.returncode != 0 and b"read-private-corpus.sh: invalid" in rejected.stderr, rejected.stderr
             assert b"hyperfine missing" not in rejected.stderr
-        listing.write_text("xcalygraph\trelative\n")
-        duplicate = invoke("xcalygraph")
+        listing.write_text("silphscope\trelative\n")
+        duplicate = invoke("silphscope")
         assert duplicate.returncode != 0 and b"duplicate corpus" in duplicate.stderr, duplicate.stderr
         listing.write_text("alpha/../../victim\trelative\na/b\trelative\na-b\trelative\n")
         special = invoke("alpha/../../victim", "a/b", "a-b")
@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
         for directory in (project / "src", project / "scripts/benchmarks/questions/private",
                           project / "scripts/utils", invocation, target):
             directory.mkdir(parents=True)
-        (project / "Cargo.toml").write_text('[package]\nname="xcalygraph"\nversion="0.0.0"\nedition="2024"\n')
+        (project / "Cargo.toml").write_text('[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n')
         (project / "src/main.rs").write_text('fn main() { println!("fixture"); }\n')
         (project / ".gitignore").write_text('.cache/\n')
         utilities = ["read-private-corpus.sh", "guard-benchmark.sh", "verification-target.sh",
@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
         shutil.copyfile(repo / "scripts/benchmarks/output-writer.sh",
                         project / "scripts/benchmarks/output-writer.sh")
         environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                       if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                        and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")}
         environment.update(HOME=str(home), CARGO_TARGET_DIR=str(target), CARGO_NET_OFFLINE="true",
                            RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -121,17 +121,17 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
     guarded_runner = guarded / "scripts/benchmarks/run-benchmarks.sh"
     shutil.copyfile(runner_source, guarded_runner)
     canary = guarded / "scripts/utils/check-build-space.sh"
-    canary.write_text('#!/bin/sh\nprintf "observed-selection=%s\\n" "${XCALYGRAPH_BENCHMARK_SELECTION_SHA256:-missing}" >&2\nexit 99\n')
+    canary.write_text('#!/bin/sh\nprintf "observed-selection=%s\\n" "${SILPHSCOPE_BENCHMARK_SELECTION_SHA256:-missing}" >&2\nexit 99\n')
     private_entry = "fixture\t" + str((invocation / "relative").resolve())
     for command, entries in ((("bash", str(guarded_runner), "fixture"), [private_entry]),
-                             (("/bin/bash", str(guarded_runner)), ["xcalygraph\t" + str(guarded.resolve()), private_entry])):
+                             (("/bin/bash", str(guarded_runner)), ["silphscope\t" + str(guarded.resolve()), private_entry])):
         result = subprocess.run(command, cwd=invocation, env=environment, capture_output=True, timeout=90)
         assert result.returncode != 0 and b"verification-source.sh" in result.stderr, result.stderr
         digest = hashlib.sha256(b"".join(os.fsencode(entry) + b"\0" for entry in entries)).hexdigest()
         assert ("observed-selection=" + digest).encode() in result.stderr, result.stderr
         assert b"missing corpus" not in result.stderr, result.stderr
     assert not (guarded / "relative").exists()
-    changed_env = dict(environment, XCALYGRAPH_BENCHMARK_SELECTION_SHA256="0" * 64)
+    changed_env = dict(environment, SILPHSCOPE_BENCHMARK_SELECTION_SHA256="0" * 64)
     guarded_command = ["bash", str(guarded / "scripts/utils/guard-benchmark.sh"), "bash", "-c",
                        'cd -- "$1"; shift; exec "$@"', "selection", str(invocation),
                        "bash", str(guarded_runner), "fixture"]
@@ -149,7 +149,7 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
     victim.mkdir(parents=True)
     (victim / "sentinel").write_text("preserve\n")
     source = runner_source.read_text()
-    build = ('BINARY="$(cargo build --release --locked --bin xcalygraph --message-format=json -q \\\n'
+    build = ('BINARY="$(cargo build --release --locked --bin silphscope --message-format=json -q \\\n'
              '  | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh")"')
     assert source.count(build) == 1
     measured_runner = project / "scripts/benchmarks/run-benchmarks.sh"
@@ -175,7 +175,7 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
         assert evidence >= 0 and end >= 0, result.stdout
         evidence_dir = Path(os.fsdecode(result.stdout[evidence + len(b"evidence: "):end]))
         assert (evidence_dir / "results.txt").read_bytes() == result.stdout
-        assert (evidence_dir / ".xcalygraph-disposable").read_bytes() == b"xcalygraph-cache-v1\n"
+        assert (evidence_dir / ".silphscope-disposable").read_bytes() == b"silphscope-cache-v1\n"
         identity = evidence_dir / "identity.tsv"
         records = [line.split("\t") for line in identity.read_text().splitlines() if line.startswith("corpus\t")]
         assert len(records) == 4 and all(len(record) == 5 for record in records), records

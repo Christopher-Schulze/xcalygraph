@@ -1,4 +1,4 @@
-//! xcalygraph: dense, agent-readable code graphs and analyses for AI agents.
+//! SilphScope: dense, agent-readable code graphs and analyses for AI agents.
 
 mod app;
 mod cli;
@@ -16,7 +16,7 @@ fn main() -> ExitCode {
     let invocation = match cli::parse(std::env::args_os().skip(1)) {
         Ok(invocation) => invocation,
         Err(error) => {
-            write_stderr(&format!("xcalygraph: {error}; run 'xcalygraph help'\n"));
+            write_stderr(&format!("silphscope: {error}; run 'silphscope help'\n"));
             return ExitStatus::Usage.into();
         }
     };
@@ -30,7 +30,7 @@ fn main() -> ExitCode {
                 ExitStatus::Ambiguous
             }
             Err(error) => {
-                write_stderr(&format!("xcalygraph: {error}\n"));
+                write_stderr(&format!("silphscope: {error}\n"));
                 error.status()
             }
         },
@@ -45,7 +45,7 @@ fn write_stdout(bytes: &[u8]) -> ExitStatus {
         Ok(()) => ExitStatus::Answer,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitStatus::Answer,
         Err(error) => {
-            write_stderr(&format!("xcalygraph: write stdout: {error}\n"));
+            write_stderr(&format!("silphscope: write stdout: {error}\n"));
             ExitStatus::Runtime
         }
     }

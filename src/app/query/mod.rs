@@ -433,10 +433,10 @@ pub fn open(store: &crate::infra::store::Store) -> Result<Index, AppError> {
                 AppError::IndexIo("index unreadable".to_owned(), error)
             }
             error => AppError::Invalid(format!(
-                "index unreadable ({error}); run 'xcalygraph index'"
+                "index unreadable ({error}); run 'silphscope index'"
             )),
         })?;
     let derived = Derived::open(container)
-        .ok_or_else(|| AppError::Invalid("index corrupt; run 'xcalygraph index'".to_owned()))?;
+        .ok_or_else(|| AppError::Invalid("index corrupt; run 'silphscope index'".to_owned()))?;
     Ok(Index { derived })
 }

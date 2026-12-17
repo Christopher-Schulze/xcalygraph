@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify snapshot identity and Graphify reuse using real source files and tools.
 # Usage: scripts/tests/test-corpus-snapshots.sh [BINARY]
-# Requires git, python3, graphify and a development xcalygraph binary.
+# Requires git, python3, graphify and a development SilphScope binary.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && printf '%s.' "$PWD")"
 REPO_ROOT="${REPO_ROOT%.}"
@@ -23,7 +23,7 @@ repo, work = map(Path, sys.argv[1:3])
 target = Path(os.environ.get("CARGO_TARGET_DIR", repo / "target"))
 if not target.is_absolute():
     target = repo / target
-binary = Path(sys.argv[3]).resolve(strict=True) if sys.argv[3] else (target / "debug/xcalygraph").resolve(strict=True)
+binary = Path(sys.argv[3]).resolve(strict=True) if sys.argv[3] else (target / "debug/silphscope").resolve(strict=True)
 root, cache = work / "root with spaces", work / "snapshots"
 root.mkdir()
 home = work / "home"
@@ -31,7 +31,7 @@ home.mkdir()
 temporary = work / "temporary"
 temporary.mkdir()
 environment = {key: value for key, value in os.environ.items()
-               if not key.startswith(("GIT_", "XCALYGRAPH_"))
+               if not key.startswith(("GIT_", "SILPHSCOPE_"))
                and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
 global_excludes = work / "global-excludes"
 global_excludes.write_text("globally-ignored.go\n")
@@ -144,5 +144,5 @@ failed_snapshots = [p.parent for p in cache.glob("*/*/snapshot.json")
                     and [f["path"] for f in json.loads(p.read_text())["source"]["files"]] == ["data.bin"]]
 assert len(failed_snapshots) == 1 and (failed_snapshots[0] / "graphify.log").exists()
 assert not (failed_snapshots[0] / "graph.json.identity").exists()
-print("PASS: reuse, add/remove/rename/edit invalidation, Git environment isolation, real Graphify/xcalygraph agreement, corrupt graph/extra-file rejection and unsupported corpus failure")
+print("PASS: reuse, add/remove/rename/edit invalidation, Git environment isolation, real Graphify/silphscope agreement, corrupt graph/extra-file rejection and unsupported corpus failure")
 PYTHON

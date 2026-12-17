@@ -21,7 +21,7 @@ repo = Path(sys.argv[1])
 target = Path(os.environ.get("CARGO_TARGET_DIR", repo / "target"))
 if not target.is_absolute():
     target = repo / target
-binary = Path(sys.argv[2]).resolve(strict=True) if sys.argv[2] else (target / "debug/xcalygraph").resolve(strict=True)
+binary = Path(sys.argv[2]).resolve(strict=True) if sys.argv[2] else (target / "debug/silphscope").resolve(strict=True)
 
 CORPORA = ["ripgrep", "hono", "httpx", "cobra", "xcalygraph"]
 BLACKLIST = {"main", "test", "new", "run", "get", "set", "init", "load", "parse", "build", "create", "setup"}
@@ -85,7 +85,7 @@ def main():
         home.mkdir()
         tmp.mkdir()
         environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("GIT_", "XCALYGRAPH_"))
+                       if not key.startswith(("GIT_", "SILPHSCOPE_"))
                        and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
         environment.update(HOME=str(home), TMPDIR=str(tmp), XDG_CONFIG_HOME=str(home / "config"),
                            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",

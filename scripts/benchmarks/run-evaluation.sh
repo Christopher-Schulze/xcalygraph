@@ -6,7 +6,7 @@
 #   heldout2, ...: written before a tuning round, evaluated once at its end).
 #   Question sets: scripts/benchmarks/questions/<corpus>.tsv and, for private corpora,
 #   scripts/benchmarks/questions/private/<corpus>.tsv; columns question, expected location as
-#   path::name (or path). Corpus roots: this repository (xcalygraph), the upstream clone
+#   path::name (or path). Corpus roots: this repository (silphscope), the upstream clone
 #   (graphify), pinned public corpora under research/corpora/ (hono; a subdirectory such as
 #   bulletproof-react/apps/react-vite names its question set with dashes) and private corpora
 #   from scripts/benchmarks/questions/private/corpora.tsv.
@@ -53,7 +53,7 @@ readonly QUESTIONS
 corpus_root() {
   local private
   case "$1" in
-    xcalygraph) printf '%s' "${REPO_ROOT}" ;;
+    silphscope) printf '%s' "${REPO_ROOT}" ;;
     graphify) printf '%s' "${REPO_ROOT}/research/upstream/graphify" ;;
     *)
       if [[ -d "${REPO_ROOT}/research/corpora/$1" ]]; then
@@ -87,7 +87,7 @@ if [[ ! -f "${QUESTIONS}/manifest.json" ]]; then
   fi
   corpora=("$@")
   if (( ${#corpora[@]} == 0 )); then
-    corpora=(xcalygraph graphify hono)
+    corpora=(silphscope graphify hono)
     if [[ -f "${PRIVATE_LIST}" ]]; then
       bash "${REPO_ROOT}/scripts/utils/read-private-corpus.sh" validate "${PRIVATE_LIST}"
       while IFS=$'\t' read -r name _ || [[ -n "${name}" ]]; do
@@ -139,7 +139,7 @@ fi
 cd "${REPO_ROOT}"
 build_binary() {
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
-  RUSTFLAGS="-Dwarnings" cargo build --release --locked --bin xcalygraph --message-format=json -q \
+  RUSTFLAGS="-Dwarnings" cargo build --release --locked --bin silphscope --message-format=json -q \
     | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh"
 }
 
@@ -315,4 +315,4 @@ for corpus in "${corpora[@]}"; do
 done
 echo "evidence: ${WORK} (identity.tsv, misses-<corpus>.txt, upstream-errors.log)"
 finish_output_writer
-( set -o noclobber; printf 'xcalygraph-cache-v1\n' > "${WORK}/.xcalygraph-disposable" )
+( set -o noclobber; printf 'silphscope-cache-v1\n' > "${WORK}/.silphscope-disposable" )

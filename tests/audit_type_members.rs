@@ -37,7 +37,7 @@ fn exported_type_audit_follows_members_without_hiding_local_only_exports()
              export function unrelated() { return Other.create(); }\n",
         )?;
         for flags in [vec![], vec!["--exact", "--no-tests", "-k", "class"]] {
-            let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+            let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
                 .args(["audit", "--json", "-p", &format!("model.{extension}")])
                 .args(&flags)
                 .arg("-C")

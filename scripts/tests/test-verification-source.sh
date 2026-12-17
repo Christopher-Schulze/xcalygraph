@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
         directory.mkdir(parents=True)
     (root / ".gitignore").write_text("/target/\n/README.md\n")
     (root / "README.md").write_text("tracked despite ignore\n")
-    (root / "Cargo.toml").write_text('[package]\nname = "xcalygraph"\nversion = "0.0.0"\nedition = "2024"\n'
+    (root / "Cargo.toml").write_text('[package]\nname = "silphscope"\nversion = "0.0.0"\nedition = "2024"\n'
                                       '[dependencies]\nfixture-dep = { path = "dep" }\n'
                                       '[workspace]\nmembers = ["dep"]\nresolver = "3"\n')
     (root / "dep/Cargo.toml").write_text('[package]\nname = "fixture-dep"\nversion = "0.0.0"\nedition = "2024"\n')
@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
     local_other = local_first.replace("dependency", "changeddep")
     local_source.write_text(local_first)
     (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "fixture-dep"\nversion = "0.0.0"\n'
-                                      '\n[[package]]\nname = "xcalygraph"\nversion = "0.0.0"\n'
+                                      '\n[[package]]\nname = "silphscope"\nversion = "0.0.0"\n'
                                       'dependencies = [\n "fixture-dep",\n]\n')
     source = root / "src/main.rs"
     first = ('fn value() -> &\'static str { "FIRST" }\n'
@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
     for name in ("verification-target.sh", "verification-source.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")}
     environment.update(HOME=str(home), TMPDIR=str(tmp), XDG_CONFIG_HOME=str(home / "config"),
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -81,13 +81,13 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
         assert source.stat().st_mtime_ns == before.st_mtime_ns
 
     def binary_output():
-        return subprocess.run([str(target / "debug/xcalygraph")], env=environment,
+        return subprocess.run([str(target / "debug/silphscope")], env=environment,
                               capture_output=True, text=True, check=True).stdout.strip()
 
     cargo("build", "--locked")
     replace_preserving_mtime(other)
     stale = cargo("build", "--locked", "-v")
-    assert "Fresh xcalygraph" in stale.stderr and binary_output() == "FIRST dependency"
+    assert "Fresh silphscope" in stale.stderr and binary_output() == "FIRST dependency"
     replace_preserving_mtime(first)
     initial = cargo("test", "--locked", "--", "--nocapture", guarded=True)
     assert "FIRST" in initial.stdout
@@ -103,13 +103,13 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
     assert binary_output() == "OTHER dependency"
     assert dependency.stat().st_ino == dependency_stat.st_ino
     reused = cargo("build", "--locked", "-v", guarded=True)
-    assert "Fresh xcalygraph" in reused.stderr
+    assert "Fresh silphscope" in reused.stderr
 
     failed = subprocess.run(["bash", str(root / "scripts/utils/verification-source.sh"),
                              "bash", "-c", "exit 7"], cwd=root, env=environment, capture_output=True, text=True)
     assert failed.returncode == 7
     recovered = cargo("build", "--locked", "-v", guarded=True)
-    assert "Compiling xcalygraph" in recovered.stderr and binary_output() == "OTHER dependency"
+    assert "Compiling silphscope" in recovered.stderr and binary_output() == "OTHER dependency"
     # A failed command could have rebuilt a changed local package; its artifact is not trusted.
     assert dependency.is_file()
 
@@ -163,7 +163,7 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
     cargo("build", "--locked", guarded=True)
     assert binary_output() == "FIRST dependency"
 
-    state = target / ".xcalygraph-verification-source"
+    state = target / ".silphscope-verification-source"
     successful_records = [line[3:] for line in state.read_text().splitlines() if line.startswith("ok ")]
     assert successful_records
     baseline_identity = json.loads(successful_records[-1])
@@ -193,8 +193,8 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
     with state.open("ab") as stream:
         stream.write(b"incomplete")
     recovered = cargo("build", "--locked", "-v", guarded=True)
-    assert "Compiling xcalygraph" in recovered.stderr
-    assert "Fresh xcalygraph" in cargo("build", "--locked", "-v", guarded=True).stderr
+    assert "Compiling silphscope" in recovered.stderr
+    assert "Fresh silphscope" in cargo("build", "--locked", "-v", guarded=True).stderr
 
     def wait_for(path):
         deadline = time.monotonic() + 10
@@ -272,7 +272,7 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
         lib_name = '[lib]\nname="collision_fixture"\n' if name == "four" else ""
         (package / "Cargo.toml").write_text(f'[package]\nname="{package_name}"\nversion="{version}"\nedition="2024"\n' + lib_name)
         (package / "src/lib.rs").write_text(f'pub fn value() -> &\'static str {{ "{name}" }}\n')
-    (collision / "Cargo.toml").write_text('[package]\nname="xcalygraph"\nversion="0.0.0"\nedition="2024"\n'
+    (collision / "Cargo.toml").write_text('[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n'
         '[workspace]\nexclude=["one","two","three","four"]\n[dependencies]\n'
         'one={package="collision-fixture",path="one"}\ntwo={package="collision-fixture",path="two"}\n'
         'three={package="collision_fixture",path="three"}\nfour={package="different-package",path="four"}\n')
@@ -323,7 +323,7 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
     (local_memchr / "src").mkdir(parents=True)
     (local_memchr / "Cargo.toml").write_text('[package]\nname="memchr"\nversion="0.0.0"\nedition="2024"\n')
     (local_memchr / "src/lib.rs").write_text('pub fn marker() {}\n')
-    collision_manifest.write_text('[package]\nname="xcalygraph"\nversion="0.0.0"\nedition="2024"\n'
+    collision_manifest.write_text('[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n'
         '[workspace]\nexclude=["local-memchr"]\n[dependencies]\n'
         'local={package="memchr",path="local-memchr"}\n'
         f'registry={{package="memchr",version="={memchr["version"]}"}}\n')

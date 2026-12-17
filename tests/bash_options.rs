@@ -10,7 +10,7 @@ use std::process::Output;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const BINARY: &str = env!("CARGO_BIN_EXE_xcalygraph");
+const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
 
 struct Fixture {
     directory: PathBuf,

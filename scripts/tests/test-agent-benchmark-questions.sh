@@ -34,11 +34,11 @@ with tempfile.TemporaryDirectory(prefix="agent-benchmark-questions.", dir=repo /
     agent_canary.write_text('#!/bin/sh\nprintf called > "$AGENT_CANARY"\nexit 99\n')
     agent_canary.chmod(0o755)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "CODEX_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "CODEX_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), PATH=str(tools), AGENT_CANARY=str(canary), XDG_CONFIG_HOME=str(home / "config"))
     assert shutil.which("cargo", path=environment["PATH"]) is None
-    question_file = root / "scripts/benchmarks/questions/xcalygraph.tsv"
+    question_file = root / "scripts/benchmarks/questions/silphscope.tsv"
 
     def invoke(*args):
         return subprocess.run([shell, str(runner), *args], cwd=root, env=environment, capture_output=True, timeout=15)
@@ -51,43 +51,43 @@ with tempfile.TemporaryDirectory(prefix="agent-benchmark-questions.", dir=repo /
                      b"question\texpected\nFind\x00 Create\tmain.go\n")
     for content in invalid_files:
         question_file.write_bytes(content)
-        dry = invoke("--runs", "1", "xcalygraph")
+        dry = invoke("--runs", "1", "silphscope")
         assert dry.returncode != 0 and not dry.stdout, (content, dry.stdout, dry.stderr)
-        guarded = invoke("--run", "--runs", "1", "xcalygraph")
+        guarded = invoke("--run", "--runs", "1", "silphscope")
         assert guarded.returncode != 0 and not guarded.stdout, (content, guarded.stdout, guarded.stderr)
         assert not canary.exists() and not (root / ".cache").exists()
 
     question_file.write_bytes(b"question\texpected\nFind Create\tmain.go::Create")
-    plan = invoke("--runs", "1", "xcalygraph")
+    plan = invoke("--runs", "1", "silphscope")
     assert plan.returncode == 0 and plan.stdout.count(b"codex exec") == 3, plan.stderr
-    repeated = invoke("--runs", "002", "xcalygraph")
+    repeated = invoke("--runs", "002", "silphscope")
     assert repeated.returncode == 0 and repeated.stdout.count(b"codex exec") == 6, repeated.stderr
     sequence, saved_sequence = tools / "seq", tools / "seq.saved"
     sequence.rename(saved_sequence)
     try:
-        missing_sequence = invoke("--runs", "1", "xcalygraph")
+        missing_sequence = invoke("--runs", "1", "silphscope")
         assert missing_sequence.returncode != 0 and not missing_sequence.stdout
-        guarded_sequence = invoke("--run", "--runs", "1", "xcalygraph")
+        guarded_sequence = invoke("--run", "--runs", "1", "silphscope")
         assert guarded_sequence.returncode != 0 and not guarded_sequence.stdout
         assert not canary.exists() and not (root / ".cache").exists()
     finally:
         saved_sequence.rename(sequence)
     for value in ("0", "000", "-1", "abc", "", "1.5"):
-        bad_count = invoke("--runs", value, "xcalygraph")
+        bad_count = invoke("--runs", value, "silphscope")
         assert bad_count.returncode != 0 and not bad_count.stdout, (value, bad_count.stdout, bad_count.stderr)
-        guarded_count = invoke("--run", "--runs", value, "xcalygraph")
+        guarded_count = invoke("--run", "--runs", value, "silphscope")
         assert guarded_count.returncode != 0 and not guarded_count.stdout
     missing_count = invoke("--runs")
     assert missing_count.returncode != 0 and not missing_count.stdout
-    mixed = invoke("--runs", "1", "xcalygraph", "unknown-corpus")
+    mixed = invoke("--runs", "1", "silphscope", "unknown-corpus")
     assert mixed.returncode != 0 and not mixed.stdout
-    guarded_mixed = invoke("--run", "--runs", "1", "xcalygraph", "unknown-corpus")
+    guarded_mixed = invoke("--run", "--runs", "1", "silphscope", "unknown-corpus")
     assert guarded_mixed.returncode != 0 and not guarded_mixed.stdout
     unknown = invoke("--runs", "1", "unknown-corpus")
     assert unknown.returncode != 0 and not unknown.stdout
 
     def score(path, answer, path_override=None, corpus=None):
-        command = 'source "$1" xcalygraph >/dev/null; '
+        command = 'source "$1" silphscope >/dev/null; '
         if path_override is not None:
             command += 'PATH="$4"; '
         command += 'score_answer "$2" "$3" "$5"'
@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory(prefix="agent-benchmark-questions.", dir=repo /
         assert result.returncode == 0 and result.stdout == expected, (path, answer, result.stdout, result.stderr)
     resolved = score("src/user.rs", f"See {corpus / 'src/user.rs'}.", corpus=alias)
     assert resolved.returncode == 0 and resolved.stdout == b"1", resolved.stderr
-    large = subprocess.run([shell, "-c", 'source "$1" xcalygraph >/dev/null; IFS= read -r answer; '
+    large = subprocess.run([shell, "-c", 'source "$1" silphscope >/dev/null; IFS= read -r answer; '
                             'score_answer "$2" "$answer" "$3"', "large", str(runner), "src/user.rs", str(corpus)],
                            cwd=root, env=environment, input=b"src/user.rs.bak " * 20000 + b"src/user.rs\n",
                            capture_output=True)

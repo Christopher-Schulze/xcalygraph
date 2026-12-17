@@ -39,7 +39,7 @@ fn fixture() -> Result<Fixture, Box<dyn Error>> {
 }
 
 fn show(root: &PathBuf, name: &str) -> Result<String, Box<dyn Error>> {
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), root)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), root)
         .args(["show", name, "--json", "--all", "-C"])
         .arg(root)
         .output()?;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build release archives and checksums for GitHub Releases (docs/spec.md section 10).
 # Usage: scripts/build/build-release.sh [TARGET...]
-#   TARGET is a Rust target triple (default: the host). Writes dist/xcalygraph-<version>-<os>-<arch>.tar.gz
+#   TARGET is a Rust target triple (default: the host). Writes dist/silphscope-<version>-<os>-<arch>.tar.gz
 #   (binary, licenses, third-party license notices) and dist/SHA256SUMS.
 # Requires: bash, cargo, git, jq, python3, rustc, awk, tar, and shasum or sha256sum.
 set -euo pipefail
@@ -62,7 +62,7 @@ def write_license(path, name):
 
 packages = set()
 for package in json.load(sys.stdin)["packages"]:
-    if package["name"] == "xcalygraph":
+    if package["name"] == "silphscope":
         continue
     manifest = package["manifest_path"]
     if os.path.basename(manifest) != "Cargo.toml":
@@ -115,10 +115,11 @@ check_requirements() {
   return 0
 }
 
+# PROGRAM is the file name inside the archive.
 package_release() {
-  local stage="$1" name="$2" binary="$3"
+  local stage="$1" name="$2" binary="$3" program="${4:-silphscope}"
   mkdir "${stage}/${name}" || return 1
-  cp "${binary}" "${stage}/${name}/xcalygraph" || return 1
+  cp "${binary}" "${stage}/${name}/${program}" || return 1
   cp "${REPO_ROOT}/LICENSE" "${stage}/THIRD-PARTY-LICENSES.txt" "${stage}/${name}/" || return 1
   tar -C "${stage}" -czf "${stage}/${name}.tar.gz" "${name}"
 }
@@ -175,19 +176,21 @@ stage_releases() {
     echo "build-release.sh: verification lock is required" >&2
     return 1
   fi
-  version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "xcalygraph") | .version')" || return 1
+  version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "silphscope") | .version')" || return 1
   [[ "${version}" == "${expected_version}" ]] || { echo "build-release.sh: version changed before build" >&2; return 1; }
   ( set -o noclobber; third_party > "${stage}/THIRD-PARTY-LICENSES.txt" ) || return 1
   for target in "$@"; do
-    name="xcalygraph-${version}-$(platform "${target}")" || return 1
+    name="silphscope-${version}-$(platform "${target}")" || return 1
     bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" || return 1
     # The C parser profile serves this target only; other compilers have no use for it.
     if [[ "${target:-}" == aarch64-apple-darwin || ( -z "${target:-}" && "$(uname -sm)" == "Darwin arm64" ) ]]; then
       export CFLAGS_aarch64_apple_darwin="-fprofile-instr-use=${REPO_ROOT}/scripts/build/c-parser.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
     fi
-    binary="$(cargo build ${build_args[@]+"${build_args[@]}"} --locked --bin xcalygraph --target "${target}" --message-format=json \
+    binary="$(cargo build ${build_args[@]+"${build_args[@]}"} --locked --bin silphscope --target "${target}" --message-format=json \
       | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh")" || return 1
     package_release "${stage}" "${name}" "${binary}" || return 1
+    # The updater of release 0.2.0 looks for its former name; src/infra/former_name.rs takes over.
+    package_release "${stage}" "${name/#silphscope/xcalygraph}" "${binary}" xcalygraph || return 1
   done
 }
 
@@ -197,7 +200,7 @@ build_archives() (
   local -a targets=("$@") archives=()
   cd "${REPO_ROOT}" || return 1
   check_requirements || return 1
-  version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "xcalygraph") | .version')" || return 1
+  version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "silphscope") | .version')" || return 1
   if [[ -n "${GITHUB_REF_NAME:-}" ]]; then
     bash "${REPO_ROOT}/scripts/utils/validate-release-tag.sh" "${GITHUB_REF_NAME}" "${version}" || return 1
   fi
@@ -208,10 +211,10 @@ build_archives() (
   mkdir -p "${DIST}" || return 1
   for target in "${targets[@]}"; do
     platform_name="$(platform "${target}")" || return 1
-    archives+=("xcalygraph-${version}-${platform_name}.tar.gz")
+    archives+=("silphscope-${version}-${platform_name}.tar.gz" "xcalygraph-${version}-${platform_name}.tar.gz")
   done
   check_outputs "${DIST}" "${archives[@]}" || return 1
-  stage="$(mktemp -d "${DIST}/.xcalygraph-release.XXXXXXXX")" || return 1
+  stage="$(mktemp -d "${DIST}/.silphscope-release.XXXXXXXX")" || return 1
   trap 'rm -rf -- "${stage}"' EXIT
   bash "${REPO_ROOT}/scripts/utils/guard-benchmark.sh" bash -c \
     'source "$1"; shift; stage_releases "$@"' release-stage \

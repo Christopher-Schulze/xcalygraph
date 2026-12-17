@@ -14,7 +14,7 @@ cd "${REPO_ROOT}"
 cargo fmt --all --check
 check_feature_subset() {
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
-  RUSTFLAGS="-Dwarnings" cargo check --locked "$@" --bin xcalygraph
+  RUSTFLAGS="-Dwarnings" cargo check --locked "$@" --bin silphscope
 }
 check_feature_subset --no-default-features
 check_feature_subset --no-default-features --features lang-bash
@@ -25,12 +25,12 @@ cargo clippy --all-targets --locked -- -D warnings
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 cargo test --locked
 if [[ -d "${REPO_ROOT}/.cache/corpus-snapshots" ]]; then
-  cargo test --locked --bin xcalygraph corpus_sample_matches_engine -- --ignored
+  cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
 else
   echo "test-execution.sh: no local corpus snapshots; corpus samples unchecked" >&2
 fi
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
-cargo build --locked --bin xcalygraph --message-format=json > "${work}/build.jsonl"
+cargo build --locked --bin silphscope --message-format=json > "${work}/build.jsonl"
 binary="$(python3 -I - "${work}/build.jsonl" <<'PYTHON'
 import json
 import sys
@@ -38,10 +38,10 @@ import sys
 artifacts = [json.loads(line) for line in open(sys.argv[1])]
 executables = [item["executable"] for item in artifacts
                if item.get("reason") == "compiler-artifact"
-               and item["target"]["name"] == "xcalygraph"
+               and item["target"]["name"] == "silphscope"
                and "bin" in item["target"]["kind"] and item.get("executable")]
 if len(executables) != 1:
-    raise SystemExit("test.sh: Cargo did not report exactly one xcalygraph binary")
+    raise SystemExit("test.sh: Cargo did not report exactly one silphscope binary")
 print(executables[0])
 PYTHON
 )"
@@ -52,7 +52,7 @@ elif ! /usr/bin/time -l true 2>&1 | grep 'instructions retired' >/dev/null; then
 else
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile release
   CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-    RUSTFLAGS="-Dwarnings" cargo build --release --locked --bin xcalygraph --message-format=json \
+    RUSTFLAGS="-Dwarnings" cargo build --release --locked --bin silphscope --message-format=json \
     > "${work}/release-build.jsonl"
   instruction_binary="$(python3 -I - "${work}/release-build.jsonl" <<'PYTHON'
 import json
@@ -61,10 +61,10 @@ import sys
 artifacts = [json.loads(line) for line in open(sys.argv[1])]
 executables = [item["executable"] for item in artifacts
                if item.get("reason") == "compiler-artifact"
-               and item["target"]["name"] == "xcalygraph"
+               and item["target"]["name"] == "silphscope"
                and "bin" in item["target"]["kind"] and item.get("executable")]
 if len(executables) != 1:
-    raise SystemExit("test.sh: Cargo did not report exactly one release xcalygraph binary")
+    raise SystemExit("test.sh: Cargo did not report exactly one release silphscope binary")
 print(executables[0])
 PYTHON
 )"

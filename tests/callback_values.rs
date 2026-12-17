@@ -32,7 +32,7 @@ fn python_list_callbacks_keep_lexical_identity() -> Result<(), Box<dyn Error>> {
         ("_default_value", Some(50)),
         ("_ordinary_default", Some(52)),
     ] {
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
             .args(["show", name, "--json", "--exact", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -79,7 +79,7 @@ fn python_global_list_callback_does_not_bind_to_an_enclosing_function() -> Resul
         "def target(): pass\ndef outer():\n    def target(): pass\n    def inner():\n        global target\n        dispatch([target])\n    def other():\n        nonlocal target\n        dispatch([target])\ndef change():\n    global target\n    target = 1\n    dispatch([target])\ndef replaced(): pass\nreplaced = 1\ndef use_replaced():\n    global replaced\n    dispatch([replaced])\n",
     )?;
     for (location, expected) in [("callbacks.py:1", true), ("callbacks.py:3", false)] {
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
             .args(["show", location, "--json", "--exact", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -108,7 +108,7 @@ fn python_global_list_callback_does_not_bind_to_an_enclosing_function() -> Resul
             "{text}"
         );
     }
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["show", "callbacks.py:14", "--json", "--exact", "-C"])
         .arg(&root)
         .arg("--index-dir")
@@ -155,7 +155,7 @@ fn module_callback_values_are_used_without_calling_or_unshadowing_them()
         let path = format!("callbacks.{extension}");
         fs::write(root.join(&path), source)?;
         for name in ["_passed", "_shadowed", "_unused"] {
-            let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+            let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
                 .args(["show", name, "--json", "--exact", "-C"])
                 .arg(&root)
                 .arg("--index-dir")
@@ -183,7 +183,7 @@ fn module_callback_values_are_used_without_calling_or_unshadowing_them()
                 assert!(incoming.is_empty(), "{extension} {name}: {text}");
             }
         }
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
             .args(["audit", "--json", "--exact", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -219,7 +219,7 @@ fn anonymous_callback_parameters_do_not_shadow_outer_middleware_uses() -> Result
             root.join(format!("callbacks.{extension}")),
             "function middleware() { return 1; }\nregister(function(middleware) { consume(middleware); });\nregister(middleware);\n",
         )?;
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
             .args(["show", "middleware", "--json", "--exact", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -249,7 +249,7 @@ fn html_private_function_is_not_visible_in_another_script() -> Result<(), Box<dy
         root.join("callbacks.html"),
         "<script>\nfunction visible() {}\n(function(hidden) {})(null);\nhidden();\n</script>\n<script>\n(function() { function hidden() {} })();\nvisible();\n</script>\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["show", "hidden", "--json", "--exact", "-C"])
         .arg(&root)
         .arg("--index-dir")
@@ -261,7 +261,7 @@ fn html_private_function_is_not_visible_in_another_script() -> Result<(), Box<dy
         !text.lines().any(|line| line.contains("\"rel\":\"in\"")),
         "{text}"
     );
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["show", "visible", "--json", "--exact", "-C"])
         .arg(&root)
         .arg("--index-dir")
@@ -286,7 +286,7 @@ fn html_script_local_function_identity_survives_document_merge() -> Result<(), B
         root.join("callbacks.html"),
         "<h1>Header</h1>\n<script>function first() {}</script>\n<script>\nfunction middleware() {}\nregister(function(middleware) {\n function middleware() {}\n function inside() { middleware(); }\n inside();\n});\n</script>\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["show", "callbacks.html:6", "--json", "--exact", "-C"])
         .arg(&root)
         .arg("--index-dir")
@@ -316,7 +316,7 @@ fn catch_parameters_shadow_only_inside_their_block() -> Result<(), Box<dyn Error
                     "function handler() {{}}\nfunction before() {{ handler(); }}\nfunction guarded() {{ try {{ throw 1; }} catch ({parameter}) {{\n handler();\n function inner() {{ handler(); }}\n inner();\n}} }}\nfunction after() {{ handler(); }}\n"
                 ),
             )?;
-            let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+            let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
                 .args(["show", "handler", "--json", "--exact", "-C"])
                 .arg(&root)
                 .arg("--index-dir")
@@ -352,7 +352,7 @@ fn nested_named_function_parameter_shadows_outer_declaration_in_html() -> Result
         root.join("callbacks.html"),
         "<script>\n(function() {\nfunction timestamp() {}\nfunction createGeneratedString(timestamp) { consume(timestamp); }\nregister(timestamp);\n})();\n</script>\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["show", "timestamp", "--json", "--exact", "-C"])
         .arg(&root)
         .arg("--index-dir")
@@ -379,7 +379,7 @@ fn callback_bindings_do_not_leak_between_sibling_functions() -> Result<(), Box<d
             root.join(format!("callbacks.{extension}")),
             "function middleware() {}\nregister(function(middleware) { function inside() { consume(middleware); } inside(); });\nregister(function() { function middleware() {} consume(middleware); });\nregister(middleware);\n",
         )?;
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
             .args([
                 "show",
                 &format!("callbacks.{extension}:1"),
@@ -412,7 +412,7 @@ fn callback_inner_function_can_shadow_a_parameter() -> Result<(), Box<dyn Error>
         root.join("callbacks.js"),
         "function middleware() {}\nregister(function(middleware) {\n function middleware() {}\n function inside() { middleware(); }\n function inside2() { new middleware(); }\n inside(); inside2();\n});\nregister(middleware);\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["show", "callbacks.js:3", "--json", "--exact", "-C"])
         .arg(&root)
         .arg("--index-dir")
@@ -446,7 +446,7 @@ fn callback_parameter_shadows_outer_function_inside_nested_named_function()
             root.join(format!("callbacks.{extension}")),
             "function middleware() {}\nregister(function(middleware) { function inside() { consume(middleware); } inside(); });\nregister(middleware);\n",
         )?;
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
             .args(["show", "middleware", "--json", "--exact", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -474,7 +474,7 @@ fn named_function_expression_does_not_reference_an_outer_function() -> Result<()
             root.join(format!("callbacks.{extension}")),
             "function middleware() {}\nregister(function middleware() { consume(middleware); });\nregister(middleware);\n",
         )?;
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
             .args(["show", "middleware", "--json", "--exact", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -516,7 +516,7 @@ fn embedded_script_callbacks_keep_their_own_scope() -> Result<(), Box<dyn Error>
         let root = fixture.0.join("repo");
         fs::create_dir(&root)?;
         fs::write(root.join(format!("callbacks.{extension}")), source)?;
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
             .args(["show", "middleware", "--json", "--exact", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -549,7 +549,7 @@ fn loop_bindings_do_not_name_an_outer_function() -> Result<(), Box<dyn Error>> {
             let root = fixture.0.join("repo");
             fs::create_dir(&root)?;
             fs::write(root.join(format!("callbacks.{extension}")), source)?;
-            let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+            let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
                 .args(["show", "middleware", "--json", "--exact", "-C"])
                 .arg(&root)
                 .arg("--index-dir")
@@ -580,7 +580,7 @@ fn values_without_recorded_local_bindings_do_not_name_same_file_functions()
         root.join("values.lua"),
         "local f = load(\"return 1\")\nregister(f)\nfunction f() return 2 end\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["show", "f", "--json", "-C"])
         .arg(&root)
         .arg("--index-dir")
@@ -611,7 +611,7 @@ fn pascal_callbacks_with_required_arguments_are_values() -> Result<(), Box<dyn E
         include_bytes!("fixtures/pascal-callback-values.pas"),
     )?;
     for (name, kind, site) in [("Handler", "uses", 12), ("Answer", "calls", 13)] {
-        let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
             .args(["show", name, "--exact", "--json", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -646,7 +646,7 @@ fn python_default_values_are_uses_of_the_enclosing_binding() -> Result<(), Box<d
         root.join("defaults.py"),
         "def _target(): return 1\ndef plain(callback=_target): return callback\ndef typed(callback: object = _target): return callback\n",
     )?;
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args(["show", "_target", "--exact", "--json", "-C"])
         .arg(&root)
         .arg("--index-dir")
@@ -699,7 +699,7 @@ fn untyped_callback_param_never_infers_streaming_type_by_callee_name() -> Result
          }\n",
     )?;
     for name in ["local.wrong", "local.wrongMember", "local.reassigned"] {
-        let out = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+        let out = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
             .args(["show", name, "--json", "--all", "--no-tests", "-C"])
             .arg(&root)
             .arg("--index-dir")
@@ -716,7 +716,7 @@ fn untyped_callback_param_never_infers_streaming_type_by_callee_name() -> Result
             "false streaming edge for {name}: {text}"
         );
     }
-    let out = support::command(env!("CARGO_BIN_EXE_xcalygraph"), &fixture.0)
+    let out = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
         .args([
             "show",
             "local.correct",

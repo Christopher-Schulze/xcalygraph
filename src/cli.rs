@@ -145,7 +145,7 @@ impl CommandName {
             Self::Ls => "list indexes: root, size, last use, missing roots",
             Self::Clean => "delete every index, only those of ROOT..., or --missing roots",
             Self::Install => {
-                "install the binary to ~/.local/bin and the skill to ~/.agents/skills/xcalygraph"
+                "install the binary to ~/.local/bin and the skill to ~/.agents/skills/silphscope"
             }
             Self::Update => "self-update from GitHub Releases and refresh a stale skill",
             Self::Version => {
@@ -283,7 +283,7 @@ impl Flag {
             Self::Json => "JSON Lines output",
             Self::ReadOnly => "never build or refresh; exit 5 if missing or stale",
             Self::IndexDir => {
-                "index base; default $XCALYGRAPH_INDEX_DIR, else the system temp directory"
+                "index base; default $SILPHSCOPE_INDEX_DIR, else the system temp directory"
             }
             Self::Path => "keep results under GLOB (gitignore syntax); repeatable",
             Self::Lang => "comma-separated language ids",
@@ -558,7 +558,7 @@ pub fn render(command: Command) -> String {
     match command {
         Command::Help(None) => overview(),
         Command::Help(Some(name)) => {
-            let mut text = format!("xcalygraph {}\n  {}\n", name.synopsis(), name.summary());
+            let mut text = format!("silphscope {}\n  {}\n", name.synopsis(), name.summary());
             for flag in name.flags() {
                 text.push_str(&format!("  {}  {}\n", flag.label(), flag.summary()));
             }
@@ -573,7 +573,7 @@ fn overview() -> String {
         .map(|command| command.synopsis().len())
         .max()
         .unwrap_or(0);
-    let mut text = String::from("xcalygraph <command> [args] [flags]\ncommands:\n");
+    let mut text = String::from("silphscope <command> [args] [flags]\ncommands:\n");
     for command in COMMANDS {
         text.push_str(&format!(
             "  {:width$}  {}\n",
@@ -773,7 +773,7 @@ mod tests {
     fn overview_lists_commands_flags_and_exit_codes() {
         let overview = render(Command::Help(None));
         let lines: Vec<&str> = overview.lines().collect();
-        assert_eq!(lines[0], "xcalygraph <command> [args] [flags]");
+        assert_eq!(lines[0], "silphscope <command> [args] [flags]");
         assert_eq!(lines[1], "commands:");
         let flags_at = lines.iter().position(|line| *line == "flags:");
         assert_eq!(flags_at, Some(2 + COMMANDS.len()));
@@ -814,7 +814,7 @@ mod tests {
             let name = command.name();
             assert!(help.contains(&format!("\n  {name}")), "help lacks {name}");
             assert!(
-                skill.contains(&format!("xcalygraph {name}"))
+                skill.contains(&format!("silphscope {name}"))
                     || skill.contains(&format!("`{name}")),
                 "skill lacks {name}"
             );
@@ -825,9 +825,9 @@ mod tests {
     fn command_help_shows_synopsis_summary_and_flags() {
         assert_eq!(
             render(Command::Help(Some(CommandName::Index))),
-            "xcalygraph index\n  build or refresh the index explicitly\n  \
+            "silphscope index\n  build or refresh the index explicitly\n  \
              -C, --root PATH  index root; default: nearest ancestor with .git, else cwd\n  \
-             --index-dir PATH  index base; default $XCALYGRAPH_INDEX_DIR, else the system temp directory\n"
+             --index-dir PATH  index base; default $SILPHSCOPE_INDEX_DIR, else the system temp directory\n"
         );
     }
 

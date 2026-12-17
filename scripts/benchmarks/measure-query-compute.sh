@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Measure in-process find/show compute on an immutable corpus snapshot with an isolated HOME.
-# Usage: XCALYGRAPH_BENCH_OPT_LEVEL=0|3 scripts/benchmarks/measure-query-compute.sh ROOT QUESTIONS.tsv [SAMPLES]
+# Usage: SILPHSCOPE_BENCH_OPT_LEVEL=0|3 scripts/benchmarks/measure-query-compute.sh ROOT QUESTIONS.tsv [SAMPLES]
 # Questions have the columns question and expected path::name. Results remain under .cache/.
 set -euo pipefail
 
@@ -12,13 +12,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && printf '%s.' "$PWD")"
 REPO_ROOT="${REPO_ROOT%.}"
 readonly REPO_ROOT
 readonly SAMPLES="${3:-10}"
-readonly OPT_LEVEL="${XCALYGRAPH_BENCH_OPT_LEVEL:-0}"
+readonly OPT_LEVEL="${SILPHSCOPE_BENCH_OPT_LEVEL:-0}"
 if [[ ! "${SAMPLES}" =~ ^[0-9]{1,4}$ ]] || (( 10#${SAMPLES} < 1 || 10#${SAMPLES} > 1000 )); then
   echo "measure-query-compute.sh: samples must be 1 to 1000" >&2
   exit 2
 fi
 [[ "${OPT_LEVEL}" == 0 || "${OPT_LEVEL}" == 3 ]] || {
-  echo "measure-query-compute.sh: XCALYGRAPH_BENCH_OPT_LEVEL must be 0 or 3" >&2
+  echo "measure-query-compute.sh: SILPHSCOPE_BENCH_OPT_LEVEL must be 0 or 3" >&2
   exit 2
 }
 [[ -d "$1" && -f "$2" ]] || {
@@ -57,7 +57,7 @@ cp "${QUESTIONS}" "${WORK}/questions.tsv"
 cd "${REPO_ROOT}"
 
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
-BINARY="$(RUSTFLAGS="-Dwarnings" cargo build --locked --bin xcalygraph --message-format=json -q \
+BINARY="$(RUSTFLAGS="-Dwarnings" cargo build --locked --bin silphscope --message-format=json -q \
   | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh")"
 readonly BINARY
 snapshot="$(env HOME="${WORK}/home" bash scripts/utils/prepare-corpus.sh "${ROOT}" "${REPO_ROOT}/.cache/corpus-snapshots")"
@@ -82,11 +82,11 @@ for name in sys.argv[1:]:
     print(hashlib.sha256(path.read_bytes()).hexdigest(), label, sep="\t")
 PYTHON
 printf 'test-profile-package-opt-level\t%s\n' "${OPT_LEVEL}" >> "${WORK}/identity.tsv"
-test_profile_args=(--config "profile.test.package.xcalygraph.opt-level=${OPT_LEVEL}")
+test_profile_args=(--config "profile.test.package.silphscope.opt-level=${OPT_LEVEL}")
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
 env HOME="${WORK}/home" RUSTUP_HOME="${RUSTUP_DIR}" CARGO_HOME="${CARGO_DIR}" RUSTFLAGS="-Dwarnings" \
-  XCALYGRAPH_BENCH_STORE="${stores[0]}" XCALYGRAPH_BENCH_QUESTIONS="${WORK}/questions.tsv" \
-  XCALYGRAPH_BENCH_SAMPLES="${SAMPLES}" cargo test -v "${test_profile_args[@]}" --locked --bin xcalygraph \
+  SILPHSCOPE_BENCH_STORE="${stores[0]}" SILPHSCOPE_BENCH_QUESTIONS="${WORK}/questions.tsv" \
+  SILPHSCOPE_BENCH_SAMPLES="${SAMPLES}" cargo test -v "${test_profile_args[@]}" --locked --bin silphscope \
   --message-format=json measure_query_compute -- --ignored --nocapture 2> "${WORK}/cargo.log" \
   | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh" --test --passthrough 3> "${WORK}/test-binary.path" \
   | tee "${WORK}/results.txt"
@@ -104,4 +104,4 @@ print(hashlib.sha256(Path(name).read_bytes()).hexdigest(), label, sep="\t")
 PYTHON
 env HOME="${WORK}/home" bash scripts/utils/prepare-corpus.sh --verify "${snapshot}" >/dev/null
 echo "evidence: ${WORK}"
-( set -o noclobber; printf 'xcalygraph-cache-v1\n' > "${WORK}/.xcalygraph-disposable" )
+( set -o noclobber; printf 'silphscope-cache-v1\n' > "${WORK}/.silphscope-disposable" )

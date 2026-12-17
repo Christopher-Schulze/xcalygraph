@@ -1,17 +1,17 @@
 ---
-name: xcalygraph
-description: Code graph CLI, no setup. Before source reads run `xcalygraph find WORDS` (where is X; top hit includes source and neighbours), `show NAME` (callers, callees, tests), `impact NAME`, `map`. Use rg or reads for exact text, known files, logs, non-code.
+name: silphscope
+description: Code graph CLI, no setup. Before source reads run `silphscope find WORDS` (where is X; top hit includes source and neighbours), `show NAME` (callers, callees, tests), `impact NAME`, `map`. Use rg or reads for exact text, known files, logs, non-code.
 ---
 
-# xcalygraph
+# SilphScope
 
 Maps any directory (repository, server, documents) from its files, no LLM: the first query builds the index, later ones refresh it. Answers cite `path:line`. Unmarked facts are read from source, `?` facts are inferred. `no static reference` proves absence only with `complete analysis`, not for reflection or outside callers.
 
 ## Pick the command
 
-- Behavior described in words ("where is X handled"): `xcalygraph find WORDS`. A clear top hit comes with its source lines and neighbours: answer from it without another call. Otherwise `~` lines show how the leading hits connect (`>line` is the relation's site).
+- Behavior described in words ("where is X handled"): `silphscope find WORDS`. A clear top hit comes with its source lines and neighbours: answer from it without another call. Otherwise `~` lines show how the leading hits connect (`>line` is the relation's site).
 - Where/how: name the symbol that performs the behavior, not its constructor, helper or callee.
-- A name you already know: `xcalygraph show NAME` (signature, members, callers, callees, tests); no prefixes or quotes around NAME.
+- A name you already know: `silphscope show NAME` (signature, members, callers, callees, tests); no prefixes or quotes around NAME.
 - New codebase or directory: `map` first.
 - Who breaks if this changes: `impact NAME` or `impact --diff`; route between two symbols: `path FROM TO`; review/cleanup: `audit`.
 - Inside documents (Markdown, PDF, Office): `find`; hits name section or page.
@@ -34,4 +34,4 @@ Flags, after the command: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,me
 - `impact`: `t` test reaching the change, `r` its test command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.
 - `+N more` means truncated: narrow with `-p`/`-k` or raise `-b`.
 
-Exit codes: 0 answer, 2 usage error, 3 ambiguous NAME (repeat with a candidate), 4 no match. Never commit `.xcalygraph/` (fallback index).
+Exit codes: 0 answer, 2 usage error, 3 ambiguous NAME (repeat with a candidate), 4 no match. Never commit `.silphscope/` (fallback index).

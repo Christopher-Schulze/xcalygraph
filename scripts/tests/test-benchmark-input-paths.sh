@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-input-paths.", dir=repo / ".c
         assert executable, name
         (tools / name).symlink_to(executable)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), PATH=str(tools), XDG_CONFIG_HOME=str(home / "config"))
     assert shutil.which("cargo", path=environment["PATH"]) is None
@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-input-paths.", dir=repo / ".c
             shutil.copyfile(helper, root / "scripts/utils" / helper.name)
         questions = benchmark / "questions"
         (questions / "private").mkdir(parents=True)
-        (questions / "xcalygraph.tsv").write_text("question\texpected\nFind Create\tmain.go::Create\n")
+        (questions / "silphscope.tsv").write_text("question\texpected\nFind Create\tmain.go::Create\n")
         (root / ".cache").symlink_to(foreign, target_is_directory=True)
 
         def invoke(script, *arguments, trace=False):
@@ -69,11 +69,11 @@ with tempfile.TemporaryDirectory(prefix="benchmark-input-paths.", dir=repo / ".c
             command.extend((str(benchmark / script), *map(str, arguments)))
             return subprocess.run(command, cwd=work, env=environment, capture_output=True)
 
-        plan = invoke("run-agent-benchmark.sh", "--runs", "1", "xcalygraph")
+        plan = invoke("run-agent-benchmark.sh", "--runs", "1", "silphscope")
         assert plan.returncode == 0 and ("(git archive of " + str(root) + "), arm none").encode() in plan.stdout, plan.stderr
         unknown = invoke("run-agent-benchmark.sh", "--runs", "1", "unknown-corpus")
         assert unknown.returncode != 0 and b"codex exec" not in unknown.stdout
-        evaluation = invoke("run-evaluation.sh", "--no-upstream", "xcalygraph", trace=True)
+        evaluation = invoke("run-evaluation.sh", "--no-upstream", "silphscope", trace=True)
         assert evaluation.returncode != 0 and b"evaluation cache must not be a symlink" in evaluation.stderr
         assert assignment("root", str(root)) in evaluation.stderr
 

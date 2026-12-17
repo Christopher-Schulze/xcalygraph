@@ -147,7 +147,7 @@ tools=(hyperfine jq rsync python3)
 (( upstream )) && tools+=(graphify)
 
 cd "${REPO_ROOT}"
-corpora=("xcalygraph"$'\t'"${REPO_ROOT}")
+corpora=("silphscope"$'\t'"${REPO_ROOT}")
 if [[ -d research/upstream/graphify ]]; then
   corpora+=("graphify"$'\t'"${REPO_ROOT}/research/upstream/graphify")
 fi
@@ -220,16 +220,16 @@ fi
 selection_sha256="$(printf '%s\0' "${available_corpora[@]}" | python3 -I -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
 if ! bash "${REPO_ROOT}/scripts/utils/verification-lock.sh"; then
   exec bash "${REPO_ROOT}/scripts/utils/guard-benchmark.sh" \
-    bash -c 'expected="$1"; cd -- "$2"; shift 2; XCALYGRAPH_BENCHMARK_SELECTION_SHA256="$expected" exec "$@"' \
+    bash -c 'expected="$1"; cd -- "$2"; shift 2; SILPHSCOPE_BENCHMARK_SELECTION_SHA256="$expected" exec "$@"' \
     benchmark-reentry "${selection_sha256}" "${CALLER_DIRECTORY}" \
     bash "${REPO_ROOT}/scripts/benchmarks/run-benchmarks.sh" ${original_args[@]+"${original_args[@]}"}
 fi
-if [[ -n "${XCALYGRAPH_BENCHMARK_SELECTION_SHA256:-}" && "${XCALYGRAPH_BENCHMARK_SELECTION_SHA256}" != "${selection_sha256}" ]]; then
+if [[ -n "${SILPHSCOPE_BENCHMARK_SELECTION_SHA256:-}" && "${SILPHSCOPE_BENCHMARK_SELECTION_SHA256}" != "${selection_sha256}" ]]; then
   echo "run-benchmarks.sh: corpus selection changed before the guard" >&2
   exit 1
 fi
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
-BINARY="$(cargo build --release --locked --bin xcalygraph --message-format=json -q \
+BINARY="$(cargo build --release --locked --bin silphscope --message-format=json -q \
   | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh")"
 readonly BINARY
 mkdir -p "${WORK_BASE}"
@@ -280,7 +280,7 @@ upstream_build_columns() {
     "${upstream_kb}"
 }
 
-# Measure Graphify's incremental refresh after the xcalygraph probe proves the same edit.
+# Measure Graphify's incremental refresh after the SilphScope probe proves the same edit.
 upstream_change_column() {
   local copy="$1" change
   if ! change="$( { cd "${copy}" && "${time_command[@]}" env HOME="${BENCHMARK_HOME}" PYTHONHASHSEED=0 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1 graphify update . >/dev/null ; } 2>&1 )"; then
@@ -402,4 +402,4 @@ PYTHON
 done
 echo "evidence: ${WORK} (identity.tsv and measurement artifacts)"
 finish_output_writer
-( set -o noclobber; printf 'xcalygraph-cache-v1\n' > "${WORK}/.xcalygraph-disposable" )
+( set -o noclobber; printf 'silphscope-cache-v1\n' > "${WORK}/.silphscope-disposable" )

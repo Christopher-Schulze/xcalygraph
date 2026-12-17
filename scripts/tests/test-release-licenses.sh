@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix="release-licenses.", dir=repo / ".cache"
         "back_dep": "deps/back\\slash",
         "ordinary_dep": "deps/ordinary",
     }
-    manifest = '[package]\nname="xcalygraph"\nversion="0.0.0"\nedition="2024"\n[dependencies]\n'
+    manifest = '[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n[dependencies]\n'
     for name, relative in dependencies.items():
         directory = root / relative
         (directory / "src").mkdir(parents=True)
@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory(prefix="release-licenses.", dir=repo / ".cache"
     link = root / dependencies["ordinary_dep"] / "LICENSE-link"
     link.symlink_to("../../secret-license")
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")}
     environment.update(HOME=str(home), CARGO_TARGET_DIR=str(target), CARGO_NET_OFFLINE="true",
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -214,7 +214,7 @@ with tempfile.TemporaryDirectory(prefix="release-licenses.", dir=repo / ".cache"
                              "stage", str(script), str(stage), "0.0.0", "--debug", triple],
                             cwd=root, env=environment, capture_output=True)
     assert staged.returncode == 0, staged.stderr
-    name = f"xcalygraph-0.0.0-{platform}"
+    name = f"silphscope-0.0.0-{platform}"
     bundled = subprocess.run(["tar", "-xOzf", str(stage / (name + ".tar.gz")),
                               name + "/THIRD-PARTY-LICENSES.txt"], capture_output=True, check=True)
     verify_declared(bundled.stdout)

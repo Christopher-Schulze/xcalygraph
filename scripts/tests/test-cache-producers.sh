@@ -20,7 +20,7 @@ repo = Path(sys.argv[1])
 target = Path(os.environ.get("CARGO_TARGET_DIR", repo / "target"))
 if not target.is_absolute():
     target = repo / target
-binary = Path(sys.argv[2]).resolve(strict=True) if sys.argv[2] else (target / "debug/xcalygraph").resolve(strict=True)
+binary = Path(sys.argv[2]).resolve(strict=True) if sys.argv[2] else (target / "debug/silphscope").resolve(strict=True)
 with tempfile.TemporaryDirectory(prefix="cache-producers.", dir=repo / ".cache") as temporary:
     work = Path(temporary)
     root, home, tmp, source = (work / name for name in ("project\n", "home", "tmp", "source"))
@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix="cache-producers.", dir=repo / ".cache")
     sentinel = decoy / "sentinel"
     sentinel.write_text("preserve\n")
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(home), TMPDIR=str(tmp), XDG_CONFIG_HOME=str(home / "config"),
                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
@@ -67,18 +67,18 @@ with tempfile.TemporaryDirectory(prefix="cache-producers.", dir=repo / ".cache")
     first = run(binary)
     assert first.returncode == 0, first.stderr + first.stdout
     protected = evidence(first)
-    assert (protected / ".xcalygraph-disposable").read_bytes() == b"xcalygraph-cache-v1\n"
+    assert (protected / ".silphscope-disposable").read_bytes() == b"silphscope-cache-v1\n"
     assert json.loads((protected / "results.json").read_text())["index_unchanged"]
     (protected / ".keep").touch(exist_ok=False)
     second = run(binary)
     assert second.returncode == 0, second.stderr + second.stdout
     disposable = evidence(second)
-    assert (disposable / ".xcalygraph-disposable").read_bytes() == b"xcalygraph-cache-v1\n"
+    assert (disposable / ".silphscope-disposable").read_bytes() == b"silphscope-cache-v1\n"
     prior = set(benchmark_dir.glob("index-validation.*"))
     failure = run(work / "missing-binary")
     assert failure.returncode != 0
     failed, = set(benchmark_dir.glob("index-validation.*")) - prior
-    assert not (failed / ".xcalygraph-disposable").exists()
+    assert not (failed / ".silphscope-disposable").exists()
     questions = work / "questions.tsv"
     questions.write_text("Create\tmain.go::Create\n")
     (root / "Cargo.toml").write_text('[package]\nname = "no-target"\nversion = "0.0.0"\nedition = "2021"\n')
@@ -91,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix="cache-producers.", dir=repo / ".cache")
                            capture_output=True, text=True)
     assert query.returncode != 0 and "no bin target named" in query.stderr
     failed_query, = benchmark_dir.glob("query.*")
-    assert not (failed_query / ".xcalygraph-disposable").exists()
+    assert not (failed_query / ".silphscope-disposable").exists()
     pruned = subprocess.run(["bash", str(root / "scripts/utils/prune-cache.sh"), "0"],
                             env=environment, capture_output=True, text=True)
     assert pruned.returncode == 0, pruned.stderr + pruned.stdout

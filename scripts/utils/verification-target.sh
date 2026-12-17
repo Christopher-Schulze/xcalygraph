@@ -18,7 +18,7 @@ try:
     root = Path(sys.argv[1]).resolve()
     identity = hashlib.sha256(os.fsencode(root)).hexdigest()
     base = Path(json.load(sys.stdin)["target_directory"]).resolve()
-    category = ".xcalygraph-verification"
+    category = ".silphscope-verification"
     if base.name == identity and base.parent.name == category:
         namespace, target = base.parent, base
     else:
@@ -33,8 +33,8 @@ try:
         created = False
     if target.is_symlink() or not target.is_dir():
         raise ValueError("verification target ownership is unverified")
-    marker = target / ".xcalygraph-verification-owner"
-    expected = ("xcalygraph-verification-v1\n" + identity + "\n").encode()
+    marker = target / ".silphscope-verification-owner"
+    expected = ("silphscope-verification-v1\n" + identity + "\n").encode()
     if created:
         with (target / "CACHEDIR.TAG").open("xb") as stream:
             stream.write(b"Signature: 8a477f597d28d172789f06886806bc55\n")

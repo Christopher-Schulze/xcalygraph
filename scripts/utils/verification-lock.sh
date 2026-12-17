@@ -17,17 +17,17 @@ try:
     root = Path(sys.argv[1]).resolve()
     identity = hashlib.sha256(os.fsencode(root)).hexdigest()
     target = Path(os.environ["CARGO_TARGET_DIR"])
-    descriptor = int(os.environ["XCALYGRAPH_VERIFICATION_FD"])
+    descriptor = int(os.environ["SILPHSCOPE_VERIFICATION_FD"])
     if (descriptor < 100 or not target.is_absolute() or target.name != identity
-            or target.parent.name != ".xcalygraph-verification" or target.is_symlink()
+            or target.parent.name != ".silphscope-verification" or target.is_symlink()
             or target.parent.is_symlink() or Path(os.environ["CARGO_BUILD_BUILD_DIR"]) != target):
         raise ValueError("invalid verification target")
-    marker = target / ".xcalygraph-verification-owner"
+    marker = target / ".silphscope-verification-owner"
     info = marker.lstat()
-    expected = ("xcalygraph-verification-v1\n" + identity + "\n").encode()
+    expected = ("silphscope-verification-v1\n" + identity + "\n").encode()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or marker.read_bytes() != expected:
         raise ValueError("invalid verification ownership")
-    state = target / ".xcalygraph-verification-source"
+    state = target / ".silphscope-verification-source"
     info = state.lstat()
     held = os.fstat(descriptor)
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1

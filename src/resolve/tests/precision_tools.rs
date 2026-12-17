@@ -4,7 +4,7 @@
 
 use super::*;
 
-const PRECISION_SAMPLE_SCHEMA: &str = "xcalygraph-language-precision-v1";
+const PRECISION_SAMPLE_SCHEMA: &str = "silphscope-language-precision-v1";
 const PRECISION_SAMPLE_TEXT_LIMIT: usize = 500;
 
 #[derive(Clone, Copy)]
@@ -12,7 +12,7 @@ struct PrecisionIdentity<'a> {
     corpus: &'a str,
     corpus_revision: &'a str,
     corpus_sha256: &'a str,
-    xcalygraph_source_sha256: &'a str,
+    silphscope_source_sha256: &'a str,
     sampler_source_sha256: &'a str,
     sampler_binary_sha256: &'a str,
 }
@@ -136,8 +136,8 @@ fn sample_id(
     );
     hash_field(
         &mut hasher,
-        "xcalygraph_source_sha256",
-        identity.xcalygraph_source_sha256.as_bytes(),
+        "silphscope_source_sha256",
+        identity.silphscope_source_sha256.as_bytes(),
     );
     hash_field(
         &mut hasher,
@@ -355,8 +355,8 @@ fn precision_manifest_records(
         ("corpus_revision", Value::Str(identity.corpus_revision)),
         ("corpus_snapshot_sha256", Value::Str(identity.corpus_sha256)),
         (
-            "xcalygraph_source_sha256",
-            Value::Str(identity.xcalygraph_source_sha256),
+            "silphscope_source_sha256",
+            Value::Str(identity.silphscope_source_sha256),
         ),
         (
             "sampler_source_sha256",
@@ -375,8 +375,8 @@ fn precision_manifest_records(
             ("corpus_revision", Value::Str(identity.corpus_revision)),
             ("corpus_snapshot_sha256", Value::Str(identity.corpus_sha256)),
             (
-                "xcalygraph_source_sha256",
-                Value::Str(identity.xcalygraph_source_sha256),
+                "silphscope_source_sha256",
+                Value::Str(identity.silphscope_source_sha256),
             ),
             (
                 "sampler_source_sha256",
@@ -407,8 +407,8 @@ fn precision_manifest_records(
                 ("corpus_revision", Value::Str(identity.corpus_revision)),
                 ("corpus_snapshot_sha256", Value::Str(identity.corpus_sha256)),
                 (
-                    "xcalygraph_source_sha256",
-                    Value::Str(identity.xcalygraph_source_sha256),
+                    "silphscope_source_sha256",
+                    Value::Str(identity.silphscope_source_sha256),
                 ),
                 (
                     "sampler_source_sha256",
@@ -502,26 +502,26 @@ fn sample_environment(name: &str) -> io::Result<String> {
 #[test]
 #[ignore = "development tool; use scripts/benchmarks/sample-precision.sh"]
 fn sample_edges() -> Result<(), Box<dyn std::error::Error>> {
-    let root = std::env::var_os("XCALYGRAPH_SAMPLE_ROOT")
+    let root = std::env::var_os("SILPHSCOPE_SAMPLE_ROOT")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing sample root"))?;
     let root = PathBuf::from(root).canonicalize()?;
-    let per_bucket: usize = std::env::var("XCALYGRAPH_SAMPLE_SIZE")
+    let per_bucket: usize = std::env::var("SILPHSCOPE_SAMPLE_SIZE")
         .ok()
         .map(|value| value.parse())
         .transpose()?
         .unwrap_or(50);
-    let output = PathBuf::from(sample_environment("XCALYGRAPH_SAMPLE_OUTPUT")?);
-    let corpus = sample_environment("XCALYGRAPH_SAMPLE_CORPUS")?;
-    let corpus_revision = sample_environment("XCALYGRAPH_SAMPLE_REVISION")?;
-    let corpus_sha256 = sample_environment("XCALYGRAPH_SAMPLE_CORPUS_SHA256")?;
-    let xcalygraph_source_sha256 = sample_environment("XCALYGRAPH_SAMPLE_XCALYGRAPH_SHA256")?;
-    let sampler_source_sha256 = sample_environment("XCALYGRAPH_SAMPLE_SOURCE_SHA256")?;
-    let sampler_binary_sha256 = sample_environment("XCALYGRAPH_SAMPLE_BINARY_SHA256")?;
+    let output = PathBuf::from(sample_environment("SILPHSCOPE_SAMPLE_OUTPUT")?);
+    let corpus = sample_environment("SILPHSCOPE_SAMPLE_CORPUS")?;
+    let corpus_revision = sample_environment("SILPHSCOPE_SAMPLE_REVISION")?;
+    let corpus_sha256 = sample_environment("SILPHSCOPE_SAMPLE_CORPUS_SHA256")?;
+    let silphscope_source_sha256 = sample_environment("SILPHSCOPE_SAMPLE_SILPHSCOPE_SHA256")?;
+    let sampler_source_sha256 = sample_environment("SILPHSCOPE_SAMPLE_SOURCE_SHA256")?;
+    let sampler_binary_sha256 = sample_environment("SILPHSCOPE_SAMPLE_BINARY_SHA256")?;
     let identity = PrecisionIdentity {
         corpus: &corpus,
         corpus_revision: &corpus_revision,
         corpus_sha256: &corpus_sha256,
-        xcalygraph_source_sha256: &xcalygraph_source_sha256,
+        silphscope_source_sha256: &silphscope_source_sha256,
         sampler_source_sha256: &sampler_source_sha256,
         sampler_binary_sha256: &sampler_binary_sha256,
     };
@@ -566,7 +566,7 @@ fn precision_manifest_is_language_stratified_stable_and_identity_bound() -> io::
         corpus: "mixed-fixture",
         corpus_revision: "fixture-revision",
         corpus_sha256: "corpus-hash-a",
-        xcalygraph_source_sha256: "xcalygraph-hash-a",
+        silphscope_source_sha256: "silphscope-hash-a",
         sampler_source_sha256: "sampler-hash-a",
         sampler_binary_sha256: "binary-hash-a",
     };
@@ -630,7 +630,7 @@ fn precision_manifest_is_language_stratified_stable_and_identity_bound() -> io::
             ..identity
         },
         PrecisionIdentity {
-            xcalygraph_source_sha256: "xcalygraph-hash-b",
+            silphscope_source_sha256: "silphscope-hash-b",
             ..identity
         },
         PrecisionIdentity {
@@ -694,15 +694,15 @@ fn precision_manifest_is_language_stratified_stable_and_identity_bound() -> io::
 }
 
 /// Depth comparison input (`scripts/benchmarks/compare-depth.sh`): writes every edge of the
-/// root in `XCALYGRAPH_DUMP_ROOT` to `XCALYGRAPH_DUMP_FILE` as TSV lines `kind confidence
+/// root in `SILPHSCOPE_DUMP_ROOT` to `SILPHSCOPE_DUMP_FILE` as TSV lines `kind confidence
 /// source_path line target_path target_line target_name source_decl_line source_name
 /// source_node_kind`. The first seven columns remain the depth comparison prefix.
 #[test]
-#[ignore = "development tool; needs XCALYGRAPH_DUMP_ROOT and XCALYGRAPH_DUMP_FILE"]
+#[ignore = "development tool; needs SILPHSCOPE_DUMP_ROOT and SILPHSCOPE_DUMP_FILE"]
 fn dump_edges() -> Result<(), Box<dyn std::error::Error>> {
     let (Some(root), Some(file)) = (
-        std::env::var_os("XCALYGRAPH_DUMP_ROOT"),
-        std::env::var_os("XCALYGRAPH_DUMP_FILE"),
+        std::env::var_os("SILPHSCOPE_DUMP_ROOT"),
+        std::env::var_os("SILPHSCOPE_DUMP_FILE"),
     ) else {
         return Ok(());
     };
@@ -760,8 +760,8 @@ fn edge_dump_keeps_the_actual_same_line_caller() -> Result<(), Box<dyn std::erro
             "--exact",
             "resolve::tests::precision_tools::dump_edges",
         ])
-        .env("XCALYGRAPH_DUMP_ROOT", root.path())
-        .env("XCALYGRAPH_DUMP_FILE", &path);
+        .env("SILPHSCOPE_DUMP_ROOT", root.path())
+        .env("SILPHSCOPE_DUMP_FILE", &path);
     let output = command.output()?;
     assert!(output.status.success(), "{output:?}");
     let text = fs::read_to_string(&path)?;

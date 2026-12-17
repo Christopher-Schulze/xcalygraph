@@ -21,8 +21,8 @@ with tempfile.TemporaryDirectory(prefix="verification-inputs.", dir=repo / ".cac
     root, home, targets = (work / name for name in ("project", "home", "targets"))
     for directory in (root / "src", root / "scripts/utils", home, targets):
         directory.mkdir(parents=True)
-    (root / "Cargo.toml").write_text('[package]\nname="xcalygraph"\nversion="0.0.0"\nedition="2024"\n')
-    (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "xcalygraph"\nversion = "0.0.0"\n')
+    (root / "Cargo.toml").write_text('[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n')
+    (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "silphscope"\nversion = "0.0.0"\n')
     (root / "build.rs").write_text(
         'use std::{env, error::Error, fs, path::PathBuf};\n'
         'fn main() -> Result<(), Box<dyn Error>> {\n'
@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix="verification-inputs.", dir=repo / ".cac
     for name in ("verification-target.sh", "verification-source.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_", "RUSTUP_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")}
     environment.update(HOME=str(home), TMPDIR=str(work), XDG_CONFIG_HOME=str(home / "config"),
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix="verification-inputs.", dir=repo / ".cac
         return result
 
     def output():
-        return subprocess.run([str(target / "debug/xcalygraph")], cwd=root, env=environment,
+        return subprocess.run([str(target / "debug/silphscope")], cwd=root, env=environment,
                               capture_output=True, text=True, check=True).stdout
 
     def replace_document(text):
@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix="verification-inputs.", dir=repo / ".cac
 
     build()
     assert output() == "FIRST"
-    depfiles = list((target / "debug/deps").glob("xcalygraph-*.d"))
+    depfiles = list((target / "debug/deps").glob("silphscope-*.d"))
     assert depfiles and all("README.md" not in path.read_text() for path in depfiles)
     replace_document("OTHER")
     stale = build(guarded=False)

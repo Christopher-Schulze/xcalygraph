@@ -19,7 +19,7 @@ impl Drop for Fixture {
 
 /// `name conf` of the outgoing `calls` edges of `symbol`.
 fn calls_of(root: &Path, symbol: &str) -> Result<Vec<String>, Box<dyn Error>> {
-    let output = support::command(env!("CARGO_BIN_EXE_xcalygraph"), root)
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), root)
         .args(["show", symbol, "--json", "--all", "-C"])
         .arg(root)
         .output()?;

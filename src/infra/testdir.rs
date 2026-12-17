@@ -27,7 +27,7 @@ impl TestDir {
         for _ in 0..1000 {
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = base.join(format!(
-                "xcalygraph-test-{}-{label}-{unique}",
+                "silphscope-test-{}-{label}-{unique}",
                 std::process::id()
             ));
             match fs::create_dir(&path) {
@@ -81,10 +81,10 @@ mod tests {
     #[test]
     fn colliding_entries_are_never_removed() -> io::Result<()> {
         let root = std::env::temp_dir();
-        if std::env::var_os("XCALYGRAPH_UNIT_COLLISION_CHILD")
+        if std::env::var_os("SILPHSCOPE_UNIT_COLLISION_CHILD")
             .is_some_and(|path| Path::new(&path) == root.as_path())
         {
-            let prefix = format!("xcalygraph-test-{}-collision", std::process::id());
+            let prefix = format!("silphscope-test-{}-collision", std::process::id());
             let directory = root.join(format!("{prefix}-0"));
             let file = root.join(format!("{prefix}-1"));
             fs::create_dir(&directory)?;
@@ -126,7 +126,7 @@ mod tests {
                 "infra::testdir::tests::colliding_entries_are_never_removed",
             ])
             .env("TMPDIR", fixture.path())
-            .env("XCALYGRAPH_UNIT_COLLISION_CHILD", fixture.path())
+            .env("SILPHSCOPE_UNIT_COLLISION_CHILD", fixture.path())
             .output()?;
         assert!(
             output.status.success(),

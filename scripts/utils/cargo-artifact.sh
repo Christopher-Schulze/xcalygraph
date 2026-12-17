@@ -46,12 +46,12 @@ for line in sys.stdin:
     executable = item.get("executable")
     if (item.get("reason") == "compiler-artifact" and isinstance(target, dict)
             and isinstance(target.get("kind"), list) and "bin" in target["kind"]
-            and target.get("name") == "xcalygraph" and isinstance(profile, dict)
+            and target.get("name") == "silphscope" and isinstance(profile, dict)
             and profile.get("test") is test_mode
             and isinstance(path, str) and Path(path).resolve() == manifest and isinstance(executable, str)):
         executables.append(Path(executable))
 if len(executables) != 1 or not executables[0].is_absolute() or not executables[0].is_file():
-    raise SystemExit("cargo-artifact.sh: Cargo did not report exactly one existing xcalygraph executable")
+    raise SystemExit("cargo-artifact.sh: Cargo did not report exactly one existing silphscope executable")
 if test_mode:
     with os.fdopen(3, "w", closefd=False) as stream:
         print(executables[0], file=stream)

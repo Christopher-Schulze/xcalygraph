@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix="performance-measurements.", dir=repo / 
     shells = list(dict.fromkeys((shutil.which("bash"), "/bin/bash")))
     assert all(shells)
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith(("GIT_", "XCALYGRAPH_", "BASH_FUNC_", "CARGO_"))
+                   if not key.startswith(("GIT_", "SILPHSCOPE_", "BASH_FUNC_", "CARGO_"))
                    and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
     environment.update(HOME=str(work), XDG_CONFIG_HOME=str(work / "config"))
 

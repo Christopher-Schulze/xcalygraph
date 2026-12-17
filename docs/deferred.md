@@ -1,4 +1,4 @@
-# xcalygraph Deferred Features
+# SilphScope Deferred Features
 
 Considered and not in `docs/spec.md`, in two groups.
 

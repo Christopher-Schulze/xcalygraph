@@ -2,8 +2,8 @@
 # Measure edge precision and recall against compiler indexes (SCIP) for Go, Rust, Python and
 # TypeScript/JavaScript corpora; development evidence only, the product gains no dependency.
 # Usage: scripts/benchmarks/measure-edge-oracle.sh CORPUS...
-#   CORPUS is xcalygraph, graphify (the pinned upstream clone) or a pinned public corpus under
-#   research/corpora/. The language comes from scripts/benchmarks/corpora.tsv (xcalygraph: rust,
+#   CORPUS is silphscope, graphify (the pinned upstream clone) or a pinned public corpus under
+#   research/corpora/. The language comes from scripts/benchmarks/corpora.tsv (silphscope: rust,
 #   graphify: python). A TypeScript corpus without a root tsconfig.json is a monorepo: one
 #   compiler project per nested tsconfig.json.
 #   Indexers (development tools, on PATH or in SCIP_TOOLS, default ~/.local/share/scip-tools):
@@ -41,7 +41,7 @@ if ! bash "${REPO_ROOT}/scripts/utils/verification-lock.sh"; then
 fi
 
 language_of() {
-  [[ "$1" == xcalygraph ]] && { echo rust; return; }
+  [[ "$1" == silphscope ]] && { echo rust; return; }
   [[ "$1" == graphify ]] && { echo python; return; }
   awk -F'\t' -v name="$1" '$1 == name { split($4, parts, ","); print parts[1] }' \
     "${REPO_ROOT}/scripts/benchmarks/corpora.tsv"
@@ -95,7 +95,7 @@ for corpus in "$@"; do
   language="$(language_of "${corpus}")"
   [[ -n "${language}" ]] || { echo "measure-edge-oracle.sh: unknown corpus ${corpus}" >&2; exit 1; }
   source_root="${REPO_ROOT}/research/corpora/${corpus}"
-  [[ "${corpus}" != xcalygraph ]] || source_root="${REPO_ROOT}"
+  [[ "${corpus}" != silphscope ]] || source_root="${REPO_ROOT}"
   [[ "${corpus}" != graphify ]] || source_root="${REPO_ROOT}/research/upstream/graphify"
   [[ -d "${source_root}" ]] || { echo "measure-edge-oracle.sh: missing ${source_root}" >&2; exit 1; }
   # Both tools read the same committed tree.
@@ -106,8 +106,8 @@ for corpus in "$@"; do
   printf '%s\n' "${revision}" > "${WORK}/${corpus}.revision"
   # Dump before installing compiler dependencies, so dependency directories never enter our graph.
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
-  ( cd "${REPO_ROOT}" && XCALYGRAPH_DUMP_ROOT="${copy}" XCALYGRAPH_DUMP_FILE="${WORK}/${corpus}.edges.tsv" \
-      cargo test -q --release --locked --bin xcalygraph resolve::tests::precision_tools::dump_edges -- --ignored --exact >/dev/null )
+  ( cd "${REPO_ROOT}" && SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${WORK}/${corpus}.edges.tsv" \
+      cargo test -q --release --locked --bin silphscope resolve::tests::precision_tools::dump_edges -- --ignored --exact >/dev/null )
   index_corpus "${language}" "${copy}" "${WORK}/${corpus}.scip" > "${WORK}/${corpus}.index.log" 2>&1 || {
     echo "measure-edge-oracle.sh: ${corpus}: indexer failed; see ${WORK}/${corpus}.index.log" >&2
     exit 1
@@ -174,7 +174,7 @@ CONSTRUCTOR = re.compile(r"^(.*#)`?(?:<constructor>|__init__)`?\(\)\.$")
 ACCESSOR = re.compile(r"`<[gs]et>")
 
 def owner(symbol):
-    # `new T()` / `T()` name the class in xcalygraph; the compiler names its constructor.
+    # `new T()` / `T()` name the class in silphscope; the compiler names its constructor.
     match = CONSTRUCTOR.match(symbol)
     return match.group(1) if match and match.group(1) in definitions else symbol
 
@@ -424,4 +424,4 @@ for group in ("recall-calls", "recall-types", "recall-variants"):
 PYTHON
 done
 column -t -s $'\t' "${WORK}/summary.tsv"
-( set -o noclobber; printf 'xcalygraph-cache-v1\n' > "${WORK}/.xcalygraph-disposable" )
+( set -o noclobber; printf 'silphscope-cache-v1\n' > "${WORK}/.silphscope-disposable" )

@@ -1,5 +1,5 @@
 //! Golden fact tests: every `tests/fixtures/languages/<id>/<case>.<ext>` is extracted and
-//! compared with `<case>.<ext>.facts`. `XCALYGRAPH_BLESS=1` rewrites the golden files; every
+//! compared with `<case>.<ext>.facts`. `SILPHSCOPE_BLESS=1` rewrites the golden files; every
 //! blessed line must be checked against the fixture source before commit.
 
 use std::fmt::Write as _;
@@ -143,7 +143,7 @@ fn cases(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn golden_facts_match() -> Result<(), Box<dyn std::error::Error>> {
-    let bless = std::env::var_os("XCALYGRAPH_BLESS").is_some();
+    let bless = std::env::var_os("SILPHSCOPE_BLESS").is_some();
     let root = fixtures();
     let mut failures = Vec::new();
     let all = cases(&root);

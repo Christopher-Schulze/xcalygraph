@@ -10,7 +10,7 @@ use std::process::Output;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const BINARY: &str = env!("CARGO_BIN_EXE_xcalygraph");
+const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
 
 struct TempDir(PathBuf);
 
@@ -22,7 +22,7 @@ impl TempDir {
             return Err(io::Error::other("test cache must not be a symlink"));
         }
         let base = cache.canonicalize()?;
-        let prefix = format!("xcalygraph-it-{}-{label}", std::process::id());
+        let prefix = format!("silphscope-it-{}-{label}", std::process::id());
         for sequence in 0..1000 {
             let name = if sequence == 0 {
                 prefix.clone()

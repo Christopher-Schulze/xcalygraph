@@ -335,7 +335,7 @@ def main():
     validated = [(c, *validate_corpus(repo, work, manifest_path.parent, c, environment)) for c in corpora]
     print("validated:", len(corpora), "corpora; evidence:", work, flush=True)
     if phase == "validate":
-        write_new(work / ".xcalygraph-disposable", b"xcalygraph-cache-v1\n")
+        write_new(work / ".silphscope-disposable", b"silphscope-cache-v1\n")
         return
     receipts = repo / ".cache/evaluation/exposure" / sha(manifest_data)
     exposure = {}
@@ -373,7 +373,7 @@ def main():
     write_new(work / "public-report.json", json_bytes(public))
     print(json.dumps(report, sort_keys=True), flush=True)
     print("evidence:", work, flush=True)
-    write_new(work / ".xcalygraph-disposable", b"xcalygraph-cache-v1\n")
+    write_new(work / ".silphscope-disposable", b"silphscope-cache-v1\n")
 
 
 try:

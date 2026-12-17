@@ -4,19 +4,22 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::infra::former_name;
+
 use super::error::AppError;
 use super::progress::Progress;
 
-pub const SKILL: &str = include_str!("../../skills/xcalygraph/SKILL.md");
+pub const SKILL: &str = include_str!("../../skills/silphscope/SKILL.md");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const NAME: &str = env!("CARGO_PKG_NAME");
 
 /// Install target of the skill below `home`.
 pub fn skill_dir(home: &Path) -> PathBuf {
-    home.join(".agents").join("skills").join("xcalygraph")
+    home.join(".agents").join("skills").join("silphscope")
 }
 
 pub fn claude_link(home: &Path) -> PathBuf {
-    home.join(".claude").join("skills").join("xcalygraph")
+    home.join(".claude").join("skills").join("silphscope")
 }
 
 pub fn home() -> Result<PathBuf, AppError> {
@@ -41,7 +44,7 @@ pub fn mismatch_line(home: &Path) -> String {
     };
     if installed != VERSION {
         return format!(
-            "! installed skill {installed}, binary {VERSION}; run 'xcalygraph install'\n"
+            "! installed skill {installed}, binary {VERSION}; run 'silphscope install'\n"
         );
     }
     if fs::read(skill_dir(home).join("SKILL.md"))
@@ -49,7 +52,7 @@ pub fn mismatch_line(home: &Path) -> String {
     {
         return String::new();
     }
-    format!("! installed skill content differs from binary {VERSION}; run 'xcalygraph install'\n")
+    format!("! installed skill content differs from binary {VERSION}; run 'silphscope install'\n")
 }
 
 /// What `install` puts in place.
@@ -61,9 +64,9 @@ pub struct Options {
     pub link: bool,
 }
 
-/// Install directory of the binary: `$XCALYGRAPH_INSTALL_DIR`, else `~/.local/bin`.
+/// Install directory of the binary: `$SILPHSCOPE_INSTALL_DIR`, else `~/.local/bin`.
 pub fn install_dir(home: &Path) -> PathBuf {
-    std::env::var_os("XCALYGRAPH_INSTALL_DIR")
+    std::env::var_os("SILPHSCOPE_INSTALL_DIR")
         .filter(|dir| !dir.is_empty())
         .map_or_else(|| home.join(".local").join("bin"), PathBuf::from)
 }
@@ -72,12 +75,23 @@ pub fn install_dir(home: &Path) -> PathBuf {
 /// link, each as one progress phase; returns one result line per artifact plus `!` notices.
 pub fn install(home: &Path, options: Options, progress: &mut Progress) -> Result<String, AppError> {
     let mut out = String::new();
-    if options.binary {
+    let exe = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .map_err(AppError::io("locate the running binary"))?;
+    // The updater of the former name calls `install --skill-only`: the new binary goes beside it.
+    let renamed = former_name::names(&exe);
+    let dir = match exe.parent() {
+        Some(parent) if renamed && !options.binary => parent.to_path_buf(),
+        _ => install_dir(home),
+    };
+    let binary = options.binary || renamed;
+    if binary {
         progress.start("Binary");
-        let line = install_binary(home).inspect_err(|_| progress.fail("not installed"))?;
+        let line =
+            install_binary(&exe, &dir, renamed).inspect_err(|_| progress.fail("not installed"))?;
         progress.pass(line.trim_end().trim_start_matches("binary "));
         out.push_str(&line);
-        out.push_str(&path_notice(&install_dir(home)));
+        out.push_str(&path_notice(&dir));
     }
     progress.start("Skill");
     let line = install_skill(home).inspect_err(|_| progress.fail("not written"))?;
@@ -93,6 +107,23 @@ pub fn install(home: &Path, options: Options, progress: &mut Progress) -> Result
             progress.pass(line.trim_end().trim_start_matches("link "));
         }
         out.push_str(&line);
+    }
+    if binary && former_name::installed(home, &dir) {
+        progress.start("Former name");
+        let new = dir.join(NAME);
+        if former_name::version_line(&new) != Some(format!("{NAME} {VERSION}")) {
+            progress.fail("old installation kept");
+            return Err(AppError::Invalid(format!(
+                "{} does not run; the old installation stays",
+                new.display()
+            )));
+        }
+        let lines = former_name::remove(home, &dir, &exe);
+        progress.pass(&format!("the command is {NAME}"));
+        out.push_str(&lines);
+        if lines.lines().any(|line| line.starts_with("removed ")) {
+            out.push_str(&format!("the command is now {NAME}\n"));
+        }
     }
     Ok(out)
 }
@@ -121,21 +152,29 @@ pub fn install_skill(home: &Path) -> Result<String, AppError> {
 }
 
 /// Copies the running executable to the install directory by temp file plus rename, unless it
-/// already runs from there or the installed bytes are equal.
-fn install_binary(home: &Path) -> Result<String, AppError> {
-    let dir = install_dir(home);
-    let target = dir.join("xcalygraph");
-    let exe = std::env::current_exe()
-        .and_then(|path| path.canonicalize())
-        .map_err(AppError::io("locate the running binary"))?;
+/// already runs from there or the installed bytes are equal. A binary that still runs under
+/// the former name (`renamed`) never replaces a foreign command.
+fn install_binary(exe: &Path, dir: &Path, renamed: bool) -> Result<String, AppError> {
+    let target = dir.join(NAME);
     if target
         .canonicalize()
         .is_ok_and(|installed| installed == exe)
     {
         return Ok(format!("binary {} unchanged\n", target.display()));
     }
-    let bytes = fs::read(&exe).map_err(AppError::io(format!("read {}", exe.display())))?;
-    fs::create_dir_all(&dir).map_err(AppError::io(format!("create {}", dir.display())))?;
+    if renamed
+        && fs::symlink_metadata(&target).is_ok()
+        && !former_name::version_line(&target)
+            .is_some_and(|line| line.starts_with(&format!("{NAME} ")))
+    {
+        return Err(AppError::Invalid(format!(
+            "{} is another program; move it, then run '{} install'",
+            target.display(),
+            exe.display()
+        )));
+    }
+    let bytes = fs::read(exe).map_err(AppError::io(format!("read {}", exe.display())))?;
+    fs::create_dir_all(dir).map_err(AppError::io(format!("create {}", dir.display())))?;
     let changed = write_if_changed(&target, &bytes, 0o755)
         .map_err(AppError::io(format!("write {}", target.display())))?;
     if !changed {
@@ -155,15 +194,15 @@ fn install_binary(home: &Path) -> Result<String, AppError> {
     ))
 }
 
-/// A `!` line when `dir` is not on `PATH` or another `xcalygraph` comes first; shell files
+/// A `!` line when `dir` is not on `PATH` or another `silphscope` comes first; shell files
 /// are never edited.
 fn path_notice(dir: &Path) -> String {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    let target = dir.join("xcalygraph");
+    let target = dir.join("silphscope");
     if let Some(first) = entries
         .iter()
-        .map(|entry| entry.join("xcalygraph"))
+        .map(|entry| entry.join("silphscope"))
         .find(|candidate| candidate.is_file())
         && first.canonicalize().ok() != target.canonicalize().ok()
     {
@@ -268,7 +307,7 @@ mod tests {
         fs::write(skill_dir(home).join(".version"), "0.0.1\n")?;
         assert_eq!(
             mismatch_line(home),
-            format!("! installed skill 0.0.1, binary {VERSION}; run 'xcalygraph install'\n")
+            format!("! installed skill 0.0.1, binary {VERSION}; run 'silphscope install'\n")
         );
         Ok(())
     }
@@ -326,6 +365,6 @@ mod tests {
     fn skill_stays_within_budget() {
         // docs/spec.md section 10: max 1000 tokens at 3 bytes per token.
         assert!(SKILL.len() <= 1000 * 3, "skill has {} bytes", SKILL.len());
-        assert!(SKILL.starts_with("---\nname: xcalygraph\n"));
+        assert!(SKILL.starts_with("---\nname: silphscope\n"));
     }
 }

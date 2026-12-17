@@ -11,7 +11,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
-readonly BASELINE="${XCALYGRAPH_INSTRUCTION_BASELINE:-${REPO_ROOT}/.cache/instruction-baseline.tsv}"
+readonly BASELINE="${SILPHSCOPE_INSTRUCTION_BASELINE:-${REPO_ROOT}/.cache/instruction-baseline.tsv}"
 readonly LIMIT_PERCENT=5
 
 bless=0
@@ -43,7 +43,7 @@ trap 'rm -rf -- "${work}"' EXIT
 measure() {
   local run count status
   run="$(mktemp -d "${work}/run.XXXXXXXX")"
-  if count="$(RAYON_NUM_THREADS=1 HOME="${run}" XCALYGRAPH_INDEX_DIR="${run}/index" /usr/bin/time -l "${binary}" index -C "$1" 2>&1 >/dev/null |
+  if count="$(RAYON_NUM_THREADS=1 HOME="${run}" SILPHSCOPE_INDEX_DIR="${run}/index" /usr/bin/time -l "${binary}" index -C "$1" 2>&1 >/dev/null |
     awk '/instructions retired/ { print $1 }')"; then
     rm -rf -- "${run}"
     if [[ ! "${count}" =~ ^[1-9][0-9]*$ ]]; then
