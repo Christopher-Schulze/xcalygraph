@@ -917,6 +917,33 @@ mod tests {
         eprintln!("verdict: {result:?}");
     }
 
+    /// Span probe: `TS_PROBE_FILE=path cargo test -- --ignored ts_span_probe` prints the
+    /// fast and engine span lists side by side.
+    #[test]
+    #[ignore = "development probe"]
+    fn ts_span_probe() {
+        let path = std::env::var("TS_PROBE_FILE").expect("TS_PROBE_FILE");
+        let source = std::fs::read(&path).expect("read probe file");
+        let Some(file_type) = ts_file_type(&path) else {
+            eprintln!("not a ts file");
+            return;
+        };
+        let Some((pack, _, _)) =
+            super::super::lang::lookup_for_source(file_type, &path, Some(&source))
+        else {
+            eprintln!("no pack");
+            return;
+        };
+        let engine = engine_parsed_ts(&path, &source);
+        let Some(fast) = super::typescript::extract(&path, &source, false, true, &pack.hooks)
+        else {
+            eprintln!("skim bails");
+            return;
+        };
+        eprintln!("fast spans: {:?}", fast.spans);
+        eprintln!("engine spans: {:?}", engine.spans);
+    }
+
     #[test]
     fn differential_oracle_ts_fixtures() {
         let mut failures = Vec::new();
@@ -1050,12 +1077,13 @@ mod tests {
                     return format!("skip-unreadable\t0\t{name}");
                 };
                 let bytes = source.len();
-                let classification = crate::domain::role::classify(&crate::domain::role::FileFacts {
-                    path: &name,
-                    size,
-                    content: Some(&source),
-                    cpp_sibling: false,
-                });
+                let classification =
+                    crate::domain::role::classify(&crate::domain::role::FileFacts {
+                        path: &name,
+                        size,
+                        content: Some(&source),
+                        cpp_sibling: false,
+                    });
                 if !classification.role.is_extracted() {
                     return format!("skip-not-extracted\t{bytes}\t{name}");
                 }
@@ -1103,11 +1131,36 @@ mod tests {
                 diffs.push(row.clone());
             }
         }
+        let mut families: std::collections::HashMap<String, (usize, usize, String)> =
+            std::collections::HashMap::new();
+        for row in &diffs {
+            let mut parts = row.splitn(4, '\t');
+            let _ = parts.next();
+            let bytes: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let detail = parts.next().unwrap_or("");
+            let family = detail
+                .split(|c: char| c == ':' || c == '[' || c.is_whitespace())
+                .next()
+                .unwrap_or("?")
+                .to_owned();
+            let entry = families.entry(family).or_insert((0, 0, row.clone()));
+            entry.0 += 1;
+            entry.1 += bytes;
+        }
+        let mut families: Vec<(String, (usize, usize, String))> = families.into_iter().collect();
+        families.sort_by_key(|row| std::cmp::Reverse(row.1.0));
         let mut classes: Vec<(String, (usize, usize))> = classes.into_iter().collect();
-        classes.sort_by_key(|row| std::cmp::Reverse(row.1 .1));
-        eprintln!("apps js probe: {} walked, {} sampled", paths.len(), sample.len());
+        classes.sort_by_key(|row| std::cmp::Reverse(row.1.1));
+        eprintln!(
+            "apps js probe: {} walked, {} sampled",
+            paths.len(),
+            sample.len()
+        );
         eprintln!("verdicts files: {:?}", counts);
         eprintln!("verdicts bytes: {:?}", bytecounts);
+        for (family, (count, bytes, example)) in &families {
+            eprintln!("diff-family {count}x {bytes}B: {family} :: {example}");
+        }
         for (class, (count, bytes)) in classes.iter().take(30) {
             eprintln!("bail-class {count}x {bytes}B: {class}");
         }

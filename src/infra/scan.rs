@@ -131,9 +131,8 @@ pub fn scan_fingerprints(
     if previous.is_some() {
         alloc_stats::stage("scan");
     }
-    #[cfg(target_os = "macos")]
     if let Some(previous) = &previous
-        && crate::infra::walk_bulk::quiet(
+        && walk::quiet(
             root,
             previous.derived.dir_fingerprints(),
             previous.derived.rule_inputs(),
@@ -146,7 +145,6 @@ pub fn scan_fingerprints(
             ..ChangeSet::default()
         });
     }
-    let _ = &previous;
     let walked_output = walk::walk_full(root, excluded)?;
     let captured_dirs = walked_output.dirs;
     let captured_inputs = walked_output.inputs;

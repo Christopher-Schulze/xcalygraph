@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 
 use crate::domain::corpus::{DirFingerprint, FileIdentity, RuleInput, Stat};
+use crate::infra::store::derived::{DirFpRecord, RuleInputRecord};
 
 /// Directory names never descended into.
 pub(super) const PRUNED_NAMES: [&str; 6] = [
@@ -49,6 +50,23 @@ pub fn walk_full(root: &Path, excluded: &[PathBuf]) -> io::Result<WalkOutput> {
         dirs: Vec::new(),
         inputs: Vec::new(),
     })
+}
+
+/// Whether the stored fingerprints prove the tree unchanged. The portable walker captures no
+/// fingerprints, so only the bulk walker can prove it; elsewhere every scan walks.
+pub fn quiet<'a>(
+    root: &Path,
+    dirs: &[DirFpRecord],
+    inputs: &[RuleInputRecord],
+    string: &'a (dyn Fn(u32) -> &'a str + Sync),
+) -> bool {
+    #[cfg(target_os = "macos")]
+    return super::walk_bulk::quiet(root, dirs, inputs, string);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (root, dirs, inputs, string);
+        false
+    }
 }
 
 fn walk_portable(root: &Path, excluded: &[PathBuf]) -> io::Result<Vec<Stat>> {

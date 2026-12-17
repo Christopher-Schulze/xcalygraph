@@ -201,7 +201,7 @@ fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
         let error = io::Error::last_os_error();
         drop(target);
         let _ = std::fs::remove_file(dst);
-        return Err(error);
+        Err(error)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
