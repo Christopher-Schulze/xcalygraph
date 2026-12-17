@@ -1,17 +1,10 @@
-# Checks release tooling on main and version tags. Version tags also build the platform
-# archives of docs/spec.md section 10 and publish them with SHA256SUMS and the installer.
+# Runs on version tags only: full gate with script regressions and supply-chain audit, then the
+# platform archives of docs/spec.md section 10, published with SHA256SUMS and the installer.
 name: release
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-    paths:
-      - .github/workflows/release.yml
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - scripts/**
 
 permissions:
   contents: read
@@ -42,7 +35,6 @@ jobs:
           test "$(graphify --version)" = "graphify 0.9.97"
           graphify --version
       - name: Validate release tag
-        if: github.ref_type == 'tag'
         run: |
           version="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c '
           import json
@@ -63,7 +55,6 @@ jobs:
         run: scripts/tests/test.sh --all
 
   build:
-    if: github.ref_type == 'tag'
     strategy:
       matrix:
         include:
@@ -89,7 +80,6 @@ jobs:
           path: dist/*.tar.gz
 
   publish:
-    if: github.ref_type == 'tag'
     needs: [verify, build]
     permissions:
       contents: write

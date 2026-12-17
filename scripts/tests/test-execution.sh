@@ -104,6 +104,10 @@ bash "${REPO_ROOT}/scripts/tests/test-release-provenance.sh"
 bash "${REPO_ROOT}/scripts/tests/test-release-licenses.sh"
 bash "${REPO_ROOT}/scripts/tests/test-cache-producers.sh" "${binary}"
 bash "${REPO_ROOT}/scripts/tests/test-refresh-sequences.sh" "${binary}"
-bash "${REPO_ROOT}/scripts/tests/test-refresh-corpora.sh" "${binary}"
+if [[ -f "${REPO_ROOT}/.cache/edge-baseline/roots.tsv" ]]; then
+  bash "${REPO_ROOT}/scripts/tests/test-refresh-corpora.sh" "${binary}"
+else
+  echo "test-execution.sh: no local corpus baseline; corpus refreshes unchecked" >&2
+fi
 bash "${REPO_ROOT}/scripts/tests/test-corpus-snapshots.sh" "${binary}"
 bash "${REPO_ROOT}/scripts/tests/test-evaluation-labels.sh" "${binary}"
