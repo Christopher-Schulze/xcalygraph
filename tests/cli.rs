@@ -1109,15 +1109,20 @@ fn json_string(value: &str) -> String {
     encoded
 }
 
+/// The program inside a fake release.
+fn fake_program(delegate: &str, reported_version: &str) -> String {
+    format!(
+        "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'silphscope {reported_version}'; exit 0; fi\n{delegate}\n"
+    )
+}
+
 fn fake_release_at(
     release: &Path,
     delegate: &str,
     reported_version: &str,
 ) -> Result<PathBuf, Box<dyn Error>> {
     use sha2::Digest;
-    let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'silphscope {reported_version}'; exit 0; fi\n{delegate}\n"
-    );
+    let script = fake_program(delegate, reported_version);
     let os = if std::env::consts::OS == "macos" {
         "darwin"
     } else {
@@ -1552,6 +1557,32 @@ fn release_packaging_preserves_foreign_files_and_rejects_conflicts() -> TestResu
 }
 
 #[test]
+fn update_keeps_the_old_binary_when_the_new_one_fails_its_smoke_test() -> TestResult {
+    let dir = TempDir::new("update-smoke")?;
+    let latest = fake_release(&dir, "exit 0", "0.0.0")?;
+    let bin = dir.0.join("bin");
+    let exe = bin.join("silphscope");
+    fs::create_dir_all(&bin)?;
+    support::place_program(Path::new(BINARY), &exe)?;
+    let output = support::command(&exe, &dir.0)
+        .arg("update")
+        .env(
+            "SILPHSCOPE_UPDATE_URL",
+            format!("file://{}", latest.display()),
+        )
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("failed its smoke test (reported 'silphscope 0.0.0'"),
+        "{stderr}"
+    );
+    assert!(fs::read(&exe)? == fs::read(BINARY)?, "binary changed");
+    assert_eq!(fs::read_dir(&bin)?.count(), 1, "candidate left behind");
+    Ok(())
+}
+
+#[test]
 fn update_reports_a_failed_skill_phase_after_replacing_the_binary() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
     // (name, delegate for `install`, make the skill directory read-only, expected exit)
@@ -1600,8 +1631,9 @@ fn update_reports_a_failed_skill_phase_after_replacing_the_binary() -> TestResul
         let stderr = String::from_utf8(output.stderr)?;
         assert_eq!(output.status.code(), code, "{name}\n{stdout}\n{stderr}");
         // The binary is replaced in every case: the new script is in place.
-        assert!(
-            fs::read_to_string(&exe)?.contains("silphscope 99.0.0"),
+        assert_eq!(
+            fs::read_to_string(&exe)?,
+            fake_program(&delegate, "99.0.0"),
             "{name}"
         );
         let skill = skills.join("silphscope/SKILL.md");

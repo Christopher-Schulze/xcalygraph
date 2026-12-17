@@ -380,26 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn verified_archive_replaces_the_binary() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = TestDir::new("update")?;
-        let exe = dir.write("bin/silphscope", "old")?;
-        // The smoke test runs the candidate: a script that reports the release version.
-        let script = b"#!/bin/sh\necho 'silphscope 9.9.9'\n";
-        let bytes = archive(script)?;
-        let sum: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        replace_binary(
-            &release(&dir, &bytes, &sum)?,
-            &exe,
-            &mut Progress::new(false, false),
-        )?;
-        assert_eq!(fs::read(&exe)?, script);
-        Ok(())
-    }
-
-    #[test]
     fn checksum_mismatch_keeps_the_old_binary() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("update-bad")?;
         let exe = dir.write("bin/silphscope", "old")?;
@@ -411,27 +391,6 @@ mod tests {
         );
         assert!(
             matches!(result, Err(AppError::Invalid(message)) if message.contains("checksum mismatch"))
-        );
-        assert_eq!(fs::read(&exe)?, b"old");
-        Ok(())
-    }
-
-    #[test]
-    fn failed_smoke_test_keeps_the_old_binary() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = TestDir::new("update-smoke")?;
-        let exe = dir.write("bin/silphscope", "old")?;
-        let bytes = archive(b"#!/bin/sh\necho 'silphscope 0.0.0'\n")?;
-        let sum: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let result = replace_binary(
-            &release(&dir, &bytes, &sum)?,
-            &exe,
-            &mut Progress::new(false, false),
-        );
-        assert!(
-            matches!(result, Err(AppError::Invalid(message)) if message.contains("smoke test"))
         );
         assert_eq!(fs::read(&exe)?, b"old");
         Ok(())
