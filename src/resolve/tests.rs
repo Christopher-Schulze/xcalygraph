@@ -2071,6 +2071,63 @@ fn css_selectors_resolve_class_attributes_and_stylesheet_imports() -> io::Result
 }
 
 #[test]
+fn rust_custom_iterator_item_resolves_associated_type() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-assoc-item")?;
+    root.write(
+        "main.rs",
+        "struct Inner;\nimpl Inner { fn ping(&self) -> u32 { 1 } }\nstruct Parents;\nimpl Iterator for Parents {\n    type Item = Inner;\n    fn next(&mut self) -> Option<Inner> { None }\n}\nfn make() -> Parents { Parents }\nfn run() -> u32 {\n    let it = make();\n    for item in it {\n        return item.ping();\n    }\n    0\n}\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("crate::run -calls?-> crate::Inner::ping @12")),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_generic_bound_receiver_resolves_trait_method_through_reference() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-bound-receiver")?;
+    root.write(
+        "main.rs",
+        "trait Matcher { fn count(&self) -> usize { 0 } }\nstruct Decoy;\nimpl Decoy { fn count(&self) -> usize { 9 } }\nimpl<'a, M: Matcher> Matcher for &'a M {\n    fn count(&self) -> usize {\n        (*self).count()\n    }\n}\nfn use_it(m: impl Matcher) -> usize { m.count() }\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let calls: Vec<(String, String, Confidence)> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Calls)
+        .filter_map(|edge| {
+            let source = node_location(&graph, edge.source)?;
+            let target = node_location(&graph, edge.target)?;
+            Some((
+                source.name.to_owned(),
+                target.name.to_owned(),
+                edge.confidence,
+            ))
+        })
+        .collect();
+    assert!(
+        calls.iter().any(|(source, target, confidence)| {
+            source == "crate::M::count"
+                && target == "crate::Matcher::count"
+                && *confidence == Confidence::Exact
+        }),
+        "{calls:?}\n{}",
+        render(&graph)
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, target, _)| target == "crate::Decoy::count"),
+        "{calls:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn rust_receivers_follow_values_aliases_and_own_library_paths() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("rust-receiver-values")?;
     fs::create_dir_all(root.path().join("src/imp"))?;

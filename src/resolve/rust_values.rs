@@ -505,11 +505,15 @@ impl Index<'_> {
                 _ => self.rust_tuple_part(&value, step.name)?,
             }
         } else if step.name == facts::STEP_ITEM {
-            self.rust_part(&value, |kind, parts| match kind {
-                Container::Map => Some(format!("({}, {})", parts.first()?, parts.get(1)?)),
-                Container::Tuple => None,
-                _ => parts.first().map(|part| (*part).to_owned()),
-            })?
+            match &value {
+                RustValue::Project(types) => self.rust_item(types)?,
+                RustValue::Written { .. } => self.rust_part(&value, |kind, parts| match kind {
+                    Container::Map => Some(format!("({}, {})", parts.first()?, parts.get(1)?)),
+                    Container::Tuple => None,
+                    _ => parts.first().map(|part| (*part).to_owned()),
+                })?,
+                RustValue::Standard => return Err(ChainFailure::Unknown),
+            }
         } else if step.name == facts::STEP_INDEX {
             self.rust_part(&value, |kind, parts| match kind {
                 Container::Map => parts.get(1).map(|part| (*part).to_owned()),
@@ -550,6 +554,38 @@ impl Index<'_> {
             })?;
         }
         Ok(value)
+    }
+
+    /// Text, file and scope of the associated `type Item = ...` of a project type's
+    /// `impl Iterator for Type` block.
+    fn rust_custom_item(&self, types: &Ids) -> Option<(&str, u32, Option<u32>)> {
+        for &type_symbol in types {
+            let owner = &self.symbols[type_symbol as usize];
+            let candidates = self.by_name.get("Item")?;
+            for &candidate in candidates {
+                let alias = &self.symbols[candidate as usize];
+                if alias.kind != SymKind::Alias
+                    || alias.file != owner.file
+                    || self.owner_name(candidate) != owner.name
+                {
+                    continue;
+                }
+                let (_, declared) = alias.signature.split_once('=')?;
+                let declared = declared.trim().trim_end_matches(';');
+                let file = alias.file;
+                let scope = Some(candidate - self.base[file as usize]);
+                return Some((declared, file, scope));
+            }
+        }
+        None
+    }
+
+    /// Iterator item type of a project type: the associated `type Item = ...` of its
+    /// `impl Iterator for Type` block. Other associated items stay unknown.
+    fn rust_item(&self, types: &Ids) -> Result<RustValue, ChainFailure> {
+        let _guard = DepthGuard::enter().ok_or(ChainFailure::Unknown)?;
+        let (declared, file, scope) = self.rust_custom_item(types).ok_or(ChainFailure::Unknown)?;
+        self.rust_value(declared, file, scope, Some(types))
     }
 
     fn rust_tuple_part(
@@ -598,7 +634,15 @@ impl Index<'_> {
         match member {
             Some(member) => self.rust_declared_result(member, Some(types)),
             None if keeps_type(name) => Ok(RustValue::Project(types.clone())),
-            None => Err(ChainFailure::Unknown),
+            None => {
+                // Standard iterator adapters and consumers on a custom project iterator
+                // keep its associated `Item` type.
+                let (item, file, scope) =
+                    self.rust_custom_item(types).ok_or(ChainFailure::Unknown)?;
+                let result = method_result(Container::Iterator, &[item], name)
+                    .ok_or(ChainFailure::Unknown)?;
+                self.rust_value(&result, file, scope, Some(types))
+            }
         }
     }
 

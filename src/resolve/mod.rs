@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 182;
+pub const RESOLVE_VERSION: u32 = 183;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2072,9 +2072,30 @@ impl<'a> Index<'a> {
                 return Some(vec![self.base[file as usize] + parent].into());
             }
             if !symbol.owner.is_empty() {
-                return self
+                if let Some(types) = self
                     .resolve_type(file, None, None, &symbol.owner)
-                    .map(|(types, _)| types);
+                    .map(|(types, _)| types)
+                {
+                    return Some(types);
+                }
+                if self.file_type(file) == Some(FileType::Rust)
+                    && let Some(imports) = self.file_imports.get(file as usize)
+                {
+                    let parameter = crate::extract::engine::type_name(&symbol.owner);
+                    let mut current_scope = Some(local);
+                    while let Some(scope) = current_scope {
+                        if let Some(types) =
+                            self.rust_generic_bound_types(file, imports, Some(scope), &parameter)
+                            && !types.is_empty()
+                        {
+                            return Some(types);
+                        }
+                        current_scope = facts
+                            .symbols
+                            .get(scope as usize)
+                            .and_then(|symbol| symbol.parent);
+                    }
+                }
             }
             if symbol.kind().is_type() {
                 return Some(vec![self.base[file as usize] + local].into());
