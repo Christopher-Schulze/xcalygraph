@@ -570,7 +570,9 @@ pub fn mask_platform_macros(source: &[u8]) -> Option<Vec<u8>> {
         b"CF_CLOSED_ENUM",
     ];
     let exports = export_macros(source);
+    let annotations = annotation_macros(source);
     if exports.is_empty()
+        && annotations.is_empty()
         && !REGIONS
             .iter()
             .chain(ENUMS.iter())
@@ -579,8 +581,12 @@ pub fn mask_platform_macros(source: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = source.to_vec();
-    for (start, end) in exports {
-        out[start..end].fill(b' ');
+    for (start, end) in exports.into_iter().chain(annotations) {
+        for byte in &mut out[start..end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
     }
     for word in REGIONS {
         let mut from = 0;
@@ -692,6 +698,106 @@ fn export_macros(source: &[u8]) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Spans of C++ thread-safety annotation macros after declarations (`GUARDED_BY(mu)`,
+/// `EXCLUSIVE_LOCKS_REQUIRED(mu)`, `LOCKS_EXCLUDED(mu)`, `*_FUNCTION`, `*_ANALYSIS`): the
+/// grammar cannot parse an attribute macro between a declarator and `;`, `{` or `=`.
+fn annotation_macros(source: &[u8]) -> Vec<(usize, usize)> {
+    const SUFFIXES: [&[u8]; 8] = [
+        b"_BY",
+        b"_REQUIRED",
+        b"_EXCLUDED",
+        b"_FUNCTION",
+        b"_ANALYSIS",
+        b"_CAPABILITY",
+        b"_ANNOTATION",
+        b"_LOCKABLE",
+    ];
+    let mut spans = Vec::new();
+    let mut position = 0;
+    let mut line_start = true;
+    let mut preprocessor = false;
+    while position < source.len() {
+        let byte = source[position];
+        if byte == b'\n' {
+            line_start = true;
+            preprocessor = false;
+            position += 1;
+            continue;
+        }
+        if line_start && !byte.is_ascii_whitespace() {
+            preprocessor = byte == b'#';
+            line_start = false;
+        }
+        if !is_word_byte(byte) || (position > 0 && is_word_byte(source[position - 1])) {
+            position += 1;
+            continue;
+        }
+        let end = position
+            + source[position..]
+                .iter()
+                .take_while(|&&b| is_word_byte(b))
+                .count();
+        let word = &source[position..end];
+        let annotation_like = word.len() >= 3
+            && word
+                .iter()
+                .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && SUFFIXES.iter().any(|suffix| word.ends_with(suffix));
+        if annotation_like && !preprocessor {
+            let previous = source[..position]
+                .iter()
+                .rposition(|&b| !b.is_ascii_whitespace());
+            let previous_ok = previous.is_some_and(|previous| {
+                is_word_byte(source[previous])
+                    || source[previous] == b')'
+                    || source[previous] == b']'
+            });
+            let open = source[end..]
+                .iter()
+                .position(|&b| !b.is_ascii_whitespace())
+                .map(|offset| end + offset);
+            let mut close = None;
+            if let Some(open) = open.filter(|&open| source[open] == b'(') {
+                let mut depth = 0i32;
+                for (index, &current) in source[open..].iter().enumerate() {
+                    if current == b'(' {
+                        depth += 1;
+                    } else if current == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + index);
+                            break;
+                        }
+                    }
+                }
+            }
+            let after = close.and_then(|close| {
+                source[close + 1..]
+                    .iter()
+                    .position(|&b| !b.is_ascii_whitespace())
+                    .map(|offset| source[close + 1 + offset])
+            });
+            let after_ok = close.is_some()
+                && after.is_some_and(|after| matches!(after, b';' | b'{' | b'=' | b',' | b':'));
+            let next = source[end..]
+                .iter()
+                .find(|&&b| !b.is_ascii_whitespace())
+                .copied();
+            let standalone = close.is_none()
+                && (word.ends_with(b"_ANALYSIS") || word.ends_with(b"_LOCKABLE"))
+                && next
+                    .is_some_and(|next| is_word_byte(next) || matches!(next, b';' | b'{' | b'='));
+            if previous_ok && after_ok {
+                spans.push((position, close.map_or(end, |close| close + 1)));
+            } else if previous_ok && standalone {
+                spans.push((position, end));
+            }
+        }
+        position = end;
+    }
+    spans
+}
+
 fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
@@ -753,6 +859,28 @@ mod tests {
         assert!(mask_platform_macros(b"@interface Foo : NSObject\n@end\n").is_none());
         // Whole words only: a longer identifier stays untouched.
         assert!(mask_platform_macros(b"int MY_NS_ENUM_COUNT = 1;\n").is_none());
+    }
+
+    #[test]
+    fn annotation_macros_after_declarators_are_blanked() {
+        let source = b"class SCOPED_LOCKABLE A {\n    int x GUARDED_BY(mu);\n    void f() EXCLUSIVE_LOCKS_REQUIRED(mu);\n    int y = 0;\n};\n";
+        let masked =
+            String::from_utf8(mask_platform_macros(source).unwrap_or_default()).unwrap_or_default();
+        let lines: Vec<&str> = masked.lines().collect();
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            ["class", "A", "{"]
+        );
+        assert_eq!(
+            lines[1].split_whitespace().collect::<Vec<_>>(),
+            ["int", "x", ";"]
+        );
+        assert_eq!(
+            lines[2].split_whitespace().collect::<Vec<_>>(),
+            ["void", "f()", ";"]
+        );
+        assert_eq!(lines[3].trim(), "int y = 0;");
+        assert_eq!(masked.len(), source.len());
     }
 
     #[test]

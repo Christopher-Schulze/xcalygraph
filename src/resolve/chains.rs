@@ -127,10 +127,13 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step
         if matches!(bytes[position], b'?' | b'!') {
             position += 1;
         }
-        if bytes.get(position) != Some(&b'.') {
+        if bytes.get(position) == Some(&b'.') {
+            position += 1;
+        } else if bytes.get(position) == Some(&b'-') && bytes.get(position + 1) == Some(&b'>') {
+            position += 2;
+        } else {
             return None;
         }
-        position += 1;
         while bytes.get(position).is_some_and(u8::is_ascii_whitespace) {
             position += 1;
         }
@@ -417,11 +420,18 @@ impl Index<'_> {
     }
 
     pub(super) fn chain_targets(&self, types: &[u32], name: &str) -> Option<Outcome> {
-        let targets: Targets = types
+        let mut targets: Targets = types
             .iter()
             .flat_map(|&owner| self.members(owner, name))
-            .map(|member| (member, Confidence::Inferred))
+            .map(|member| {
+                (
+                    self.definition_of(member).unwrap_or(member),
+                    Confidence::Inferred,
+                )
+            })
             .collect();
+        targets.sort_unstable();
+        targets.dedup_by_key(|(member, _)| *member);
         (!targets.is_empty()).then_some(Outcome::Targets(targets, Confidence::Inferred))
     }
 }

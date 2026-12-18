@@ -3663,10 +3663,30 @@ impl<'a> Index<'a> {
         }
         let visible = self.rust_visible_imports(file, imports, reference);
         let imports = visible.as_ref().unwrap_or(imports);
-        match reference.qualifier.as_deref() {
+        let outcome = match reference.qualifier.as_deref() {
             None => self.resolve_plain(file, imports, reference, wants_type, false, false),
             Some(qualifier) => self.resolve_qualified(file, imports, reference, qualifier),
+        };
+        if self.file_type(file) == Some(FileType::Cpp)
+            && reference.kind == RefKind::Call
+            && reference.qualifier.is_none()
+            && let Outcome::Targets(targets, confidence) = &outcome
+            && targets.iter().any(|&(symbol, _)| {
+                let candidate = &self.symbols[symbol as usize];
+                candidate.kind.is_type() && candidate.name == reference.name
+            })
+        {
+            let types = targets
+                .iter()
+                .copied()
+                .filter(|&(symbol, _)| {
+                    let candidate = &self.symbols[symbol as usize];
+                    candidate.kind.is_type() && candidate.name == reference.name
+                })
+                .collect();
+            return Outcome::Targets(types, *confidence);
         }
+        outcome
     }
 
     fn resolve_source_identity(

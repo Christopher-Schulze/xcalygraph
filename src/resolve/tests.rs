@@ -660,6 +660,68 @@ fn cpp_constructor_calls_target_class_symbols() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_call_result_member_chains_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-call-result-chain")?;
+    root.write(
+        "chain.hpp",
+        concat!(
+            "struct Version;\n",
+            "class VersionSet;\n",
+            "class Version {\n",
+            " public:\n",
+            "  Version& operator=(const Version&) = delete;\n",
+            "  int read() const { return 1; }\n",
+            "};\n",
+            "class VersionSet {\n",
+            " public:\n",
+            "  // Return the current version.\n",
+            "  Version* current() const { return nullptr; }\n",
+            "};\n",
+            "struct Edit {\n",
+            "  void RemoveFile() {}\n",
+            "};\n",
+            "struct Compaction {\n",
+            "  Edit* edit() { return nullptr; }\n",
+            "};\n",
+            "struct Db {\n",
+            "  VersionSet* const versions_ GUARDED_BY(mutex_);\n",
+            "  int read() const;\n",
+            "};\n",
+            "inline int operator+(int a, int b) { return a + b; }\n",
+        ),
+    )?;
+    root.write(
+        "main.cc",
+        concat!(
+            "#include \"chain.hpp\"\n",
+            "int Db::read() const {\n",
+            "  if (versions_->current()->read()) return 1;\n",
+            "  return 0;\n",
+            "}\n",
+            "int use(Compaction* c) {\n",
+            "  c->edit()->RemoveFile();\n",
+            "  return c->edit()->RemoveFile(), 0;\n",
+            "}\n",
+            "int read(const Db& db) {\n",
+            "  return db.read();\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    for expected in [
+        "use -calls?-> chain::Edit::RemoveFile",
+        "main::Db::read -calls?-> chain::Version::read",
+    ] {
+        assert!(
+            text.lines().any(|line| line.contains(expected)),
+            "{expected}\n{text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn cpp_comparison_operator_calls_resolve_to_the_member() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-operator-compare")?;
     root.write(
