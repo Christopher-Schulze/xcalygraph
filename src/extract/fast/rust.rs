@@ -2619,6 +2619,32 @@ impl<'a> Parser<'a> {
                     || matches!(self.tok_text(tok), "self" | "Self" | "super" | "crate"))
             {
                 self.bind_macro_parameter(tok, first, last_excl);
+                // The head of a `::` chain inside a macro is a type use, whatever follows
+                // its leaf (`Path` of `Path::new(..)`, `Env` of `Env::A`): emit it once,
+                // at the chain's first segment. Primitive and `self`/`super`/`crate`
+                // heads are no types; mid-chain segments drop through `prev`.
+                {
+                    let head = self.tok_text(tok);
+                    let type_use = !matches!(head, "self" | "Self" | "super" | "crate")
+                        && !is_primitive(head)
+                        && !root_ref_suppressed(head);
+                    let preceded = prev.is_some_and(|p| {
+                        self.is_punct(p, b':')
+                            && self.prev_code(p).is_some_and(|before| {
+                                self.is_punct(before, b':') && self.adjacent(before, p)
+                            })
+                    });
+                    let starts_chain = tok + 3 < last_excl
+                        && self.is_punct(tok + 1, b':')
+                        && self.is_punct(tok + 2, b':')
+                        && self.adjacent(tok + 1, tok + 2)
+                        && self.toks[tok + 3].kind == Tok::Word
+                        && is_macro_ident(self.tok_text(tok + 3));
+                    let metavar = prev.is_some_and(|p| self.is_punct(p, b'$')) && in_macro_rules;
+                    if type_use && !preceded && !metavar && starts_chain {
+                        self.emit_type(tok, None);
+                    }
+                }
                 let n1 = tok + 1;
                 let n2 = tok + 2;
                 let n3 = tok + 3;
@@ -2771,6 +2797,47 @@ impl<'a> Parser<'a> {
                         line: self.toks[name_tok].line,
                         arity: crate::domain::facts::NO_ARITY,
                         identity: Some("rust:item".to_owned()),
+                    });
+                } else if !(dollar_prev && in_macro_rules)
+                    && n3 < last_excl
+                    && self.is_punct(n1, b':')
+                    && self.is_punct(n2, b':')
+                    && self.adjacent(n1, n2)
+                    && self.toks[n3].kind == Tok::Word
+                    && is_macro_ident(self.tok_text(n3))
+                    && !self.is_punct(n4, b'(')
+                    && !(self.is_punct(n4, b'!')
+                        && n4 + 1 < last_excl
+                        && self.is_punct(n4 + 1, b'('))
+                    && !(n4 + 1 < last_excl
+                        && self.is_punct(n4, b':')
+                        && self.is_punct(n4 + 1, b':')
+                        && self.adjacent(n4, n4 + 1))
+                {
+                    // A scoped path `A::B` inside macro arguments without a call group:
+                    // the leaf is a value reference with the path as qualifier, the head
+                    // a type use of its own (`matches!(x, Env::A | Env::B)` patterns).
+                    let qualifier = self
+                        .token_tree_path(tok, first)
+                        .or_else(|| Some(clip_space(self.tok_text(tok), QUALIFIER_BUDGET)))
+                        .map(|path| {
+                            if path == "self" {
+                                "self::".to_owned()
+                            } else {
+                                path
+                            }
+                        });
+                    let leaf_name = self.tok_text(n3).to_owned();
+                    let (position, line) = (self.byte_of(n3), self.toks[n3].line);
+                    self.emit_ref(RawRefObs {
+                        kind: RefKind::Value,
+                        name: leaf_name,
+                        qualifier,
+                        key: (n3 as u32, 0),
+                        position,
+                        line,
+                        arity: crate::domain::facts::NO_ARITY,
+                        identity: None,
                     });
                 } else if n1 < last_excl
                     && is_macro_ident(self.tok_text(tok))

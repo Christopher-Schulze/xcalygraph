@@ -192,6 +192,12 @@
  (#match? @reference.call "^\\("))
 ((token_tree (identifier) @qualifier . "::" . [(identifier) (primitive_type)] @name . (token_tree) @reference.call)
  (#match? @reference.call "^\\("))
+; Scoped paths inside macro arguments without a call group (`matches!(x, Env::A | Env::B)`,
+; `vec![Env::A]`): the leaf pair of a `::` chain is a value reference whose qualifier the
+; engine rebuilds from the token chain; mid-chain pairs, call groups and `$` metavariables
+; are dropped in `src/extract/engine.rs`. The chain head is a type use of its own.
+((token_tree [(identifier) (primitive_type) (self) (super) (crate)] @qualifier . "::" . [(identifier) (primitive_type)] @name @reference.value))
+((token_tree (identifier) @name @reference.type . "::" . (identifier)))
 (shorthand_field_initializer (identifier) @name @reference.value)
 ; Scoped paths in expression and pattern position carry two relations: the head names its
 ; type or module (`Type::assoc` uses the type), and the leaf is the precise target with the

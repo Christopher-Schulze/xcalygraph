@@ -1313,6 +1313,90 @@ fn collect(
             {
                 continue;
             }
+            // Macro token trees: a `::` pair is one reference to its leaf. Mid-chain pairs
+            // (the leaf is itself followed by `::`), call groups and macro calls report
+            // through their own captures; `$x` metavariables are no paths. The type use of
+            // the chain head drops mid-chain segments the same way.
+            if path.ends_with(".rs")
+                && kind == Some(RefKind::Value)
+                && matches!(primary_node.kind(), "identifier" | "primitive_type")
+                && primary_node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "token_tree")
+            {
+                // Primitive leaves are no macro identifiers; the fast path never emits them.
+                if primary_node.kind() == "primitive_type" {
+                    continue;
+                }
+                let followed = |offset: usize| {
+                    let mut next = name;
+                    for _ in 0..offset {
+                        next = next.next_sibling()?;
+                    }
+                    Some(next)
+                };
+                let followed_call_group = followed(1).is_some_and(|next| {
+                    next.kind() == "token_tree"
+                        && next
+                            .utf8_text(source)
+                            .is_ok_and(|text| text.starts_with('('))
+                });
+                let followed_macro = followed(1).is_some_and(|next| next.kind() == "!")
+                    && followed(2).is_some_and(|next| {
+                        next.kind() == "token_tree"
+                            && next
+                                .utf8_text(source)
+                                .is_ok_and(|text| text.starts_with('('))
+                    });
+                let mid_chain = followed(1).is_some_and(|next| next.kind() == "::");
+                let metavariable = get("qualifier")
+                    .and_then(|qualifier| qualifier.prev_sibling())
+                    .is_some_and(|before| before.kind() == "$");
+                // Tree-sitter `.` anchors ignore anonymous nodes: turbofish shapes
+                // (`f::<T>`, `None::<&str>`) false-match across `<`. The pair is real only
+                // when the leaf's previous sibling is the `::` whose own previous sibling
+                // is the qualifier (`A::B`; whitespace is no node, `A :: B` stays a path).
+                let broken_chain = name
+                    .prev_sibling()
+                    .filter(|separator| separator.kind() == "::")
+                    .and_then(|separator| separator.prev_sibling())
+                    .is_none_or(|before| {
+                        Some(before.id()) != get("qualifier").map(|qualifier| qualifier.id())
+                    });
+                if mid_chain
+                    || followed_call_group
+                    || followed_macro
+                    || metavariable
+                    || broken_chain
+                {
+                    continue;
+                }
+            }
+            if path.ends_with(".rs")
+                && kind == Some(RefKind::Type)
+                && primary_node.kind() == "identifier"
+                && primary_node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "token_tree")
+            {
+                // Chain heads only: mid-chain segments and `$` metavariables drop, and the
+                // head is real only when a strict `::`+identifier sibling chain follows
+                // (turbofish `f::<T>` and `<T as X>::MAX` false-match across `<`/`>`).
+                let mid_chain = name
+                    .prev_sibling()
+                    .is_some_and(|before| before.kind() == "::");
+                let metavariable = name
+                    .prev_sibling()
+                    .is_some_and(|before| before.kind() == "$");
+                let chain_head = name
+                    .next_sibling()
+                    .filter(|separator| separator.kind() == "::")
+                    .and_then(|separator| separator.next_sibling())
+                    .is_some_and(|leaf| leaf.kind() == "identifier");
+                if mid_chain || metavariable || !chain_head {
+                    continue;
+                }
+            }
             reference.kind = kind;
             reference.arity = match kind {
                 Some(RefKind::Call) if path.ends_with(".jl") => julia_arity(primary_node),
@@ -1374,10 +1458,32 @@ fn collect(
                         std::borrow::Cow::Borrowed(source_text)
                     }
                 };
+                // A scoped pair inside a macro token tree qualifies through its whole
+                // `::` chain, not through the single captured segment (`a::b` of `a::b::c`).
+                let macro_chain = (path.ends_with(".rs")
+                    && kind == Some(RefKind::Value)
+                    && primary_node.kind() == "identifier"
+                    && primary_node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "token_tree"))
+                .then(|| token_tree_path(name, source))
+                .flatten();
+                let self_module = path.ends_with(".rs")
+                    && kind == Some(RefKind::Value)
+                    && primary_node.kind() == "identifier"
+                    && primary_node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "token_tree")
+                    && macro_chain.is_none()
+                    && text(qualifier) == "self";
                 reference.qualifier = Some(
-                    linked
+                    macro_chain
+                        .or(linked)
                         .unwrap_or_else(|| {
                             let text = qualifier_text();
+                            if self_module {
+                                return "self::".to_owned();
+                            }
                             // The path `self::f` is no receiver, unlike `self.f()`.
                             if text == "self"
                                 && qualifier

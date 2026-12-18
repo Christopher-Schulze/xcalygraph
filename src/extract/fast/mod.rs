@@ -1843,6 +1843,20 @@ mod tests_rust {
         ),
         (
             "x.rs",
+            "pub fn macro_paths(x: &Env) -> bool {
+    let spaced_a = matches!(x, Env::A | Env::B);
+    let direct = vec![Env::A, Env::B];
+    let _ = m!(Env :: A);
+    let _ = m!(Env:: A);
+    let _ = m!(Env ::A);
+    let _ = m!(None::<&str>);
+    let _ = m!(pack::Finder::<u8>::new());
+    spaced_a && direct.is_empty()
+}
+",
+        ),
+        (
+            "x.rs",
             "struct F;\n\nimpl F {\n    // Section plain one.\n    // Section plain two.\n\n    #[inline(always)]\n    fn find_small(&self) {}\n}\n",
         ),
     ];
