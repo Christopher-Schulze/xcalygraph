@@ -1776,6 +1776,24 @@ mod tests_rust {
     const RS_FIXTURES_MORE: &[(&str, &str)] = &[
         (
             "x.rs",
+            "pub fn pick(flag: bool, items: &[i32]) -> i32 {
+    let chosen = if flag { 1 } else { 2 };
+    let total = match items.len() {
+        0 => 0,
+        n => n + chosen,
+    };
+    let mut pending = vec![chosen];
+    while let Some(item) = pending.pop() {
+        if item > total {
+            return item;
+        }
+    }
+    total
+}
+",
+        ),
+        (
+            "x.rs",
             "pub async fn fetch(url: &str) -> Result<String, std::io::Error> {\n    let client = reqwest::Client::new();\n    client.get(url).await?.text().await\n}\n\npub unsafe fn raw_ptr(p: *const u8) -> *mut u8 {\n    p as *mut u8\n}\n\npub extern \"C\" fn callback(code: i32) -> i32 {\n    code\n}\n\npub fn apply<F: FnMut(i32) -> i32>(mut f: F, v: i32) -> i32 {\n    let inc = |x: i32| x + 1;\n    f(inc(v))\n}\n",
         ),
         (

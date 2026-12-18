@@ -327,6 +327,13 @@ pub fn variant_pattern_binding(source: &[u8], binding: Node, variant: Node) -> O
 
 /// Recorded chain of the value a `let` or `for` gives its plain variable.
 pub fn value_binding(statement: Node, value: Node, source: &[u8]) -> Option<String> {
+    if statement.kind() != "for_expression"
+        && matches!(value.kind(), "if_expression" | "match_expression")
+    {
+        // A control-flow value joins its arms: no single chain names its type,
+        // but the value is not evidence of anything external either.
+        return Some(PATTERN_BINDING.to_owned());
+    }
     let chain = crate::extract::engine::rust_value_chain(value, source)?;
     if statement.kind() == "for_expression" {
         return Some(format!("{chain},{STEP_ITEM}"));

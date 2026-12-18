@@ -4830,6 +4830,14 @@ impl<'a> Parser<'a> {
                     first.contains(',') || !first.contains(['(', ':'])
                 });
             }
+            if value_chain.is_none()
+                && typed.is_none()
+                && matches!(self.tok_text(value_start), "if" | "match")
+            {
+                // A control-flow value joins its arms: no single chain names its type,
+                // but the value is not evidence of anything external either.
+                value_chain = Some(PATTERN_BINDING.to_owned());
+            }
             if let Atom::Path { segs, turbo, .. } = &atom
                 && !turbo
                 && segs.len() == 1

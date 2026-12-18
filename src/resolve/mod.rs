@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 176;
+pub const RESOLVE_VERSION: u32 = 177;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1748,6 +1748,15 @@ impl<'a> Index<'a> {
             if !types.is_empty() {
                 return Some((types, Confidence::Exact));
             }
+        }
+        // A Rust `use` of an external crate leaf shadows every wider fallback in that
+        // file: `use tree_sitter::Node` makes `Node` the external type, never a project
+        // type found by bare name.
+        if self.file_type(file) == Some(FileType::Rust)
+            && let Some(imports) = imports
+            && matches!(imports.names.get(name), Some(Target::External(_)))
+        {
+            return None;
         }
         if let Some(types) = self.types.get(&(module, name)) {
             let visible: Vec<_> = types
@@ -4614,6 +4623,22 @@ impl<'a> Index<'a> {
                     || binding.type_name.starts_with(facts::PATTERN_BINDING) =>
                 {
                     return Receiver::Unknown;
+                }
+                None if binding.type_name.starts_with(facts::CHAIN_QUALIFIER_PREFIX) => {
+                    // Only a chain whose resolution fails inside the project keeps the
+                    // unique-name fallback: `ChainFailure::Unknown` means a step the index
+                    // cannot see (closure parameter, pattern binding) blocked resolution.
+                    // A chain walking into an external type fails `External` and stays
+                    // external: its receiver is not a project type, whatever the names say.
+                    return if self.file_type(file) == Some(FileType::Rust)
+                        && matches!(
+                            self.rust_binding(file, imports, scope, binding),
+                            Err(chains::ChainFailure::Unknown)
+                        ) {
+                        Receiver::Unknown
+                    } else {
+                        Receiver::External
+                    };
                 }
                 None => return Receiver::External,
             }
