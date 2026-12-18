@@ -367,6 +367,97 @@ pub(crate) fn operator_assignment_candidates(
     found
 }
 
+/// C++ comparison expressions `receiver == rhs` / `receiver != rhs` for free comparison
+/// operators; the resolver matches the receiver type against the operator signature.
+#[cfg(feature = "lang-cpp")]
+pub(crate) fn operator_equality_candidates(
+    source: &[u8],
+) -> Vec<(usize, u32, String, &'static str)> {
+    let Ok(text) = std::str::from_utf8(source) else {
+        return Vec::new();
+    };
+    let tokens: Vec<Token> = Lexer::new_c(source).collect();
+    if tokens
+        .iter()
+        .any(|token| token.bad || token.kind == Tok::RawStr)
+    {
+        return Vec::new();
+    }
+    let pointer_names = pointer_declared_names(&tokens, text);
+    let prev_sig = |index: usize| {
+        let mut pos = index;
+        while pos > 0 {
+            pos -= 1;
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+        }
+        None
+    };
+    let next_sig = |index: usize| {
+        let mut pos = index + 1;
+        while pos < tokens.len() {
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    };
+    let mut found = Vec::new();
+    for index in 0..tokens.len() {
+        let token = &tokens[index];
+        if token.kind != Tok::Punct {
+            continue;
+        }
+        let text_here = token_text(text, token);
+        let (operator, next_eq) = match text_here {
+            "=" => ("operator==", true),
+            "!" => ("operator!=", true),
+            _ => continue,
+        };
+        let Some(eq) = next_sig(index) else {
+            continue;
+        };
+        if !next_eq
+            || tokens[eq].kind != Tok::Punct
+            || token_text(text, &tokens[eq]) != "="
+            || tokens[eq].start != token.end
+        {
+            continue;
+        }
+        let Some(left) = prev_sig(index) else {
+            continue;
+        };
+        if tokens[left].kind != Tok::Word
+            || tokens[left].line != token.line
+            || is_keywordish(token_text(text, &tokens[left]))
+            || token_text(text, &tokens[left]) == "operator"
+        {
+            continue;
+        }
+        let receiver = token_text(text, &tokens[left]);
+        if pointer_names.contains(&receiver) {
+            continue;
+        }
+        if let Some(before) = prev_sig(left) {
+            let before_text = token_text(text, &tokens[before]);
+            if tokens[before].kind == Tok::Punct
+                && matches!(before_text, "." | "-" | ">" | "]" | "&" | "*")
+            {
+                continue;
+            }
+        }
+        found.push((
+            tokens[left].start as usize,
+            tokens[left].line,
+            receiver.to_owned(),
+            operator,
+        ));
+    }
+    found
+}
+
 /// Extracts C facts without a syntax tree, or returns `None` (bail) for the engine path.
 /// `capture_sql` mirrors the dispatch: Src/Test/Gen code files also scan string literals
 /// for embedded SQL through the engine's tree-walking post-parse.

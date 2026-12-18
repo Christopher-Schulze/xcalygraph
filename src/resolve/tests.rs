@@ -660,6 +660,60 @@ fn cpp_constructor_calls_target_class_symbols() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_comparison_operator_calls_resolve_to_the_member() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-operator-compare")?;
+    root.write(
+        "box.hpp",
+        concat!(
+            "struct Box {\n",
+            "};\n",
+            "inline bool operator==(const Box& x, const Box& y) { return true; }\n",
+            "inline bool operator!=(const Box& x, const Box& y) { return false; }\n",
+        ),
+    )?;
+    root.write(
+        "main.cc",
+        concat!(
+            "#include \"box.hpp\"\n",
+            "bool same(const Box& a, const Box& b) { return a == b; }\n",
+            "bool diff(const Box& a, const Box& b) { return a != b; }\n",
+            "bool ints(int a, int b) { return a == b; }\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    let calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Calls)
+        .filter_map(|edge| {
+            let source = graph.symbols.get(edge.source as usize)?;
+            let target = graph.symbols.get(edge.target as usize)?;
+            Some((source.name.to_string(), target.name.to_string(), edge.line))
+        })
+        .collect();
+    assert!(
+        calls
+            .iter()
+            .any(|(source, target, line)| source == "same" && target == "operator==" && *line == 2),
+        "equality on Box must call operator==:\n{calls:?}\n{text}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(source, target, line)| source == "diff" && target == "operator!=" && *line == 3),
+        "inequality on Box must call operator!=:\n{calls:?}\n{text}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(source, target, _)| source == "ints" && target.starts_with("operator")),
+        "integer equality must not call Box operators:\n{calls:?}\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_assignment_operator_calls_resolve_to_the_member() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-operator-assign")?;
     root.write(

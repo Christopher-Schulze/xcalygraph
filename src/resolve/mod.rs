@@ -4723,6 +4723,29 @@ impl<'a> Index<'a> {
                 if !targets.is_empty() {
                     return Outcome::Targets(smallvec::SmallVec::from_vec(targets), confidence);
                 }
+                if self.file_type(file) == Some(FileType::Cpp)
+                    && matches!(name, "operator==" | "operator!=")
+                {
+                    let free: Ids = self
+                        .by_name
+                        .get(name)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&member| {
+                            let symbol = &self.symbols[member as usize];
+                            symbol.kind == SymKind::Fn
+                                && types.iter().any(|&type_symbol| {
+                                    symbol
+                                        .signature
+                                        .contains(self.symbols[type_symbol as usize].name.as_str())
+                                })
+                        })
+                        .collect();
+                    if let [only] = free.as_slice() {
+                        return exact(*only);
+                    }
+                }
                 let owner = types
                     .first()
                     .map(|&owner| self.symbols[owner as usize].name.as_str());
