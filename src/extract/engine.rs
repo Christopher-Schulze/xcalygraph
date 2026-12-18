@@ -4441,6 +4441,9 @@ fn rust_scoped_value_is_covered_elsewhere(node: Node) -> bool {
             }
             "use_declaration" | "scoped_use_list" | "use_wildcard" | "use_as_clause"
             | "use_list" => return true,
+            // `pub(in crate::extract)` restricts visibility to a module; the path is no
+            // value use, and the fast path never scans the visibility modifier.
+            "visibility_modifier" => return true,
             "macro_invocation" => return true,
             "call_expression" => {
                 return parent

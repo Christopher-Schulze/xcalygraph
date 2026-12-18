@@ -1698,6 +1698,10 @@ mod tests_rust {
     const RS_FIXTURES: &[(&str, &str)] = &[
         (
             "x.rs",
+            "pub mod one { pub fn alpha() -> u32 { 1 } }\n\nmod declared;\n\npub mod two {\n    pub fn beta() -> u32 {\n        2\n    }\n}\n\npub(in crate::extract) fn restricted() {}\n\nfn walk(limit: usize) -> (usize, u32) {\n    loop {\n        if limit > 1 {\n            break (limit, one::alpha());\n        }\n    }\n}\n\nfn pick(cond: bool) -> usize {\n    let joined = if cond { one::alpha() } else { two::beta() }.min(3);\n    let finder = packedpair::Finder::<u8>::new(2);\n    let matched = match joined {\n        1 => one::alpha(),\n        _ => two::beta(),\n    }.max(finder);\n    matched as usize\n}\n",
+        ),
+        (
+            "x.rs",
             "use std::collections::HashMap;\nuse std::io::{self, Read};\n\npub const LIMIT: usize = 10;\nstatic mut COUNTER: u32 = 0;\n\npub fn total(items: &[i32], factor: i32) -> i32 {\n    let mut sum = 0;\n    for item in items {\n        sum += item * factor;\n    }\n    let doubled: i32 = compute(sum);\n    if doubled > LIMIT as i32 {\n        return doubled;\n    }\n    helper::clamp(doubled)\n}\n\nfn compute(value: i32) -> i32 {\n    value * 2\n}\n",
         ),
         (

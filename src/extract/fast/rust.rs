@@ -2986,6 +2986,55 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Direct single-identifier elements of the parenthesized group at `open` (a `(` token):
+    /// `(limit, x.y())` records `limit` only, nested groups are not entered.
+    fn emit_break_group_idents(&mut self, open: usize) {
+        let mut depth = 0i32;
+        let mut index = open;
+        let mut element_start = open + 1;
+        while index < self.toks.len() {
+            if self.is_punct(index, b'(')
+                || self.is_punct(index, b'[')
+                || self.is_punct(index, b'{')
+            {
+                depth += 1;
+            } else if self.is_punct(index, b')')
+                || self.is_punct(index, b']')
+                || self.is_punct(index, b'}')
+            {
+                depth -= 1;
+                if depth == 0 {
+                    self.emit_break_group_element(element_start, index);
+                    break;
+                }
+            } else if depth == 1 && self.is_punct(index, b',') {
+                self.emit_break_group_element(element_start, index);
+                element_start = index + 1;
+            }
+            index += 1;
+        }
+    }
+
+    /// Emits the element spanning `start..end` when it is exactly one identifier token,
+    /// mirroring `(arguments (identifier) @reference.value)`: keywords and primitives are
+    /// not identifiers in the grammar.
+    fn emit_break_group_element(&mut self, start: usize, end: usize) {
+        if end != start + 1 {
+            return;
+        }
+        if self.toks[start].kind != Tok::Word {
+            return;
+        }
+        let text = self.tok_text(start);
+        if matches!(text, "self" | "Self" | "super" | "crate")
+            || is_hard_keyword(text)
+            || is_primitive(text)
+        {
+            return;
+        }
+        self.emit_value_plain(start);
+    }
+
     /// Value observation for a direct identifier argument.
     fn emit_value_plain(&mut self, tok: usize) {
         let text = self.tok_text(tok);
@@ -3338,8 +3387,18 @@ impl<'a> Parser<'a> {
                             self.bump()?;
                         }
                         if text == "break" && self.can_start_expr_at(self.peek()) {
+                            let value_start = self.peek();
                             let (_, _, rend) = self.parse_expr(0, false)?;
                             end = rend;
+                            // The grammar reads the value of `break (a, b)` as call-like
+                            // arguments, so the engine records every direct single-identifier
+                            // element of the outermost parenthesized group; mirror that here
+                            // without touching the parse itself.
+                            if let Some(open) = value_start
+                                && self.is_punct(open, b'(')
+                            {
+                                self.emit_break_group_idents(open);
+                            }
                         }
                         Some((Atom::Other, first, end))
                     }
@@ -3641,6 +3700,12 @@ impl<'a> Parser<'a> {
                     let second = self.next_code(colon + 1)?;
                     if !self.is_punct(second, b':') {
                         break;
+                    }
+                    // A turbofish ends the scoped segment in the grammar, so the chain
+                    // before the continuing `::` is a value reference of its own
+                    // (`packedpair::Finder::<u8>::new` records `Finder` with `packedpair`).
+                    if segs.len() >= 2 {
+                        self.emit_value_scoped(&segs);
                     }
                     self.bump()?;
                     self.bump()?;

@@ -134,7 +134,9 @@ impl<'a> Index<'a> {
         let module = self.module_of(file);
         let key = self.modules.modules[module as usize].key.clone();
         for (symbol_index, symbol) in facts.symbols.iter().enumerate() {
-            if symbol.kind() == SymKind::Mod && symbol.end_line == symbol.line {
+            // Only `mod name;` declarations link file modules; an inline `mod name { .. }`
+            // keeps its members in this file even when written on one line.
+            if symbol.kind() == SymKind::Mod && symbol.flags & facts::FLAG_DECLARATION != 0 {
                 if let Some(reference) = self
                     .rust_path_refs
                     .get(&(file, symbol_index as u32))
@@ -412,10 +414,15 @@ impl<'a> Index<'a> {
                 if let Some(child) = self.rust_child(key, name) {
                     return Some(Target::Module(child));
                 }
+                // `mod name;` declarations lose to the child file module above and never
+                // carry members themselves; inline modules are members of their parent.
                 let found: Ids = self
                     .module_symbol(*module, name, None)
                     .into_iter()
-                    .filter(|&symbol| self.symbols[symbol as usize].kind != SymKind::Mod)
+                    .filter(|&symbol| {
+                        let member = &self.symbols[symbol as usize];
+                        member.kind != SymKind::Mod || member.flags & facts::FLAG_DECLARATION == 0
+                    })
                     .collect();
                 if found.is_empty() {
                     return self.rust_reexport(*module, name);

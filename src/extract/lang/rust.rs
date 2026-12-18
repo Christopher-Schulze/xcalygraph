@@ -2,9 +2,10 @@
 
 use super::Pack;
 use crate::domain::facts::{
-    CHAIN_QUALIFIER_PREFIX, FLAG_ENTRY, FLAG_RUST_CFG_NOT_UNIX, FLAG_RUST_CFG_UNIX, FLAG_TEST,
-    Import, PATTERN_BINDING, QUALIFIER_TEXT_BUDGET, STEP_CLOSURE_PARAMETER, STEP_INDEX, STEP_INNER,
-    STEP_ITEM, STEP_TUPLE_PART, SymKind, VALUE_CHAIN_STEPS, normalize_space,
+    CHAIN_QUALIFIER_PREFIX, FLAG_DECLARATION, FLAG_ENTRY, FLAG_RUST_CFG_NOT_UNIX,
+    FLAG_RUST_CFG_UNIX, FLAG_TEST, Import, PATTERN_BINDING, QUALIFIER_TEXT_BUDGET,
+    STEP_CLOSURE_PARAMETER, STEP_INDEX, STEP_INNER, STEP_ITEM, STEP_TUPLE_PART, SymKind,
+    VALUE_CHAIN_STEPS, normalize_space,
 };
 use crate::domain::filetype::FileType;
 use crate::domain::name::Name;
@@ -116,6 +117,14 @@ fn exported(definition: &Definition) -> bool {
 
 fn flags(definition: &Definition, context: &FileContext) -> u8 {
     let mut flags = 0;
+    // A `mod name;` declaration ends at the semicolon; the inline form `mod name { .. }` ends
+    // at the closing brace. Resolution treats only the declaration as a file-module link.
+    if definition.kind == SymKind::Mod
+        && definition.node_kind == "mod_item"
+        && definition.text.trim_end().ends_with(';')
+    {
+        flags |= FLAG_DECLARATION;
+    }
     let attributes = definition.decorations;
     let test_entry = attributes.contains("#[test]")
         || attributes.contains("::test]")
@@ -329,11 +338,50 @@ pub fn variant_pattern_binding(source: &[u8], binding: Node, variant: Node) -> O
     Some(coded)
 }
 
+/// The value expression is a control-flow join or a chain on one: `if c {..} else {..}`,
+/// `match .. {..}` and their chained forms `if c {..} else {..}.filter(..)` all start with
+/// the control-flow head, mirroring the fast path's first-token rule.
+fn control_flow_value(value: Node) -> bool {
+    if matches!(value.kind(), "if_expression" | "match_expression") {
+        return true;
+    }
+    let mut node = value;
+    loop {
+        match node.kind() {
+            "if_expression" | "match_expression" => return true,
+            "call_expression" => {
+                let Some(function) = node.child_by_field_name("function") else {
+                    return false;
+                };
+                if function.kind() != "field_expression" {
+                    return false;
+                }
+                let Some(recv) = function.child_by_field_name("value") else {
+                    return false;
+                };
+                node = recv;
+            }
+            "field_expression" => {
+                let Some(recv) = node.child_by_field_name("value") else {
+                    return false;
+                };
+                node = recv;
+            }
+            "try_expression" | "await_expression" => {
+                let mut walker = node.walk();
+                let Some(child) = node.named_children(&mut walker).next() else {
+                    return false;
+                };
+                node = child;
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// Recorded chain of the value a `let` or `for` gives its plain variable.
 pub fn value_binding(statement: Node, value: Node, source: &[u8]) -> Option<String> {
-    if statement.kind() != "for_expression"
-        && matches!(value.kind(), "if_expression" | "match_expression")
-    {
+    if statement.kind() != "for_expression" && control_flow_value(value) {
         // A control-flow value joins its arms: no single chain names its type,
         // but the value is not evidence of anything external either.
         return Some(PATTERN_BINDING.to_owned());
