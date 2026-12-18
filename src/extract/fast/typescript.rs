@@ -110,6 +110,8 @@ pub fn extract(
         defs: Vec::new(),
         refs: Vec::new(),
         bindings: Vec::new(),
+        arrow_params: Vec::new(),
+        callback_candidates: Vec::new(),
         fields: Vec::new(),
         imports: Vec::new(),
         envs: Vec::new(),
@@ -585,6 +587,12 @@ struct Skim<'a> {
     defs: Vec<RawDef>,
     refs: Vec<RawRef>,
     bindings: Vec<RawBind>,
+    /// Direct parameters of each parsed arrow or function expression (finish_call rewrites
+    /// the simple untyped ones through the callback rule).
+    arrow_params: Vec<ArrowParams>,
+    /// Untyped parameter candidates of the callback rule, kept apart from `bindings` so the
+    /// unknown-write disambiguation never sees them; assemble moves the rewritten ones over.
+    callback_candidates: Vec<RawBind>,
     fields: Vec<RawField>,
     imports: Vec<Import>,
     envs: Vec<RawEnv>,
@@ -948,6 +956,8 @@ struct MethodTail {
 /// Rollback point for speculative parses (arrows, assignment targets).
 struct Snapshot {
     pos: usize,
+    arrow_params: usize,
+    callback_candidates: usize,
     last_end: usize,
     last_end_line: u32,
     defs: usize,
@@ -993,12 +1003,26 @@ enum TypeForm {
     Complex,
 }
 
+/// Direct parameters of one arrow or function expression: whether a destructured, rest
+/// or `this` parameter forbids the callback rule, and each parameter's position with
+/// whether it is a simple untyped identifier.
+#[derive(Clone)]
+struct ArrowParams {
+    start: usize,
+    complex: bool,
+    slots: Vec<(usize, bool)>,
+}
+
 struct ParamInfo {
     /// Plain, required identifier parameter.
     name: Option<Token>,
     type_info: Option<TypeInfo>,
     has_accessibility: bool,
     start: usize,
+    /// Simple identifier parameter without a type: candidate of the finish_call callback rule.
+    simple_untyped: bool,
+    /// Destructured, rest or `this` parameter: it shifts no simple index and skips the rule.
+    complex: bool,
 }
 
 /// Where a variable declaration stands.
@@ -2716,8 +2740,20 @@ impl<'a> Skim<'a> {
             self.parse_type_params()?;
         }
         self.expect_punct(b'(')?;
-        self.parse_params()?;
+        let params = self.parse_params()?;
         self.expect_punct(b')')?;
+        if !declaration {
+            let complex = params.iter().any(|param| param.complex);
+            let slots = params
+                .iter()
+                .map(|param| (param.start, param.simple_untyped))
+                .collect();
+            self.arrow_params.push(ArrowParams {
+                start,
+                complex,
+                slots,
+            });
+        }
         let return_type = if self.eat_punct(b':') {
             self.parse_return_type()?
         } else {
@@ -2835,16 +2871,17 @@ impl<'a> Skim<'a> {
         }
         self.record_pattern_locals(&pattern, !rest, None, None);
         let name = pattern.name.filter(|_| !rest);
-        if let Some(name) = name
-            && type_info.is_some()
-        {
-            self.bindings.push(RawBind {
+        if let Some(name) = name {
+            // Untyped parameters are candidates for the callback rule of `finish_call`:
+            // the encoded callee type is written there, every other one is dropped.
+            let untyped = type_info.is_none();
+            let binding = RawBind {
                 name: self.text(&name).to_owned(),
                 type_name: None,
                 type_info: type_info.clone(),
                 call: false,
                 try_result: false,
-                declared: true,
+                declared: type_info.is_some(),
                 reassignment: false,
                 position: start,
                 line: self.line_at(start),
@@ -2854,18 +2891,29 @@ impl<'a> Skim<'a> {
                 owner: self.owner_key(),
                 conditional: self.cond_depth > 0,
                 in_loop: self.loop_depth > 0,
-            });
+            };
+            if untyped {
+                self.callback_candidates.push(binding);
+            } else {
+                self.bindings.push(binding);
+            }
         }
+        let simple_untyped = name.is_some() && type_info.is_none();
+        let complex = this || rest || pattern.name.is_none();
         Ok(ParamInfo {
             name: name.filter(|_| !optional),
             type_info,
             has_accessibility,
             start,
+            simple_untyped,
+            complex,
         })
     }
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             pos: self.pos,
+            arrow_params: self.arrow_params.len(),
+            callback_candidates: self.callback_candidates.len(),
             last_end: self.last_end,
             last_end_line: self.last_end_line,
             defs: self.defs.len(),
@@ -2910,6 +2958,8 @@ impl<'a> Skim<'a> {
         self.defs.truncate(snap.defs);
         self.refs.truncate(snap.refs);
         self.bindings.truncate(snap.bindings);
+        self.arrow_params.truncate(snap.arrow_params);
+        self.callback_candidates.truncate(snap.callback_candidates);
         self.fields.truncate(snap.fields);
         self.imports.truncate(snap.imports);
         self.envs.truncate(snap.envs);
@@ -4061,16 +4111,50 @@ impl<'a> Skim<'a> {
         self.push_frame(FrameKind::Arrow, start);
         if let Some(name) = parameter {
             self.record_name_local(name);
+            let byte = name.start as usize;
+            // Same candidate as `parse_param` pushes for parenthesized parameters.
+            self.callback_candidates.push(RawBind {
+                name: self.text(&name).to_owned(),
+                type_name: None,
+                type_info: None,
+                call: false,
+                try_result: false,
+                declared: false,
+                reassignment: false,
+                position: byte,
+                line: self.line_at(byte),
+                vis: Some(Vis::Ancestor(self.last_end, self.current_frame())),
+                vis_local: false,
+                vis_function_scoped: false,
+                owner: self.owner_key(),
+                conditional: self.cond_depth > 0,
+                in_loop: self.loop_depth > 0,
+            });
+            self.arrow_params.push(ArrowParams {
+                start,
+                complex: false,
+                slots: vec![(byte, true)],
+            });
         } else {
             if self.at_punct(b'<') {
                 self.parse_type_params()?;
             }
             self.expect_punct(b'(')?;
-            self.parse_params()?;
+            let params = self.parse_params()?;
             self.expect_punct(b')')?;
             if self.eat_punct(b':') {
                 self.parse_return_type()?;
             }
+            let complex = params.iter().any(|param| param.complex);
+            let slots = params
+                .iter()
+                .map(|param| (param.start, param.simple_untyped))
+                .collect();
+            self.arrow_params.push(ArrowParams {
+                start,
+                complex,
+                slots,
+            });
         }
         if !self.eat_arrow_op() {
             return Err(());
@@ -4554,6 +4638,54 @@ impl<'a> Skim<'a> {
         Ok(Shape::Target)
     }
 
+    /// Access chain of a call shape for the callback rule: the tagged steps of
+    /// `obj.method` or the bare name of `streamSSE`; exotic heads carry no type link.
+    fn callee_chain(&self, function: &Shape, start: usize, end: usize) -> Option<String> {
+        if let Shape::Ident { name, .. } = function {
+            return Some(format!("{}{}", facts::CHAIN_QUALIFIER_PREFIX, name));
+        }
+        if !matches!(function, Shape::Member { .. }) {
+            return None;
+        }
+        self.tagged_chain(start, end).ok().flatten()
+    }
+
+    /// An untyped parameter of an arrow or function expression passed as argument `n`
+    /// learns its type from the callee's declared callback signature: the binding links
+    /// the callee chain with the argument and parameter indexes (`docs/tasks` 263).
+    fn type_callback_params(&mut self, chain: &str, arguments: &[ArgInfo]) {
+        for (argpos, argument) in arguments.iter().enumerate() {
+            let (Shape::Arrow { start, .. } | Shape::Function { start, .. }) = &argument.shape
+            else {
+                continue;
+            };
+            let Some(arrow) = self
+                .arrow_params
+                .iter()
+                .find(|arrow| arrow.start == *start)
+                .cloned()
+            else {
+                continue;
+            };
+            if arrow.complex {
+                // A destructured or rest parameter shifts the simple indexes.
+                continue;
+            }
+            for (index, (position, simple_untyped)) in arrow.slots.iter().enumerate() {
+                if !simple_untyped {
+                    continue;
+                }
+                if let Some(binding) = self
+                    .callback_candidates
+                    .iter_mut()
+                    .find(|binding| binding.position == *position)
+                {
+                    binding.type_name = Some(format!("{chain},#arg{argpos}x{index}"));
+                }
+            }
+        }
+    }
+
     fn finish_call(
         &mut self,
         function: Shape,
@@ -4562,6 +4694,9 @@ impl<'a> Skim<'a> {
     ) -> SkimResult<Shape> {
         let open = self.cursor().ok_or(())?;
         let arguments = self.parse_call_args()?;
+        if let Some(chain) = self.callee_chain(&function, start, function_end) {
+            self.type_callback_params(&chain, &arguments);
+        }
         let argc = u8::try_from(arguments.len()).unwrap_or(254);
         // A comment is a child of the argument list, which the `require` rules count.
         if matches!(&function, Shape::Ident { name, .. } if name == "require")
@@ -6425,6 +6560,13 @@ impl<'a> Skim<'a> {
     }
 
     fn assemble(mut self, hooks: &Hooks) -> Option<Parsed> {
+        // Rewritten callback candidates join the bindings; the rest never had a type.
+        let rewritten = std::mem::take(&mut self.callback_candidates);
+        self.bindings.extend(
+            rewritten
+                .into_iter()
+                .filter(|binding| binding.type_name.is_some()),
+        );
         // Resolve deferred typed binding names now that the file is whole.
         let pending: Vec<(usize, TypeInfo)> = self
             .bindings

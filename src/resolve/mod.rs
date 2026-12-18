@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 178;
+pub const RESOLVE_VERSION: u32 = 179;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4650,6 +4650,10 @@ impl<'a> Index<'a> {
                             Err(chains::ChainFailure::Unknown)
                         ) {
                         Receiver::Unknown
+                    } else if binding.type_name.contains(",#arg") {
+                        // An untyped callback parameter whose callee or signature does not
+                        // resolve: its type is honestly unknown, never external (TASK 263).
+                        Receiver::Unknown
                     } else {
                         Receiver::External
                     };
@@ -4833,6 +4837,66 @@ impl<'a> Index<'a> {
         Receiver::Known(types, confidence)
     }
 
+    /// Type of an untyped callback parameter from the callee's declared signature:
+    /// extraction links the parameter to the call as `{chain},#arg{N}x{P}` (TASK 263).
+    /// The Nth parameter of the callee is selected in byte order, skipping the names
+    /// inside function-type annotations, and the Pth inner type resolves in its file.
+    fn typescript_callback_parameter(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+    ) -> Option<(Ids, Confidence)> {
+        let payload = binding
+            .type_name
+            .strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)?;
+        let mut steps: Vec<&str> = payload.split(',').collect();
+        let marker = steps.pop()?;
+        let positions = marker.strip_prefix("#arg")?;
+        let (arg, param) = positions.split_once('x')?;
+        let (arg, param) = (arg.parse::<usize>().ok()?, param.parse::<usize>().ok()?);
+        if steps.is_empty() {
+            return None;
+        }
+        let reference = receiver_call(&steps.join("."), scope, binding.line, binding.value_byte);
+        let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &reference) else {
+            return None;
+        };
+        let &(callee, _) = callees.first()?;
+        let callee_file = self.symbols[callee as usize].file;
+        let facts = self.facts(callee_file)?;
+        let local = callee - self.base[callee_file as usize];
+        let mut params: Vec<&Binding> = facts
+            .bindings
+            .iter()
+            .filter(|candidate| {
+                candidate.scope == Some(local)
+                    && !candidate.name.is_empty()
+                    && candidate.value_byte != facts::NO_BYTE
+            })
+            .collect();
+        params.sort_by_key(|candidate| candidate.value_byte);
+        // A name inside a function-type annotation starts before the end of that
+        // annotation (the owner's visibility start): skip it in the parameter count.
+        let mut outer: Vec<&&Binding> = Vec::new();
+        let mut covered = 0u32;
+        for candidate in &params {
+            if candidate.value_byte < covered {
+                continue;
+            }
+            if let Some(visibility) = &candidate.visibility {
+                covered = visibility.start;
+            }
+            outer.push(candidate);
+        }
+        let selected = outer.get(arg)?;
+        let inner = typescript_function_parameter(&selected.type_name, param)?;
+        let callee_imports = self.imports(callee_file);
+        self.resolve_type(callee_file, Some(&callee_imports), Some(local), &inner)
+            .map(|(types, _)| (types, Confidence::Inferred))
+    }
+
     fn binding_type(
         &self,
         file: u32,
@@ -4903,6 +4967,20 @@ impl<'a> Index<'a> {
             return Some((types, Confidence::Inferred));
         }
         if binding.type_name.starts_with(facts::CHAIN_QUALIFIER_PREFIX) {
+            if matches!(
+                self.file_type(file),
+                Some(
+                    FileType::JavaScript
+                        | FileType::TypeScript
+                        | FileType::Vue
+                        | FileType::Svelte
+                        | FileType::Astro
+                )
+            ) && let Some(types) =
+                self.typescript_callback_parameter(file, imports, scope, binding)
+            {
+                return Some(types);
+            }
             return self
                 .rust_project_types(self.rust_binding(file, imports, scope, binding))
                 .ok()
@@ -5820,6 +5898,91 @@ fn lock(refs: &Mutex<Vec<Ref>>) -> std::sync::MutexGuard<'_, Vec<Ref>> {
 }
 
 /// A call reference built while typing a receiver.
+/// Top-level pieces of a type-level list, bracket- and arrow-aware: `a: A, b: (x: X) => Y`
+/// splits after the first comma only.
+fn split_type_parts(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'=' if bytes.get(index + 1) == Some(&b'>') => index += 2,
+            b'(' | b'[' | b'{' | b'<' => {
+                depth += 1;
+                index += 1;
+            }
+            b')' | b']' | b'}' | b'>' => {
+                depth -= 1;
+                index += 1;
+            }
+            b',' if depth == 0 => {
+                parts.push(text[start..index].trim());
+                start = index + 1;
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
+/// Type text of parameter `index` in a TypeScript function type `(a: A, b: B) => R`;
+/// nested function types keep their brackets. `None` when the text is no function type,
+/// the position is missing or the parameter carries no annotation.
+fn typescript_function_parameter(text: &str, index: usize) -> Option<String> {
+    let inner = text.trim().strip_prefix('(')?;
+    let mut depth = 0i32;
+    let mut end = None;
+    let bytes = inner.as_bytes();
+    let mut position = 0usize;
+    while position < bytes.len() {
+        match bytes[position] {
+            b'=' if bytes.get(position + 1) == Some(&b'>') => position += 2,
+            b'(' | b'[' | b'{' | b'<' => {
+                depth += 1;
+                position += 1;
+            }
+            b')' if depth == 0 => {
+                end = Some(position);
+                break;
+            }
+            b')' | b']' | b'}' | b'>' => {
+                depth -= 1;
+                position += 1;
+            }
+            _ => position += 1,
+        }
+    }
+    let list = &inner[..end?];
+    let part = split_type_parts(list).into_iter().nth(index)?;
+    // `name: Type` or `name?: Type` at the top level; bare rest elements carry no type here.
+    let mut depth = 0i32;
+    let bytes = part.as_bytes();
+    let mut position = 0usize;
+    while position < bytes.len() {
+        match bytes[position] {
+            b'=' if bytes.get(position + 1) == Some(&b'>') => position += 2,
+            b'(' | b'[' | b'{' | b'<' => {
+                depth += 1;
+                position += 1;
+            }
+            b')' | b']' | b'}' | b'>' => {
+                depth -= 1;
+                position += 1;
+            }
+            b':' if depth == 0 => {
+                let typed = part[position + 1..].trim();
+                return (!typed.is_empty()).then(|| typed.to_owned());
+            }
+            _ => position += 1,
+        }
+    }
+    None
+}
+
 fn receiver_call(callee: &str, scope: Option<u32>, line: u32, byte: u32) -> Ref {
     let (qualifier, name) = split_qualified(callee).map_or((None, callee), |(q, n)| (Some(q), n));
     Ref {

@@ -1068,6 +1068,8 @@ fn collect(
     let mut python_list_globals: Vec<(usize, String)> = Vec::new();
     #[cfg(feature = "lang-python")]
     let mut python_post_parse_nodes = Vec::new();
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let mut cb_pairs: Vec<(Node, Node)> = Vec::new();
     let mut cursor = QueryCursor::new();
     cursor.set_match_limit(4096);
     let mut matches = cursor.matches(query, root, source);
@@ -1162,6 +1164,18 @@ fn collect(
                 }
             }
             continue;
+        }
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        {
+            let cb_capture = |wanted: &str| {
+                captures
+                    .iter()
+                    .find(|capture| names[capture.index as usize] == wanted)
+                    .map(|capture| capture.node)
+            };
+            if let (Some(callee), Some(function)) = (cb_capture("cb.callee"), cb_capture("cb.fn")) {
+                cb_pairs.push((callee, function));
+            }
         }
         let Some((primary, primary_node)) = captures.iter().find_map(|capture| {
             let name = names[capture.index as usize];
@@ -1846,6 +1860,10 @@ fn collect(
         }
     }
     drop(matches);
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    if !cb_pairs.is_empty() {
+        typescript_callback_bindings(path, source, &cb_pairs, &mut bindings);
+    }
     // List-value scoping only decides list values: without one, or for a binding that names none of
     // them, the scope walk changes nothing.
     let python_list_context = path.ends_with(".py") && !python_list_values.is_empty();
@@ -3922,6 +3940,107 @@ fn source_reference_identity(
     (name, None)
 }
 
+/// Untyped parameters of callbacks passed as call arguments learn their type from the
+/// callee's declared callback signature (TASK 263): the synthesized binding links the
+/// callee chain with the argument and parameter indexes, mirroring the fast TypeScript
+/// extraction. The capture pairs only exist in the TypeScript and JavaScript queries.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+fn typescript_callback_bindings(
+    path: &str,
+    source: &[u8],
+    pairs: &[(Node, Node)],
+    bindings: &mut FastMap<usize, RawBinding>,
+) {
+    let text = |node: Node| node.utf8_text(source).unwrap_or_default();
+    for &(callee, function) in pairs {
+        let chain = match callee.kind() {
+            "identifier" => Some(format!("{}{}", facts::CHAIN_QUALIFIER_PREFIX, text(callee))),
+            _ => tagged_chain(path, callee, source),
+        };
+        let Some(chain) = chain else { continue };
+        let Some(arguments) = function.parent().filter(|node| node.kind() == "arguments") else {
+            continue;
+        };
+        let mut walker = arguments.walk();
+        let arguments_children: Vec<Node> = arguments.named_children(&mut walker).collect();
+        let Some(argpos) = arguments_children
+            .iter()
+            .position(|node| node.id() == function.id())
+        else {
+            continue;
+        };
+        // (outer node for visibility, identifier node for name and position, simple untyped)
+        let mut slots: Vec<(Node, Node, bool)> = Vec::new();
+        let mut complex = false;
+        if let Some(formal) = function.child_by_field_name("parameters") {
+            let mut walker = formal.walk();
+            for param in formal.named_children(&mut walker) {
+                match param.kind() {
+                    "required_parameter" | "optional_parameter" => {
+                        let mut inner = param.walk();
+                        let children: Vec<Node> = param.named_children(&mut inner).collect();
+                        match children.first() {
+                            Some(first) if first.kind() == "identifier" => {
+                                let typed = children
+                                    .iter()
+                                    .any(|child| child.kind() == "type_annotation");
+                                slots.push((param, *first, !typed));
+                            }
+                            _ => complex = true,
+                        }
+                    }
+                    "identifier" => slots.push((param, param, true)),
+                    "assignment_pattern" => {
+                        match param
+                            .child_by_field_name("left")
+                            .filter(|node| node.kind() == "identifier")
+                        {
+                            Some(left) => slots.push((param, left, true)),
+                            None => complex = true,
+                        }
+                    }
+                    _ => complex = true,
+                }
+            }
+        } else {
+            // A single-parameter arrow without parentheses: its first named child is the
+            // parameter (function expressions always carry formal parameters).
+            let mut walker = function.walk();
+            if let Some(param) = function
+                .named_children(&mut walker)
+                .next()
+                .filter(|node| node.kind() == "identifier")
+            {
+                slots.push((param, param, true));
+            }
+        }
+        if complex {
+            // A destructured or rest parameter shifts the simple indexes.
+            continue;
+        }
+        for (index, (outer, ident, simple_untyped)) in slots.iter().enumerate() {
+            if !simple_untyped {
+                continue;
+            }
+            let encoded = format!("{chain},#arg{argpos}x{index}");
+            bindings.insert(
+                ident.id(),
+                RawBinding {
+                    name: Some(Name::new(text(*ident))),
+                    type_name: Some(encoded.into()),
+                    declared: false,
+                    call: false,
+                    try_result: false,
+                    position: ident.start_byte(),
+                    line: row(*ident),
+                    visibility: super::bindings::visibility(path, *outer),
+                    reassignment: false,
+                },
+            );
+        }
+    }
+}
+
 fn row(node: Node) -> u32 {
     node.start_position().row as u32 + 1
 }
@@ -4121,6 +4240,31 @@ pub fn unquote(text: &str) -> &str {
 
 /// Bare type name of a type expression: pointers, references, slices, generics and
 /// lifetimes removed; qualified names keep their qualifier (`pkg.T`, `a::T`).
+/// Whether `=>` appears outside every bracket: a TypeScript function type like
+/// `(stream: SSEApi) => Promise<void>`, never a tuple or a parenthesized inner type.
+fn has_top_level_arrow(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'=' if bytes.get(index + 1) == Some(&b'>') => {
+                if depth == 0 {
+                    return true;
+                }
+                // The arrow's `>` is no bracket close; skip the token as a whole.
+                index += 2;
+                continue;
+            }
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => depth -= 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
 pub fn type_name(text: &str) -> String {
     // Most types are plain names: nothing below can change them.
     if !text.is_empty()
@@ -4132,6 +4276,11 @@ pub fn type_name(text: &str) -> String {
     }
     let mut text = facts::normalize_space(text);
     if text.starts_with('(') {
+        // A parenthesized type with a top-level `=>` is a TypeScript function type, not a
+        // tuple: keep it whole so callback parameter types stay readable (`docs/` 263).
+        if has_top_level_arrow(&text) {
+            return text.to_string();
+        }
         text = text
             .trim_start_matches('(')
             .split(',')

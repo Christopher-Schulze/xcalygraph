@@ -102,12 +102,13 @@ fn bytes(start: usize, end: usize) -> Option<Range<u32>> {
 }
 
 pub(super) fn javascript(path: &str) -> bool {
+    let extension = path.rsplit('.').next().unwrap_or_default();
     [
-        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro",
-        ".html", ".htm",
+        "ts", "tsx", "mts", "cts", "ets", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro",
+        "html", "htm",
     ]
     .iter()
-    .any(|suffix| path.ends_with(suffix))
+    .any(|candidate| extension.eq_ignore_ascii_case(candidate))
 }
 
 /// Element type of a declared ECMAScript array or standard iterable annotation. Nested containers
