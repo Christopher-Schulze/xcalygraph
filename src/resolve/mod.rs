@@ -4576,6 +4576,14 @@ impl<'a> Index<'a> {
                         members.retain(|member| {
                             !self.symbols[*member as usize].signature.contains("delete")
                         });
+                        if members
+                            .iter()
+                            .any(|&member| self.symbols[member as usize].kind == SymKind::Fn)
+                        {
+                            members.retain(|member| {
+                                self.symbols[*member as usize].kind == SymKind::Fn
+                            });
+                        }
                     }
                     if self.file_type(file) == Some(FileType::Cpp)
                         && name == "operator="

@@ -727,10 +727,20 @@ fn cpp_assignment_operator_calls_resolve_to_the_member() -> io::Result<()> {
         "deleted operator must not become a call:\n{calls:?}\n{text}"
     );
     assert!(
-        !calls.iter().any(|(source, target, _)| {
-            matches!(source.as_str(), "assign_overloaded" | "assign_moved") && target == "operator="
-        }),
-        "ambiguous operator= overloads must not guess:\n{calls:?}\n{text}"
+        calls
+            .iter()
+            .any(|(source, target, line)| source == "assign_overloaded"
+                && target == "operator="
+                && *line == 8),
+        "copy overload must resolve:\n{calls:?}\n{text}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(source, target, line)| source == "assign_moved"
+                && target == "operator="
+                && *line == 9),
+        "move overload must resolve:\n{calls:?}\n{text}"
     );
     Ok(())
 }
