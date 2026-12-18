@@ -53,7 +53,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 219;
+const EXTRACTION_VERSION: u32 = 220;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -477,6 +477,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         mut identities,
         incomplete,
     } = parsed;
+    #[cfg(feature = "lang-cpp")]
+    if record.file_type == Some(FileType::Cpp) {
+        lang::c::cpp_operator_references(content, &mut facts);
+    }
     #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
     if matches!(
         record.file_type,

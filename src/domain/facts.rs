@@ -230,6 +230,9 @@ pub struct Ref {
 
 /// Arity of references that are no calls or whose arguments were not counted.
 pub const NO_ARITY: u8 = u8::MAX;
+/// Internal C++ operator= value-category markers (not argument counts).
+pub const CXX_OPERATOR_LVALUE: u8 = 253;
+pub const CXX_OPERATOR_RVALUE: u8 = 254;
 
 /// Qualifier of a path literal below a computed base (`root / "src/main.rs"`): the same-named
 /// repository file is an inference, a missing one proves nothing.

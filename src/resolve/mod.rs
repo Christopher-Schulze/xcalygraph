@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 185;
+pub const RESOLVE_VERSION: u32 = 186;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4571,7 +4571,40 @@ impl<'a> Index<'a> {
             if let Receiver::Known(types, confidence) = receiver {
                 let mut targets = Vec::new();
                 for &type_symbol in &types {
-                    let members = self.members(type_symbol, name);
+                    let mut members = self.members(type_symbol, name);
+                    if self.file_type(file) == Some(FileType::Cpp) && name.starts_with("operator") {
+                        members.retain(|member| {
+                            !self.symbols[*member as usize].signature.contains("delete")
+                        });
+                    }
+                    if self.file_type(file) == Some(FileType::Cpp)
+                        && name == "operator="
+                        && matches!(
+                            reference.arity,
+                            facts::CXX_OPERATOR_LVALUE | facts::CXX_OPERATOR_RVALUE
+                        )
+                    {
+                        let rvalue = reference.arity == facts::CXX_OPERATOR_RVALUE;
+                        let has_move = members
+                            .iter()
+                            .any(|&member| self.symbols[member as usize].signature.contains("&&"));
+                        if has_move {
+                            members.retain(|member| {
+                                self.symbols[*member as usize].signature.contains("&&") == rvalue
+                            });
+                        }
+                    }
+                    if self.file_type(file) == Some(FileType::Cpp) && name.starts_with("operator") {
+                        let mut definitions: Vec<u32> = members
+                            .iter()
+                            .map(|&member| self.definition_of(member).unwrap_or(member))
+                            .collect();
+                        definitions.sort_unstable();
+                        definitions.dedup();
+                        if definitions.len() > 1 {
+                            continue;
+                        }
+                    }
                     let members = if matches!(
                         self.file_type(file),
                         Some(FileType::JavaScript | FileType::TypeScript)
@@ -4583,7 +4616,17 @@ impl<'a> Index<'a> {
                     } else {
                         members
                     };
-                    let (direct, overload) = self.overloads(&members, reference.arity);
+                    let arity = if self.file_type(file) == Some(FileType::Cpp)
+                        && name == "operator="
+                        && matches!(
+                            reference.arity,
+                            facts::CXX_OPERATOR_LVALUE | facts::CXX_OPERATOR_RVALUE
+                        ) {
+                        facts::NO_ARITY
+                    } else {
+                        reference.arity
+                    };
+                    let (direct, overload) = self.overloads(&members, arity);
                     let python_contract_stub = self.file_type(file) == Some(FileType::Python)
                         && !direct.is_empty()
                         && direct.iter().all(|&member| {

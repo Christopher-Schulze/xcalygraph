@@ -103,6 +103,163 @@ struct RawRef {
     arity: u8,
 }
 
+/// Left identifier token of a single `name = rhs` assignment, rejecting compound/equality
+/// operators and pointer-like right-hand sides.
+#[cfg(feature = "lang-cpp")]
+fn simple_assignment_lhs(tokens: &[Token], text: &str, index: usize) -> Option<(usize, bool)> {
+    let token = tokens.get(index)?;
+    if token.kind != Tok::Punct || token_text(text, token) != "=" {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let start = token.start as usize;
+    let end = token.end as usize;
+    if start > 0
+        && matches!(
+            bytes[start - 1],
+            b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
+        )
+    {
+        return None;
+    }
+    if bytes.get(end) == Some(&b'=') {
+        return None;
+    }
+    let mut left = index;
+    while left > 0 {
+        left -= 1;
+        if !matches!(tokens[left].kind, Tok::LineComment | Tok::BlockComment) {
+            break;
+        }
+    }
+    let left_token = tokens.get(left)?;
+    if left_token.kind != Tok::Word
+        || left_token.line != token.line
+        || is_keywordish(token_text(text, left_token))
+        || token_text(text, left_token) == "operator"
+    {
+        return None;
+    }
+    let mut before = left;
+    let mut found_before = None;
+    while before > 0 {
+        before -= 1;
+        if !matches!(tokens[before].kind, Tok::LineComment | Tok::BlockComment) {
+            found_before = Some(before);
+            break;
+        }
+    }
+    if let Some(before) = found_before {
+        if tokens[before].kind == Tok::Word && !is_keywordish(token_text(text, &tokens[before])) {
+            return None;
+        }
+        let before_text = token_text(text, &tokens[before]);
+        if tokens[before].kind == Tok::Punct && matches!(before_text, "." | "-" | "*" | "&" | "]") {
+            return None;
+        }
+        if tokens[before].kind == Tok::Punct && before_text == ">" {
+            let arrow = found_before.and_then(|eq| {
+                let mut star = eq;
+                while star > 0 {
+                    star -= 1;
+                    if !matches!(tokens[star].kind, Tok::LineComment | Tok::BlockComment) {
+                        return Some(star);
+                    }
+                }
+                None
+            });
+            if arrow.is_some_and(|star| {
+                tokens[star].kind == Tok::Punct && token_text(text, &tokens[star]) == "-"
+            }) {
+                return None;
+            }
+        }
+    }
+    let mut rhs = index + 1;
+    while rhs < tokens.len() && matches!(tokens[rhs].kind, Tok::LineComment | Tok::BlockComment) {
+        rhs += 1;
+    }
+    let rhs_token = tokens.get(rhs)?;
+    if rhs_token.kind == Tok::Word
+        && matches!(
+            token_text(text, rhs_token),
+            "new"
+                | "nullptr"
+                | "NULL"
+                | "reinterpret_cast"
+                | "static_cast"
+                | "const_cast"
+                | "dynamic_cast"
+        )
+    {
+        return None;
+    }
+    if rhs_token.kind == Tok::Punct && token_text(text, rhs_token) == "&" {
+        return None;
+    }
+    let mut rvalue = matches!(
+        rhs_token.kind,
+        Tok::Number | Tok::Str | Tok::Rune | Tok::RawStr
+    ) || (rhs_token.kind == Tok::Word
+        && matches!(token_text(text, rhs_token), "true" | "false"));
+    let mut depth = 0i32;
+    let mut scan = rhs;
+    while scan < tokens.len() {
+        if matches!(tokens[scan].kind, Tok::LineComment | Tok::BlockComment) {
+            scan += 1;
+            continue;
+        }
+        let current = token_text(text, &tokens[scan]);
+        if tokens[scan].kind == Tok::Punct {
+            if matches!(current, "(" | "[" | "{") {
+                depth += 1;
+                if depth == 1 && current == "(" {
+                    rvalue = true;
+                }
+            } else if matches!(current, ")" | "]" | "}") {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 && matches!(current, ";" | ",") {
+                break;
+            }
+        }
+        scan += 1;
+    }
+    Some((left, rvalue))
+}
+
+/// Simple C++ assignment expressions `name = ...` for the engine fallback path. Returns
+/// `(byte, line, receiver)` for each candidate; the resolver decides whether the receiver
+/// type declares an operator=.
+#[cfg(feature = "lang-cpp")]
+pub(crate) fn operator_assignment_candidates(source: &[u8]) -> Vec<(usize, u32, String, bool)> {
+    let Ok(text) = std::str::from_utf8(source) else {
+        return Vec::new();
+    };
+    let tokens: Vec<Token> = Lexer::new_c(source).collect();
+    if tokens
+        .iter()
+        .any(|token| token.bad || token.kind == Tok::RawStr)
+    {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for index in 0..tokens.len() {
+        let Some((left, rvalue)) = simple_assignment_lhs(&tokens, text, index) else {
+            continue;
+        };
+        found.push((
+            tokens[left].start as usize,
+            tokens[left].line,
+            token_text(text, &tokens[left]).to_owned(),
+            rvalue,
+        ));
+    }
+    found
+}
+
 /// Extracts C facts without a syntax tree, or returns `None` (bail) for the engine path.
 /// `capture_sql` mirrors the dispatch: Src/Test/Gen code files also scan string literals
 /// for embedded SQL through the engine's tree-walking post-parse.
@@ -143,6 +300,13 @@ fn extract_mode(
     let text = std::str::from_utf8(source).ok()?;
     let tokens: Vec<Token> = Lexer::new_c(source).collect();
     if tokens.iter().any(|token| token.bad) {
+        return None;
+    }
+    if cpp
+        && tokens
+            .iter()
+            .any(|token| token.kind == Tok::Word && token_text(text, token) == "operator")
+    {
         return None;
     }
     // Constructs the base lexer cannot represent for C: backtick raw strings, bare `$`

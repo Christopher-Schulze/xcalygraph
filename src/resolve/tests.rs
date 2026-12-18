@@ -660,6 +660,82 @@ fn cpp_constructor_calls_target_class_symbols() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_assignment_operator_calls_resolve_to_the_member() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-operator-assign")?;
+    root.write(
+        "value.hpp",
+        concat!(
+            "struct Value {\n",
+            "  Value& operator=(const Value& other);\n",
+            "};\n",
+            "inline Value& Value::operator=(const Value& other) { return *this; }\n",
+            "struct Deleted {\n",
+            "  Deleted& operator=(const Deleted&) = delete;\n",
+            "};\n",
+            "struct Overloaded {\n",
+            "  Overloaded& operator=(const Overloaded& other);\n",
+            "  Overloaded& operator=(Overloaded&& other);\n",
+            "};\n",
+            "inline Overloaded& Overloaded::operator=(const Overloaded& other) { return *this; }\n",
+            "inline Overloaded& Overloaded::operator=(Overloaded&& other) { return *this; }\n",
+        ),
+    )?;
+    root.write(
+        "main.cc",
+        concat!(
+            "#include \"value.hpp\"\n",
+            "void assign(Value& a, const Value& b, int x) {\n",
+            "  a = b;\n",
+            "  x = 2;\n",
+            "  Value copy = b;\n",
+            "}\n",
+            "void assign_deleted(Deleted& a, const Deleted& b) { a = b; }\n",
+            "void assign_overloaded(Overloaded& a, const Overloaded& b) { a = b; }\n",
+            "void assign_moved(Overloaded& a) { a = Overloaded(); }\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    let calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Calls)
+        .filter_map(|edge| {
+            let source = graph.symbols.get(edge.source as usize)?;
+            let target = graph.symbols.get(edge.target as usize)?;
+            Some((source.name.to_string(), target.name.to_string(), edge.line))
+        })
+        .collect();
+    assert!(
+        calls.iter().any(|(source, target, line)| source == "assign"
+            && target == "operator="
+            && *line == 3),
+        "assignment must call the member operator:\n{calls:?}\n{text}"
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|(source, target, _)| source == "assign" && target == "operator=")
+            .count()
+            == 1,
+        "primitive assignment and copy-initialisation must not call an operator:\n{calls:?}\n{text}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(source, target, _)| source == "assign_deleted" && target == "operator="),
+        "deleted operator must not become a call:\n{calls:?}\n{text}"
+    );
+    assert!(
+        !calls.iter().any(|(source, target, _)| {
+            matches!(source.as_str(), "assign_overloaded" | "assign_moved") && target == "operator="
+        }),
+        "ambiguous operator= overloads must not guess:\n{calls:?}\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn c_macro_body_calls_resolve_at_the_expansion_site() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("c-macro-expansion")?;
     root.write("defs.h", "int target(int x);\nint hidden_target(int x);\n")?;
