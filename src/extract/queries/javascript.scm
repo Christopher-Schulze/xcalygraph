@@ -95,6 +95,10 @@
   left: (member_expression object: (this) property: (property_identifier) @field.name)
   right: (new_expression constructor: (_) @field.type)) @field
 (field_definition property: (property_identifier) @field.name value: (new_expression constructor: (_) @field.type)) @field
+; A class property holding a function is callable: a method symbol (`this.name(...)`).
+(field_definition
+  property: (property_identifier) @name
+  value: [(arrow_function) (function_expression)]) @definition.method
 
 (member_expression
   object: (member_expression object: (identifier) @_process property: (property_identifier) @_env)

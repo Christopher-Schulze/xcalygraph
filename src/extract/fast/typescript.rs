@@ -5467,6 +5467,16 @@ impl<'a> Skim<'a> {
         } else {
             None
         };
+        // A property holding a function is callable: the same method symbol the engine
+        // records for `this.name(...)` (TASK 263).
+        let callable_value = matches!(
+            &value,
+            Some(Shape::Arrow { .. })
+                | Some(Shape::Function {
+                    node_kind: "function_expression",
+                    ..
+                })
+        );
         if let Some(name) = name {
             let mut type_name = type_info
                 .as_ref()
@@ -5482,10 +5492,28 @@ impl<'a> Skim<'a> {
             }
             if let Some(type_name) = type_name {
                 self.fields.push(RawField {
-                    name: Some(FieldName::Text(name)),
+                    name: Some(FieldName::Text(name.clone())),
                     position: field_start,
                     type_name,
                 });
+            }
+            if callable_value {
+                let node_kind = if self.is_ts {
+                    "public_field_definition"
+                } else {
+                    "field_definition"
+                };
+                let def = RawDef {
+                    body_start: None,
+                    ..self.raw_def(
+                        SymKind::Method,
+                        &name,
+                        (start, self.last_end),
+                        name_byte,
+                        node_kind,
+                    )
+                };
+                self.defs.push(def);
             }
         }
         self.end_member(if value.is_none() && type_info.is_some() {

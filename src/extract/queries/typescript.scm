@@ -91,6 +91,10 @@
 (public_field_definition name: (property_identifier) @field.name type: (type_annotation (_) @field.type)) @field
 (public_field_definition name: (private_property_identifier) @field.name type: (type_annotation (_) @field.type)) @field
 (public_field_definition name: (property_identifier) @field.name value: (new_expression constructor: (_) @field.type)) @field
+; A class property holding a function is callable: a method symbol (`this.name(...)`).
+(public_field_definition
+  name: [(property_identifier) (private_property_identifier)] @name
+  value: [(arrow_function) (function_expression)]) @definition.method
 (interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name) @field))
 (interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name type: (type_annotation [(type_identifier) (nested_type_identifier) (predefined_type)] @field.type)) @field))
 (interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name type: (type_annotation [(union_type) (intersection_type)] @field.type)) @field))
