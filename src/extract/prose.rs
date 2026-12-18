@@ -155,6 +155,25 @@ impl Outline {
         }
     }
 
+    /// CSS class or id selector named by an HTML attribute (`.name`, `#name`).
+    pub(super) fn selector(&mut self, name: &str, line: u32) {
+        let scope = self.scope();
+        if self.facts.refs.iter().any(|reference| {
+            reference.kind == RefKind::Mention && reference.scope == scope && reference.name == name
+        }) {
+            return;
+        }
+        self.facts.refs.push(Ref {
+            kind: RefKind::Mention,
+            name: name.into(),
+            qualifier: None,
+            scope,
+            line,
+            arity: NO_ARITY,
+            byte: crate::domain::facts::NO_BYTE,
+        });
+    }
+
     /// Body text: the first paragraph becomes the file doc, all text feeds search segments.
     pub(super) fn text(&mut self, text: &str) {
         let text = text.trim();
@@ -474,6 +493,17 @@ fn html(text: &str) -> Facts {
                     outline.path(value, tag_line);
                 }
             }
+            for (attribute, prefix) in [("class", '.'), ("id", '#')] {
+                if let Some(value) = attribute_value(tag, attribute)
+                    && !value.contains(['{', '}', '$', '%'])
+                {
+                    for token in value.split_ascii_whitespace() {
+                        if valid_css_ident(token) {
+                            outline.selector(&format!("{prefix}{token}"), tag_line);
+                        }
+                    }
+                }
+            }
         }
         if matches!(name.as_str(), "script" | "style") && !closing {
             let skipped_end = skip_to(position, &format!("</{name}"), true);
@@ -572,6 +602,18 @@ fn is_block(name: &str) -> bool {
             | "dd"
             | "dt"
     )
+}
+
+fn valid_css_ident(name: &str) -> bool {
+    name.len() <= 120
+        && !name.is_empty()
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'-'))
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 fn tag_name(tag: &str) -> String {
@@ -727,6 +769,7 @@ mod tests {
                 "4 Path js/app.js",
                 "7 Mention store.Get",
                 "7 Path api.html",
+                "9 Mention #u",
                 "10 Path img/logo.png"
             ]
         );

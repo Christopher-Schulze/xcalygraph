@@ -2011,6 +2011,66 @@ fn a_standalone_owner_mention_is_evidence_for_its_member() -> Result<(), Box<dyn
 }
 
 #[test]
+fn css_selectors_resolve_class_attributes_and_stylesheet_imports() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("css-selectors")?;
+    root.write(
+        "src/page.tsx",
+        "import './styles.css';\nexport function Page() {\n  return <div className=\"card featured\">hi</div>;\n}\n",
+    )?;
+    root.write(
+        "src/styles.css",
+        "/* .ghost */\n.card { color: red; }\n.featured:hover { color: blue; }\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut mentions: Vec<(String, String, Confidence)> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Mentions)
+        .filter_map(|edge| {
+            let source = node_location(&graph, edge.source)?;
+            let target = node_location(&graph, edge.target)?;
+            (target.path == "src/styles.css").then(|| {
+                (
+                    source.name.to_owned(),
+                    target.name.to_owned(),
+                    edge.confidence,
+                )
+            })
+        })
+        .collect();
+    mentions.sort();
+    assert_eq!(
+        mentions,
+        [
+            (
+                "src/page.Page".to_owned(),
+                "src/styles.css.card".to_owned(),
+                Confidence::Inferred
+            ),
+            (
+                "src/page.Page".to_owned(),
+                "src/styles.css.featured".to_owned(),
+                Confidence::Inferred
+            ),
+        ],
+        "{}",
+        render(&graph)
+    );
+    assert!(
+        graph.edges.iter().any(|edge| {
+            edge.kind == EdgeKind::Imports
+                && node_location(&graph, edge.source)
+                    .is_some_and(|source| source.path == "src/page.tsx")
+                && node_location(&graph, edge.target)
+                    .is_some_and(|target| target.path == "src/styles.css")
+        }),
+        "{}",
+        render(&graph)
+    );
+    Ok(())
+}
+
+#[test]
 fn rust_receivers_follow_values_aliases_and_own_library_paths() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("rust-receiver-values")?;
     fs::create_dir_all(root.path().join("src/imp"))?;

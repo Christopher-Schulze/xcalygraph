@@ -946,6 +946,7 @@ impl Index<'_> {
                             | FileType::Vue
                             | FileType::Svelte
                             | FileType::Astro
+                            | FileType::Css
                     )
                 ))
             .then_some(JsImportTarget {

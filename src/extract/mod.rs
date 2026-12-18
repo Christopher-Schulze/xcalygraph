@@ -7,6 +7,7 @@ mod build_manifests;
 mod commonjs;
 mod config;
 mod contracts;
+mod css;
 mod documents;
 pub mod engine;
 #[cfg(any(
@@ -52,7 +53,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 216;
+const EXTRACTION_VERSION: u32 = 217;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -81,6 +82,11 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         Some(FileType::Vue | FileType::Svelte | FileType::Astro)
     ) {
         let mut parsed = sfc::extract(record, content, capture_identities);
+        css::class_usages(
+            &record.path,
+            &String::from_utf8_lossy(content),
+            &mut parsed.facts,
+        );
         if record.role == Role::Src {
             terms::add(content, &mut parsed.facts, &parsed.spans);
         }
@@ -89,6 +95,12 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     }
     if record.file_type == Some(FileType::Html) && record.role == Role::Doc {
         return html::extract(record, content, capture_identities);
+    }
+    if record.file_type == Some(FileType::Css) {
+        let text = String::from_utf8_lossy(content);
+        let mut facts = css::extract(&text);
+        facts.lines = count_lines(content);
+        return without_identities(facts, capture_identities);
     }
     if let Some(
         file_type @ (FileType::Text
@@ -155,7 +167,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         let text = String::from_utf8_lossy(content);
         let mut facts = markdown::extract(&text);
         facts.lines = count_lines(content);
-        sections::index_lines(&mut facts, &text);
+        sections::index_text(&mut facts, markdown::body_lines(&text));
         return without_identities(facts, capture_identities);
     }
     #[cfg(feature = "lang-groovy")]
@@ -477,12 +489,9 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         Some(FileType::TypeScript | FileType::JavaScript)
     ) && matches!(record.role, Role::Src | Role::Gen)
     {
-        routes::add(
-            &record.path,
-            &String::from_utf8_lossy(content),
-            None,
-            &mut facts,
-        );
+        let text = String::from_utf8_lossy(content);
+        routes::add(&record.path, &text, None, &mut facts);
+        css::class_usages(&record.path, &text, &mut facts);
     }
     #[cfg(feature = "lang-lua")]
     if toc {
@@ -876,6 +885,41 @@ mod tests {
                 .symbols
                 .iter()
                 .any(|symbol| symbol.terms.contains("tailquokkaz"))
+        );
+    }
+
+    #[test]
+    fn markdown_front_matter_does_not_become_a_section_heading() {
+        let content = "---\ntitle: Guide\n---\n\nIntro paragraph.\n";
+        let record = FileRecord {
+            path: "guide.md".to_owned(),
+            size: content.len() as u64,
+            mtime_ns: 0,
+            identity: None,
+            hash: 0,
+            role: Role::Doc,
+            file_type: Some(FileType::Markdown),
+        };
+        let facts = extract(&record, content.as_bytes());
+        assert_eq!(facts.doc, "Guide: Intro paragraph.");
+        assert!(
+            facts
+                .symbols
+                .iter()
+                .all(|symbol| !symbol.name.contains("title:")),
+            "{:?}",
+            facts
+                .symbols
+                .iter()
+                .map(|symbol| symbol.name.as_ref())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            facts
+                .symbols
+                .iter()
+                .any(|symbol| symbol.name == "Intro paragraph."),
+            "body text stays searchable under its section heading"
         );
     }
 

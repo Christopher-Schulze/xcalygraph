@@ -122,6 +122,34 @@ pub fn extract(text: &str) -> Facts {
     facts
 }
 
+/// Lines after YAML/TOML front matter, keeping original line numbers for section indexing.
+/// A file that opens with `---`/`+++` and never closes it is all metadata (as [`extract`] does).
+pub fn body_lines(text: &str) -> impl Iterator<Item = (u32, &str)> {
+    let mut skip = 0usize;
+    if let Some(marker) = text
+        .lines()
+        .next()
+        .map(str::trim_end)
+        .filter(|first| matches!(*first, "---" | "+++"))
+    {
+        let mut closed = false;
+        for (index, line) in text.lines().enumerate().skip(1) {
+            if line.trim_end() == marker {
+                skip = index + 1;
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            skip = text.lines().count();
+        }
+    }
+    text.lines()
+        .enumerate()
+        .skip(skip)
+        .map(|(index, line)| (index as u32 + 1, line))
+}
+
 fn heading_level(line: &str) -> Option<usize> {
     let level = line.bytes().take_while(|&byte| byte == b'#').count();
     ((1..=6).contains(&level) && line.as_bytes().get(level) == Some(&b' ')).then_some(level)
@@ -241,6 +269,8 @@ mod tests {
             .collect();
         assert_eq!(paths, ["b.md#c", "./d.md"]);
         assert_eq!(facts.symbols.len(), 1);
+        let body: Vec<(u32, &str)> = body_lines("---\ntitle: Guide\n---\n\n# Guide\n").collect();
+        assert_eq!(body, [(4, ""), (5, "# Guide")]);
     }
 
     use super::*;

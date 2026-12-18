@@ -78,6 +78,7 @@ pub enum FileType {
     Svg,
     Video,
     Audio,
+    Css,
 }
 
 /// What kind of content a file type holds; decides the default role.
@@ -116,7 +117,7 @@ pub enum Detection {
 }
 
 /// Every file type in discriminant order (1-based).
-pub const ALL: [FileType; 74] = {
+pub const ALL: [FileType; 75] = {
     use FileType::*;
     [
         Go,
@@ -193,6 +194,7 @@ pub const ALL: [FileType; 74] = {
         Svg,
         Video,
         Audio,
+        Css,
     ]
 };
 
@@ -301,6 +303,7 @@ impl FileType {
             Svg => "svg",
             Video => "video",
             Audio => "audio",
+            Css => "css",
         }
     }
 
@@ -311,7 +314,7 @@ impl FileType {
             Json | Yaml | Toml | Xml | Ini | Properties | Proto | GraphQl | Dockerfile | Make
             | EnvExample => Class::Config,
             Markdown | Text | Rst | Org | AsciiDoc | Tex | Html | Pdf | Docx | Xlsx | Pptx
-            | OpenDocument | Rtf | LegacyOffice | Csv => Class::Doc,
+            | OpenDocument | Rtf | LegacyOffice | Csv | Css => Class::Doc,
             Image | Svg | Video | Audio => Class::Asset,
             _ => Class::Deep,
         }
@@ -433,6 +436,7 @@ pub fn detect(name: &str) -> Detection {
         "svg" => Svg,
         "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" => Video,
         "mp3" | "wav" | "m4a" | "ogg" => Audio,
+        "css" => Css,
         "h" => return Detection::Ambiguous(Ambiguous::Header),
         "m" => return Detection::Ambiguous(Ambiguous::M),
         "inc" | "pp" => return Detection::Ambiguous(Ambiguous::PascalInclude),
@@ -558,6 +562,7 @@ mod tests {
             ("run", Detection::Shebang),
             (".gitignore", Detection::Unknown),
             ("archive.zip", Detection::Unknown),
+            ("styles.module.css", Detection::Known(FileType::Css)),
         ];
         for (name, want) in cases {
             assert_eq!(detect(name), want, "{name}");

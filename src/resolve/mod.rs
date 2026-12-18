@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 181;
+pub const RESOLVE_VERSION: u32 = 182;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3034,6 +3034,9 @@ impl<'a> Index<'a> {
         owner: Option<u32>,
     ) -> Outcome {
         let mention = strip_line_suffix(mention);
+        if mention.starts_with(['.', '#']) {
+            return self.resolve_css_selector(file, mention);
+        }
         // A qualified name of the index (`internal/platform.Worker`, `store::Store::open`).
         let mut normalized = mention.replace("::", ".");
         if normalized.contains('.')
@@ -3256,6 +3259,66 @@ impl<'a> Index<'a> {
         })
     }
 
+    /// A CSS selector mention (`.class` or `#id`): the nearest rules of the root. Rules in
+    /// the same directory or package win over unrelated apps; tied candidates stay ambiguous
+    /// and produce no edge.
+    fn resolve_css_selector(&self, file: u32, mention: &str) -> Outcome {
+        let candidates: Ids = self
+            .by_name
+            .get(mention)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&symbol| {
+                self.file_type(self.symbols[symbol as usize].file) == Some(FileType::Css)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Outcome::Unresolved;
+        }
+        let source = &self.input.files[file as usize].path;
+        let shared = |symbol: u32| -> usize {
+            let candidate = &self.input.files[self.symbols[symbol as usize].file as usize].path;
+            source
+                .split('/')
+                .zip(candidate.split('/'))
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        let best = candidates
+            .iter()
+            .map(|&symbol| shared(symbol))
+            .max()
+            .unwrap_or(0);
+        let nearest: Ids = candidates
+            .into_iter()
+            .filter(|&symbol| shared(symbol) == best)
+            .collect();
+        if best == 0
+            && nearest
+                .iter()
+                .map(|&symbol| {
+                    self.input.files[self.symbols[symbol as usize].file as usize]
+                        .path
+                        .split('/')
+                        .next()
+                        .unwrap_or_default()
+                })
+                .collect::<HashSet<_>>()
+                .len()
+                > 1
+        {
+            return Outcome::Ambiguous;
+        }
+        Outcome::Targets(
+            nearest
+                .into_iter()
+                .map(|symbol| (symbol, Confidence::Inferred))
+                .collect(),
+            Confidence::Inferred,
+        )
+    }
+
     /// A doc reference that certainly points at nothing: a link or path mention with an
     /// extension or directory that matches no file, or a qualified mention whose head names a
     /// symbol or module of the root while the whole name matches nothing.
@@ -3264,6 +3327,9 @@ impl<'a> Index<'a> {
             return false;
         }
         let name = strip_line_suffix(&reference.name);
+        if name.starts_with(['.', '#']) {
+            return false;
+        }
         // URLs, absolute or home paths, globs and ranges are no repository references.
         if name.contains("://")
             || name.starts_with(['/', '~', '$'])

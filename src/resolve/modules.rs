@@ -856,6 +856,13 @@ fn module_of(map: &ModuleMap, record: &FileRecord, facts: Option<&Facts>) -> Mod
             method_scope: format!("file:{}", record.path),
             file_type: Some(FileType::Bash),
         },
+        Some(FileType::Css) if extracted_code => ModuleInfo {
+            key: format!("css:{}", record.path),
+            name: record.path.clone(),
+            separator: "",
+            method_scope: format!("css:{}", record.path),
+            file_type: Some(FileType::Css),
+        },
         Some(FileType::Python) if extracted_code => {
             let dotted = python_module(&record.path);
             ModuleInfo {
