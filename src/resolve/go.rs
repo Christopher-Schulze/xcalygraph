@@ -197,5 +197,433 @@ impl<'a> Index<'a> {
         pairs
     }
 
+    /// `//go:embed` edges of one file: each pattern of an embedding variable resolves
+    /// against the indexed tree, following `resolveEmbed` of cmd/go (see `path_match`).
+    /// Files outside the index cannot be pointed to; matches across a nested `go.mod`
+    /// are not excluded because Go itself rejects such packages. One edge per
+    /// (variable, file), exact: the indexed file set is fully known.
+    pub(super) fn go_embed_edges(&self, file: u32) -> Vec<Edge> {
+        let Some(facts) = &self.input.facts[file as usize] else {
+            return Vec::new();
+        };
+        if facts.go_embeds.is_empty() {
+            return Vec::new();
+        }
+        let path = &self.input.files[file as usize].path;
+        let base_dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let symbol_base = self.base[file as usize];
+        let file_node_base = self.symbols.len() as u32;
+        let mut edges = Vec::new();
+        // Embeds of one variable, deduplicated across its directives and patterns.
+        let mut current_symbol = u32::MAX;
+        let mut seen: HashSet<u32> = HashSet::default();
+        for embed in &facts.go_embeds {
+            if embed.symbol != current_symbol {
+                current_symbol = embed.symbol;
+                seen.clear();
+            }
+            let (all, glob) = embed
+                .pattern
+                .strip_prefix(b"all:")
+                .map_or((false, &embed.pattern[..]), |rest| (true, rest));
+            let Some(glob) = valid_embed_pattern(glob) else {
+                continue;
+            };
+            let glob_elements = glob.bytes().filter(|&byte| byte == b'/').count() + 1;
+            for (target, record) in self.input.files.iter().enumerate() {
+                let target = target as u32;
+                let Some(rel) = relative_embed_path(base_dir, &record.path) else {
+                    continue;
+                };
+                let rel_elements = rel.bytes().filter(|&byte| byte == b'/').count() + 1;
+                if rel_elements < glob_elements {
+                    continue;
+                }
+                let candidate = if rel_elements == glob_elements {
+                    rel
+                } else {
+                    // The match point of a directory pattern is the prefix of exactly as
+                    // many elements as the pattern carries; anything below it walks the tree.
+                    let mut slash_seen = 0;
+                    let end = rel
+                        .bytes()
+                        .position(|byte| {
+                            slash_seen += usize::from(byte == b'/');
+                            slash_seen == glob_elements
+                        })
+                        .unwrap_or(rel.len());
+                    &rel[..end]
+                };
+                if path_match(glob, candidate) != Some(true) {
+                    continue;
+                }
+                if rel_elements > glob_elements {
+                    // Inside an embedded tree version control directories always stay
+                    // out, and elements starting with `.` or `_` stay out unless the
+                    // pattern carries the `all:` prefix. The match itself is never
+                    // excluded this way: a glob-matched `_partial` embeds its tree.
+                    let rest = &rel[candidate.len() + 1..];
+                    let excluded = rest.split('/').any(|element| {
+                        is_bad_embed_name(element) || (!all && element.starts_with(['.', '_']))
+                    });
+                    if excluded {
+                        continue;
+                    }
+                }
+                if seen.insert(target) {
+                    edges.push(Edge {
+                        source: symbol_base + embed.symbol,
+                        target: file_node_base + target,
+                        kind: EdgeKind::Embeds,
+                        confidence: Confidence::Exact,
+                        line: embed.line,
+                    });
+                }
+            }
+        }
+        edges
+    }
+
     // ---------------------------------------------------------------- graph
+}
+
+/// The path of a file relative to the embedding file's package directory.
+fn relative_embed_path<'p>(base_dir: &str, path: &'p str) -> Option<&'p str> {
+    if base_dir.is_empty() {
+        return (!path.starts_with('/')).then_some(path);
+    }
+    path.strip_prefix(base_dir)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|rest| !rest.is_empty())
+}
+
+/// Version control directories never enter a module (`isBadEmbedName` of cmd/go);
+/// the Windows-reserved and control-character names of `module.CheckFilePath` cannot
+/// sit in a compiling checkout, so they are not repeated here.
+fn is_bad_embed_name(name: &str) -> bool {
+    matches!(name, "" | ".bzr" | ".hg" | ".git" | ".svn")
+}
+
+/// `validEmbedPattern` of cmd/go: valid UTF-8, not `.`, no empty, `.` or `..` elements
+/// (`fs.ValidPath`), and the glob syntax itself must parse.
+fn valid_embed_pattern(pattern: &[u8]) -> Option<&str> {
+    let pattern = std::str::from_utf8(pattern).ok()?;
+    if pattern == "." || pattern.is_empty() {
+        return None;
+    }
+    if pattern
+        .split('/')
+        .any(|element| matches!(element, "" | "." | ".."))
+    {
+        return None;
+    }
+    // `path.Match(glob, "")` errors on malformed syntax even with nothing to match.
+    path_match(pattern, "").is_some().then_some(pattern)
+}
+
+/// `path.Match` of Go (`src/path/match.go`), ported faithfully: `*`, `?` and `[...]`
+/// never match across `/`, a class negates with `^` (unlike globset's `!`, which is
+/// why globset is not used here), `-` and `]` never start a class range, literals
+/// compare byte-wise. Returns `None` for a malformed pattern (`ErrBadPattern`).
+fn path_match(pattern: &str, name: &str) -> Option<bool> {
+    let mut pattern = pattern;
+    let mut name = name.as_bytes();
+    'outer: while !pattern.is_empty() {
+        let (star, chunk, rest) = scan_chunk(pattern);
+        pattern = rest;
+        if star && chunk.is_empty() {
+            // A trailing star matches the rest unless it holds a slash.
+            return Some(!name.contains(&b'/'));
+        }
+        if let Some(matched) = match_chunk(chunk.as_bytes(), name)?
+            && (matched.is_empty() || !pattern.is_empty())
+        {
+            name = matched;
+            continue;
+        }
+        if star {
+            // Retry the chunk after each skipped rune, never across a slash. Go skips
+            // byte-wise, but a match off a rune boundary can never succeed, so rune
+            // skips are equivalent.
+            let mut skip = 0;
+            while skip < name.len() && name[skip] != b'/' {
+                skip += rune_len(&name[skip..]);
+                if skip > name.len() {
+                    break;
+                }
+                if let Some(matched) = match_chunk(chunk.as_bytes(), &name[skip..])? {
+                    if pattern.is_empty() && !matched.is_empty() {
+                        continue;
+                    }
+                    name = matched;
+                    continue 'outer;
+                }
+            }
+        }
+        // No match: the rest of the pattern must still parse (`ErrBadPattern` wins).
+        let mut check = pattern;
+        while !check.is_empty() {
+            let (_, chunk, rest) = scan_chunk(check);
+            check = rest;
+            match_chunk(chunk.as_bytes(), b"")?;
+        }
+        return Some(false);
+    }
+    Some(name.is_empty())
+}
+
+/// `scanChunk` of Go: the next star-free segment, whether stars preceded it, and
+/// the remaining pattern. Stars inside a class do not split.
+fn scan_chunk(pattern: &str) -> (bool, &str, &str) {
+    let mut rest = pattern;
+    let mut star = false;
+    while let Some(tail) = rest.strip_prefix('*') {
+        rest = tail;
+        star = true;
+    }
+    let bytes = rest.as_bytes();
+    let mut inrange = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                if index + 1 < bytes.len() {
+                    index += 1;
+                }
+            }
+            b'[' => inrange = true,
+            b']' => inrange = false,
+            b'*' if !inrange => return (star, &rest[..index], &rest[index..]),
+            _ => {}
+        }
+        index += 1;
+    }
+    (star, rest, "")
+}
+
+/// `matchChunk` of Go: the chunk against the start of `name`; `Ok(Some(rest))` on a
+/// match, `Ok(None)` on a clean mismatch, `Err` on a malformed chunk.
+fn match_chunk<'n>(mut chunk: &[u8], mut name: &'n [u8]) -> Option<Option<&'n [u8]>> {
+    let mut failed = false;
+    while !chunk.is_empty() {
+        failed = failed || name.is_empty();
+        match chunk[0] {
+            b'[' => {
+                let mut rune = 0u32;
+                if !failed {
+                    rune = decode_rune(name);
+                    name = &name[rune_len(name)..];
+                }
+                chunk = &chunk[1..];
+                let mut negated = false;
+                if chunk.first() == Some(&b'^') {
+                    negated = true;
+                    chunk = &chunk[1..];
+                }
+                let mut matched = false;
+                let mut ranges = 0;
+                loop {
+                    if chunk.first() == Some(&b']') && ranges > 0 {
+                        chunk = &chunk[1..];
+                        break;
+                    }
+                    let (lo, rest) = get_esc(chunk)?;
+                    chunk = rest;
+                    let mut hi = lo;
+                    if chunk.first() == Some(&b'-') {
+                        let (upper, rest) = get_esc(&chunk[1..])?;
+                        hi = upper;
+                        chunk = rest;
+                    }
+                    matched = matched || (lo <= rune && rune <= hi);
+                    ranges += 1;
+                }
+                failed = failed || matched == negated;
+            }
+            b'?' => {
+                if !failed {
+                    failed = name[0] == b'/';
+                    name = &name[rune_len(name)..];
+                }
+                chunk = &chunk[1..];
+            }
+            b'\\' => {
+                chunk = &chunk[1..];
+                if chunk.is_empty() {
+                    return None;
+                }
+                if !failed {
+                    failed = chunk[0] != name[0];
+                    name = &name[1..];
+                }
+                chunk = &chunk[1..];
+            }
+            _ => {
+                if !failed {
+                    failed = chunk[0] != name[0];
+                    name = &name[1..];
+                }
+                chunk = &chunk[1..];
+            }
+        }
+    }
+    if failed {
+        return Some(None);
+    }
+    Some(Some(name))
+}
+
+/// `getEsc` of Go: one possibly escaped rune of a class; `-` and `]` are malformed
+/// here, so `[a-]` and `[-a]` never parse.
+fn get_esc(chunk: &[u8]) -> Option<(u32, &[u8])> {
+    if chunk.is_empty() || chunk[0] == b'-' || chunk[0] == b']' {
+        return None;
+    }
+    let mut chunk = chunk;
+    if chunk[0] == b'\\' {
+        chunk = &chunk[1..];
+        if chunk.is_empty() {
+            return None;
+        }
+    }
+    let rune = decode_rune(chunk);
+    let rest = &chunk[rune_len(chunk)..];
+    if rest.is_empty() {
+        return None;
+    }
+    Some((rune, rest))
+}
+
+/// Length of the first rune of a valid UTF-8 slice; the inputs are valid UTF-8.
+fn rune_len(bytes: &[u8]) -> usize {
+    match bytes[0] {
+        0x00..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        // Valid UTF-8 never starts a rune here; mirroring DecodeRuneInString's width 1.
+        _ => 1,
+    }
+}
+
+/// The first rune of a valid UTF-8 slice as a scalar value.
+fn decode_rune(bytes: &[u8]) -> u32 {
+    let len = rune_len(bytes).min(bytes.len());
+    let mask = match len {
+        1 => 0x7f,
+        2 => 0x1f,
+        3 => 0x0f,
+        _ => 0x07,
+    };
+    let mut rune = u32::from(bytes[0]) & mask;
+    for &byte in &bytes[1..len] {
+        rune = (rune << 6) | u32::from(byte & 0x3f);
+    }
+    rune
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `match_test.go` of Go: the class, escape, star and rune cases that pin
+    /// `path.Match` semantics, including the malformed patterns.
+    #[test]
+    fn path_match_go_cases() {
+        let cases: &[(&str, &str, Option<bool>)] = &[
+            ("abc", "abc", Some(true)),
+            ("*", "abc", Some(true)),
+            ("*c", "abc", Some(true)),
+            ("a*", "a", Some(true)),
+            ("a*", "abc", Some(true)),
+            ("a*", "ab/c", Some(false)),
+            ("a*/b", "abc/b", Some(true)),
+            ("a*/b", "a/c/b", Some(false)),
+            ("a*b*c*d*e*/f", "axbxcxdxe/f", Some(true)),
+            ("a*b*c*d*e*/f", "axbxcxdxexxx/f", Some(true)),
+            ("a*b*c*d*e*/f", "axbxcxdxe/xxx/f", Some(false)),
+            ("a*b*c*d*e*/f", "axbxcxdxexxx/fff", Some(false)),
+            ("a*b?c*x", "abxbbxdbxebxczzx", Some(true)),
+            ("a*b?c*x", "abxbbxdbxebxczzy", Some(false)),
+            ("ab[c]", "abc", Some(true)),
+            ("ab[b-d]", "abc", Some(true)),
+            ("ab[e-g]", "abc", Some(false)),
+            ("ab[^c]", "abc", Some(false)),
+            ("ab[^b-d]", "abc", Some(false)),
+            ("ab[^e-g]", "abc", Some(true)),
+            ("a\\*b", "a*b", Some(true)),
+            ("a\\*b", "ab", Some(false)),
+            ("a?b", "a\u{263a}b", Some(true)),
+            ("a[^a]b", "a\u{263a}b", Some(true)),
+            ("a???b", "a\u{263a}b", Some(false)),
+            ("a[^a][^a][^a]b", "a\u{263a}b", Some(false)),
+            ("[a-\u{3b6}]*", "\u{3b1}", Some(true)),
+            ("*[a-\u{3b6}]", "A", Some(false)),
+            ("a?b", "a/b", Some(false)),
+            ("a*b", "a/b", Some(false)),
+            ("[\\]a]", "]", Some(true)),
+            ("[\\-]", "-", Some(true)),
+            ("[x\\-]", "x", Some(true)),
+            ("[x\\-]", "-", Some(true)),
+            ("[x\\-]", "z", Some(false)),
+            ("[\\-x]", "x", Some(true)),
+            ("[\\-x]", "-", Some(true)),
+            ("[\\-x]", "a", Some(false)),
+            ("[]a]", "]", None),
+            ("[-]", "-", None),
+            ("[x-]", "x", None),
+            ("[x-]", "-", None),
+            ("[x-]", "z", None),
+            ("[-x]", "x", None),
+            ("[-x]", "-", None),
+            // Class ranges crossing the uppercase/lowercase bit boundary pin the
+            // rune decode masks: a wrong first-byte mask inverts or shifts these.
+            ("[?-z]", "A", Some(true)),
+            ("[?-z]", "!", Some(false)),
+            ("[Z-z]", "a", Some(true)),
+            ("templates/*", "templates/x", Some(true)),
+            ("templates/*", "templates/x/y", Some(false)),
+        ];
+        for &(pattern, name, want) in cases {
+            assert_eq!(
+                path_match(pattern, name),
+                want,
+                "path_match({pattern:?}, {name:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_embed_pattern_cases() {
+        assert_eq!(valid_embed_pattern(b"schema.sql"), Some("schema.sql"));
+        assert_eq!(valid_embed_pattern(b"templates/*"), Some("templates/*"));
+        assert_eq!(valid_embed_pattern(b"all:x"), Some("all:x"));
+        assert_eq!(valid_embed_pattern(b"."), None);
+        assert_eq!(valid_embed_pattern(b""), None);
+        assert_eq!(valid_embed_pattern(b"a/../b"), None);
+        assert_eq!(valid_embed_pattern(b"a//b"), None);
+        assert_eq!(valid_embed_pattern(b"/a"), None);
+        assert_eq!(valid_embed_pattern(b"a/"), None);
+        assert_eq!(valid_embed_pattern(b"x[x-]"), None);
+        assert_eq!(valid_embed_pattern(b"[a-]"), None);
+        assert_eq!(valid_embed_pattern(b"x\\"), None);
+        assert_eq!(
+            valid_embed_pattern("ü\u{2328}/*".as_bytes()),
+            Some("ü\u{2328}/*")
+        );
+        assert_eq!(valid_embed_pattern(&[0xff, 0xfe]), None);
+    }
+
+    #[test]
+    fn relative_embed_path_cases() {
+        assert_eq!(relative_embed_path("", "a/b.txt"), Some("a/b.txt"));
+        assert_eq!(relative_embed_path("pkg", "pkg/a.txt"), Some("a.txt"));
+        assert_eq!(
+            relative_embed_path("pkg", "pkg/sub/a.txt"),
+            Some("sub/a.txt")
+        );
+        assert_eq!(relative_embed_path("pkg", "other/a.txt"), None);
+        assert_eq!(relative_embed_path("pkg", "pkg"), None);
+        assert_eq!(relative_embed_path("pkg", "pkgx/a.txt"), None);
+    }
 }

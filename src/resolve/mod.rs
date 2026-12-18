@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 177;
+pub const RESOLVE_VERSION: u32 = 178;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2551,6 +2551,9 @@ impl<'a> Index<'a> {
                 line: 1,
             });
         }
+        if self.file_type(file) == Some(FileType::Go) {
+            resolved.edges.extend(self.go_embed_edges(file));
+        }
         if let Some(targets) = &imports.inferred_files {
             for &target in targets.iter() {
                 if !imports.files.contains(&(file, target)) {
@@ -4144,6 +4147,17 @@ impl<'a> Index<'a> {
             Cow::Owned(qualifier.replace("?->", ".").replace("->", "."))
         } else {
             Cow::Borrowed(qualifier)
+        };
+        // Indexing is type-neutral in Go (`stmts[i]` types as `stmts`): Go container types
+        // collapse to their element type. Rust `Vec<T>` and TypeScript `T[]` do not, so
+        // stripping their index segments would mistype the receiver.
+        let dotted = if self.file_type(file) == Some(FileType::Go) {
+            match chains::without_index_segments(&dotted) {
+                Cow::Owned(stripped) => Cow::Owned(stripped),
+                Cow::Borrowed(_) => dotted,
+            }
+        } else {
+            dotted
         };
         let chain: smallvec::SmallVec<[&str; 4]> = dotted.split('.').map(str::trim).collect();
         let head = chain[0];

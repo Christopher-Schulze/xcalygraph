@@ -884,6 +884,13 @@ fn tagged_chain_of(
                 tries = 0;
             }
             node = node.named_child(0)?;
+        } else if !rust
+            && path.ends_with(".go")
+            && matches!(kind, "index_expression" | "slice_expression")
+        {
+            // `stmts[i]` and `stmts[i:j]` stay elements of `stmts`: Go container types already
+            // collapse to their element type, so indexing continues the chain unchanged.
+            node = node.child_by_field_name("operand")?;
         } else {
             steps.push((
                 node.utf8_text(source).unwrap_or_default().into(),
@@ -3376,7 +3383,16 @@ fn clause_parameters(node: Node) -> Option<usize> {
 /// argument list is a sibling of the name in a generic type node (C# `generic_name`, Java
 /// `generic_type`, Kotlin `user_type`).
 fn type_argument_count(name: Node) -> u8 {
-    let Some(parent) = name.parent() else {
+    let mut owner = name.parent();
+    // `printer.Box[int]`: the qualified wrapper sits between the name and the generic type.
+    while let Some(node) = owner {
+        if node.kind() == "qualified_type" {
+            owner = node.parent();
+        } else {
+            break;
+        }
+    }
+    let Some(parent) = owner else {
         return 0;
     };
     let mut walker = parent.walk();

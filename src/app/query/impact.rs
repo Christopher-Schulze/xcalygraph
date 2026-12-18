@@ -14,13 +14,14 @@ use crate::domain::graph::EdgeKind;
 use crate::extract;
 use crate::infra::git;
 
-const AFFECTING: [EdgeKind; 6] = [
+const AFFECTING: [EdgeKind; 7] = [
     EdgeKind::Calls,
     EdgeKind::Uses,
     EdgeKind::Inherits,
     EdgeKind::Implements,
     EdgeKind::References,
     EdgeKind::Queries,
+    EdgeKind::Embeds,
 ];
 
 /// Lines per section; tests and run commands are never displaced by long change lists.

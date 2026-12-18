@@ -29,20 +29,22 @@ pub struct ShowOptions {
     pub budget: usize,
 }
 
-const INCOMING: [EdgeKind; 5] = [
+const INCOMING: [EdgeKind; 6] = [
     EdgeKind::Calls,
     EdgeKind::Uses,
     EdgeKind::References,
     EdgeKind::Runs,
     EdgeKind::Queries,
+    EdgeKind::Embeds,
 ];
-const OUTGOING: [EdgeKind; 6] = [
+const OUTGOING: [EdgeKind; 7] = [
     EdgeKind::Calls,
     EdgeKind::Uses,
     EdgeKind::References,
     EdgeKind::Runs,
     EdgeKind::Queries,
     EdgeKind::Imports,
+    EdgeKind::Embeds,
 ];
 
 pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) -> String {

@@ -1869,3 +1869,97 @@ fn rust_macro_closures_tuple_fields_and_method_bounds_type_receivers() -> io::Re
     assert!(!text.contains("crate::Printer::find"), "{text}");
     Ok(())
 }
+
+#[test]
+fn go_embed_patterns_resolve_to_indexed_files() -> io::Result<()> {
+    // Expectations mirror a verified `go run` oracle (TASK 262 notes): a glob-matched
+    // directory embeds its whole tree (the exclusion never applies to the match
+    // itself), a literally named directory skips dot/underscore elements inside,
+    // and `all:` lifts that skip.
+    let root = crate::infra::testdir::TestDir::new("go-embed-resolution")?;
+    let pkg = root.path().join("pkg");
+    fs::create_dir_all(pkg.join("static/nested"))?;
+    fs::create_dir_all(pkg.join("static/_partial"))?;
+    fs::create_dir_all(pkg.join("static/.hidden"))?;
+    fs::write(
+        pkg.join("main.go"),
+        concat!(
+            "package main\n",
+            "import (\n",
+            "    \"embed\"\n",
+            ")\n",
+            "//go:embed static/*\n",
+            "var glob embed.FS\n",
+            "//go:embed static\n",
+            "var bare embed.FS\n",
+            "//go:embed all:static\n",
+            "var everything embed.FS\n",
+            "//go:embed ../escape.txt\n",
+            "var escape string\n",
+            "//go:embed missing.txt\n",
+            "var missing string\n",
+            "func main() {\n",
+            "    println(glob, bare, everything, escape, missing)\n",
+            "}\n",
+        ),
+    )?;
+    fs::write(pkg.join("static/app.js"), "app")?;
+    fs::write(pkg.join("static/nested/deep.css"), "deep")?;
+    fs::write(pkg.join("static/_partial/skip.txt"), "skip")?;
+    fs::write(pkg.join("static/.hidden/skip.txt"), "skip")?;
+    fs::write(root.path().join("escape.txt"), "escape")?;
+
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    let embeds: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("-embeds->"))
+        .collect();
+    let of = |symbol: &str| -> Vec<String> {
+        embeds
+            .iter()
+            .filter(|line| line.starts_with(&format!("pkg.{symbol} ")))
+            .map(|line| {
+                line.rsplit_once("file:")
+                    .map(|(_, rest)| rest[..rest.len() - 3].trim_end().to_string())
+                    .unwrap_or_default()
+            })
+            .collect()
+    };
+    assert_eq!(
+        of("glob"),
+        [
+            "pkg/static/.hidden/skip.txt",
+            "pkg/static/_partial/skip.txt",
+            "pkg/static/app.js",
+            "pkg/static/nested/deep.css",
+        ],
+        "glob embeds:\n{}",
+        embeds.join("\n")
+    );
+    assert_eq!(
+        of("bare"),
+        ["pkg/static/app.js", "pkg/static/nested/deep.css"],
+        "bare embeds:\n{}",
+        embeds.join("\n")
+    );
+    assert_eq!(
+        of("everything"),
+        [
+            "pkg/static/.hidden/skip.txt",
+            "pkg/static/_partial/skip.txt",
+            "pkg/static/app.js",
+            "pkg/static/nested/deep.css",
+        ],
+        "all: embeds:\n{}",
+        embeds.join("\n")
+    );
+    for absent in ["escape.txt", "missing.txt"] {
+        assert!(
+            !embeds.iter().any(|line| line.contains(absent)),
+            "unexpected {absent} in:\n{}",
+            embeds.join("\n")
+        );
+    }
+    Ok(())
+}

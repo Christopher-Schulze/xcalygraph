@@ -141,6 +141,51 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step
     (!steps.is_empty()).then_some(steps)
 }
 
+/// Receiver text without its index segments: `stmts[i]` stays `stmts`, `a.b[j].c` stays
+/// `a.b.c`. Only correct where the language's declared container types already collapse to
+/// their element type (Go `[]T`, `map[K]V`, `[N]T`); callers gate on that. Brackets inside
+/// string literals do not count.
+pub(super) fn without_index_segments(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('[') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut position = 0;
+    let mut start = 0;
+    while position < bytes.len() {
+        match bytes[position] {
+            b'"' | b'\'' | b'`' => {
+                let mark = bytes[position];
+                position += 1;
+                while position < bytes.len() {
+                    if bytes[position] == b'\\' {
+                        position += 1;
+                    } else if bytes[position] == mark {
+                        break;
+                    }
+                    position += 1;
+                }
+            }
+            b'[' => {
+                let Some(close) = closing(bytes, position, b'[', b']') else {
+                    return std::borrow::Cow::Borrowed(text);
+                };
+                out.push_str(&text[start..position]);
+                position = close;
+                start = close + 1;
+            }
+            _ => {}
+        }
+        position += 1;
+    }
+    if start == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[start..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Position of the bracket closing the one at `open`; brackets inside string literals do not count.
 pub(super) fn closing(bytes: &[u8], open: usize, left: u8, right: u8) -> Option<usize> {
     let mut depth = 0usize;
@@ -428,7 +473,6 @@ mod tests {
                 "x\n    .y::<T>()\n    .z",
                 Some(vec![("x", false), ("y", true), ("z", false)]),
             ),
-            ("a[0].b", None),
         ];
         for (qualifier, expected) in cases {
             assert_eq!(names(qualifier), expected, "{qualifier}");
@@ -438,6 +482,17 @@ mod tests {
             Some(vec![("Hono", true), ("route", false)])
         );
         for rejected in ["a + b", "(a).b", "f(", "", "foo().", "foo() .  ", "a."] {
+            assert_eq!(names(rejected), None, "{rejected}");
+        }
+        // Indexing is not type-neutral outside Go (`Vec<T>` does not collapse to `T`), so
+        // indexed chains keep bailing here; Go member receivers are normalized upstream.
+        for rejected in [
+            "a[0].b",
+            "stmts[i].Pos",
+            "a.b[0].c",
+            "m[key][0].Get()",
+            "arr[i",
+        ] {
             assert_eq!(names(rejected), None, "{rejected}");
         }
     }

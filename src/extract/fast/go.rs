@@ -230,9 +230,9 @@ struct TypeInfo {
     is_map: bool,
     body_brace: Option<usize>,
     first_ref: Option<usize>,
-    /// The whole type is one bare identifier.
+    /// The whole type is one type name (bare or qualified), type arguments included.
     plain: bool,
-    /// The whole type is `*` plus one bare identifier.
+    /// The whole type is `*` plus one such name.
     pointer_plain: bool,
     generic_argc: u8,
 }
@@ -757,9 +757,9 @@ impl<'a> Skim<'a> {
             if tokens.get(index).is_some_and(|t| punct(t, "(", src)) {
                 index = skip_balanced(tokens, index, "(", ")", src)?;
                 head_call = true;
-            } else {
-                return None;
             }
+            // Otherwise the head is indexed (`stmts[i].Pos()`): containers already collapse to
+            // their element type, so the chain continues unchanged.
         } else if tokens.get(index).is_some_and(|t| punct(t, "(", src)) {
             index = skip_balanced(tokens, index, "(", ")", src)?;
             head_call = true;
@@ -939,6 +939,7 @@ impl<'a> Skim<'a> {
             let inner = self.parse_type()?;
             return Ok(TypeInfo {
                 pointer_plain: inner.plain,
+                generic_argc: inner.generic_argc,
                 start,
                 end: inner.end,
                 first_ref: inner.first_ref,
@@ -1079,11 +1080,10 @@ impl<'a> Skim<'a> {
                 let index = self.emit_type_ref(self.text(&head).to_owned(), None, &head)?;
                 (Some(index), head.end as usize)
             };
-            let mut plain_flag = first_ref.is_some() && info_end == head.end as usize;
+            let plain_flag = first_ref.is_some();
             let mut argc = 0u8;
             if self.at_punct(b'[') && self.same_line_cont() {
                 argc = self.parse_type_args()?;
-                plain_flag = false;
                 info_end = self.last_end;
             }
             return Ok(TypeInfo {
@@ -1374,6 +1374,12 @@ impl<'a> Skim<'a> {
             if embedded {
                 self.rollback(snap);
                 let info = self.parse_type()?;
+                if !(info.plain || info.pointer_plain) {
+                    // An embedded field is a type name, a qualified type name or a
+                    // pointer to one (`T`, `pkg.T`, `*T`); anything else (`[]T`,
+                    // `map[K]V`) can never be valid Go here.
+                    return Err(());
+                }
                 self.adjust_embed(&info);
                 terminated = false;
                 continue;

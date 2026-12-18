@@ -30,7 +30,17 @@
 (qualified_type package: (package_identifier) @qualifier name: (type_identifier) @name) @reference.type
 (composite_literal type: (type_identifier) @name) @reference.type
 (interface_type (type_elem (type_identifier) @name) @reference.inherit)
+(interface_type (type_elem (qualified_type package: (package_identifier) @qualifier name: (type_identifier) @name)) @reference.inherit)
+(interface_type (type_elem (generic_type type: (type_identifier) @name)) @reference.inherit)
+(interface_type (type_elem (generic_type type: (qualified_type package: (package_identifier) @qualifier name: (type_identifier) @name))) @reference.inherit)
 (struct_type (field_declaration_list (field_declaration !name type: (type_identifier) @name) @reference.inherit))
+(struct_type (field_declaration_list (field_declaration !name type: (qualified_type package: (package_identifier) @qualifier name: (type_identifier) @name)) @reference.inherit))
+(struct_type (field_declaration_list (field_declaration !name type: (pointer_type (type_identifier) @name)) @reference.inherit))
+(struct_type (field_declaration_list (field_declaration !name type: (pointer_type (qualified_type package: (package_identifier) @qualifier name: (type_identifier) @name))) @reference.inherit))
+(struct_type (field_declaration_list (field_declaration !name type: (generic_type type: (type_identifier) @name)) @reference.inherit))
+(struct_type (field_declaration_list (field_declaration !name type: (generic_type type: (qualified_type package: (package_identifier) @qualifier name: (type_identifier) @name))) @reference.inherit))
+(struct_type (field_declaration_list (field_declaration !name type: (pointer_type (generic_type type: (type_identifier) @name))) @reference.inherit))
+(struct_type (field_declaration_list (field_declaration !name type: (pointer_type (generic_type type: (qualified_type package: (package_identifier) @qualifier name: (type_identifier) @name)))) @reference.inherit))
 
 (parameter_declaration name: (identifier) @binding.name type: (_) @binding.type) @binding
 (var_spec name: (identifier) @binding.name type: (_) @binding.type) @binding

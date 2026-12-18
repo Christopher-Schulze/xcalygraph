@@ -1,0 +1,41 @@
+package embedtypes
+doc "Package embedtypes covers struct and interface embedding shapes."
+sym 11-13 struct Box parent=- owner= pub flags=0 sig="type Box[T any] struct" doc="Box is a generic container."
+sym 16-18 struct Base parent=- owner= pub flags=0 sig="type Base struct" doc="Base is the bare embedded type."
+sym 21-23 struct Bare parent=- owner= pub flags=0 sig="type Bare struct" doc="Bare embeds one local type."
+sym 26-28 struct Qualified parent=- owner= pub flags=0 sig="type Qualified struct" doc="Qualified embeds a type of another package."
+sym 31-33 struct PointerBare parent=- owner= pub flags=0 sig="type PointerBare struct" doc="PointerBare embeds a pointer to a local type."
+sym 36-38 struct PointerQualified parent=- owner= pub flags=0 sig="type PointerQualified struct" doc="PointerQualified embeds a pointer to a foreign type."
+sym 41-43 struct GenericBare parent=- owner= pub flags=0 sig="type GenericBare struct" doc="GenericBare embeds an instantiated local generic."
+sym 46-48 struct GenericQualified parent=- owner= pub flags=0 sig="type GenericQualified struct" doc="GenericQualified embeds an instantiated foreign generic."
+sym 51-53 struct PointerGenericBare parent=- owner= pub flags=0 sig="type PointerGenericBare struct" doc="PointerGenericBare embeds a pointer to an instantiated local generic."
+sym 56-58 struct PointerGenericQualified parent=- owner= pub flags=0 sig="type PointerGenericQualified struct" doc="PointerGenericQualified embeds a pointer to an instantiated foreign generic."
+sym 61-67 struct Named parent=- owner= pub flags=0 sig="type Named struct" doc="Named keeps named fields of the same types: none of these is an embedding."
+sym 70-72 iface Closer parent=- owner= pub flags=0 sig="type Closer interface" doc="Closer is a local interface."
+sym 71-71 method Close parent=Closer owner=Closer pub flags=0 sig="Close() error" doc=""
+sym 75-77 iface IfaceBare parent=- owner= pub flags=0 sig="type IfaceBare interface" doc="IfaceBare embeds a local interface."
+sym 80-83 iface IfaceQualified parent=- owner= pub flags=0 sig="type IfaceQualified interface" doc="IfaceQualified embeds a foreign interface."
+sym 82-82 method Close parent=IfaceQualified owner=IfaceQualified pub flags=0 sig="Close() error" doc=""
+sym 86-88 iface IfaceGeneric parent=- owner= pub flags=0 sig="type IfaceGeneric interface" doc="IfaceGeneric embeds an instantiated generic type element."
+import 5 "io" names= alias=io reexport=false
+import 7 "example.com/app/internal/printer" names= alias=- reexport=false
+ref 12 Type T qualifier=- scope=Box
+ref 22 Inherit Base qualifier=- scope=Bare args=0
+ref 27 Inherit Buffer qualifier=printer scope=Qualified args=0
+ref 32 Inherit Base qualifier=- scope=PointerBare args=0
+ref 37 Inherit Buffer qualifier=printer scope=PointerQualified args=0
+ref 42 Inherit Box qualifier=- scope=GenericBare args=1
+ref 47 Inherit Box qualifier=printer scope=GenericQualified args=1
+ref 52 Inherit Box qualifier=- scope=PointerGenericBare args=1
+ref 57 Inherit Box qualifier=printer scope=PointerGenericQualified args=1
+ref 62 Type Base qualifier=- scope=Named
+ref 63 Type Buffer qualifier=printer scope=Named
+ref 64 Type Base qualifier=- scope=Named
+ref 65 Type Box qualifier=- scope=Named
+ref 66 Type Buffer qualifier=printer scope=Named
+ref 76 Inherit Closer qualifier=- scope=IfaceBare args=0
+ref 81 Inherit Reader qualifier=io scope=IfaceQualified args=0
+ref 87 Inherit Box qualifier=- scope=IfaceGeneric args=1
+fields Box value:T
+fields Base Name:string
+fields Named base:Base buf:printer.Buffer ptr:Base box:Box foreign:printer.Buffer

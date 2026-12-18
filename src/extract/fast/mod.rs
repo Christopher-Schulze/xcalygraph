@@ -350,6 +350,11 @@ mod tests {
         "package p\nvar V = []byte{1, 2}\nvar W = T{}\ntype T struct{}\n",
         "package p\nfunc f() { _ = id[int](anchor); sink(anchor) }\nvar anchor string\nfunc id[T any](v T) T { return v }\nfunc sink(a any) {}\n",
         "package p\nfunc f() { _ = conn.QueryRowContext(ctx, \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\") }\nvar conn C\nvar ctx any\ntype C struct{}\nfunc (C) QueryRowContext(a any, b string) any { return nil }\n",
+        "package p\ntype Base struct{}\ntype Bare struct{ Base }\ntype PtrBare struct{ *Base }\ntype Named struct{ base Base; ptr *Base }\n",
+        "package p\ntype Qualified struct{ printer.Buffer }\ntype PtrQualified struct{ *printer.Buffer }\ntype NamedQ struct{ buf printer.Buffer; pbuf *printer.Buffer }\n",
+        "package p\ntype Box[T any] struct{ v T }\ntype GB struct{ Box[int] }\ntype PG struct{ *Box[int] }\ntype GQ struct{ printer.Box[string] }\ntype PGQ struct{ *printer.Box[string] }\ntype NG struct{ box Box[int] }\n",
+        "package p\ntype Closer interface{ Close() error }\ntype IB interface{ Closer }\ntype IQ interface{ io.Reader }\ntype IG interface{ Box[int] }\ntype Box[T any] struct{ v T }\n",
+        "package p\nfunc f() { stmts[i].Pos(); rows[0].Close(); xs[1:2].Run(); m[k].Get(); a.b[j].Name() }\nvar stmts []T\nvar rows []T\nvar xs []T\nvar m map[string]T\nvar i, j, k, key2 int\ntype T struct{}\ntype U struct{ b []T }\nvar a U\n",
     ];
 
     #[test]

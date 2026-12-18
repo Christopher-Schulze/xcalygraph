@@ -6,12 +6,13 @@ use super::output::{Value, Writer};
 use super::{Filter, Index};
 use crate::domain::graph::EdgeKind;
 
-const KINDS: [EdgeKind; 5] = [
+const KINDS: [EdgeKind; 6] = [
     EdgeKind::Calls,
     EdgeKind::Uses,
     EdgeKind::Inherits,
     EdgeKind::Implements,
     EdgeKind::Imports,
+    EdgeKind::Embeds,
 ];
 
 /// One hop of a path: the node reached, whether the hop ran against edge direction and whether
