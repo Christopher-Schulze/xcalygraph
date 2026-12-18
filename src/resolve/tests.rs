@@ -698,6 +698,39 @@ fn cpp_nested_type_alias_member_chains_resolve() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_template_alias_method_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-template-alias")?;
+    root.write(
+        "alias.hpp",
+        concat!(
+            "template <typename T>\n",
+            "class SkipList {\n",
+            " public:\n",
+            "  SkipList& operator=(const SkipList&) = delete;\n",
+            "  void Insert(T value);\n",
+            "};\n",
+            "template <typename T>\n",
+            "void SkipList<T>::Insert(T value) {}\n",
+            "class MemTable {\n",
+            " public:\n",
+            "  typedef SkipList<int> Table;\n",
+            "  Table table_;\n",
+            "  void add(int x) { table_.Insert(x); }\n",
+            "};\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("MemTable::add -calls")
+                && line.contains("SkipList<T>::Insert")),
+        "template alias method must resolve:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_call_result_member_chains_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-call-result-chain")?;
     root.write(

@@ -1459,6 +1459,16 @@ impl<'a> Index<'a> {
     /// Methods and associated items `name` of a type, including those of its supertypes.
     fn members(&self, type_symbol: u32, name: &str) -> Ids {
         let mut found = self.members_direct(type_symbol, name);
+        if found.is_empty()
+            && self.symbols[type_symbol as usize].kind == SymKind::Alias
+            && self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Cpp)
+        {
+            for target in self.cpp_alias_targets(type_symbol) {
+                if target != type_symbol && self.symbols[target as usize].kind != SymKind::Alias {
+                    found.extend(self.members(target, name));
+                }
+            }
+        }
         if found.is_empty() {
             if self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Go) {
                 // A declared field shadows every promoted member; otherwise the
@@ -2133,6 +2143,21 @@ impl<'a> Index<'a> {
         parts
     }
 
+    /// Owner text without template arguments (`SkipList<K, C>::Iterator` -> `SkipList::Iterator`).
+    fn strip_template_args(owner: &str) -> String {
+        let mut out = String::with_capacity(owner.len());
+        let mut depth = 0usize;
+        for ch in owner.chars() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Owner type of the method enclosing `scope`.
     fn owner_type(&self, file: u32, scope: Option<u32>) -> Option<Ids> {
         let facts = self.facts(file)?;
@@ -2148,8 +2173,13 @@ impl<'a> Index<'a> {
                 return Some(vec![self.base[file as usize] + parent].into());
             }
             if !symbol.owner.is_empty() {
+                let owner = if cfamily::is_cfamily(self.file_type(file)) {
+                    Self::strip_template_args(&symbol.owner)
+                } else {
+                    symbol.owner.to_string()
+                };
                 if let Some(types) = self
-                    .resolve_type(file, None, None, &symbol.owner)
+                    .resolve_type(file, None, None, &owner)
                     .map(|(types, _)| types)
                 {
                     return Some(types);
