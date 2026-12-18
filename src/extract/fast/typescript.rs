@@ -111,6 +111,7 @@ pub fn extract(
         refs: Vec::new(),
         bindings: Vec::new(),
         arrow_params: Vec::new(),
+        last_assertion: None,
         callback_candidates: Vec::new(),
         fields: Vec::new(),
         imports: Vec::new(),
@@ -590,6 +591,9 @@ struct Skim<'a> {
     /// Direct parameters of each parsed arrow or function expression (finish_call rewrites
     /// the simple untyped ones through the callback rule).
     arrow_params: Vec<ArrowParams>,
+    /// Last top-level `as Type` assertion of the current expression: (type end byte, type).
+    /// `record_declarator` consumes it when it ends the declarator's value.
+    last_assertion: Option<(usize, TypeInfo)>,
     /// Untyped parameter candidates of the callback rule, kept apart from `bindings` so the
     /// unknown-write disambiguation never sees them; assemble moves the rewritten ones over.
     callback_candidates: Vec<RawBind>,
@@ -958,6 +962,7 @@ struct Snapshot {
     pos: usize,
     arrow_params: usize,
     callback_candidates: usize,
+    last_assertion: Option<(usize, TypeInfo)>,
     last_end: usize,
     last_end_line: u32,
     defs: usize,
@@ -2488,6 +2493,17 @@ impl<'a> Skim<'a> {
         value: Option<Shape>,
         (start, end): (usize, usize),
     ) -> SkimResult<()> {
+        // `const x = value as Name`: the cast at the end of the value declares x's type.
+        let type_info = type_info.or_else(|| {
+            value.as_ref()?;
+            match &self.last_assertion {
+                Some((cast_end, info)) if *cast_end == end => Some(info.clone()),
+                _ => None,
+            }
+        });
+        if type_info.is_some() {
+            self.last_assertion = None;
+        }
         if self.cjs.is_some() {
             let mut names: Vec<u32> = Vec::new();
             for ident in &pattern.idents {
@@ -2914,6 +2930,7 @@ impl<'a> Skim<'a> {
             pos: self.pos,
             arrow_params: self.arrow_params.len(),
             callback_candidates: self.callback_candidates.len(),
+            last_assertion: self.last_assertion.clone(),
             last_end: self.last_end,
             last_end_line: self.last_end_line,
             defs: self.defs.len(),
@@ -2960,6 +2977,7 @@ impl<'a> Skim<'a> {
         self.bindings.truncate(snap.bindings);
         self.arrow_params.truncate(snap.arrow_params);
         self.callback_candidates.truncate(snap.callback_candidates);
+        self.last_assertion = snap.last_assertion;
         self.fields.truncate(snap.fields);
         self.imports.truncate(snap.imports);
         self.envs.truncate(snap.envs);
@@ -4265,10 +4283,23 @@ impl<'a> Skim<'a> {
         let assertion = self.next_code()?;
         if self.text(&assertion) != "as" || !self.eat_word("const") {
             let paths = self.long_paths;
-            self.parse_type()?;
+            let info = self.parse_type()?;
             // `x as a.b.C` is a member `C` of `x as a.b` for the grammar.
             if self.long_paths != paths {
                 return Err(());
+            }
+            // A plain `as Name` (or predefined type) is the expression's declared type:
+            // the engine query reads the same shapes, everything else stays untyped.
+            let text = self.slice(info.start, info.end);
+            let plain = !text.is_empty()
+                && text
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$');
+            if self.text(&assertion) == "as"
+                && plain
+                && (info.single_ident.is_some() || info.predefined)
+            {
+                self.last_assertion = Some((info.end, info));
             }
         }
         Ok(true)

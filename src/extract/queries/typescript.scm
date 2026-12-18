@@ -78,6 +78,11 @@
 (variable_declarator name: (identifier) @binding.name value: (new_expression constructor: (_) @binding.ctor)) @binding
 ; `require(...)` binds an import, not a local of unknown type.
 (variable_declarator name: (identifier) @binding.name value: (call_expression function: (_) @binding.call) (#not-eq? @binding.call "require")) @binding
+; `const x = value as Name`: the cast declares x's type (the fast skim restricts the
+; same way: a single identifier or predefined type after `as`).
+(variable_declarator
+  name: (identifier) @binding.name
+  value: (as_expression (_) @_asserted . [(type_identifier) (predefined_type)] @binding.type)) @binding
 (variable_declarator name: (identifier) @binding.name value: (await_expression (call_expression function: (_) @binding.call))) @binding
 ; A reassignment is another write of the variable: it keeps the receiver type from being proven.
 (assignment_expression left: (identifier) @binding.name right: (identifier)) @binding

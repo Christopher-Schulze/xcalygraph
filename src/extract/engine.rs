@@ -1626,7 +1626,14 @@ fn collect(
                     if let Some(node) = get("binding.name") {
                         entry.name = Some(Name::new(text(node)));
                     }
-                    if let Some(node) = get("binding.type") {
+                    if let Some(node) = get("binding.type").filter(|node| {
+                        // `const x: T = value as U`: the annotation declares the type, the
+                        // cast does not override it (fast-skim parity).
+                        !(node
+                            .parent()
+                            .is_some_and(|parent| parent.kind() == "as_expression")
+                            && primary_node.child_by_field_name("type").is_some())
+                    }) {
                         let type_text = text(node);
                         entry.type_name = Some(if path.ends_with(".jl") {
                             facts::normalize_space(type_text).into()
