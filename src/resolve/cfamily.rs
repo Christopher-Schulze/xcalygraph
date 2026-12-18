@@ -202,7 +202,7 @@ impl Index<'_> {
         if symbol.flags & FLAG_DECLARATION == 0 {
             return None;
         }
-        let owner = self.owner_name(declaration);
+        let owner = Self::normalized_owner(&self.owner_name(declaration));
         let definitions: Ids = self
             .by_name
             .get(symbol.name.as_str())
@@ -214,7 +214,7 @@ impl Index<'_> {
                 other.flags & FLAG_DECLARATION == 0
                     && matches!(other.kind, SymKind::Fn | SymKind::Method)
                     && is_cfamily(self.file_type(other.file))
-                    && self.owner_name(candidate) == owner
+                    && Self::normalized_owner(&self.owner_name(candidate)) == owner
             })
             .collect();
         match definitions.as_slice() {
@@ -274,6 +274,22 @@ impl Index<'_> {
             .map(|local| local.owner)
             .unwrap_or_default()
             .to_string()
+    }
+
+    /// Owner name without template arguments: `SkipList<Key, C>::Iterator` and
+    /// `SkipList::Iterator` are the same nested owner for declaration/definition pairing.
+    fn normalized_owner(owner: &str) -> String {
+        let mut out = String::with_capacity(owner.len());
+        let mut depth = 0usize;
+        for ch in owner.chars() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Qualified type name inside the C-family file set, excluding the namespace (C++ writes

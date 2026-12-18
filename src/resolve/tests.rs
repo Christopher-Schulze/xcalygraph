@@ -660,6 +660,44 @@ fn cpp_constructor_calls_target_class_symbols() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_nested_type_alias_member_chains_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-nested-alias")?;
+    root.write(
+        "alias.hpp",
+        concat!(
+            "class SkipList {\n",
+            " public:\n",
+            "  SkipList& operator=(const SkipList&) = delete;\n",
+            "  class Iterator {\n",
+            "   public:\n",
+            "    void Valid() const;\n",
+            "  };\n",
+            "};\n",
+            "void SkipList::Iterator::Valid() const {}\n",
+            "class MemTable {\n",
+            " public:\n",
+            "  typedef SkipList Table;\n",
+            "};\n",
+        ),
+    )?;
+    root.write(
+        "main.cc",
+        concat!(
+            "#include \"alias.hpp\"\n",
+            "void use(MemTable::Table::Iterator& it) { it.Valid(); }\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("use -calls") && line.contains("Iterator::Valid")),
+        "nested alias chain must resolve:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_call_result_member_chains_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-call-result-chain")?;
     root.write(

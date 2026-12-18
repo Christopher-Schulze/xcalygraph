@@ -1912,9 +1912,21 @@ impl<'a> Index<'a> {
         outer: &str,
         name: &str,
     ) -> Ids {
-        let Some((outers, _)) = self.resolve_type(file, imports, scope, outer) else {
+        let Some((mut outers, _)) = self.resolve_type(file, imports, scope, outer) else {
             return Ids::new();
         };
+        if cfamily::is_cfamily(self.file_type(file)) {
+            let aliases: Vec<u32> = outers
+                .iter()
+                .copied()
+                .filter(|&symbol| self.symbols[symbol as usize].kind == SymKind::Alias)
+                .collect();
+            for alias in aliases {
+                outers.extend(self.cpp_alias_targets(alias));
+            }
+            outers.sort_unstable();
+            outers.dedup();
+        }
         self.by_name
             .get(name)
             .into_iter()
@@ -1925,6 +1937,40 @@ impl<'a> Index<'a> {
                 symbol.kind.is_type() && outers.contains(&symbol.parent)
             })
             .collect()
+    }
+
+    fn cpp_alias_targets(&self, alias: u32) -> Ids {
+        let symbol = &self.symbols[alias as usize];
+        if self.file_type(symbol.file) != Some(FileType::Cpp) {
+            return Ids::new();
+        }
+        let signature = symbol.signature.as_ref();
+        let target = if let Some(rest) = signature.strip_prefix("typedef ") {
+            let mut words = rest.split_whitespace();
+            let mut target = words.next();
+            while target.is_some_and(|word| {
+                matches!(word, "const" | "volatile" | "struct" | "class" | "union")
+            }) {
+                target = words.next();
+            }
+            target
+        } else if let Some(index) = signature.find('=') {
+            signature[index + 1..].split_whitespace().next()
+        } else {
+            None
+        };
+        let Some(target) = target
+            .and_then(|target| target.split('<').next())
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+        else {
+            return Ids::new();
+        };
+        let imports = self.imports(symbol.file);
+        let local = alias.checked_sub(self.base[symbol.file as usize]);
+        self.resolve_type(symbol.file, Some(&imports), local, target)
+            .map(|(types, _)| types)
+            .unwrap_or_default()
     }
 
     /// Module tables: Lua `array2d.reshape(...)` and `self:read()` name functions this file

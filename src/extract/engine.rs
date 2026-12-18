@@ -1214,7 +1214,9 @@ fn collect(
             if kind == "type" {
                 entry.name_line = row(name);
             }
-            if let Some(owner) = get("owner").or(derived_owner) {
+            if let Some(owner) = qualified_owner(name, source) {
+                entry.owner = Some(owner);
+            } else if let Some(owner) = get("owner").or(derived_owner) {
                 entry.owner = Some(type_name(text(owner)));
             } else if let Some(owner) = rust_associated_type_owner(primary_node, path) {
                 entry.owner = Some(type_name(text(owner)));
@@ -3430,6 +3432,34 @@ fn is_primary(name: &str) -> bool {
 /// enumerate arbitrary pointer depth (`char **f()`, `int *&x`). Returns the bound name node,
 /// the `Type::` qualifier node of a qualified declarator, whether a `function_declarator` was
 /// crossed, and whether the capture was a declarator wrapper at all.
+/// Full owner chain of a nested qualified definition (`SkipList<K, C>::Iterator::Valid`):
+/// walks the `qualified_identifier` parents of the captured name and joins their scopes.
+fn qualified_owner(node: Node, source: &[u8]) -> Option<String> {
+    let mut scopes: Vec<&str> = Vec::new();
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if parent.kind() != "qualified_identifier" {
+            break;
+        }
+        let name = parent.child_by_field_name("name")?;
+        if name.id() != current.id() {
+            break;
+        }
+        let scope = parent.child_by_field_name("scope")?;
+        let text = scope.utf8_text(source).ok()?.trim();
+        if text.is_empty() {
+            break;
+        }
+        scopes.push(text);
+        current = parent;
+    }
+    if scopes.is_empty() {
+        return None;
+    }
+    scopes.reverse();
+    Some(scopes.join("::"))
+}
+
 fn declarator_capture(mut node: Node) -> (Node, Option<Node>, bool, bool) {
     let mut owner = None;
     let mut saw_function = false;

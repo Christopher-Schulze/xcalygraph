@@ -15,6 +15,23 @@
 (declaration declarator: (reference_declarator (function_declarator declarator: (operator_name) @name))) @definition.function
 (declaration declarator: (pointer_declarator declarator: (function_declarator declarator: (operator_name) @name))) @definition.function
 (declaration declarator: (function_declarator declarator: (qualified_identifier scope: (_) @owner name: (operator_name) @name))) @definition.function
+(function_definition
+  declarator: (function_declarator
+    declarator: (qualified_identifier
+      scope: (_) @owner
+      name: (qualified_identifier name: (identifier) @name)))) @definition.function
+(function_definition
+  declarator: (reference_declarator
+    (function_declarator
+      declarator: (qualified_identifier
+        scope: (_) @owner
+        name: (qualified_identifier name: (identifier) @name))))) @definition.function
+(function_definition
+  declarator: (pointer_declarator
+    (function_declarator
+      declarator: (qualified_identifier
+        scope: (_) @owner
+        name: (qualified_identifier name: (identifier) @name))))) @definition.function
 (function_definition declarator: (function_declarator declarator: (identifier) @name)) @definition.function
 (function_definition declarator: (function_declarator declarator: (parenthesized_declarator (identifier) @name))) @definition.function
 (function_definition declarator: (function_declarator declarator: (field_identifier) @name)) @definition.function
