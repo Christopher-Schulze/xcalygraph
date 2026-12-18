@@ -103,35 +103,43 @@ struct RawRef {
     arity: u8,
 }
 
-/// Left identifier token of a single `name = rhs` assignment, rejecting compound/equality
-/// operators and pointer-like right-hand sides.
+/// Simple receiver of a C++ assignment (`name = rhs`, `obj.field = rhs`, `ptr->field = rhs`,
+/// `*ptr = rhs`), rejecting compound/equality operators and pointer-like right-hand sides.
 #[cfg(feature = "lang-cpp")]
-fn simple_assignment_lhs(tokens: &[Token], text: &str, index: usize) -> Option<(usize, bool)> {
+fn simple_assignment_lhs(
+    tokens: &[Token],
+    text: &str,
+    index: usize,
+) -> Option<(usize, u32, String, bool, bool)> {
     let token = tokens.get(index)?;
     if token.kind != Tok::Punct || token_text(text, token) != "=" {
         return None;
     }
     let bytes = text.as_bytes();
-    let start = token.start as usize;
-    let end = token.end as usize;
-    if start > 0
+    let start_byte = token.start as usize;
+    let end_byte = token.end as usize;
+    if start_byte > 0
         && matches!(
-            bytes[start - 1],
+            bytes[start_byte - 1],
             b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
         )
     {
         return None;
     }
-    if bytes.get(end) == Some(&b'=') {
+    if bytes.get(end_byte) == Some(&b'=') {
         return None;
     }
-    let mut left = index;
-    while left > 0 {
-        left -= 1;
-        if !matches!(tokens[left].kind, Tok::LineComment | Tok::BlockComment) {
-            break;
+    let prev_sig = |index: usize| {
+        let mut pos = index;
+        while pos > 0 {
+            pos -= 1;
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
         }
-    }
+        None
+    };
+    let left = prev_sig(index)?;
     let left_token = tokens.get(left)?;
     if left_token.kind != Tok::Word
         || left_token.line != token.line
@@ -140,37 +148,74 @@ fn simple_assignment_lhs(tokens: &[Token], text: &str, index: usize) -> Option<(
     {
         return None;
     }
-    let mut before = left;
-    let mut found_before = None;
-    while before > 0 {
-        before -= 1;
-        if !matches!(tokens[before].kind, Tok::LineComment | Tok::BlockComment) {
-            found_before = Some(before);
-            break;
+    let mut start = left;
+    let mut qualifier = token_text(text, left_token).to_owned();
+    let mut deref = false;
+    while let Some(separator) = prev_sig(start) {
+        let separator_text = token_text(text, &tokens[separator]);
+        if tokens[separator].kind == Tok::Punct && separator_text == "." {
+            let word = prev_sig(separator)?;
+            if tokens[word].kind != Tok::Word || is_keywordish(token_text(text, &tokens[word])) {
+                return None;
+            }
+            qualifier = format!("{}.{}", token_text(text, &tokens[word]), qualifier);
+            start = word;
+            continue;
         }
-    }
-    if let Some(before) = found_before {
-        if tokens[before].kind == Tok::Word && !is_keywordish(token_text(text, &tokens[before])) {
+        if tokens[separator].kind == Tok::Punct && separator_text == ">" {
+            let dash = prev_sig(separator)?;
+            if tokens[dash].kind != Tok::Punct || token_text(text, &tokens[dash]) != "-" {
+                break;
+            }
+            let word = prev_sig(dash)?;
+            if tokens[word].kind != Tok::Word || is_keywordish(token_text(text, &tokens[word])) {
+                return None;
+            }
+            qualifier = format!("{}->{}", token_text(text, &tokens[word]), qualifier);
+            start = word;
+            continue;
+        }
+        if tokens[separator].kind == Tok::Punct && separator_text == "]" {
             return None;
         }
+        if tokens[separator].kind == Tok::Punct && separator_text == "*" {
+            let unary = prev_sig(separator).is_none_or(|before| {
+                let before_token = &tokens[before];
+                let before_text = token_text(text, before_token);
+                if before_token.kind == Tok::Punct {
+                    !matches!(before_text, ")" | "]" | "}")
+                } else {
+                    before_token.kind != Tok::Word || is_keywordish(before_text)
+                }
+            });
+            if unary {
+                start = separator;
+                deref = true;
+                continue;
+            }
+            return None;
+        }
+        break;
+    }
+    if let Some(before) = prev_sig(start) {
+        if tokens[before].kind == Tok::Word {
+            let before_word = token_text(text, &tokens[before]);
+            if !is_keywordish(before_word)
+                || is_type_keyword(before_word)
+                || is_qualifier_or_storage(before_word)
+            {
+                return None;
+            }
+        }
         let before_text = token_text(text, &tokens[before]);
-        if tokens[before].kind == Tok::Punct && matches!(before_text, "." | "-" | "*" | "&" | "]") {
+        if tokens[before].kind == Tok::Punct && matches!(before_text, "." | "-" | "&" | "]") {
             return None;
         }
         if tokens[before].kind == Tok::Punct && before_text == ">" {
-            let arrow = found_before.and_then(|eq| {
-                let mut star = eq;
-                while star > 0 {
-                    star -= 1;
-                    if !matches!(tokens[star].kind, Tok::LineComment | Tok::BlockComment) {
-                        return Some(star);
-                    }
-                }
-                None
+            let arrow = prev_sig(before).is_some_and(|dash| {
+                tokens[dash].kind == Tok::Punct && token_text(text, &tokens[dash]) == "-"
             });
-            if arrow.is_some_and(|star| {
-                tokens[star].kind == Tok::Punct && token_text(text, &tokens[star]) == "-"
-            }) {
+            if arrow {
                 return None;
             }
         }
@@ -227,14 +272,75 @@ fn simple_assignment_lhs(tokens: &[Token], text: &str, index: usize) -> Option<(
         }
         scan += 1;
     }
-    Some((left, rvalue))
+    Some((
+        tokens[start].start as usize,
+        left_token.line,
+        qualifier,
+        rvalue,
+        deref,
+    ))
+}
+
+#[cfg(feature = "lang-cpp")]
+fn pointer_declared_names<'a>(tokens: &[Token], text: &'a str) -> Vec<&'a str> {
+    let prev_sig = |index: usize| {
+        let mut pos = index;
+        while pos > 0 {
+            pos -= 1;
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+        }
+        None
+    };
+    let next_sig = |index: usize| {
+        let mut pos = index + 1;
+        while pos < tokens.len() {
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    };
+    let mut pointer_names: Vec<&str> = Vec::new();
+    for index in 0..tokens.len() {
+        if tokens[index].kind != Tok::Word {
+            continue;
+        }
+        let name = token_text(text, &tokens[index]);
+        if is_keywordish(name) {
+            continue;
+        }
+        let Some(star) = prev_sig(index) else {
+            continue;
+        };
+        if tokens[star].kind != Tok::Punct || token_text(text, &tokens[star]) != "*" {
+            continue;
+        }
+        let Some(before) = prev_sig(star) else {
+            continue;
+        };
+        if tokens[before].kind == Tok::Word && is_keywordish(token_text(text, &tokens[before])) {
+            continue;
+        }
+        let next = next_sig(index).and_then(|next| {
+            (tokens[next].kind == Tok::Punct).then(|| token_text(text, &tokens[next]))
+        });
+        if matches!(next, Some(";" | "," | ")" | "=" | "(")) {
+            pointer_names.push(name);
+        }
+    }
+    pointer_names
 }
 
 /// Simple C++ assignment expressions `name = ...` for the engine fallback path. Returns
-/// `(byte, line, receiver)` for each candidate; the resolver decides whether the receiver
-/// type declares an operator=.
+/// `(byte, line, receiver, rvalue, deref)` for each candidate; the resolver decides whether
+/// the receiver type declares an operator=.
 #[cfg(feature = "lang-cpp")]
-pub(crate) fn operator_assignment_candidates(source: &[u8]) -> Vec<(usize, u32, String, bool)> {
+pub(crate) fn operator_assignment_candidates(
+    source: &[u8],
+) -> Vec<(usize, u32, String, bool, bool)> {
     let Ok(text) = std::str::from_utf8(source) else {
         return Vec::new();
     };
@@ -245,17 +351,18 @@ pub(crate) fn operator_assignment_candidates(source: &[u8]) -> Vec<(usize, u32, 
     {
         return Vec::new();
     }
+    let pointer_names = pointer_declared_names(&tokens, text);
     let mut found = Vec::new();
     for index in 0..tokens.len() {
-        let Some((left, rvalue)) = simple_assignment_lhs(&tokens, text, index) else {
-            continue;
-        };
-        found.push((
-            tokens[left].start as usize,
-            tokens[left].line,
-            token_text(text, &tokens[left]).to_owned(),
-            rvalue,
-        ));
+        if let Some((byte, line, qualifier, rvalue, deref)) =
+            simple_assignment_lhs(&tokens, text, index)
+        {
+            let simple = !qualifier.contains('.') && !qualifier.contains("->");
+            if !deref && simple && pointer_names.contains(&qualifier.as_str()) {
+                continue;
+            }
+            found.push((byte, line, qualifier, rvalue, deref));
+        }
     }
     found
 }

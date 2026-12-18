@@ -678,6 +678,9 @@ fn cpp_assignment_operator_calls_resolve_to_the_member() -> io::Result<()> {
             "};\n",
             "inline Overloaded& Overloaded::operator=(const Overloaded& other) { return *this; }\n",
             "inline Overloaded& Overloaded::operator=(Overloaded&& other) { return *this; }\n",
+            "struct Holder {\n",
+            "  Value value;\n",
+            "};\n",
         ),
     )?;
     root.write(
@@ -692,6 +695,9 @@ fn cpp_assignment_operator_calls_resolve_to_the_member() -> io::Result<()> {
             "void assign_deleted(Deleted& a, const Deleted& b) { a = b; }\n",
             "void assign_overloaded(Overloaded& a, const Overloaded& b) { a = b; }\n",
             "void assign_moved(Overloaded& a) { a = Overloaded(); }\n",
+            "void assign_field(Holder& h, const Value& b) { h.value = b; }\n",
+            "void assign_deref(Value* p, const Value& b) { *p = b; }\n",
+            "void assign_pointer(Value* p, Value* q) { p = q; }\n",
         ),
     )?;
     let graph = graph_of(root.path())?;
@@ -741,6 +747,28 @@ fn cpp_assignment_operator_calls_resolve_to_the_member() -> io::Result<()> {
                 && target == "operator="
                 && *line == 9),
         "move overload must resolve:\n{calls:?}\n{text}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(source, target, line)| source == "assign_field"
+                && target == "operator="
+                && *line == 10),
+        "field receiver must resolve:\n{calls:?}\n{text}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(source, target, line)| source == "assign_deref"
+                && target == "operator="
+                && *line == 11),
+        "dereferenced receiver must resolve:\n{calls:?}\n{text}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(source, target, _)| source == "assign_pointer" && target == "operator="),
+        "pointer assignment must not call operator=:\n{calls:?}\n{text}"
     );
     Ok(())
 }

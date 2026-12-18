@@ -144,25 +144,29 @@ pub(super) fn builtin(name: &str) -> bool {
 /// Adds C++ `operator=` call references for simple assignment expressions on the engine
 /// fallback path (the fast path emits the same candidates from its token walk).
 #[cfg(feature = "lang-cpp")]
+fn cpp_operator_scope(facts: &Facts, line: u32) -> Option<u32> {
+    facts
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, symbol)| {
+            symbol.kind().is_callable()
+                && symbol.line <= line
+                && (symbol.end_line == 0 || line <= symbol.end_line)
+        })
+        .min_by_key(|(_, symbol)| (symbol.end_line.saturating_sub(symbol.line), symbol.line))
+        .map(|(index, _)| index as u32)
+}
+
+#[cfg(feature = "lang-cpp")]
 pub fn cpp_operator_references(source: &[u8], facts: &mut Facts) {
     let candidates = crate::extract::fast::c::operator_assignment_candidates(source);
-    for (byte, line, receiver, rvalue) in candidates {
-        let scope = facts
-            .symbols
-            .iter()
-            .enumerate()
-            .filter(|(_, symbol)| {
-                symbol.kind().is_callable()
-                    && symbol.line <= line
-                    && (symbol.end_line == 0 || line <= symbol.end_line)
-            })
-            .min_by_key(|(_, symbol)| (symbol.end_line.saturating_sub(symbol.line), symbol.line))
-            .map(|(index, _)| index as u32);
+    for (byte, line, receiver, rvalue, _) in candidates {
         facts.refs.push(Ref {
             kind: RefKind::Call,
             name: "operator=".into(),
             qualifier: Some(receiver.into()),
-            scope,
+            scope: cpp_operator_scope(facts, line),
             line,
             arity: if rvalue {
                 crate::domain::facts::CXX_OPERATOR_RVALUE
