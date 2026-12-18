@@ -660,6 +660,86 @@ fn cpp_constructor_calls_target_class_symbols() -> io::Result<()> {
 }
 
 #[test]
+fn c_macro_body_calls_resolve_at_the_expansion_site() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("c-macro-expansion")?;
+    root.write("defs.h", "int target(int x);\nint hidden_target(int x);\n")?;
+    root.write(
+        "defs.c",
+        "#include \"defs.h\"\nint target(int x) { return x; }\nint hidden_target(int x) { return x; }\n",
+    )?;
+    root.write(
+        "macro.h",
+        concat!(
+            "#define CALL_TARGET(x) target(x)\n",
+            "#define CALL_THROUGH(f, x) f(x)\n",
+            "#define ENABLED 1\n",
+            "#if defined(ENABLED)\n",
+            "#define ENABLED_CALL(x) target(x)\n",
+            "#else\n",
+            "#define ENABLED_CALL(x) hidden_target(x)\n",
+            "#endif\n",
+        ),
+    )?;
+    root.write(
+        "main.c",
+        concat!(
+            "#include \"defs.h\"\n",
+            "#include \"macro.h\"\n",
+            "int caller(void) { return CALL_TARGET(1); }\n",
+            "int via_param(int (*f)(int)) { return CALL_THROUGH(f, 1); }\n",
+            "int via_condition(void) { return ENABLED_CALL(1); }\n",
+        ),
+    )?;
+    root.write(
+        "other.c",
+        "#include \"macro.h\"\nint other(void) { return CALL_TARGET(2); }\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    let calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Calls)
+        .filter_map(|edge| {
+            let source = graph.symbols.get(edge.source as usize)?;
+            let target = graph.symbols.get(edge.target as usize)?;
+            Some((source.name.to_string(), target.name.to_string(), edge.line))
+        })
+        .collect();
+    assert!(
+        calls
+            .iter()
+            .any(|(source, target, line)| source == "caller" && target == "target" && *line == 3),
+        "macro body call must resolve at its expansion site: {calls:?}\n{text}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(source, target, _)| source == "other" && target == "target"),
+        "a macro body call must not resolve through a header the expansion site lacks: {calls:?}\n{text}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(source, target, _)| source == "via_param" && target == "target"),
+        "a macro parameter call must not become a project call: {calls:?}\n{text}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(source, target, _)| source == "via_condition" && target == "target"),
+        "the active conditional macro body must call target: {calls:?}\n{text}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(source, target, _)| source == "via_condition" && target == "hidden_target"),
+        "an inactive conditional macro branch must not call its target: {calls:?}\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_declaration_constructor_calls_target_class_symbols() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-declaration-constructor")?;
     root.write(

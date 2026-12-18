@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 184;
+pub const RESOLVE_VERSION: u32 = 185;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -134,6 +134,8 @@ struct Index<'a> {
     /// C-family include directories (root-relative) and direct includes per file.
     include_dirs: Vec<String>,
     includes: Vec<Vec<u32>>,
+    /// Call-like identifiers in C-family macro bodies, keyed by global macro symbol.
+    macro_calls: HashMap<u32, Vec<(Name, Option<Name>)>>,
     /// SQL tables and views per lowercase name (SQL identifiers ignore case).
     tables: HashMap<String, Ids>,
 }
@@ -594,6 +596,33 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        let mut macro_calls: HashMap<u32, Vec<(Name, Option<Name>)>> = HashMap::default();
+        for (file, facts) in input.facts.iter().enumerate() {
+            let Some(facts) = facts else { continue };
+            if !cfamily::is_cfamily(input.files[file].file_type) {
+                continue;
+            }
+            for reference in lock(&input.refs[file]).iter() {
+                if reference.kind != RefKind::Call {
+                    continue;
+                }
+                let Some(scope) = reference.scope else {
+                    continue;
+                };
+                if facts
+                    .symbols
+                    .get(scope as usize)
+                    .is_none_or(|symbol| symbol.kind() != SymKind::Macro)
+                {
+                    continue;
+                }
+                let key = base[file] + scope;
+                macro_calls
+                    .entry(key)
+                    .or_default()
+                    .push((reference.name, reference.qualifier));
+            }
+        }
         let mut index = Self {
             input,
             modules,
@@ -654,6 +683,7 @@ impl<'a> Index<'a> {
             global_usings: Vec::new(),
             include_dirs: cfamily::include_dirs(input.files, input.surfaces),
             includes: Vec::new(),
+            macro_calls,
             tables: HashMap::default(),
         };
         index.build_tables();
@@ -2236,6 +2266,57 @@ impl<'a> Index<'a> {
 
     // ---------------------------------------------------------------- references
 
+    fn macro_expansion_targets(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        targets: &[(u32, Confidence)],
+    ) -> Vec<(u32, Confidence)> {
+        let mut expanded = Vec::new();
+        let mut pending: Vec<u32> = targets
+            .iter()
+            .filter_map(|&(target, _)| {
+                (self.symbols.get(target as usize)?.kind == SymKind::Macro).then_some(target)
+            })
+            .collect();
+        let mut visited: Vec<u32> = Vec::new();
+        while let Some(macro_id) = pending.pop() {
+            if visited.contains(&macro_id) {
+                continue;
+            }
+            visited.push(macro_id);
+            let Some(calls) = self.macro_calls.get(&macro_id) else {
+                continue;
+            };
+            for &(name, qualifier) in calls {
+                let body = Ref {
+                    kind: RefKind::Call,
+                    name,
+                    qualifier,
+                    scope: reference.scope,
+                    line: reference.line,
+                    byte: reference.byte,
+                    arity: facts::NO_ARITY,
+                };
+                if let Outcome::Targets(found, confidence) = self.resolve_ref(file, imports, &body)
+                {
+                    for (target, target_confidence) in found {
+                        expanded.push((target, target_confidence.max(confidence)));
+                        if self
+                            .symbols
+                            .get(target as usize)
+                            .is_some_and(|symbol| symbol.kind == SymKind::Macro)
+                        {
+                            pending.push(target);
+                        }
+                    }
+                }
+            }
+        }
+        expanded
+    }
+
     fn resolve_file(&self, file: u32, imports: &Imports) -> Resolved {
         let mut resolved = Resolved {
             edges: Vec::new(),
@@ -2274,6 +2355,13 @@ impl<'a> Index<'a> {
         for (reference_index, reference) in references.iter().enumerate() {
             let local_reference = u32::try_from(reference_index).ok();
             let source = reference.scope.map_or(file_node, |scope| base + scope);
+            if cfamily::is_cfamily(file_type)
+                && reference.kind == RefKind::Call
+                && source < self.symbols.len() as u32
+                && self.symbols[source as usize].kind == SymKind::Macro
+            {
+                continue;
+            }
             if is_document
                 && (reference.kind == RefKind::EnvMention
                     || (reference.kind == RefKind::Mention
@@ -2467,7 +2555,12 @@ impl<'a> Index<'a> {
                 mention_owner = Some((source, *target - self.symbols.len() as u32));
             }
             match outcome {
-                Outcome::Targets(targets, confidence) => {
+                Outcome::Targets(mut targets, confidence) => {
+                    if cfamily::is_cfamily(file_type) && reference.kind == RefKind::Call {
+                        let expanded =
+                            self.macro_expansion_targets(file, imports, reference, &targets);
+                        targets.extend(expanded);
+                    }
                     let source_is_test = if file_type == Some(FileType::Rust) && source < file_node
                     {
                         let flags = self.symbols[source as usize].flags;

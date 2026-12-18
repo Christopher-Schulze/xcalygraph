@@ -147,6 +147,9 @@ pub(super) fn builtin(name: &str) -> bool {
 pub fn macro_references(source: &[u8], facts: &mut Facts) {
     let text = String::from_utf8_lossy(source);
     let lines: Vec<&str> = text.lines().collect();
+    let mut active = Some(true);
+    let mut conditionals: Vec<ConditionalFrame> = Vec::new();
+    let mut defined: Vec<String> = Vec::new();
     let mut index = 0;
     while index < lines.len() {
         let start = index;
@@ -164,6 +167,102 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
                 break;
             }
         }
+        if let Some(rest) = body.trim_start().strip_prefix('#').map(str::trim_start) {
+            let keyword_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let keyword = &rest[..keyword_end];
+            let argument = rest[keyword_end..].trim();
+            match keyword {
+                "if" | "ifdef" | "ifndef" => {
+                    let parent = active;
+                    let condition = if parent == Some(true) {
+                        match keyword {
+                            "if" => eval_c_condition(argument, &defined),
+                            "ifdef" => {
+                                let name = argument.split_whitespace().next().unwrap_or("");
+                                Some(defined.iter().any(|defined| defined == name))
+                            }
+                            "ifndef" => {
+                                let name = argument.split_whitespace().next().unwrap_or("");
+                                Some(!defined.iter().any(|defined| defined == name))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        parent.map(|_| false)
+                    };
+                    let (next, satisfied, unknown) = match condition {
+                        Some(true) => (Some(true), true, false),
+                        Some(false) => (Some(false), false, false),
+                        None => (None, false, true),
+                    };
+                    conditionals.push(ConditionalFrame {
+                        parent,
+                        satisfied,
+                        unknown,
+                        active: next,
+                    });
+                    active = next;
+                    continue;
+                }
+                "elif" => {
+                    if let Some(frame) = conditionals.last_mut() {
+                        let next = if frame.parent != Some(true) {
+                            frame.parent.map(|_| false)
+                        } else if frame.satisfied {
+                            Some(false)
+                        } else if frame.unknown {
+                            None
+                        } else {
+                            match eval_c_condition(argument, &defined) {
+                                Some(true) => {
+                                    frame.satisfied = true;
+                                    Some(true)
+                                }
+                                Some(false) => Some(false),
+                                None => {
+                                    frame.unknown = true;
+                                    None
+                                }
+                            }
+                        };
+                        frame.active = next;
+                        active = next;
+                    }
+                    continue;
+                }
+                "else" => {
+                    if let Some(frame) = conditionals.last_mut() {
+                        let next = if frame.parent != Some(true) {
+                            frame.parent.map(|_| false)
+                        } else if frame.satisfied {
+                            Some(false)
+                        } else if frame.unknown {
+                            None
+                        } else {
+                            frame.satisfied = true;
+                            Some(true)
+                        };
+                        frame.active = next;
+                        active = next;
+                    }
+                    continue;
+                }
+                "endif" => {
+                    if let Some(frame) = conditionals.pop() {
+                        active = frame.parent;
+                    }
+                    continue;
+                }
+                "undef" => {
+                    if active == Some(true) {
+                        let name = argument.split_whitespace().next().unwrap_or("");
+                        defined.retain(|defined| defined != name);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if !is_define {
             continue;
         }
@@ -176,24 +275,46 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
             continue;
         };
         let name = facts.symbols[scope].name;
+        let expand_calls = active == Some(true);
+        if expand_calls && !defined.iter().any(|defined| defined.as_str() == &*name) {
+            defined.push(name.to_string());
+        }
         // Skip `#define NAME(params)`: identifiers after the parameter list are the body.
         let after_name = body.split_once(name.as_ref()).map_or("", |(_, rest)| rest);
-        let body = match after_name.strip_prefix('(') {
-            Some(rest) => rest.split_once(')').map_or("", |(_, rest)| rest),
-            None => after_name,
+        let (body, parameters) = match after_name.strip_prefix('(') {
+            Some(rest) => rest
+                .split_once(')')
+                .map_or(("", ""), |(parameters, rest)| (rest, parameters)),
+            None => (after_name, ""),
         };
+        let parameters: Vec<&str> = parameters
+            .split(',')
+            .map(str::trim)
+            .filter(|parameter| !parameter.is_empty())
+            .collect();
         let mut seen: Vec<&str> = Vec::new();
-        for word in body.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
-            let identifier = word
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_alphabetic() || ch == '_');
-            if identifier
-                && word != &*name
-                && !seen.contains(&word)
-                && !builtin(word)
-                && !is_c_keyword(word)
-            {
+        let mut calls_seen: Vec<&str> = Vec::new();
+        let bytes = body.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            if !(byte.is_ascii_alphabetic() || byte == b'_') {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            at += 1;
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                at += 1;
+            }
+            let word = &body[start..at];
+            let mut next = at;
+            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            let call_like = next < bytes.len() && bytes[next] == b'(';
+            let valid = word != &*name && !builtin(word) && !is_c_keyword(word);
+            if valid && !seen.contains(&word) {
                 seen.push(word);
                 facts.refs.push(Ref {
                     kind: RefKind::Value,
@@ -205,8 +326,136 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
                     byte: crate::domain::facts::NO_BYTE,
                 });
             }
+            if expand_calls
+                && valid
+                && call_like
+                && !parameters.contains(&word)
+                && !calls_seen.contains(&word)
+            {
+                calls_seen.push(word);
+                facts.refs.push(Ref {
+                    kind: RefKind::Call,
+                    name: word.into(),
+                    qualifier: None,
+                    scope: u32::try_from(scope).ok(),
+                    line: number,
+                    arity: NO_ARITY,
+                    byte: crate::domain::facts::NO_BYTE,
+                });
+            }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct ConditionalFrame {
+    parent: Option<bool>,
+    satisfied: bool,
+    unknown: bool,
+    active: Option<bool>,
+}
+
+fn eval_c_condition(expression: &str, defined: &[String]) -> Option<bool> {
+    let expression = strip_outer_parens(expression.trim());
+    if expression.is_empty() {
+        return None;
+    }
+    if let Some(rest) = split_top_level(expression, "||") {
+        let left = eval_c_condition(rest.0, defined);
+        let right = eval_c_condition(rest.1, defined);
+        return match (left, right) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+    }
+    if let Some(rest) = split_top_level(expression, "&&") {
+        let left = eval_c_condition(rest.0, defined);
+        let right = eval_c_condition(rest.1, defined);
+        return match (left, right) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+    }
+    if let Some(rest) = expression.strip_prefix('!') {
+        return eval_c_condition(rest, defined).map(|value| !value);
+    }
+    if expression == "1" {
+        return Some(true);
+    }
+    if expression == "0" {
+        return Some(false);
+    }
+    if let Some(rest) = expression.strip_prefix("defined") {
+        let rest = rest.trim();
+        let name = if let Some(inner) = rest.strip_prefix('(') {
+            inner.strip_suffix(')').map(str::trim).unwrap_or("")
+        } else {
+            rest
+        };
+        if !name.is_empty() && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+            return Some(defined.iter().any(|defined| defined == name));
+        }
+        return None;
+    }
+    if expression
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_')
+    {
+        return None;
+    }
+    None
+}
+
+fn strip_outer_parens(mut expression: &str) -> &str {
+    loop {
+        let trimmed = expression.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return trimmed;
+        }
+        let mut depth = 0i32;
+        let mut wraps = true;
+        for (index, byte) in trimmed.bytes().enumerate() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 && index + 1 != trimmed.len() {
+                        wraps = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !wraps || depth != 0 {
+            return trimmed;
+        }
+        expression = &trimmed[1..trimmed.len() - 1];
+    }
+}
+
+fn split_top_level<'a>(expression: &'a str, operator: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = expression.as_bytes();
+    let operator = operator.as_bytes();
+    let mut depth = 0i32;
+    let mut index = 0;
+    while index + operator.len() <= bytes.len() {
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0 && &bytes[index..index + operator.len()] == operator => {
+                return Some((
+                    expression[..index].trim(),
+                    expression[index + operator.len()..].trim(),
+                ));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 fn is_c_keyword(word: &str) -> bool {
