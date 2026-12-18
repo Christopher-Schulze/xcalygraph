@@ -1,0 +1,9 @@
+sym 3-3 alias IntPtr parent=- owner= pub flags=0 sig="typedef int **IntPtr" doc=""
+sym 5-7 struct Buffer parent=- owner= pub flags=0 sig="struct Buffer" doc=""
+sym 9-12 fn collect_rows parent=- owner= priv flags=0 sig="static int **collect_rows(int **input)" doc=""
+import 1 "sys:Foundation/Foundation.h" names= alias=- reexport=false
+ref 10 Value input qualifier=- scope=collect_rows
+ref 11 Value local qualifier=- scope=collect_rows
+bind 9 "input": int declared scope=collect_rows
+bind 10 "local": int declared scope=collect_rows
+fields Buffer rows:int

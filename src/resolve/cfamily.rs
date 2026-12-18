@@ -250,13 +250,19 @@ impl Index<'_> {
         }
     }
 
-    /// Owning type name of a member: its parent type or its `Type::` qualifier.
+    /// Owning type name of a member: its parent type (with enclosing types) or its `Type::`
+    /// qualifier. A local class named like a nested class (`Handler` in a test function versus
+    /// `WriteBatch::Handler`) never owns the other's methods.
     pub(super) fn owner_name(&self, symbol: u32) -> String {
         let symbol_record = &self.symbols[symbol as usize];
         if symbol_record.parent != super::NONE {
             let parent = &self.symbols[symbol_record.parent as usize];
             if parent.kind.is_type() {
-                return parent.name.to_string();
+                return if is_cfamily(self.file_type(parent.file)) {
+                    self.type_chain_name(symbol_record.parent)
+                } else {
+                    parent.name.to_string()
+                };
             }
         }
         self.facts(symbol_record.file)
@@ -268,6 +274,44 @@ impl Index<'_> {
             .map(|local| local.owner)
             .unwrap_or_default()
             .to_string()
+    }
+
+    /// Qualified type name inside the C-family file set, excluding the namespace (C++ writes
+    /// `DBImpl::Put` inside `namespace leveldb`): enclosing nested types and the `Outer::Type`
+    /// qualifier of an out-of-line nested definition.
+    pub(super) fn type_chain_name(&self, type_symbol: u32) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        let mut current = type_symbol;
+        let mut prefix: Option<String> = None;
+        for _ in 0..32 {
+            let record = &self.symbols[current as usize];
+            parts.push(record.name.as_str());
+            if record.parent != super::NONE {
+                let parent = &self.symbols[record.parent as usize];
+                if parent.kind.is_type() {
+                    current = record.parent;
+                    continue;
+                }
+            }
+            if let Some(facts) = self.facts(record.file) {
+                let local = (current - self.base[record.file as usize]) as usize;
+                if let Some(owner) = facts
+                    .symbols
+                    .get(local)
+                    .map(|symbol| symbol.owner.as_ref())
+                    .filter(|owner| !owner.is_empty())
+                {
+                    prefix = Some(owner.to_string());
+                }
+            }
+            break;
+        }
+        parts.reverse();
+        let joined = parts.join("::");
+        match prefix {
+            Some(prefix) => format!("{prefix}::{joined}"),
+            None => joined,
+        }
     }
 
     /// C++ `ns::name`, `Type::member`, `ns::Type::member`: symbols whose qualified name ends with

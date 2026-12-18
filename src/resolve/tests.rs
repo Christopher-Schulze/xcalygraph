@@ -488,6 +488,246 @@ fn python_value_reads_flow_through_call_results() -> io::Result<()> {
 }
 
 #[test]
+fn c_nested_pointer_declarators_resolve_calls() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("c-nested-pointers")?;
+    fs::write(
+        root.path().join("a.c"),
+        concat!(
+            "typedef int **IntPtr;\n",
+            "struct Holder { int **values; };\n",
+            "static int **getgclist(int *o) { return 0; }\n",
+            "int main(void) {\n",
+            "  int **p = getgclist(0);\n",
+            "  return p != 0;\n",
+            "}\n",
+            "int café;\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("a.main -calls-> a.getgclist")),
+        "double-pointer function must resolve:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cpp_fixture_test_body_calls_fixture_methods() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-fixture-test")?;
+    fs::write(
+        root.path().join("fixture.hpp"),
+        concat!(
+            "class Fixture {\n",
+            " public:\n",
+            "  void Method();\n",
+            "  int **Rows();\n",
+            "};\n",
+            "class Decoy {\n",
+            " public:\n",
+            "  void Method();\n",
+            "};\n",
+        ),
+    )?;
+    fs::write(
+        root.path().join("fixture.cpp"),
+        concat!(
+            "#include \"fixture.hpp\"\n",
+            "void Fixture::Method() {}\n",
+            "int **Fixture::Rows() { return 0; }\n",
+            "void Decoy::Method() {}\n",
+        ),
+    )?;
+    fs::write(
+        root.path().join("fixture_test.cc"),
+        concat!(
+            "#include <gtest/gtest.h>\n",
+            "#include \"fixture.hpp\"\n",
+            "TEST_F(Fixture, DoesThing) {\n",
+            "    Method();\n",
+            "    Rows();\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let method = targets_at(&graph, "TEST_F", 4, crate::domain::graph::EdgeKind::Tests);
+    assert_eq!(
+        method.len(),
+        1,
+        "TEST_F body call must select the fixture method: {method:?}"
+    );
+    assert!(method[0].1.contains("Method()"), "{method:?}");
+    assert_eq!(method[0].0, Confidence::Exact);
+    assert!(
+        !method[0].1.contains("Decoy"),
+        "decoy fixture must not be selected: {method:?}"
+    );
+    let rows = targets_at(&graph, "TEST_F", 5, crate::domain::graph::EdgeKind::Tests);
+    assert_eq!(
+        rows.len(),
+        1,
+        "TEST_F body call to a nested-pointer method must resolve: {rows:?}"
+    );
+    assert!(rows[0].1.contains("Rows()"), "{rows:?}");
+    Ok(())
+}
+
+#[test]
+fn cpp_nested_types_do_not_shadow_top_level_types() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-nested-type-shadow")?;
+    fs::write(
+        root.path().join("iter.hpp"),
+        concat!(
+            "class Iterator {\n",
+            " public:\n",
+            "  virtual bool Valid() = 0;\n",
+            "};\n",
+            "class SkipList {\n",
+            " public:\n",
+            "  class Iterator {\n",
+            "   public:\n",
+            "    bool Valid();\n",
+            "  };\n",
+            "  void Use();\n",
+            "};\n",
+        ),
+    )?;
+    fs::write(
+        root.path().join("use.cc"),
+        concat!(
+            "#include \"iter.hpp\"\n",
+            "void check(Iterator* it) { it->Valid(); }\n",
+            "void SkipList::Use() { Iterator nested; nested.Valid(); }\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let targets = targets_at(&graph, "check", 2, EdgeKind::Calls);
+    assert_eq!(
+        targets.len(),
+        1,
+        "unqualified Iterator must select the top-level class: {targets:?}"
+    );
+    assert!(
+        targets[0].1.contains("virtual bool Valid"),
+        "nested class method must not shadow the top-level type: {targets:?}"
+    );
+    let nested = targets_at(&graph, "Use", 3, EdgeKind::Calls);
+    assert!(
+        nested
+            .iter()
+            .any(|(_, signature)| signature == "bool Valid()"),
+        "a method of the nested class still sees its nested type: {nested:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cpp_constructor_calls_target_class_symbols() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-constructor-target")?;
+    fs::write(
+        root.path().join("engine.hpp"),
+        concat!(
+            "class Engine {\n",
+            " public:\n",
+            "  explicit Engine(int x);\n",
+            "};\n",
+        ),
+    )?;
+    fs::write(
+        root.path().join("engine.cc"),
+        concat!(
+            "#include \"engine.hpp\"\n",
+            "Engine::Engine(int x) {}\n",
+            "void make() { Engine* e = new Engine(1); }\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Calls && edge.line == 3)
+        .filter_map(|edge| graph.symbols.get(edge.target as usize))
+        .filter(|target| target.name == "Engine")
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "new Engine must call the Engine class symbol: {calls:?}"
+    );
+    assert_eq!(calls[0].kind, crate::domain::facts::SymKind::Class);
+    Ok(())
+}
+
+#[test]
+fn cpp_typedef_functional_cast_is_a_type_use() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-typedef-cast")?;
+    fs::write(
+        root.path().join("cast.cc"),
+        concat!(
+            "typedef unsigned long Seq;\n",
+            "Seq decode(unsigned long v) { return v; }\n",
+            "Seq use() { return Seq(decode(1)); }\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    assert!(
+        !graph.edges.iter().any(|edge| {
+            edge.kind == EdgeKind::Calls
+                && graph
+                    .symbols
+                    .get(edge.target as usize)
+                    .is_some_and(|target| target.name == "Seq")
+        }),
+        "a functional cast to a typedef is not a call"
+    );
+    assert!(
+        graph.edges.iter().any(|edge| {
+            edge.kind == EdgeKind::Uses
+                && edge.line == 3
+                && graph
+                    .symbols
+                    .get(edge.target as usize)
+                    .is_some_and(|target| target.name == "Seq")
+        }),
+        "the typedef cast must be recorded as a type use"
+    );
+    Ok(())
+}
+
+#[test]
+fn objective_c_typeof_receivers_keep_their_type() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("objc-typeof")?;
+    fs::write(
+        root.path().join("Foo.m"),
+        concat!(
+            "#import <Foundation/Foundation.h>\n",
+            "@interface Foo : NSObject\n",
+            "- (void)work;\n",
+            "@end\n",
+            "@implementation Foo\n",
+            "- (void)run {\n",
+            "    __weak __typeof__(self) weakSelf = self;\n",
+            "    __strong __typeof__(weakSelf) strongSelf = weakSelf;\n",
+            "    [strongSelf work];\n",
+            "}\n",
+            "- (void)work {}\n",
+            "@end\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let calls = targets_at(&graph, "Foo.run", 9, crate::domain::graph::EdgeKind::Calls);
+    assert_eq!(
+        calls.len(),
+        1,
+        "__typeof__ receiver call must resolve: {calls:?}"
+    );
+    assert!(calls[0].1.contains("work"), "{calls:?}");
+    assert_eq!(calls[0].0, Confidence::Exact);
+    Ok(())
+}
+
+#[test]
 fn python_conditional_call_results_type_when_branches_agree() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("python-cond-call")?;
     fs::write(

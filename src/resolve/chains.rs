@@ -325,7 +325,9 @@ impl Index<'_> {
                 types.iter().find_map(|&part| {
                     let field_type = *self.field_types.get(&(part, step.name))?;
                     let owner = self.symbols[part as usize].file;
-                    self.resolve_type(owner, None, None, field_type)
+                    let scope = super::cfamily::is_cfamily(self.file_type(owner))
+                        .then(|| part - self.base[owner as usize]);
+                    self.resolve_type(owner, None, scope, field_type)
                         .map(|(types, _)| types)
                 })
             })

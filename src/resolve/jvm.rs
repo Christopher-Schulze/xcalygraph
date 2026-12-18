@@ -338,7 +338,11 @@ impl Index<'_> {
         types.iter().find_map(|&owner| {
             let field_type = self.field_types.get(&(owner, name))?;
             let owner_file = self.symbols[owner as usize].file;
-            Some(self.resolve_type(owner_file, None, None, field_type))
+            // C-family field types may name a type nested in the owning class (`Reporter*`,
+            // `CleanupNode`, `PosixLockTable`): resolve them in that class's scope.
+            let scope = super::cfamily::is_cfamily(self.file_type(owner_file))
+                .then(|| owner - self.base[owner_file as usize]);
+            Some(self.resolve_type(owner_file, None, scope, field_type))
         })
     }
 }

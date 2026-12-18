@@ -122,6 +122,8 @@ pub(super) fn builtin(name: &str) -> bool {
             | "fclose"
             | "fread"
             | "fwrite"
+            | "getenv"
+            | "secure_getenv"
             | "NULL"
             | "size_t"
             | "uint8_t"

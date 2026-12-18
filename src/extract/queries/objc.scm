@@ -4,12 +4,14 @@
 
 (function_definition declarator: (function_declarator declarator: (identifier) @name)) @definition.function
 (function_definition declarator: (function_declarator declarator: (parenthesized_declarator (identifier) @name))) @definition.function
-(function_definition
-  declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @definition.function
+; Any pointer depth, including a star before a parenthesized core; the engine unwraps the chain.
+(function_definition declarator: (pointer_declarator) @name) @definition.function
 ; Function declarations anywhere (prototypes inside bodies are rare); file-level variables at
 ; file level, in include guards and in namespaces or `extern "C"`.
 (declaration declarator: (function_declarator declarator: (identifier) @name)) @definition.function
 (declaration declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @definition.function
+; Nested pointers: the engine keeps only declarations whose chain reaches a function declarator.
+(declaration declarator: (pointer_declarator declarator: (pointer_declarator) @name)) @definition.function
 (function_definition type: (type_identifier) @return.type) @return
 (function_definition type: (struct_specifier name: (type_identifier) @return.type)) @return
 (struct_specifier name: (type_identifier) @name body: (_)) @definition.struct
@@ -18,6 +20,7 @@
 (enumerator name: (identifier) @name) @definition.constant
 (type_definition declarator: (type_identifier) @name) @definition.type
 (type_definition declarator: (pointer_declarator declarator: (type_identifier) @name)) @definition.type
+(type_definition declarator: (pointer_declarator declarator: (pointer_declarator) @name)) @definition.type
 (preproc_def name: (identifier) @name) @definition.macro
 (preproc_function_def name: (identifier) @name) @definition.macro
 ((declaration declarator: (init_declarator declarator: (identifier) @name)) @_top @definition.variable (#parent? @_top "translation_unit"))
@@ -44,15 +47,21 @@
 
 (parameter_declaration type: (_) @binding.type declarator: (identifier) @binding.name) @binding
 (parameter_declaration type: (_) @binding.type declarator: (pointer_declarator declarator: (identifier) @binding.name)) @binding
+(parameter_declaration type: (_) @binding.type declarator: (pointer_declarator declarator: (pointer_declarator) @binding.name)) @binding
 (declaration type: (_) @binding.type declarator: (identifier) @binding.name) @binding
 (declaration type: (_) @binding.type declarator: (pointer_declarator declarator: (identifier) @binding.name)) @binding
+(declaration type: (_) @binding.type declarator: (pointer_declarator declarator: (pointer_declarator) @binding.name)) @binding
 (declaration type: (_) @binding.type declarator: (init_declarator declarator: (identifier) @binding.name)) @binding
 (declaration
   type: (_) @binding.type
   declarator: (init_declarator declarator: (pointer_declarator declarator: (identifier) @binding.name))) @binding
+(declaration
+  type: (_) @binding.type
+  declarator: (init_declarator declarator: (pointer_declarator declarator: (pointer_declarator) @binding.name))) @binding
 
 (field_declaration type: (_) @field.type declarator: (field_identifier) @field.name) @field
 (field_declaration type: (_) @field.type declarator: (pointer_declarator declarator: (field_identifier) @field.name)) @field
+(field_declaration type: (_) @field.type declarator: (pointer_declarator declarator: (pointer_declarator) @field.name)) @field
 
 (call_expression
   function: (identifier) @_getenv

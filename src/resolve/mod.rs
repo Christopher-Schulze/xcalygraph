@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 179;
+pub const RESOLVE_VERSION: u32 = 181;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1532,6 +1532,15 @@ impl<'a> Index<'a> {
                 .filter(|&method| self.rust_impl_owner_matches(type_symbol, method))
                 .collect();
         }
+        if cfamily::is_cfamily(self.file_type(symbol.file)) {
+            // C++ nested and local classes can share a simple name (`Handler` inside a test
+            // function versus `WriteBatch::Handler`): only methods owned by this type match.
+            let wanted_owner = self.type_chain_name(type_symbol);
+            return methods
+                .into_iter()
+                .filter(|&method| self.owner_name(method) == wanted_owner)
+                .collect();
+        }
         if self.file_type(symbol.file) != Some(FileType::TypeScript) {
             return methods;
         }
@@ -1666,6 +1675,43 @@ impl<'a> Index<'a> {
                 .map(|types| (types, Confidence::Exact));
         }
         let module = self.module_of(file);
+        // C-family nested types are visible unqualified only inside their enclosing type
+        // (`SkipList<K,C>::Iterator` is not `leveldb::Iterator` in an unrelated file).
+        let cfamily = cfamily::is_cfamily(self.file_type(file));
+        let (scope_types, scope_owner): (Vec<u32>, Option<String>) = if cfamily {
+            self.facts(file)
+                .map(|facts| {
+                    let types: Vec<u32> = scope_chain(facts, scope)
+                        .map(|local| self.base[file as usize] + local)
+                        .collect();
+                    let owner = scope_chain(facts, scope).find_map(|local| {
+                        let symbol = facts.symbols.get(local as usize)?;
+                        (!symbol.owner.is_empty()).then(|| symbol.owner.to_string())
+                    });
+                    (types, owner)
+                })
+                .unwrap_or_default()
+        } else {
+            (Vec::new(), None)
+        };
+        let nested_visible = |symbol: u32| {
+            if !cfamily {
+                return true;
+            }
+            let Some(record) = self.symbols.get(symbol as usize) else {
+                return true;
+            };
+            if record.parent == NONE || !self.symbols[record.parent as usize].kind.is_type() {
+                return true;
+            }
+            if scope_types.contains(&record.parent) {
+                return true;
+            }
+            scope_owner.as_deref().is_some_and(|owner| {
+                let chain = self.type_chain_name(record.parent);
+                chain == owner || owner.ends_with(&format!("::{chain}"))
+            })
+        };
         if let Some((qualifier, last)) = split_qualified(name) {
             let found = self
                 .qualified_symbols(file, imports, scope, qualifier, last)
@@ -1720,6 +1766,7 @@ impl<'a> Index<'a> {
                 let mut local: Ids = self
                     .named_symbols(file, facts, name)
                     .filter(|(_, symbol)| *symbol.name == *name && symbol.kind().is_type())
+                    .filter(|(local, _)| nested_visible(self.base[file as usize] + *local as u32))
                     .map(|(local, _)| {
                         self.canonical_interface(self.base[file as usize] + local as u32)
                     })
@@ -1762,6 +1809,7 @@ impl<'a> Index<'a> {
             let visible: Vec<_> = types
                 .iter()
                 .copied()
+                .filter(|&symbol| nested_visible(symbol))
                 .filter(|&symbol| {
                     self.file_type(file) != Some(FileType::TypeScript)
                         || (self.symbols[symbol as usize].parent == NONE
@@ -1786,6 +1834,7 @@ impl<'a> Index<'a> {
                     let visible: Vec<_> = types
                         .iter()
                         .copied()
+                        .filter(|&symbol| nested_visible(symbol))
                         .filter(|&symbol| {
                             self.file_type(file) != Some(FileType::TypeScript)
                                 || (self.symbols[symbol as usize].parent == NONE
@@ -1814,6 +1863,7 @@ impl<'a> Index<'a> {
             .flatten()
             .copied()
             .filter(|&s| self.symbols[s as usize].kind.is_type())
+            .filter(|&s| nested_visible(s))
             .filter(|&s| {
                 self.file_type(file) != Some(FileType::Rust)
                     || self.file_type(self.symbols[s as usize].file) == Some(FileType::Rust)
@@ -2447,12 +2497,13 @@ impl<'a> Index<'a> {
                     for (target, target_confidence) in targets {
                         // Go T(x) converts a value when T resolves to a type; it does not call T.
                         let kind = if reference.kind == RefKind::Call
-                            && file_type == Some(FileType::Go)
-                            && self
-                                .symbols
-                                .get(target as usize)
-                                .is_some_and(|s| s.kind.is_type())
-                        {
+                            && self.symbols.get(target as usize).is_some_and(|s| {
+                                (file_type == Some(FileType::Go) && s.kind.is_type())
+                                    || (file_type == Some(FileType::Cpp)
+                                        && s.kind == SymKind::Alias)
+                            }) {
+                            // Go `T(x)` type conversion and a C++ functional cast to a typedef:
+                            // a type use, not an invocation.
                             EdgeKind::Uses
                         } else {
                             kind
@@ -4393,6 +4444,7 @@ impl<'a> Index<'a> {
                             .cloned()
                             .unwrap_or_default();
                         let mut fan_out = Vec::new();
+                        let mut dispatched = 0usize;
                         let caller_is_test = self.input.files[file as usize].role == Role::Test
                             || reference.scope.is_some_and(|scope| {
                                 self.is_test(self.base[file as usize] + scope)
@@ -4402,7 +4454,11 @@ impl<'a> Index<'a> {
                             if self.is_test(implementation) && !caller_is_test {
                                 continue;
                             }
-                            fan_out.extend(self.members_direct(implementation, name));
+                            let members = self.members_direct(implementation, name);
+                            if !members.is_empty() {
+                                dispatched += 1;
+                            }
+                            fan_out.extend(members);
                         }
                         // Methods of interface-annotated object literals (`const h: Handler`).
                         if let Some(methods) = self.literal_implementations.get(&type_symbol) {
@@ -4413,10 +4469,16 @@ impl<'a> Index<'a> {
                                 if self.is_test(method) && !caller_is_test {
                                     continue;
                                 }
+                                dispatched += 1;
                                 fan_out.push(method);
                             }
                         }
-                        if fan_out.len() <= MAX_DISPATCH {
+                        let dispatch_count = if cfamily::is_cfamily(self.file_type(file)) {
+                            dispatched
+                        } else {
+                            fan_out.len()
+                        };
+                        if dispatch_count <= MAX_DISPATCH {
                             targets.extend(
                                 fan_out
                                     .into_iter()
@@ -4778,9 +4840,11 @@ impl<'a> Index<'a> {
                     owner_file = augmentation_file;
                 }
             }
-            let field_scope = (self.file_type(owner_file) == Some(FileType::TypeScript)
-                && concrete.is_none()
-                && self.symbols[type_symbol as usize].file == owner_file)
+            let same_file_cfamily = cfamily::is_cfamily(self.file_type(owner_file))
+                && self.symbols[type_symbol as usize].file == owner_file;
+            let field_scope = ((self.file_type(owner_file) == Some(FileType::TypeScript)
+                && concrete.is_none())
+                || same_file_cfamily)
                 .then(|| type_symbol - self.base[owner_file as usize]);
             #[cfg(feature = "lang-typescript")]
             if self.file_type(owner_file) == Some(FileType::TypeScript)
@@ -4912,6 +4976,30 @@ impl<'a> Index<'a> {
         } else {
             Confidence::Inferred
         };
+        if let Some(expression) = binding.type_name.strip_prefix(facts::TYPEOF_PREFIX) {
+            // Objective-C `__typeof__(self) weakSelf`: the binding takes the type of the
+            // expression, resolved through the same receiver chain as a member access.
+            let chain: smallvec::SmallVec<[&str; 4]> =
+                expression.split('.').map(str::trim).collect();
+            if chain.is_empty() || chain.iter().any(|step| !is_identifier(step)) {
+                return None;
+            }
+            let reference = Ref {
+                kind: RefKind::Value,
+                name: Name::new(chain[0]),
+                qualifier: None,
+                scope,
+                line: binding.line,
+                byte: binding.value_byte,
+                arity: facts::NO_ARITY,
+            };
+            return match self.receiver_type(file, imports, &reference, &chain) {
+                Receiver::Known(types, type_confidence) => {
+                    Some((types, confidence.max(type_confidence)))
+                }
+                _ => None,
+            };
+        }
         if let Some(types) = self.rust_generic_bound_types(file, imports, scope, &binding.type_name)
         {
             return (!types.is_empty()).then_some((types, Confidence::Exact));

@@ -288,6 +288,9 @@ pub const RUST_CONTAINERS: [&str; 18] = [
 /// Marks a declared Rust type kept with its arguments, because a standard container or tuple
 /// says nothing without them (`type:Option<Store>`).
 pub const FULL_TYPE_PREFIX: &str = "type:";
+/// Binding type prefix of an Objective-C `__typeof__(expr)` declaration: the binding takes the
+/// type of the expression (resolved during resolution).
+pub const TYPEOF_PREFIX: &str = "typeof:";
 /// Chain steps that are no member access: an item of a loop, an indexed element, the value inside
 /// `Some` or `Ok`, the parameter N of a closure passed to the call before it, the tuple part N.
 pub const STEP_ITEM: &str = "#item";

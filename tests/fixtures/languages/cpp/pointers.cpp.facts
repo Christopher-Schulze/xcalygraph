@@ -1,0 +1,13 @@
+sym 1-1 alias IntPtr parent=- owner= pub flags=0 sig="typedef int **IntPtr" doc=""
+sym 3-8 class Table parent=- owner= pub flags=0 sig="class Table" doc=""
+sym 5-5 method find parent=Table owner=Table pub flags=8 sig="int **find(int **p)" doc=""
+sym 10-13 fn find parent=- owner=Table pub flags=0 sig="int **Table::find(int **p)" doc=""
+sym 15-17 fn alias parent=- owner= pub flags=0 sig="int *&alias(int *&slot)" doc=""
+ref 11 Value p qualifier=- scope=find
+ref 12 Value cursor qualifier=- scope=find
+ref 16 Value slot qualifier=- scope=alias
+bind 5 "p": int declared scope=find
+bind 10 "p": int declared scope=find
+bind 11 "cursor": int declared scope=find
+bind 15 "slot": int declared scope=alias
+fields Table rows_:int

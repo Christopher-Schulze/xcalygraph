@@ -1066,11 +1066,13 @@ impl<'a> Skim<'a> {
             next = scan;
         }
         let probe = self.sig(next);
-        // A destructor name is a `destructor_name` node in the grammar: no engine
-        // definition pattern matches it, so walk everything but emit no symbol.
+        // Inline destructors are `destructor_name` declarations without an engine definition
+        // pattern; out-of-line destructor definitions (`A::~A()`) match the engine's qualified
+        // destructor pattern and keep their class scope.
         let dtor = self
             .prev_sig(name_idx)
             .is_some_and(|prev| self.punct(prev, b'~'));
+        let emit = !dtor || !owner.is_empty();
         let doc = self.def_doc(start);
         let name_start = self.tokens[name_idx].start as usize;
         let push_def = |skim: &mut Self, def_end: usize, body_brace: Option<usize>| {
@@ -1088,7 +1090,7 @@ impl<'a> Skim<'a> {
         if self.punct(probe, b'{') {
             let close = self.matching(probe, b'{', b'}')?;
             self.walk_body(probe + 1, close)?;
-            if !dtor {
+            if emit {
                 push_def(
                     self,
                     self.tokens[close].end as usize,
@@ -1099,7 +1101,7 @@ impl<'a> Skim<'a> {
             return Ok(self.sig(close + 1));
         }
         if self.punct(probe, b';') {
-            if !dtor {
+            if emit {
                 push_def(self, self.tokens[probe].end as usize, None);
                 self.note()?;
             }
@@ -1113,7 +1115,7 @@ impl<'a> Skim<'a> {
             if seek >= end {
                 return Err(());
             }
-            if !dtor {
+            if emit {
                 push_def(self, self.tokens[seek].end as usize, None);
                 self.note()?;
             }
@@ -1496,12 +1498,11 @@ impl<'a> Skim<'a> {
             let Some(name_idx) = name_idx else {
                 return Err(());
             };
-            // Pointer stars around a parenthesized core, by position: the engine's
-            // function patterns cover stars before the core (`*(f)(...)`, a
-            // declaration only) and a bare core (`(f)(...)`), never stars inside
-            // the core before the name (`(*f)(...)`).
+            // Pointer stars around a parenthesized core, by position: stars inside the core
+            // before the name (`(*f)(...)`) have no engine pattern; a star before the core
+            // (`lua_State *(f)(...)`) bails for definitions because the skim's expression
+            // parity on such units is unproven, while the engine extracts it.
             let mut stars_before_core = 0u32;
-            let mut stars_inside_core = 0u32;
             if parenthesized && is_function && !typedef {
                 let mut seen_paren = false;
                 for index in pos..name_idx {
@@ -1509,14 +1510,10 @@ impl<'a> Skim<'a> {
                         seen_paren = true;
                     } else if self.punct(index, b'*') {
                         if seen_paren {
-                            stars_inside_core += 1;
-                        } else {
-                            stars_before_core += 1;
+                            return Err(());
                         }
+                        stars_before_core += 1;
                     }
-                }
-                if stars_inside_core > 0 {
-                    return Err(());
                 }
             }
             if typedef {
@@ -1539,7 +1536,7 @@ impl<'a> Skim<'a> {
             };
             let is_init = self.punct(probe, b'=');
             let kind: Option<SymKind> = if typedef {
-                if !is_function && !parenthesized && !array && stars <= 1 {
+                if !is_function && !parenthesized && !array {
                     Some(SymKind::Alias)
                 } else {
                     None
@@ -1557,12 +1554,7 @@ impl<'a> Skim<'a> {
             } else {
                 None
             };
-            let bind = !typedef
-                && !is_function
-                && !parenthesized
-                && !array
-                && stars <= 1
-                && type_range.is_some();
+            let bind = !typedef && !is_function && !parenthesized && !array && type_range.is_some();
             if self.punct(probe, b'=') {
                 let auto_override = if self.cpp
                     && type_range.is_some_and(|(ts, te)| self.src[ts..te].trim() == "auto")
@@ -1599,10 +1591,6 @@ impl<'a> Skim<'a> {
                 if !is_function || !records.is_empty() {
                     return Err(());
                 }
-                // The engine's function-definition patterns miss the
-                // pointer-before-parenthesized-core shape
-                // (`lua_State *(f) (void) { ... }`): no function symbol there,
-                // so the skim must not emit one either.
                 if parenthesized && stars_before_core > 0 {
                     return Err(());
                 }
@@ -2497,7 +2485,7 @@ impl<'a> Skim<'a> {
         if pos >= end || self.punct(pos, b'.') {
             return Ok(None);
         }
-        let (name_idx, is_function, stars, parenthesized, array, nested, after, _) =
+        let (name_idx, is_function, _, parenthesized, array, nested, after, _) =
             self.declarator(pos, 0)?;
         for binding in nested {
             self.bindings.push(binding);
@@ -2513,7 +2501,7 @@ impl<'a> Skim<'a> {
             // A bare identifier entry: a K&R parameter list this slice does not reproduce.
             return Err(());
         }
-        if is_function || parenthesized || array || stars > 1 {
+        if is_function || parenthesized || array {
             return Ok(None);
         }
         let Some((type_start, type_end)) = type_range else {
@@ -2543,9 +2531,35 @@ impl<'a> Skim<'a> {
             index = self.sig(index + 1);
         }
         let mut tag: Option<usize> = None;
+        let mut qualified_owner = String::new();
         if index < self.tokens.len() && self.tokens[index].kind == Tok::Word {
-            tag = Some(index);
-            index = self.sig(index + 1);
+            let first = index;
+            let mut last = index;
+            let mut owner_end = self.tokens[last].end as usize;
+            index = self.sig(last + 1);
+            if self.cpp {
+                loop {
+                    let colon = index;
+                    if !self.punct(colon, b':') {
+                        break;
+                    }
+                    let second = self.sig(colon + 1);
+                    if !self.punct(second, b':') {
+                        break;
+                    }
+                    let next = self.sig(second + 1);
+                    if next >= self.tokens.len() || self.tokens[next].kind != Tok::Word {
+                        break;
+                    }
+                    owner_end = self.tokens[last].end as usize;
+                    last = next;
+                    index = self.sig(last + 1);
+                }
+            }
+            tag = Some(last);
+            if last != first {
+                qualified_owner = self.src[self.tokens[first].start as usize..owner_end].to_owned();
+            }
         }
         if is_class && self.word_is(index, "final") {
             index = self.sig(index + 1);
@@ -2600,7 +2614,7 @@ impl<'a> Skim<'a> {
                 self.note()?;
                 self.defs.push(RawDef {
                     name: self.text_at(tag_idx).to_owned(),
-                    owner: String::new(),
+                    owner: qualified_owner.clone(),
                     kind: if is_enum {
                         SymKind::Enum
                     } else if is_class {
@@ -2794,16 +2808,8 @@ impl<'a> Skim<'a> {
                     // Anonymous bitfield: no declarator name.
                     pos = self.skip_field_width(pos + 1, close)?;
                 } else {
-                    let (
-                        name_idx,
-                        is_function,
-                        stars,
-                        parenthesized,
-                        array,
-                        param_bindings,
-                        after,
-                        _,
-                    ) = self.declarator(pos, 0)?;
+                    let (name_idx, is_function, _, parenthesized, array, param_bindings, after, _) =
+                        self.declarator(pos, 0)?;
                     for binding in param_bindings {
                         self.bindings.push(binding);
                         self.note()?;
@@ -2814,7 +2820,6 @@ impl<'a> Skim<'a> {
                     if !is_function
                         && !parenthesized
                         && !array
-                        && stars <= 1
                         && let Some(name_idx) = name_idx
                     {
                         candidate = Some(self.text_at(name_idx).to_owned());
@@ -3518,11 +3523,17 @@ impl<'a> Skim<'a> {
             return false;
         }
         let mut pos = self.sig(pos);
-        if pos < end && self.punct(pos, b'*') {
-            // Pointer declarator: a name or parenthesized core must follow the
-            // stars (`le *= 2` is an assignment, never a declaration).
-            while pos < end && self.punct(pos, b'*') {
+        if pos < end && (self.punct(pos, b'*') || (self.cpp && self.punct(pos, b'&'))) {
+            // Pointer/reference declarator: a name or parenthesized core must follow
+            // the stars and references (`le *= 2` is an assignment, never a declaration).
+            while pos < end && (self.punct(pos, b'*') || (self.cpp && self.punct(pos, b'&'))) {
                 pos = self.sig(pos + 1);
+                while pos < end
+                    && self.tokens[pos].kind == Tok::Word
+                    && is_qualifier(self.text_at(pos))
+                {
+                    pos = self.sig(pos + 1);
+                }
             }
             return pos < end && (self.tokens[pos].kind == Tok::Word || self.punct(pos, b'('));
         }
@@ -5062,6 +5073,12 @@ impl<'a> Skim<'a> {
             } else {
                 def.owner.clone()
             };
+            if kind == SymKind::Fn
+                && !owner.is_empty()
+                && def.name.as_str() == owner.rsplit("::").next().unwrap_or(owner.as_str())
+            {
+                kind = SymKind::Method;
+            }
             let node_text = src.get(def.start..def.end).unwrap_or_default();
             let inherited = parent.map_or(0, |p| symbols[p].flags & facts::FLAG_TEST);
             let definition = Definition {
@@ -5459,6 +5476,11 @@ mod tests {
         "typedef void (*Pfunc)(void);\n",
         "const char *(f) (lua_State *L, int idx);\n",
         "void f(void) { le *= 2; }\n",
+        "static int **getgclist(int *o) { return 0; }\n",
+        "int **make(void);\n",
+        "void f(int **pp, char **names) { int **local = pp; }\n",
+        "struct S { int **values; };\n",
+        "typedef int **IntPtr;\n",
     ];
 
     const BAIL_FIXTURES: &[&str] = &[
@@ -5604,6 +5626,16 @@ mod tests {
         "void f(void) { x = Foo<a::b::T>; }\n",
         "void f(void) { auto* p = new ns::Thing<int>(); }\n",
         "void f(void) { auto* p = new Thing<int>(); }\n",
+        "int **get(void) { return 0; }\n",
+        "int **AP::M(int **p) { return p; }\n",
+        "int *&ref(int **p) { return *p; }\n",
+        "class A { int **p; int **get(void); };\n",
+        "void f(int **pp, int *&ref) { int **local = pp; int *&alias = ref; }\n",
+        "typedef int **IntPtr;\n",
+        "struct DBImpl::CompactionState { int x; };\n",
+        "class A { public: ~A(); };\nA::~A() {}\n",
+        "class Version::LevelFileNumIterator : public Iterator {};\n",
+        "DBImpl::DBImpl(const Options& o) {}\n",
     ];
 
     const CPP_BAIL_FIXTURES: &[&str] = &[

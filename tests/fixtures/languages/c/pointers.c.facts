@@ -1,0 +1,10 @@
+sym 1-1 alias IntPtr parent=- owner= pub flags=0 sig="typedef int **IntPtr" doc=""
+sym 3-5 struct Holder parent=- owner= pub flags=0 sig="struct Holder" doc=""
+sym 7-9 fn getgclist parent=- owner= priv flags=0 sig="static int **getgclist(int *o)" doc=""
+sym 11-14 fn read_rows parent=- owner= pub flags=0 sig="int read_rows(int **rows, char **names)" doc=""
+ref 12 Value rows qualifier=- scope=read_rows
+bind 7 "o": int declared scope=getgclist
+bind 11 "names": char declared scope=read_rows
+bind 11 "rows": int declared scope=read_rows
+bind 12 "local": int declared scope=read_rows
+fields Holder values:int

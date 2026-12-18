@@ -1192,7 +1192,15 @@ fn collect(
         let key = primary_node.id();
         let line = row(primary_node);
         if let Some(kind) = primary.strip_prefix("definition.") {
-            let Some(name) = get("name") else { continue };
+            let Some(captured_name) = get("name") else {
+                continue;
+            };
+            let (name, derived_owner, saw_function, wrapped) = declarator_capture(captured_name);
+            // A nested-pointer declaration pattern also matches pointer variables; only the
+            // declarations whose declarator reaches a function suffix name functions/methods.
+            if wrapped && matches!(kind, "function" | "method") && !saw_function {
+                continue;
+            }
             let Some(name_text) = normalize_captured_name(path, name, text(name)) else {
                 continue;
             };
@@ -1206,7 +1214,7 @@ fn collect(
             if kind == "type" {
                 entry.name_line = row(name);
             }
-            if let Some(owner) = get("owner") {
+            if let Some(owner) = get("owner").or(derived_owner) {
                 entry.owner = Some(type_name(text(owner)));
             } else if let Some(owner) = rust_associated_type_owner(primary_node, path) {
                 entry.owner = Some(type_name(text(owner)));
@@ -1617,14 +1625,22 @@ fn collect(
                     }
                 }
                 "binding" => {
+                    let resolved_name = get("binding.name").map(declarator_capture);
+                    // A nested-pointer binding pattern also matches function declarators;
+                    // only plain declarators bind values.
+                    if resolved_name
+                        .is_some_and(|(_, _, saw_function, wrapped)| wrapped && saw_function)
+                    {
+                        continue;
+                    }
                     let entry = bindings.entry(key).or_default();
                     entry.position = primary_node.start_byte();
                     entry.line = line;
                     entry.visibility = super::bindings::visibility(path, primary_node);
                     entry.reassignment = super::bindings::javascript(path)
                         && primary_node.kind() == "assignment_expression";
-                    if let Some(node) = get("binding.name") {
-                        entry.name = Some(Name::new(text(node)));
+                    if let Some((name, _, _, _)) = resolved_name {
+                        entry.name = Some(Name::new(text(name)));
                     }
                     if let Some(node) = get("binding.type").filter(|node| {
                         // `const x: T = value as U`: the annotation declares the type, the
@@ -1635,7 +1651,15 @@ fn collect(
                             && primary_node.child_by_field_name("type").is_some())
                     }) {
                         let type_text = text(node);
-                        entry.type_name = Some(if path.ends_with(".jl") {
+                        entry.type_name = Some(if node.kind() == "typeof_specifier" {
+                            // Objective-C `__typeof__(self) weakSelf`: the binding takes the
+                            // type of the argument expression (resolved during resolution).
+                            let argument = node
+                                .named_child(0)
+                                .map(|argument| facts::normalize_space(text(argument)))
+                                .unwrap_or_default();
+                            format!("{}{argument}", facts::TYPEOF_PREFIX).into()
+                        } else if path.ends_with(".jl") {
                             facts::normalize_space(type_text).into()
                         } else if let Some(element) =
                             super::bindings::declared_element(path, node, source)
@@ -1776,6 +1800,14 @@ fn collect(
                     }
                     // Java and Go permit several field names in one declaration.
                     let name = get("field.name");
+                    // A nested-pointer field pattern also matches method declarations; only
+                    // plain declarators define fields.
+                    if name.is_some_and(|node| {
+                        let (_, _, saw_function, wrapped) = declarator_capture(node);
+                        wrapped && saw_function
+                    }) {
+                        continue;
+                    }
                     let position = name
                         .filter(|_| path.ends_with(".java") || path.ends_with(".go"))
                         .unwrap_or(primary_node);
@@ -1795,6 +1827,7 @@ fn collect(
                             #[cfg(not(feature = "lang-typescript"))]
                             let _ = literal;
                         } else {
+                            let (node, _, _, _) = declarator_capture(node);
                             entry.name = normalize_captured_name(path, node, text(node))
                                 .map(|name| FieldName::Text(name.to_string()));
                         }
@@ -2513,6 +2546,21 @@ fn assemble(assembly: Assembly) -> Parsed {
                     .map(|p| symbols[p].name.to_string())
             })
             .unwrap_or_default();
+        // An out-of-line C++ constructor definition (`DBImpl::DBImpl`) is a method, not an
+        // unqualified function; call sites name the class type, not the constructor symbol.
+        let cpp = path.rsplit('.').next().is_some_and(|extension| {
+            matches!(
+                extension,
+                "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal"
+            )
+        });
+        if cpp
+            && kind == SymKind::Fn
+            && !owner.is_empty()
+            && def.name.as_str() == owner.rsplit("::").next().unwrap_or(owner.as_str())
+        {
+            kind = SymKind::Method;
+        }
         let decorations = decorations(node, source);
         let node_text = text(node);
         let inherited = parent.map_or(0, |p| symbols[p].flags & facts::FLAG_TEST);
@@ -3375,6 +3423,50 @@ fn is_primary(name: &str) -> bool {
                 | "package"
                 | "literal"
         )
+}
+
+/// Unwraps a C-family declarator chain captured as `@name` or `@binding.name`: the grammars
+/// wrap every `*`, `&`, `(...)` and function suffix in its own node, so a query cannot
+/// enumerate arbitrary pointer depth (`char **f()`, `int *&x`). Returns the bound name node,
+/// the `Type::` qualifier node of a qualified declarator, whether a `function_declarator` was
+/// crossed, and whether the capture was a declarator wrapper at all.
+fn declarator_capture(mut node: Node) -> (Node, Option<Node>, bool, bool) {
+    let mut owner = None;
+    let mut saw_function = false;
+    let mut wrapped = false;
+    for _ in 0..64 {
+        match node.kind() {
+            "pointer_declarator" | "function_declarator" => {
+                wrapped = true;
+                if node.kind() == "function_declarator" {
+                    saw_function = true;
+                }
+                let Some(inner) = node.child_by_field_name("declarator") else {
+                    break;
+                };
+                node = inner;
+            }
+            "reference_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
+                wrapped = true;
+                let Some(inner) = node.named_child(0) else {
+                    break;
+                };
+                node = inner;
+            }
+            "qualified_identifier" => {
+                wrapped = true;
+                let Some(name) = node.child_by_field_name("name") else {
+                    break;
+                };
+                if owner.is_none() {
+                    owner = node.child_by_field_name("scope");
+                }
+                node = name;
+            }
+            _ => break,
+        }
+    }
+    (node, owner, saw_function, wrapped)
 }
 
 fn normalize_captured_name(path: &str, node: Node, name: &str) -> Option<Name> {
