@@ -660,6 +660,45 @@ fn cpp_constructor_calls_target_class_symbols() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_declaration_constructor_calls_target_class_symbols() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-declaration-constructor")?;
+    root.write(
+        "main.cc",
+        "class Engine {\n public:\n  explicit Engine(int x);\n};\nclass Decoy {\n public:\n  Engine(int x);\n};\ntypedef int Seq;\nenum Color { Red };\nvoid make() {\n  Engine e(1);\n  Engine copy = e;\n  Engine* p = nullptr;\n  const Engine& r = e;\n  Seq s = 1;\n  Color c = Red;\n  (void)copy; (void)p; (void)r; (void)s; (void)c;\n}\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Calls)
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            Some((edge.line, target.name.to_string(), target.kind))
+        })
+        .collect();
+    assert!(
+        calls.iter().any(|(line, name, kind)| {
+            *line == 12 && name == "Engine" && *kind == crate::domain::facts::SymKind::Class
+        }),
+        "{calls:?}\n{}",
+        render(&graph)
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(line, name, _)| (13..=15).contains(line) && name == "Engine"),
+        "copy-initialized, pointer and reference declarations must not call the constructor: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, name, _)| name == "Seq" || name == "Color"),
+        "typedef and enum declarations must not be constructor calls: {calls:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_typedef_functional_cast_is_a_type_use() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-typedef-cast")?;
     fs::write(

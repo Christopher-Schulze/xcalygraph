@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 183;
+pub const RESOLVE_VERSION: u32 = 184;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2521,7 +2521,7 @@ impl<'a> Index<'a> {
                             && self.symbols.get(target as usize).is_some_and(|s| {
                                 (file_type == Some(FileType::Go) && s.kind.is_type())
                                     || (file_type == Some(FileType::Cpp)
-                                        && s.kind == SymKind::Alias)
+                                        && matches!(s.kind, SymKind::Alias | SymKind::Enum))
                             }) {
                             // Go `T(x)` type conversion and a C++ functional cast to a typedef:
                             // a type use, not an invocation.

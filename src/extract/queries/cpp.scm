@@ -75,6 +75,14 @@
 (base_class_clause (template_type name: (type_identifier) @name)) @reference.inherit
 (base_class_clause (qualified_identifier scope: (_) @qualifier name: (type_identifier) @name)) @reference.inherit
 
+; Value declarations with a user type construct a temporary/default object (`Slice key;`,
+; `Writer w(&mutex_)`); pointer and reference declarators are not constructor calls.
+(declaration type: (type_identifier) @name declarator: (identifier)) @reference.call
+(declaration
+  type: (type_identifier) @name
+  declarator: (init_declarator
+    declarator: (identifier)
+    value: (argument_list))) @reference.call
 (call_expression function: (identifier) @name) @reference.call
 (call_expression function: (qualified_identifier scope: (_) @qualifier name: (identifier) @name)) @reference.call
 (call_expression function: (field_expression argument: (_) @qualifier field: (field_identifier) @name)) @reference.call
