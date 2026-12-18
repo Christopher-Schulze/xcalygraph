@@ -7,6 +7,9 @@
 (struct_item name: (type_identifier) @name) @definition.struct
 (union_item name: (type_identifier) @name) @definition.struct
 (enum_item name: (type_identifier) @name) @definition.enum
+; Enum variants are constants owned by the enum (the JVM `enum_constant` precedent): unit,
+; tuple and struct variants alike. `Type::ASSOC` shares the syntax; resolution disambiguates.
+(enum_variant name: (identifier) @name) @definition.constant
 (trait_item name: (type_identifier) @name) @definition.trait
 (type_item name: (type_identifier) @name) @definition.type
 (const_item name: (identifier) @name) @definition.constant
@@ -175,7 +178,6 @@
 
 ; Identifiers used as values in callback positions: arguments, literals, returns, assignments.
 (arguments (identifier) @name @reference.value)
-(arguments (scoped_identifier path: (_) @qualifier name: (identifier) @name) @reference.value)
 (field_initializer value: (identifier) @name @reference.value)
 (let_declaration value: (identifier) @name @reference.value)
 (return_expression (identifier) @name @reference.value)
@@ -191,6 +193,11 @@
 ((token_tree (identifier) @qualifier . "::" . [(identifier) (primitive_type)] @name . (token_tree) @reference.call)
  (#match? @reference.call "^\\("))
 (shorthand_field_initializer (identifier) @name @reference.value)
-; `Enum::Variant` in expressions and patterns names the enum.
+; Scoped paths in expression and pattern position carry two relations: the head names its
+; type or module (`Type::assoc` uses the type), and the leaf is the precise target with the
+; path as qualifier (`Enum::Variant` uses the variant). The engine drops nested path segments,
+; call functions, macro paths and use trees for the value capture
+; (`src/extract/engine.rs`, the rust scoped-identifier filter).
 (scoped_identifier path: (identifier) @name) @reference.type
 (tuple_struct_pattern type: (scoped_identifier path: (identifier) @name)) @reference.type
+(scoped_identifier path: (_) @qualifier name: (identifier) @name) @reference.value

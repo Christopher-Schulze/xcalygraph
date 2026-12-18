@@ -104,10 +104,14 @@ fn builtin(name: &str) -> bool {
 /// `pub` items, plus methods of public traits and of trait implementations, which are as
 /// visible as the trait.
 fn exported(definition: &Definition) -> bool {
+    // Enum variants carry no own visibility; they are as visible as their enum.
     definition.text.starts_with("pub ")
         || definition.text.starts_with("pub\n")
         || definition.in_trait_impl
-        || matches!(definition.parent, Some((SymKind::Trait, true)))
+        || matches!(
+            definition.parent,
+            Some((SymKind::Trait | SymKind::Enum, true))
+        )
 }
 
 fn flags(definition: &Definition, context: &FileContext) -> u8 {

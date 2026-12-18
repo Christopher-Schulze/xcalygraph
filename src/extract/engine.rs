@@ -1296,6 +1296,23 @@ fn collect(
             {
                 continue;
             }
+            // A scoped path `a::b::C` is one reference to its leaf: the inner segments are the
+            // qualifier, not values of their own. Call and macro positions report through their
+            // own captures; use trees resolve as imports, in either capture channel.
+            if path.ends_with(".rs")
+                && kind == Some(RefKind::Value)
+                && primary_node.kind() == "scoped_identifier"
+                && rust_scoped_value_is_covered_elsewhere(primary_node)
+            {
+                continue;
+            }
+            if path.ends_with(".rs")
+                && kind == Some(RefKind::Type)
+                && primary_node.kind() == "scoped_identifier"
+                && rust_inside_use_tree(primary_node)
+            {
+                continue;
+            }
             reference.kind = kind;
             reference.arity = match kind {
                 Some(RefKind::Call) if path.ends_with(".jl") => julia_arity(primary_node),
@@ -4280,6 +4297,55 @@ pub fn result_type(path: &str, text: &str) -> String {
 }
 
 /// Definition text up to its body, on one line.
+/// Whether a node sits anywhere inside a use tree: nested path segments chain arbitrarily
+/// deep (`use a::b::{c::D, e}`), so only the ancestor chain decides.
+fn rust_inside_use_tree(node: Node) -> bool {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if matches!(
+            parent.kind(),
+            "use_declaration" | "scoped_use_list" | "use_wildcard" | "use_as_clause" | "use_list"
+        ) {
+            return true;
+        }
+        if parent.kind() != "scoped_identifier" {
+            return false;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Whether a Rust `scoped_identifier` value reference is a nested path segment, a call or
+/// macro function, or part of a use tree: positions with their own extraction channel.
+fn rust_scoped_value_is_covered_elsewhere(node: Node) -> bool {
+    let mut current = node;
+    loop {
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            // `a::b` inside `a::b::C` is the qualifier of the outer path; inside
+            // `scoped_type_identifier` the same segments are a type, never a value.
+            "scoped_identifier" | "scoped_type_identifier" => return true,
+            // Turbofish wrappers keep value semantics; the position of the wrapper decides.
+            "generic_function" => {
+                current = parent;
+                continue;
+            }
+            "use_declaration" | "scoped_use_list" | "use_wildcard" | "use_as_clause"
+            | "use_list" => return true,
+            "macro_invocation" => return true,
+            "call_expression" => {
+                return parent
+                    .child_by_field_name("function")
+                    .is_some_and(|function| function.id() == current.id());
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn signature(node: Node, source: &[u8]) -> String {
     let start = node.start_byte();
     let mut walker = node.walk();
@@ -4309,11 +4375,15 @@ fn signature(node: Node, source: &[u8]) -> String {
 /// The parser's body boundary, or the opening brace of a Go structural type.
 fn body_start(node: Node, source: &[u8]) -> Option<usize> {
     let mut walker = node.walk();
-    node.child_by_field_name("body")
-        .or_else(|| {
-            node.named_children(&mut walker)
-                .find(|child| child.kind().ends_with("_body") && child.kind() != "type_body")
-        })
+    // Rust enum variants: the `body` field is the tuple shape `(T0, T1)`, part of the
+    // constructor shape rather than a cut boundary; struct variants still cut at `{`.
+    if node.kind() != "enum_variant"
+        && let Some(body) = node.child_by_field_name("body")
+    {
+        return Some(body.start_byte());
+    }
+    node.named_children(&mut walker)
+        .find(|child| child.kind().ends_with("_body") && child.kind() != "type_body")
         .map(|body| body.start_byte())
         .or_else(|| {
             node.child_by_field_name("type")

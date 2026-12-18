@@ -1458,14 +1458,15 @@ enum WhereSink<'x> {
 }
 
 impl<'a> Parser<'a> {
-    fn emit_type_path(&mut self, info: &PathTypeInfo, bare_first: bool) -> Option<()> {
-        let last = info.segs.last()?;
+    fn emit_type_path(&mut self, info: &PathTypeInfo) -> Option<()> {
+        // The leaf carries the qualified type reference; the head of a long path (three
+        // segments or more) is a type or module use of its own.
         let last_index = info.segs.len() - 1;
         for (index, seg) in info.segs.iter().enumerate() {
             if index != 0 && index != last_index {
                 continue;
             }
-            if index == 0 && index != last_index && !bare_first && info.segs.len() < 3 {
+            if index == 0 && index != last_index && info.segs.len() < 3 {
                 continue;
             }
             let text = self.tok_text(seg.tok);
@@ -1479,7 +1480,6 @@ impl<'a> Parser<'a> {
                 self.emit_type(seg.tok, None);
             }
         }
-        let _ = last;
         Some(())
     }
 
@@ -1697,7 +1697,7 @@ impl<'a> Parser<'a> {
                 Some(index) if self.is_punct(index, b'?') => {
                     self.bump()?;
                     let info = self.parse_type_path()?;
-                    self.emit_type_path(&info, false)?;
+                    self.emit_type_path(&info)?;
                     let mut bound = self.bound_info(&info);
                     bound.question = true;
                     bounds.push(bound);
@@ -1720,7 +1720,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(_) => {
                     let info = self.parse_type_path()?;
-                    self.emit_type_path(&info, false)?;
+                    self.emit_type_path(&info)?;
                     let mut sugar = false;
                     if self.peek_is_punct(b'(') {
                         sugar = true;
@@ -1856,7 +1856,7 @@ impl<'a> Parser<'a> {
                 let trait_first = self.peek()?;
                 if self.toks[trait_first].kind == Tok::Word || self.is_punct(trait_first, b':') {
                     let info = self.parse_type_path()?;
-                    self.emit_type_path(&info, false)?;
+                    self.emit_type_path(&info)?;
                 } else {
                     self.parse_type()?;
                 }
@@ -1956,7 +1956,7 @@ impl<'a> Parser<'a> {
             return Some((first, end, TypeShape::Other));
         }
         let info = self.parse_type_path()?;
-        self.emit_type_path(&info, false)?;
+        self.emit_type_path(&info)?;
         let shape = match info.generic_args {
             Some(_) => TypeShape::Generic {
                 head: (info.segs[0].tok, info.segs[info.segs.len() - 1].tok + 1),
@@ -3610,7 +3610,7 @@ impl<'a> Parser<'a> {
                 first: segs[0].tok,
                 last: path_end,
             };
-            self.emit_type_path(&info, false)?;
+            self.emit_type_path(&info)?;
             self.bump()?;
             loop {
                 self.tick()?;
@@ -3670,11 +3670,19 @@ impl<'a> Parser<'a> {
             let close = self.expect_punct(b'}')?;
             return Some((Atom::StructLit { segs }, first, close + 1));
         }
-        if segs.len() >= 2
-            && !root_ref_suppressed(self.tok_text(segs[0].tok))
-            && self.rooted_start(segs[0].tok).is_none()
-        {
-            self.emit_type(segs[0].tok, None);
+        // A scoped path in expression position uses the type or module of its head and
+        // references the leaf as a value with the remaining segments as qualifier; a call
+        // parenthesis turns the leaf into a call instead, and struct literals report through
+        // the type channel above.
+        if segs.len() >= 2 {
+            if !root_ref_suppressed(self.tok_text(segs[0].tok))
+                && self.rooted_start(segs[0].tok).is_none()
+            {
+                self.emit_type(segs[0].tok, None);
+            }
+            if !self.peek_is_punct(b'(') {
+                self.emit_value_scoped(&segs)?;
+            }
         }
         Some((
             Atom::Path {
@@ -4320,11 +4328,13 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_punct(b')')?;
-            if segs.len() >= 2
-                && !root_ref_suppressed(self.tok_text(segs[0].tok))
-                && self.rooted_start(segs[0].tok).is_none()
-            {
-                self.emit_type(segs[0].tok, None);
+            if segs.len() >= 2 {
+                if !root_ref_suppressed(self.tok_text(segs[0].tok))
+                    && self.rooted_start(segs[0].tok).is_none()
+                {
+                    self.emit_type(segs[0].tok, None);
+                }
+                self.emit_value_scoped(&segs)?;
             }
             let path_end = segs.last().map_or(first, |seg| seg.tok + 1);
             let path_text = normalize_space(&self.tok_range_text(first, path_end));
@@ -4396,7 +4406,7 @@ impl<'a> Parser<'a> {
                 first,
                 last: segs.last().map_or(first, |seg| seg.tok + 1),
             };
-            self.emit_type_path(&info, false)?;
+            self.emit_type_path(&info)?;
             self.bump()?;
             loop {
                 self.tick()?;
@@ -4441,11 +4451,13 @@ impl<'a> Parser<'a> {
             self.expect_punct(b'}')?;
             return Some(PatternInfo { plain_ident: None });
         }
-        if segs.len() >= 2
-            && !root_ref_suppressed(self.tok_text(segs[0].tok))
-            && self.rooted_start(segs[0].tok).is_none()
-        {
-            self.emit_type(segs[0].tok, None);
+        if segs.len() >= 2 {
+            if !root_ref_suppressed(self.tok_text(segs[0].tok))
+                && self.rooted_start(segs[0].tok).is_none()
+            {
+                self.emit_type(segs[0].tok, None);
+            }
+            self.emit_value_scoped(&segs)?;
         }
         if segs.len() == 1
             && !self.peek_is_punct(b'.')
@@ -5535,6 +5547,21 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 self.parse_expr(0, false)?;
             }
+            let variant_end = self
+                .peek()
+                .map(|at| self.byte_of(at))
+                .unwrap_or_else(|| self.end_of(variant_tok));
+            self.push_def(
+                variant_name,
+                SymKind::Const,
+                variant_tok,
+                variant_end,
+                variant_tok,
+                None,
+                None,
+                None,
+                "enum_variant",
+            );
             if self.peek_is_punct(b',') {
                 self.bump()?;
                 continue;
@@ -5796,36 +5823,6 @@ impl<'a> Parser<'a> {
         }
         let tree = self.tok_range_text(first, semi);
         self.record_use(&tree);
-        // Each use-tree path head before `::segment` is a scoped-identifier
-        // root reference; chains restart at braces and commas.
-        {
-            let mut chain_start = true;
-            let mut at = first;
-            while at < semi {
-                if self.is_comment(at) {
-                    at += 1;
-                    continue;
-                }
-                if chain_start && self.toks[at].kind == Tok::Word {
-                    let colon = self.next_code(at + 1);
-                    let colon2 = colon.and_then(|c| self.next_code(c + 1));
-                    let after = colon2.and_then(|c| self.next_code(c + 1));
-                    if colon.is_some_and(|c| self.is_punct(c, b':'))
-                        && colon2.is_some_and(|c| self.is_punct(c, b':'))
-                        && after.is_some_and(|c| self.toks[c].kind == Tok::Word)
-                        && !root_ref_suppressed(self.tok_text(at))
-                    {
-                        self.emit_type(at, None);
-                    }
-                }
-                if self.is_punct(at, b'{') || self.is_punct(at, b'}') || self.is_punct(at, b',') {
-                    chain_start = true;
-                } else if self.toks[at].kind == Tok::Word {
-                    chain_start = false;
-                }
-                at += 1;
-            }
-        }
         self.bump()?;
         self.imports.push(RawImport {
             line: self.toks[start_tok].line,

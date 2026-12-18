@@ -6,6 +6,8 @@ sym 17-17 method get parent=Reader owner=Reader pub flags=0 sig="fn get(&self, i
 sym 18-18 method len parent=Reader owner=Reader pub flags=0 sig="fn len(&self) -> usize" doc=""
 sym 23-26 struct Store parent=- owner= pub flags=0 sig="pub struct Store" doc="Holds rows in memory."
 sym 28-31 enum Mode parent=- owner= pub flags=0 sig="pub enum Mode" doc=""
+sym 29-29 const Read parent=Mode owner= pub flags=0 sig="Read" doc=""
+sym 30-30 const Write parent=Mode owner= pub flags=0 sig="Write" doc=""
 sym 33-33 alias Rows parent=- owner= pub flags=0 sig="pub type Rows = Vec<Row>" doc=""
 sym 35-39 macro row parent=- owner= priv flags=0 sig="macro_rules! row" doc=""
 sym 43-48 method open parent=- owner=Store pub flags=0 sig="pub fn open(path: &str) -> Result<Self, Error>" doc="Opens a store."
@@ -21,8 +23,6 @@ import 6 "crate::model" names=Row alias=- reexport=true
 import 6 "crate::model" names=RowId alias=Id reexport=true
 import 7 "super::db" names=* alias=- reexport=false
 import 76 "super" names=* alias=- reexport=false
-ref 3 Type std qualifier=- scope=-
-ref 4 Type std qualifier=- scope=-
 ref 17 Type Id qualifier=- scope=get
 ref 17 Type Row qualifier=- scope=get
 ref 24 Type HashMap qualifier=- scope=Store
