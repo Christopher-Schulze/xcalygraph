@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 mod binding_scope;
 mod precision_tools;
+mod source_sites;
 
 fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>)>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
@@ -136,8 +137,15 @@ fn golden_edges_match() -> Result<(), Box<dyn std::error::Error>> {
     let mut failures = Vec::new();
     let all = cases();
     assert!(!all.is_empty(), "no resolution fixtures");
+    let mut checked = 0;
     for case in all {
-        let actual = render(&graph_of(&case)?);
+        let graph = graph_of(&case)?;
+        let fixture = case
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("invalid fixture name"))?;
+        checked += source_sites::check(fixture, &graph)?;
+        let actual = render(&graph);
         let golden = PathBuf::from(format!("{}.edges", case.display()));
         if bless {
             fs::write(&golden, &actual)?;
@@ -151,6 +159,7 @@ fn golden_edges_match() -> Result<(), Box<dyn std::error::Error>> {
             ));
         }
     }
+    assert_eq!(checked, 14, "missing source obligations");
     assert!(
         failures.is_empty(),
         "golden mismatches:\n{}",
@@ -3650,7 +3659,15 @@ fn css_selectors_resolve_class_attributes_and_stylesheet_imports() -> io::Result
         "src/styles.css",
         "/* .ghost */\n.card { color: red; }\n.featured:hover { color: blue; }\n",
     )?;
+    root.write("shop/page.html", "<main class=\"card\">Cart</main>\n")?;
+    root.write(
+        "shop/styles.css",
+        "@import './base.css';\n.card { color: green; }\n",
+    )?;
+    root.write("shop/base.css", "body { margin: 0; }\n")?;
+    root.write("src/base.css", "body { padding: 1rem; }\n")?;
     let graph = graph_of(root.path())?;
+    assert_eq!(source_sites::check("css-selectors", &graph)?, 2);
     let mut mentions: Vec<(String, String, Confidence)> = graph
         .edges
         .iter()
