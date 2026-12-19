@@ -11,10 +11,13 @@ file:test/shows only version 0.0.2 -calls?-> lib/tool.sh.tool_check @21
 file:test/shows only version 0.0.2 -calls?-> lib/tool.sh.tool_run @20
 file:test/shows only version 0.0.2 -imports-> file:lib/tool.sh @1
 file:test/tool.bats -imports-> file:test/helper.bash @1
-file:test/tool.bats -tests-> test/helper.bash.fixture @9
-file:test/tool.bats -tests?-> test/tool.bats.local_check @10
 lib/tool.sh.tool_check -calls-> lib/base.sh.base_log @9
 lib/tool.sh.tool_run -calls-> lib/base.sh.base_log @5
+test/tool.bats.@test runs the check -tests-> test/helper.bash.fixture @9
+test/tool.bats.@test runs the check -tests?-> test/tool.bats.local_check @10
+test/tool.bats.@test select implementation -tests-> test/tool.bats.@test select implementation.caller @21
+test/tool.bats.@test select implementation.caller -tests?-> test/tool.bats.@test select implementation.choose @20
+test/tool.bats.@test select implementation.caller -tests?-> test/tool.bats.@test select implementation.choose @20
 test/tool.bats.local_check -tests-> test/helper.bash.fixture @5
 entry bin/main
 entry bin/unproven

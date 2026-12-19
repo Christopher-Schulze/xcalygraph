@@ -430,7 +430,9 @@ pub fn is_test_path(file_type: FileType, path: &str) -> bool {
         Lisp => has_dir(&["test", "tests", "t"]),
         Solidity => name.ends_with(".t.sol") || has_dir(&["test"]),
         PowerShell => name.ends_with(".Tests.ps1"),
-        Bash => name.ends_with(".bats"),
+        Bash => name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bats")),
         Terraform => name.ends_with(".tftest.hcl"),
         _ => false,
     }
@@ -550,6 +552,7 @@ mod tests {
             (FileType::Ruby, "spec/models/user_spec.rb"),
             (FileType::Lua, "tests/test-config.lua"),
             (FileType::Lua, "test/parser.lua"),
+            (FileType::Bash, "suite.BATS"),
             (FileType::Lua, "spec/parser_spec.lua"),
             (FileType::R, "tests/testthat/test-model.R"),
             (FileType::Solidity, "src/Token.t.sol"),

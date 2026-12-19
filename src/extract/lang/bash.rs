@@ -30,7 +30,11 @@ pub fn post_parse(
     parsed: &mut engine::Parsed,
     capture_identities: bool,
 ) {
-    complete(&String::from_utf8_lossy(source), &mut parsed.facts);
+    let text = String::from_utf8_lossy(source);
+    if root.has_error() && matches!(text, std::borrow::Cow::Borrowed(_)) {
+        recover_functions(&text, root, &mut parsed.facts);
+    }
+    complete(&text, &mut parsed.facts);
     if capture_identities {
         parsed.identities.resize(parsed.facts.symbols.len(), None);
     }
@@ -40,11 +44,126 @@ pub fn post_parse(
 
 /// Facts both extraction paths add from the source text.
 pub fn complete(source: &str, facts: &mut crate::domain::facts::Facts) {
-    recover_functions(source, facts);
     super::bash_idioms::complete(source, facts, builtin);
 }
 
 pub use super::bash_idioms::unescape_source_commands;
+
+/// Bats rewrites a test header as a function before Bash sees it. Give both parsers
+/// the same brace scope without moving any body bytes or interpreting the title.
+pub struct BatsSource<'a> {
+    pub bytes: Vec<u8>,
+    titles: Vec<(u32, usize, &'a str)>,
+}
+
+impl<'a> BatsSource<'a> {
+    pub fn prepare(source: &'a [u8]) -> Option<Self> {
+        let text = std::str::from_utf8(source).ok()?;
+        let mut titles = Vec::new();
+        let mut bytes = Vec::new();
+        for (index, line) in text.split_inclusive('\n').enumerate() {
+            let header = line.trim_start_matches([' ', '\t']);
+            let start = header.as_ptr() as usize - text.as_ptr() as usize;
+            let Some(rest) = header.strip_prefix("@test") else {
+                if !titles.is_empty() && header.starts_with('[') {
+                    Self::assertion(header, &mut bytes[start..start + header.len()]);
+                }
+                continue;
+            };
+            if !rest.starts_with([' ', '\t']) {
+                continue;
+            }
+            // The Bats preprocessor takes the last blank-delimited opening brace.
+            let Some(open) = rest
+                .rmatch_indices('{')
+                .find_map(|(at, _)| rest[..at].ends_with([' ', '\t']).then_some(at))
+            else {
+                continue;
+            };
+            let raw = rest[..open].trim_matches([' ', '\t']);
+            if raw.is_empty() {
+                continue;
+            }
+            let title = raw.strip_prefix(['\'', '"']).unwrap_or(raw);
+            let title = title.strip_suffix(['\'', '"']).unwrap_or(title);
+            if titles.is_empty() {
+                bytes = source.to_vec();
+            }
+            let end = start + "@test".len() + open + 1;
+            bytes[start..end].fill(b' ');
+            bytes[start..start + 6].copy_from_slice(b"@t() {");
+            titles.push((index as u32 + 1, start, title));
+        }
+        (!titles.is_empty()).then_some(Self { bytes, titles })
+    }
+
+    // Prevent tree-sitter-bash from absorbing following commands into an assertion.
+    // Keep every command substitution and variable at its original byte position.
+    fn assertion(line: &str, bytes: &mut [u8]) {
+        let line = line.trim_end_matches([' ', '\t', '\n', '\r']);
+        let Some(test) = line.strip_prefix("[[ ") else {
+            return;
+        };
+        let Some((left, right)) = test.split_once(' ') else {
+            return;
+        };
+        let variable = left.trim_matches('"');
+        let Some(name) = variable.strip_prefix('$') else {
+            return;
+        };
+        if !shell_variable(name.trim_matches(['{', '}'])) || !right.contains(" ]]") {
+            return;
+        }
+        let operator = line.len() - right.len();
+        if right.starts_with("= *") {
+            // Only == selects the grammar's glob operand instead of multiplication.
+            bytes[operator + 1] = b'=';
+        } else if let Some(pattern) = right.strip_prefix("=~ \"")
+            && let Some((prefix, _)) = pattern.split_once("\"(")
+            && !prefix.contains(['$', '`', '\\', '"'])
+        {
+            // A quoted constant immediately before a regex group is data. Expose
+            // the group to the grammar's regex scanner, retaining any expansions.
+            bytes[operator + 3..operator + 5 + prefix.len()].fill(b' ');
+        }
+    }
+
+    pub fn restore(&self, facts: &mut crate::domain::facts::Facts, spans: &[(usize, usize)]) {
+        use crate::domain::facts::{FLAG_TEST, SymKind, clip};
+
+        // An unfinished declaration can parse as a call to the synthetic name.
+        facts.refs.retain(|reference| {
+            reference.name.as_str() != "@t"
+                || self
+                    .titles
+                    .binary_search_by_key(&(reference.byte as usize), |t| t.1)
+                    .is_err()
+        });
+        // Only a parsed function can own commands. A header inside literal data
+        // has no function node, even when it occupies a line of its own.
+        for (index, symbol) in facts.symbols.iter_mut().enumerate() {
+            if symbol.kind() != SymKind::Fn || symbol.name.as_str() != "@t" {
+                continue;
+            }
+            let Ok(at) = self.titles.binary_search_by_key(&symbol.line, |t| t.0) else {
+                continue;
+            };
+            let (_, start, title) = self.titles[at];
+            if spans.get(index).is_none_or(|span| span.0 != start) {
+                continue;
+            }
+            let name = format!("@test {title}");
+            symbol.name = name.as_str().into();
+            symbol.signature = if name.len() <= 160 {
+                symbol.name
+            } else {
+                clip(&name, 160).into()
+            };
+            symbol.flags = FLAG_TEST;
+            symbol.exported = false;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct OptionSpec {
@@ -422,8 +541,24 @@ fn source_line(node: Node<'_>) -> u32 {
 /// `case` patterns such as `--*' '*)` and swallows what follows): column-0 headers `name() {`
 /// and `function name {` without a parsed symbol become functions up to the next column-0 `}`,
 /// and the words in command position inside them become calls.
-fn recover_functions(source: &str, facts: &mut crate::domain::facts::Facts) {
+fn recover_functions(source: &str, root: Node<'_>, facts: &mut crate::domain::facts::Facts) {
     use crate::domain::facts::{NO_ARITY, Ref, RefKind, SymKind, Symbol};
+    // An error elsewhere in the script never makes a quoted example executable.
+    let in_data = |line: &str| {
+        let start = line.as_ptr() as usize - source.as_ptr() as usize;
+        root.named_descendant_for_byte_range(start, start + line.len())
+            .is_some_and(|node| {
+                matches!(
+                    node.kind(),
+                    "heredoc_body"
+                        | "heredoc_content"
+                        | "raw_string"
+                        | "string"
+                        | "string_content"
+                        | "ansi_c_string"
+                )
+            })
+    };
     let lines: Vec<&str> = source.lines().collect();
     let mut index = 0;
     while index < lines.len() {
@@ -438,7 +573,7 @@ fn recover_functions(source: &str, facts: &mut crate::domain::facts::Facts) {
                 .map(|line| line.trim())
                 .find(|line| !line.is_empty() && !line.starts_with('#'))
                 .is_some_and(|line| line.starts_with('{'));
-        if !has_body {
+        if !has_body || in_data(line) {
             index += 1;
             continue;
         }
@@ -481,6 +616,9 @@ fn recover_functions(source: &str, facts: &mut crate::domain::facts::Facts) {
                 .iter()
                 .enumerate()
             {
+                if in_data(body) {
+                    continue;
+                }
                 let body_line = number + 1 + offset as u32;
                 for command in command_words(body) {
                     let known = facts
@@ -662,11 +800,21 @@ mod tests {
         assert_eq!(command_words("  # nvm_comment"), Vec::<&str>::new());
     }
 
+    fn parse_shell(source: &str) -> std::io::Result<tree_sitter::Tree> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_bash::LANGUAGE.into())
+            .map_err(std::io::Error::other)?;
+        parser
+            .parse(source, None)
+            .ok_or_else(|| std::io::Error::other("Bash parse failed"))
+    }
+
     #[test]
-    fn lost_functions_are_recovered_with_their_calls() {
+    fn lost_functions_are_recovered_with_their_calls() -> std::io::Result<()> {
         let source = "a() {\n  b\n}\nb() {\n  echo x | c\n}\n";
         let mut facts = crate::domain::facts::Facts::default();
-        recover_functions(source, &mut facts);
+        recover_functions(source, parse_shell(source)?.root_node(), &mut facts);
         let names: Vec<&str> = facts
             .symbols
             .iter()
@@ -679,10 +827,11 @@ mod tests {
             .map(|reference| (reference.name.as_str(), reference.line))
             .collect();
         assert_eq!(calls, [("b", 2), ("c", 5)]);
+        Ok(())
     }
 
     #[test]
-    fn incomplete_and_embedded_headers_do_not_panic_or_invent_functions() {
+    fn incomplete_and_embedded_headers_do_not_panic_or_invent_functions() -> std::io::Result<()> {
         let cases: [(&str, &[&str]); 4] = [
             ("root.mkdir()\n", &[]),
             ("function missing\n", &[]),
@@ -691,9 +840,10 @@ mod tests {
         ];
         for (source, expected) in cases {
             let mut facts = crate::domain::facts::Facts::default();
-            recover_functions(source, &mut facts);
+            recover_functions(source, parse_shell(source)?.root_node(), &mut facts);
             let names: Vec<&str> = facts.symbols.iter().map(|s| s.name.as_ref()).collect();
             assert_eq!(names, expected, "{source}");
         }
+        Ok(())
     }
 }

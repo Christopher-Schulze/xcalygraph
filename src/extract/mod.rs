@@ -53,7 +53,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 235;
+const EXTRACTION_VERSION: u32 = 236;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -212,6 +212,19 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         content
     };
     #[cfg(feature = "lang-bash")]
+    let bats_file = record.file_type == Some(FileType::Bash)
+        && role::is_test_path(FileType::Bash, &record.path);
+    #[cfg(feature = "lang-bash")]
+    let bats = if bats_file {
+        lang::bash::BatsSource::prepare(content)
+    } else {
+        None
+    };
+    #[cfg(feature = "lang-bash")]
+    let content = bats
+        .as_ref()
+        .map_or(content, |source| source.bytes.as_slice());
+    #[cfg(feature = "lang-bash")]
     let unescaped;
     #[cfg(feature = "lang-bash")]
     let content = if record.file_type == Some(FileType::Bash)
@@ -359,7 +372,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                 && let Some(parsed) = fast::bash::extract(
                     &record.path,
                     content,
-                    capture_identities,
+                    capture_identities && !bats_file,
                     capture_sql,
                     &pack.hooks,
                 )
@@ -491,6 +504,21 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         mut identities,
         incomplete,
     } = parsed;
+    #[cfg(feature = "lang-bash")]
+    if let Some(bats) = &bats {
+        bats.restore(&mut facts, &spans);
+    }
+    #[cfg(feature = "lang-bash")]
+    if bats_file && capture_identities && !incomplete {
+        // Shell functions have no declared parameters. The full name is their
+        // signature on both paths, even when a body edit changes parser choice.
+        identities.resize(facts.symbols.len(), None);
+        for (symbol, identity) in facts.symbols.iter().zip(&mut identities) {
+            if symbol.kind() == crate::domain::facts::SymKind::Fn {
+                *identity = Some(symbol.name.to_string());
+            }
+        }
+    }
     #[cfg(feature = "lang-kotlin")]
     if record.file_type == Some(FileType::Kotlin) {
         lang::kotlin::receiver_lambda_bindings(content, &mut facts);
@@ -1175,6 +1203,174 @@ mod tests {
         let facts = extract(&record, source.as_bytes());
         assert_eq!(facts.symbols, parsed.facts.symbols);
         assert_eq!(facts.refs, parsed.facts.refs);
+    }
+
+    #[cfg(feature = "lang-bash")]
+    #[test]
+    fn bats_calls_belong_to_named_tests_and_skip_literal_data() -> std::io::Result<()> {
+        use crate::domain::facts::FLAG_TEST;
+
+        let source = br#"load helper
+helper() { echo ok; }
+@test "title $(wrong) { not code }" {
+  helper
+  cat <<'DATA'
+@test "not a test" {
+`wrong`
+}
+DATA
+  nested() { helper; }
+  nested
+}
+  @test 'second' { run -1 helper; }
+@test unquoted title { helper; }
+helper
+"#;
+        let mut record = FileRecord {
+            path: "test/case.bats".to_owned(),
+            size: source.len() as u64,
+            mtime_ns: 0,
+            identity: None,
+            hash: 0,
+            role: Role::Test,
+            file_type: Some(FileType::Bash),
+        };
+        let parsed = extract_with_identities(&record, source);
+        let facts = extract(&record, source);
+        assert_eq!(parsed.facts.symbols, facts.symbols);
+        assert_eq!(parsed.facts.refs, facts.refs);
+        assert_eq!(facts.coverage, Coverage::Complete);
+        let mut owners = Vec::new();
+        for (index, symbol) in facts.symbols.iter().enumerate() {
+            if symbol.flags & FLAG_TEST != 0 {
+                let name = symbol.name.as_str();
+                assert_eq!(parsed.identities[index].as_deref(), Some(name));
+                assert_eq!(symbol.signature.as_str(), name);
+                owners.push((name, symbol.line, symbol.end_line));
+            }
+        }
+        let first = "@test title $(wrong) { not code }";
+        assert_eq!(
+            owners,
+            [
+                (first, 3, 12),
+                ("@test second", 13, 13),
+                ("@test unquoted title", 14, 14)
+            ]
+        );
+        assert!(!facts.refs.iter().any(|r| r.name.as_str() == "wrong"));
+        let sites: Vec<_> = facts
+            .refs
+            .iter()
+            .filter(|r| r.name.as_str() == "helper")
+            .map(|r| {
+                let owner = r.scope.map(|i| facts.symbols[i as usize].name.as_str());
+                assert!(source[r.byte as usize..].starts_with(b"helper"));
+                (r.line, owner)
+            })
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                (4, Some(first)),
+                (10, Some("nested")),
+                (14, Some("@test unquoted title")),
+                (15, None),
+                (13, Some("@test second"))
+            ]
+        );
+        let assertions = r#"@test "Grüße" {
+  [[ "$value" = *"expected"* ]]
+  helper
+  [[ "$value" =~ "literal"([^$'\n']+) ]]
+  helper
+  [ "$(count <<<"$value")" -eq 1 ]
+  helper
+  echo x >>"$out"
+  helper
+  cat <<'END'
+bogus() {
+  wrong
+}
+END
+}
+"#;
+        record.size = assertions.len() as u64;
+        let normal = extract(&record, assertions.as_bytes());
+        let detailed = extract_with_identities(&record, assertions.as_bytes());
+        for actual in [&normal, &detailed.facts] {
+            assert_eq!(actual.symbols.len(), 1, "{:?}", actual.symbols);
+            assert_eq!(actual.symbols[0].name.as_str(), "@test Grüße");
+            assert!(!actual.refs.iter().any(|r| r.name.as_str() == "wrong"));
+            let calls: Vec<_> = actual
+                .refs
+                .iter()
+                .filter(|r| matches!(r.name.as_str(), "helper" | "count"))
+                .map(|r| (r.line, r.scope))
+                .collect();
+            assert_eq!(
+                calls,
+                [
+                    (3, Some(0)),
+                    (5, Some(0)),
+                    (6, Some(0)),
+                    (7, Some(0)),
+                    (9, Some(0))
+                ]
+            );
+        }
+        let forced = b"while getopts 'a' opt; do :; done\n@test 'fallback' { helper; }\n";
+        record.size = forced.len() as u64;
+        let fallback = extract_with_identities(&record, forced);
+        let index = fallback
+            .facts
+            .symbols
+            .iter()
+            .position(|s| s.name.as_str() == "@test fallback")
+            .ok_or_else(|| std::io::Error::other("missing Bats declaration after getopts"))?;
+        assert_eq!(
+            fallback.identities[index].as_deref(),
+            Some("@test fallback")
+        );
+        assert!(
+            fallback
+                .facts
+                .refs
+                .iter()
+                .any(|r| r.name.as_str() == "helper" && r.scope == Some(index as u32))
+        );
+        assert!(
+            fallback
+                .facts
+                .symbols
+                .iter()
+                .any(|s| s.name.as_str() == "-a")
+        );
+        let truncated = b"# @test comment { helper; }\ncat <<'TEXT'\nbogus() {\n  wrong\n}\nTEXT\n@test 'open' {\n  helper\n";
+        record.size = truncated.len() as u64;
+        let broken = extract_with_identities(&record, truncated);
+        assert!(broken.incomplete || broken.facts.coverage != Coverage::Complete);
+        assert!(
+            broken
+                .facts
+                .symbols
+                .iter()
+                .all(|s| s.name.as_str() == "@test open")
+        );
+        assert!(
+            !broken
+                .facts
+                .refs
+                .iter()
+                .any(|r| matches!(r.name.as_str(), "@t" | "wrong"))
+        );
+        assert!(broken.identities.iter().all(Option::is_none));
+        record.size = source.len() as u64;
+        record.path = "case.sh".to_owned();
+        record.role = Role::Src;
+        let plain = extract(&record, source);
+        assert!(plain.symbols.iter().all(|s| s.flags & FLAG_TEST == 0));
+        Ok(())
     }
 
     #[cfg(feature = "lang-bash")]

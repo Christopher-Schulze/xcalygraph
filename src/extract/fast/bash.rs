@@ -519,14 +519,15 @@ impl<'a> Lexer<'a> {
         }
         match byte {
             b'<' => {
-                if self.at(1) == Some(b'<')
-                    && self.at(2) != Some(b'<')
-                    && self.arith_depth == 0
-                    && !self.in_test
-                {
-                    self.register_heredoc();
-                }
                 let at = self.pos;
+                if self.at(1) == Some(b'<') && self.arith_depth == 0 && !self.in_test {
+                    if self.at(2) == Some(b'<') {
+                        // Consume <<< as one redirect. Its last two bytes never open a heredoc.
+                        self.pos += 2;
+                    } else {
+                        self.register_heredoc();
+                    }
+                }
                 self.bump();
                 self.emit(Bk::Punct(b'<'), at, line);
             }
@@ -2425,10 +2426,10 @@ mod tests {
         "case $x in \"$(one)\") two;; \"a $(three) b\" | c) four;; esac\n",
         "true x\n\\. foo.sh --no-use",
         "echo hi\n\\. foo.sh --no-use",
+        "mycmd <<<\"herestring $x\"\n",
     ];
 
     const BASH_BAIL_FIXTURES: &[&str] = &[
-        "mycmd <<<\"herestring $x\"\n",
         "while getopts \"ab:\" opt; do case $opt in a) run_a;; b) run_b $OPTARG;; esac; done\n",
         "if getopts \"ab\" opt; then run; fi\n",
         "cat <<EOF\n$(cat)\nEOF\n",

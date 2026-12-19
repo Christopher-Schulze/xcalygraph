@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 198;
+pub const RESOLVE_VERSION: u32 = 199;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4579,6 +4579,15 @@ impl<'a> Index<'a> {
                     } else {
                         Outcome::Ambiguous
                     };
+                }
+                // Shell functions defined within one test may be alternatives on
+                // different branches. Only visible definitions are candidates.
+                if best_depth > 0 && self.file_type(file) == Some(FileType::Bash) {
+                    let targets = found
+                        .iter()
+                        .map(|&(_, id)| (id, Confidence::Inferred))
+                        .collect();
+                    return Outcome::Targets(targets, Confidence::Inferred);
                 }
                 // Rust: same-named items at the same depth are `cfg` variants; each is a target.
                 if self.file_type(file) == Some(FileType::Rust) {

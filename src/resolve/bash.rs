@@ -93,7 +93,10 @@ impl Index<'_> {
             _ => {
                 command == "run"
                     && reference.arity == 0
-                    && self.input.files[file as usize].path.ends_with(".bats")
+                    && crate::domain::role::is_test_path(
+                        FileType::Bash,
+                        &self.input.files[file as usize].path,
+                    )
             }
         };
         if !runs {
