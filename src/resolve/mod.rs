@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 195;
+pub const RESOLVE_VERSION: u32 = 196;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4516,6 +4516,21 @@ impl<'a> Index<'a> {
                     return pick_members(self, found, Confidence::Exact, reference.arity);
                 }
                 return pick(&found, Confidence::Exact);
+            }
+        }
+        // PHP resolves an unqualified function in its current namespace first, then the
+        // global namespace.
+        if self.file_type(file) == Some(FileType::Php)
+            && reference.kind == RefKind::Call
+            && let Some(global) = self.modules.get("php:")
+        {
+            let found: Ids = self
+                .module_symbol(global, name, None)
+                .into_iter()
+                .filter(|&s| kind_ok(s) && self.symbols[s as usize].kind == SymKind::Fn)
+                .collect();
+            if !found.is_empty() {
+                return pick_members(self, found, Confidence::Exact, reference.arity);
             }
         }
         // JVM names come from the file, the enclosing class, the package and imports only;

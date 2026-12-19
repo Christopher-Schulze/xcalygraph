@@ -1727,6 +1727,50 @@ fn swift_self_init_synthesized_constructor_resolves() -> io::Result<()> {
 }
 
 #[test]
+fn php_namespace_function_falls_back_to_global() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("php-global-fn")?;
+    root.write(
+        "helpers.php",
+        concat!(
+            "<?php\n",
+            "function route_to_reply_able($value) { return $value; }\n",
+            "function helper_shadow($value) { return $value; }\n",
+        ),
+    )?;
+    root.write(
+        "Controller.php",
+        concat!(
+            "<?php\n",
+            "namespace App\\Http\\Controllers;\n",
+            "function helper_shadow($value) { return 2; }\n",
+            "class ReplyAbleController {\n",
+            "  public function redirect($reply) {\n",
+            "    $a = route_to_reply_able($reply);\n",
+            "    $b = helper_shadow($reply);\n",
+            "    return $a + $b;\n",
+            "  }\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("ReplyAbleController.redirect")
+                && row.contains("route_to_reply_able")
+                && row.contains("@6")),
+        "unqualified PHP call must fall back to the global function:\n{text}"
+    );
+    assert!(
+        text.lines().any(|row| row.contains(
+            "ReplyAbleController.redirect -calls-> App.Http.Controllers.helper_shadow @7"
+        )),
+        "current-namespace function must win over the global one:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn dart_generic_function_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("dart-generic-calls")?;
     root.write(
