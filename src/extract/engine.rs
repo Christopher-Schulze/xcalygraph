@@ -1789,6 +1789,71 @@ fn collect(
                         returns.push((primary_node.start_byte(), return_type(node)));
                     }
                 }
+                "return.construct" => {
+                    let Some(expr) = get("return.value") else {
+                        continue;
+                    };
+                    if expr.kind() == "identifier"
+                        && matches!(text(expr), "nullptr" | "NULL" | "true" | "false")
+                    {
+                        continue;
+                    }
+                    let mut current = primary_node;
+                    let mut function = None;
+                    while let Some(parent) = current.parent() {
+                        if parent.kind() == "function_definition" {
+                            function = Some(parent);
+                            break;
+                        }
+                        if parent.kind() == "lambda_expression" {
+                            break;
+                        }
+                        current = parent;
+                    }
+                    let Some(function) = function else {
+                        continue;
+                    };
+                    let Some(declarator) = function.child_by_field_name("declarator") else {
+                        continue;
+                    };
+                    if declarator.kind() != "function_declarator" {
+                        continue;
+                    }
+                    let Some(type_node) = function.child_by_field_name("type") else {
+                        continue;
+                    };
+                    let (name, qualifier) = match type_node.kind() {
+                        "type_identifier" => (text(type_node).to_owned(), None),
+                        "qualified_identifier" => {
+                            let Some(scope) = type_node.child_by_field_name("scope") else {
+                                continue;
+                            };
+                            let Some(name_node) = type_node.child_by_field_name("name") else {
+                                continue;
+                            };
+                            if name_node.kind() != "type_identifier" {
+                                continue;
+                            }
+                            (
+                                text(name_node).to_owned(),
+                                Some(scope.utf8_text(source).unwrap_or_default().to_owned()),
+                            )
+                        }
+                        _ => continue,
+                    };
+                    refs.insert(
+                        primary_node.id(),
+                        RawRef {
+                            kind: Some(RefKind::Call),
+                            name: name.into(),
+                            qualifier: qualifier.map(Into::into),
+                            position: primary_node.start_byte(),
+                            line: row(expr),
+                            arity: facts::NO_ARITY,
+                            ..RawRef::default()
+                        },
+                    );
+                }
                 "field" => {
                     if primary_node.kind() == "property_signature"
                         && primary_node
@@ -3419,6 +3484,7 @@ fn is_primary(name: &str) -> bool {
                 | "import"
                 | "binding"
                 | "return"
+                | "return.construct"
                 | "field"
                 | "variant"
                 | "env"

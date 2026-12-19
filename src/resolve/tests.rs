@@ -1084,6 +1084,63 @@ fn c_macro_body_calls_resolve_at_the_expansion_site() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_return_lvalue_copies_resolve_to_return_type() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-return-copy")?;
+    root.write(
+        "main.cc",
+        concat!(
+            "class Value {\n",
+            " public:\n",
+            "  explicit Value(int);\n",
+            "  Value();\n",
+            "  Value(const Value&);\n",
+            "};\n",
+            "Value get(const Value& v) {\n",
+            "  return v;\n",
+            "}\n",
+            "Value* get_ptr(Value* v) {\n",
+            "  return v;\n",
+            "}\n",
+            "Value direct() {\n",
+            "  return Value();\n",
+            "}\n",
+        ),
+    )?;
+    root.write(
+        "fast.cc",
+        concat!(
+            "class Box {\n",
+            " public:\n",
+            "  Box();\n",
+            "  Box(const Box&);\n",
+            "};\n",
+            "Box use(const Box& b) {\n",
+            "  return b;\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("main::get -calls-> main::Value @8")),
+        "engine return copy must call the return type:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("main::get_ptr -calls->")),
+        "pointer return must not copy-construct:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("fast::use -calls-> fast::Box @7")),
+        "fast-path return copy must call the return type:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_qualified_type_declarations_call_constructors() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-qualified-ctor")?;
     root.write(

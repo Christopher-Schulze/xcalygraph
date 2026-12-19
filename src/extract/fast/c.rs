@@ -570,6 +570,7 @@ fn extract_mode(
         cond_ifdef: Vec::new(),
         matches: 0,
         cpp,
+        current_return: None,
     };
     skim.file().ok()?;
     let mut parsed = skim.assemble(path, hooks);
@@ -601,6 +602,8 @@ struct Skim<'a> {
     matches: usize,
     /// C++ mode: constructs beyond C are handled (or bail) only here.
     cpp: bool,
+    /// Declared value return type of the function body being walked (`return s;` copies it).
+    current_return: Option<String>,
 }
 
 type Bail = Result<(), ()>;
@@ -2014,7 +2017,16 @@ impl<'a> Skim<'a> {
                 }
                 body_brace = Some(self.tokens[probe].start as usize);
                 let close = self.matching(probe, b'{', b'}')?;
-                self.walk_body(probe + 1, close)?;
+                let previous_return = self.current_return.take();
+                self.current_return =
+                    if stars == 0 && kw_types == 0 && type_words.len() == 1 && type_segments <= 2 {
+                        Some(type_words[0].clone())
+                    } else {
+                        None
+                    };
+                let walked = self.walk_body(probe + 1, close);
+                self.current_return = previous_return;
+                walked?;
                 records.push((name_idx, kind, bind, body_brace, None, decl_owner.clone()));
                 break (self.tokens[close].end as usize, close + 1);
             } else if self.punct(probe, b';') {
@@ -4040,6 +4052,92 @@ impl<'a> Skim<'a> {
                             }
                         } else if word == "return" {
                             stmt_start = false;
+                            if let Some(return_type) = self.current_return.clone() {
+                                let expr_start = self.sig(index + 1);
+                                let mut scan = expr_start;
+                                let mut valid = true;
+                                let mut has_word = false;
+                                let mut brackets = 0i32;
+                                while scan < end {
+                                    let token = &self.tokens[scan];
+                                    if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
+                                        scan += 1;
+                                        continue;
+                                    }
+                                    if token.kind == Tok::Punct {
+                                        let punct = self.text_at(scan);
+                                        if punct == ";" && brackets == 0 {
+                                            break;
+                                        }
+                                        match punct {
+                                            "(" | ")" | "{" | "}" | "=" | "?" | ":" | "+" | "/"
+                                            | "%" | "&" | "|" | "^" | "~" | "!" | "," => {
+                                                valid = false;
+                                                break;
+                                            }
+                                            "[" => brackets += 1,
+                                            "]" => {
+                                                if brackets == 0 {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                                brackets -= 1;
+                                            }
+                                            "*" if scan != expr_start => {
+                                                valid = false;
+                                                break;
+                                            }
+                                            "-" => {
+                                                let arrow = self.sig(scan + 1);
+                                                if !self.punct(arrow, b'>') {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                            }
+                                            "*" | "." | ">" => {}
+                                            _ => {
+                                                valid = false;
+                                                break;
+                                            }
+                                        }
+                                        scan += 1;
+                                        continue;
+                                    }
+                                    if token.kind == Tok::Word {
+                                        let value = self.text_at(scan);
+                                        if is_keywordish(value)
+                                            || matches!(
+                                                value,
+                                                "nullptr" | "NULL" | "true" | "false"
+                                            )
+                                        {
+                                            valid = false;
+                                            break;
+                                        }
+                                        has_word = true;
+                                        scan += 1;
+                                        continue;
+                                    }
+                                    valid = false;
+                                    break;
+                                }
+                                if valid
+                                    && has_word
+                                    && brackets == 0
+                                    && scan < end
+                                    && self.punct(scan, b';')
+                                {
+                                    self.refs.push(RawRef {
+                                        kind: RefKind::Call,
+                                        name: return_type,
+                                        qualifier: None,
+                                        byte: self.tokens[index].start as usize,
+                                        line: self.tokens[expr_start].line,
+                                        arity: NO_ARITY,
+                                    });
+                                    self.note()?;
+                                }
+                            }
                         }
                         index += 1;
                         continue;

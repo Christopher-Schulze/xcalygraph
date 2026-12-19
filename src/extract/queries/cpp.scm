@@ -126,6 +126,10 @@
   declarator: (init_declarator
     declarator: (identifier)
     value: [(argument_list) (identifier)])) @reference.call
+; Returning an lvalue of a class type copies it (`return s;`): the call target is the
+; enclosing function's return type, resolved by the resolver.
+(return_statement
+  [(identifier) (field_expression) (subscript_expression) (pointer_expression)] @return.value) @return.construct
 (call_expression function: (identifier) @name) @reference.call
 (call_expression function: (qualified_identifier scope: (_) @qualifier name: (identifier) @name)) @reference.call
 (call_expression function: (field_expression argument: (_) @qualifier field: (field_identifier) @name)) @reference.call
