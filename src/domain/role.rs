@@ -619,6 +619,10 @@ mod tests {
             Some(FileType::JavaScript)
         );
         assert_eq!(
+            classify_text("manual/2html", "#!/usr/bin/env lua\nfunction f() end").file_type,
+            Some(FileType::Lua)
+        );
+        assert_eq!(
             classify_text("src/Foo.m", "@implementation Foo").role,
             Role::Src
         );

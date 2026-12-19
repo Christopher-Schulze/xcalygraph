@@ -4,26 +4,13 @@
 (function_declaration name: (dot_index_expression field: (identifier) @name)) @definition.function
 (function_declaration name: (method_index_expression method: (identifier) @name)) @definition.function
 
-(variable_declaration
-  (assignment_statement
-    (variable_list name: (identifier) @import.alias)
-    (expression_list
-      value: (function_call
-        name: (identifier) @_require
-        arguments: (arguments (string content: (string_content) @import.path)))))
-  (#eq? @_require "require")) @import
+; The scope pass pairs each local with its own initializer, including require aliases.
 ; Every `require "x"`: statements, arguments (`setmetatable(t, require "x")`) and member access
 ; (`require("x").f`).
 ((function_call
     name: (identifier) @_require
     arguments: (arguments (string content: (string_content) @import.path)))
   (#eq? @_require "require")) @import
-
-; `local assert_arg = utils.assert_arg`: a member of a required module re-bound locally.
-(variable_declaration
-  (assignment_statement
-    (variable_list name: (identifier) @import.alias)
-    (expression_list value: (dot_index_expression table: (identifier) @import.path field: (identifier) @import.name)))) @import
 
 (function_call name: (identifier) @name) @reference.call
 (function_call name: (dot_index_expression table: (_) @qualifier field: (identifier) @name)) @reference.call

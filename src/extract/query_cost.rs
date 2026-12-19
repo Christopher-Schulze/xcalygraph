@@ -43,6 +43,55 @@ fn milliseconds(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
+/// Single-threaded product extraction. Zero passes measures the identical
+/// scan and preload for subtracting process overhead from instruction counts.
+#[test]
+#[ignore = "development measurement with scripts/benchmarks/measure-query-cost.sh --extract"]
+fn extraction_cost() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::domain::facts::Coverage;
+    use crate::domain::filetype::FileType;
+
+    let root = std::env::var("SILPHSCOPE_COST_ROOT")?;
+    let root = Path::new(&root);
+    let language = std::env::var("SILPHSCOPE_COST_LANGUAGE")?;
+    let kind = FileType::from_id(&language).ok_or("unknown language")?;
+    let passes: u32 = std::env::var("SILPHSCOPE_COST_PASSES")?.parse()?;
+    let scan = scan::scan(root, &[], &[], i64::MAX, None)?;
+    let mut files = Vec::new();
+    for record in &scan.records {
+        if record.file_type == Some(kind) && record.role.is_extracted() {
+            files.push((record, std::fs::read(root.join(&record.path))?));
+        }
+    }
+    if files.is_empty() {
+        return Err("no extractable input for this language".into());
+    }
+    let bytes: usize = files.iter().map(|(_, source)| source.len()).sum();
+    println!(
+        "{language} files {} bytes {bytes} passes {passes}",
+        files.len()
+    );
+    let start = Instant::now();
+    for pass in 0..passes {
+        let (mut symbols, mut references, mut recovered) = (0, 0, 0);
+        for (record, source) in &files {
+            let facts = std::hint::black_box(super::extract(record, source));
+            match facts.coverage {
+                Coverage::Complete => {}
+                Coverage::ParseErrors => recovered += 1,
+                other => return Err(format!("{}: {other:?}", record.path).into()),
+            }
+            symbols += facts.symbols.len();
+            references += facts.refs.len();
+        }
+        if pass + 1 == passes {
+            println!("symbols {symbols} refs {references} recovered {recovered}");
+        }
+    }
+    println!("extract_ms {:.3}", milliseconds(start.elapsed()));
+    Ok(())
+}
+
 #[test]
 #[ignore = "development measurement: needs SILPHSCOPE_COST_ROOT"]
 fn query_cost() -> Result<(), Box<dyn std::error::Error>> {

@@ -241,14 +241,22 @@ impl<'a> Index<'a> {
         }
     }
 
-    /// `local m = require("a.b")`: `a/b.lua` or `a/b/init.lua` under the root, `lua/` or `src/`;
-    /// the binding names the module. Other modules are external rocks.
-    pub(super) fn lua_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
-        let (members, modules): (Vec<&facts::Import>, Vec<&facts::Import>) = facts
-            .imports
+    pub(super) fn lua_module_file(&self, spec: &str) -> Option<u32> {
+        let path = spec.replace('.', "/");
+        ["", "lua/", "src/", "lib/"].iter().find_map(|base| {
+            [
+                format!("{base}{path}.lua"),
+                format!("{base}{path}/init.lua"),
+            ]
             .iter()
-            .partition(|import| !import.names.is_empty());
-        for import in modules {
+            .find_map(|candidate| self.path_index.get(candidate.as_str()).copied())
+        })
+    }
+
+    /// `local m = require("a.b")`: `a/b.lua` or `a/b/init.lua` under the root, `lua/` or `src/`;
+    /// lexical aliases live on their uses. Other modules are external rocks.
+    pub(super) fn lua_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
+        for import in &facts.imports {
             // `.toc` file lists name files relative to the manifest.
             if import.spec.ends_with(".lua") || import.spec.ends_with(".xml") {
                 if let Some(target) = self.file_by_path(file, &import.spec) {
@@ -256,61 +264,21 @@ impl<'a> Index<'a> {
                 }
                 continue;
             }
-            let path = import.spec.replace('.', "/");
-            let target = ["", "lua/", "src/", "lib/"].iter().find_map(|base| {
-                [
-                    format!("{base}{path}.lua"),
-                    format!("{base}{path}/init.lua"),
-                ]
-                .iter()
-                .find_map(|candidate| self.path_index.get(candidate.as_str()).copied())
-            });
-            let Some(target) = target.filter(|&target| target != file) else {
+            let Some(target) = self
+                .lua_module_file(&import.spec)
+                .filter(|&target| target != file)
+            else {
                 let head = import
                     .spec
                     .split('.')
                     .next()
                     .unwrap_or(&import.spec)
                     .to_owned();
-                if let Some(alias) = &import.alias {
-                    imports
-                        .names
-                        .insert(alias.to_string(), Target::External(head.clone()));
-                }
                 imports.externals.push(head);
                 continue;
             };
             imports.files.push((file, target));
-            let module = self.module_of(target);
-            imports.modules.push(module);
-            if let Some(alias) = &import.alias {
-                imports
-                    .names
-                    .insert(alias.to_string(), Target::Module(module));
-            }
-        }
-        // Members of required modules re-bound to locals; other tables are no imports.
-        for import in members {
-            let (Some(alias), Some(member)) = (&import.alias, import.names.first()) else {
-                continue;
-            };
-            match imports.names.get(import.spec.as_str()) {
-                Some(Target::Module(module)) => {
-                    let found = self.module_symbol(*module, member, None);
-                    if !found.is_empty() {
-                        imports
-                            .names
-                            .insert(alias.to_string(), Target::Symbols(found));
-                    }
-                }
-                Some(Target::External(name)) => {
-                    let name = name.clone();
-                    imports
-                        .names
-                        .insert(alias.to_string(), Target::External(name));
-                }
-                _ => {}
-            }
+            imports.modules.push(self.module_of(target));
         }
     }
 

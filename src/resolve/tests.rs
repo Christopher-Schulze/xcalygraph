@@ -3949,3 +3949,237 @@ fn go_embed_patterns_resolve_to_indexed_files() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn lua_local_bindings_shadow_globals_and_resolve_aliases() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("lua-local-binding")?;
+    fs::write(
+        root.path().join("a.lua"),
+        concat!(
+            "local M = {}\n",
+            "function M.call(x) return x end\n",
+            "function M.other(x) return x end\n",
+            "function M.shadowed()\n",
+            "  do\n",
+            "    local helper = string.sub\n",
+            "    helper(\"abc\", 1, 1)\n",
+            "  end\n",
+            "end\n",
+            "function M.unshadowed()\n",
+            "  helper(\"abc\")\n",
+            "end\n",
+            "function M.alias()\n",
+            "  local iter\n",
+            "  iter = M.call\n",
+            "  iter(1)\n",
+            "end\n",
+            "function M.branch(cond)\n",
+            "  local f\n",
+            "  if cond then f = M.call else f = M.other end\n",
+            "  return f(1)\n",
+            "end\n",
+            "return M\n",
+        ),
+    )?;
+    fs::write(
+        root.path().join("b.lua"),
+        concat!(
+            "local B = {}\n",
+            "function helper(x) return x end\n",
+            "return B\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    let calls: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("-calls"))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "a.alias -calls-> a.call @16",
+            "a.branch -calls?-> a.call @21",
+            "a.branch -calls?-> a.other @21",
+            "a.unshadowed -calls?-> b.helper @11",
+        ],
+        "local helper must shadow the unrelated global and both conditional targets must be inferred"
+    );
+    Ok(())
+}
+
+#[test]
+fn lua_lexical_uses_follow_the_value_at_the_call_site() -> io::Result<()> {
+    use Confidence::{Exact, Inferred};
+    let root = crate::infra::testdir::TestDir::new("lua-visibility")?;
+    root.write(
+        "scope.lua",
+        r#"local M = {}
+function M.one() end
+function M.two() end
+function M.three() end
+local function run() end
+function M.before() run() end
+do
+  local run = M.one
+  function M.inside() run() end
+end
+function M.after() run() end
+function M.swap()
+  local f,g = M.one,M.two
+  f,g = g,f
+  f()
+  g()
+end
+function M.param(run) run() end
+function M.init()
+  local run = run()
+  run()
+end
+function M.loop()
+  for run in run() do run() end
+  function M.post() run() end
+end
+function M.rep()
+  repeat local run = M.two until run()
+  run()
+end
+function M.pick(cond)
+  local f = M.three
+  if cond then f = M.three f = M.one else f = M.two end
+  local g=f
+  g()
+end
+function M.closed()
+  local f = M.one
+  local f = function() f() end
+  f()
+end
+local forward
+function M.late() forward() end
+function forward() end
+function M.now() forward() end
+local choice = M.one
+function M.read() choice() end
+choice = M.two
+function M.changed() choice() end
+function M.shadow(M) local alias = M.one alias() end
+function M.literal()
+  local s=[==[ local function run() end ]==]
+  --[[ run = M.three ]]
+  run()
+end
+function M.nested(a,b,c)
+  local x,y = M.one,M.before
+  if a then
+    if b then x=M.two y=M.after else x=M.three end
+  elseif c then x=M.two
+  else x=M.three end
+  x()
+  y()
+end
+return M
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Calls)
+        .map(|edge| {
+            (
+                edge.line,
+                graph.symbols[edge.target as usize].line,
+                edge.confidence,
+            )
+        })
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        [
+            (6, 5, Exact),
+            (9, 2, Exact),
+            (11, 5, Exact),
+            (15, 3, Exact),
+            (16, 2, Exact),
+            (20, 5, Exact),
+            (24, 5, Exact),
+            (25, 5, Exact),
+            (28, 3, Exact),
+            (29, 5, Exact),
+            (35, 2, Inferred),
+            (35, 3, Inferred),
+            (39, 2, Exact),
+            (43, 44, Inferred),
+            (45, 44, Exact),
+            (47, 2, Inferred),
+            (47, 3, Inferred),
+            (49, 3, Exact),
+            (54, 5, Exact),
+            (62, 3, Inferred),
+            (62, 4, Inferred),
+            (63, 6, Inferred),
+            (63, 11, Inferred),
+        ],
+        "{}",
+        render(&graph)
+    );
+    Ok(())
+}
+
+#[test]
+fn lua_module_aliases_follow_scopes_and_expose_only_returned_members() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("lua-imports")?;
+    root.write(
+        "left.lua",
+        "local L={}\nfunction L.first() end\nlocal function hidden() end\nlocal Other={}\nfunction Other:first() end\nreturn L\n",
+    )?;
+    root.write(
+        "right.lua",
+        "local R={}\nlocal function second() end\nR.second = second\nreturn R\n",
+    )?;
+    root.write(
+        "main.luau",
+        r#"local x,y = require("left"),require("right")
+local first,second = x.first,y.second
+function before() first() end
+do
+    local x = require("right")
+    function inside() x.second() end
+end
+function after() x.first() second() end
+function missing() x.hidden() end
+function shadow(x) local f = x.first f() end
+"#,
+    )?;
+    root.write(
+        "Addon.toc",
+        "## Interface: 110000\n# comment\nleft.lua\nright.lua\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    let calls: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("-calls"))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "main.after -calls-> left.first @8",
+            "main.after -calls-> right.second @8",
+            "main.before -calls-> left.first @3",
+            "main.inside -calls-> right.second @6",
+        ],
+        "{text}"
+    );
+    assert!(
+        text.contains("file:Addon.toc -imports-> file:left.lua @1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("file:Addon.toc -imports-> file:right.lua @1"),
+        "{text}"
+    );
+    Ok(())
+}

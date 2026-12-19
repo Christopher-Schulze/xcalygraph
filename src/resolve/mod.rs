@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 197;
+pub const RESOLVE_VERSION: u32 = 198;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2668,7 +2668,14 @@ impl<'a> Index<'a> {
                 .then(|| self.python_import_reference(file, facts, imports, reference))
                 .flatten()
             };
-            let mut outcome = if let Some(outcome) = python_import {
+            let mut outcome = if file_type == Some(FileType::Lua)
+                && let Some(alias) = reference
+                    .qualifier
+                    .as_deref()
+                    .and_then(|q| q.strip_prefix(facts::LUA_LOCAL_PREFIX))
+            {
+                self.lua_local_call(file, reference, alias)
+            } else if let Some(outcome) = python_import {
                 outcome
             } else if let Some(reference_index) = julia_builtin {
                 self.resolve_julia_base_call(file, imports, facts, reference_index, reference)
@@ -4176,6 +4183,147 @@ impl<'a> Index<'a> {
         })
     }
 
+    // A package can populate globals in init.lua or copy members of a required
+    // table. Neither path proves runtime dispatch. Follow only one import hop.
+    fn lua_imported_member(
+        &self,
+        file: u32,
+        table: Option<&str>,
+        member: &str,
+        reference: &Ref,
+    ) -> Outcome {
+        let Some(facts) = self.surface(file) else {
+            return Outcome::External;
+        };
+        let mut found = Ids::new();
+        for import in facts.imports {
+            if import.spec.ends_with(".lua") || import.spec.ends_with(".xml") {
+                continue;
+            }
+            let module = if let Some(table) = table {
+                format!("{}.{table}", import.spec)
+            } else {
+                import.spec.to_string()
+            };
+            let Some(target) = self.lua_module_file(&module) else {
+                continue;
+            };
+            found.extend(
+                self.module_symbol(self.module_of(target), member, Some(SymKind::is_callable))
+                    .into_iter()
+                    .filter(|&id| {
+                        let s = &self.symbols[id as usize];
+                        s.file == target
+                            && s.exported
+                            && lua_owner(&s.signature, &s.name)
+                                .is_some_and(|(name, _)| table.is_none_or(|t| name == t))
+                    }),
+            );
+        }
+        pick_members(self, found, Confidence::Inferred, reference.arity)
+    }
+
+    fn lua_local_call(&self, file: u32, reference: &Ref, payload: &str) -> Outcome {
+        let mut targets = Targets::new();
+        let mut confidence = if payload.contains(facts::LUA_LOCAL_SEPARATOR) {
+            Confidence::Inferred
+        } else {
+            Confidence::Exact
+        };
+        for alias in payload.split(facts::LUA_LOCAL_SEPARATOR) {
+            if alias.is_empty() {
+                continue;
+            }
+            let result = if let Some(index) = alias.strip_prefix('#') {
+                let Ok(index) = index.parse::<u32>() else {
+                    continue;
+                };
+                let Some(id) = self.base[file as usize].checked_add(index) else {
+                    continue;
+                };
+                if !self
+                    .symbols
+                    .get(id as usize)
+                    .is_some_and(|sym| sym.file == file && sym.kind.is_callable())
+                {
+                    continue;
+                }
+                pick(&[id], confidence)
+            } else if let Some((spec, member)) =
+                alias.strip_prefix('@').and_then(|s| s.rsplit_once('/'))
+            {
+                let Some(target) = self.lua_module_file(spec) else {
+                    continue;
+                };
+                if member.is_empty() {
+                    continue;
+                }
+                let found: Ids = self
+                    .module_symbol(self.module_of(target), member, Some(SymKind::is_callable))
+                    .into_iter()
+                    .filter(|&id| {
+                        let symbol = &self.symbols[id as usize];
+                        symbol.file == target
+                            && symbol.exported
+                            && symbol.flags & facts::FLAG_LUA_OTHER_TABLE == 0
+                    })
+                    .collect();
+                if found.is_empty() {
+                    self.lua_imported_member(target, None, member, reference)
+                } else {
+                    pick_members(self, found, confidence, reference.arity)
+                }
+            } else if let Some((qualifier, member)) = alias.rsplit_once('.') {
+                let qualifier = qualifier.trim();
+                let member = member.trim();
+                if !is_identifier(qualifier) || !is_identifier(member) {
+                    continue;
+                }
+                let synthetic = Ref {
+                    name: Name::from(member),
+                    qualifier: Some(Name::from(qualifier)),
+                    ..reference.clone()
+                };
+                self.lua_table_member(file, &synthetic, qualifier)
+                    .unwrap_or_else(|| {
+                        self.lua_imported_member(file, Some(qualifier), member, reference)
+                    })
+            } else if is_identifier(alias) && alias != reference.name.as_str() {
+                let candidates: Ids = self
+                    .by_name
+                    .get(alias)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&id| {
+                        let s = &self.symbols[id as usize];
+                        s.exported
+                            && s.parent == NONE
+                            && s.kind.is_callable()
+                            && self.file_type(s.file) == Some(FileType::Lua)
+                            && lua_owner(&s.signature, &s.name).is_none()
+                    })
+                    .collect();
+                pick(&candidates, Confidence::Inferred)
+            } else {
+                continue;
+            };
+            if let Outcome::Targets(found, certainty) = result {
+                targets.extend(found);
+                confidence = confidence.max(certainty);
+            }
+        }
+        targets.sort_unstable_by_key(|&(id, _)| id);
+        targets.dedup_by_key(|target| target.0);
+        if targets.is_empty() {
+            return Outcome::External;
+        }
+        for target in &mut targets {
+            target.1 = confidence;
+        }
+        Outcome::Targets(targets, confidence)
+    }
+
     /// Steps 1, 2, 4 and 7 for an unqualified name.
     fn resolve_plain(
         &self,
@@ -4213,6 +4361,14 @@ impl<'a> Index<'a> {
             reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Lisp);
         let kind_ok = |symbol: u32| {
             let candidate = &self.symbols[symbol as usize];
+            if self.file_type(file) == Some(FileType::Lua)
+                && candidate.file == file
+                && (!candidate.exported
+                    || candidate.signature.starts_with("local ")
+                    || lua_owner(&candidate.signature, &candidate.name).is_some())
+            {
+                return false;
+            }
             if candidate.kind == SymKind::Macro
                 && cfamily::is_cfamily(self.file_type(file))
                 && !self.cfamily_include_visible(file, candidate.file)
@@ -4592,7 +4748,7 @@ impl<'a> Index<'a> {
             let found = self.module_symbol(self.module_of(file), &reference.name, None);
             return pick(&found, Confidence::Exact);
         }
-        let local_binding = reference.qualifier.is_none()
+        if reference.qualifier.is_none()
             && self
                 .binding(
                     file,
@@ -4601,8 +4757,8 @@ impl<'a> Index<'a> {
                     reference.line,
                     reference.byte,
                 )
-                .is_some();
-        if local_binding {
+                .is_some()
+        {
             return Outcome::External;
         }
         let select = |mut found: Ids, confidence| {

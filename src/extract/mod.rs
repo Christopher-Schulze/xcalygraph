@@ -53,7 +53,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 233;
+const EXTRACTION_VERSION: u32 = 234;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -259,6 +259,20 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                     }
                 } else {
                     lang::bash::post_parse
+                };
+                Some(hook)
+            } else {
+                post_parse
+            };
+            #[cfg(feature = "lang-lua")]
+            let post_parse = if pack.file_type == FileType::Lua {
+                let hook: engine::PostParse = if capture_sql {
+                    |source, root, parsed, capture_identities| {
+                        lang::lua::scope_bindings(source, root, parsed, capture_identities);
+                        sql::post_parse(source, root, parsed, capture_identities);
+                    }
+                } else {
+                    lang::lua::scope_bindings
                 };
                 Some(hook)
             } else {

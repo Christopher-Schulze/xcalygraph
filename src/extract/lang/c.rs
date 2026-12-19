@@ -967,7 +967,14 @@ fn macro_definition_comment_spans(source: &[u8]) -> Vec<(usize, usize)> {
                 else {
                     break;
                 };
-                spans.push((open, close));
+                // Preserve a final comment as a token. Blanks alone after an empty
+                // macro can make the grammar consume the next directive as its body.
+                // Hide comment text from the macro reference scanner in both cases.
+                if source[close..macro_end].trim_ascii().is_empty() {
+                    spans.push((open + 2, close - 2));
+                } else {
+                    spans.push((open, close));
+                }
                 block = close;
             }
             in_macro = false;

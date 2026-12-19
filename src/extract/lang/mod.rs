@@ -171,6 +171,10 @@ static QUERIES_WITHOUT_TEST_CALLBACKS: [OnceLock<Option<Query>>; PACKS.len()] =
 /// extracted through their embedded script packs, which record bindings.
 pub fn records_local_bindings(file_type: FileType) -> bool {
     static WITHOUT: OnceLock<Vec<FileType>> = OnceLock::new();
+    // Lua annotates references in its scope pass on the parsed tree.
+    if file_type == FileType::Lua {
+        return true;
+    }
     !WITHOUT
         .get_or_init(|| {
             PACKS

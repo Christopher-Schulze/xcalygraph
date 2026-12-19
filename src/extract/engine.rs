@@ -3138,44 +3138,54 @@ fn assemble(assembly: Assembly) -> Parsed {
             node_id: method_node.id(),
         });
     }
-    facts_refs.sort_by(|a, b| {
-        (
-            a.reference.line,
-            &a.reference.name,
-            a.reference.kind,
-            &a.reference.qualifier,
-            a.reference.scope,
-            a.position,
-        )
-            .cmp(&(
-                b.reference.line,
-                &b.reference.name,
-                b.reference.kind,
-                &b.reference.qualifier,
-                b.reference.scope,
-                b.position,
-            ))
-    });
-    // A value reference repeated in its scope adds no edge: binding shadowing only grows with
-    // the line and edges keep their first line, so the first occurrence decides.
-    let mut seen_values = HashSet::new();
-    let first: Vec<bool> = facts_refs
-        .iter()
-        .map(|entry| {
-            let reference = &entry.reference;
-            !reference.kind.is_value_access()
-                || seen_values.insert((
-                    reference.kind,
-                    reference.name.as_str(),
-                    reference.qualifier.as_deref(),
-                    reference.scope,
-                    entry.identity.as_deref(),
+    // Lua can shadow or restore a name repeatedly within a single function.
+    // Keep every use until its binding is known. The scope walk consumes byte order.
+    #[cfg(feature = "lang-lua")]
+    let lua = std::ptr::eq(hooks, &super::lang::lua::PACK.hooks);
+    #[cfg(not(feature = "lang-lua"))]
+    let lua = false;
+    if lua {
+        facts_refs.sort_unstable_by_key(|entry| (entry.position, entry.reference.kind));
+    } else {
+        facts_refs.sort_by(|a, b| {
+            (
+                a.reference.line,
+                &a.reference.name,
+                a.reference.kind,
+                &a.reference.qualifier,
+                a.reference.scope,
+                a.position,
+            )
+                .cmp(&(
+                    b.reference.line,
+                    &b.reference.name,
+                    b.reference.kind,
+                    &b.reference.qualifier,
+                    b.reference.scope,
+                    b.position,
                 ))
-        })
-        .collect();
-    drop(seen_values);
-    let mut first = first.into_iter();
-    facts_refs.retain(|_| first.next().unwrap_or(true));
+        });
+        // A value reference repeated in its scope adds no edge: binding shadowing only grows with
+        // the line and edges keep their first line, so the first occurrence decides.
+        let mut seen_values = HashSet::new();
+        let first: Vec<bool> = facts_refs
+            .iter()
+            .map(|entry| {
+                let reference = &entry.reference;
+                !reference.kind.is_value_access()
+                    || seen_values.insert((
+                        reference.kind,
+                        reference.name.as_str(),
+                        reference.qualifier.as_deref(),
+                        reference.scope,
+                        entry.identity.as_deref(),
+                    ))
+            })
+            .collect();
+        drop(seen_values);
+        let mut first = first.into_iter();
+        facts_refs.retain(|_| first.next().unwrap_or(true));
+    }
     let mut refs = Vec::with_capacity(facts_refs.len());
     let mut julia_builtin_calls = Vec::new();
     let mut julia_call_arguments = Vec::new();

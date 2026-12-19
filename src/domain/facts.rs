@@ -110,6 +110,8 @@ pub const FLAG_DECLARATION: u8 = 8;
 pub const FLAG_TYPESCRIPT_AUGMENTATION: u8 = 16;
 /// A Python method whose body consists only of an optional docstring and `raise NotImplementedError`.
 pub const FLAG_PYTHON_ABSTRACT_STUB: u8 = 32;
+/// Lua method on a different table than the file's literal return. The bit is language-local.
+pub const FLAG_LUA_OTHER_TABLE: u8 = 32;
 /// A Bash function that runs its argument at `position` (0 to 2) as a command; the three bits are
 /// shared with the Python and Rust flags below.
 pub const fn bash_wrapper_flag(position: usize) -> u8 {
@@ -276,6 +278,13 @@ pub const MACRO_BODY_ARGUMENTS: &str = "silphscope:macro-body-arguments:";
 
 /// Binding type of a name bound by a destructuring pattern: its value exists, its type is unknown.
 pub const PATTERN_BINDING: &str = "pattern:";
+/// Internal qualifier for lexical Lua uses. An empty payload shadows globals.
+/// `#index` names a symbol in this file, `@spec/member` names a required member.
+/// A qualified or plain identifier retains the lexical alias expression.
+pub const LUA_LOCAL_PREFIX: &str = "silphscope:lua-local:";
+/// A leading separator marks conditional candidates, even for one known target.
+pub const LUA_LOCAL_SEPARATOR: char = '\u{1f}';
+
 /// Binding type of Kotlin's implicit receiver `this` inside `expr.apply { }` / `expr.run { }`;
 /// the payload is the receiver expression.
 pub const KOTLIN_RECEIVER_PREFIX: &str = "silphscope:kotlin-receiver:";

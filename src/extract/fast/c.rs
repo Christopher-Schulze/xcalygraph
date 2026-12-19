@@ -2635,12 +2635,16 @@ impl<'a> Skim<'a> {
                 body_brace = Some(self.tokens[probe].start as usize);
                 let close = self.matching(probe, b'{', b'}')?;
                 let previous_return = self.current_return.take();
-                self.current_return =
-                    if stars == 0 && kw_types == 0 && type_words.len() == 1 && type_segments <= 2 {
-                        Some(type_words[0].clone())
-                    } else {
-                        None
-                    };
+                self.current_return = if self.cpp
+                    && stars == 0
+                    && kw_types == 0
+                    && type_words.len() == 1
+                    && type_segments <= 2
+                {
+                    Some(type_words[0].clone())
+                } else {
+                    None
+                };
                 let walked = self.walk_body(probe + 1, close);
                 self.current_return = previous_return;
                 walked?;
@@ -6550,11 +6554,14 @@ mod tests {
         let engine = engine_parsed(path, source);
         match first_difference(&fast, &engine) {
             None => Ok(true),
-            Some(diff) => Err(diff),
+            Some(diff) => Err(format!("{path}: {diff}")),
         }
     }
 
     const MATCH_FIXTURES: &[&str] = &[
+        "Handle get_value(State *s) { return s->handle; }\n",
+        "#ifdef ENABLE\n#define MARK /* no action */\n#endif\nint after;\n",
+        "#define EMPTY(x) /* unused */\n#define NEXT(x) run(x)\nint after;\n",
         "int add(void);\nint counter = 0;\nstatic unsigned long total;\n",
         "struct Empty {};\n",
         "enum Color { RED, GREEN = 2, BLUE };\n",
@@ -6682,6 +6689,7 @@ mod tests {
     }
 
     const CPP_MATCH_FIXTURES: &[&str] = &[
+        "#define EMPTY(x) /* unused */\n#define NEXT(x) run(x)\nint after;\n",
         "class A : public B {};\n",
         "typedef struct {\n  int x;\n} Point;\n",
         "typedef enum {\n  A,\n  B\n} Kind;\n",
@@ -6881,31 +6889,32 @@ mod tests {
     }
 
     #[test]
-    fn differential_oracle_c_corpus_sample() {
+    fn differential_oracle_c_corpus_sample() -> std::io::Result<()> {
         let files: Vec<PathBuf> = corpus_c_files().into_iter().take(48).collect();
-        let mut diffs = Vec::new();
-        for path in &files {
-            let Ok(source) = std::fs::read(path) else {
-                continue;
-            };
-            let name = path.to_string_lossy().into_owned();
-            if let Err(diff) = check(&name, &source) {
-                diffs.push(diff);
-            }
+        if files.is_empty() {
+            eprintln!("C sample: local Lua corpus unavailable, checking repository C files");
+            let root =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/languages/c");
+            return compare_c_files(
+                &["main.c", "store.h", "pointers.c"].map(|name| root.join(name)),
+            );
         }
-        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+        compare_c_files(&files)
     }
 
     #[test]
     #[ignore = "full C corpus differential (68 files), run explicitly"]
-    fn differential_oracle_c_corpus_full() {
+    fn differential_oracle_c_corpus_full() -> std::io::Result<()> {
         let files = corpus_c_files();
+        assert!(!files.is_empty(), "full C comparison needs the Lua corpus");
+        compare_c_files(&files)
+    }
+
+    fn compare_c_files(files: &[PathBuf]) -> std::io::Result<()> {
         let mut identical = 0usize;
         let mut diffs = Vec::new();
-        for path in &files {
-            let Ok(source) = std::fs::read(path) else {
-                continue;
-            };
+        for path in files {
+            let source = std::fs::read(path)?;
             let name = path.to_string_lossy().into_owned();
             match check(&name, &source) {
                 Ok(true) => identical += 1,
@@ -6917,13 +6926,10 @@ mod tests {
         let bail = total - identical - diffs.len();
         eprintln!(
             "c differential: {total} files, {identical} identical, {bail} bail ({:.1}%), {} diffs shown",
-            if total > 0 {
-                bail as f64 * 100.0 / total as f64
-            } else {
-                0.0
-            },
+            bail as f64 * 100.0 / total as f64,
             diffs.len()
         );
         assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+        Ok(())
     }
 }

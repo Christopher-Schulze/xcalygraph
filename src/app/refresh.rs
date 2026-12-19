@@ -455,7 +455,22 @@ fn name_mentions(facts: &[Option<Box<Facts>>]) -> Vec<(u64, u32)> {
         for reference in &facts.refs {
             names.push(reference.name.as_str());
             if let Some(qualifier) = reference.qualifier {
-                names.push(qualifier.as_str());
+                if let Some(payload) = qualifier
+                    .as_str()
+                    .strip_prefix(crate::domain::facts::LUA_LOCAL_PREFIX)
+                {
+                    // A local alias can hide the changed symbol's actual name.
+                    for alias in payload.split(crate::domain::facts::LUA_LOCAL_SEPARATOR) {
+                        if !alias.is_empty() && !alias.starts_with('#') {
+                            let name = alias.rsplit(['/', '.']).next().unwrap_or_default();
+                            if !name.is_empty() {
+                                names.push(name);
+                            }
+                        }
+                    }
+                } else {
+                    names.push(qualifier.as_str());
+                }
             }
         }
         names.sort_unstable();
