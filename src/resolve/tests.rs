@@ -1727,6 +1727,39 @@ fn swift_self_init_synthesized_constructor_resolves() -> io::Result<()> {
 }
 
 #[test]
+fn dart_generic_function_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("dart-generic-calls")?;
+    root.write(
+        "lib/app.dart",
+        concat!(
+            "void updateMap<T>() {}\n",
+            "class Repo {\n",
+            "  void put<T>() {}\n",
+            "}\n",
+            "void use() {\n",
+            "  updateMap<String>();\n",
+            "}\n",
+            "void run(Repo repo) {\n",
+            "  repo.put<int>();\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("lib/app.use -calls-> lib/app.updateMap @6")),
+        "generic free function call must resolve:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("lib/app.run -calls-> lib/app.Repo.put @9")),
+        "generic member call must resolve:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn zig_struct_sibling_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("zig-struct-sibling")?;
     root.write(

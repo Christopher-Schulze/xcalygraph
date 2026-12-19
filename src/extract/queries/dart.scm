@@ -35,8 +35,15 @@
 (mixins (type . (type_identifier) @name)) @reference.implement
 
 (call_expression function: (identifier) @name) @reference.call
+(call_expression function: (instantiation_expression function: (identifier) @name)) @reference.call
 (call_expression function: (member_expression object: (_) @qualifier property: (identifier) @name)) @reference.call
 (call_expression function: (null_aware_member_expression object: (_) @qualifier property: (identifier) @name)) @reference.call
+(call_expression
+  function: (instantiation_expression
+    function: (member_expression object: (_) @qualifier property: (identifier) @name))) @reference.call
+(call_expression
+  function: (instantiation_expression
+    function: (null_aware_member_expression object: (_) @qualifier property: (identifier) @name))) @reference.call
 (new_expression type: (type . (type_identifier) @name)) @reference.call
 (const_object_expression type: (type . (type_identifier) @name)) @reference.call
 (type (type_identifier) @name) @reference.type
