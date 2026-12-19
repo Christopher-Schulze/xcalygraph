@@ -1088,7 +1088,11 @@ fn cpp_declaration_constructor_calls_target_class_symbols() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-declaration-constructor")?;
     root.write(
         "main.cc",
-        "class Engine {\n public:\n  explicit Engine(int x);\n};\nclass Decoy {\n public:\n  Engine(int x);\n};\ntypedef int Seq;\nenum Color { Red };\nvoid make() {\n  Engine e(1);\n  Engine copy = e;\n  Engine* p = nullptr;\n  const Engine& r = e;\n  Seq s = 1;\n  Color c = Red;\n  (void)copy; (void)p; (void)r; (void)s; (void)c;\n}\n",
+        "class Engine {\n public:\n  explicit Engine(int x);\n  Engine();\n};\nclass Decoy {\n public:\n  Engine(int x);\n};\ntypedef int Seq;\nenum Color { Red };\nvoid make() {\n  Engine e(1);\n  Engine copy = e;\n  Engine* p = nullptr;\n  const Engine& r = e;\n  Seq s = 1;\n  Color c = Red;\n  (void)copy; (void)p; (void)r; (void)s; (void)c;\n}\nvoid make_empty() {\n  Engine empty;\n  (void)empty;\n}\n",
+    )?;
+    root.write(
+        "fast.cc",
+        "class Box {\n public:\n  Box();\n};\nvoid make_box() {\n  Box b;\n  (void)b;\n}\nvoid use_extern() {\n  extern Box ext;\n  (void)ext;\n}\n",
     )?;
     let graph = graph_of(root.path())?;
     let calls: Vec<_> = graph
@@ -1102,15 +1106,35 @@ fn cpp_declaration_constructor_calls_target_class_symbols() -> io::Result<()> {
         .collect();
     assert!(
         calls.iter().any(|(line, name, kind)| {
-            *line == 12 && name == "Engine" && *kind == crate::domain::facts::SymKind::Class
+            *line == 13 && name == "Engine" && *kind == crate::domain::facts::SymKind::Class
         }),
         "{calls:?}\n{}",
         render(&graph)
     );
     assert!(
+        calls.iter().any(|(line, name, kind)| {
+            *line == 22 && name == "Engine" && *kind == crate::domain::facts::SymKind::Class
+        }),
+        "default-initialized declaration must call the constructor: {calls:?}\n{}",
+        render(&graph)
+    );
+    assert!(
+        calls.iter().any(|(line, name, kind)| {
+            *line == 6 && name == "Box" && *kind == crate::domain::facts::SymKind::Class
+        }),
+        "fast-path default-initialized declaration must call the constructor: {calls:?}\n{}",
+        render(&graph)
+    );
+    assert!(
         !calls
             .iter()
-            .any(|(line, name, _)| (13..=15).contains(line) && name == "Engine"),
+            .any(|(line, name, _)| *line == 10 && name == "Box"),
+        "extern declaration must not call the constructor: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|(line, name, _)| (14..=16).contains(line) && name == "Engine"),
         "copy-initialized, pointer and reference declarations must not call the constructor: {calls:?}"
     );
     assert!(

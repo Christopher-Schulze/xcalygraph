@@ -848,7 +848,7 @@ impl<'a> Skim<'a> {
                         pos = self.qualified_ctor_decl(pos, end)?;
                         continue;
                     }
-                    pos = self.declaration(pos, end, in_body)?;
+                    pos = self.declaration(pos, end, in_body, false)?;
                 }
                 _ => return Err(()),
             }
@@ -933,7 +933,7 @@ impl<'a> Skim<'a> {
             self.toplevel(after + 1, close, false)?;
             return Ok(self.sig(close + 1));
         }
-        self.declaration(after, end, false)
+        self.declaration(after, end, false, false)
     }
 
     /// `using` declarations: `using X = Y;` is a type alias definition plus a type
@@ -1542,7 +1542,7 @@ impl<'a> Skim<'a> {
                 continue;
             }
             if word == "typedef" {
-                pos = self.declaration(pos, close, true)?;
+                pos = self.declaration(pos, close, true, true)?;
                 continue;
             }
             if self.ctor_shape(pos, close) {
@@ -1550,7 +1550,7 @@ impl<'a> Skim<'a> {
                 continue;
             }
             if self.member_is_function(pos, close) {
-                pos = self.declaration(pos, close, true)?;
+                pos = self.declaration(pos, close, true, true)?;
                 continue;
             }
             self.fields(pos, close, true)?;
@@ -1669,7 +1669,13 @@ impl<'a> Skim<'a> {
     /// body. `limit` bounds the scan (a for-header segment ends at its `;`); `in_body`
     /// suppresses the file-level variable definition (bindings still emit). Anything
     /// outside the rules bails.
-    fn declaration(&mut self, start: usize, limit: usize, in_body: bool) -> Result<usize, ()> {
+    fn declaration(
+        &mut self,
+        start: usize,
+        limit: usize,
+        in_body: bool,
+        class_member: bool,
+    ) -> Result<usize, ()> {
         let mut pos = start;
         let mut typedef = false;
         let mut first = true;
@@ -1680,7 +1686,10 @@ impl<'a> Skim<'a> {
         let mut type_segments = 1usize;
         let mut struct_tag_only: Option<String> = None;
         let mut had_auto = false;
+        let mut had_extern = false;
         let mut type_range: Option<(usize, usize)> = None;
+        let mut type_qualifier: Option<String> = None;
+        let mut type_angles = false;
         loop {
             pos = self.sig(pos);
             if pos >= limit {
@@ -1731,6 +1740,9 @@ impl<'a> Skim<'a> {
                             | "thread_local"
                     ))
             {
+                if word == "extern" {
+                    had_extern = true;
+                }
                 if is_qualifier(&word) || (self.cpp && word == "auto") {
                     if word == "auto" {
                         had_auto = true;
@@ -1766,6 +1778,12 @@ impl<'a> Skim<'a> {
                 && let Some(chain) = self.scan_type_chain(pos)?
             {
                 let (last, type_end, qualifier, angles) = chain;
+                type_qualifier = if angles.is_some() {
+                    None
+                } else {
+                    qualifier.clone()
+                };
+                type_angles = angles.is_some();
                 if (kw_types > 0 || !type_words.is_empty() || struct_specs > 0)
                     && self.punct(type_end, b'(')
                 {
@@ -1897,6 +1915,35 @@ impl<'a> Skim<'a> {
                 self.sig(after)
             };
             let is_init = self.punct(probe, b'=');
+            if self.cpp
+                && !typedef
+                && !had_extern
+                && !class_member
+                && kw_types == 0
+                && struct_specs == 0
+                && !had_auto
+                && !type_angles
+                && type_words.len() == 1
+                && type_segments <= 2
+                && stars == 0
+                && !parenthesized
+                && !array
+                && !is_function
+                && !is_init
+                && (self.punct(probe, b';')
+                    || self.punct(probe, b',')
+                    || (probe >= limit && limit < self.tokens.len()))
+            {
+                self.refs.push(RawRef {
+                    kind: RefKind::Call,
+                    name: type_words[0].clone(),
+                    qualifier: type_qualifier.clone(),
+                    byte: self.tokens[name_idx].start as usize,
+                    line: self.tokens[name_idx].line,
+                    arity: NO_ARITY,
+                });
+                self.note()?;
+            }
             let kind: Option<SymKind> = if typedef {
                 if !is_function && !parenthesized && !array {
                     Some(SymKind::Alias)
@@ -3970,7 +4017,7 @@ impl<'a> Skim<'a> {
                 }
                 Tok::Word => {
                     if stmt_start && self.looks_like_declaration(index, end) {
-                        index = self.declaration(index, end, true)?;
+                        index = self.declaration(index, end, true, false)?;
                         stmt_start = true;
                         ternary = false;
                         continue;
@@ -4241,7 +4288,7 @@ impl<'a> Skim<'a> {
         }
         let first = self.sig(open + 1);
         if first < semis[0] && self.looks_like_declaration(first, semis[0]) {
-            self.declaration(first, semis[0], true)?;
+            self.declaration(first, semis[0], true, false)?;
         } else {
             self.walk_expr(open + 1, semis[0])?;
         }
