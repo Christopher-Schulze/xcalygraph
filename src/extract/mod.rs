@@ -477,6 +477,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         mut identities,
         incomplete,
     } = parsed;
+    #[cfg(feature = "lang-kotlin")]
+    if record.file_type == Some(FileType::Kotlin) {
+        lang::kotlin::receiver_lambda_bindings(content, &mut facts);
+    }
     #[cfg(feature = "lang-cpp")]
     if record.file_type == Some(FileType::Cpp) {
         lang::c::cpp_operator_references(content, &mut facts);

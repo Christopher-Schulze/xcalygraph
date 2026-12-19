@@ -3,8 +3,11 @@
 
 use super::Pack;
 use super::java::{header, jvm_flags, jvm_import};
+use crate::domain::facts::{self, Binding, Facts, KOTLIN_RECEIVER_PREFIX};
 use crate::domain::filetype::FileType;
+use crate::domain::name::Name;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
+use crate::extract::fast::lexer::{Lexer, Tok, Token};
 
 #[cfg(grammar_patched_kotlin)]
 fn language(_path: &str) -> tree_sitter::Language {
@@ -105,4 +108,213 @@ fn builtin(name: &str) -> bool {
             | "it"
             | "this"
     )
+}
+
+/// Record Kotlin's implicit receiver for trailing `apply { }` and `run { }` lambdas as a
+/// scoped `this` binding carrying the receiver expression. Shared by the fast skim and the
+/// engine path so both produce identical facts.
+pub(crate) fn receiver_lambda_bindings(source: &[u8], facts: &mut Facts) {
+    let toks: Vec<Token> = Lexer::new_kt(source).collect();
+    if toks.iter().any(|token| token.bad) {
+        return;
+    }
+    let sig: Vec<usize> = toks
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
+        .map(|(index, _)| index)
+        .collect();
+    let s = |index: usize| &toks[sig[index]];
+    let punct = |index: usize, byte: u8| -> bool {
+        index < sig.len()
+            && s(index).kind == Tok::Punct
+            && source.get(s(index).start as usize) == Some(&byte)
+    };
+    let word = |index: usize, text: &str| -> bool {
+        index < sig.len()
+            && s(index).kind == Tok::Word
+            && source
+                .get(s(index).start as usize..s(index).end as usize)
+                .is_some_and(|slice| slice == text.as_bytes())
+    };
+    let mut found: Vec<Binding> = Vec::new();
+    for index in 2..sig.len().saturating_sub(1) {
+        if !(word(index, "apply") || word(index, "run"))
+            || !punct(index - 1, b'.')
+            || !punct(index + 1, b'{')
+            || s(index + 1).line != s(index).line
+        {
+            continue;
+        }
+        let Some(close) = matching_brace(source, &sig, &toks, index + 1) else {
+            continue;
+        };
+        let mut last = index - 1;
+        if last > 0 && punct(last - 1, b'?') {
+            last -= 1;
+        }
+        let Some(start) = receiver_expression_start(source, &sig, &toks, last) else {
+            continue;
+        };
+        if start >= last {
+            continue;
+        }
+        let receiver = source
+            .get(s(start).start as usize..s(last - 1).end as usize)
+            .and_then(|slice| std::str::from_utf8(slice).ok())
+            .map(str::trim)
+            .unwrap_or_default();
+        if receiver.is_empty()
+            || receiver.len() > facts::QUALIFIER_TEXT_BUDGET
+            || receiver.contains('\n')
+        {
+            continue;
+        }
+        let line = s(index + 1).line;
+        let open = s(index + 1).start;
+        let end = s(close).end;
+        let scope = enclosing_symbol_scope(facts, line);
+        found.push(Binding {
+            scope,
+            name: Name::from("this"),
+            type_name: format!("{KOTLIN_RECEIVER_PREFIX}{receiver}").into(),
+            line,
+            visibility: Some(open..end),
+            value_byte: open,
+            declared: false,
+        });
+    }
+    if found.is_empty() {
+        return;
+    }
+    facts.bindings.extend(found);
+    facts.bindings.sort_by(|a, b| {
+        (
+            a.line,
+            &a.name,
+            &a.type_name,
+            a.scope,
+            a.visibility.as_ref().map(|range| (range.start, range.end)),
+            a.value_byte,
+            a.declared,
+        )
+            .cmp(&(
+                b.line,
+                &b.name,
+                &b.type_name,
+                b.scope,
+                b.visibility.as_ref().map(|range| (range.start, range.end)),
+                b.value_byte,
+                b.declared,
+            ))
+    });
+    facts.bindings.dedup();
+}
+
+fn matching_brace(source: &[u8], sig: &[usize], toks: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for index in open..sig.len() {
+        let token = &toks[sig[index]];
+        if token.kind != Tok::Punct {
+            continue;
+        }
+        match source.get(token.start as usize) {
+            Some(b'{') => depth += 1,
+            Some(b'}') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn matching_open(
+    source: &[u8],
+    sig: &[usize],
+    toks: &[Token],
+    close: usize,
+    open_byte: u8,
+    close_byte: u8,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for index in (0..=close).rev() {
+        let token = &toks[sig[index]];
+        if token.kind != Tok::Punct {
+            continue;
+        }
+        let byte = source.get(token.start as usize).copied()?;
+        if byte == close_byte {
+            depth += 1;
+        } else if byte == open_byte {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+fn enclosing_symbol_scope(facts: &Facts, line: u32) -> Option<u32> {
+    let mut best: Option<(u32, u32, usize)> = None;
+    for (index, symbol) in facts.symbols.iter().enumerate() {
+        if symbol.line > line || (symbol.end_line != 0 && line > symbol.end_line) {
+            continue;
+        }
+        let end = if symbol.end_line == 0 {
+            u32::MAX
+        } else {
+            symbol.end_line
+        };
+        let span = end.saturating_sub(symbol.line);
+        let key = (span, u32::MAX - symbol.line, index);
+        if best.is_none_or(|current| key < current) {
+            best = Some(key);
+        }
+    }
+    best.and_then(|(_, _, index)| u32::try_from(index).ok())
+}
+
+fn receiver_expression_start(
+    source: &[u8],
+    sig: &[usize],
+    toks: &[Token],
+    end: usize,
+) -> Option<usize> {
+    let mut start = end;
+    loop {
+        if start == 0 {
+            return None;
+        }
+        let prev = start - 1;
+        let token = &toks[sig[prev]];
+        if token.kind == Tok::Punct {
+            let byte = source.get(token.start as usize).copied()?;
+            let open_byte = match byte {
+                b')' => b'(',
+                b']' => b'[',
+                b'}' => b'{',
+                _ => return (start < end).then_some(start),
+            };
+            let open = matching_open(source, sig, toks, prev, open_byte, byte)?;
+            start = open;
+            continue;
+        }
+        if matches!(token.kind, Tok::Word | Tok::Number | Tok::Str | Tok::Rune) {
+            start = prev;
+            if start >= 2
+                && toks[sig[start - 1]].kind == Tok::Punct
+                && source.get(toks[sig[start - 1]].start as usize) == Some(&b'.')
+            {
+                start -= 1;
+                continue;
+            }
+            return Some(start);
+        }
+        return (start < end).then_some(start);
+    }
 }

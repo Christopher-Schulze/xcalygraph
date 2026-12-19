@@ -254,6 +254,9 @@ pub const MACRO_BODY_ARGUMENTS: &str = "silphscope:macro-body-arguments:";
 
 /// Binding type of a name bound by a destructuring pattern: its value exists, its type is unknown.
 pub const PATTERN_BINDING: &str = "pattern:";
+/// Binding type of Kotlin's implicit receiver `this` inside `expr.apply { }` / `expr.run { }`;
+/// the payload is the receiver expression.
+pub const KOTLIN_RECEIVER_PREFIX: &str = "silphscope:kotlin-receiver:";
 
 /// A synthesized fact without an exact source byte offset.
 pub const NO_BYTE: u32 = u32::MAX;

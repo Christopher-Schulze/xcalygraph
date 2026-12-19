@@ -77,6 +77,31 @@ impl Index<'_> {
                     .modules
                     .get(&namespace_key(self.file_type(file), &import.spec))
                 else {
+                    if self.file_type(file) == Some(FileType::Scala)
+                        && let Some(targets) =
+                            self.scala_relative_import_targets(file, &import.spec)
+                    {
+                        imports.modules.push(self.module_of(file));
+                        if name == "*" {
+                            for target in targets.into_vec() {
+                                self.import_members(file, target, imports);
+                            }
+                        } else {
+                            let members: Ids = targets
+                                .iter()
+                                .flat_map(|&target| self.members(target, name))
+                                .collect();
+                            if !members.is_empty() {
+                                self.push_symbols(
+                                    file,
+                                    members.into_vec(),
+                                    local.to_string(),
+                                    imports,
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     // `import a.b.Outer.Inner`: the spec names a class of a package.
                     let nested = import.spec.rsplit_once('.').and_then(|(package, outer)| {
                         let module = self
@@ -154,6 +179,65 @@ impl Index<'_> {
                 self.push_symbols(file, found.into_vec(), local.to_string(), imports);
             }
         }
+    }
+
+    /// Scala relative import paths (`import CoreServicesApi.INSTANCE._` inside the package):
+    /// walk package types, nested types and stable values to the type whose members are
+    /// imported.
+    fn scala_relative_import_targets(&self, file: u32, spec: &str) -> Option<Ids> {
+        let segments: Vec<&str> = spec
+            .split('.')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        let (first, rest) = segments.split_first()?;
+        let module = self.module_of(file);
+        let mut current: Ids = self
+            .module_symbol(module, first, Some(|kind: SymKind| kind.is_type()))
+            .into_iter()
+            .collect();
+        if current.is_empty() {
+            return None;
+        }
+        for segment in rest {
+            let mut next: Ids = Ids::new();
+            for &owner in &current {
+                let nested: Ids = self
+                    .members_direct(owner, segment)
+                    .into_iter()
+                    .filter(|&member| self.symbols[member as usize].kind.is_type())
+                    .collect();
+                if !nested.is_empty() {
+                    next.extend(nested);
+                    continue;
+                }
+                if let Some(type_name) = self.field_types.get(&(owner, segment)) {
+                    let owner_file = self.symbols[owner as usize].file;
+                    let scope = Some(owner - self.base[owner_file as usize]);
+                    if let Some((types, _)) = self.resolve_type(owner_file, None, scope, type_name)
+                    {
+                        if types
+                            .iter()
+                            .any(|&t| self.symbols[t as usize].kind == SymKind::Iface)
+                        {
+                            next.extend(
+                                types
+                                    .into_iter()
+                                    .filter(|&t| self.symbols[t as usize].kind == SymKind::Iface),
+                            );
+                        } else {
+                            next.extend(types);
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                return None;
+            }
+            next.sort_unstable();
+            next.dedup();
+            current = next;
+        }
+        (!current.is_empty()).then_some(current)
     }
 
     /// `import static a.b.C.m`: members `m` of class `C`; `*` makes no names visible here

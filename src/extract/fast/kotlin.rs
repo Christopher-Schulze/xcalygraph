@@ -82,7 +82,9 @@ pub fn extract(
     if total > MAX_MATCHES {
         return None;
     }
-    Some(skim.assemble())
+    let mut parsed = skim.assemble();
+    crate::extract::lang::kotlin::receiver_lambda_bindings(source, &mut parsed.facts);
+    Some(parsed)
 }
 
 /// Token-level validity: balance, Kotlin number and identifier shapes, and the
@@ -3972,7 +3974,7 @@ mod differential_oracle {
             crate::extract::lang::lookup_for_source(FileType::Kotlin, path, Some(source))
                 .expect("Kotlin pack");
         let post_parse = Some(crate::extract::sql::post_parse as engine::PostParse);
-        engine::extract_with_post_parse(
+        let mut parsed = engine::extract_with_post_parse(
             &language,
             query,
             &pack.hooks,
@@ -3980,7 +3982,9 @@ mod differential_oracle {
             source,
             false,
             post_parse,
-        )
+        );
+        crate::extract::lang::kotlin::receiver_lambda_bindings(source, &mut parsed.facts);
+        parsed
     }
 
     /// Ok(true) when the fast path produced identical facts, Ok(false) on bail.

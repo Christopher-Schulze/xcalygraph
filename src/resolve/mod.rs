@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 191;
+pub const RESOLVE_VERSION: u32 = 192;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4223,7 +4223,35 @@ impl<'a> Index<'a> {
             }
         };
         // 0. JVM and .NET class bodies: methods and constants of the enclosing class and its
-        // supertypes need no `this`.
+        // supertypes need no `this`. A Kotlin receiver lambda's implicit `this` takes
+        // precedence over the outer class.
+        if !wants_type
+            && self.file_type(file) == Some(FileType::Kotlin)
+            && let Some(binding) =
+                self.kotlin_receiver_binding(file, reference.scope, reference.line, reference.byte)
+        {
+            match self.kotlin_receiver_type(file, imports, reference, binding) {
+                Receiver::Known(types, confidence) => {
+                    let members: Ids = types
+                        .iter()
+                        .flat_map(|&type_symbol| self.members(type_symbol, name))
+                        .filter(|&member| {
+                            let symbol = &self.symbols[member as usize];
+                            if reference.kind == RefKind::Value {
+                                symbol.kind == SymKind::Const
+                            } else {
+                                symbol.kind.is_callable()
+                            }
+                        })
+                        .collect();
+                    if !members.is_empty() {
+                        return pick_members(self, members, confidence, reference.arity);
+                    }
+                }
+                Receiver::External => return Outcome::External,
+                _ => {}
+            }
+        }
         if !wants_type && jvm::has_implicit_this(self.file_type(file)) {
             let members: Ids = self
                 .enclosing_members(file, reference.scope, name)
@@ -5199,7 +5227,16 @@ impl<'a> Index<'a> {
         let scope = reference.scope;
         let head = chain[0];
         let objc = self.file_type(file) == Some(FileType::ObjC);
-        let start = if matches!(head, "self" | "this" | "Self" | "$this") {
+        let start = if head == "this"
+            && let Some(binding) =
+                self.kotlin_receiver_binding(file, scope, reference.line, reference.byte)
+        {
+            match self.kotlin_receiver_type(file, imports, reference, binding) {
+                Receiver::Known(types, confidence) => Some((types, confidence)),
+                Receiver::External => return Receiver::External,
+                _ => return Receiver::Unknown,
+            }
+        } else if matches!(head, "self" | "this" | "Self" | "$this") {
             match self.owner_type(file, scope) {
                 Some(types) if objc => Some((self.objc_class_parts(&types), Confidence::Exact)),
                 Some(types) => Some((types, Confidence::Exact)),
@@ -5847,6 +5884,61 @@ impl<'a> Index<'a> {
             }
         }
         best.map(|(binding, _)| binding)
+    }
+
+    fn kotlin_receiver_binding(
+        &self,
+        file: u32,
+        scope: Option<u32>,
+        line: u32,
+        byte: u32,
+    ) -> Option<&'a Binding> {
+        if self.file_type(file) != Some(FileType::Kotlin) {
+            return None;
+        }
+        self.binding(file, scope, "this", line, byte)
+            .filter(|binding| binding.type_name.starts_with(facts::KOTLIN_RECEIVER_PREFIX))
+    }
+
+    fn kotlin_receiver_type(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        binding: &Binding,
+    ) -> Receiver {
+        let Some(expression) = binding
+            .type_name
+            .strip_prefix(facts::KOTLIN_RECEIVER_PREFIX)
+        else {
+            return Receiver::Unknown;
+        };
+        let fallback_byte = binding
+            .visibility
+            .as_ref()
+            .map_or(binding.value_byte, |range| range.start)
+            .saturating_sub(1);
+        let synthetic = Ref {
+            kind: RefKind::Call,
+            name: Name::from(""),
+            qualifier: None,
+            scope: reference.scope,
+            line: binding.line,
+            byte: fallback_byte,
+            arity: facts::NO_ARITY,
+        };
+        if expression.split('.').all(is_identifier) {
+            let chain: smallvec::SmallVec<[&str; 4]> = expression.split('.').collect();
+            return self.receiver_type(file, imports, &synthetic, &chain);
+        }
+        let Some(steps) = chains::receiver_steps(expression) else {
+            return Receiver::Unknown;
+        };
+        match self.chain_type(file, imports, &synthetic, &steps) {
+            Ok(types) => Receiver::Known(types, Confidence::Inferred),
+            Err(chains::ChainFailure::External) => Receiver::External,
+            Err(chains::ChainFailure::Unknown) => Receiver::Unknown,
+        }
     }
 
     fn unique_fallback(

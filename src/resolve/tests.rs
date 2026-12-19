@@ -1368,6 +1368,85 @@ fn nested_class_calls_reach_enclosing_class_members() -> io::Result<()> {
 }
 
 #[test]
+fn scala_imported_object_instance_member_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("scala-imported-object")?;
+    root.write(
+        "Api.scala",
+        concat!(
+            "package p\n",
+            "trait CoreServicesApi {\n",
+            "  def release(cf: Int): Unit\n",
+            "}\n",
+            "object CoreServicesApi {\n",
+            "  val INSTANCE: CoreServicesApi = load()\n",
+            "}\n",
+            "class Watcher {\n",
+            "  import CoreServicesApi.INSTANCE._\n",
+            "  def cleanup(cf: Int): Unit = {\n",
+            "    release(cf)\n",
+            "  }\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("p.Watcher.cleanup -calls-> p.CoreServicesApi.release @11")),
+        "Scala imported instance member call must resolve:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn kotlin_receiver_lambda_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("kotlin-receiver-lambda")?;
+    root.write(
+        "Builder.kt",
+        concat!(
+            "package p\n",
+            "class Builder {\n",
+            "  fun addModifiers(): Builder = this\n",
+            "}\n",
+            "fun useApply(builder: Builder) {\n",
+            "  builder.apply {\n",
+            "    addModifiers()\n",
+            "  }\n",
+            "}\n",
+            "fun useRun(builder: Builder) {\n",
+            "  builder.run {\n",
+            "    addModifiers()\n",
+            "  }\n",
+            "}\n",
+            "fun useAlso(builder: Builder) {\n",
+            "  builder.also {\n",
+            "    addModifiers()\n",
+            "  }\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("p.useApply -calls-> p.Builder.addModifiers @7")),
+        "apply lambda call must resolve through receiver type:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("p.useRun -calls-> p.Builder.addModifiers @12")),
+        "run lambda call must resolve through receiver type:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("useAlso -calls-> p.Builder.addModifiers")),
+        "also lambda has no receiver this:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_indexed_field_member_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-indexed-field")?;
     root.write(
