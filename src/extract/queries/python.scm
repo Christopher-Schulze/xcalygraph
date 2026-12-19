@@ -25,9 +25,14 @@
 ; Decorators apply a callable to the decorated definition.
 (decorator (identifier) @name @reference.call)
 (decorator (attribute object: (_) @qualifier attribute: (identifier) @name) @reference.call)
+; `@name.setter`/`@name.getter`/`@name.deleter` read the property `name`.
+(decorator
+  (attribute object: (identifier) @name @reference.value attribute: (identifier) @_role)
+  (#match? @_role "^(setter|getter|deleter)$"))
 ; Attribute reads (`user.display`): properties and methods passed as values; a value reference
 ; only counts when the receiver's type is known and has the member.
 (attribute object: (_) @qualifier attribute: (identifier) @name) @reference.value
+; The engine classifies the outer target through nested patterns before folding references.
 (type (identifier) @name) @reference.type
 (type (attribute object: (_) @qualifier attribute: (identifier) @name)) @reference.type
 

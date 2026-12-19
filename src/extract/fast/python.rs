@@ -2415,7 +2415,7 @@ impl<'a> Parser<'a> {
                 }
                 for index in expr.y..(expr.y + expr.z) {
                     let clause = self.comps[index as usize];
-                    self.walk_target(clause.target)?;
+                    self.walk_target(clause.target, RefKind::Write)?;
                     self.walk(clause.iter)?;
                     for cond_index in clause.conds..(clause.conds + clause.cond_count) {
                         let condition = self.elems[cond_index as usize];
@@ -2784,13 +2784,13 @@ impl<'a> Parser<'a> {
     }
 
     /// Load walk of an assignment or pattern target: bare identifiers are
-    /// writes (no reference), attribute targets are value references.
-    fn walk_target(&mut self, id: u32) -> Option<()> {
+    /// writes (no reference), only the outermost attribute inherits the target role.
+    fn walk_target(&mut self, id: u32, access: RefKind) -> Option<()> {
         let expr = self.exprs[id as usize];
         match expr.kind {
             EK::Ident | EK::Leaf => Some(()),
             EK::Attr => {
-                self.emit_attr_ref(id, RefKind::Value, crate::domain::facts::NO_ARITY)?;
+                self.emit_attr_ref(id, access, crate::domain::facts::NO_ARITY)?;
                 self.walk(expr.x)
             }
             EK::Subscript => {
@@ -2805,11 +2805,11 @@ impl<'a> Parser<'a> {
             EK::List | EK::Tuple | EK::Set => {
                 for index in expr.x..(expr.x + expr.y) {
                     let child = self.elems[index as usize];
-                    self.walk_target(child)?;
+                    self.walk_target(child, access)?;
                 }
                 Some(())
             }
-            EK::Starred | EK::Paren => self.walk_target(expr.x),
+            EK::Starred | EK::Paren => self.walk_target(expr.x, access),
             _ => bail(),
         }
     }
@@ -3556,7 +3556,7 @@ impl<'a> Parser<'a> {
             return bail();
         }
         self.tick()?;
-        self.walk_target(target)?;
+        self.walk_target(target, RefKind::Delete)?;
         let end = self.exprs[target as usize].end;
         self.pp_writes.push(PpWrite {
             position: start,
@@ -3746,7 +3746,7 @@ impl<'a> Parser<'a> {
             } else if is_final && let Some(field_tok) = self.self_field_name(target) {
                 self.apply_self_field(field_tok, right)?;
             }
-            self.walk_target(target)?;
+            self.walk_target(target, RefKind::Write)?;
             // Post-parse write node for this assignment level.
             let none_chain_from_here = rhs_none
                 && targets[level..]
@@ -3947,7 +3947,7 @@ impl<'a> Parser<'a> {
         }
         self.tick()?;
         let rhs = self.parse_conditional()?;
-        self.walk_target(target)?;
+        self.walk_target(target, RefKind::ReadWrite)?;
         self.walk(rhs)?;
         self.push_pp_write(target, None, false);
         let (t_start, t_end) = self.expr_range(target);
@@ -4071,7 +4071,11 @@ impl<'a> Parser<'a> {
                 place_loop: in_loop,
             });
         }
-        self.walk_target(target)?;
+        if rhs.is_none() && target_expr.kind == EK::Attr {
+            self.walk(target_expr.x)?;
+        } else {
+            self.walk_target(target, RefKind::Write)?;
+        }
         if let Some(value) = rhs {
             self.walk_assignment_rhs(value)?;
         }
@@ -4198,7 +4202,24 @@ impl<'a> Parser<'a> {
                 }
                 EK::Attr => {
                     self.emit_attr_ref(expr, RefKind::Call, crate::domain::facts::NO_ARITY)?;
-                    self.walk(self.exprs[expr as usize].x)?;
+                    let data = self.exprs[expr as usize];
+                    let attr = self.tok_text(data.tok as usize);
+                    // `@name.setter`/`@name.getter`/`@name.deleter` read the property
+                    // `name`; the call to `setter` itself resolves to nothing (TASK 264).
+                    if matches!(attr, "setter" | "getter" | "deleter")
+                        && self.exprs[data.x as usize].kind == EK::Ident
+                    {
+                        let tok = self.exprs[data.x as usize].tok as usize;
+                        let name = self.tok_text(tok).to_owned();
+                        self.emit_ref(
+                            name,
+                            RefKind::Value,
+                            None,
+                            tok,
+                            crate::domain::facts::NO_ARITY,
+                        )?;
+                    }
+                    self.walk(data.x)?;
                     single_ident_decorator = false;
                 }
                 _ => {
@@ -5106,7 +5127,7 @@ impl<'a> Parser<'a> {
             return bail();
         }
         self.tick()?;
-        self.walk_target(target)?;
+        self.walk_target(target, RefKind::Write)?;
         self.push_pp_write(target, None, false);
         let (t_start, t_end) = self.expr_range(target);
         self.list_captures.push(ListCapture {
@@ -5160,7 +5181,7 @@ impl<'a> Parser<'a> {
             }
             if let Some(target_id) = target {
                 self.walk(value)?;
-                self.walk_target(target_id)?;
+                self.walk_target(target_id, RefKind::Write)?;
                 let target_expr = self.exprs[target_id as usize];
                 if target_expr.kind == EK::Ident {
                     let name_tok = target_expr.tok as usize;
@@ -6355,10 +6376,12 @@ impl<'a> Parser<'a> {
             ))
         });
         {
-            let mut seen: FastSet<(String, Option<String>, Option<u32>)> = FastSet::default();
+            let mut seen: FastSet<(RefKind, String, Option<String>, Option<u32>)> =
+                FastSet::default();
             refs.retain(|reference| {
-                reference.kind != RefKind::Value
+                !reference.kind.is_value_access()
                     || seen.insert((
+                        reference.kind,
                         reference.name.to_string(),
                         reference.qualifier.as_deref().map(str::to_owned),
                         reference.scope,

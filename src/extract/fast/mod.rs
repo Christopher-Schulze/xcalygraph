@@ -1426,6 +1426,10 @@ mod tests_python {
 
     const PY_FIXTURES: &[(&str, &str)] = &[
         (
+            "targets.py",
+            "def move(box, items):\n    first, (box.key, _) = items\n    box.count += 2\n    del box.left, box.right\n    for box.row, box.col in items:\n        box.cache[box.key] = box.row\n    box.owner.name = box.key\n",
+        ),
+        (
             "x.py",
             "import os\nimport sys as system\nfrom collections import OrderedDict, defaultdict\nfrom ..pkg.sub import thing as alias\nfrom . import sibling\n__all__ = [\"run\"]\n",
         ),

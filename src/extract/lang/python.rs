@@ -3,7 +3,7 @@
 
 use super::Pack;
 use crate::domain::facts::{
-    Coverage, FLAG_TEST, Import, SourceIdentity, SourceIdentityKind, SymKind,
+    self, Coverage, FLAG_TEST, Import, RefKind, SourceIdentity, SourceIdentityKind, SymKind,
 };
 use crate::domain::filetype::FileType;
 use crate::domain::hash::{FastMap, FastSet};
@@ -1640,6 +1640,36 @@ fn raises_not_implemented(statement: Node, source: &[u8]) -> bool {
     })
 }
 
+/// Follow only target containers. In `obj.a.b = ...` and `obj.a[i] = ...` the
+/// receiver `obj.a` is read. An annotation without an initializer does not set it.
+pub(crate) fn attribute_access(mut node: Node<'_>) -> Option<RefKind> {
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "list_splat_pattern"
+            | "tuple"
+            | "list"
+            | "expression_list"
+            | "parenthesized_expression" => node = parent,
+            "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause"
+                if parent.child_by_field_name("left") == Some(node) =>
+            {
+                return match parent.kind() {
+                    "assignment" if parent.child_by_field_name("right").is_none() => None,
+                    "augmented_assignment" => Some(RefKind::ReadWrite),
+                    _ => Some(RefKind::Write),
+                };
+            }
+            "delete_statement" => return Some(RefKind::Delete),
+            "as_pattern_target" => return Some(RefKind::Write),
+            _ => break,
+        }
+    }
+    Some(RefKind::Value)
+}
+
 fn flags(definition: &Definition, context: &FileContext) -> u8 {
     let decorated = if matches!(definition.kind, SymKind::Fn | SymKind::Method)
         && definition.decorations.contains('@')
@@ -1648,6 +1678,26 @@ fn flags(definition: &Definition, context: &FileContext) -> u8 {
     } else {
         0
     };
+    let mut property_role = 0;
+    if definition.kind == SymKind::Method {
+        for decorator in definition.decorations.split('@').map(str::trim) {
+            let role = match decorator.rsplit_once('.') {
+                _ if decorator == "property" => facts::PYTHON_GETTER,
+                Some((owner, suffix)) if owner == definition.name => match suffix {
+                    "getter" => facts::PYTHON_GETTER,
+                    "setter" => facts::PYTHON_SETTER,
+                    "deleter" => facts::PYTHON_DELETER,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if property_role != 0 {
+                property_role = 0;
+                break;
+            }
+            property_role = role;
+        }
+    }
     // A registering decorator (`@app.route`, `@pytest.fixture`, `@click.command`) means the
     // framework calls the function: an entrypoint, never dead.
     let registered = definition
@@ -1662,6 +1712,7 @@ fn flags(definition: &Definition, context: &FileContext) -> u8 {
                 "property" | "staticmethod" | "classmethod" | "abstractmethod" | "override"
             ) && !name.ends_with(".setter")
                 && !name.ends_with(".getter")
+                && !name.ends_with(".deleter")
         });
     let entry = if registered {
         crate::domain::facts::FLAG_ENTRY
@@ -1673,9 +1724,9 @@ fn flags(definition: &Definition, context: &FileContext) -> u8 {
         && definition.name.starts_with("test"))
         || (definition.kind == SymKind::Class && definition.name.starts_with("Test"));
     if test_name && (test_file || matches!(definition.parent, Some((SymKind::Class, _)))) {
-        FLAG_TEST | entry | decorated
+        FLAG_TEST | entry | decorated | property_role
     } else {
-        entry | decorated
+        entry | decorated | property_role
     }
 }
 
@@ -1994,13 +2045,10 @@ mod tests {
             })
             .collect();
         calls.sort_unstable();
-        for name in [
-            "unknown_only",
-            "union_only",
-            "rebound_only",
-            "mutated_only",
-            "auth",
-        ] {
+        // `auth` was an ambiguous getter+setter property; TASK 264 resolves it by role
+        // (getter for reads, setter for writes), so only genuinely unresolved context
+        // members stay ambiguous.
+        for name in ["unknown_only", "union_only", "rebound_only", "mutated_only"] {
             assert!(
                 graph
                     .ambiguous_names
@@ -2044,6 +2092,41 @@ mod tests {
                 ("property_inside", Confidence::Inferred),
             ]
         );
+        // Property roles (TASK 264): in `ambiguous_property` the write reaches the setter
+        // and the later read the getter; sorted by target line the getter comes first.
+        let mut auth: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Uses)
+            .filter_map(|edge| {
+                let source = graph.symbols.get(edge.source as usize)?;
+                let target = graph.symbols.get(edge.target as usize)?;
+                (source.name == "ambiguous_property" && target.name == "auth")
+                    .then_some((target.line, edge.line))
+            })
+            .collect();
+        auth.sort_unstable();
+        assert_eq!(auth.len(), 2, "one read and one write edge: {auth:?}");
+        assert!(
+            auth[0].1 > auth[1].1,
+            "getter edge is the later read, setter edge the earlier write: {auth:?}"
+        );
+        // The `@auth.setter` decorator itself reads the getter from the setter.
+        let decorator = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Uses)
+            .filter(|edge| {
+                let (Some(source), Some(target)) = (
+                    graph.symbols.get(edge.source as usize),
+                    graph.symbols.get(edge.target as usize),
+                ) else {
+                    return false;
+                };
+                source.name == "auth" && target.name == "auth" && source.line > target.line
+            })
+            .count();
+        assert_eq!(decorator, 1, "@auth.setter must reach its getter");
         Ok(())
     }
 

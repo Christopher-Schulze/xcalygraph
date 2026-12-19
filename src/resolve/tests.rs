@@ -488,6 +488,179 @@ fn python_value_reads_flow_through_call_results() -> io::Result<()> {
 }
 
 #[test]
+fn python_properties_follow_the_access_operation() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("python-property-roles")?;
+    fs::write(
+        root.path().join("roles.py"),
+        "class Box:
+    @property
+    def value(self):
+        return self._value
+    @value.setter
+    def value(self, item):
+        self._value = item
+    @value.deleter
+    def value(self):
+        del self._value
+
+class Child(Box):
+    pass
+
+class ReadOnly:
+    @property
+    def value(self):
+        return 1
+
+class NoSetter:
+    @property
+    def value(self):
+        return 1
+    @value.deleter
+    def value(self):
+        del self._value
+
+class NoDelete:
+    @property
+    def value(self):
+        return 1
+    @value.setter
+    def value(self, item):
+        self._value = item
+
+def read(box: Box):
+    return box.value
+
+def write(box: Box):
+    box.value = 2
+
+def remove(box: Box):
+    del box.value
+
+def modify(box: Box):
+    box.value += 3
+
+def unpack(box: Child):
+    key, (box.value, _) = (1, (box.value, 2))
+
+def missing_setter(box: NoSetter):
+    box.value = 0
+
+def missing_delete(box: NoDelete):
+    del box.value
+
+def no_write(box: ReadOnly):
+    box.value = 0
+
+def no_delete(box: ReadOnly):
+    del box.value
+
+class WriteOnly:
+    value = property()
+    @value.setter
+    def value(self, item):
+        self._value = item
+
+class DeleteOnly:
+    value = property()
+    @value.deleter
+    def value(self):
+        del self._value
+
+def set_only(box: WriteOnly):
+    box.value = 2
+
+def del_only(box: DeleteOnly):
+    del box.value
+
+def invalid_read(box: WriteOnly):
+    return box.value
+
+def invalid_set(box: DeleteOnly):
+    box.value = 1
+",
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut actual = Vec::new();
+    for edge in &graph.edges {
+        let (Some(source), Some(target)) = (
+            graph.symbols.get(edge.source as usize),
+            graph.symbols.get(edge.target as usize),
+        ) else {
+            continue;
+        };
+        if target.name == "value" && source.name != "value" {
+            assert_eq!(edge.kind, EdgeKind::Uses);
+            assert_eq!(edge.confidence, Confidence::Exact);
+            actual.push((source.name.as_str(), target.line));
+        }
+    }
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        [
+            ("del_only", 72),
+            ("modify", 3),
+            ("modify", 6),
+            ("read", 3),
+            ("remove", 9),
+            ("set_only", 66),
+            ("unpack", 3),
+            ("unpack", 6),
+            ("write", 6),
+        ],
+        "{}",
+        render(&graph)
+    );
+    Ok(())
+}
+
+#[test]
+fn python_self_nested_class_calls_resolve_to_the_nested_class() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("python-nested-class")?;
+    fs::write(
+        root.path().join("use.py"),
+        concat!(
+            "class Outer:\n",
+            "    class Inner:\n",
+            "        def ping(self):\n",
+            "            return 1\n",
+            "    def make(self):\n",
+            "        return self.Inner().ping()\n",
+            "    def make_missing(self):\n",
+            "        return self.Missing().ping()\n",
+            "class Decoy:\n",
+            "    class Inner:\n",
+            "        def ping(self):\n",
+            "            return 2\n",
+            "def make_outer():\n",
+            "    return Outer.Inner().ping()\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    for expected in [
+        "use.Outer.make -calls-> use.Outer.Inner",
+        "use.make_outer -calls-> use.Outer.Inner",
+        "use.Outer.make -calls?-> use.Outer.Inner.ping",
+        "use.make_outer -calls?-> use.Outer.Inner.ping",
+    ] {
+        assert!(
+            text.lines().any(|line| line.contains(expected)),
+            "{expected}\n{text}"
+        );
+    }
+    assert!(
+        !text.contains("-> use.Decoy.Inner"),
+        "a different owner must not supply the constructor or its methods\n{text}"
+    );
+    assert!(
+        !text.lines().any(|line| line.contains("make_missing")),
+        "missing nested class must not resolve\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn c_nested_pointer_declarators_resolve_calls() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("c-nested-pointers")?;
     fs::write(

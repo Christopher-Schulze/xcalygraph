@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 196;
+pub const RESOLVE_VERSION: u32 = 197;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1627,7 +1627,9 @@ impl<'a> Index<'a> {
                 .filter(|&member| self.symbols[member as usize].parent == type_symbol)
                 .collect();
         }
-        if jvm::is_jvm(self.file_type(symbol.file)) {
+        if jvm::is_jvm(self.file_type(symbol.file))
+            || self.file_type(symbol.file) == Some(FileType::Python)
+        {
             return self.declared_members(type_symbol, name);
         }
         if jvm::is_dotnet(self.file_type(symbol.file)) {
@@ -1698,8 +1700,8 @@ impl<'a> Index<'a> {
             .collect()
     }
 
-    /// Members `name` declared in the body of `type_symbol`: JVM types of one package may share a
-    /// simple name (nested `Builder` classes), so the owner name alone is ambiguous.
+    /// Nested classes can share a simple name. Keep the declaring identity through
+    /// constructor and method lookup, including Python's `self.Inner().method()`.
     fn declared_members(&self, type_symbol: u32, name: &str) -> Ids {
         self.by_name
             .get(name)
@@ -1709,7 +1711,10 @@ impl<'a> Index<'a> {
             .filter(|&member| {
                 let symbol = &self.symbols[member as usize];
                 symbol.parent == type_symbol
-                    && (symbol.kind.is_callable() || symbol.kind == SymKind::Const)
+                    && (symbol.kind.is_callable()
+                        || symbol.kind == SymKind::Const
+                        || (symbol.kind == SymKind::Class
+                            && self.file_type(symbol.file) == Some(FileType::Python)))
             })
             .collect()
     }
@@ -2688,20 +2693,22 @@ impl<'a> Index<'a> {
                     }
                     // A value reference only counts when it certainly names a symbol: no fallback,
                     // no ambiguity count (most identifiers are locals).
-                    RefKind::Value => match source_identity {
-                        Some(identity) => {
-                            self.resolve_source_identity(file, imports, reference, identity)
-                        }
-                        None => match self.resolve_value(file, imports, reference) {
-                            Outcome::Targets(targets, confidence) => {
-                                Outcome::Targets(targets, confidence)
+                    RefKind::Value | RefKind::Write | RefKind::Delete | RefKind::ReadWrite => {
+                        match source_identity {
+                            Some(identity) => {
+                                self.resolve_source_identity(file, imports, reference, identity)
                             }
-                            Outcome::External => Outcome::External,
-                            // Never counted as ambiguity (most value identifiers are locals), but the
-                            // name stays uncertain for dead-code checks.
-                            Outcome::Ambiguous | Outcome::Unresolved => Outcome::Unresolved,
-                        },
-                    },
+                            None => match self.resolve_value(file, imports, reference) {
+                                Outcome::Targets(targets, confidence) => {
+                                    Outcome::Targets(targets, confidence)
+                                }
+                                Outcome::External => Outcome::External,
+                                // Never counted as ambiguity (most value identifiers are locals), but the
+                                // name stays uncertain for dead-code checks.
+                                Outcome::Ambiguous | Outcome::Unresolved => Outcome::Unresolved,
+                            },
+                        }
+                    }
                     RefKind::Inherit => self.resolve_supertype(file, imports, reference),
                     RefKind::Path
                         if reference
@@ -3796,7 +3803,7 @@ impl<'a> Index<'a> {
             // scripts, `if __name__ == "__main__": run()`). Passing its own callable as a value
             // is also real usage, even though it proves no invocation, where extraction records
             // the local bindings that could shadow it (Lua's `local f = load(...)` is not `f`).
-            let value_use = reference_kind == RefKind::Value
+            let value_use = reference_kind.is_value_access()
                 && self
                     .file_type(source - symbols)
                     .is_some_and(crate::extract::lang::records_local_bindings);
@@ -4329,7 +4336,28 @@ impl<'a> Index<'a> {
             let mut found: Vec<(usize, u32)> = Vec::new();
             for (local, symbol) in self.named_symbols(file, facts, name) {
                 let id = base + local as u32;
-                if *symbol.name != *name || !kind_ok(id) || symbol.kind() == SymKind::Method {
+                // Methods are not unqualified values; a Python property getter still is
+                // in the class body (`@name.setter` reads the getter): the reference scope
+                // is the class, or the decorated companion whose decorator header (before
+                // its `def` line) carries the reference. References inside method bodies
+                // (parameters, locals) never name the property (TASK 264).
+                let in_decorator = reference.scope.is_some_and(|scope| {
+                    facts
+                        .symbols
+                        .get(scope as usize)
+                        .is_some_and(|scope_symbol| {
+                            scope_symbol.kind() == SymKind::Method
+                                && scope_symbol.parent == symbol.parent
+                                && reference.line < scope_symbol.line
+                        })
+                });
+                let property_getter = self.file_type(file) == Some(FileType::Python)
+                    && symbol.flags & facts::PYTHON_PROPERTY_MASK == facts::PYTHON_GETTER
+                    && (reference.scope == symbol.parent || in_decorator);
+                if *symbol.name != *name
+                    || !kind_ok(id)
+                    || (symbol.kind() == SymKind::Method && !property_getter)
+                {
                     continue;
                 }
                 // A top-level require binding names the module value, not a callable at
@@ -4577,6 +4605,23 @@ impl<'a> Index<'a> {
         if local_binding {
             return Outcome::External;
         }
+        let select = |mut found: Ids, confidence| {
+            let python = self.file_type(file) == Some(FileType::Python);
+            if python || confidence == Confidence::Inferred {
+                found.sort_unstable();
+                found.dedup();
+            }
+            if python
+                && let Some(outcome) =
+                    self.python_property_access(&found, reference.kind, confidence)
+            {
+                return outcome;
+            }
+            if confidence == Confidence::Inferred && found.len() != 1 {
+                return pick(&found, confidence);
+            }
+            pick_members(self, found, confidence, reference.arity)
+        };
         let outcome = match reference.qualifier.as_deref() {
             Some(qualifier) => {
                 let shadowed = qualifier.split('.').next().is_some_and(|head| {
@@ -4595,78 +4640,20 @@ impl<'a> Index<'a> {
                     )
                 };
                 match qualified {
-                    Some(found) => pick_members(self, found, Confidence::Exact, reference.arity),
-                    // `user.display`, `rw.Read` with the receiver's type declared: the member
-                    // of that type (properties, method values).
+                    Some(found) => select(found, Confidence::Exact),
+                    // A declared receiver or an inferred result of a call or property chain.
                     None if qualifier.split('.').all(is_identifier) => {
                         let chain: Vec<&str> = qualifier.split('.').collect();
                         match self.receiver_type(file, imports, reference, &chain) {
-                            Receiver::Known(types, Confidence::Exact) => {
-                                let found: Ids = types
+                            Receiver::Known(types, confidence) => {
+                                let found = types
                                     .iter()
                                     .flat_map(|&t| self.members(t, &reference.name))
                                     .collect();
-                                pick_members(self, found, Confidence::Exact, reference.arity)
-                            }
-                            Receiver::Known(types, Confidence::Inferred)
-                                if self.file_type(file) == Some(FileType::Python)
-                                    && self
-                                        .binding(
-                                            file,
-                                            reference.scope,
-                                            chain[0],
-                                            reference.line,
-                                            reference.byte,
-                                        )
-                                        .and_then(|binding| {
-                                            chains::call_binding(&binding.type_name)
-                                        })
-                                        .is_some_and(|(call, _)| {
-                                            call.ends_with(".__enter__")
-                                                || call.ends_with(".__aenter__")
-                                        }) =>
-                            {
-                                let mut found: Ids = types
-                                    .iter()
-                                    .flat_map(|&type_symbol| {
-                                        self.members(type_symbol, &reference.name)
-                                    })
-                                    .collect();
-                                found.sort_unstable();
-                                found.dedup();
-                                return match found.len() {
-                                    0 => Outcome::Unresolved,
-                                    1 => pick_members(
-                                        self,
-                                        found,
-                                        Confidence::Inferred,
-                                        reference.arity,
-                                    ),
-                                    _ => Outcome::Ambiguous,
-                                };
-                            }
-                            Receiver::Known(types, Confidence::Inferred) => {
-                                // Same member read on an inferred receiver (a call result,
-                                // a property chain): the member must exist on the type,
-                                // the edge stays inferred.
-                                let mut found: Ids = types
-                                    .iter()
-                                    .flat_map(|&type_symbol| {
-                                        self.members(type_symbol, &reference.name)
-                                    })
-                                    .collect();
-                                found.sort_unstable();
-                                found.dedup();
-                                return match found.len() {
-                                    0 => Outcome::Unresolved,
-                                    1 => pick_members(
-                                        self,
-                                        found,
-                                        Confidence::Inferred,
-                                        reference.arity,
-                                    ),
-                                    _ => Outcome::Ambiguous,
-                                };
+                                if confidence == Confidence::Inferred {
+                                    return select(found, confidence);
+                                }
+                                select(found, confidence)
                             }
                             _ => Outcome::Unresolved,
                         }

@@ -27,6 +27,63 @@ pub(super) struct PythonImport {
 const MAX_REEXPORT_DEPTH: usize = 3;
 
 impl Index<'_> {
+    /// A property binds only its own accessors. A missing operation cannot fall
+    /// through to the other methods or combine accessors of different owners.
+    pub(super) fn python_property_access(
+        &self,
+        members: &[u32],
+        access: facts::RefKind,
+        confidence: Confidence,
+    ) -> Option<Outcome> {
+        let role = |id: u32| {
+            let symbol = &self.symbols[id as usize];
+            if symbol.kind == SymKind::Method
+                && self.file_type(symbol.file) == Some(FileType::Python)
+            {
+                symbol.flags & facts::PYTHON_PROPERTY_MASK
+            } else {
+                0
+            }
+        };
+        let first = *members.iter().find(|&&id| role(id) != 0)?;
+        let owner = self.symbols[first as usize].parent;
+        let mut getter = None;
+        let mut setter = None;
+        let mut deleter = None;
+        for &id in members {
+            if self.symbols[id as usize].parent != owner {
+                return Some(Outcome::Ambiguous);
+            }
+            let slot = match role(id) {
+                facts::PYTHON_GETTER => &mut getter,
+                facts::PYTHON_SETTER => &mut setter,
+                facts::PYTHON_DELETER => &mut deleter,
+                _ => return Some(Outcome::Ambiguous),
+            };
+            if slot.replace(id).is_some() {
+                return Some(Outcome::Ambiguous);
+            }
+        }
+        let selected = match access {
+            facts::RefKind::Delete => deleter,
+            facts::RefKind::Write => setter,
+            facts::RefKind::ReadWrite => {
+                if let (Some(read), Some(write)) = (getter, setter) {
+                    return Some(Outcome::Targets(
+                        smallvec::smallvec![(read, confidence), (write, confidence)],
+                        confidence,
+                    ));
+                }
+                getter
+            }
+            _ => getter,
+        };
+        Some(match selected {
+            Some(id) => Outcome::Targets(smallvec::smallvec![(id, confidence)], confidence),
+            None => Outcome::Unresolved,
+        })
+    }
+
     pub(super) fn python_context_manager_result(
         &self,
         file: u32,
@@ -470,6 +527,9 @@ impl Index<'_> {
             reference.kind,
             facts::RefKind::Call
                 | facts::RefKind::Value
+                | facts::RefKind::Write
+                | facts::RefKind::Delete
+                | facts::RefKind::ReadWrite
                 | facts::RefKind::Type
                 | facts::RefKind::Inherit
         ) {
@@ -569,7 +629,7 @@ impl Index<'_> {
                 local.modules.clone_from(&imports.modules);
                 local.names.insert(head.to_owned(), target.clone());
                 let outcome = match reference.kind {
-                    facts::RefKind::Value => self.resolve_value(file, &local, reference),
+                    kind if kind.is_value_access() => self.resolve_value(file, &local, reference),
                     facts::RefKind::Inherit => self.resolve_supertype(file, &local, reference),
                     _ => self.resolve_ref(file, &local, reference),
                 };
@@ -597,7 +657,7 @@ impl Index<'_> {
                             let kind = self.symbols[index as usize].kind;
                             match reference.kind {
                                 facts::RefKind::Type | facts::RefKind::Inherit => kind.is_type(),
-                                facts::RefKind::Value => {
+                                access if access.is_value_access() => {
                                     kind.is_callable()
                                         || kind.is_type()
                                         || matches!(kind, SymKind::Const | SymKind::Var)

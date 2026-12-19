@@ -121,6 +121,11 @@ pub const FLAG_RUST_CFG_UNIX: u8 = 64;
 pub const FLAG_PYTHON_DECORATED: u8 = 64;
 /// A Rust item directly gated outside the Unix family (`not(unix)`, `windows`, wasm).
 pub const FLAG_RUST_CFG_NOT_UNIX: u8 = 128;
+/// Two language-local bits encode four Python method roles without widening symbol records.
+pub const PYTHON_GETTER: u8 = 16;
+pub const PYTHON_SETTER: u8 = 128;
+pub const PYTHON_PROPERTY_MASK: u8 = PYTHON_GETTER | PYTHON_SETTER;
+pub const PYTHON_DELETER: u8 = PYTHON_PROPERTY_MASK;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Symbol {
@@ -189,9 +194,16 @@ pub enum RefKind {
     ImplementLiteral,
     /// Environment-like token in a document example, used only as named evidence.
     EnvMention,
+    /// Attribute assignment target (`obj.field = ...`): resolves like a value
+    /// reference, but a Python `@name.setter` companion wins over the getter.
+    Write,
+    /// Python attribute removal through a descriptor.
+    Delete,
+    /// Augmented attribute assignment reads the getter before writing the setter.
+    ReadWrite,
 }
 
-pub const REF_KINDS: [RefKind; 12] = [
+pub const REF_KINDS: [RefKind; 15] = [
     RefKind::Call,
     RefKind::Type,
     RefKind::Inherit,
@@ -204,9 +216,19 @@ pub const REF_KINDS: [RefKind; 12] = [
     RefKind::Value,
     RefKind::ImplementLiteral,
     RefKind::EnvMention,
+    RefKind::Write,
+    RefKind::Delete,
+    RefKind::ReadWrite,
 ];
 
 impl RefKind {
+    pub fn is_value_access(self) -> bool {
+        matches!(
+            self,
+            Self::Value | Self::Write | Self::Delete | Self::ReadWrite
+        )
+    }
+
     pub fn from_u8(value: u8) -> Option<Self> {
         REF_KINDS.into_iter().find(|kind| *kind as u8 == value)
     }

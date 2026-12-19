@@ -1304,8 +1304,20 @@ fn collect(
             {
                 reference_key ^= scope.id().rotate_left(usize::BITS / 2);
             }
-            let reference = refs.entry(reference_key).or_default();
             let kind = ref_kind(kind);
+            #[cfg(feature = "lang-python")]
+            let kind = if python_post_parse_capture.is_some()
+                && kind == Some(RefKind::Value)
+                && primary_node.kind() == "attribute"
+            {
+                let Some(access) = super::lang::python::attribute_access(primary_node) else {
+                    continue;
+                };
+                Some(access)
+            } else {
+                kind
+            };
+            let reference = refs.entry(reference_key).or_default();
             if priority(kind) < priority(reference.kind) {
                 continue;
             }
@@ -3151,8 +3163,9 @@ fn assemble(assembly: Assembly) -> Parsed {
         .iter()
         .map(|entry| {
             let reference = &entry.reference;
-            reference.kind != RefKind::Value
+            !reference.kind.is_value_access()
                 || seen_values.insert((
+                    reference.kind,
                     reference.name.as_str(),
                     reference.qualifier.as_deref(),
                     reference.scope,

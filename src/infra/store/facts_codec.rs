@@ -819,7 +819,17 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
                 })
         })
         || facts.symbols.iter().enumerate().any(|(index, symbol)| {
+            // Python shares this bit only on decorated methods. TypeScript
+            // augmentations must still have a matching interface identity.
             symbol.flags & crate::domain::facts::FLAG_TYPESCRIPT_AUGMENTATION != 0
+                && !(symbol.kind() == SymKind::Method
+                    && symbol.flags & crate::domain::facts::FLAG_PYTHON_DECORATED != 0
+                    && symbol.parent.is_some_and(|parent| {
+                        facts
+                            .symbols
+                            .get(parent as usize)
+                            .is_some_and(|owner| owner.kind() == SymKind::Class)
+                    }))
                 && !augmentations
                     .iter()
                     .any(|entry| entry.index as usize == index)
@@ -1030,6 +1040,45 @@ mod tests {
         assert_eq!(decode(&mut decoder)?, facts);
         assert_eq!(decode(&mut decoder)?, Facts::default());
         assert!(decoder.is_done());
+        Ok(())
+    }
+
+    #[cfg(feature = "lang-python")]
+    #[test]
+    fn python_property_operations_survive_shard_decode() -> std::io::Result<()> {
+        use crate::domain::{corpus::FileRecord, filetype::FileType, role::Role};
+        let source = b"class Box:\n    @property\n    def value(self): return self._value\n    @value.setter\n    def value(self, item): self._value = item\n    @value.deleter\n    def value(self): del self._value\n    def update(self):\n        self.value += 1\n        del self.value\n";
+        let record = FileRecord {
+            path: "box.py".to_owned(),
+            size: source.len() as u64,
+            mtime_ns: 0,
+            identity: None,
+            hash: 0,
+            role: Role::Src,
+            file_type: Some(FileType::Python),
+        };
+        let facts = crate::extract::extract(&record, source);
+        let mut encoder = Encoder::default();
+        encode(&mut encoder, &facts);
+        let stored = decode(&mut Decoder::new(&encoder.bytes)).map_err(std::io::Error::other)?;
+        assert_eq!(stored, facts);
+        for kind in [RefKind::ReadWrite, RefKind::Delete] {
+            assert!(
+                stored
+                    .refs
+                    .iter()
+                    .any(|r| r.name == "value" && r.kind == kind)
+            );
+        }
+        let mut invalid = sample();
+        invalid.symbols[0].kind = Some(SymKind::Iface);
+        invalid.symbols[0].flags = crate::domain::facts::FLAG_TYPESCRIPT_AUGMENTATION;
+        let mut encoder = Encoder::default();
+        encode(&mut encoder, &invalid);
+        assert!(matches!(
+            decode(&mut Decoder::new(&encoder.bytes)),
+            Err(DecodeError("TypeScript augmentation evidence"))
+        ));
         Ok(())
     }
 
