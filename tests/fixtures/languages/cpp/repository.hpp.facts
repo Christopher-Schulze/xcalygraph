@@ -22,3 +22,4 @@ bind 23 "id": int declared scope=put
 bind 23 "name": std::string declared scope=put
 bind 26 "id": int declared scope=valid
 fields Row id:int name:std::string
+fields MemoryRepository rows_:Row

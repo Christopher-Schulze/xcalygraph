@@ -186,6 +186,7 @@
 
 (field_declaration type: (_) @field.type declarator: (field_identifier) @field.name) @field
 (field_declaration type: (_) @field.type declarator: (pointer_declarator declarator: (field_identifier) @field.name)) @field
+(field_declaration type: (_) @field.type declarator: (array_declarator declarator: (field_identifier) @field.name)) @field
 (field_declaration type: (_) @field.type declarator: (pointer_declarator declarator: [(pointer_declarator) (reference_declarator)] @field.name)) @field
 (field_declaration type: (_) @field.type declarator: (reference_declarator [(pointer_declarator) (reference_declarator)] @field.name)) @field
 

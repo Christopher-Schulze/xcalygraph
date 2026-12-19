@@ -1084,6 +1084,37 @@ fn c_macro_body_calls_resolve_at_the_expansion_site() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_indexed_field_member_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-indexed-field")?;
+    root.write(
+        "indexed.hpp",
+        concat!(
+            "class Item {\n",
+            " public:\n",
+            "  explicit Item(int);\n",
+            "  void Set(int value);\n",
+            "};\n",
+            "class Holder {\n",
+            " public:\n",
+            "  explicit Holder(int);\n",
+            "  Item items_[2];\n",
+            "  void run() {\n",
+            "    items_[0].Set(1);\n",
+            "  }\n",
+            "};\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("Holder::run -calls-> indexed::Item::Set @11")),
+        "array field indexing must resolve Set:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_subscript_operator_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-subscript")?;
     root.write(

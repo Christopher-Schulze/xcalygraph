@@ -3319,7 +3319,7 @@ impl<'a> Skim<'a> {
                     }
                     if !is_function
                         && !parenthesized
-                        && !array
+                        && (!array || self.cpp)
                         && let Some(name_idx) = name_idx
                     {
                         candidate = Some(self.text_at(name_idx).to_owned());

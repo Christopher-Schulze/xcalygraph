@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 187;
+pub const RESOLVE_VERSION: u32 = 188;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4454,8 +4454,12 @@ impl<'a> Index<'a> {
             };
         }
         // `(*self).f()` calls the method of `self`.
+        let indexed_qualifier;
         let qualifier = if rust {
             rust::borrowed_place(qualifier)
+        } else if self.file_type(file) == Some(FileType::Cpp) && qualifier.contains('[') {
+            indexed_qualifier = chains::without_index_segments(qualifier);
+            indexed_qualifier.as_ref()
         } else {
             qualifier
         };
