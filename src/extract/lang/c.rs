@@ -710,7 +710,7 @@ fn annotation_macros(source: &[u8]) -> Vec<(usize, usize)> {
         b"_ANALYSIS",
         b"_CAPABILITY",
         b"_ANNOTATION",
-        b"_LOCKABLE",
+        b"LOCKABLE",
     ];
     let mut spans = Vec::new();
     let mut position = 0;
@@ -784,7 +784,7 @@ fn annotation_macros(source: &[u8]) -> Vec<(usize, usize)> {
                 .find(|&&b| !b.is_ascii_whitespace())
                 .copied();
             let standalone = close.is_none()
-                && (word.ends_with(b"_ANALYSIS") || word.ends_with(b"_LOCKABLE"))
+                && (word.ends_with(b"_ANALYSIS") || word.ends_with(b"LOCKABLE"))
                 && next
                     .is_some_and(|next| is_word_byte(next) || matches!(next, b';' | b'{' | b'='));
             if previous_ok && after_ok {
@@ -863,7 +863,7 @@ mod tests {
 
     #[test]
     fn annotation_macros_after_declarators_are_blanked() {
-        let source = b"class SCOPED_LOCKABLE A {\n    int x GUARDED_BY(mu);\n    void f() EXCLUSIVE_LOCKS_REQUIRED(mu);\n    int y = 0;\n};\n";
+        let source = b"class SCOPED_LOCKABLE A {\n    int x GUARDED_BY(mu);\n    void f() EXCLUSIVE_LOCKS_REQUIRED(mu);\n    int y = 0;\n};\nclass LOCKABLE B {};\n";
         let masked =
             String::from_utf8(mask_platform_macros(source).unwrap_or_default()).unwrap_or_default();
         let lines: Vec<&str> = masked.lines().collect();
@@ -880,6 +880,10 @@ mod tests {
             ["void", "f()", ";"]
         );
         assert_eq!(lines[3].trim(), "int y = 0;");
+        assert_eq!(
+            lines[5].split_whitespace().collect::<Vec<_>>(),
+            ["class", "B", "{};"]
+        );
         assert_eq!(masked.len(), source.len());
     }
 

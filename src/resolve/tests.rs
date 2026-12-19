@@ -731,6 +731,49 @@ fn cpp_template_alias_method_calls_resolve() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_transitive_header_field_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-transitive-header")?;
+    root.write(
+        "port_stdcxx.hpp",
+        concat!(
+            "namespace port {\n",
+            "class LOCKABLE Mutex {\n",
+            " public:\n",
+            "  void Lock() EXCLUSIVE_LOCK_FUNCTION() {}\n",
+            "};\n",
+            "}\n",
+        ),
+    )?;
+    root.write(
+        "port.hpp",
+        concat!(
+            "#if defined(LEVELDB_PLATFORM_POSIX)\n",
+            "#include \"port_stdcxx.hpp\"\n",
+            "#endif\n",
+        ),
+    )?;
+    root.write(
+        "db.hpp",
+        concat!(
+            "#include \"port.hpp\"\n",
+            "struct Db {\n",
+            "  port::Mutex mutex_;\n",
+            "  void f() { mutex_.Lock(); }\n",
+            "};\n",
+        ),
+    )?;
+    root.write("main.cc", "#include \"db.hpp\"\n")?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("Db::f -calls") && line.contains("Mutex::Lock")),
+        "transitive header field type must resolve:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_call_result_member_chains_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-call-result-chain")?;
     root.write(
