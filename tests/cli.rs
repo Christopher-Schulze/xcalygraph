@@ -1762,6 +1762,109 @@ func Pong() error {
 ";
 
 #[test]
+fn test_calls_are_directed_dependencies_even_through_a_test_helper() -> TestResult {
+    let dir = TempDir::new("test-path")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    dir.write("repo/go.mod", "module example.com/app\n\ngo 1.23\n")?;
+    dir.write(
+        "repo/api.go",
+        "package app\nfunc Save() {}\nfunc Load() {}\ntype Cache struct{}\nfunc (Cache) Save() {}\n",
+    )?;
+    dir.write(
+        "repo/helper_test.go",
+        "package app\nfunc prepare() { Save() }\n",
+    )?;
+    let test = "package app\nimport \"testing\"\nfunc TestCache(t *testing.T) {\n for _, key := range []string{\"one\", \"two\"} {\n  t.Run(key, func(t *testing.T) { prepare(); Load() })\n }\n}\n";
+    dir.write("repo/api_test.go", test)?;
+    let path = |from: &str, to: &str, flags: &[&str]| -> io::Result<Output> {
+        let mut args = vec!["path", from, to];
+        args.extend_from_slice(flags);
+        run_in(&root, &index, &args)
+    };
+    let direct = path("TestCache", "Load", &["--exact"])?;
+    assert!(direct.status.success());
+    assert_eq!(
+        String::from_utf8(direct.stdout)?,
+        ". TestCache api_test.go:3\n> Load api.go:3\n"
+    );
+    let via = path("TestCache", "api.go:2", &["--exact"])?;
+    assert_eq!(
+        String::from_utf8(via.stdout)?,
+        ". TestCache api_test.go:3\n> prepare helper_test.go:2\n> Save api.go:2\n"
+    );
+    let cut = path("TestCache", "api.go:2", &["-b", "22"])?;
+    assert_eq!(
+        String::from_utf8(cut.stdout)?,
+        ". TestCache api_test.go:3\n> prepare helper_test.go:2\n+1 more\n"
+    );
+    for (from, to, flags) in [
+        ("TestCache", "Cache.Save", &[][..]),
+        ("Load", "TestCache", &[]),
+        ("Load", "api.go:2", &[]),
+        ("TestCache", "Load", &["--no-tests"]),
+        (
+            "TestCache",
+            "api.go:2",
+            &["-p", "api_test.go", "-p", "api.go"],
+        ),
+    ] {
+        let absent = path(from, to, flags)?;
+        assert_eq!(absent.status.code(), Some(4), "{absent:?}");
+        assert!(absent.stdout.is_empty());
+    }
+    let card = run_in(&root, &index, &["show", "TestCache", "--json"])?;
+    let card = String::from_utf8(card.stdout)?;
+    assert!(
+        card.lines()
+            .any(|line| line.contains("\"rel\":\"out\",\"kind\":\"tests\"")
+                && line.contains("\"line\":3,\"conf\":\"exact\"")
+                && line.contains("Load")),
+        "{card}"
+    );
+    dir.write("repo/api_test.go", &test.replace("Load()", "Save()"))?;
+    assert_eq!(path("TestCache", "Load", &[])?.status.code(), Some(4));
+    let updated = path("TestCache", "api.go:2", &["--exact", "--json"])?;
+    let updated = String::from_utf8(updated.stdout)?;
+    assert_eq!(updated.lines().count(), 2, "{updated}");
+    assert!(
+        updated.contains("\"path\":\"api.go\",\"line\":2,\"conf\":\"exact\""),
+        "{updated}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_owner_dispatch_stays_inferred_and_never_licenses_a_reverse_call() -> TestResult {
+    let dir = TempDir::new("test-dispatch")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    dir.write("repo/go.mod", "module example.com/app\n\ngo 1.23\n")?;
+    dir.write("repo/app.go", DISPATCH_GO)?;
+    dir.write(
+        "repo/app_test.go",
+        "package app\nfunc sendFromTest(s Store) { s.Write(\"x\") }\n",
+    )?;
+    let args = ["path", "sendFromTest", "FileStore.Write"];
+    let result = run_in(&root, &index, &args)?;
+    assert_eq!(
+        String::from_utf8(result.stdout)?,
+        ". sendFromTest app_test.go:2\n> FileStore.Write app.go:9?\n"
+    );
+    let exact = run_in(&root, &index, &[args[0], args[1], args[2], "--exact"])?;
+    assert_eq!(exact.status.code(), Some(4));
+    // The existing fallback can cross the Store type, never the incoming test call.
+    let reversed = run_in(&root, &index, &[args[0], args[2], args[1]])?;
+    assert_eq!(
+        String::from_utf8(reversed.stdout)?,
+        ". FileStore.Write app.go:9\n< Send :13?\n> Store :3\n< sendFromTest app_test.go:2?\n"
+    );
+    let strict = run_in(&root, &index, &[args[0], args[2], args[1], "--exact"])?;
+    assert_eq!(strict.status.code(), Some(4));
+    Ok(())
+}
+
+#[test]
 fn path_and_impact_keep_inferred_dispatch_inferred_on_every_hop() -> TestResult {
     let dir = TempDir::new("confidence")?;
     let root = dir.0.join("repo");

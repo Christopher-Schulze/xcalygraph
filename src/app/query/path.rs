@@ -60,21 +60,20 @@ pub fn shortest(
                     .iter()
                     .map(|edge| (edge, false))
             });
-            let backward = parts().flat_map(|part| {
-                index
-                    .derived
-                    .incoming(part)
-                    .iter()
-                    .filter(|_| undirected)
-                    .map(|edge| (edge, true))
-            });
+            let backward = parts()
+                .filter(|_| undirected)
+                .flat_map(|part| index.derived.incoming(part).iter().map(|edge| (edge, true)));
             for (edge, reversed) in forward.chain(backward) {
-                let target = index.derived.interface_canonical(edge.node);
-                if !KINDS.contains(&edge.kind())
+                // Test-owned calls are directed dependencies. A shared test must never
+                // connect unrelated callees through the undirected fallback.
+                let kind = edge.kind();
+                if !(KINDS.contains(&kind) || (!undirected && kind == EdgeKind::Tests))
                     || !filter.edge(edge)
-                    || best.contains_key(&target)
-                    || !filter.includes(index, edge.node)
                 {
+                    continue;
+                }
+                let target = index.derived.interface_canonical(edge.node);
+                if best.contains_key(&target) || !filter.includes(index, edge.node) {
                     continue;
                 }
                 let exact = edge.is_exact() && !reversed;

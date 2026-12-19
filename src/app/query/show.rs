@@ -37,8 +37,9 @@ const INCOMING: [EdgeKind; 6] = [
     EdgeKind::Queries,
     EdgeKind::Embeds,
 ];
-const OUTGOING: [EdgeKind; 7] = [
+const OUTGOING: [EdgeKind; 8] = [
     EdgeKind::Calls,
+    EdgeKind::Tests,
     EdgeKind::Uses,
     EdgeKind::References,
     EdgeKind::Runs,

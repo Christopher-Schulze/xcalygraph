@@ -13,11 +13,11 @@ Maps any directory (repository, server, documents) from its files, no LLM: the f
 - Where/how: name the symbol that performs the behavior, not its constructor, helper or callee.
 - A name you already know: `silphscope show NAME` (signature, members, callers, callees, tests); no prefixes or quotes around NAME.
 - New codebase or directory: `map` first.
-- Who breaks if this changes: `impact NAME` or `impact --diff`; route between two symbols: `path FROM TO`; review/cleanup: `audit`.
+- Who breaks? `impact NAME` or `impact --diff`. Review with `audit`. `path FROM TO` follows dependencies (test calls too). `<` is reverse.
 - Inside documents (Markdown, PDF, Office): `find`; hits name section or page.
 - Exact text, config values, logs: `rg` or a read.
 
-Stop if the answer suffices; otherwise read the cited `path:line`.
+Need more? Read the cited `path:line`.
 
 ## Commands
 
