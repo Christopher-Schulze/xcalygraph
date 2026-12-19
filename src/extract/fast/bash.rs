@@ -39,6 +39,7 @@ pub fn extract(
         assigned: Vec::new(),
         traps: Vec::new(),
         depth: 0,
+        in_backtick: false,
     };
     skim.program().ok()?;
     let traps = std::mem::take(&mut skim.traps);
@@ -734,8 +735,12 @@ impl<'a> Lexer<'a> {
                 }
                 self.emit_var(at, line, name_start, self.pos);
             }
+            Some(b'@' | b'*' | b'#' | b'?' | b'-' | b'!' | b'$') => {
+                self.bump();
+                self.bump();
+                self.emit(Bk::Word, at, line);
+            }
             _ => {
-                // A special parameter or a lone dollar: literal text.
                 self.bump();
                 if in_dquote {
                     self.emit(Bk::Word, at, line);
@@ -885,6 +890,7 @@ struct Skim<'a> {
     /// Trap actions resolved to literal function names: (name, line of the action).
     traps: Vec<(String, u32)>,
     depth: usize,
+    in_backtick: bool,
 }
 
 type ParseResult<T> = Result<T, ()>;
@@ -1444,8 +1450,10 @@ impl<'a> Skim<'a> {
         let open = self.peek();
         self.pos = open + 1;
         self.enter()?;
+        self.in_backtick = true;
         self.list(&[], b"`", false)?;
         self.expect_punct(b'`')?;
+        self.in_backtick = false;
         self.leave();
         Ok(())
     }
@@ -1706,7 +1714,7 @@ impl<'a> Skim<'a> {
                     self.chain_token(false)?;
                 }
                 Bk::Punct(b'$') if self.subst_ahead(next) => self.subst()?,
-                Bk::Punct(b'`') => self.backtick()?,
+                Bk::Punct(b'`') if !self.in_backtick => self.backtick()?,
                 _ => break,
             }
         }
@@ -1800,7 +1808,7 @@ impl<'a> Skim<'a> {
     /// A simple command: assignment prefixes, an optional name word, arguments and
     /// redirects to the next separator.
     fn simple_command(&mut self) -> ParseResult<()> {
-        let mut cmd_name: Option<(String, usize, u32)> = None;
+        let mut cmd_name: Option<(&str, usize, u32)> = None;
         // Assignment prefixes (the command may consist of assignments alone).
         loop {
             let index = self.peek();
@@ -1840,8 +1848,10 @@ impl<'a> Skim<'a> {
                 return Err(());
             }
             match self.toks[name_tok].kind {
-                Bk::Word => {
-                    let word = self.text(name_tok);
+                Bk::Word | Bk::RawStr | Bk::Var | Bk::Punct(b'"') => {
+                    let (_, end) = self.word_chain(false)?;
+                    let start = self.toks[name_tok].start as usize;
+                    let word = &self.src[start..self.token_end(end - 1)];
                     if word == "getopts" || word == "coproc" {
                         return Err(());
                     }
@@ -1851,17 +1861,13 @@ impl<'a> Skim<'a> {
                     ) {
                         return Err(());
                     }
-                    cmd_name = Some((word.to_owned(), name_tok, self.token_line(name_tok)));
+                    cmd_name = Some((word, name_tok, self.token_line(name_tok)));
                     trap_pending = word == "trap";
-                    self.pos = name_tok + 1;
                     if DECLARATION_COMMANDS.contains(&word) {
                         return self.declaration_args();
                     }
                 }
-                Bk::Punct(b'"') => {
-                    self.string_consume()?;
-                }
-                Bk::Var | Bk::RawStr | Bk::AnsiStr => {
+                Bk::AnsiStr => {
                     self.pos = name_tok + 1;
                 }
                 Bk::Punct(b'$') if self.subst_ahead(name_tok) => {
@@ -1916,13 +1922,13 @@ impl<'a> Skim<'a> {
         }
         if let Some((word, tok, line)) = &cmd_name {
             self.refs.push(RawRef {
-                name: word.clone(),
+                name: (*word).to_owned(),
                 byte: self.toks[*tok].start as usize,
                 line: *line,
             });
         }
         if let Some((word, _, line)) = &cmd_name
-            && matches!(word.as_str(), "source" | "." | "\\.")
+            && matches!(*word, "source" | "." | "\\.")
             && let Some((g0, g1)) = first_group
             && group_candidate(self, g0, g1)
         {

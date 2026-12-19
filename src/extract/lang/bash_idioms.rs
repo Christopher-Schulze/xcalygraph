@@ -36,41 +36,48 @@ pub fn unescape_source_commands(source: &[u8]) -> Option<Vec<u8>> {
 
 /// Completes the parsed facts of one shell file.
 pub fn complete(source: &str, facts: &mut Facts, builtin: fn(&str) -> bool) {
-    // `\name` skips aliases only: it still calls the function.
-    facts.refs.retain_mut(|reference| {
-        let Some(name) = reference.name.strip_prefix('\\').map(str::to_owned) else {
-            return true;
-        };
-        reference.name = name.into();
-        if reference.byte != NO_BYTE {
-            reference.byte += 1;
-        }
-        !builtin(&reference.name)
-    });
+    mark_wrappers(source, facts);
     resolve_source_paths(source, facts);
     let mut found: Vec<Ref> = Vec::new();
     let mut loads: Vec<Import> = Vec::new();
-    let local = |facts: &Facts, name: &str| facts.symbols.iter().any(|s| *s.name == *name);
-    for reference in &facts.refs {
+    let local = |name: &str| facts.symbols.iter().any(|s| *s.name == *name);
+    facts.refs.retain_mut(|reference| {
         if reference.kind != RefKind::Call
             || reference.byte == NO_BYTE
             || reference.qualifier.is_some()
         {
-            continue;
+            return true;
         }
-        let name = reference.name.as_str();
         let Some(rest) = source
             .get(reference.byte as usize..)
-            .and_then(|text| text.strip_prefix(name))
+            .and_then(|text| text.strip_prefix(reference.name.as_str()))
         else {
-            continue;
+            return true;
         };
-        let (words, complete) = arguments(rest, matches!(name, "run" | "bats_pipe"));
-        if name == "load" && !local(facts, name) {
+        let Some(command) = literal_command(reference.name.as_str()) else {
+            return false;
+        };
+        if let Cow::Owned(decoded) = command {
+            if builtin(&decoded)
+                && !facts.symbols.iter().any(|symbol| {
+                    *symbol.name == *decoded
+                        && (reference.scope.is_some() || symbol.line <= reference.line)
+                })
+            {
+                return false;
+            }
+            reference.name = decoded.into();
+        }
+        let name = reference.name.as_str();
+        let (words, complete) = arguments(rest, name);
+        if name == "eval" && complete {
+            eval_calls(source, reference, &words, &mut found);
+        }
+        if name == "load" && !local(name) {
             if let Some(word) = words.first() {
                 loads.extend(load_import(source, word, reference.line));
             }
-            continue;
+            return true;
         }
         // Keep real argument positions for locally defined wrappers. Only a
         // validated command position may also use implicit Bats dispatch.
@@ -123,10 +130,181 @@ pub fn complete(source: &str, facts: &mut Facts, builtin: fn(&str) -> bool) {
                 byte: u32::try_from(before).unwrap_or(NO_BYTE),
             });
         }
-    }
+        true
+    });
     facts.refs.extend(found);
     facts.imports.extend(loads);
-    mark_wrappers(source, facts);
+}
+
+/// Decode only a complete command word. Quote removal never turns a dynamic
+/// suffix into evidence for the preceding literal prefix.
+fn literal_command(raw: &str) -> Option<Cow<'_, str>> {
+    if !raw.contains(['\\', '"', '\'', '$', '`']) {
+        return Some(Cow::Borrowed(raw));
+    }
+    if raw.len() > MAX_COMMAND_BYTES || raw.contains(['$', '`']) {
+        return None;
+    }
+    let mut value = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    let mut quote = None;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' if quote.is_none() => quote = Some(c),
+            _ if quote == Some(c) => quote = None,
+            '\\' if quote.is_none() => {
+                let escaped = chars.next()?;
+                if escaped != '\n' {
+                    value.push(escaped);
+                }
+            }
+            _ => value.push(c),
+        }
+    }
+    (quote.is_none() && function_name(&value)).then_some(Cow::Owned(value))
+}
+
+/// Bash joins eval arguments with spaces. Keep a slice per untransformed
+/// fragment so even a multi-line command maps to the original physical byte.
+fn eval_calls(source: &str, reference: &Ref, words: &[&str], found: &mut Vec<Ref>) {
+    let words = words.strip_prefix(&["--"]).unwrap_or(words);
+    let mut fragments = smallvec::SmallVec::<[&str; 4]>::new();
+    for &word in words {
+        let value = unquoted(word);
+        let literal = if word.starts_with('\'') {
+            value != word && !value.contains('\'')
+        } else if word.starts_with('"') {
+            value != word && !value.contains(['"', '$', '`', '\\'])
+        } else {
+            function_name(word) || word.bytes().all(|b| b.is_ascii_digit())
+        };
+        if !literal {
+            return;
+        }
+        fragments.push(value);
+    }
+    let program = match fragments.as_slice() {
+        [] => return,
+        [only] => Cow::Borrowed(*only),
+        many => Cow::Owned(many.join(" ")),
+    };
+    let mut parts = fragments.iter();
+    let mut base = 0;
+    let mut part = parts.next().copied().unwrap_or_default();
+    let mut previous = reference.byte as usize;
+    let mut line = reference.line;
+    command_names(&program, |node| {
+        let Some(name) = literal_command(&program[node.byte_range()]) else {
+            return;
+        };
+        if !function_name(&name) {
+            return;
+        }
+        while node.start_byte() >= base + part.len() {
+            base += part.len() + 1;
+            let Some(next) = parts.next() else {
+                return;
+            };
+            part = next;
+        }
+        let byte = part.as_ptr() as usize - source.as_ptr() as usize + node.start_byte() - base;
+        line += memchr::memchr_iter(b'\n', &source.as_bytes()[previous..byte]).count() as u32;
+        previous = byte;
+        found.push(Ref {
+            name: name.as_ref().into(),
+            qualifier: Some(format!("{BASH_ARGUMENT}eval program").into()),
+            line,
+            byte: u32::try_from(byte).unwrap_or(NO_BYTE),
+            arity: crate::domain::facts::NO_ARITY,
+            ..*reference
+        });
+    });
+}
+
+/// In a parameter pattern the grammar can hide a substitution in a single
+/// regex leaf. Only open a balanced, unescaped substitution in plain text.
+pub(super) fn pattern_calls(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    spans: &[(usize, usize)],
+    facts: &mut Facts,
+) {
+    let Ok(pattern) = node.utf8_text(source) else {
+        return;
+    };
+    if pattern.len() > MAX_COMMAND_BYTES
+        || !node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "expansion")
+    {
+        return;
+    }
+    let Some(start) = pattern.find("$(") else {
+        return;
+    };
+    if pattern[..start].contains(['\\', '\'', '"', '$', '`', '\n'])
+        || pattern[start..].starts_with("$((")
+    {
+        return;
+    }
+    let Some(end) = expansion_end(pattern, start) else {
+        return;
+    };
+    let program = &pattern[start..end];
+    let base = node.start_byte() + start;
+    let scope = spans
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (from, to))| *from <= base && base < *to)
+        .map(|(index, _)| index as u32);
+    command_names(program, |command| {
+        if command.start_byte() == 0 {
+            return;
+        }
+        facts.refs.push(Ref {
+            kind: RefKind::Call,
+            name: program[command.byte_range()].into(),
+            qualifier: None,
+            scope,
+            line: (node.start_position().row + command.start_position().row + 1) as u32,
+            byte: u32::try_from(base + command.start_byte()).unwrap_or(NO_BYTE),
+            arity: crate::domain::facts::NO_ARITY,
+        });
+    });
+}
+
+/// Visit real commands in source order without interpreting shell text or
+/// descending into definitions. Both callers supply bounded input.
+fn command_names(program: &str, mut visit: impl FnMut(tree_sitter::Node<'_>)) {
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .is_err()
+    {
+        return;
+    }
+    let Some(tree) = parser.parse(program.as_bytes(), None) else {
+        return;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return;
+    }
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "function_definition" {
+            continue;
+        }
+        for index in (0..node.child_count()).rev() {
+            if let Some(child) = node.child(index) {
+                pending.push(child);
+            }
+        }
+        if node.kind() == "command_name" {
+            visit(node);
+        }
+    }
 }
 
 /// Rewrites every `source` path with an expansion: below the script's own directory it becomes a
@@ -426,7 +604,8 @@ fn pipe_stages(words: &[&str], mut index: usize) -> Option<smallvec::SmallVec<[u
 
 /// Words after a command, plus whether the end was observed rather than
 /// clipped, malformed or hidden by a redirect. Most wrappers need only a prefix.
-fn arguments(rest: &str, dispatch: bool) -> (smallvec::SmallVec<[&str; 4]>, bool) {
+fn arguments<'a>(rest: &'a str, command: &str) -> (smallvec::SmallVec<[&'a str; 4]>, bool) {
+    let dispatch = matches!(command, "run" | "bats_pipe" | "eval");
     let clipped = rest.len() > MAX_COMMAND_BYTES;
     let rest = &rest[..rest.floor_char_boundary(MAX_COMMAND_BYTES)];
     let bytes = rest.as_bytes();
@@ -444,6 +623,23 @@ fn arguments(rest: &str, dispatch: bool) -> (smallvec::SmallVec<[&str; 4]>, bool
             None => return (words, !clipped),
             Some(b'#' | b'\n' | b';' | b'&' | b'|' | b')') => return (words, true),
             _ => {}
+        }
+        // A redirect belongs to the outer eval invocation, never its program.
+        // Consume one target, then resume validation of every remaining argument.
+        if command == "eval" {
+            let tail = rest[at..].trim_start_matches(|c: char| c.is_ascii_digit());
+            if let Some(after) = [">>", ">&", "<&", "<<", ">", "<"]
+                .iter()
+                .find_map(|op| tail.strip_prefix(op))
+            {
+                let target = after.trim_start_matches([' ', '\t']);
+                let size = word_end(target);
+                if size == 0 || target.starts_with('#') || (clipped && size == target.len()) {
+                    return (words, false);
+                }
+                at = rest.len() - target.len() + size;
+                continue;
+            }
         }
         let length = word_end(&rest[at..]);
         let end = at + length;
@@ -531,11 +727,34 @@ fn function_name(word: &str) -> bool {
 /// Marks the functions that run their arguments as a command: `"$@"` in command position (after
 /// as many own values as `shift` drops), `"$1"`, or a variable holding `$1`.
 fn mark_wrappers(source: &str, facts: &mut Facts) {
-    if !source.contains("$@") && !source.contains("$1") {
+    if !source.contains("$@")
+        && !source.contains("$1")
+        && !source.contains("${@}")
+        && !source.contains("${1}")
+    {
+        return;
+    }
+    // Require a parser-proven dynamic command in the same function. The
+    // spelling alone also occurs in comments, arguments and here documents.
+    let mut commands = std::collections::HashMap::new();
+    for reference in &facts.refs {
+        let Some(scope) = reference.scope else {
+            continue;
+        };
+        let raw = reference.name.as_str();
+        let value = raw
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(raw);
+        if reference.kind == RefKind::Call && value.starts_with('$') && reference.byte != NO_BYTE {
+            commands.insert((scope, reference.byte as usize), value);
+        }
+    }
+    if commands.is_empty() {
         return;
     }
     let lines: Vec<&str> = source.split('\n').collect();
-    for symbol in &mut facts.symbols {
+    for (scope, symbol) in facts.symbols.iter_mut().enumerate() {
         if symbol.kind() != SymKind::Fn {
             continue;
         }
@@ -544,76 +763,106 @@ fn mark_wrappers(source: &str, facts: &mut Facts) {
             .get(first..(symbol.end_line as usize).min(lines.len()))
             .unwrap_or_default();
         let mut shifted = 0usize;
-        let mut holder: Option<&str> = None;
+        let mut holder = None;
         for line in body {
             if line.trim_start().starts_with('#') {
                 continue;
             }
-            let mut offset = 0;
             for statement in line.split_inclusive([';', '&']) {
-                for (found, _) in statement.match_indices('$') {
-                    let at = offset + found;
-                    let Some(end) = expansion_end(line, at) else {
+                let start = statement.as_ptr() as usize - source.as_ptr() as usize;
+                for (offset, _) in statement.match_indices(['$', '"']) {
+                    let Some(&expansion) = commands.get(&(scope as u32, start + offset)) else {
                         continue;
                     };
-                    let expansion = &line[at..end];
                     let position = match expansion {
-                        "$@" | "${@}" => shifted,
-                        "$1" | "${1}" if shifted == 0 => 0,
+                        "$@" | "${@}" | "$1" | "${1}" => shifted,
                         _ if holder == Some(expansion[1..].trim_matches(['{', '}'])) => 0,
                         _ => continue,
                     };
-                    // Single quotes hold the text of another language (`awk '{ $1 = "" }'`).
-                    let literal = line[..at].matches('\'').count() % 2 == 1;
-                    if position < WRAPPED_POSITIONS && !literal && opens_command(&line[..at]) {
+                    if position < WRAPPED_POSITIONS {
                         symbol.flags |= bash_wrapper_flag(position);
                     }
                 }
-                offset += statement.len();
                 let part = statement.trim_end_matches([';', '&']).trim();
                 let part = part.rsplit_once("{ ").map_or(part, |(_, last)| last);
                 if part == "shift" {
-                    shifted += 1;
+                    shifted = shifted.saturating_add(1);
                 } else if let Some(count) = part.strip_prefix("shift ") {
-                    shifted += count.trim().parse::<usize>().unwrap_or(WRAPPED_POSITIONS);
+                    shifted = shifted
+                        .saturating_add(count.trim().parse::<usize>().unwrap_or(WRAPPED_POSITIONS));
                 } else if let Some((name, value)) =
                     part.strip_prefix("local ").unwrap_or(part).split_once('=')
-                    && shifted == 0
-                    && matches!(unquoted(value), "$1" | "${1}")
                 {
-                    holder = Some(name);
+                    if shifted == 0
+                        && !value.starts_with('\'')
+                        && matches!(unquoted(value), "$1" | "${1}")
+                    {
+                        holder = Some(name);
+                    } else if holder == Some(name) {
+                        holder = None;
+                    }
                 }
             }
         }
     }
-}
-
-/// Whether a word starting after `before` is the command of its list.
-fn opens_command(before: &str) -> bool {
-    let before = before.strip_suffix('"').unwrap_or(before);
-    let trimmed = before.trim_end_matches([' ', '\t']);
-    if trimmed.is_empty() || trimmed.ends_with([';', '&', '|', '(', '{', '!', '`']) {
-        return true;
-    }
-    trimmed.len() < before.len()
-        && trimmed
-            .rsplit([' ', '\t', ';', '('])
+    // A Bats adapter can put an argument-running helper at the end of
+    // its options array. Only a proven local wrapper can forward that call.
+    for reference in &facts.refs {
+        if reference.name != "run" || reference.byte == NO_BYTE {
+            continue;
+        }
+        let Some(scope) = reference.scope.map(|i| i as usize) else {
+            continue;
+        };
+        let Some(rest) = source
+            .get(reference.byte as usize..)
+            .and_then(|s| s.strip_prefix("run"))
+        else {
+            continue;
+        };
+        let (words, complete) = arguments(rest, "run");
+        let [prefix, args] = words.as_slice() else {
+            continue;
+        };
+        if !complete || *args != r#""$@""# {
+            continue;
+        }
+        let Some(array) = prefix
+            .strip_prefix(r#""${"#)
+            .and_then(|s| s.strip_suffix(r#"[@]}""#))
+        else {
+            continue;
+        };
+        let start = facts.symbols[scope].line.saturating_sub(1) as usize;
+        let end = reference.line.saturating_sub(1) as usize;
+        let Some(body) = lines.get(start..end) else {
+            continue;
+        };
+        let mut writes = body.iter().rev().filter_map(|line| {
+            let code = line.trim();
+            let suffix = code
+                .strip_prefix("local -a ")
+                .unwrap_or(code)
+                .strip_prefix(array)?;
+            suffix.starts_with(['+', '=', '[']).then_some(suffix)
+        });
+        let Some(helper) = writes
             .next()
-            .is_some_and(|word| {
-                matches!(
-                    word,
-                    "then"
-                        | "do"
-                        | "else"
-                        | "if"
-                        | "while"
-                        | "until"
-                        | "elif"
-                        | "time"
-                        | "eval"
-                        | "run"
-                )
-            })
+            .and_then(|w| w.strip_prefix("+=(")?.strip_suffix(')'))
+        else {
+            continue;
+        };
+        // An existing command in the array would receive the helper as data.
+        let mut options = writes.skip_while(|w| *w == r#"+=("$1")"#);
+        if options.next() == Some("=()")
+            && facts
+                .symbols
+                .iter()
+                .any(|s| s.name == helper && s.flags & bash_wrapper_flag(0) != 0)
+        {
+            facts.symbols[scope].flags |= crate::domain::facts::FLAG_BASH_RUN_FORWARD;
+        }
+    }
 }
 
 #[cfg(test)]

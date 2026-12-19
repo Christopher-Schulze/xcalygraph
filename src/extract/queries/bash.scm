@@ -8,7 +8,8 @@
   argument: [(word) (string) (raw_string) (concatenation)] @import.tree
   (#any-of? @_source "source" "." "\\.")) @import
 
-(command name: (command_name (word) @name)) @reference.call
+(command name: (command_name [(word) (string) (raw_string) (concatenation)
+                              (simple_expansion) (expansion)] @name)) @reference.call
 
 (simple_expansion (variable_name) @env.name) @env
 (expansion (variable_name) @env.name) @env

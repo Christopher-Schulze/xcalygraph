@@ -112,6 +112,8 @@ pub const FLAG_TYPESCRIPT_AUGMENTATION: u8 = 16;
 pub const FLAG_PYTHON_ABSTRACT_STUB: u8 = 32;
 /// Lua method on a different table than the file's literal return. The bit is language-local.
 pub const FLAG_LUA_OTHER_TABLE: u8 = 32;
+/// A Bash wrapper forwarding the first argument through the Bats run helper.
+pub const FLAG_BASH_RUN_FORWARD: u8 = 16;
 /// Number of initial argument positions with a distinct Bash wrapper flag.
 pub const BASH_WRAPPED_POSITIONS: usize = 3;
 /// A Bash function that runs its argument at `position` (0 to 2) as a command; the three bits are

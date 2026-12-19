@@ -82,7 +82,7 @@ impl Index<'_> {
         let mut lookup = reference.clone();
         lookup.qualifier = None;
         lookup.arity = NO_ARITY;
-        // A space separates the wrapper name from a verified Bats role.
+        // A space separates the wrapper name from a verified dispatch role.
         // A user definition always wins, with its original argument positions.
         let (wrapper, role) = command.split_once(' ').unwrap_or((command, ""));
         lookup.name = wrapper.into();
@@ -91,10 +91,28 @@ impl Index<'_> {
                 if usize::from(reference.arity) < facts::BASH_WRAPPED_POSITIONS =>
             {
                 let flag = facts::bash_wrapper_flag(usize::from(reference.arity));
-                targets
-                    .iter()
-                    .any(|&(target, _)| self.symbols[target as usize].flags & flag != 0)
+                targets.iter().any(|&(target, _)| {
+                    let flags = self.symbols[target as usize].flags;
+                    if flags & flag != 0 {
+                        return true;
+                    }
+                    if reference.arity != 0
+                        || flags & facts::FLAG_BASH_RUN_FORWARD == 0
+                        || !crate::domain::role::is_test_path(
+                            FileType::Bash,
+                            &self.input.files[file as usize].path,
+                        )
+                    {
+                        return false;
+                    }
+                    lookup.name = "run".into();
+                    matches!(
+                        self.resolve_plain(file, imports, &lookup, false, false, false),
+                        Outcome::Unresolved
+                    )
+                })
             }
+            Outcome::Unresolved if (wrapper, role) == ("eval", "program") => true,
             Outcome::Unresolved
                 if !role.is_empty()
                     && crate::domain::role::is_test_path(

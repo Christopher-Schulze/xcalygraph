@@ -145,6 +145,166 @@ _suffix
 }
 
 #[test]
+fn literal_shell_commands_keep_sites_without_promoting_data() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("helpers.sh", "target() { :; }\ndecoy() { :; }\n")?;
+    fixture.write(
+        "direct.sh",
+        r#"source helpers.sh
+single() { 'target'; }
+double() { "target"; }
+joined() { tar'ge't; }
+escaped() { t\arget; }
+nested() { echo "$(tar"get")"; }
+stage() { cat | 'target'; }
+invoke() { shift; "$1"; }
+wrapper() { "invoke" decoy 'target'; }
+literal() { eval 'echo decoy; target | cat'; }
+split() { eval -- "echo decoy;" \
+  'target'; }
+multiline() { eval '
+  "target"
+  echo decoy'; }
+stale() { local cmd="$1"; cmd=other; "$cmd"; }
+noop() { echo 'data; "$@"'; }
+data() {
+  stale decoy
+  noop decoy
+  decoy"$suffix"
+  decoy$var
+  decoy$(echo hi)
+  eval 'echo "decoy"'
+  eval 'f() { decoy; }'
+  eval 'decoy' "$tail"
+  eval 'decoy; if'
+  eval 'name=decoy'
+  eval 'decoy"$var"'
+  eval 'echo hi # decoy'
+  eval 'eval decoy'
+  local text=${var/<x:\$(decoy)>/}
+  eval 'decoy' >out "$suffix"
+  decoy$?
+  decoy$@
+  decoy`echo hi`
+}
+pattern() { local rp=${var/<x:$('target')>/}; }
+redirected() { eval 'target' 3>&1 1>&4; }
+"#,
+    )?;
+    fixture.write(
+        "here.sh",
+        r#"source helpers.sh
+stream() {
+  cat <<'END'
+$(decoy)
+eval 'decoy'
+END
+  cat <<END
+$( "target" )
+END
+}
+"#,
+    )?;
+    fixture.write("override.sh", "eval() { echo \"$@\"; }\n")?;
+    fixture.write(
+        "shadow.sh",
+        "source helpers.sh\nsource override.sh\nshadow() { eval 'decoy'; }\n",
+    )?;
+    fixture.write(
+        "large.sh",
+        &format!(
+            "source helpers.sh\nbig() {{ eval 'decoy; {}'; decoy{}; }}\n",
+            " ".repeat(4100),
+            "\\x".repeat(8192)
+        ),
+    )?;
+    for (name, count) in [("decoy", 0), ("target", 13)] {
+        let output = fixture.run(&["show", name, "--all", "--json", "-b", "4000"])?;
+        let shown = String::from_utf8(output.stdout)?;
+        assert!(output.status.success(), "{shown}");
+        let calls: Vec<_> = shown
+            .lines()
+            .filter(|l| l.contains("\"kind\":\"calls\""))
+            .collect();
+        assert_eq!(calls.len(), count, "{shown}");
+        if name == "target" {
+            for (owner, line) in [
+                ("single", 2),
+                ("double", 3),
+                ("joined", 4),
+                ("escaped", 5),
+                ("nested", 6),
+                ("stage", 7),
+                ("wrapper", 9),
+                ("literal", 10),
+                ("split", 12),
+                ("multiline", 14),
+                ("stream", 8),
+                ("pattern", 38),
+                ("redirected", 39),
+            ] {
+                let confidence = if matches!(line, 9 | 10 | 12 | 14 | 39) {
+                    "inferred"
+                } else {
+                    "exact"
+                };
+                assert!(
+                    calls
+                        .iter()
+                        .any(|call| call.contains(&format!(".{owner}\""))
+                            && call.contains(&format!("\"line\":{line},"))
+                            && call.contains(&format!("\"conf\":\"{confidence}\""))),
+                    "{owner}: {shown}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bats_forwarding_requires_a_live_helper_and_unshadowed_run() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "adapter.bash",
+        r#"execute() { "$@"; }
+forward() {
+  local -a prefix=()
+  prefix+=(execute)
+  run "${prefix[@]}" "$@"
+}
+data() {
+  local -a prefix=(echo)
+  prefix+=(execute)
+  run "${prefix[@]}" "$@"
+}
+subject() { :; }
+"#,
+    )?;
+    fixture.write(
+        "suite.bats",
+        "load adapter\n@test 'forwarded' { forward subject; }\n@test 'printed' { data subject; }\n",
+    )?;
+    fixture.write(
+        "shadow.bats",
+        "load adapter\nrun() { echo \"$@\"; }\n@test 'shadowed' { forward subject; }\n",
+    )?;
+    let output = fixture.run(&["show", "subject", "--json", "--all"])?;
+    let shown = String::from_utf8(output.stdout)?;
+    assert!(output.status.success(), "{shown}");
+    let callers: Vec<_> = shown
+        .lines()
+        .filter(|l| l.contains("\"kind\":\"tests\""))
+        .collect();
+    assert_eq!(callers.len(), 1, "{shown}");
+    assert!(
+        callers[0].contains("@test forwarded\"") && callers[0].contains("\"conf\":\"inferred\""),
+        "{shown}"
+    );
+    Ok(())
+}
+
+#[test]
 fn show_lists_static_getopts_options_and_trap_handlers_resolve() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write(

@@ -34,12 +34,12 @@ pub fn post_parse(
     if root.has_error() && matches!(text, std::borrow::Cow::Borrowed(_)) {
         recover_functions(&text, root, &mut parsed.facts);
     }
-    complete(&text, &mut parsed.facts);
     if capture_identities {
         parsed.identities.resize(parsed.facts.symbols.len(), None);
     }
     let identities = capture_identities.then_some(&mut parsed.identities);
-    extract_constructs(source, root, &mut parsed.facts, identities);
+    extract_constructs(source, root, &parsed.spans, &mut parsed.facts, identities);
+    complete(&text, &mut parsed.facts);
 }
 
 /// Facts both extraction paths add from the source text.
@@ -182,6 +182,7 @@ enum CaseHandler {
 fn extract_constructs(
     source: &[u8],
     root: Node<'_>,
+    spans: &[(usize, usize)],
     facts: &mut crate::domain::facts::Facts,
     mut identities: Option<&mut Vec<Option<String>>>,
 ) {
@@ -193,6 +194,8 @@ fn extract_constructs(
             }
         } else if node.kind() == "while_statement" {
             extract_getopts(node, source, facts, &mut identities);
+        } else if node.kind() == "regex" {
+            super::bash_idioms::pattern_calls(node, source, spans, facts);
         }
         for index in (0..node.child_count()).rev() {
             if let Some(child) = node.child(index) {
@@ -736,7 +739,6 @@ fn builtin(name: &str) -> bool {
             | "[["
             | "true"
             | "false"
-            | "eval"
             | "exec"
             | "trap"
             | "getopts"
