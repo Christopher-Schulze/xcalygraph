@@ -458,6 +458,76 @@ pub(crate) fn operator_equality_candidates(
     found
 }
 
+/// C++ subscript expressions `receiver[index]` for member `operator[]` resolution.
+#[cfg(feature = "lang-cpp")]
+pub(crate) fn operator_subscript_candidates(source: &[u8]) -> Vec<(usize, u32, String)> {
+    let Ok(text) = std::str::from_utf8(source) else {
+        return Vec::new();
+    };
+    let tokens: Vec<Token> = Lexer::new_c(source).collect();
+    if tokens
+        .iter()
+        .any(|token| token.bad || token.kind == Tok::RawStr)
+    {
+        return Vec::new();
+    }
+    let pointer_names = pointer_declared_names(&tokens, text);
+    let prev_sig = |index: usize| {
+        let mut pos = index;
+        while pos > 0 {
+            pos -= 1;
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+        }
+        None
+    };
+    let mut found = Vec::new();
+    for index in 0..tokens.len() {
+        let token = &tokens[index];
+        if token.kind != Tok::Punct || token_text(text, token) != "[" {
+            continue;
+        }
+        let Some(left) = prev_sig(index) else {
+            continue;
+        };
+        if tokens[left].kind != Tok::Word || tokens[left].line != token.line {
+            continue;
+        }
+        let receiver = token_text(text, &tokens[left]);
+        if is_keywordish(receiver) || receiver == "operator" || pointer_names.contains(&receiver) {
+            continue;
+        }
+        if let Some(before) = prev_sig(left) {
+            let before_text = token_text(text, &tokens[before]);
+            if tokens[before].kind == Tok::Word
+                && (is_type_keyword(before_text)
+                    || is_qualifier_or_storage(before_text)
+                    || !is_keywordish(before_text))
+            {
+                continue;
+            }
+            if tokens[before].kind == Tok::Punct
+                && matches!(before_text, "." | "-" | ">" | "&" | "*" | "]" | ")" | "(")
+            {
+                continue;
+            }
+        }
+        if !tokens[index + 1..]
+            .iter()
+            .any(|token| token.kind == Tok::Punct && token_text(text, token) == "]")
+        {
+            continue;
+        }
+        found.push((
+            tokens[left].start as usize,
+            tokens[left].line,
+            receiver.to_owned(),
+        ));
+    }
+    found
+}
+
 /// Extracts C facts without a syntax tree, or returns `None` (bail) for the engine path.
 /// `capture_sql` mirrors the dispatch: Src/Test/Gen code files also scan string literals
 /// for embedded SQL through the engine's tree-walking post-parse.

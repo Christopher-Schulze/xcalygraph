@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 186;
+pub const RESOLVE_VERSION: u32 = 187;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4864,6 +4864,11 @@ impl<'a> Index<'a> {
                     .extension(file, imports, reference.scope, name, owner)
                     .unwrap_or(Outcome::Unresolved);
             }
+        }
+        // C++ operators are matched only on a known receiver type; an unresolved receiver must
+        // not fall through to a unique same-named operator elsewhere in the project.
+        if self.file_type(file) == Some(FileType::Cpp) && name.starts_with("operator") {
+            return Outcome::Unresolved;
         }
         // `Type.f()` on a type outside the root (`Character.isUpperCase`) is a static call, not
         // an extension call.

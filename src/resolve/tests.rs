@@ -1084,6 +1084,47 @@ fn c_macro_body_calls_resolve_at_the_expansion_site() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_subscript_operator_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-subscript")?;
+    root.write(
+        "sub.hpp",
+        concat!(
+            "class Slice {\n",
+            " public:\n",
+            "  Slice();\n",
+            "  char operator[](int i) const { return 0; }\n",
+            "};\n",
+            "char read(const Slice& s) { return s[0]; }\n",
+            "int plain(int* p, int i) {\n",
+            "  int arr[2];\n",
+            "  return arr[i] + p[i];\n",
+            "}\n",
+            "char pointer_index(const Slice* keys) { return keys[0]; }\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("read -calls-> sub::Slice::operator[] @6")),
+        "subscript on Slice must call operator[]:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("plain -calls-> sub::Slice")),
+        "pointer/array indexing must not call Slice operator[]:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("pointer_index -calls->")),
+        "pointer parameter indexing must not call Slice operator[]:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_return_lvalue_copies_resolve_to_return_type() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-return-copy")?;
     root.write(

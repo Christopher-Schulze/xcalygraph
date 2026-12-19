@@ -189,6 +189,17 @@ pub fn cpp_operator_references(source: &[u8], facts: &mut Facts) {
             byte: u32::try_from(byte).unwrap_or(crate::domain::facts::NO_BYTE),
         });
     }
+    for (byte, line, receiver) in crate::extract::fast::c::operator_subscript_candidates(source) {
+        facts.refs.push(Ref {
+            kind: RefKind::Call,
+            name: "operator[]".into(),
+            qualifier: Some(receiver.into()),
+            scope: cpp_operator_scope(facts, line),
+            line,
+            arity: NO_ARITY,
+            byte: u32::try_from(byte).unwrap_or(crate::domain::facts::NO_BYTE),
+        });
+    }
 }
 
 /// Identifiers in `#define` bodies as value references of their macro: macro bodies are
