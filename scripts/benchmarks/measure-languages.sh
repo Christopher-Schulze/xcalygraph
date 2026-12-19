@@ -3,10 +3,11 @@
 # inside the pinned corpora, how many of them SilphScope has too, and SilphScope's own totals.
 # Graphify output is a candidate list, never evidence of correctness: the misses are listed for a
 # check against source (AGENTS.md, Upstream reference).
-# Usage: scripts/benchmarks/measure-languages.sh [--binary PATH] [--misses LANGUAGE] [CORPUS...]
+# Usage: scripts/benchmarks/measure-languages.sh [--binary PATH] [--misses LANGUAGE] [--inventory FILE] [CORPUS...]
 #   Corpora: .cache/edge-baseline/roots.tsv (name, commit, snapshot, path); default all.
 #   --binary PATH: also time full build and unchanged refresh of this release binary.
 #   --misses LANGUAGE: list that language's misses with their source lines instead of the table.
+#   --inventory FILE: create a source-bound TSV of every snapshot path and its product classification.
 #   Graphify's relations and times are kept per snapshot and Graphify version in
 #   .cache/languages/ (8 MB, regenerable), so later runs only build SilphScope's side.
 #   Matching as in compare-depth.sh: source file and target file with the line (+-1), or the same
@@ -18,12 +19,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && printf '%s.' "$PWD")"
 REPO_ROOT="${REPO_ROOT%.}"
 readonly REPO_ROOT
-binary="" misses=""
+binary="" misses="" inventory=""
 while (( $# )); do
   case "$1" in
     --binary) binary="${2:?--binary needs a path}"; shift 2 ;;
     --misses) misses="${2:?--misses needs a language}"; shift 2 ;;
-    -*) echo "usage: measure-languages.sh [--binary PATH] [--misses LANGUAGE] [CORPUS...]" >&2; exit 2 ;;
+    --inventory) inventory="${2:?--inventory needs a new file}"; shift 2 ;;
+    -*) echo "usage: measure-languages.sh [--binary PATH] [--misses LANGUAGE] [--inventory FILE] [CORPUS...]" >&2; exit 2 ;;
     *) break ;;
   esac
 done
@@ -39,7 +41,7 @@ work="$(mktemp -d "${REPO_ROOT}/.cache/languages-run.XXXXXXXX")"
 readonly work
 trap 'rm -rf -- "${work}"' EXIT
 mkdir -p .cache/languages
-python3 -I - "${REPO_ROOT}" "${work}" "${dumper}" "${binary}" "${misses}" "$@" <<'PYTHON'
+python3 -I - "${REPO_ROOT}" "${work}" "${dumper}" "${binary}" "${misses}" "${inventory}" "$@" <<'PYTHON'
 import collections
 import json
 import os
@@ -50,29 +52,36 @@ import sys
 import time
 
 repo, work = Path(sys.argv[1]), Path(sys.argv[2])
-dumper, binary, misses, chosen = sys.argv[3], sys.argv[4], sys.argv[5], set(sys.argv[6:])
+dumper, binary, misses, inventory = sys.argv[3:7]
+chosen = set(sys.argv[7:])
 FAMILIES = {"calls": {"calls", "tests", "uses"}, "inherits": {"inherits", "implements"},
             "implements": {"inherits", "implements"}, "imports": {"imports", "uses", "references"}}
 C_FAMILY = {"h", "hh", "hpp", "hxx", "c", "cc", "cpp", "cxx", "m", "mm"}
-LANGUAGES = {
-    "go": "go", "rust": "rs", "typescript": "ts tsx mts cts", "javascript": "js jsx mjs cjs",
-    "python": "py", "java": "java", "kotlin": "kt kts", "scala": "scala sc", "groovy": "groovy gradle",
-    "csharp": "cs", "vbnet": "vb", "c": "c h", "cpp": "cc cpp hpp hh cxx hxx", "objc": "m mm",
-    "swift": "swift", "ruby": "rb", "php": "php", "lua": "lua", "zig": "zig", "elixir": "ex exs",
-    "erlang": "erl hrl", "dart": "dart", "julia": "jl", "r": "r", "ocaml": "ml mli",
-    "fortran": "f f90", "pascal": "pas dpr", "lisp": "lisp asd", "solidity": "sol",
-    "powershell": "ps1 psm1", "bash": "sh bash bats", "sql": "sql", "terraform": "tf", "robot": "robot",
-    "apex": "cls trigger", "razor": "razor cshtml", "ejs": "ejs", "jinja": "j2 jinja jinja2",
-    "cobol": "cbl cob cobol cpy", "xaml": "xaml", "vue": "vue", "svelte": "svelte",
-}
-BY_EXTENSION = {extension: name for name, list_ in LANGUAGES.items() for extension in list_.split()}
 
-
-def language(path):
-    if path.endswith(".blade.php"):
-        return "blade"
-    name = path.rsplit("/", 1)[-1]
-    return BY_EXTENSION.get(name.rsplit(".", 1)[-1].lower(), "other") if "." in name else "other"
+def scan_inventory(root, snapshot, name, revision):
+    source = Path(root)
+    subprocess.run(["bash", str(repo / "scripts/utils/prepare-corpus.sh"), "--verify", root],
+                   check=True, stdout=subprocess.DEVNULL, env=ENVIRONMENT)
+    metadata = json.loads((source.parent / "snapshot.json").read_text())
+    if metadata["source_sha256"] != snapshot:
+        raise SystemExit(f"measure-languages.sh: {name} snapshot mismatch")
+    dump = work / "edges.tsv"
+    files = work / "files.tsv"
+    dump.unlink(missing_ok=True)
+    files.unlink(missing_ok=True)
+    timed([dumper, "--ignored", "--exact", "resolve::tests::precision_tools::dump_edges"], repo,
+          dict(ENVIRONMENT, SILPHSCOPE_DUMP_ROOT=root, SILPHSCOPE_DUMP_FILE=str(dump),
+               SILPHSCOPE_DUMP_INVENTORY=str(files)))
+    scanned = {}
+    for row in files.read_text().splitlines():
+        path, language, role = row.split("\t")
+        scanned[path] = (language, role)
+    if inventory:
+        for item in metadata["source"]["files"]:
+            path = item["path"]
+            language, role = scanned.get(path, ("unscanned", "unscanned"))
+            inventory_rows.append((name, revision, snapshot, path, item["sha256"], language, role))
+    return dump, scanned
 
 
 def unit(path):
@@ -141,25 +150,26 @@ def upstream(name, snapshot, root):
 ENVIRONMENT = {"PATH": os.environ["PATH"], "HOME": str(work), "TMPDIR": str(work),
                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 total, found, own = collections.Counter(), collections.Counter(), collections.Counter()
-listed, times = [], []
+listed, times, inventory_rows = [], [], []
 roots = [line.split("\t") for line in (repo / ".cache/edge-baseline/roots.tsv").read_text().splitlines()]
+if not roots:
+    raise SystemExit("measure-languages.sh: no pinned roots")
+if inventory and os.path.lexists(inventory):
+    raise SystemExit("measure-languages.sh: inventory file already exists")
 unknown = chosen - {row[0] for row in roots}
 if unknown:
     raise SystemExit("measure-languages.sh: unknown corpus: " + ", ".join(sorted(unknown)))
-for name, _, snapshot, root in roots:
+for name, revision, snapshot, root in roots:
     if chosen and name not in chosen:
         continue
+    dump, scanned = scan_inventory(root, snapshot, name, revision)
     theirs = upstream(name, snapshot, root)
-    dump = work / "edges.tsv"
-    dump.unlink(missing_ok=True)
-    timed([dumper, "dump_edges", "--ignored"], repo,
-          dict(ENVIRONMENT, SILPHSCOPE_DUMP_ROOT=root, SILPHSCOPE_DUMP_FILE=str(dump)))
     places, names = collections.defaultdict(set), set()
     for row in dump.read_text().splitlines():
         kind, _, source, line, target, _, label = row.split("\t")[:7]
         places[(source, unit(target))].add((kind, int(line)))
         names.add((source, kind, label.lower()))
-        own[(language(source), kind)] += 1
+        own[(scanned[source][0], kind)] += 1
     texts = {}
     for relation, source, line, target, target_line, label in theirs["relations"]:
         if source not in texts:
@@ -170,7 +180,8 @@ for name, _, snapshot, root in roots:
         text = texts[source][line - 1] if 0 < line <= len(texts[source]) else ""
         if relation == "calls" and (len(text) > 1000 or (source, line) == (target, target_line)):
             continue
-        key = (language(source), "inherits" if relation == "implements" else relation)
+        language = scanned[source][0] if source in scanned else "unscanned"
+        key = (language, "inherits" if relation == "implements" else relation)
         total[key] += 1
         if any((source, kind, plain(label)) in names for kind in FAMILIES[relation]) or any(
                 kind in FAMILIES[relation] and (relation == "imports" or not line or abs(ours - line) <= 1)
@@ -182,6 +193,12 @@ for name, _, snapshot, root in roots:
         command = [str(Path(binary).resolve()), "index", "-C", root, "--index-dir", str(work / "index")]
         times.append((name, *(timed(command, work, ENVIRONMENT) for _ in range(2)), *theirs["times"]))
         shutil.rmtree(work / "index")
+if inventory:
+    with Path(inventory).open("x", encoding="utf-8") as output:
+        print("corpus", "revision", "source_sha256", "path", "file_sha256", "language", "role",
+              sep="\t", file=output)
+        for row in inventory_rows:
+            print(*row, sep="\t", file=output)
 if misses:
     print("\n".join(listed) or "no misses")
     raise SystemExit

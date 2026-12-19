@@ -698,6 +698,7 @@ fn precision_manifest_is_language_stratified_stable_and_identity_bound() -> io::
 /// root in `SILPHSCOPE_DUMP_ROOT` to `SILPHSCOPE_DUMP_FILE` as TSV lines `kind confidence
 /// source_path line target_path target_line target_name source_decl_line source_name
 /// source_node_kind`. The first seven columns remain the depth comparison prefix.
+/// SILPHSCOPE_DUMP_INVENTORY optionally records every scanned path, language and role.
 #[test]
 #[ignore = "development tool; needs SILPHSCOPE_DUMP_ROOT and SILPHSCOPE_DUMP_FILE"]
 fn dump_edges() -> Result<(), Box<dyn std::error::Error>> {
@@ -708,6 +709,20 @@ fn dump_edges() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let graph = corpus_graph(&PathBuf::from(root).canonicalize()?)?;
+    if let Some(path) = std::env::var_os("SILPHSCOPE_DUMP_INVENTORY") {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut inventory = io::BufWriter::new(file);
+        for record in &graph.files {
+            let language = record.file_type.map_or("unknown", FileType::id);
+            writeln!(
+                inventory,
+                "{}\t{language}\t{}",
+                record.path,
+                record.role.id()
+            )?;
+        }
+        inventory.flush()?;
+    }
     let symbols = graph.symbols.len() as u32;
     let location = |node: u32| -> (&str, u32, &str) {
         if node < symbols {
@@ -742,6 +757,55 @@ fn dump_edges() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = OpenOptions::new().write(true).create_new(true).open(file)?;
     output.write_all(out.as_bytes())?;
     output.sync_all()?;
+    Ok(())
+}
+
+#[test]
+fn edge_inventory_follows_scanner_even_without_edges() -> io::Result<()> {
+    let dir = crate::infra::testdir::TestDir::new("edge-inventory")?;
+    dir.write(
+        "root/view.astro",
+        "---\nconst title = 'Hi';\n---\n<h1>{title}</h1>",
+    )?;
+    dir.write("root/run", "#!/usr/bin/env python3\nprint('ok')\n")?;
+    dir.write("root/lib.h", "int run(void);\n")?;
+    dir.write("root/lib.cpp", "int run() { return 0; }\n")?;
+    dir.write("root/plain.h", "int value(void);\n")?;
+    dir.write("root/types.go", "// @generated\npackage app\n")?;
+    dir.write("root/fixtures/example.ts", "export const version = 1;\n")?;
+    dir.write("root/notes.unknown", "outside the code model\n")?;
+    let inventory = dir.path().join("files.tsv");
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "resolve::tests::precision_tools::dump_edges",
+        ])
+        .env("SILPHSCOPE_DUMP_ROOT", dir.path().join("root"))
+        .env("SILPHSCOPE_DUMP_FILE", dir.path().join("edges.tsv"))
+        .env("SILPHSCOPE_DUMP_INVENTORY", &inventory);
+    let output = command.output()?;
+    assert!(output.status.success(), "{output:?}");
+    let files = fs::read_to_string(&inventory)?;
+    let mut rows: Vec<_> = files.lines().collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            "fixtures/example.ts\ttypescript\tfixture",
+            "lib.cpp\tcpp\tsrc",
+            "lib.h\tcpp\tsrc",
+            "notes.unknown\tunknown\tother",
+            "plain.h\tc\tsrc",
+            "run\tpython\tsrc",
+            "types.go\tgo\tgen",
+            "view.astro\tastro\tsrc",
+        ]
+    );
+    command.env("SILPHSCOPE_DUMP_FILE", dir.path().join("next.tsv"));
+    assert!(!command.output()?.status.success());
+    assert_eq!(fs::read_to_string(inventory)?, files);
     Ok(())
 }
 
