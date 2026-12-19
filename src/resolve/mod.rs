@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 188;
+pub const RESOLVE_VERSION: u32 = 189;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3747,10 +3747,6 @@ impl<'a> Index<'a> {
             && reference.kind == RefKind::Call
             && reference.qualifier.is_none()
             && let Outcome::Targets(targets, confidence) = &outcome
-            && targets.iter().any(|&(symbol, _)| {
-                let candidate = &self.symbols[symbol as usize];
-                candidate.kind.is_type() && candidate.name == reference.name
-            })
         {
             let mut types = Targets::new();
             for &(symbol, conf) in targets {
@@ -3765,6 +3761,26 @@ impl<'a> Index<'a> {
                             let target_symbol = &self.symbols[target as usize];
                             if matches!(target_symbol.kind, SymKind::Class | SymKind::Struct) {
                                 types.push((target, conf));
+                            }
+                        }
+                    }
+                    SymKind::Method | SymKind::Fn => {
+                        let qualified = candidate.qualified.as_str();
+                        for &class_symbol in self
+                            .by_name
+                            .get(reference.name.as_str())
+                            .into_iter()
+                            .flatten()
+                        {
+                            let class = &self.symbols[class_symbol as usize];
+                            if matches!(class.kind, SymKind::Class | SymKind::Struct)
+                                && qualified
+                                    .strip_prefix(class.qualified.as_str())
+                                    .is_some_and(|rest| {
+                                        rest.starts_with("::") || rest.starts_with('.')
+                                    })
+                            {
+                                types.push((class_symbol, conf));
                             }
                         }
                     }
@@ -4510,7 +4526,12 @@ impl<'a> Index<'a> {
         // 3. Qualified name through imports and the module map; a local binding of the head
         // shadows an import of the same name.
         // Rust qualifiers here are paths (`store::load`), which locals cannot shadow.
+        let cpp_qualified = self.file_type(file) == Some(FileType::Cpp)
+            && chain.len() == 1
+            && is_identifier(head)
+            && self.cpp_qualified(head, name).is_some();
         let shadowed = !rust
+            && !cpp_qualified
             && self
                 .binding(file, reference.scope, head, reference.line, reference.byte)
                 .is_some();

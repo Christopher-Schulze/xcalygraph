@@ -528,6 +528,222 @@ pub(crate) fn operator_subscript_candidates(source: &[u8]) -> Vec<(usize, u32, S
     found
 }
 
+/// C++ constructor member-initializer segments before the body: `: member(args), ... {`.
+/// Returns `(byte, line, member)` for each `member(...)` / `member{...}` segment.
+pub(crate) fn member_initializer_candidates(source: &[u8]) -> Vec<(usize, u32, String)> {
+    let Ok(text) = std::str::from_utf8(source) else {
+        return Vec::new();
+    };
+    let tokens: Vec<Token> = Lexer::new_c(source).collect();
+    if tokens
+        .iter()
+        .any(|token| token.bad || token.kind == Tok::RawStr)
+    {
+        return Vec::new();
+    }
+    let prev_sig = |index: usize| {
+        let mut pos = index;
+        while pos > 0 {
+            pos -= 1;
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+        }
+        None
+    };
+    let next_sig = |index: usize| {
+        let mut pos = index + 1;
+        while pos < tokens.len() {
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    };
+    let mut found = Vec::new();
+    for index in 0..tokens.len() {
+        if tokens[index].kind != Tok::Punct || token_text(text, &tokens[index]) != ":" {
+            continue;
+        }
+        if let Some(before) = prev_sig(index)
+            && token_text(text, &tokens[before]) == ":"
+        {
+            continue;
+        }
+        let Some(mut prev) = prev_sig(index) else {
+            continue;
+        };
+        while tokens[prev].kind == Tok::Word
+            && matches!(
+                token_text(text, &tokens[prev]),
+                "noexcept" | "override" | "final"
+            )
+        {
+            let Some(earlier) = prev_sig(prev) else {
+                break;
+            };
+            prev = earlier;
+        }
+        if tokens[prev].kind != Tok::Punct || token_text(text, &tokens[prev]) != ")" {
+            continue;
+        }
+        let Some(mut cursor) = next_sig(index) else {
+            continue;
+        };
+        let mut segments: Vec<(usize, u32, String)> = Vec::new();
+        let mut valid = true;
+        let mut body = false;
+        loop {
+            if cursor >= tokens.len() || tokens[cursor].kind != Tok::Word {
+                valid = false;
+                break;
+            }
+            let member = token_text(text, &tokens[cursor]).to_owned();
+            if is_keywordish(&member) {
+                valid = false;
+                break;
+            }
+            let Some(open) = next_sig(cursor) else {
+                valid = false;
+                break;
+            };
+            let open_text = token_text(text, &tokens[open]);
+            let close_char = match open_text {
+                "(" => b')',
+                "{" => b'}',
+                _ => {
+                    valid = false;
+                    break;
+                }
+            };
+            let mut depth = 0i32;
+            let mut close = None;
+            for (at, token) in tokens.iter().enumerate().skip(open) {
+                if token.kind != Tok::Punct {
+                    continue;
+                }
+                let value = token_text(text, token);
+                if value == open_text {
+                    depth += 1;
+                } else if value.as_bytes().first() == Some(&close_char) {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(at);
+                        break;
+                    }
+                }
+            }
+            let Some(close) = close else {
+                valid = false;
+                break;
+            };
+            let nested_call = open_text == "("
+                && tokens[open + 1..close].iter().any(|token| {
+                    token.kind == Tok::Punct && matches!(token_text(text, token), "(" | "{")
+                });
+            if !nested_call {
+                segments.push((tokens[cursor].start as usize, tokens[cursor].line, member));
+            }
+            let Some(after) = next_sig(close) else {
+                valid = false;
+                break;
+            };
+            if tokens[after].kind == Tok::Punct && token_text(text, &tokens[after]) == "," {
+                let Some(next) = next_sig(after) else {
+                    valid = false;
+                    break;
+                };
+                cursor = next;
+            } else if tokens[after].kind == Tok::Punct && token_text(text, &tokens[after]) == "{" {
+                body = true;
+                break;
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if valid && body {
+            found.extend(segments);
+        }
+    }
+    found
+}
+
+/// Names declared with a pointer/reference/array declarator anywhere in the file; member
+/// initializers of such fields are not constructor calls to the field's element type.
+pub(crate) fn non_value_declared_names(source: &[u8]) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(source) else {
+        return Vec::new();
+    };
+    let tokens: Vec<Token> = Lexer::new_c(source).collect();
+    if tokens
+        .iter()
+        .any(|token| token.bad || token.kind == Tok::RawStr)
+    {
+        return Vec::new();
+    }
+    let prev_sig = |index: usize| {
+        let mut pos = index;
+        while pos > 0 {
+            pos -= 1;
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+        }
+        None
+    };
+    let next_sig = |index: usize| {
+        let mut pos = index + 1;
+        while pos < tokens.len() {
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    };
+    let mut names = Vec::new();
+    for index in 0..tokens.len() {
+        if tokens[index].kind != Tok::Word || is_keywordish(token_text(text, &tokens[index])) {
+            continue;
+        }
+        let name = token_text(text, &tokens[index]);
+        if let Some(before) = prev_sig(index)
+            && tokens[before].kind == Tok::Punct
+            && matches!(token_text(text, &tokens[before]), "*" | "&")
+            && let Some(after) = next_sig(index)
+            && tokens[after].kind == Tok::Punct
+            && matches!(
+                token_text(text, &tokens[after]),
+                ";" | "," | "=" | "[" | ")"
+            )
+        {
+            let before_decl = prev_sig(before).is_some_and(|decl| {
+                (tokens[decl].kind == Tok::Punct
+                    && matches!(token_text(text, &tokens[decl]), ">" | "]" | "*" | "&"))
+                    || (tokens[decl].kind == Tok::Word
+                        && !is_control_word(token_text(text, &tokens[decl])))
+            });
+            if before_decl {
+                names.push(name.to_owned());
+            }
+        }
+        if let Some(after) = next_sig(index)
+            && tokens[after].kind == Tok::Punct
+            && token_text(text, &tokens[after]) == "["
+            && let Some(before) = prev_sig(index)
+            && (tokens[before].kind == Tok::Punct
+                && matches!(token_text(text, &tokens[before]), ">" | "]")
+                || (tokens[before].kind == Tok::Word
+                    && !is_keywordish(token_text(text, &tokens[before]))))
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
 /// Extracts C facts without a syntax tree, or returns `None` (bail) for the engine path.
 /// `capture_sql` mirrors the dispatch: Src/Test/Gen code files also scan string literals
 /// for embedded SQL through the engine's tree-walking post-parse.

@@ -200,6 +200,97 @@ pub fn cpp_operator_references(source: &[u8], facts: &mut Facts) {
             byte: u32::try_from(byte).unwrap_or(crate::domain::facts::NO_BYTE),
         });
     }
+    cpp_member_initializer_references(source, facts);
+}
+
+/// Constructor member-initializer `member(args)` constructs the field's class type.
+#[cfg(feature = "lang-cpp")]
+fn cpp_member_initializer_references(source: &[u8], facts: &mut Facts) {
+    let non_value = crate::extract::fast::c::non_value_declared_names(source);
+    for (byte, line, member) in crate::extract::fast::c::member_initializer_candidates(source) {
+        if non_value.iter().any(|name| name == &member) {
+            continue;
+        }
+        let Some(scope) = cpp_enclosing_callable(facts, line) else {
+            continue;
+        };
+        let Some(owner) = cpp_constructor_owner(facts, scope) else {
+            continue;
+        };
+        let Some(field_type) = facts
+            .fields
+            .iter()
+            .find(|fields| fields.owner as usize == owner)
+            .and_then(|fields| {
+                fields
+                    .names
+                    .iter()
+                    .position(|name| name.text() == Some(member.as_str()))
+                    .and_then(|index| fields.types.get(index))
+                    .map(String::as_str)
+            })
+        else {
+            continue;
+        };
+        if field_type.contains('<') || field_type.starts_with("std::") {
+            continue;
+        }
+        let (qualifier, name) = field_type
+            .rsplit_once("::")
+            .map_or((None, field_type), |(scope, name)| (Some(scope), name));
+        if name.is_empty()
+            || name.starts_with(|ch: char| ch.is_ascii_lowercase())
+            || field_type.contains(['*', '&', '[', ']'])
+        {
+            continue;
+        }
+        facts.refs.push(Ref {
+            kind: RefKind::Call,
+            name: name.to_owned().into(),
+            qualifier: qualifier.map(Into::into),
+            scope: Some(scope as u32),
+            line,
+            arity: NO_ARITY,
+            byte: u32::try_from(byte).unwrap_or(crate::domain::facts::NO_BYTE),
+        });
+    }
+}
+
+#[cfg(feature = "lang-cpp")]
+fn cpp_enclosing_callable(facts: &Facts, line: u32) -> Option<usize> {
+    facts
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, symbol)| {
+            symbol.kind().is_callable()
+                && symbol.line <= line
+                && (symbol.end_line == 0 || line <= symbol.end_line)
+        })
+        .min_by_key(|(_, symbol)| (symbol.end_line.saturating_sub(symbol.line), symbol.line))
+        .map(|(index, _)| index)
+}
+
+#[cfg(feature = "lang-cpp")]
+fn cpp_constructor_owner(facts: &Facts, scope: usize) -> Option<usize> {
+    let symbol = facts.symbols.get(scope)?;
+    if let Some(parent) = symbol.parent
+        && facts
+            .symbols
+            .get(parent as usize)
+            .is_some_and(|parent| parent.kind().is_type())
+    {
+        return Some(parent as usize);
+    }
+    let owner = symbol.owner.as_str();
+    let wanted = owner.rsplit("::").next().unwrap_or(owner);
+    if wanted.is_empty() {
+        return None;
+    }
+    facts
+        .symbols
+        .iter()
+        .position(|candidate| candidate.kind().is_type() && candidate.name.as_str() == wanted)
 }
 
 /// Identifiers in `#define` bodies as value references of their macro: macro bodies are

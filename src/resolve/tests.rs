@@ -1084,6 +1084,64 @@ fn c_macro_body_calls_resolve_at_the_expansion_site() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_constructor_member_initializers_call_field_types() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-member-init")?;
+    root.write(
+        "init.hpp",
+        concat!(
+            "class Inner { public: explicit Inner(int); };\n",
+            "class Other { public: Other(); };\n",
+            "class PointerTarget { public: explicit PointerTarget(int); };\n",
+            "class RefTarget { public: RefTarget(); };\n",
+            "class Deep { public: explicit Deep(int); };\n",
+            "class Holder {\n",
+            " public:\n",
+            "  explicit Holder(int n)\n",
+            "      : inner_(n), other_(), ptr_(nullptr), ref_(other_), count_(0), deep_(nullptr) {}\n",
+            " private:\n",
+            "  Inner inner_;\n",
+            "  Other other_;\n",
+            "  PointerTarget* ptr_;\n",
+            "  RefTarget& ref_;\n",
+            "  int count_;\n",
+            "  Deep** deep_;\n",
+            "};\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("Holder::Holder -calls-> init::Inner @9")),
+        "class field initializer must call Inner:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("Holder::Holder -calls-> init::Other @9")),
+        "class field initializer must call Other:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("Holder::Holder -calls-> init::PointerTarget")),
+        "pointer field initializer must not call the pointee constructor:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("Holder::Holder -calls-> init::RefTarget")),
+        "reference field initializer must not call the referent constructor:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("Holder::Holder -calls-> init::Deep")),
+        "double pointer field initializer must not call the pointee constructor:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_indexed_field_member_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-indexed-field")?;
     root.write(
@@ -1176,6 +1234,9 @@ fn cpp_return_lvalue_copies_resolve_to_return_type() -> io::Result<()> {
             "Value direct() {\n",
             "  return Value();\n",
             "}\n",
+            "class Self { public: explicit Self(int); static Self make(int x) { return Self(x); } };\n",
+            "class Out { public: Out(); static Out make() { return Out(); } };\n",
+            "Out::Out() {}\n",
         ),
     )?;
     root.write(
@@ -1208,6 +1269,21 @@ fn cpp_return_lvalue_copies_resolve_to_return_type() -> io::Result<()> {
         text.lines()
             .any(|row| row.contains("fast::use -calls-> fast::Box @7")),
         "fast-path return copy must call the return type:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("main::direct -calls-> main::Value @14")),
+        "direct temporary return must call the constructor:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("main::Self::make -calls-> main::Self @16")),
+        "constructor call inside a class must target the class:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("main::Out::make -calls-> main::Out @17")),
+        "constructor with an out-of-line definition must target the class:\n{text}"
     );
     Ok(())
 }
@@ -1246,6 +1322,7 @@ fn cpp_qualified_type_declarations_call_constructors() -> io::Result<()> {
             "  Local copy = Local();\n",
             "  (void)reader; (void)storage; (void)copy;\n",
             "}\n",
+            "void use_shadowed(int log) { log::Reader reader(2); (void)reader; }\n",
         ),
     )?;
     let graph = graph_of(root.path())?;
@@ -1262,6 +1339,11 @@ fn cpp_qualified_type_declarations_call_constructors() -> io::Result<()> {
         text.lines()
             .any(|row| row.contains("-calls-> types::Local @5")),
         "copy-initialized local declaration must call Local:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("use_shadowed -calls-> types::log::Reader @8")),
+        "qualified type is not shadowed by a variable of the same name:\n{text}"
     );
     Ok(())
 }
