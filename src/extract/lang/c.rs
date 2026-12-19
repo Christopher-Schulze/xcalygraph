@@ -3,7 +3,8 @@
 
 use super::Pack;
 use crate::domain::facts::{
-    FLAG_DECLARATION, FLAG_ENTRY, FLAG_TEST, Facts, Import, NO_ARITY, Ref, RefKind, SymKind,
+    FLAG_DECLARATION, FLAG_ENTRY, FLAG_TEST, Facts, Import, MACRO_BODY_ARGUMENTS,
+    MACRO_BODY_PARAMETER, MACRO_CALL_ARGUMENT, NO_ARITY, Ref, RefKind, SymKind,
 };
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
@@ -363,7 +364,7 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
                     let parent = active;
                     let condition = if parent == Some(true) {
                         match keyword {
-                            "if" => eval_c_condition(argument, &defined),
+                            "if" => eval_c_condition(strip_c_comment(argument), &defined),
                             "ifdef" => {
                                 let name = argument.split_whitespace().next().unwrap_or("");
                                 Some(defined.iter().any(|defined| defined == name))
@@ -400,7 +401,7 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
                         } else if frame.unknown {
                             None
                         } else {
-                            match eval_c_condition(argument, &defined) {
+                            match eval_c_condition(strip_c_comment(argument), &defined) {
                                 Some(true) => {
                                     frame.satisfied = true;
                                     Some(true)
@@ -481,6 +482,7 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
             .collect();
         let mut seen: Vec<&str> = Vec::new();
         let mut calls_seen: Vec<&str> = Vec::new();
+        let mut param_calls_seen: Vec<u8> = Vec::new();
         let bytes = body.as_bytes();
         let mut at = 0;
         while at < bytes.len() {
@@ -513,25 +515,141 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
                     byte: crate::domain::facts::NO_BYTE,
                 });
             }
-            if expand_calls
+            if expand_calls && valid && call_like && !parameters.contains(&word) {
+                if !calls_seen.contains(&word) {
+                    calls_seen.push(word);
+                    let arguments = if call_like {
+                        encoded_body_arguments(body, next, &parameters)
+                    } else {
+                        None
+                    };
+                    facts.refs.push(Ref {
+                        kind: RefKind::Call,
+                        name: word.into(),
+                        qualifier: arguments
+                            .map(|arguments| format!("{MACRO_BODY_ARGUMENTS}{arguments}").into()),
+                        scope: u32::try_from(scope).ok(),
+                        line: number,
+                        arity: NO_ARITY,
+                        byte: crate::domain::facts::NO_BYTE,
+                    });
+                }
+            } else if expand_calls
                 && valid
                 && call_like
-                && !parameters.contains(&word)
-                && !calls_seen.contains(&word)
+                && let Some(position) = parameters.iter().position(|parameter| *parameter == word)
+                && let Ok(position) = u8::try_from(position)
+                && !param_calls_seen.contains(&position)
             {
-                calls_seen.push(word);
+                param_calls_seen.push(position);
                 facts.refs.push(Ref {
                     kind: RefKind::Call,
                     name: word.into(),
-                    qualifier: None,
+                    qualifier: Some(MACRO_BODY_PARAMETER.into()),
                     scope: u32::try_from(scope).ok(),
                     line: number,
-                    arity: NO_ARITY,
+                    arity: position,
                     byte: crate::domain::facts::NO_BYTE,
                 });
             }
         }
     }
+    macro_call_argument_references(source, facts);
+}
+
+/// Bare identifier arguments passed to calls, retained for macro parameter substitution.
+pub fn macro_call_argument_references(source: &[u8], facts: &mut Facts) {
+    for (call_byte, line, callee, args) in
+        crate::extract::fast::c::call_identifier_arguments(source)
+    {
+        if facts.symbols.iter().any(|symbol| {
+            symbol.name.as_ref() == callee.as_str()
+                && (symbol.kind().is_type()
+                    || (symbol.kind().is_callable() && symbol.kind() != SymKind::Macro))
+        }) {
+            continue;
+        }
+        let scope = cpp_operator_scope(facts, line);
+        for (position, arg) in args {
+            let bound = facts.bindings.iter().any(|binding| {
+                binding.name.as_ref() == arg.as_str()
+                    && binding.line <= line
+                    && (binding.scope == scope || binding.scope.is_none())
+            });
+            if bound {
+                continue;
+            }
+            facts.refs.push(Ref {
+                kind: RefKind::Call,
+                name: arg.into(),
+                qualifier: Some(MACRO_CALL_ARGUMENT.into()),
+                scope,
+                line,
+                arity: position,
+                byte: call_byte,
+            });
+        }
+    }
+}
+
+/// Payload for a direct macro-body call: comma-separated `position:value` entries for
+/// single-identifier arguments; a macro parameter becomes `$index`.
+fn encoded_body_arguments(body: &str, open: usize, parameters: &[&str]) -> Option<String> {
+    let bytes = body.as_bytes();
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut close = None;
+    for (index, byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(index);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let mut segments: Vec<&str> = Vec::new();
+    let mut start = open + 1;
+    let mut local_depth = 0i32;
+    for (index, byte) in bytes.iter().enumerate().take(close).skip(open + 1) {
+        match byte {
+            b'(' | b'[' | b'{' => local_depth += 1,
+            b')' | b']' | b'}' => local_depth -= 1,
+            b',' if local_depth == 0 => {
+                segments.push(&body[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(&body[start..close]);
+    let mut entries = Vec::new();
+    for (position, segment) in segments.into_iter().enumerate() {
+        let word = segment.trim();
+        if word.is_empty()
+            || !word
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            continue;
+        }
+        let position = u8::try_from(position).ok()?;
+        let value = if let Some(index) = parameters.iter().position(|parameter| *parameter == word)
+        {
+            format!("${index}")
+        } else {
+            word.to_owned()
+        };
+        entries.push(format!("{position}:{value}"));
+    }
+    (!entries.is_empty()).then(|| entries.join(","))
 }
 
 #[derive(Clone, Copy)]
@@ -540,6 +658,16 @@ struct ConditionalFrame {
     satisfied: bool,
     unknown: bool,
     active: Option<bool>,
+}
+
+fn strip_c_comment(argument: &str) -> &str {
+    let argument = argument.trim();
+    let without_block = argument
+        .find("/*")
+        .map_or(argument, |start| argument[..start].trim_end());
+    without_block
+        .find("//")
+        .map_or(without_block, |start| without_block[..start].trim_end())
 }
 
 fn eval_c_condition(expression: &str, defined: &[String]) -> Option<bool> {
@@ -708,8 +836,10 @@ pub fn mask_platform_macros(source: &[u8]) -> Option<Vec<u8>> {
     ];
     let exports = export_macros(source);
     let annotations = annotation_macros(source);
+    let macro_comments = macro_definition_comment_spans(source);
     if exports.is_empty()
         && annotations.is_empty()
+        && macro_comments.is_empty()
         && !REGIONS
             .iter()
             .chain(ENUMS.iter())
@@ -718,7 +848,7 @@ pub fn mask_platform_macros(source: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = source.to_vec();
-    for (start, end) in exports.into_iter().chain(annotations) {
+    for (start, end) in exports.into_iter().chain(annotations).chain(macro_comments) {
         for byte in &mut out[start..end] {
             if *byte != b'\n' {
                 *byte = b' ';
@@ -774,6 +904,80 @@ pub fn mask_platform_macros(source: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Block comments inside `#define` logical lines; apostrophes in them derail the C grammar's
+/// preprocessor-argument parsing, so they are blanked at equal length.
+fn macro_definition_comment_spans(source: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut line_start = 0usize;
+    let mut in_macro = false;
+    let mut macro_start = 0usize;
+    let mut macro_end = 0usize;
+    while line_start <= source.len() {
+        let line_end = source[line_start..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(source.len(), |offset| line_start + offset + 1);
+        let line = &source[line_start..line_end];
+        let trimmed = line
+            .iter()
+            .skip_while(|byte| byte.is_ascii_whitespace())
+            .copied()
+            .collect::<Vec<_>>();
+        let is_define = trimmed.first() == Some(&b'#') && {
+            let rest = trimmed
+                .get(1..)
+                .unwrap_or_default()
+                .iter()
+                .skip_while(|byte| byte.is_ascii_whitespace())
+                .copied()
+                .collect::<Vec<_>>();
+            rest.starts_with(b"define")
+                && rest
+                    .get(6)
+                    .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+        };
+        if !in_macro && is_define {
+            in_macro = true;
+            macro_start = line_start;
+        }
+        if in_macro {
+            macro_end = line_end;
+        }
+        let continued = line
+            .iter()
+            .rev()
+            .find(|byte| !byte.is_ascii_whitespace() && **byte != b'\n')
+            == Some(&b'\\');
+        if in_macro && !continued {
+            let mut block = macro_start;
+            while block < macro_end {
+                let Some(open) = source[block..macro_end]
+                    .windows(2)
+                    .position(|window| window == b"/*")
+                    .map(|offset| block + offset)
+                else {
+                    break;
+                };
+                let Some(close) = source[open + 2..macro_end]
+                    .windows(2)
+                    .position(|window| window == b"*/")
+                    .map(|offset| open + 2 + offset + 2)
+                else {
+                    break;
+                };
+                spans.push((open, close));
+                block = close;
+            }
+            in_macro = false;
+        }
+        if line_end >= source.len() {
+            break;
+        }
+        line_start = line_end;
+    }
+    spans
 }
 
 /// Spans of symbol export macros (`FOO_EXPORT`, `FOO_API`, `FOO_DLL`, `FOO_PUBLIC`, ...): an

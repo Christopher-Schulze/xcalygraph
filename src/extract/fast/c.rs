@@ -528,6 +528,151 @@ pub(crate) fn operator_subscript_candidates(source: &[u8]) -> Vec<(usize, u32, S
     found
 }
 
+/// Plain call expressions whose top-level arguments include bare identifiers:
+/// `(call_byte, line, [(argument_position, identifier)])`.
+type CallIdentifierArguments = Vec<(u32, u32, String, Vec<(u8, String)>)>;
+
+pub(crate) fn call_identifier_arguments(source: &[u8]) -> CallIdentifierArguments {
+    let Ok(text) = std::str::from_utf8(source) else {
+        return Vec::new();
+    };
+    let tokens: Vec<Token> = Lexer::new_c(source).collect();
+    if tokens
+        .iter()
+        .any(|token| token.bad || token.kind == Tok::RawStr)
+    {
+        return Vec::new();
+    }
+    let prev_sig = |index: usize| {
+        let mut pos = index;
+        while pos > 0 {
+            pos -= 1;
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+        }
+        None
+    };
+    let next_sig = |index: usize| {
+        let mut pos = index + 1;
+        while pos < tokens.len() {
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    };
+    let mut found = Vec::new();
+    for index in 0..tokens.len() {
+        if tokens[index].kind != Tok::Word {
+            continue;
+        }
+        let callee = token_text(text, &tokens[index]);
+        if is_keywordish(callee)
+            || builtin_name(callee)
+            || callee
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            continue;
+        }
+        if let Some(before) = prev_sig(index) {
+            if tokens[before].kind == Tok::Punct
+                && matches!(token_text(text, &tokens[before]), "." | "->" | ":")
+            {
+                continue;
+            }
+            if tokens[before].kind == Tok::Punct && token_text(text, &tokens[before]) == "#" {
+                continue;
+            }
+            if tokens[before].kind == Tok::Word
+                && matches!(
+                    token_text(text, &tokens[before]),
+                    "define" | "include" | "ifdef" | "ifndef" | "undef"
+                )
+            {
+                continue;
+            }
+        }
+        let Some(open) = next_sig(index) else {
+            continue;
+        };
+        if tokens[open].kind != Tok::Punct || token_text(text, &tokens[open]) != "(" {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut close = None;
+        for (at, token) in tokens.iter().enumerate().skip(open) {
+            if token.kind != Tok::Punct {
+                continue;
+            }
+            match token_text(text, token) {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(at);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            continue;
+        };
+        let mut args = Vec::new();
+        let mut position = 0usize;
+        let mut segment_start = open + 1;
+        let mut local_depth = 0i32;
+        let mut at = open + 1;
+        while at <= close {
+            if at == close
+                || (tokens[at].kind == Tok::Punct
+                    && local_depth == 0
+                    && token_text(text, &tokens[at]) == ",")
+            {
+                let words: Vec<&Token> = tokens[segment_start..at]
+                    .iter()
+                    .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
+                    .collect();
+                if let [word] = words.as_slice()
+                    && word.kind == Tok::Word
+                    && !is_keywordish(token_text(text, word))
+                    && !builtin_name(token_text(text, word))
+                    && let Ok(pos) = u8::try_from(position)
+                {
+                    args.push((pos, token_text(text, word).to_owned()));
+                }
+                position += 1;
+                segment_start = at + 1;
+            } else if tokens[at].kind == Tok::Punct && token_text(text, &tokens[at]) == "(" {
+                local_depth += 1;
+            } else if tokens[at].kind == Tok::Punct && token_text(text, &tokens[at]) == ")" {
+                local_depth -= 1;
+            }
+            at += 1;
+        }
+        if !args.is_empty() {
+            found.push((
+                tokens[index].start,
+                tokens[index].line,
+                callee.to_owned(),
+                args,
+            ));
+        }
+    }
+    found
+}
+
+fn builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "sizeof" | "alignof" | "_Alignof" | "offsetof" | "_Generic" | "nullptr" | "NULL"
+    )
+}
+
 /// C++ constructor member-initializer segments before the body: `: member(args), ... {`.
 /// Returns `(byte, line, member)` for each `member(...)` / `member{...}` segment.
 pub(crate) fn member_initializer_candidates(source: &[u8]) -> Vec<(usize, u32, String)> {

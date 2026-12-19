@@ -245,6 +245,12 @@ pub const COMPUTED_SOURCE: &str = "silphscope:computed-source/";
 /// Qualifier prefix of a Bash word that names a function as an argument; the command follows
 /// (`try parse` has `parse` with `silphscope:argument-of:try`), the position is the arity.
 pub const BASH_ARGUMENT: &str = "silphscope:argument-of:";
+/// Marker qualifier on a macro-body call of one of the macro's parameters (`f(x)`).
+pub const MACRO_BODY_PARAMETER: &str = "silphscope:macro-body-parameter";
+/// Marker qualifier on an identifier argument passed to a call, keyed by call byte and position.
+pub const MACRO_CALL_ARGUMENT: &str = "silphscope:macro-call-argument";
+/// Prefix of qualifier payloads carrying bare identifier arguments of a call in a macro body.
+pub const MACRO_BODY_ARGUMENTS: &str = "silphscope:macro-body-arguments:";
 
 /// Binding type of a name bound by a destructuring pattern: its value exists, its type is unknown.
 pub const PATTERN_BINDING: &str = "pattern:";

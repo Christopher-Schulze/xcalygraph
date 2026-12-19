@@ -1182,6 +1182,141 @@ fn cpp_vexing_parse_locals_call_constructors() -> io::Result<()> {
 }
 
 #[test]
+fn c_macro_parameter_argument_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("c-macro-parameter")?;
+    root.write(
+        "param.h",
+        concat!(
+            "#define apply_macro(f, x) f(x)\n",
+            "#define apply_two(x, f) f(x)\n",
+            "#define pick_macro(f, x) (x)\n",
+            "int callback(int x) { return x; }\n",
+            "int use(int v) { return apply_macro(callback, v); }\n",
+            "int use2(int v) { return apply_two(v, callback); }\n",
+            "int pick_use(int v) { return pick_macro(callback, v); }\n",
+            "int value_use(int v) { return apply_macro(v, v); }\n",
+            "#define call_through(f, x) inner_macro(x, f)\n",
+            "#define inner_macro(x, f) f(x)\n",
+            "int nested_use(int v) { return call_through(callback, v); }\n",
+            "#define push_macro(L, argp, fmt, msg) \\\n",
+            "  { msg = push_impl(L, fmt, argp); }\n",
+            "int push_impl(int a, int b, int c) { return a; }\n",
+            "int multiline_use(int v) {\n",
+            "  int msg = 0;\n",
+            "  push_macro(v, v, v, msg);\n",
+            "  return msg;\n",
+            "}\n",
+            "#if !defined(LUA_NUMTIME)\n",
+            "#define get_time_macro(L, arg) checkint(L, arg)\n",
+            "#else\n",
+            "#define get_time_macro(L, arg) checknum(L, arg)\n",
+            "#endif\n",
+            "int checkint(int a, int b) { return a; }\n",
+            "int checknum(int a, int b) { return a; }\n",
+            "int cond_use(int L, int v) { return get_time_macro(L, v); }\n",
+        ),
+    )?;
+    root.write(
+        "vf.h",
+        concat!(
+            "#ifndef vf_h\n",
+            "#define vf_h\n",
+            "#define pushvfstring(L, argp, fmt, msg) \\\n",
+            "  { msg = luaO_pushvfstring(L, fmt, argp); \\\n",
+            "    if (msg == 0) luaD_throw(L, 1);  /* only after 'va_end' */ }\n",
+            "int luaO_pushvfstring(int L, int fmt, int argp);\n",
+            "int luaD_throw(int L, int status);\n",
+            "#endif\n",
+        ),
+    )?;
+    root.write(
+        "vf.c",
+        concat!(
+            "#include \"vf.h\"\n",
+            "void use_vf(int L, int argp, int fmt, int msg) {\n",
+            "  pushvfstring(L, argp, fmt, msg);\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("vf.use_vf -calls-> vf.luaO_pushvfstring @3")),
+        "brace macro body call must resolve from header:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("vf.use_vf -calls-> vf.luaD_throw @3")),
+        "second brace macro body call must resolve from header:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("param.use -calls-> param.callback @5")),
+        "macro parameter at position 0 must call callback:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("param.use2 -calls-> param.callback @6")),
+        "macro parameter at position 1 must call callback:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("param.nested_use -calls-> param.callback @11")),
+        "nested macro parameter must reach callback:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("param.multiline_use -calls-> param.push_impl @17")),
+        "multiline brace macro body call must resolve:\n{text}"
+    );
+    assert!(
+        text.lines().any(|row| {
+            row.contains("param.cond_use")
+                && row.contains("-calls")
+                && row.contains("param.checkint @27")
+        }),
+        "negated-undefined conditional macro body call must resolve:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("param.pick_use -calls-> param.callback")),
+        "parameter not invoked in macro body must not call callback:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("param.value_use -calls-> param.callback")),
+        "value argument must not become a callback call:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn c_unimported_macro_header_does_not_shadow_function() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("c-unimported-macro")?;
+    root.write("unused.h", "#define target_fn() 0\n")?;
+    root.write("api.h", "int target_fn(void);\n")?;
+    root.write(
+        "impl.c",
+        "#include \"api.h\"\nint target_fn(void) { return 1; }\n",
+    )?;
+    root.write(
+        "use.c",
+        "#include \"api.h\"\nvoid use_fn(void) { (void)target_fn(); }\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("use.use_fn -calls-> impl.target_fn @2")),
+        "function call must not be shadowed by an unincluded macro:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_indexed_field_member_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-indexed-field")?;
     root.write(

@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 189;
+pub const RESOLVE_VERSION: u32 = 190;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -135,9 +135,78 @@ struct Index<'a> {
     include_dirs: Vec<String>,
     includes: Vec<Vec<u32>>,
     /// Call-like identifiers in C-family macro bodies, keyed by global macro symbol.
-    macro_calls: HashMap<u32, Vec<(Name, Option<Name>)>>,
+    macro_calls: HashMap<u32, Vec<MacroBodyCall>>,
+    /// Bare identifier arguments passed at C-family call sites, keyed by file, call byte, position.
+    macro_arguments: HashMap<(u32, u32, u8), Name>,
     /// SQL tables and views per lowercase name (SQL identifiers ignore case).
     tables: HashMap<String, Ids>,
+}
+
+/// One bare identifier argument of a call in a macro body; `Parameter` refers to the
+/// enclosing macro's parameter position.
+#[derive(Clone, Debug)]
+enum MacroArgValue {
+    Identifier(Name),
+    Parameter(u8),
+}
+
+#[derive(Clone, Debug)]
+struct MacroBodyCall {
+    name: Name,
+    qualifier: Option<Name>,
+    parameter: Option<u8>,
+    arguments: Vec<(u8, MacroArgValue)>,
+}
+
+fn decode_macro_body_arguments(
+    qualifier: Option<Name>,
+) -> (Option<Name>, Vec<(u8, MacroArgValue)>) {
+    let Some(rest) = qualifier
+        .as_deref()
+        .and_then(|qualifier| qualifier.strip_prefix(facts::MACRO_BODY_ARGUMENTS))
+    else {
+        return (qualifier, Vec::new());
+    };
+    let mut arguments = Vec::new();
+    for entry in rest.split(',') {
+        let Some((position, value)) = entry.split_once(':') else {
+            continue;
+        };
+        let Ok(position) = position.parse::<u8>() else {
+            continue;
+        };
+        let value = if let Some(parameter) = value.strip_prefix('$') {
+            parameter.parse::<u8>().ok().map(MacroArgValue::Parameter)
+        } else if !value.is_empty() {
+            Some(MacroArgValue::Identifier(Name::from(value)))
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            arguments.push((position, value));
+        }
+    }
+    (None, arguments)
+}
+
+fn compose_body_arguments(
+    body_arguments: &[(u8, MacroArgValue)],
+    parent_arguments: &HashMap<u8, Name>,
+) -> HashMap<u8, Name> {
+    let mut composed = HashMap::default();
+    for (position, value) in body_arguments {
+        match value {
+            MacroArgValue::Identifier(name) => {
+                composed.insert(*position, *name);
+            }
+            MacroArgValue::Parameter(parameter) => {
+                if let Some(name) = parent_arguments.get(parameter) {
+                    composed.insert(*position, *name);
+                }
+            }
+        }
+    }
+    composed
 }
 
 /// Where an import or path leads.
@@ -596,7 +665,8 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        let mut macro_calls: HashMap<u32, Vec<(Name, Option<Name>)>> = HashMap::default();
+        let mut macro_calls: HashMap<u32, Vec<MacroBodyCall>> = HashMap::default();
+        let mut macro_arguments: HashMap<(u32, u32, u8), Name> = HashMap::default();
         for (file, facts) in input.facts.iter().enumerate() {
             let Some(facts) = facts else { continue };
             if !cfamily::is_cfamily(input.files[file].file_type) {
@@ -604,6 +674,13 @@ impl<'a> Index<'a> {
             }
             for reference in lock(&input.refs[file]).iter() {
                 if reference.kind != RefKind::Call {
+                    continue;
+                }
+                if reference.qualifier.as_deref() == Some(facts::MACRO_CALL_ARGUMENT) {
+                    macro_arguments.insert(
+                        (file as u32, reference.byte, reference.arity),
+                        reference.name,
+                    );
                     continue;
                 }
                 let Some(scope) = reference.scope else {
@@ -617,10 +694,20 @@ impl<'a> Index<'a> {
                     continue;
                 }
                 let key = base[file] + scope;
-                macro_calls
-                    .entry(key)
-                    .or_default()
-                    .push((reference.name, reference.qualifier));
+                let parameter = (reference.qualifier.as_deref()
+                    == Some(facts::MACRO_BODY_PARAMETER))
+                .then_some(reference.arity);
+                let (qualifier, arguments) = if parameter.is_some() {
+                    (None, Vec::new())
+                } else {
+                    decode_macro_body_arguments(reference.qualifier)
+                };
+                macro_calls.entry(key).or_default().push(MacroBodyCall {
+                    name: reference.name,
+                    qualifier,
+                    parameter,
+                    arguments,
+                });
             }
         }
         let mut index = Self {
@@ -684,6 +771,7 @@ impl<'a> Index<'a> {
             include_dirs: cfamily::include_dirs(input.files, input.surfaces),
             includes: Vec::new(),
             macro_calls,
+            macro_arguments,
             tables: HashMap::default(),
         };
         index.build_tables();
@@ -2350,14 +2438,26 @@ impl<'a> Index<'a> {
         targets: &[(u32, Confidence)],
     ) -> Vec<(u32, Confidence)> {
         let mut expanded = Vec::new();
-        let mut pending: Vec<u32> = targets
+        let mut top_arguments: HashMap<u8, Name> = HashMap::default();
+        if reference.arity != facts::NO_ARITY {
+            for position in 0..reference.arity {
+                if let Some(argument) = self.macro_arguments.get(&(file, reference.byte, position))
+                {
+                    top_arguments.insert(position, *argument);
+                }
+            }
+        }
+        let mut pending: Vec<(u32, HashMap<u8, Name>)> = targets
             .iter()
-            .filter_map(|&(target, _)| {
-                (self.symbols.get(target as usize)?.kind == SymKind::Macro).then_some(target)
+            .filter(|&&(target, _)| {
+                self.symbols
+                    .get(target as usize)
+                    .is_some_and(|symbol| symbol.kind == SymKind::Macro)
             })
+            .map(|&(target, _)| (target, top_arguments.clone()))
             .collect();
         let mut visited: Vec<u32> = Vec::new();
-        while let Some(macro_id) = pending.pop() {
+        while let Some((macro_id, arguments)) = pending.pop() {
             if visited.contains(&macro_id) {
                 continue;
             }
@@ -2365,7 +2465,15 @@ impl<'a> Index<'a> {
             let Some(calls) = self.macro_calls.get(&macro_id) else {
                 continue;
             };
-            for &(name, qualifier) in calls {
+            for call in calls {
+                let (name, qualifier) = if let Some(position) = call.parameter {
+                    let Some(argument) = arguments.get(&position).copied() else {
+                        continue;
+                    };
+                    (argument, None)
+                } else {
+                    (call.name, call.qualifier)
+                };
                 let body = Ref {
                     kind: RefKind::Call,
                     name,
@@ -2377,6 +2485,7 @@ impl<'a> Index<'a> {
                 };
                 if let Outcome::Targets(found, confidence) = self.resolve_ref(file, imports, &body)
                 {
+                    let nested = compose_body_arguments(&call.arguments, &arguments);
                     for (target, target_confidence) in found {
                         expanded.push((target, target_confidence.max(confidence)));
                         if self
@@ -2384,7 +2493,7 @@ impl<'a> Index<'a> {
                             .get(target as usize)
                             .is_some_and(|symbol| symbol.kind == SymKind::Macro)
                         {
-                            pending.push(target);
+                            pending.push((target, nested.clone()));
                         }
                     }
                 }
@@ -2431,6 +2540,11 @@ impl<'a> Index<'a> {
         for (reference_index, reference) in references.iter().enumerate() {
             let local_reference = u32::try_from(reference_index).ok();
             let source = reference.scope.map_or(file_node, |scope| base + scope);
+            if reference.kind == RefKind::Call
+                && reference.qualifier.as_deref() == Some(facts::MACRO_CALL_ARGUMENT)
+            {
+                continue;
+            }
             if cfamily::is_cfamily(file_type)
                 && reference.kind == RefKind::Call
                 && source < self.symbols.len() as u32
@@ -3796,6 +3910,33 @@ impl<'a> Index<'a> {
         outcome
     }
 
+    fn cfamily_include_visible(&self, file: u32, candidate: u32) -> bool {
+        if candidate == file {
+            return true;
+        }
+        let mut frontier: Vec<u32> = vec![file];
+        let mut seen: Vec<u32> = vec![file];
+        for _ in 0..16 {
+            let mut next = Vec::new();
+            for current in frontier {
+                for &target in self.includes.get(current as usize).into_iter().flatten() {
+                    if target == candidate {
+                        return true;
+                    }
+                    if !seen.contains(&target) {
+                        seen.push(target);
+                        next.push(target);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        false
+    }
+
     fn resolve_source_identity(
         &self,
         file: u32,
@@ -4018,6 +4159,12 @@ impl<'a> Index<'a> {
             reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Lisp);
         let kind_ok = |symbol: u32| {
             let candidate = &self.symbols[symbol as usize];
+            if candidate.kind == SymKind::Macro
+                && cfamily::is_cfamily(self.file_type(file))
+                && !self.cfamily_include_visible(file, candidate.file)
+            {
+                return false;
+            }
             if let Some(bounds) = self.source_identity_of_symbol(symbol).and_then(|identity| {
                 identity
                     .strip_prefix("html-local:")
