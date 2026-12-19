@@ -938,7 +938,7 @@ fn module_of(map: &ModuleMap, record: &FileRecord, facts: Option<&Facts>) -> Mod
                 .windows(2)
                 .find(|pair| matches!(pair[0], "Sources" | "Tests") && segments.len() > 2)
                 .map(|pair| pair[1])
-                .or_else(|| (segments.len() > 1).then(|| segments[0]))
+                .or_else(|| (segments.len() > 1).then(|| segments[segments.len() - 2]))
                 .unwrap_or(".");
             let key = format!("swift:{target}");
             ModuleInfo {

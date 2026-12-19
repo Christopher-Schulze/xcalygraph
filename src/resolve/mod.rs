@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 194;
+pub const RESOLVE_VERSION: u32 = 195;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -981,7 +981,7 @@ impl<'a> Index<'a> {
             file_type if cfamily::is_cfamily(file_type) => {
                 self.cfamily_imports(file, facts, &mut imports)
             }
-            Some(FileType::Swift) => self.swift_imports(facts, &mut imports),
+            Some(FileType::Swift) => self.swift_imports(file, facts, &mut imports),
             Some(FileType::Terraform) => self.terraform_imports(file, facts, &mut imports),
             Some(FileType::Ruby) => self.ruby_imports(file, facts, &mut imports),
             Some(FileType::Dart) => self.dart_imports(file, facts, &mut imports),
@@ -4307,6 +4307,20 @@ impl<'a> Index<'a> {
                 return pick_members(self, members, Confidence::Exact, reference.arity);
             }
         }
+        // Zig container functions call sibling declarations without a qualifier.
+        if !wants_type
+            && self.file_type(file) == Some(FileType::Zig)
+            && reference.kind == RefKind::Call
+        {
+            let members: Ids = self
+                .enclosing_members(file, reference.scope, name)
+                .into_iter()
+                .filter(|&member| self.symbols[member as usize].kind.is_callable())
+                .collect();
+            if !members.is_empty() {
+                return pick_members(self, members, Confidence::Exact, reference.arity);
+            }
+        }
         // 1. Lexical scope: definitions of the file visible from the reference.
         if let Some(facts) = self.facts(file) {
             let base = self.base[file as usize];
@@ -5080,6 +5094,15 @@ impl<'a> Index<'a> {
                 targets.dedup_by_key(|(member, _)| *member);
                 if !targets.is_empty() {
                     return Outcome::Targets(smallvec::SmallVec::from_vec(targets), confidence);
+                }
+                if self.file_type(file) == Some(FileType::Swift)
+                    && name == "init"
+                    && qualifier == "self"
+                {
+                    return Outcome::Targets(
+                        types.iter().map(|&owner| (owner, confidence)).collect(),
+                        confidence,
+                    );
                 }
                 if self.file_type(file) == Some(FileType::Cpp)
                     && matches!(name, "operator==" | "operator!=")

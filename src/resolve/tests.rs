@@ -1655,6 +1655,113 @@ fn groovy_spock_mock_receiver_calls_resolve() -> io::Result<()> {
 }
 
 #[test]
+fn swift_custom_path_module_import_reaches_module() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("swift-custom-module")?;
+    root.write(
+        "Package.swift",
+        concat!(
+            "// swift-tools-version:5.9\n",
+            "import PackageDescription\n",
+            "let package = Package(name: \"Demo\", targets: [\n",
+            "  .target(name: \"Utils\", path: \"Libraries/Utils\"),\n",
+            "  .target(name: \"Other\", path: \"Libraries/Other\"),\n",
+            "  .executableTarget(name: \"App\", dependencies: [\"Utils\"]),\n",
+            "])\n",
+        ),
+    )?;
+    root.write("Libraries/Utils/Utils.swift", "public func helper() {}\n")?;
+    root.write("Libraries/Other/Other.swift", "public func helper() {}\n")?;
+    root.write(
+        "Sources/App/main.swift",
+        "import Utils\nfunc use() {\n  helper()\n}\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines().any(|row| row.contains(
+            "file:Sources/App/main.swift -imports-> file:Libraries/Utils/Utils.swift @1"
+        )),
+        "module import must edge to the module file:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("App.use -calls-> Utils.helper @3")),
+        "imported module function must resolve, not the same-named Other.helper:\n{text}"
+    );
+    assert!(
+        !text.lines().any(|row| row.contains("Other.helper")),
+        "unimported module must not be chosen:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn swift_self_init_synthesized_constructor_resolves() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("swift-self-init")?;
+    root.write(
+        "Sources/App/Value.swift",
+        concat!(
+            "public struct S {\n",
+            "  var base: Int\n",
+            "  public static func make(value: Int) -> S { self.init(base: value) }\n",
+            "}\n",
+            "public struct T {\n",
+            "  public init(base: Int) {}\n",
+            "  public init(from other: Int) { self.init(base: other) }\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("App.S.make -calls-> App.S @3")),
+        "memberwise self.init must target the struct:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("App.T.init -calls-> App.T.init @7")),
+        "explicit self.init must target the initializer:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn zig_struct_sibling_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("zig-struct-sibling")?;
+    root.write(
+        "main.zig",
+        concat!(
+            "const Env = struct {\n",
+            "    fn readEnv(key: []const u8) ?[]const u8 { return key; }\n",
+            "    fn readEnvBool(key: []const u8) bool {\n",
+            "        const value = readEnv(key) orelse return false;\n",
+            "        return true;\n",
+            "    }\n",
+            "};\n",
+            "const Other = struct {\n",
+            "    fn readEnv() void {}\n",
+            "};\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines().any(|row| row.contains("Env.readEnvBool")
+            && row.contains("-calls->")
+            && row.contains("Env.readEnv")),
+        "sibling struct function call must resolve to Env.readEnv:\n{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("Env.readEnvBool") && row.contains("Other.readEnv")),
+        "sibling call must not fall back to another struct's method:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_indexed_field_member_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-indexed-field")?;
     root.write(
