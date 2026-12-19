@@ -92,26 +92,31 @@ target="${target%.}"
 build="${build%.}"
 target_artifacts="${target}${profile:+/${profile}}"
 build_artifacts="${build}${profile:+/${profile}}"
-target_size="$(directory_size "${target_artifacts}" target)"
-if [[ "${build_artifacts}" == "${target_artifacts}" ]]; then
-  build_size="${target_size}"
-else
-  build_size="$(directory_size "${build_artifacts}" 'build directory')"
-fi
-if [[ "${target_artifacts}" == / || "${build_artifacts}" == / || "${target_artifacts}" == "${build_artifacts}" \
-      || "${target_artifacts}" == "${build_artifacts}/"* || "${build_artifacts}" == "${target_artifacts}/"* ]]; then
-  if (( target_size >= build_size )); then
-    combined_size="${target_size}"
+measure_artifacts() {
+  local target_size build_size combined_size
+  target_size="$(directory_size "${target_artifacts}" target)"
+  if [[ "${build_artifacts}" == "${target_artifacts}" ]]; then
+    build_size="${target_size}"
   else
-    combined_size="${build_size}"
+    build_size="$(directory_size "${build_artifacts}" 'build directory')"
   fi
-else
-  combined_size=$((target_size + build_size))
-fi
-if [[ -n "${profile}" && ! -d "${target_artifacts}" && ! -d "${build_artifacts}" ]]; then
-  combined_size="$(directory_size "${REPO_ROOT}/target/${profile}" 'reference build profile')"
-fi
-(( combined_size <= estimate )) || estimate="${combined_size}"
+  if [[ "${target_artifacts}" == / || "${build_artifacts}" == / || "${target_artifacts}" == "${build_artifacts}" \
+        || "${target_artifacts}" == "${build_artifacts}/"* || "${build_artifacts}" == "${target_artifacts}/"* ]]; then
+    if (( target_size >= build_size )); then
+      combined_size="${target_size}"
+    else
+      combined_size="${build_size}"
+    fi
+  else
+    combined_size=$((target_size + build_size))
+  fi
+  if [[ -n "${profile}" && ! -d "${target_artifacts}" && ! -d "${build_artifacts}" ]]; then
+    combined_size="$(directory_size "${REPO_ROOT}/target/${profile}" 'reference build profile')"
+  fi
+  (( combined_size <= estimate )) || estimate="${combined_size}"
+}
+minimum="${estimate}"
+measure_artifacts
 check_filesystems
 if (( root_free < MIN_FREE_KIB || target_free < MIN_FREE_KIB + estimate || build_free < MIN_FREE_KIB + estimate )); then
   echo "check-build-space.sh: insufficient space for ${target}; cleaning this package's build artifacts (intermediates: ${build})" >&2
@@ -120,6 +125,11 @@ if (( root_free < MIN_FREE_KIB || target_free < MIN_FREE_KIB + estimate || build
     exit 1
   fi
   df -h / >&2
+  # Only an explicit cold-build estimate can replace the pre-clean high-water mark.
+  if (( minimum )); then
+    estimate="${minimum}"
+    measure_artifacts
+  fi
   check_filesystems
   if (( root_free < MIN_FREE_KIB || target_free < MIN_FREE_KIB + estimate || build_free < MIN_FREE_KIB + estimate )); then
     echo "check-build-space.sh: build aborted; free at least 2 GiB plus ${estimate} KiB estimated for ${target_artifacts} and ${build_artifacts}" >&2

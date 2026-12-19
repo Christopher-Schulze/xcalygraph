@@ -8,6 +8,7 @@ REPO_ROOT="${REPO_ROOT%.}"
 [[ ! -L "${REPO_ROOT}/.cache" ]] || { echo "test cache must not be a symlink" >&2; exit 1; }
 mkdir -p "${REPO_ROOT}/.cache"
 python3 -I - "${REPO_ROOT}" <<'PYTHON'
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,7 +37,8 @@ with tempfile.TemporaryDirectory(prefix="build-space.", dir=repo / ".cache") as 
     environment.update(HOME=str(home), TMPDIR=str(tmp), XDG_CONFIG_HOME=str(home / "config"), LC_ALL="C")
     restricted = dict(environment, PATH=str(tools))
     assert shutil.which("cargo", path=restricted["PATH"]) is None
-    for relative in ("scripts/benchmarks/compare-depth.sh", "scripts/utils/check-build-space.sh"):
+    for relative in ("scripts/benchmarks/compare-depth.sh", "scripts/utils/check-build-space.sh",
+                     "scripts/utils/verification-target.sh", "scripts/tests/measure-coverage.sh"):
         source = repo / relative
         destination = root / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -94,7 +96,9 @@ with tempfile.TemporaryDirectory(prefix="build-space.", dir=repo / ".cache") as 
         directory.mkdir()
         (directory / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
         (directory / "unrelated").write_text("keep\n")
-    split_environment = dict(real, CARGO_TARGET_DIR=str(split_target), CARGO_BUILD_BUILD_DIR=str(split_build))
+    shutil.copyfile(repo / "rust-toolchain.toml", root / "rust-toolchain.toml")
+    split_environment = dict(real, CARGO_TARGET_DIR=str(split_target), CARGO_BUILD_BUILD_DIR=str(split_build),
+                             CARGO_LLVM_COV_SETUP="no")
     split_check = subprocess.run([shell, str(check)], cwd=root, env=split_environment, capture_output=True, text=True)
     assert split_check.returncode == 0, split_check.stderr
     subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
@@ -108,6 +112,55 @@ with tempfile.TemporaryDirectory(prefix="build-space.", dir=repo / ".cache") as 
                    cwd=root, env=split_environment, capture_output=True, text=True, check=True)
     release_binary = split_target / "release/silphscope"
     assert release_binary.is_file()
+
+    coverage = root / "scripts/tests/measure-coverage.sh"
+    identity = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
+    namespace = Path(".silphscope-coverage") / identity
+    collision = work / "redirect" / namespace
+    collision.mkdir(parents=True)
+    (collision / "foreign").write_bytes(b"untouched")
+    rejected = subprocess.run([shell, str(coverage)], cwd=root, capture_output=True, text=True,
+                              env=dict(split_environment, CARGO_LLVM_COV_TARGET_DIR=str(work / "redirect")))
+    assert rejected.returncode != 0 and "ownership" in rejected.stderr, rejected.stderr
+    assert (collision / "foreign").read_bytes() == b"untouched"
+    assert not (split_target / namespace).exists()
+
+    target_coverage, build_coverage = split_target / namespace, split_build / namespace
+    protected = split_target / ".silphscope-verification" / identity
+    protected.mkdir(parents=True)
+    (protected / "sentinel").write_bytes(b"verification")
+    siblings = [release_binary, split_target / "debug/silphscope", protected / "sentinel", *intermediate_artifacts]
+    originals = [(path, path.read_bytes(), path.stat().st_mtime_ns) for path in siblings]
+    scoped = dict(real, CARGO_TARGET_DIR=str(target_coverage), CARGO_BUILD_BUILD_DIR=str(build_coverage))
+    # The former whole-tree guard rejects an inaccessible sibling even with ample headroom.
+    excluded = split_build / "unrelated-profile"
+    excluded.mkdir()
+    excluded.chmod(0)
+    try:
+        if not os.access(excluded, os.R_OK | os.X_OK):
+            broad = subprocess.run([shell, str(check)], cwd=root, env=split_environment, capture_output=True, text=True)
+            assert broad.returncode != 0 and "cannot measure build directory" in broad.stderr, broad.stderr
+        for kind, expected in (("target", target_coverage), ("build", build_coverage)):
+            selected = subprocess.check_output([shell, str(root / "scripts/utils/verification-target.sh"),
+                                                "--coverage-" + kind], cwd=root, env=split_environment, text=True)
+            assert Path(selected.rstrip("\n")) == expected.resolve()
+        subprocess.run([shell, str(check)], cwd=root, env=scoped, capture_output=True, check=True)
+        if shutil.which("cargo-llvm-cov") and shutil.disk_usage(work).free > 6 * 1024**3:
+            run = subprocess.run([shell, str(coverage)], cwd=root, env=split_environment,
+                                 capture_output=True, text=True)
+            assert run.returncode == 0 and "TOTAL" in run.stdout, run.stderr
+            assert list(target_coverage.glob("*.profdata")), list(target_coverage.iterdir())
+            assert list((build_coverage / "debug/deps").glob("silphscope-*"))
+        else:
+            print("coverage build unchecked: requires cargo-llvm-cov and 6 GiB free", file=sys.stderr)
+    finally:
+        excluded.chmod(0o700)
+    minimum = str(shutil.disk_usage(work).free // 1024 + 8 * 1024**2)
+    refused = subprocess.run([shell, str(check), minimum], cwd=root, env=scoped, capture_output=True, text=True)
+    assert refused.returncode != 0 and f"{minimum} KiB estimated" in refused.stderr, refused.stderr
+    assert str(target_coverage.resolve()) in refused.stderr and str(build_coverage.resolve()) in refused.stderr
+    for path, content, mtime in originals:
+        assert path.read_bytes() == content and path.stat().st_mtime_ns == mtime, path
     split_forced = subprocess.run([shell, str(check), "--profile", "debug",
                                    str(shutil.disk_usage(split_target).free // 1024 + 8 * 1024 * 1024)],
                                   cwd=root, env=split_environment, capture_output=True, text=True)

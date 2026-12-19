@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Select an owned Cargo target unique to this checkout for verification.
-# Usage: scripts/utils/verification-target.sh
+# Usage: scripts/utils/verification-target.sh [--coverage-target|--coverage-build]
 set -euo pipefail
-(( $# == 0 )) || { echo "usage: verification-target.sh" >&2; exit 2; }
+if (( $# )) && ! { (( $# == 1 )) && [[ "$1" == --coverage-target || "$1" == --coverage-build ]]; }; then
+  echo "usage: verification-target.sh [--coverage-target|--coverage-build]" >&2
+  exit 2
+fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && printf '%s.' "$PWD")"
 REPO_ROOT="${REPO_ROOT%.}"
 cd "${REPO_ROOT}"
@@ -17,8 +20,20 @@ import sys
 try:
     root = Path(sys.argv[1]).resolve()
     identity = hashlib.sha256(os.fsencode(root)).hexdigest()
-    base = Path(json.load(sys.stdin)["target_directory"]).resolve()
+    metadata = json.load(sys.stdin)
+    base = metadata["target_directory"]
     category = ".silphscope-verification"
+    if sys.argv[2]:
+        category = ".silphscope-coverage"
+        if "CARGO_LLVM_COV_TARGET_DIR" in os.environ:
+            base = os.environ["CARGO_LLVM_COV_TARGET_DIR"]
+            if sys.argv[2] == "--coverage-build":
+                base = os.environ.get("CARGO_LLVM_COV_BUILD_DIR", base)
+        elif sys.argv[2] == "--coverage-build":
+            base = metadata["build_directory"]
+        if not base:
+            raise ValueError("empty coverage directory")
+    base = Path(base).resolve()
     if base.name == identity and base.parent.name == category:
         namespace, target = base.parent, base
     else:
@@ -37,8 +52,8 @@ try:
         created = False
     if target.is_symlink() or not target.is_dir():
         raise ValueError("verification target ownership is unverified")
-    marker = target / ".silphscope-verification-owner"
-    expected = ("silphscope-verification-v1\n" + identity + "\n").encode()
+    marker = target / (category + "-owner")
+    expected = (category[1:] + "-v1\n" + identity + "\n").encode()
     if created:
         with (target / "CACHEDIR.TAG").open("xb") as stream:
             stream.write(b"Signature: 8a477f597d28d172789f06886806bc55\n")
@@ -55,4 +70,4 @@ try:
 except (OSError, ValueError, KeyError, TypeError) as error:
     print("verification-target.sh: " + str(error), file=sys.stderr)
     sys.exit(1)
-' "${REPO_ROOT}"
+' "${REPO_ROOT}" "${1-}"
