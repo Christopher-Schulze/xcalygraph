@@ -381,12 +381,8 @@ fn unreferenced(
         {
             continue;
         }
-        let parts = || {
-            index
-                .derived
-                .interface_parts(node)
-                .filter(|&part| filter.node(index, part))
-        };
+        // Filters select candidates. A use of any declaration rules out a dead group.
+        let parts = || index.derived.interface_parts(node);
         let incoming = || parts().flat_map(|part| index.derived.incoming(part));
         // Member uses count for their exporting type, with the same file/route boundary
         // as direct uses. A same-file caller outside the type does not use its export.
@@ -410,6 +406,7 @@ fn unreferenced(
             && export_semantics(index.file_of(node).file_type())
             // A framework route (`page /x`, `GET /api/x`) using it is its outside caller.
             && incoming().all(|edge| !outside_file(edge.node))
+            && !index.derived.is_ambiguous_name(index.string(symbol.name))
             && !(kind.is_type()
                 && parts().any(|part| {
                     index.derived.members(part).any(|member| {

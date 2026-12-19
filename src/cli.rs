@@ -139,7 +139,7 @@ impl CommandName {
             Self::Impact => "changed symbols, affected dependents by depth, tests and run commands",
             Self::Path => "shortest dependency path between two names",
             Self::Audit => {
-                "dead code, unused exports, cycles, stale doc references, env drift, hidden coupling, hotspots"
+                "dead code and unused export candidates, cycles, stale doc references, env drift, hidden coupling, hotspots"
             }
             Self::Index => "build or refresh the index explicitly",
             Self::Ls => "list indexes: root, size, last use, missing roots",

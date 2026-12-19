@@ -4775,16 +4775,19 @@ fn an_unreferenced_symbol_says_what_its_absence_proves() -> TestResult {
     };
     let (unused, _) = query("show", "unused")?;
     assert!(
-        unused.contains("! no static reference in the repository; complete analysis\n"),
+        unused.contains("! no indexed incoming edges, runtime use unknown\n"),
         "{unused}"
     );
     let (exported, _) = query("impact", "Exported")?;
     assert!(
-        exported.contains("! no static reference in the repository; complete analysis, exported\n"),
+        exported.contains("! no indexed incoming edges, runtime and external use unknown\n"),
         "{exported}"
     );
     let (used, _) = query("show", "Used")?;
-    assert!(!used.contains("no static reference"), "{used}");
+    assert!(
+        used.contains("Caller") && !used.contains("incoming edges"),
+        "{used}"
+    );
     // Incomplete analysis: absence is unproven, not asserted.
     dir.write("broken.go", "package app\n\nfunc ( {\n")?;
     let (unproven, _) = query("show", "unused")?;

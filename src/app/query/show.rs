@@ -55,7 +55,7 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
         SECTION_LINES
     };
     header(index, filter, &mut writer, node);
-    if let Node::Symbol(_) = index.node(node) {
+    let has_subtypes = if let Node::Symbol(_) = index.node(node) {
         members(index, filter, &mut writer, node, cap);
         for part in index.derived.interface_parts(node) {
             if part == node || !filter.node(index, part) {
@@ -105,8 +105,11 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
             &[EdgeKind::Inherits, EdgeKind::Implements],
         );
         relation(index, &mut writer, ("v", "sub"), &subtypes, cap, true, 0);
-    }
-    traverse(
+        !subtypes.is_empty()
+    } else {
+        false
+    };
+    let has_incoming = traverse(
         index,
         filter,
         &mut writer,
@@ -124,13 +127,16 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
         cap,
         Direction::Out,
     );
-    tests(index, filter, &mut writer, node, cap);
+    let tests = tests_of(index, filter, node);
+    write_tests(index, &mut writer, &tests, cap, 0);
     envs(index, filter, &mut writer, node, cap);
-    if index.derived.incoming(node).is_empty() {
-        let note = super::absence_note(index, filter, node);
-        writer.line(
-            &note,
-            &[("t", Value::Str("note")), ("name", Value::Str(&note))],
+    if !has_subtypes && !has_incoming && tests.is_empty() {
+        super::write_inbound_note(
+            index,
+            filter,
+            &mut writer,
+            index.derived.interface_parts(node),
+            false,
         );
     }
     let ambiguous = index.file_of(node).ambiguous;
@@ -487,7 +493,7 @@ fn traverse(
     depth: usize,
     cap: usize,
     direction: Direction,
-) {
+) -> bool {
     let (marker, rel, kinds): (&str, &str, &[EdgeKind]) = match direction {
         Direction::In => ("<", "in", &INCOMING),
         Direction::Out => (">", "out", &OUTGOING),
@@ -544,11 +550,7 @@ fn traverse(
         }
     }
     writer.skip(pending_total);
-}
-
-/// Tests reaching the node directly or through one caller (test map, two `calls` hops).
-fn tests(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, cap: usize) {
-    write_tests(index, writer, &tests_of(index, filter, node), cap, 0);
+    written > 0
 }
 
 pub(super) struct TestLink<'a> {

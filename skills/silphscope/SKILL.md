@@ -5,7 +5,7 @@ description: Code graph CLI, no setup. Before source reads run `silphscope find 
 
 # SilphScope
 
-Maps any directory (repository, server, documents) from its files, no LLM: the first query builds the index, later ones refresh it. Answers cite `path:line`. Unmarked facts are read from source, `?` facts are inferred. `no static reference` proves absence only with `complete analysis`, not for reflection or outside callers.
+Maps any directory (repository, server, documents) from its files, no LLM: the first query builds the index, later ones refresh it. Answers cite `path:line`. Unmarked facts are read from source, `?` facts are inferred. Missing edges and `audit` candidates never prove safe deletion. Remove filters and check runtime or external use.
 
 ## Pick the command
 

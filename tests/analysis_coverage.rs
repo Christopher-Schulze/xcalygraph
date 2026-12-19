@@ -178,3 +178,150 @@ fn coverage_note_lists_at_most_three_paths_most_severe_first_within_budget() -> 
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o644))?;
     Ok(())
 }
+
+#[test]
+fn hiding_a_reference_never_proves_absence() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "api.go",
+        "package app\nfunc Start() {}\nfunc OnlyTest() {}\n",
+    )?;
+    fixture.write("use.go", "package app\nfunc use() { Start() }\n")?;
+    fixture.write(
+        "api_test.go",
+        "package app\nimport \"testing\"\nfunc TestStart(t *testing.T) { OnlyTest() }\n",
+    )?;
+    fixture.write(
+        "lib.rs",
+        "pub struct Entry;\nimpl Entry { fn rank(&self) -> u8 { 1 } }\nfn inspect(value: &Option<Entry>) -> u8 { value.as_ref().map(|e| e.rank()).unwrap_or(0) }\n",
+    )?;
+    for format in [&[][..], &["--json"][..]] {
+        for (name, flags, caller) in [
+            ("Start", &["-p", "api.go"][..], "use.go"),
+            ("OnlyTest", &["--no-tests"][..], "api_test.go"),
+            ("rank", &["--exact"][..], "inspect"),
+        ] {
+            for verb in ["show", "impact"] {
+                let mut args = vec![verb, name];
+                args.extend_from_slice(format);
+                let full = fixture.query(&args)?;
+                assert!(full.contains(caller) && !full.contains("omitted"), "{full}");
+                args.extend_from_slice(flags);
+                let hidden = fixture.query(&args)?;
+                assert!(hidden.contains("incoming edges omitted"), "{hidden}");
+                assert!(
+                    !hidden.contains(caller) && !hidden.contains("no indexed"),
+                    "{hidden}"
+                );
+                args.extend(["-b", "8"]);
+                let tiny = fixture.query(&args)?;
+                assert!(tiny.len() <= 24 && tiny.contains("more"), "{tiny}");
+            }
+        }
+        let mut multi = vec!["impact", "Start", "OnlyTest", "-p", "api.go"];
+        multi.extend_from_slice(format);
+        let hidden = fixture.query(&multi)?;
+        assert!(hidden.contains("incoming edges omitted"), "{hidden}");
+    }
+    fixture.write("use.go", "package app\nfunc use() { OnlyTest() }\n")?;
+    let isolated = fixture.query(&["impact", "Start"])?;
+    assert!(isolated.contains("no indexed incoming edges"), "{isolated}");
+    fs::remove_file(fixture.root.join("use.go"))?;
+    let tests = fixture.query(&["impact", "OnlyTest"])?;
+    assert!(
+        tests.contains("TestStart") && !tests.contains("use.go"),
+        "{tests}"
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_checks_hidden_declarations_and_unresolved_export_names() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("tsconfig.json", r#"{"include":["**/*.ts"]}"#)?;
+    fixture.write("a.ts", "interface Shared { left: string }\nfunction consumeShared(value: Shared): number { return value.right; }\n")?;
+    fixture.write("b.ts", "interface Shared { right: number }\n")?;
+    fixture.write("left.ts", "export function pick() {return 1}\n")?;
+    fixture.write("right.ts", "export function pick() {return 2}\n")?;
+    fixture.write("caller.ts", "export function invoke() {return pick()}\n")?;
+    for format in [&[][..], &["--json"][..]] {
+        let mut args = vec!["audit"];
+        args.extend_from_slice(format);
+        let all = fixture.query(&args)?;
+        assert!(all.contains("invoke") && !all.contains("pick"), "{all}");
+        args.extend(["-p", "b.ts"]);
+        let part = fixture.query(&args)?;
+        assert!(!part.contains("Shared"), "{part}");
+        args[0] = "show";
+        args.push("Shared");
+        let card = fixture.query(&args)?;
+        assert!(
+            card.contains("incoming edges omitted") && !card.contains("a.ts"),
+            "{card}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_search_and_mixed_language_impact_report_incomplete_inputs() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "entry.cs",
+        "namespace App { public class Service { public void Run() {} } }\n",
+    )?;
+    fixture.write("client.vb", "Module Broken\nSub Bad(\nEnd Module\n")?;
+    fixture.write("lib.py", "def helper(): return 0\n")?;
+    fixture.write("other.go", "package app\nfunc Broken( {\n")?;
+    for args in [
+        vec!["show", "Run"],
+        vec!["impact", "helper", "Run", "--json"],
+    ] {
+        let answer = fixture.query(&args)?;
+        assert!(!answer.contains("other.go"), "{answer}");
+        assert!(
+            answer.contains("client.vb") && answer.contains("absence unproven"),
+            "{answer}"
+        );
+    }
+    for format in [&[][..], &["--json"][..]] {
+        let output = support::command(BINARY, &fixture.directory)
+            .args(["find", "MissingZeta"])
+            .args(format)
+            .arg("-C")
+            .arg(&fixture.root)
+            .arg("--index-dir")
+            .arg(&fixture.index)
+            .output()?;
+        assert_eq!(output.status.code(), Some(4));
+        let miss = String::from_utf8(output.stderr)?;
+        assert!(
+            miss.contains("client.vb") && miss.contains("parse errors"),
+            "{miss}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn yaml_alias_is_unsupported_syntax_and_recovers_on_expansion() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "jobs.yml",
+        "jobs:\n  test: &step\n    runs-on: ubuntu-latest\n  replay: *step\n",
+    )?;
+    for args in [vec!["map"], vec!["audit", "--json"]] {
+        let note = fixture.query(&args)?;
+        assert!(
+            note.contains("1 unsupported syntax") && !note.contains("no grammar"),
+            "{note}"
+        );
+    }
+    fixture.write(
+        "jobs.yml",
+        "jobs:\n  test:\n    runs-on: ubuntu-latest\n  replay:\n    runs-on: ubuntu-latest\n",
+    )?;
+    let expanded = fixture.query(&["map"])?;
+    assert!(!expanded.contains("coverage"), "{expanded}");
+    Ok(())
+}

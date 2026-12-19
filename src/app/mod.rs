@@ -145,7 +145,7 @@ fn with_coverage(message: String, note: Option<String>) -> String {
 
 fn no_match(terms: &str) -> String {
     format!(
-        "no match for '{terms}' in names, signatures, docs and body words; rg checks exact text"
+        "no match for '{terms}' in selected indexed names, signatures, docs and body words; rg checks exact text"
     )
 }
 
@@ -211,7 +211,7 @@ fn run_query(
             if hits.is_empty() {
                 return Err(AppError::NoMatch(with_coverage(
                     no_match(&terms),
-                    query::not_parsed_note(index, filter),
+                    query::lookup_coverage(index, filter),
                 )));
             }
             Ok(query::find::render_answer(
@@ -238,7 +238,7 @@ fn run_query(
                         Err(AppError::NoMatch(_)) => {
                             return Err(AppError::NoMatch(with_coverage(
                                 message,
-                                query::not_parsed_note(index, filter),
+                                query::lookup_coverage(index, filter),
                             )));
                         }
                         resolved => resolved?,

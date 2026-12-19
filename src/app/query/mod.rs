@@ -35,66 +35,116 @@ pub struct Filter {
     no_tests: bool,
 }
 
-/// Languages that can reference each other's symbols, for scoping a coverage note.
-fn same_language_family(a: FileType, b: FileType) -> bool {
+/// FileType discriminants are one-based. Share a slot across languages with common bindings.
+const FAMILY_SLOTS: usize = crate::domain::filetype::ALL.len() + 1;
+
+fn family_slot(file_type: FileType) -> usize {
     use FileType::*;
-    let family = |file_type| match file_type {
-        JavaScript | TypeScript | Vue | Svelte | Astro => 1,
-        C | Cpp | ObjC => 2,
-        Java | Kotlin | Scala | Groovy => 3,
-        _ => 0,
+    let family = match file_type {
+        JavaScript | Vue | Svelte | Astro => TypeScript,
+        Cpp | ObjC => C,
+        Kotlin | Scala | Groovy => Java,
+        VbNet => CSharp,
+        other => other,
     };
-    a == b || (family(a) != 0 && family(a) == family(b))
+    family as usize
 }
 
-/// One line on what "nothing refers to this" means for a node without incoming edges: proven up
-/// to dynamic use, or unproven because analysis or name resolution stayed incomplete.
-pub(super) fn absence_note(index: &Index, filter: &Filter, node: u32) -> String {
-    let file_type = index.file_of(node).file_type();
-    if let Some(note) = coverage_note(index, filter, Coverage::ParseErrors, file_type) {
-        return note;
+/// A negative occupies one indivisible line. With test evidence only coverage can add a note.
+pub(super) fn write_inbound_note(
+    index: &Index,
+    filter: &Filter,
+    writer: &mut Writer,
+    nodes: impl Iterator<Item = u32>,
+    has_tests: bool,
+) {
+    if !has_tests && writer.is_full() {
+        writer.skip(1);
+        return;
     }
-    let Node::Symbol(symbol) = index.node(node) else {
-        return "! no static reference in the repository; complete analysis".to_owned();
-    };
-    let name = index.string(symbol.name);
-    if index.derived.is_ambiguous_name(name) {
-        return format!(
-            "! no resolved reference; ambiguous references named {name} remain, absence unproven"
+    if let Some(note) = inbound_note(index, filter, nodes, has_tests) {
+        writer.line(
+            &note,
+            &[("t", Value::Str("note")), ("name", Value::Str(&note))],
         );
     }
-    if symbol.exported != 0 {
-        return "! no static reference in the repository; complete analysis, exported".to_owned();
+}
+
+/// Check every physical declaration. Parsing cannot prove the absence of dynamic dispatch.
+fn inbound_note(
+    index: &Index,
+    filter: &Filter,
+    nodes: impl Iterator<Item = u32>,
+    has_tests: bool,
+) -> Option<String> {
+    let mut families = [false; FAMILY_SLOTS];
+    let mut unknown_language = false;
+    let mut exported = false;
+    let mut ambiguous = None;
+    for node in nodes {
+        match index.file_of(node).file_type() {
+            Some(language) => families[family_slot(language)] = true,
+            None => unknown_language = true,
+        }
+        if has_tests {
+            continue;
+        }
+        if !index.derived.incoming(node).is_empty() {
+            return Some("! incoming edges omitted, absence unproven".to_owned());
+        }
+        if let Node::Symbol(symbol) = index.node(node) {
+            exported |= symbol.exported != 0;
+            let name = index.string(symbol.name);
+            if ambiguous.is_none() && index.derived.is_ambiguous_name(name) {
+                ambiguous = Some(name);
+            }
+        }
     }
-    "! no static reference in the repository; complete analysis".to_owned()
+    let scope = (!unknown_language).then_some(&families);
+    let coverage = coverage_note(index, filter, Coverage::ParseErrors, scope);
+    if has_tests || coverage.is_some() {
+        return coverage;
+    }
+    if let Some(name) = ambiguous {
+        return Some(format!(
+            "! unresolved references named {name}, absence unproven"
+        ));
+    }
+    let boundary = if exported {
+        "runtime and external"
+    } else {
+        "runtime"
+    };
+    Some(format!(
+        "! no indexed incoming edges, {boundary} use unknown"
+    ))
 }
 
 /// One bounded line naming the files, among those passing `filter` and at least `minimum` severe,
-/// that were not fully analyzed: most severe first, deterministic. With `language`, only files
-/// that could reference symbols of that language count. `None` when no such file exists, so
-/// healthy outputs do not grow.
+/// that were not fully analyzed, most severe first. Restrict a multi-target answer to the
+/// union of the relevant language families in a single pass.
 pub(super) fn coverage_note(
     index: &Index,
     filter: &Filter,
     minimum: Coverage,
-    language: Option<FileType>,
+    families: Option<&[bool; FAMILY_SLOTS]>,
 ) -> Option<String> {
     const SHOWN_PATHS: usize = 3;
     let mut total = 0usize;
-    let mut incomplete: Vec<(Coverage, &str)> = Vec::new();
+    let mut incomplete = Vec::new();
     for file in index.derived.files() {
         if !filter.file(index, file)
-            || language.is_some_and(|language| {
+            || families.is_some_and(|scope| {
                 !file
                     .file_type()
-                    .is_some_and(|file_type| same_language_family(file_type, language))
+                    .is_some_and(|kind| scope[family_slot(kind)])
             })
         {
             continue;
         }
         total += 1;
-        // Code in role `Other` is a minified bundle or above the read limit: no fact of it exists.
-        let coverage = if file.role() == crate::domain::role::Role::Other
+        // Minified and oversized code is kept by path only.
+        let coverage = if matches!(file.role(), Role::Other | Role::Large)
             && file.file_type().is_some_and(FileType::is_code)
         {
             Coverage::NotParsed
@@ -102,29 +152,36 @@ pub(super) fn coverage_note(
             file.coverage()
         };
         if coverage >= minimum.max(Coverage::ParseErrors) {
-            incomplete.push((coverage, index.string(file.path)));
+            let unsupported = coverage == Coverage::NoGrammar
+                && file.file_type().is_some_and(|kind| !kind.is_code());
+            incomplete.push((coverage, index.string(file.path), unsupported));
         }
     }
     if incomplete.is_empty() {
         return None;
     }
     incomplete.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-    let mut classes: Vec<(Coverage, usize)> = Vec::new();
-    for (coverage, _) in &incomplete {
-        match classes.last_mut() {
-            Some((class, count)) if class == coverage => *count += 1,
-            _ => classes.push((*coverage, 1)),
+    let mut classes: Vec<(&str, usize)> = Vec::new();
+    for &(coverage, _, unsupported) in &incomplete {
+        let label = if unsupported {
+            "unsupported syntax"
+        } else {
+            coverage.label()
+        };
+        match classes.iter_mut().find(|(class, _)| *class == label) {
+            Some((_, count)) => *count += 1,
+            None => classes.push((label, 1)),
         }
     }
     let classes = classes
         .iter()
-        .map(|(class, count)| format!("{count} {}", class.label()))
+        .map(|(class, count)| format!("{count} {class}"))
         .collect::<Vec<_>>()
         .join(", ");
     let paths = incomplete
         .iter()
         .take(SHOWN_PATHS)
-        .map(|(_, path)| *path)
+        .map(|(_, path, _)| *path)
         .collect::<Vec<_>>()
         .join(" ");
     let more = incomplete.len().saturating_sub(SHOWN_PATHS);
@@ -139,9 +196,9 @@ pub(super) fn coverage_note(
     ))
 }
 
-/// The files whose absence of a match proves nothing, for an empty answer.
-pub fn not_parsed_note(index: &Index, filter: &Filter) -> Option<String> {
-    coverage_note(index, filter, Coverage::NotParsed, None)
+/// An empty lookup may have missed facts even in a partially parsed file.
+pub fn lookup_coverage(index: &Index, filter: &Filter) -> Option<String> {
+    coverage_note(index, filter, Coverage::ParseErrors, None)
 }
 
 impl Filter {
