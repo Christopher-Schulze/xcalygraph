@@ -1547,6 +1547,57 @@ mod tests_python {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    #[test]
+    fn python_bare_tuples_respect_logical_lines() -> std::io::Result<()> {
+        use crate::domain::corpus::FileRecord;
+        use crate::domain::facts::Coverage;
+        use crate::domain::role::Role;
+
+        for source in [
+            "def move():\n    first,",
+            "def move():\n    return first,\n",
+            "def move():\n    result = first,\n",
+            "def move():\n    del box.left,\n",
+            "def move():\n    first, = items\n",
+            "for (box.row,\n     box.col) in items:\n    emit(box.row)\n",
+            "for box.row \\\n    , box.col in items:\n    emit(box.col)\n",
+        ] {
+            assert_eq!(check_py("move.py", source.as_bytes()), Ok(true), "{source}");
+        }
+
+        for statement in [
+            "for\n*rest, box.col in items: emit()",
+            "for box.row in\nyield source: emit()",
+            "for box.row # interrupted\n, box.col in items: emit()",
+            "for box.row\n, box.col in items: emit()",
+            "for box.row,\nbox.col in items: emit()",
+            "for box.row\nin items: emit()",
+            "for box.row in items\n: emit()",
+            "del box.left\n, box.right",
+            "return first\n, second",
+            "result = first\n, second",
+        ] {
+            let source = format!("def move():\n    {statement}\n");
+            let file = FileRecord {
+                path: "move.py".to_owned(),
+                size: source.len() as u64,
+                mtime_ns: 0,
+                identity: None,
+                hash: 0,
+                role: Role::Src,
+                file_type: Some(FileType::Python),
+            };
+            assert_eq!(
+                check_py(&file.path, source.as_bytes()),
+                Ok(false),
+                "{source}"
+            );
+            let facts = crate::extract::extract(&file, source.as_bytes());
+            assert_eq!(facts.coverage, Coverage::ParseErrors, "{source}");
+        }
+        Ok(())
+    }
+
     fn corpus_py_files() -> Vec<std::path::PathBuf> {
         let mut files = Vec::new();
         for root in [
@@ -1609,6 +1660,7 @@ mod tests_python {
     #[ignore = "mutation differential oracle"]
     fn differential_oracle_python_mutations() {
         let mut failures = Vec::new();
+        let (mut identical, mut bailed) = (0usize, 0usize);
         for (index, (path, source)) in PY_FIXTURES.iter().enumerate() {
             let bytes = source.as_bytes();
             let mut variants: Vec<Vec<u8>> = Vec::new();
@@ -1624,17 +1676,20 @@ mod tests_python {
                 variants.push(mutated);
             }
             for variant in &variants {
-                if let Err(diff) = check_py(path, variant) {
-                    failures.push(format!("fixture {index}: {diff}"));
-                    if failures.len() >= 20 {
-                        break;
-                    }
+                match check_py(path, variant) {
+                    Ok(true) => identical += 1,
+                    Ok(false) => bailed += 1,
+                    Err(diff) => failures.push(format!(
+                        "fixture {index}: {diff} in {:?}",
+                        String::from_utf8_lossy(variant)
+                    )),
                 }
             }
-            if failures.len() >= 20 {
-                break;
-            }
         }
+        eprintln!(
+            "python mutations: {identical} identical, {bailed} bailed, {} differing",
+            failures.len()
+        );
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 

@@ -738,10 +738,13 @@ impl<'a> Parser<'a> {
 
     fn parse_conditional(&mut self) -> Option<u32> {
         if self.peek_word("yield") {
+            if self.at_eol() {
+                return bail();
+            }
             let start_tok = self.bump()?;
             let (start, _) = self.tok_range(start_tok);
             self.tick()?;
-            if self.peek_word("from") {
+            if self.peek_word("from") && !self.at_eol() {
                 self.bump()?;
                 let operand = self.parse_conditional()?;
                 let end = self.exprs[operand as usize].end;
@@ -1288,25 +1291,27 @@ impl<'a> Parser<'a> {
         Some(lower)
     }
 
-    /// Expression or bare tuple (assignment right sides, returns, for targets).
+    /// A return value or an annotated assignment value.
     fn parse_tuple_expr(&mut self) -> Option<u32> {
         let first = self.parse_conditional()?;
+        self.tuple_tail(first, false)
+    }
+
+    /// A bare tuple ends at the logical newline. Its last comma belongs to its span.
+    fn tuple_tail(&mut self, first: u32, target: bool) -> Option<u32> {
         if !self
             .peek()
             .is_some_and(|index| self.is_punct_tok(index, b','))
         {
             return Some(first);
         }
-        // A trailing comma alone still makes a tuple.
         let start = self.exprs[first as usize].start;
-        let mut items: Vec<u32> = vec![first];
-        let mut count = 1u32;
-        let mut end = self.exprs[first as usize].end;
-        while self
-            .peek()
-            .is_some_and(|index| self.is_punct_tok(index, b','))
-        {
-            self.bump()?;
+        let mut items = vec![first];
+        let end = loop {
+            if self.at_eol() {
+                return bail();
+            }
+            let comma = self.bump()?;
             if self.at_eol()
                 || self.peek().is_some_and(|index| {
                     self.is_punct_tok(index, b')')
@@ -1314,17 +1319,26 @@ impl<'a> Parser<'a> {
                         || self.is_punct_tok(index, b'}')
                         || self.is_punct_tok(index, b':')
                         || self.is_punct_tok(index, b';')
-                        || self.is_punct_tok(index, b'=')
+                        || (target && self.is_punct_tok(index, b'='))
                 })
             {
-                break;
+                break self.toks[comma].end;
             }
-            let item = self.parse_conditional()?;
-            end = self.exprs[item as usize].end;
+            let item = if target {
+                self.parse_target_item()?
+            } else {
+                self.parse_conditional()?
+            };
             items.push(item);
-            count += 1;
-        }
+            if !self
+                .peek()
+                .is_some_and(|index| self.is_punct_tok(index, b','))
+            {
+                break self.exprs[item as usize].end;
+            }
+        };
         let elems_start = self.elems.len() as u32;
+        let count = items.len() as u32;
         self.elems.extend(items);
         Some(self.mk((EK::Tuple, start, end, NONE, elems_start, count, NONE)))
     }
@@ -1758,6 +1772,7 @@ impl<'a> Parser<'a> {
         if let Some(index) = self.peek()
             && self.is_punct_tok(index, b'*')
             && !self.peek2_is_punct(index, b'*')
+            && !self.at_eol()
         {
             let star = self.bump()?;
             let inner = self.parse_bitor()?;
@@ -1770,46 +1785,7 @@ impl<'a> Parser<'a> {
 
     fn parse_target_tuple(&mut self) -> Option<u32> {
         let first = self.parse_target_item()?;
-        self.continue_target_tuple(first)
-    }
-
-    /// Extend an already parsed first item into a bare tuple with target items.
-    fn continue_target_tuple(&mut self, first: u32) -> Option<u32> {
-        if !self
-            .peek()
-            .is_some_and(|index| self.is_punct_tok(index, b','))
-        {
-            return Some(first);
-        }
-        let start = self.exprs[first as usize].start;
-        let mut items: Vec<u32> = vec![first];
-        let mut count = 1u32;
-        let mut end = self.exprs[first as usize].end;
-        while self
-            .peek()
-            .is_some_and(|index| self.is_punct_tok(index, b','))
-        {
-            self.bump()?;
-            if self.at_eol()
-                || self.peek().is_some_and(|index| {
-                    self.is_punct_tok(index, b')')
-                        || self.is_punct_tok(index, b']')
-                        || self.is_punct_tok(index, b'}')
-                        || self.is_punct_tok(index, b':')
-                        || self.is_punct_tok(index, b';')
-                        || self.is_punct_tok(index, b'=')
-                })
-            {
-                break;
-            }
-            let item = self.parse_target_item()?;
-            end = self.exprs[item as usize].end;
-            items.push(item);
-            count += 1;
-        }
-        let elems_start = self.elems.len() as u32;
-        self.elems.extend(items);
-        Some(self.mk((EK::Tuple, start, end, NONE, elems_start, count, NONE)))
+        self.tuple_tail(first, true)
     }
 
     fn parse_display_item(&mut self, allow_star: bool) -> Option<u32> {
@@ -3631,7 +3607,7 @@ impl<'a> Parser<'a> {
             .is_some_and(|index| self.is_punct_tok(index, b','))
         {
             // Bare tuple target or expression statement.
-            let target = self.continue_target_tuple(first)?;
+            let target = self.tuple_tail(first, true)?;
             if self.at_single_equals() {
                 return self.parse_assignment_chain(ctx, target);
             }
@@ -3694,37 +3670,7 @@ impl<'a> Parser<'a> {
             rhs_final = segment;
             break;
         }
-        // Bare tuple on the right side.
-        let mut rhs = rhs_final;
-        if self
-            .peek()
-            .is_some_and(|index| self.is_punct_tok(index, b','))
-        {
-            let node = self.exprs[rhs as usize];
-            let mut items: Vec<u32> = vec![rhs];
-            let mut count = 1u32;
-            let mut end = node.end;
-            while self
-                .peek()
-                .is_some_and(|index| self.is_punct_tok(index, b','))
-            {
-                self.bump()?;
-                if self.at_eol()
-                    || self
-                        .peek()
-                        .is_some_and(|index| self.is_punct_tok(index, b';'))
-                {
-                    break;
-                }
-                let item = self.parse_conditional()?;
-                end = self.exprs[item as usize].end;
-                items.push(item);
-                count += 1;
-            }
-            let elems_start = self.elems.len() as u32;
-            self.elems.extend(items);
-            rhs = self.mk((EK::Tuple, node.start, end, NONE, elems_start, count, NONE));
-        }
+        let rhs = self.tuple_tail(rhs_final, false)?;
         for &target in &targets {
             if !self.valid_target(target) {
                 return bail();
@@ -5135,9 +5081,15 @@ impl<'a> Parser<'a> {
             end: t_end,
             lambda_param: false,
         });
+        if self.at_eol() {
+            return bail();
+        }
         self.expect_word("in")?;
         let condition = self.parse_conditional()?;
         self.walk(condition)?;
+        if self.at_eol() {
+            return bail();
+        }
         self.expect_punct(b':')?;
         let suite = self.parse_suite(level, Ctx::Suite)?;
         let mut end = suite.block_end;
