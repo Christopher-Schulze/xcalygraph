@@ -21,7 +21,10 @@
 (attribute name: (identifier) @name) @reference.type
 
 (parameter name: (identifier) @binding.name (as_clause type: (type) @binding.type)) @binding
-(dim_statement name: (identifier) @binding.name (as_clause type: (type) @binding.type)) @binding
+(dim_statement
+  name: (identifier) @binding.name
+  (as_clause type: (type) @binding.type)
+  (#not-eq? @binding.type "New")) @binding
 ; Without `As` clause (anchored: the initializer follows the name) the constructed type.
 (dim_statement
   name: (identifier) @binding.name

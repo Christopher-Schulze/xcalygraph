@@ -5,8 +5,9 @@
 use super::Pack;
 use super::csharp::{attributes, dotnet_flags, using_import};
 use super::java::header;
-use crate::domain::facts::{Facts, NO_ARITY, Ref, RefKind, SymKind};
+use crate::domain::facts::{Binding, Facts, NO_ARITY, Ref, RefKind, SymKind};
 use crate::domain::filetype::FileType;
+use crate::domain::name::Name;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 
 #[cfg(grammar_patched_vbnet)]
@@ -95,9 +96,52 @@ pub fn scan_lines(source: &[u8], facts: &mut Facts) {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if let Some((name, type_name)) = as_new_declaration(code) {
+                    let scope = facts
+                        .symbols
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, symbol)| symbol.line <= number && number <= symbol.end_line)
+                        .max_by_key(|(_, symbol)| symbol.line)
+                        .map(|(position, _)| position as u32);
+                    facts.bindings.push(Binding {
+                        scope,
+                        name: Name::from(name),
+                        type_name: type_name.into(),
+                        line: number,
+                        visibility: None,
+                        value_byte: crate::domain::facts::NO_BYTE,
+                        declared: true,
+                    });
+                }
+            }
         }
     }
+}
+
+/// `Dim x As New Type(...)` declares `x` with `Type`; the VB grammar does not parse the
+/// `As New` initializer as a typed `dim_statement`.
+fn as_new_declaration(code: &str) -> Option<(&str, &str)> {
+    let words: Vec<&str> = code.split_whitespace().collect();
+    if words.len() < 5
+        || !words[0].eq_ignore_ascii_case("dim")
+        || !words[2].eq_ignore_ascii_case("as")
+        || !words[3].eq_ignore_ascii_case("new")
+    {
+        return None;
+    }
+    let name = words[1].trim_end_matches('?');
+    let rest = code
+        .split_once(words[3])
+        .map(|(_, rest)| rest.trim_start())?;
+    let type_name = rest
+        .split(|ch: char| ch == '(' || ch.is_whitespace())
+        .next()?;
+    if name.is_empty() || type_name.is_empty() {
+        return None;
+    }
+    Some((name, type_name))
 }
 
 /// VB.NET keywords and `System` names visible everywhere.

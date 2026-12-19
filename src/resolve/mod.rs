@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 193;
+pub const RESOLVE_VERSION: u32 = 194;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -5120,12 +5120,18 @@ impl<'a> Index<'a> {
         // `Type.f()` on a type outside the root (`Character.isUpperCase`) is a static call, not
         // an extension call.
         let static_call = chain.len() == 1
+            && is_identifier(head)
             && head.starts_with(|ch: char| ch.is_uppercase())
             && self
                 .binding(file, reference.scope, head, reference.line, reference.byte)
                 .is_none();
+        let class_literal_receiver = (self.file_type(file) == Some(FileType::Kotlin)
+            && is_identifier(chain[0].trim_end_matches("::class"))
+            && chain[0].ends_with("::class"))
+        .then_some("KClass");
         if !static_call
-            && let Some(extension) = self.extension(file, imports, reference.scope, name, None)
+            && let Some(extension) =
+                self.extension(file, imports, reference.scope, name, class_literal_receiver)
         {
             return extension;
         }

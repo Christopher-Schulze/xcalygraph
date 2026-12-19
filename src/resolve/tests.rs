@@ -1448,6 +1448,90 @@ fn scala_imported_object_instance_member_calls_resolve() -> io::Result<()> {
 }
 
 #[test]
+fn kotlin_class_literal_extension_call_resolves() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("kotlin-class-literal")?;
+    root.write(
+        "Ext.kt",
+        concat!(
+            "package p\n",
+            "public fun KClass<*>.asClassName(): String = \"\"\n",
+            "public fun Class<*>.asClassName(): String = \"\"\n",
+        ),
+    )?;
+    root.write(
+        "Use.kt",
+        concat!(
+            "package p\n",
+            "class C\n",
+            "fun use() = C::class.asClassName()\n",
+            "fun nested() = AnnotationSpec.builder(C::class.asClassName()).build()\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("p.use -calls-> p.asClassName @3")),
+        "class literal receiver must call the KClass overload:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("p.nested -calls-> p.asClassName @4")),
+        "nested class literal call must resolve:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn vb_as_new_binding_member_call_resolves() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("vb-as-new")?;
+    root.write(
+        "Steam.vb",
+        concat!(
+            "Public Class SteamFolder\n",
+            "  Public Async Function InitializeAsync() As Task\n",
+            "  End Function\n",
+            "End Class\n",
+        ),
+    )?;
+    root.write(
+        "Other.vb",
+        concat!(
+            "Public Class OtherFolder\n",
+            "  Public Async Function InitializeAsync() As Task\n",
+            "  End Function\n",
+            "End Class\n",
+        ),
+    )?;
+    root.write(
+        "Factory.vb",
+        concat!(
+            "Public Class Factory\n",
+            "  Public Async Function Run() As Task\n",
+            "    Dim steamFolder As New SteamFolder()\n",
+            "    Dim otherFolder As New OtherFolder()\n",
+            "    Await steamFolder.InitializeAsync()\n",
+            "    Await otherFolder.InitializeAsync()\n",
+            "  End Function\n",
+            "End Class\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("Factory.Run -calls-> SteamFolder.InitializeAsync @5")),
+        "As New binding must type steamFolder:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("Factory.Run -calls-> OtherFolder.InitializeAsync @6")),
+        "As New binding must type otherFolder:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn kotlin_receiver_lambda_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("kotlin-receiver-lambda")?;
     root.write(
