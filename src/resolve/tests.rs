@@ -20,6 +20,13 @@ mod binding_scope;
 mod precision_tools;
 mod source_sites;
 
+pub(super) fn record_resolved(graph: &Graph, edges: &[Edge]) {
+    if let Some(path) = std::env::var_os("SILPHSCOPE_DUMP_RESOLVED") {
+        let result = precision_tools::write_edges(graph, edges, Path::new(&path));
+        assert!(result.is_ok(), "resolved edge dump failed: {result:?}");
+    }
+}
+
 fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>)>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();

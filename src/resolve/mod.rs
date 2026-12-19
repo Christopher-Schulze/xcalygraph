@@ -6508,6 +6508,8 @@ impl<'a> Index<'a> {
             });
         }
         edges.extend(contract_edges);
+        #[cfg(test)]
+        tests::record_resolved(&graph, &edges);
         graph.edges = dedupe_edges(edges);
         graph.stable_ids = crate::domain::graph::stable_ids(&graph.files, &graph.symbols);
         graph.module_edges = module_imports

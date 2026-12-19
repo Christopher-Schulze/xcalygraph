@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Measure edge precision and recall against compiler indexes (SCIP) for Go, Rust, Python and
 # TypeScript/JavaScript corpora; development evidence only, the product gains no dependency.
-# Usage: scripts/benchmarks/measure-edge-oracle.sh CORPUS...
+# Usage: scripts/benchmarks/measure-edge-oracle.sh [--sites] CORPUS...
+#   --sites: Python only, verified pinned sources. Also count individual AST calls
+#   before and after reduction and those visible in a 600-token JSON show response.
 #   CORPUS is silphscope, graphify (the pinned upstream clone) or a pinned public corpus under
 #   research/corpora/. The language comes from scripts/benchmarks/corpora.tsv (silphscope: rust,
 #   graphify: python). A TypeScript corpus without a root tsconfig.json is a monorepo: one
@@ -30,7 +32,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
 readonly TOOLS="${SCIP_TOOLS:-${HOME}/.local/share/scip-tools}"
-(( $# > 0 )) || { echo "usage: measure-edge-oracle.sh CORPUS..." >&2; exit 2; }
+(( $# > 0 )) || { echo "usage: measure-edge-oracle.sh [--sites] CORPUS..." >&2; exit 2; }
 PATH="${TOOLS}:${PATH}"
 for tool in cargo git python3 scip; do
   command -v "${tool}" >/dev/null || { echo "measure-edge-oracle.sh: ${tool} is required" >&2; exit 1; }
@@ -54,7 +56,12 @@ index_corpus() {
     rust) bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
       ( cd "${root}" && rustup run "$(sed -n 's/^channel = "\(.*\)"/\1/p' "${REPO_ROOT}/rust-toolchain.toml")" \
               rust-analyzer scip . --output "${output}" ) ;;
-    python) ( cd "${root}" && scip-python index . --output "${output}" ) ;;
+    python)
+      if [[ -n "${site_binary}" ]]; then
+        ( cd "${root}" && scip-python index . --project-version "${revision}" --output "${output}" )
+      else
+        ( cd "${root}" && scip-python index . --output "${output}" )
+      fi ;;
     typescript|javascript)
       # Keep the pinned configuration. Resolve its development dependencies without running
       # lifecycle scripts or changing package.json/lockfiles; never disable a tsconfig.
@@ -85,6 +92,24 @@ index_corpus() {
   esac
 }
 
+if [[ "${1:-}" == --sites ]]; then
+  shift
+  (( $# > 0 )) || { echo "measure-edge-oracle.sh: --sites needs Python corpora" >&2; exit 2; }
+  for corpus in "$@"; do
+    [[ "$(language_of "${corpus}")" == python ]] || {
+      echo "measure-edge-oracle.sh: no site reference for ${corpus}" >&2
+      exit 2
+    }
+  done
+  bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
+  ( cd "${REPO_ROOT}" && cargo build --locked --bin silphscope )
+  site_binary="${CARGO_TARGET_DIR}/debug/silphscope"
+  profile=(--profile dev)
+else
+  site_binary=""
+  profile=(--release)
+fi
+
 mkdir -p "${REPO_ROOT}/.cache/edge-oracle"
 WORK="$(mktemp -d "${REPO_ROOT}/.cache/edge-oracle/run.XXXXXXXX")"
 readonly WORK
@@ -106,8 +131,15 @@ for corpus in "$@"; do
   printf '%s\n' "${revision}" > "${WORK}/${corpus}.revision"
   # Dump before installing compiler dependencies, so dependency directories never enter our graph.
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
-  ( cd "${REPO_ROOT}" && SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${WORK}/${corpus}.edges.tsv" \
-      cargo test -q --release --locked --bin silphscope resolve::tests::precision_tools::dump_edges -- --ignored --exact >/dev/null )
+  (
+    cd "${REPO_ROOT}"
+    if [[ -n "${site_binary}" ]]; then
+      export SILPHSCOPE_DUMP_RESOLVED="${WORK}/${corpus}.resolved.tsv"
+      export SILPHSCOPE_DUMP_INVENTORY="${WORK}/${corpus}.files.tsv"
+    fi
+    SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${WORK}/${corpus}.edges.tsv" \
+      cargo test -q "${profile[@]}" --locked --bin silphscope resolve::tests::precision_tools::dump_edges -- --ignored --exact >/dev/null
+  )
   index_corpus "${language}" "${copy}" "${WORK}/${corpus}.scip" > "${WORK}/${corpus}.index.log" 2>&1 || {
     echo "measure-edge-oracle.sh: ${corpus}: indexer failed; see ${WORK}/${corpus}.index.log" >&2
     exit 1
@@ -116,14 +148,15 @@ for corpus in "$@"; do
     > "${WORK}/${corpus}.source.diff" || { echo "measure-edge-oracle.sh: ${corpus}: indexer changed pinned source" >&2; exit 1; }
   scip print --json "${WORK}/${corpus}.scip" > "${WORK}/${corpus}.scip.json"
   python3 -I - "${corpus}" "${language}" "${WORK}/${corpus}.scip.json" "${WORK}/${corpus}.edges.tsv" \
-    "${WORK}/${corpus}.verdicts.tsv" >> "${WORK}/summary.tsv" <<'PYTHON'
+    "${WORK}/${corpus}.verdicts.tsv" "${site_binary}" "${REPO_ROOT}" >> "${WORK}/summary.tsv" <<'PYTHON'
 import collections
 import json
 import os
 import re
 import sys
 
-corpus, language, scip_path, edges_path, verdicts_path = sys.argv[1:]
+corpus, language, scip_path, edges_path, verdicts_path = sys.argv[1:6]
+site_binary, repo_root = sys.argv[6:] or ("", "")
 index = json.load(open(scip_path))
 # Several compiler projects may share a package name, so one symbol string would name a definition
 # per app. A symbol belongs to the project of its document: no reference crosses projects unnoticed.
@@ -421,6 +454,273 @@ for group in ("recall-calls", "recall-types", "recall-variants"):
         judged = total - unknown
         share = f"{100 * found / judged:.1f}" if judged else "-"
         print(f"{corpus}\t{language}\t{group}\tall\t{total}\t{found}\t{judged - found}\t{unknown}\t{share}")
+
+# Python call sites. SCIP references alone also include imports, passing a function as
+# a value and annotations. Enumerate invocations from the AST independently of the dump.
+def python_sites(binary, repo):
+    import ast
+    import csv
+    import hashlib
+    from pathlib import Path
+    import subprocess
+    import tempfile
+
+    work = Path(edges_path).parent
+    root = work / corpus
+    def artifact(suffix):
+        return work / f"{corpus}.{suffix}"
+
+    rows = (repo / ".cache/edge-baseline/roots.tsv").read_text().splitlines()
+    [identity] = [row.split("\t") for row in rows if row.split("\t")[0] == corpus]
+    _, revision, digest, snapshot = identity
+    subprocess.run(["bash", repo / "scripts/utils/prepare-corpus.sh", "--verify", snapshot],
+                   stdout=subprocess.DEVNULL, check=True)
+    metadata = json.loads((Path(snapshot).parent / "snapshot.json").read_text())
+    if revision != artifact("revision").read_text().strip() or digest != metadata["source_sha256"]:
+        raise SystemExit(f"{corpus}: stale revision or snapshot")
+    files = {item["path"]: item for item in metadata["source"]["files"]}
+    actual = set()
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise SystemExit(f"{corpus}: linked archive entry")
+        if path.is_file():
+            name = path.relative_to(root).as_posix()
+            item = files.get(name)
+            if (not item or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]
+                    or bool(path.stat().st_mode & 0o111) != item["executable"]):
+                raise SystemExit(f"{corpus}: source mismatch at {name}")
+            actual.add(name)
+    if actual != files.keys():
+        raise SystemExit(f"{corpus}: incomplete archive")
+
+    # Bind a callee token to its physical compiler declaration. A class call may
+    # refer to the class or its constructor. Never treat a free name as proof.
+    refs = collections.defaultdict(set)
+    for document in index["documents"]:
+        path = document["relative_path"]
+        for occurrence in document.get("occurrences") or []:
+            if occurrence.get("symbol_roles", 0) & DEFINITION:
+                continue
+            span = points(occurrence.get("range"), occurrence.get("TypedRange"))
+            if span:
+                refs[(path, *span)].add(occurrence["symbol"])
+
+    def targets(path, call, lines):
+        func = call.func
+        if not isinstance(func, (ast.Name, ast.Attribute)):
+            return (), "expression"
+        name = func.id if isinstance(func, ast.Name) else func.attr
+        # AST columns count UTF-8 bytes. For an unspecified SCIP encoding a
+        # non-ASCII prefix cannot certify the column.
+        line = func.end_lineno - 1
+        end = func.end_col_offset
+        prefix = lines[line][:end]
+        if not prefix.isascii() or not prefix.endswith(name.encode()):
+            return (), "encoding"
+        symbols = refs[path, (line, end - len(name)), (line, end)]
+        if len(symbols) != 1:
+            return (), "unresolved" if path in indexed else "unindexed"
+        symbol, = symbols
+        if symbol not in definitions:
+            return (), "outside_index" if not symbol.startswith("local ") else "local"
+        if not symbol.endswith((").", "#")) or ACCESSOR.search(symbol):
+            return (), "indirect"
+        choices = set()
+        alternatives = {symbol} if name == "__init__" else {symbol, owner(symbol)}
+        for candidate in alternatives:
+            if len(definitions[candidate]) != 1:
+                return (), "ambiguous"
+            dest, number = next(iter(definitions[candidate]))
+            label = descriptor_name(candidate)
+            if targets_of(dest, label, number) != {candidate}:
+                return (), "ambiguous"
+            choices.add((dest, number, label))
+        # A re-export can point at a different item from the same wildcard
+        # import in scip-python. An alias needs its own independent proof.
+        if name not in {label for _, _, label in choices}:
+            return tuple(sorted(choices)), "unverified_binding"
+        return tuple(sorted(choices)), "known"
+
+    # Defaults, decorators and class bodies do not belong to the called function.
+    # Lambdas and comprehensions do not prove a named caller.
+    def caller(path, call, parents):
+        child = call
+        while child in parents:
+            node = parents[child]
+            if isinstance(node, ast.Module):
+                break
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if child in node.body:
+                    return node.lineno, node.name, "symbol"
+                return None
+            if isinstance(node, (ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp,
+                                 ast.GeneratorExp, ast.DictComp)):
+                return None
+            child = node
+        if isinstance(child, ast.Assign) and len(child.targets) == 1 and isinstance(child.targets[0], ast.Name):
+            return child.lineno, child.targets[0].id, "symbol"
+        if isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
+            return child.lineno, child.target.id, "symbol"
+        return 1, path, "file"
+
+    sites = []
+    source_lines = collections.defaultdict(list)
+    for path in sorted(files):
+        if not path.endswith(".py"):
+            continue
+        data = (root / path).read_bytes()
+        tree = ast.parse(data, filename=path)
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        lines = data.split(b"\n")
+        test = ("tests" in Path(path).parts or Path(path).name.startswith("test_")
+                or path.endswith("_test.py"))
+        kind = "tests" if test else "calls"
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call):
+                continue
+            line = call.func.end_lineno
+            source = caller(path, call, parents)
+            choices, reason = targets(path, call, lines)
+            if reason == "known" and source is None:
+                reason = "unknown_owner"
+            site = (path, line, call.func.end_col_offset, kind, source, choices, reason)
+            source_lines[path, line].append(site)
+            sites.append(site)
+    if not sites or not any(site[-1] == "known" for site in sites):
+        raise SystemExit(f"{corpus}: no independently resolved Python calls")
+
+    # Forbid second credit, even for an equivalent constructor target. Two
+    # identical calls on a line have no distinguishing column in the edge dump.
+    candidates = collections.defaultdict(list)
+    for i, (path, line, _, kind, source, choices, reason) in enumerate(sites):
+        if reason == "known":
+            for dest in choices:
+                candidates[path, line, kind, source, dest].append(i)
+
+    groups = set()
+    def match(stage, stream, report):
+        matches = {}
+        totals = collections.Counter()
+        for row in stream:
+            kind, conf, path, line, dst, number, name, decl, label, node = row
+            if kind not in ("calls", "tests") or not path.endswith(".py"):
+                continue
+            confidence = {"1": "exact", "2": "inferred"}[conf]
+            source = (int(decl), label, node)
+            target = (dst, int(number), name)
+            if stage == "retained":
+                groups.add((path, kind, source, target))
+            ids = candidates.get((path, int(line), kind, source, target), ())
+            nearby = source_lines[path, int(line)]
+            if len(ids) == 1 and ids[0] not in matches:
+                matches[ids[0]] = (confidence, target)
+                verdict = "matched"
+            elif ids:
+                verdict = "same_line" if len(ids) > 1 else "repeat"
+            elif any(target in site[5] and (site[-1] == "unknown_owner" or not label) for site in nearby):
+                verdict = "target_only"
+            elif nearby and all(site[-1] == "known" for site in nearby):
+                # Possible runtime implementations do not prove the declared target.
+                symbols = targets_of(dst, name, int(number))
+                parents = {parent for symbol in symbols for parent in implements.get(symbol, ())}
+                declared = {symbol for site in nearby if site[4] == source for file, pos, member in site[5]
+                            for symbol in targets_of(file, member, pos)}
+                verdict = "dispatch" if conf == "2" and parents & declared else "conflict"
+            else:
+                verdict = "unknown"
+            report.writerow([stage, verdict, confidence, *row])
+            totals[kind, confidence, verdict] += 1
+        for kind, conf in sorted({key[:2] for key in totals}):
+            counts = {v: totals[kind, conf, v] for v in
+                      ("matched", "conflict", "dispatch", "repeat", "same_line", "target_only", "unknown")}
+            print(corpus, stage, kind, conf, counts, file=sys.stderr)
+        return matches
+
+    with artifact("site-claims.tsv").open("x", newline="") as output:
+        report = csv.writer(output, delimiter="\t", lineterminator="\n")
+        report.writerow(["stage", "verdict", "confidence", "kind", "code", "file", "line",
+                         "target_file", "target_line", "target", "owner_line", "owner", "node"])
+        with artifact("resolved.tsv").open() as raw, Path(edges_path).open() as kept:
+            resolved = match("resolved", csv.reader(raw, delimiter="\t"), report)
+            retained = match("retained", csv.reader(kept, delimiter="\t"), report)
+    if not retained.keys() <= resolved.keys():
+        raise SystemExit(f"{corpus}: inconsistent resolution and retained dump")
+
+    # Ask once per declaration. Only a card with the right physical header
+    # and direct site, caller, relation and confidence can supply a witness.
+    visible = set()
+    grouped = collections.defaultdict(list)
+    for i, (_, target) in retained.items():
+        grouped[target].append(i)
+    with tempfile.TemporaryDirectory(dir=work) as temporary:
+        env = dict(os.environ, HOME=temporary, TMPDIR=temporary, SILPHSCOPE_INDEX_DIR=temporary)
+        subprocess.run([binary, "index", "-C", root], env=env, check=True, stdout=subprocess.DEVNULL)
+        for (dst, number, name), ids in sorted(grouped.items()):
+            result = subprocess.run([binary, "show", f"{dst}:{number}", "-C", root, "--read-only",
+                                     "--json", "-b", "600"], env=env, stdout=subprocess.PIPE)
+            if result.returncode in (3, 4):
+                continue
+            result.check_returncode()
+            records = [json.loads(line) for line in result.stdout.splitlines()]
+            if not records or records[0].get("t") != "sym":
+                continue
+            header = records[0]
+            if (header["path"], header["line"], header["name"].split(".")[-1]) != (dst, number, name):
+                continue
+            for i in ids:
+                path, line, _, kind, source, _, _ = sites[i]
+                rel = "test" if kind == "tests" else "in"
+                for record in records[1:]:
+                    if record.get("rel") != rel or record.get("kind") != kind or record.get("n") != 1:
+                        continue
+                    label = record["name"] if source[2] == "file" else record["name"].split(".")[-1]
+                    if (record["path"], record["line"], label, record["conf"]) == (
+                            path, line, source[1], retained[i][0]):
+                        visible.add(i)
+                        break
+
+    summary = collections.Counter()
+    roles = {}
+    for row in artifact("files.tsv").read_text().splitlines():
+        file, _, role = row.split("\t")
+        roles[file] = role
+    with artifact("sites.tsv").open("x", newline="") as output:
+        writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+        writer.writerow(["path", "file_sha256", "role", "line", "end_byte", "kind", "owner_line", "owner", "node",
+                         "targets", "reference", "resolved", "retained", "outcome"])
+        for i, (path, line, column, kind, source, choices, reason) in enumerate(sites):
+            raw, target = resolved.get(i, ("", None))
+            kept = retained.get(i, ("", None))[0]
+            if reason != "known":
+                outcome = reason
+            elif any(len(candidates[path, line, kind, source, dest]) > 1 for dest in choices):
+                outcome = "same_line"
+            elif i in visible:
+                outcome = "shown"
+            elif kept:
+                outcome = "hidden"
+            elif raw:
+                outcome = "collapsed" if (path, kind, source, target) in groups else "lost"
+            else:
+                outcome = "absent"
+            writer.writerow([path, files[path]["sha256"], roles.get(path, "unscanned"), line, column,
+                             kind, *(source or ("", "", "")), json.dumps(choices), reason, raw, kept, outcome])
+            summary[kind, outcome] += 1
+    provenance = {"revision": revision, "source_sha256": digest, "corpus": corpus,
+                  "compiler": index["metadata"]["tool_info"], "python": sys.version.split()[0],
+                  "scip_sha256": hashlib.sha256(Path(scip_path).read_bytes()).hexdigest(),
+                  "scorer_sha256": hashlib.sha256((repo / "scripts/benchmarks/measure-edge-oracle.sh").read_bytes()).hexdigest(),
+                  "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
+                  "documents": len(indexed), "queries": len(grouped), "budget": 600}
+    with artifact("sites.json").open("x") as output:
+        json.dump(provenance, output, sort_keys=True)
+    for kind in sorted({s[3] for s in sites}):
+        print(corpus, kind, {o: n for (k, o), n in sorted(summary.items()) if k == kind}, file=sys.stderr)
+
+
+if site_binary:
+    from pathlib import Path
+    python_sites(site_binary, Path(repo_root))
 PYTHON
 done
 column -t -s $'\t' "${WORK}/summary.tsv"

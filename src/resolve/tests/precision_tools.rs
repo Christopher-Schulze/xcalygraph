@@ -723,6 +723,11 @@ fn dump_edges() -> Result<(), Box<dyn std::error::Error>> {
         }
         inventory.flush()?;
     }
+    write_edges(&graph, &graph.edges, &PathBuf::from(file))?;
+    Ok(())
+}
+
+pub(super) fn write_edges(graph: &Graph, edges: &[Edge], path: &Path) -> io::Result<()> {
     let symbols = graph.symbols.len() as u32;
     let location = |node: u32| -> (&str, u32, &str) {
         if node < symbols {
@@ -737,8 +742,9 @@ fn dump_edges() -> Result<(), Box<dyn std::error::Error>> {
             (path, 1, path)
         }
     };
-    let mut out = String::new();
-    for edge in &graph.edges {
+    let output = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut out = io::BufWriter::new(output);
+    for edge in edges {
         let (source_path, source_line, source_name) = location(edge.source);
         let source_kind = if edge.source < symbols {
             "symbol"
@@ -754,10 +760,8 @@ fn dump_edges() -> Result<(), Box<dyn std::error::Error>> {
             edge.line
         )?;
     }
-    let mut output = OpenOptions::new().write(true).create_new(true).open(file)?;
-    output.write_all(out.as_bytes())?;
-    output.sync_all()?;
-    Ok(())
+    out.flush()?;
+    out.get_ref().sync_all()
 }
 
 #[test]
@@ -817,6 +821,11 @@ fn edge_dump_keeps_the_actual_same_line_caller() -> Result<(), Box<dyn std::erro
         root.path().join("src/lib.rs"),
         include_bytes!("../../../tests/fixtures/oracle/caller-identities/src/lib.rs"),
     )?;
+    root.write(
+        "src/repeat.py",
+        "def step():\n    return 1\n\ndef total():\n    first = step()\n    return first + step()\n",
+    )?;
+    let raw = root.path().join("resolved.tsv");
     let path = root.path().join("edges.tsv");
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
@@ -826,10 +835,22 @@ fn edge_dump_keeps_the_actual_same_line_caller() -> Result<(), Box<dyn std::erro
             "resolve::tests::precision_tools::dump_edges",
         ])
         .env("SILPHSCOPE_DUMP_ROOT", root.path())
+        .env("SILPHSCOPE_DUMP_RESOLVED", &raw)
         .env("SILPHSCOPE_DUMP_FILE", &path);
     let output = command.output()?;
     assert!(output.status.success(), "{output:?}");
     let text = fs::read_to_string(&path)?;
+    let occurrences = fs::read_to_string(&raw)?;
+    for line in [5, 6] {
+        let expected =
+            format!("calls\t1\tsrc/repeat.py\t{line}\tsrc/repeat.py\t1\tstep\t4\ttotal\tsymbol");
+        assert_eq!(
+            occurrences.lines().filter(|row| *row == expected).count(),
+            1
+        );
+        assert_eq!(text.lines().any(|row| row == expected), line == 5);
+    }
+    command.env_remove("SILPHSCOPE_DUMP_RESOLVED");
     assert!(
         !command.output()?.status.success(),
         "retained evidence was overwritten"
