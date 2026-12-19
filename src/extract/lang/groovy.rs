@@ -3,7 +3,9 @@
 
 use super::Pack;
 use super::java::{header, jvm_flags, jvm_import};
+use crate::domain::facts::{Binding, Facts};
 use crate::domain::filetype::FileType;
+use crate::domain::name::Name;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 
 #[cfg(grammar_patched_groovy)]
@@ -66,6 +68,80 @@ fn builtin(name: &str) -> bool {
             | "print"
             | "Override"
     )
+}
+
+/// Groovy `def`/`var` locals: the grammar omits the `type` field of untyped declarations,
+/// so query bindings miss them. Record the constructed type of `new Type(...)` and, in
+/// Spock specifications, the mocked type of `Mock(Type)`/`Spy(Type)`/`Stub(Type)`.
+pub fn bindings(source: &[u8], facts: &mut Facts) {
+    let spock = facts
+        .imports
+        .iter()
+        .any(|import| import.spec.starts_with("spock.lang"));
+    let text = String::from_utf8_lossy(source);
+    let mut found = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let number = index as u32 + 1;
+        let code = strip_line_comment(line).trim();
+        let mut words = code.split_whitespace();
+        if !matches!(words.next(), Some("def" | "var")) {
+            continue;
+        }
+        let Some(rest) = code
+            .split_once(char::is_whitespace)
+            .map(|(_, rest)| rest.trim_start())
+        else {
+            continue;
+        };
+        let Some((name, value)) = rest.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        let type_name = if let Some(rest) = value.strip_prefix("new ") {
+            rest.split(|ch: char| ch == '(' || ch.is_whitespace())
+                .next()
+                .filter(|name| is_type_name(name))
+        } else if spock
+            && let Some((callee, argument)) = value.split_once('(')
+            && matches!(callee.trim(), "Mock" | "Spy" | "Stub")
+        {
+            let argument = argument.split(')').next().unwrap_or_default().trim();
+            is_type_name(argument).then_some(argument)
+        } else {
+            None
+        };
+        let Some(type_name) = type_name else {
+            continue;
+        };
+        if !is_type_name(name) {
+            continue;
+        }
+        let scope = facts
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| symbol.line <= number && number <= symbol.end_line)
+            .max_by_key(|(_, symbol)| symbol.line)
+            .map(|(position, _)| position as u32);
+        found.push(Binding {
+            scope,
+            name: Name::from(name),
+            type_name: type_name.into(),
+            line: number,
+            visibility: None,
+            value_byte: crate::domain::facts::NO_BYTE,
+            declared: true,
+        });
+    }
+    facts.bindings.extend(found);
+}
+
+fn is_type_name(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '$'))
 }
 
 /// Groovy ends statements at line breaks, the grammar expects `;`: appends one to every line

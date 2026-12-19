@@ -5,3 +5,4 @@ ref 5 Inherit Specification qualifier=- scope=GreeterSpec args=0
 ref 8 Call Greeter qualifier=- scope=GreeterSpec args=1
 ref 8 Call PlainFormatter qualifier=- scope=GreeterSpec args=0
 ref 11 Call greet qualifier=greeter scope=GreeterSpec args=1
+bind 8 "greeter": Greeter declared scope=GreeterSpec

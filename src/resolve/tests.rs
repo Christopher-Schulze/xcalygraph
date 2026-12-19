@@ -1580,6 +1580,81 @@ fn kotlin_receiver_lambda_calls_resolve() -> io::Result<()> {
 }
 
 #[test]
+fn groovy_def_binding_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("groovy-def-binding")?;
+    root.write(
+        "A.groovy",
+        concat!(
+            "package p\n",
+            "class Builder {\n",
+            "  Builder add(String x) { return this }\n",
+            "  void build() { }\n",
+            "}\n",
+            "class A {\n",
+            "  void run() {\n",
+            "    def b = new Builder()\n",
+            "    b.add(\"x\")\n",
+            "    b.add(\"y\").build()\n",
+            "  }\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("p.A.run -calls-> p.Builder.add @9")),
+        "def new binding must type the receiver:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("p.A.run -calls?-> p.Builder.build @10")),
+        "builder result call must resolve build:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn groovy_spock_mock_receiver_calls_resolve() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("groovy-spock-mock")?;
+    root.write(
+        "src/test/groovy/OrderedInteractionsSpec.groovy",
+        concat!(
+            "package p\n",
+            "import spock.lang.*\n",
+            "class OrderedInteractionsSpec extends Specification {\n",
+            "  def \"collaborators must be invoked in order\"() {\n",
+            "    def coll1 = Mock(Collaborator)\n",
+            "    when:\n",
+            "    coll1.collaborate()\n",
+            "  }\n",
+            "}\n",
+            "class Other {\n",
+            "  void collaborate() { }\n",
+            "}\n",
+            "interface Collaborator {\n",
+            "  def collaborate()\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines().any(|row| {
+            row.contains("-tests->")
+                && row.contains("p.Collaborator.collaborate")
+                && row.ends_with("@7")
+        }),
+        "Spock Mock argument type must select the interface method:\n{text}"
+    );
+    assert!(
+        !text.lines().any(|row| row.contains("p.Other.collaborate")),
+        "unrelated same-named method must not be called:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_indexed_field_member_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-indexed-field")?;
     root.write(
