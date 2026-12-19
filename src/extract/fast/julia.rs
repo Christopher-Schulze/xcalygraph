@@ -3543,6 +3543,75 @@ mod differential_oracle {
         Ok(())
     }
 
+    #[test]
+    fn julia_dispatch_and_cleanup_match_the_engine() -> std::io::Result<()> {
+        let mut errors = Vec::new();
+        for source in [
+            r#"module Pipeline
+using .Storage: load, save
+import Base: show, iterate
+function process(source)
+    resource = load(source)
+    try
+        save(resource)
+    catch err
+        report(err)
+    finally
+        close(resource)
+    end
+end
+end
+"#,
+            r#"function dispatch(rows)
+    let pending = collect(rows)
+        while !isempty(pending)
+            for item in pop!(pending)
+                if valid(item)
+                    send(item)
+                elseif retryable(item)
+                    retry(item)
+                else
+                    reject(item)
+                end
+            end
+        end
+    end
+end
+"#,
+            r#"function build(x)
+    expr = :(process($x))
+    record = (key = load(x), value = compute(x))
+    return (expr, record, render(record; verbose = true))
+end
+"#,
+            r#"baremodule Wire
+abstract type Packet end
+mutable struct Frame <: Packet
+    id::Int
+end
+primitive type Code 8 end
+const INITIAL = 0xff
+end
+"#,
+            r#"function run(job)
+    try
+        @time execute(job)
+    finally
+        unlock(job)
+    end
+end
+"#,
+        ] {
+            match check("pipeline.jl", source.as_bytes()) {
+                Ok(true) => {}
+                Ok(false) => errors.push(format!("unexpected fallback for {source}")),
+                Err(diff) => errors.push(format!("{source}{diff}")),
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+        Ok(())
+    }
+
     fn corpus_check(path: &std::path::Path) -> Result<bool, String> {
         let display = path.to_string_lossy().replace('\\', "/");
         let source = std::fs::read(path).map_err(|err| err.to_string())?;

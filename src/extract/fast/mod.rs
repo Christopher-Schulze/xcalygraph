@@ -920,6 +920,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn commonjs_only_identifies_stable_callables() -> std::io::Result<()> {
+        use crate::domain::facts::SourceIdentityKind;
+
+        for (source, expected) in [
+            ("function run() {} module.exports = run;", Some("local:run")),
+            ("module.exports = require('./run');", Some("module:./run")),
+            ("module.exports = function run() {};", Some("expression:1")),
+            ("function run() {} run = other; module.exports = run;", None),
+            ("module.exports = require(path);", None),
+            (
+                "const require = load; module.exports = require('./run');",
+                None,
+            ),
+            (
+                "module.exports = require('a'); module.exports = require('b');",
+                None,
+            ),
+            ("if (enabled) module.exports = require('a');", None),
+            (
+                "module.exports = function run() {}; module.exports++;",
+                None,
+            ),
+        ] {
+            let bytes = source.as_bytes();
+            assert_eq!(check_ts("index.cjs", bytes), Ok(true), "{source}");
+            let facts = engine_parsed_ts("index.cjs", bytes).facts;
+            if expected == Some("expression:1") {
+                assert_eq!(facts.symbols[1].name, "run");
+                assert_eq!(facts.symbols[1].parent, None);
+            }
+            assert_eq!(
+                facts.source_identity(SourceIdentityKind::CommonJsExport, 0),
+                expected,
+                "{source}"
+            );
+        }
+        for (statement, stable) in [
+            ("run();", true),
+            ("function other({ value }) { return value; }", true),
+            ("run = alternative;", false),
+            ("function inner(run) { run(); }", false),
+            ("try { run(); } catch (run) { report(run); }", false),
+            ("function inner({ run }) { run(); }", false),
+        ] {
+            let source = format!("let run = require('./run');\n{statement}\n");
+            let bytes = source.as_bytes();
+            assert_eq!(check_ts("app.js", bytes), Ok(true), "{statement}");
+            let facts = engine_parsed_ts("app.js", bytes).facts;
+            assert_eq!(facts.imports.len(), 1);
+            assert_eq!(
+                facts.source_identity(SourceIdentityKind::CommonJsRequire, 0),
+                stable.then_some("unshadowed"),
+                "{statement}"
+            );
+        }
+        Ok(())
+    }
+
     fn corpus_ts_files() -> Vec<std::path::PathBuf> {
         let mut files = Vec::new();
         for repo in ["axios", "express", "hono", "ky"] {
@@ -1598,6 +1657,169 @@ mod tests_python {
         Ok(())
     }
 
+    #[test]
+    fn python_import_and_resource_evidence_agrees_across_parsers() -> std::io::Result<()> {
+        use crate::domain::facts::SourceIdentityKind;
+
+        let resources = r#"from contextlib import contextmanager, asynccontextmanager
+from typing import Iterator, AsyncIterator
+import providers
+
+@contextmanager
+def session() -> Iterator[Resource]:
+    item = open_session()
+    try:
+        yield item
+    finally:
+        item.close()
+
+@asynccontextmanager
+async def remote() -> AsyncIterator[providers.Resource]:
+    async with providers.acquire() as client:
+        yield client
+
+@contextmanager
+def invalid() -> Iterator[Resource]:
+    return Resource()
+
+def sync():
+    with session() as item:
+        item.send()
+
+async def submit():
+    async with remote() as client:
+        await client.send()
+"#;
+        let imports = r#"from portable import encode as slow
+try:
+    from native import encode
+except ImportError:
+    encode = slow
+
+def dispatch(payload):
+    return encode(payload)
+
+def replaced(payload):
+    encode = wrap()
+    return encode(payload)
+"#;
+        let scopes = r#"import typing
+if typing.TYPE_CHECKING:
+    from models import Row
+try:
+    from backend import lookup
+except ImportError:
+    lookup = None
+
+def dispatch(value):
+    try:
+        from backend import publish
+    except ImportError:
+        publish = None
+    if publish:
+        publish(value)
+    return lookup(value)
+
+def local(flag):
+    if flag:
+        from left import read
+        return read()
+    from right import read
+    return read()
+"#;
+        for (path, source) in [
+            ("resources.py", resources),
+            ("imports.py", imports),
+            ("scopes.py", scopes),
+        ] {
+            assert_eq!(check_py(path, source.as_bytes()), Ok(true), "{path}");
+        }
+        let facts = engine_parsed_py("resources.py", resources.as_bytes()).facts;
+        let identities: Vec<_> = facts
+            .symbols
+            .iter()
+            .enumerate()
+            .filter_map(|(index, symbol)| {
+                let identity = facts
+                    .source_identity(SourceIdentityKind::PythonContextManager, index as u32)?;
+                Some((symbol.name.as_str(), identity))
+            })
+            .collect();
+        assert_eq!(
+            identities,
+            [
+                ("session", "sync:Resource"),
+                ("remote", "async:providers.Resource")
+            ]
+        );
+        let facts = engine_parsed_py("imports.py", imports.as_bytes()).facts;
+        let fallbacks: Vec<_> = facts
+            .refs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, reference)| {
+                let pair = facts.source_identity(
+                    SourceIdentityKind::PythonCallableImportFallback,
+                    index as u32,
+                )?;
+                Some((reference.name.as_str(), reference.line, pair))
+            })
+            .collect();
+        assert_eq!(fallbacks, [("encode", 8, "1:0")]);
+        Ok(())
+    }
+
+    #[test]
+    fn python_patterns_and_containers_match_the_engine() -> std::io::Result<()> {
+        let mut errors = Vec::new();
+        for source in [
+            r#"def update(values, rows):
+    return {**values, "records": [item.name for item in rows if item.active],
+            "limits": {first(), last(), *others()}, **options()}
+"#,
+            r#"def project(rows, start, stop, stride):
+    seen = {key(row): value(row) for row in rows if good(row)}
+    return rows[start():stop():stride()], rows[..., 1::2], seen
+"#,
+            r#"def select(event):
+    match event:
+        case {"id": key, "items": [first, *rest], **more} if valid(key):
+            return deliver(first, rest, more)
+        case Failure(reason=code) | Retry(reason=code):
+            return retry(code)
+        case _:
+            return discard()
+"#,
+            r#"def stream(rows):
+    for (name, *values) in rows:
+        try:
+            yield from expand(name, *values)
+        except (ValueError, KeyError) as error:
+            raise DecodeError(name) from error
+        finally:
+            release(values)
+"#,
+            r#"from api import run
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from package import Model
+def handler(rows):
+    def reset():
+        global run
+        run = fallback
+    return [run(row) for run, row in rows]
+"#,
+        ] {
+            match check_py("pipeline.py", source.as_bytes()) {
+                Ok(true) => {}
+                Ok(false) => errors.push(format!("unexpected fallback for {source}")),
+                Err(diff) => errors.push(format!("{source}{diff}")),
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+        Ok(())
+    }
+
     fn corpus_py_files() -> Vec<std::path::PathBuf> {
         let mut files = Vec::new();
         for root in [
@@ -1934,6 +2156,24 @@ mod tests_rust {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn rust_product_sources_match_the_engine() -> std::io::Result<()> {
+        // Real enum paths, lifetime bounds, nested matches and macro arguments.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for path in [
+            "src/domain/facts.rs",
+            "src/domain/name.rs",
+            "src/app/query/find.rs",
+            "src/infra/store/codec.rs",
+            "src/infra/walk.rs",
+            "src/resolve/rust_values.rs",
+        ] {
+            let source = std::fs::read(root.join(path))?;
+            assert_eq!(check_rs(path, &source), Ok(true), "{path}");
+        }
+        Ok(())
     }
 
     fn corpus_rs_files() -> Vec<std::path::PathBuf> {

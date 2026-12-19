@@ -3825,6 +3825,96 @@ fn rust_receivers_follow_values_aliases_and_own_library_paths() -> io::Result<()
 }
 
 #[test]
+fn rust_closures_distinguish_same_named_key_value_and_error_methods() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-closure-owners")?;
+    root.write(
+        "lib.rs",
+        r#"use std::collections::HashMap;
+
+#[derive(Eq, Hash, PartialEq)]
+pub struct Key(u32);
+pub struct Entry(u32);
+pub struct Failure(u32);
+
+impl Key { fn rank(&self) -> u32 { self.0 } }
+impl Entry { fn rank(&self) -> u32 { self.0 } }
+impl Failure { fn rank(&self) -> u32 { self.0 } }
+
+pub fn by_key(map: &HashMap<Key, Entry>) -> Option<u32> {
+    map.keys().next().map(|key| key.rank())
+}
+pub fn by_value(map: &HashMap<Key, Entry>) -> Option<u32> {
+    map.values().next().map(|item| item.rank())
+}
+pub fn by_get(map: &HashMap<Key, Entry>, key: &Key) -> Option<u32> {
+    map.get(key).map(|item| item.rank())
+}
+pub fn keep(map: &mut HashMap<Key, Entry>) {
+    map.retain(|key, item| key.rank() < item.rank())
+}
+pub fn stable(items: &mut [Entry]) {
+    items.sort_by_key(|item| item.rank())
+}
+pub fn compare(items: &mut [Entry]) {
+    items.sort_by(|a, b| a.rank().cmp(&b.rank()))
+}
+pub fn by_result(value: Result<Entry, Failure>) -> Result<Entry, u32> {
+    value.map_err(|error| error.rank())
+}
+pub fn by_ok(value: Result<Entry, Failure>) -> Result<u32, Failure> {
+    value.map(|item| item.rank())
+}
+pub fn by_filter(items: &[Entry]) -> u32 {
+    items.iter().filter(|item| item.rank() > 0).fold(0, |sum, item| sum + item.rank())
+}
+pub fn by_max(items: &[Entry]) -> Option<&Entry> {
+    items.iter().max_by(|a, b| a.rank().cmp(&b.rank()))
+}
+pub fn by_last(items: &[Entry]) -> Option<u32> {
+    items.last().map(|item| item.rank())
+}
+pub fn by_error(value: Result<Entry, Failure>) -> Option<u32> {
+    value.err().map(|error| error.rank())
+}
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut calls = Vec::new();
+    for edge in &graph.edges {
+        if edge.kind != EdgeKind::Calls {
+            continue;
+        }
+        let target = &graph.symbols[edge.target as usize];
+        if target.name != "rank" {
+            continue;
+        }
+        let source = &graph.symbols[edge.source as usize];
+        assert_eq!(edge.confidence, Confidence::Inferred);
+        calls.push((source.name.as_str(), target.qualified.as_str()));
+    }
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        [
+            ("by_error", "crate::Failure::rank"),
+            ("by_filter", "crate::Entry::rank"),
+            ("by_get", "crate::Entry::rank"),
+            ("by_key", "crate::Key::rank"),
+            ("by_last", "crate::Entry::rank"),
+            ("by_max", "crate::Entry::rank"),
+            ("by_ok", "crate::Entry::rank"),
+            ("by_result", "crate::Failure::rank"),
+            ("by_value", "crate::Entry::rank"),
+            ("compare", "crate::Entry::rank"),
+            ("keep", "crate::Entry::rank"),
+            ("keep", "crate::Key::rank"),
+            ("stable", "crate::Entry::rank"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn rust_macro_closures_tuple_fields_and_method_bounds_type_receivers() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("rust-macro-receivers")?;
     fs::write(
