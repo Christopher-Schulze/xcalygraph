@@ -3752,15 +3752,30 @@ impl<'a> Index<'a> {
                 candidate.kind.is_type() && candidate.name == reference.name
             })
         {
-            let types = targets
-                .iter()
-                .copied()
-                .filter(|&(symbol, _)| {
-                    let candidate = &self.symbols[symbol as usize];
-                    candidate.kind.is_type() && candidate.name == reference.name
-                })
-                .collect();
-            return Outcome::Targets(types, *confidence);
+            let mut types = Targets::new();
+            for &(symbol, conf) in targets {
+                let candidate = &self.symbols[symbol as usize];
+                if candidate.name != reference.name {
+                    continue;
+                }
+                match candidate.kind {
+                    SymKind::Class | SymKind::Struct => types.push((symbol, conf)),
+                    SymKind::Alias => {
+                        for target in self.cpp_alias_targets(symbol) {
+                            let target_symbol = &self.symbols[target as usize];
+                            if matches!(target_symbol.kind, SymKind::Class | SymKind::Struct) {
+                                types.push((target, conf));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            types.sort_unstable();
+            types.dedup_by_key(|(symbol, _)| *symbol);
+            if !types.is_empty() {
+                return Outcome::Targets(types, *confidence);
+            }
         }
         outcome
     }

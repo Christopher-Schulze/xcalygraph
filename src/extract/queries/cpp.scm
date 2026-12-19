@@ -113,6 +113,19 @@
   declarator: (init_declarator
     declarator: (identifier)
     value: (argument_list))) @reference.call
+(declaration
+  type: (type_identifier) @name
+  declarator: (init_declarator
+    declarator: (identifier)
+    value: (identifier))) @reference.call
+(declaration
+  type: (qualified_identifier scope: (_) @qualifier name: (type_identifier) @name)
+  declarator: (identifier)) @reference.call
+(declaration
+  type: (qualified_identifier scope: (_) @qualifier name: (type_identifier) @name)
+  declarator: (init_declarator
+    declarator: (identifier)
+    value: [(argument_list) (identifier)])) @reference.call
 (call_expression function: (identifier) @name) @reference.call
 (call_expression function: (qualified_identifier scope: (_) @qualifier name: (identifier) @name)) @reference.call
 (call_expression function: (field_expression argument: (_) @qualifier field: (field_identifier) @name)) @reference.call

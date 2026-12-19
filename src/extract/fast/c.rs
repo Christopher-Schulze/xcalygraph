@@ -1929,10 +1929,19 @@ impl<'a> Skim<'a> {
                 && !parenthesized
                 && !array
                 && !is_function
-                && !is_init
                 && (self.punct(probe, b';')
                     || self.punct(probe, b',')
-                    || (probe >= limit && limit < self.tokens.len()))
+                    || (probe >= limit && limit < self.tokens.len())
+                    || (is_init
+                        && self.sig(probe + 1) + 1 < self.tokens.len()
+                        && self.tokens[self.sig(probe + 1)].kind == Tok::Word
+                        && matches!(
+                            self.text_at(self.sig(probe + 1)),
+                            value if !is_keywordish(value)
+                        )
+                        && (self.punct(self.sig(probe + 2), b';')
+                            || self.punct(self.sig(probe + 2), b',')
+                            || self.punct(self.sig(probe + 2), b')'))))
             {
                 self.refs.push(RawRef {
                     kind: RefKind::Call,

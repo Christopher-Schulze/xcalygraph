@@ -1084,11 +1084,65 @@ fn c_macro_body_calls_resolve_at_the_expansion_site() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_qualified_type_declarations_call_constructors() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-qualified-ctor")?;
+    root.write(
+        "types.hpp",
+        concat!(
+            "namespace log {\n",
+            "class Reader {\n",
+            " public:\n",
+            "  explicit Reader(int x) {}\n",
+            "};\n",
+            "}\n",
+            "class VersionSet {\n",
+            " public:\n",
+            "  struct Storage {};\n",
+            "};\n",
+            "struct Local {\n",
+            "  Local();\n",
+            "};\n",
+            "struct Holder {\n",
+            "  void make();\n",
+            "};\n",
+        ),
+    )?;
+    root.write(
+        "main.cc",
+        concat!(
+            "#include \"types.hpp\"\n",
+            "void Holder::make() {\n",
+            "  log::Reader reader(1);\n",
+            "  VersionSet::Storage storage;\n",
+            "  Local copy = Local();\n",
+            "  (void)reader; (void)storage; (void)copy;\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    for (line, target) in [(3, "types::log::Reader"), (4, "types::VersionSet::Storage")] {
+        assert!(
+            text.lines().any(|row| {
+                row.contains("-calls->") && row.contains(format!("{target} @{line}").as_str())
+            }),
+            "qualified declaration at line {line} must call {target}:\n{text}"
+        );
+    }
+    assert!(
+        text.lines()
+            .any(|row| row.contains("-calls-> types::Local @5")),
+        "copy-initialized local declaration must call Local:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_declaration_constructor_calls_target_class_symbols() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-declaration-constructor")?;
     root.write(
         "main.cc",
-        "class Engine {\n public:\n  explicit Engine(int x);\n  Engine();\n};\nclass Decoy {\n public:\n  Engine(int x);\n};\ntypedef int Seq;\nenum Color { Red };\nvoid make() {\n  Engine e(1);\n  Engine copy = e;\n  Engine* p = nullptr;\n  const Engine& r = e;\n  Seq s = 1;\n  Color c = Red;\n  (void)copy; (void)p; (void)r; (void)s; (void)c;\n}\nvoid make_empty() {\n  Engine empty;\n  (void)empty;\n}\n",
+        "class Engine {\n public:\n  explicit Engine(int x);\n  Engine();\n};\nclass Decoy {\n public:\n  Engine(int x);\n};\ntypedef int Seq;\nenum Color { Red };\nvoid make() {\n  Engine e(1);\n  Engine* p = nullptr;\n  const Engine& r = e;\n  Seq s = 1;\n  Color c = Red;\n  (void)p; (void)r; (void)s; (void)c;\n}\nvoid make_copy(Engine e) {\n  Engine copy = e;\n  (void)copy;\n}\nvoid make_empty() {\n  Engine empty;\n  (void)empty;\n}\n",
     )?;
     root.write(
         "fast.cc",
@@ -1113,7 +1167,7 @@ fn cpp_declaration_constructor_calls_target_class_symbols() -> io::Result<()> {
     );
     assert!(
         calls.iter().any(|(line, name, kind)| {
-            *line == 22 && name == "Engine" && *kind == crate::domain::facts::SymKind::Class
+            *line == 25 && name == "Engine" && *kind == crate::domain::facts::SymKind::Class
         }),
         "default-initialized declaration must call the constructor: {calls:?}\n{}",
         render(&graph)
@@ -1126,6 +1180,13 @@ fn cpp_declaration_constructor_calls_target_class_symbols() -> io::Result<()> {
         render(&graph)
     );
     assert!(
+        calls.iter().any(|(line, name, kind)| {
+            *line == 21 && name == "Engine" && *kind == crate::domain::facts::SymKind::Class
+        }),
+        "copy-initialized declaration calls the copy constructor: {calls:?}\n{}",
+        render(&graph)
+    );
+    assert!(
         !calls
             .iter()
             .any(|(line, name, _)| *line == 10 && name == "Box"),
@@ -1134,8 +1195,8 @@ fn cpp_declaration_constructor_calls_target_class_symbols() -> io::Result<()> {
     assert!(
         !calls
             .iter()
-            .any(|(line, name, _)| (14..=16).contains(line) && name == "Engine"),
-        "copy-initialized, pointer and reference declarations must not call the constructor: {calls:?}"
+            .any(|(line, name, _)| (14..=15).contains(line) && name == "Engine"),
+        "pointer and reference declarations must not call the constructor: {calls:?}"
     );
     assert!(
         !calls
