@@ -314,7 +314,7 @@ impl Index<'_> {
     /// Members `name` of the class enclosing `scope`, its supertypes included: unqualified calls
     /// and constants inside a class body.
     pub(super) fn enclosing_members(&self, file: u32, scope: Option<u32>, name: &str) -> Ids {
-        let Some(types) = self.owner_type(file, scope) else {
+        let Some(types) = self.enclosing_type_chain(file, scope) else {
             return Ids::new();
         };
         let mut found: Ids = types
@@ -334,7 +334,7 @@ impl Index<'_> {
         scope: Option<u32>,
         name: &str,
     ) -> Option<Option<(Ids, crate::domain::graph::Confidence)>> {
-        let types = self.owner_type(file, scope)?;
+        let types = self.enclosing_type_chain(file, scope)?;
         types.iter().find_map(|&owner| {
             let field_type = self.field_types.get(&(owner, name))?;
             let owner_file = self.symbols[owner as usize].file;

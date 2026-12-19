@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 190;
+pub const RESOLVE_VERSION: u32 = 191;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2297,6 +2297,29 @@ impl<'a> Index<'a> {
             current = symbol.parent;
         }
         None
+    }
+
+    /// Owning type of `scope` and every enclosing type, innermost first. Nested Java, Kotlin,
+    /// Scala, C# and VB.NET classes see members of all their enclosing classes without a
+    /// qualifier.
+    fn enclosing_type_chain(&self, file: u32, scope: Option<u32>) -> Option<Ids> {
+        let facts = self.facts(file)?;
+        let base = self.base[file as usize];
+        let mut types = Ids::new();
+        let mut current = scope;
+        while let Some(local) = current {
+            let symbol = facts.symbols.get(local as usize)?;
+            if symbol.kind().is_type() {
+                types.push(base + local);
+            }
+            current = symbol.parent;
+        }
+        if let Some(owner) = self.owner_type(file, scope) {
+            types.extend(owner);
+        }
+        types.sort_unstable();
+        types.dedup();
+        (!types.is_empty()).then_some(types)
     }
 
     /// Symbols `name` reached through a qualifier (`pkg`, `a::b`, `Type`).

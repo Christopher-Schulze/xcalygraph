@@ -1317,6 +1317,57 @@ fn c_unimported_macro_header_does_not_shadow_function() -> io::Result<()> {
 }
 
 #[test]
+fn nested_class_calls_reach_enclosing_class_members() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("nested-enclosing-calls")?;
+    root.write(
+        "Outer.java",
+        concat!(
+            "package p;\n",
+            "public class Outer {\n",
+            "  static void helper() {}\n",
+            "  static class Inner {\n",
+            "    void call() { helper(); }\n",
+            "  }\n",
+            "}\n",
+        ),
+    )?;
+    root.write(
+        "Outer.cs",
+        concat!(
+            "namespace App {\n",
+            "  public class Outer {\n",
+            "    static void Helper() {}\n",
+            "    public class Inner {\n",
+            "      void Call() { Helper(); }\n",
+            "    }\n",
+            "  }\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines().any(|row| {
+            row.contains("Inner")
+                && row.contains("call")
+                && row.contains("-calls->")
+                && row.contains("helper @5")
+        }),
+        "Java nested class call must reach the enclosing class helper:\n{text}"
+    );
+    assert!(
+        text.lines().any(|row| {
+            row.contains("Inner")
+                && row.contains("Call")
+                && row.contains("-calls->")
+                && row.contains("Helper @5")
+        }),
+        "C# nested class call must reach the enclosing class Helper:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_indexed_field_member_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-indexed-field")?;
     root.write(
