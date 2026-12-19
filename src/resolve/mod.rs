@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 192;
+pub const RESOLVE_VERSION: u32 = 193;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1840,6 +1840,24 @@ impl<'a> Index<'a> {
                 chain == owner || owner.ends_with(&format!("::{chain}"))
             })
         };
+        // JVM and .NET nested types are visible by simple name only inside their enclosing
+        // type; another class's nested type never shadows a package type or an external import.
+        let class_nested_visible = |symbol: u32| {
+            if !jvm::is_class_based(self.file_type(file)) {
+                return true;
+            }
+            let Some(record) = self.symbols.get(symbol as usize) else {
+                return true;
+            };
+            if record.parent == NONE {
+                return true;
+            }
+            record.file == file
+                && self.facts(file).is_some_and(|facts| {
+                    let parent = record.parent;
+                    scope_chain(facts, scope).any(|local| local == parent)
+                })
+        };
         if let Some((qualifier, last)) = split_qualified(name) {
             let found = self
                 .qualified_symbols(file, imports, scope, qualifier, last)
@@ -1895,6 +1913,9 @@ impl<'a> Index<'a> {
                     .named_symbols(file, facts, name)
                     .filter(|(_, symbol)| *symbol.name == *name && symbol.kind().is_type())
                     .filter(|(local, _)| nested_visible(self.base[file as usize] + *local as u32))
+                    .filter(|(local, _)| {
+                        class_nested_visible(self.base[file as usize] + *local as u32)
+                    })
                     .map(|(local, _)| {
                         self.canonical_interface(self.base[file as usize] + local as u32)
                     })
@@ -1927,7 +1948,8 @@ impl<'a> Index<'a> {
         // A Rust `use` of an external crate leaf shadows every wider fallback in that
         // file: `use tree_sitter::Node` makes `Node` the external type, never a project
         // type found by bare name.
-        if self.file_type(file) == Some(FileType::Rust)
+        if (self.file_type(file) == Some(FileType::Rust)
+            || jvm::is_class_based(self.file_type(file)))
             && let Some(imports) = imports
             && matches!(imports.names.get(name), Some(Target::External(_)))
         {
@@ -1938,6 +1960,7 @@ impl<'a> Index<'a> {
                 .iter()
                 .copied()
                 .filter(|&symbol| nested_visible(symbol))
+                .filter(|&symbol| class_nested_visible(symbol))
                 .filter(|&symbol| {
                     self.file_type(file) != Some(FileType::TypeScript)
                         || (self.symbols[symbol as usize].parent == NONE
@@ -1963,6 +1986,7 @@ impl<'a> Index<'a> {
                         .iter()
                         .copied()
                         .filter(|&symbol| nested_visible(symbol))
+                        .filter(|&symbol| class_nested_visible(symbol))
                         .filter(|&symbol| {
                             self.file_type(file) != Some(FileType::TypeScript)
                                 || (self.symbols[symbol as usize].parent == NONE

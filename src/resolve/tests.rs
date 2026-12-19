@@ -1368,6 +1368,55 @@ fn nested_class_calls_reach_enclosing_class_members() -> io::Result<()> {
 }
 
 #[test]
+fn jvm_external_supertype_yields_no_exact_inherits() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("jvm-external-supertype")?;
+    root.write(
+        "Ext.java",
+        "import java.io.InputStream;\npublic class Ext extends InputStream {}\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("Ext -inherits") && !row.contains("-inherits?->")),
+        "external supertype must never be exact:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn jvm_external_type_import_shadows_nested_project_type() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("jvm-external-type-shadow")?;
+    root.write(
+        "Shadow.scala",
+        concat!(
+            "package p\n",
+            "import java.io.{InputStream, OutputStream}\n",
+            "object SubProcess {\n",
+            "  class InputStream(val wrapped: java.io.OutputStream) {\n",
+            "    def close(): Unit = ()\n",
+            "  }\n",
+            "}\n",
+            "object Internals {\n",
+            "  def transfer0(src: InputStream, close: Boolean = true): Unit = {\n",
+            "    if (close) src.close()\n",
+            "  }\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        !text
+            .lines()
+            .any(|row| row.contains("Internals.transfer0 -calls->") && row.contains("close")),
+        "external java.io.InputStream must not resolve to SubProcess.InputStream.close:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn scala_imported_object_instance_member_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("scala-imported-object")?;
     root.write(
