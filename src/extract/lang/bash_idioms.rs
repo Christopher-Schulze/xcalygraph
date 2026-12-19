@@ -5,13 +5,10 @@
 use std::borrow::Cow;
 
 use crate::domain::facts::{
-    BASH_ARGUMENT, COMPUTED_SOURCE, Facts, Import, NO_BYTE, Ref, RefKind, SymKind,
-    bash_wrapper_flag,
+    BASH_ARGUMENT, BASH_WRAPPED_POSITIONS as WRAPPED_POSITIONS, COMPUTED_SOURCE, Facts, Import,
+    NO_BYTE, Ref, RefKind, SymKind, bash_wrapper_flag,
 };
 
-/// Arguments of one command that can name a wrapped function; wrappers take it first, after one
-/// or after two values of their own (`retry 3 f`).
-const WRAPPED_POSITIONS: usize = 3;
 /// Text after a command name searched for its arguments: an unclosed quote must not read the rest
 /// of the file once per command.
 const MAX_COMMAND_BYTES: usize = 4096;
@@ -68,42 +65,60 @@ pub fn complete(source: &str, facts: &mut Facts, builtin: fn(&str) -> bool) {
         else {
             continue;
         };
-        let words = arguments(&rest[..rest.floor_char_boundary(MAX_COMMAND_BYTES)]);
+        let (words, complete) = arguments(rest, matches!(name, "run" | "bats_pipe"));
         if name == "load" && !local(facts, name) {
             if let Some(word) = words.first() {
                 loads.extend(load_import(source, word, reference.line));
             }
             continue;
         }
-        // Bats `run` takes its own flags first; its command follows them.
-        let skipped = if name == "run" {
-            words
-                .iter()
-                .take_while(|word| **word == "!" || word.starts_with('-'))
-                .count()
+        // Keep real argument positions for locally defined wrappers. Only a
+        // validated command position may also use implicit Bats dispatch.
+        let run = if name == "run" {
+            run_command(&words)
         } else {
-            0
+            None
         };
-        for (position, word) in words
-            .iter()
-            .skip(skipped)
-            .take(WRAPPED_POSITIONS)
-            .enumerate()
-        {
+        let pipe = if name == "bats_pipe" {
+            Some(0)
+        } else {
+            run.filter(|&i| unquoted(words[i]) == "bats_pipe")
+                .map(|i| i + 1)
+        };
+        let stages = pipe
+            .filter(|_| complete)
+            .and_then(|start| pipe_stages(&words, start))
+            .unwrap_or_default();
+        let mut stages = stages.into_iter().peekable();
+        let mut previous = reference.byte as usize;
+        let mut line = reference.line;
+        for (position, word) in words.iter().enumerate() {
+            let dispatch = if stages.next_if_eq(&position).is_some() {
+                if name == "run" {
+                    "run bats_pipe"
+                } else {
+                    "bats_pipe stage"
+                }
+            } else if run == Some(position) {
+                "run command"
+            } else if position < WRAPPED_POSITIONS {
+                name
+            } else {
+                continue;
+            };
             let argument = unquoted(word);
             if !function_name(argument) || builtin(argument) {
                 continue;
             }
             let before = word.as_ptr() as usize - source.as_ptr() as usize;
-            let lines =
-                memchr::memchr_iter(b'\n', &source.as_bytes()[reference.byte as usize..before])
-                    .count();
+            line += memchr::memchr_iter(b'\n', &source.as_bytes()[previous..before]).count() as u32;
+            previous = before;
             found.push(Ref {
                 kind: RefKind::Call,
                 name: argument.into(),
-                qualifier: Some(format!("{BASH_ARGUMENT}{name}").into()),
+                qualifier: Some(format!("{BASH_ARGUMENT}{dispatch}").into()),
                 scope: reference.scope,
-                line: reference.line + u32::try_from(lines).unwrap_or(0),
+                line,
                 arity: u8::try_from(position).unwrap_or(u8::MAX),
                 byte: u32::try_from(before).unwrap_or(NO_BYTE),
             });
@@ -331,13 +346,93 @@ fn assignment<'a>(source: &'a str, name: &str) -> Option<&'a str> {
     value
 }
 
-/// Words after a command name up to the end of that command; a line break after a backslash
-/// continues it.
-fn arguments(rest: &str) -> smallvec::SmallVec<[&str; 4]> {
+/// Bats rejects unsupported options before attempting to execute a command.
+fn run_command(words: &[&str]) -> Option<usize> {
+    for (index, word) in words.iter().enumerate() {
+        match unquoted(word) {
+            "!" | "--keep-empty-lines" | "--separate-stderr" => {}
+            "--" => return (index + 1 < words.len()).then_some(index + 1),
+            flag if flag.starts_with('-') => {
+                shell_number(&flag[1..]).filter(|&value| value <= 255)?;
+            }
+            _ => return Some(index),
+        }
+    }
+    None
+}
+
+fn shell_number(digits: &str) -> Option<usize> {
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let base = if digits.starts_with('0') { 8 } else { 10 };
+    usize::from_str_radix(digits, base).ok()
+}
+
+/// Validate the complete argv before emitting any stage. An expansion can
+/// itself supply a separator, change argument count or invalidate the pipe.
+fn pipe_stages(words: &[&str], mut index: usize) -> Option<smallvec::SmallVec<[usize; 4]>> {
+    let mut status = None;
+    while let Some(word) = words.get(index) {
+        let option = unquoted(word);
+        if !option.starts_with('-') {
+            break;
+        }
+        index += 1;
+        if option == "--" {
+            break;
+        }
+        let value = if option == "--returned-status" {
+            index += 1;
+            unquoted(words.get(index - 1)?)
+        } else if let Some(value) = option.strip_prefix("--returned-status=") {
+            value
+        } else {
+            status = Some((false, shell_number(&option[1..])?));
+            continue;
+        };
+        let number = shell_number(value.strip_prefix('-').unwrap_or(value))?;
+        status = Some((value.starts_with('-'), number));
+    }
+    let mut stages = smallvec::SmallVec::new();
+    let mut need_command = true;
+    for (position, word) in words.iter().enumerate().skip(index) {
+        let value = unquoted(word);
+        if *word == "\\|" || value == "|" {
+            if need_command {
+                return None;
+            }
+            need_command = true;
+            continue;
+        }
+        if value.contains(['$', '`', '\\', '\'', '"'])
+            || (*word == value && value.contains(['*', '?', '[', '{']))
+        {
+            return None;
+        }
+        if need_command {
+            stages.push(position);
+            need_command = false;
+        }
+    }
+    if need_command
+        || stages.len() < 2
+        || status.is_some_and(|(negative, number)| number >= stages.len() + usize::from(negative))
+    {
+        return None;
+    }
+    Some(stages)
+}
+
+/// Words after a command, plus whether the end was observed rather than
+/// clipped, malformed or hidden by a redirect. Most wrappers need only a prefix.
+fn arguments(rest: &str, dispatch: bool) -> (smallvec::SmallVec<[&str; 4]>, bool) {
+    let clipped = rest.len() > MAX_COMMAND_BYTES;
+    let rest = &rest[..rest.floor_char_boundary(MAX_COMMAND_BYTES)];
+    let bytes = rest.as_bytes();
     let mut words = smallvec::SmallVec::new();
     let mut at = 0;
-    while words.len() < WRAPPED_POSITIONS + 3 {
-        let bytes = rest.as_bytes();
+    while dispatch || words.len() < WRAPPED_POSITIONS {
         while let Some(byte) = bytes.get(at) {
             match byte {
                 b' ' | b'\t' => at += 1,
@@ -345,14 +440,29 @@ fn arguments(rest: &str) -> smallvec::SmallVec<[&str; 4]> {
                 _ => break,
             }
         }
-        let length = word_end(&rest[at..]);
-        if length == 0 {
-            break;
+        match bytes.get(at) {
+            None => return (words, !clipped),
+            Some(b'#' | b'\n' | b';' | b'&' | b'|' | b')') => return (words, true),
+            _ => {}
         }
-        words.push(&rest[at..at + length]);
-        at += length;
+        let length = word_end(&rest[at..]);
+        let end = at + length;
+        // A continuation inside a word joins its suffix. Never promote the
+        // prefix alone to a command, option or separator.
+        let joined = rest[end..].strip_prefix("\\\n").is_some_and(|tail| {
+            !tail.is_empty() && !tail.starts_with([' ', '\t', '\n', ';', '|', '&', ')', '<', '>'])
+        });
+        if length == 0
+            || joined
+            || (clipped && end == bytes.len())
+            || matches!(bytes.get(end), Some(b'\'' | b'"' | b'$' | b'`'))
+        {
+            return (words, false);
+        }
+        words.push(&rest[at..end]);
+        at = end;
     }
-    words
+    (words, false)
 }
 
 /// Length of the shell word at the start of `text`: quotes and expansions belong to it.

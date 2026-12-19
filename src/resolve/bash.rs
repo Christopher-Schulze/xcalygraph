@@ -82,22 +82,39 @@ impl Index<'_> {
         let mut lookup = reference.clone();
         lookup.qualifier = None;
         lookup.arity = NO_ARITY;
-        lookup.name = command.into();
+        // A space separates the wrapper name from a verified Bats role.
+        // A user definition always wins, with its original argument positions.
+        let (wrapper, role) = command.split_once(' ').unwrap_or((command, ""));
+        lookup.name = wrapper.into();
         let runs = match self.resolve_plain(file, imports, &lookup, false, false, false) {
-            Outcome::Targets(targets, _) => {
+            Outcome::Targets(targets, _)
+                if usize::from(reference.arity) < facts::BASH_WRAPPED_POSITIONS =>
+            {
                 let flag = facts::bash_wrapper_flag(usize::from(reference.arity));
                 targets
                     .iter()
                     .any(|&(target, _)| self.symbols[target as usize].flags & flag != 0)
             }
-            _ => {
-                command == "run"
-                    && reference.arity == 0
+            Outcome::Unresolved
+                if !role.is_empty()
                     && crate::domain::role::is_test_path(
                         FileType::Bash,
                         &self.input.files[file as usize].path,
-                    )
+                    ) =>
+            {
+                match (wrapper, role) {
+                    ("run", "command") | ("bats_pipe", "stage") => true,
+                    ("run", "bats_pipe") => {
+                        lookup.name = "bats_pipe".into();
+                        matches!(
+                            self.resolve_plain(file, imports, &lookup, false, false, false),
+                            Outcome::Unresolved
+                        )
+                    }
+                    _ => false,
+                }
             }
+            _ => false,
         };
         if !runs {
             return Outcome::External;

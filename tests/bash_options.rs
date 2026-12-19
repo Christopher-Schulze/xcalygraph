@@ -56,6 +56,95 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn bats_pipe_attributes_only_valid_stages_and_respects_shadowing() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "helpers.bash",
+        "producer() { return 42; }\nconsumer() { cat; }\ndecoy() { :; }\n",
+    )?;
+    fixture.write("suite.bats", r#"load helpers
+@test "valid" {
+  run --keep-empty-lines --separate-stderr -42 -- bats_pipe --returned-status=-2 -- producer decoy \| \
+    consumer
+}
+@test "direct" { bats_pipe -1 'consumer' "|" "producer"; }
+@test "plain" { run -- producer 'decoy'; }
+@test "rejected" {
+  run --typo decoy
+  run -256 decoy
+  run -1x decoy
+  run bats_pipe decoy | echo consumer
+  run bats_pipe --unknown decoy \| consumer
+  run bats_pipe --returned-status
+  run bats_pipe -2 producer \| decoy
+  run bats_pipe --returned-status -3 decoy \| consumer
+  run bats_pipe \| decoy
+  run bats_pipe decoy \|
+  run bats_pipe decoy \| \| consumer
+  run bats_pipe echo "x|x" decoy
+  run bats_pipe "$command" decoy \| cat
+  run bats_pipe echo \| cat # \| decoy
+}
+@test "ordinary" { run -255 consumer; }
+@test "continued word" {
+  run decoy\
+_suffix
+  run bats_pipe echo \| decoy\
+_suffix
+}
+"#)?;
+    fixture.write(
+        "clipped.bats",
+        &format!(
+            "load helpers\n@test 'clipped' {{ run bats_pipe decoy \\| producer {} \\|; }}\n",
+            "x".repeat(4200)
+        ),
+    )?;
+    fixture.write("local.bats", "load helpers\nrun() { echo \"$@\"; }\n@test 'private' { run bats_pipe decoy \\| producer; run decoy; }\n")?;
+    fixture.write("override.bash", "bats_pipe() { echo \"$@\"; }\n")?;
+    fixture.write(
+        "loaded.bats",
+        "load helpers\nload override\n@test 'overridden' { run bats_pipe decoy \\| consumer; }\n",
+    )?;
+    fixture.write(
+        "script.sh",
+        "source helpers.bash\nbats_pipe decoy \\| consumer\nrun decoy\n",
+    )?;
+    for (helper, expected) in [
+        ("producer", &[3, 6, 7][..]),
+        ("consumer", &[4, 6, 24][..]),
+        ("decoy", &[][..]),
+    ] {
+        let output = fixture.run(&["show", helper, "--all", "--json", "-b", "4000"])?;
+        assert!(output.status.success(), "{helper}");
+        let shown = String::from_utf8(output.stdout)?;
+        let edges: Vec<_> = shown
+            .lines()
+            .filter(|line| {
+                line.contains("\"kind\":\"tests\"") || line.contains("\"kind\":\"calls\"")
+            })
+            .collect();
+        assert_eq!(edges.len(), expected.len(), "{helper}: {shown}");
+        for site in expected {
+            let owner = match site {
+                24 => "ordinary",
+                6 => "direct",
+                7 => "plain",
+                _ => "valid",
+            };
+            assert!(
+                edges.iter().any(|line| line
+                    .contains(&format!("\"name\":\"suite.bats.@test {owner}\""))
+                    && line.contains(&format!("\"line\":{site},"))
+                    && line.contains("\"conf\":\"inferred\"")),
+                "{helper}:{site} {shown}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn show_lists_static_getopts_options_and_trap_handlers_resolve() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write(

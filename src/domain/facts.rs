@@ -112,6 +112,8 @@ pub const FLAG_TYPESCRIPT_AUGMENTATION: u8 = 16;
 pub const FLAG_PYTHON_ABSTRACT_STUB: u8 = 32;
 /// Lua method on a different table than the file's literal return. The bit is language-local.
 pub const FLAG_LUA_OTHER_TABLE: u8 = 32;
+/// Number of initial argument positions with a distinct Bash wrapper flag.
+pub const BASH_WRAPPED_POSITIONS: usize = 3;
 /// A Bash function that runs its argument at `position` (0 to 2) as a command; the three bits are
 /// shared with the Python and Rust flags below.
 pub const fn bash_wrapper_flag(position: usize) -> u8 {
@@ -268,6 +270,7 @@ pub const COMPUTED_SOURCE: &str = "silphscope:computed-source/";
 
 /// Qualifier prefix of a Bash word that names a function as an argument; the command follows
 /// (`try parse` has `parse` with `silphscope:argument-of:try`), the position is the arity.
+/// A space after the command introduces a validated Bats role (command, stage or bats_pipe).
 pub const BASH_ARGUMENT: &str = "silphscope:argument-of:";
 /// Marker qualifier on a macro-body call of one of the macro's parameters (`f(x)`).
 pub const MACRO_BODY_PARAMETER: &str = "silphscope:macro-body-parameter";
