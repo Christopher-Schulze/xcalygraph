@@ -201,6 +201,41 @@ pub fn cpp_operator_references(source: &[u8], facts: &mut Facts) {
         });
     }
     cpp_member_initializer_references(source, facts);
+    cpp_vexing_constructor_references(source, facts);
+}
+
+/// Most-vexing-parse local declarations (`Type name(value);`) are constructor calls.
+#[cfg(feature = "lang-cpp")]
+fn cpp_vexing_constructor_references(source: &[u8], facts: &mut Facts) {
+    for (byte, line, qualifier, name) in
+        crate::extract::fast::c::vexing_constructor_candidates(source)
+    {
+        facts.refs.push(Ref {
+            kind: RefKind::Call,
+            name: name.into(),
+            qualifier: qualifier.map(Into::into),
+            scope: cpp_enclosing_definition(facts, line),
+            line,
+            arity: NO_ARITY,
+            byte: u32::try_from(byte).unwrap_or(crate::domain::facts::NO_BYTE),
+        });
+    }
+}
+
+#[cfg(feature = "lang-cpp")]
+fn cpp_enclosing_definition(facts: &Facts, line: u32) -> Option<u32> {
+    facts
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, symbol)| {
+            symbol.kind().is_callable()
+                && symbol.flags & FLAG_DECLARATION == 0
+                && symbol.line <= line
+                && (symbol.end_line == 0 || line <= symbol.end_line)
+        })
+        .min_by_key(|(_, symbol)| (symbol.end_line.saturating_sub(symbol.line), symbol.line))
+        .map(|(index, _)| index as u32)
 }
 
 /// Constructor member-initializer `member(args)` constructs the field's class type.

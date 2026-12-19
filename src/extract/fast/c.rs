@@ -744,6 +744,192 @@ pub(crate) fn non_value_declared_names(source: &[u8]) -> Vec<String> {
     names
 }
 
+/// C++ most-vexing-parse local declarations that are really constructor calls:
+/// `Type name(lowercase_ident, ...);` at statement start inside a body.
+pub(crate) fn vexing_constructor_candidates(
+    source: &[u8],
+) -> Vec<(usize, u32, Option<String>, String)> {
+    let Ok(text) = std::str::from_utf8(source) else {
+        return Vec::new();
+    };
+    let tokens: Vec<Token> = Lexer::new_c(source).collect();
+    if tokens
+        .iter()
+        .any(|token| token.bad || token.kind == Tok::RawStr)
+    {
+        return Vec::new();
+    }
+    let next_sig = |index: usize| {
+        let mut pos = index + 1;
+        while pos < tokens.len() {
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+            pos += 1;
+        }
+        None
+    };
+    let prev_sig = |index: usize| {
+        let mut pos = index;
+        while pos > 0 {
+            pos -= 1;
+            if !matches!(tokens[pos].kind, Tok::LineComment | Tok::BlockComment) {
+                return Some(pos);
+            }
+        }
+        None
+    };
+    let mut found = Vec::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if tokens[index].kind != Tok::Word || is_keywordish(token_text(text, &tokens[index])) {
+            index += 1;
+            continue;
+        }
+        let Some(before) = prev_sig(index) else {
+            index += 1;
+            continue;
+        };
+        if tokens[before].kind != Tok::Punct
+            || !matches!(token_text(text, &tokens[before]), "{" | ";")
+        {
+            index += 1;
+            continue;
+        }
+        let mut names = vec![token_text(text, &tokens[index]).to_owned()];
+        let mut cursor = index;
+        while let Some(next) = next_sig(cursor) {
+            let mut colon = next;
+            if tokens[next].kind == Tok::Punct && token_text(text, &tokens[next]) == ":" {
+                let Some(second) = next_sig(next) else {
+                    break;
+                };
+                if tokens[second].kind != Tok::Punct || token_text(text, &tokens[second]) != ":" {
+                    break;
+                }
+                colon = second;
+            } else if tokens[next].kind == Tok::Punct && token_text(text, &tokens[next]) != "::" {
+                break;
+            }
+            let Some(member) = next_sig(colon) else {
+                break;
+            };
+            if tokens[member].kind != Tok::Word {
+                break;
+            }
+            names.push(token_text(text, &tokens[member]).to_owned());
+            cursor = member;
+        }
+        if !names
+            .last()
+            .and_then(|name| name.bytes().next())
+            .is_some_and(|byte| byte.is_ascii_uppercase())
+        {
+            index += 1;
+            continue;
+        }
+        let Some(variable) = next_sig(cursor) else {
+            index += 1;
+            continue;
+        };
+        if tokens[variable].kind != Tok::Word || is_keywordish(token_text(text, &tokens[variable]))
+        {
+            index += 1;
+            continue;
+        }
+        let Some(open) = next_sig(variable) else {
+            index += 1;
+            continue;
+        };
+        if tokens[open].kind != Tok::Punct || token_text(text, &tokens[open]) != "(" {
+            index += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut close = None;
+        for (at, token) in tokens.iter().enumerate().skip(open) {
+            if token.kind != Tok::Punct {
+                continue;
+            }
+            if token_text(text, token) == "(" {
+                depth += 1;
+            } else if token_text(text, token) == ")" {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(at);
+                    break;
+                }
+            }
+        }
+        let Some(close) = close else {
+            index += 1;
+            continue;
+        };
+        let mut args_ok = true;
+        let mut arg_count = 0usize;
+        let mut at = open + 1;
+        while at < close {
+            if tokens[at].kind == Tok::LineComment || tokens[at].kind == Tok::BlockComment {
+                at += 1;
+                continue;
+            }
+            if tokens[at].kind != Tok::Word {
+                args_ok = false;
+                break;
+            }
+            let arg = token_text(text, &tokens[at]);
+            if is_keywordish(arg)
+                || !arg
+                    .bytes()
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_lowercase())
+            {
+                args_ok = false;
+                break;
+            }
+            arg_count += 1;
+            let Some(next) = next_sig(at) else {
+                args_ok = false;
+                break;
+            };
+            if next >= close {
+                break;
+            }
+            if tokens[next].kind != Tok::Punct || token_text(text, &tokens[next]) != "," {
+                args_ok = false;
+                break;
+            }
+            at = next + 1;
+        }
+        let Some(semicolon) = next_sig(close) else {
+            index += 1;
+            continue;
+        };
+        if !args_ok
+            || arg_count == 0
+            || tokens[semicolon].kind != Tok::Punct
+            || token_text(text, &tokens[semicolon]) != ";"
+        {
+            index += 1;
+            continue;
+        }
+        let type_name = names.pop().unwrap_or_default();
+        let qualifier = if names.is_empty() {
+            None
+        } else {
+            Some(names.join("::"))
+        };
+        found.push((
+            tokens[index].start as usize,
+            tokens[variable].line,
+            qualifier,
+            type_name,
+        ));
+        index = semicolon;
+    }
+    found
+}
+
 /// Extracts C facts without a syntax tree, or returns `None` (bail) for the engine path.
 /// `capture_sql` mirrors the dispatch: Src/Test/Gen code files also scan string literals
 /// for embedded SQL through the engine's tree-walking post-parse.

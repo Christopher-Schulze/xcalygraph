@@ -1142,6 +1142,46 @@ fn cpp_constructor_member_initializers_call_field_types() -> io::Result<()> {
 }
 
 #[test]
+fn cpp_vexing_parse_locals_call_constructors() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("cpp-vexing-parse")?;
+    root.write(
+        "types.hpp",
+        "namespace log { class Writer { public: Writer(int file); }; }\n",
+    )?;
+    root.write(
+        "vex.hpp",
+        concat!(
+            "#include \"types.hpp\"\n",
+            "class LookupKey { public: LookupKey(int key, int snapshot); };\n",
+            "void f(int key, int snapshot, int file) {\n",
+            "  LookupKey lkey(key, snapshot);\n",
+            "  log::Writer log(file);\n",
+            "  void local(int key);\n",
+            "  (void)lkey;\n",
+            "  (void)log;\n",
+            "}\n",
+        ),
+    )?;
+    let graph = graph_of(root.path())?;
+    let text = render(&graph);
+    assert!(
+        text.lines()
+            .any(|row| row.contains("vex::f -calls-> vex::LookupKey @4")),
+        "vexing local must call LookupKey:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|row| row.contains("vex::f -calls-> types::log::Writer @5")),
+        "qualified vexing local must call Writer:\n{text}"
+    );
+    assert!(
+        !text.lines().any(|row| row.contains("vex::local")),
+        "local function prototype must not become a constructor call:\n{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_indexed_field_member_calls_resolve() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("cpp-indexed-field")?;
     root.write(
