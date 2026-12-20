@@ -642,7 +642,7 @@ fn missing_root_is_a_runtime_error() -> TestResult {
 
 #[cfg(unix)]
 #[test]
-fn confined_agents_get_the_index_inside_the_root() -> TestResult {
+fn confined_agents_get_an_actionable_error_without_repository_writes() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new("confined")?;
     dir.write("root/main.go", "package main\n")?;
@@ -652,22 +652,15 @@ fn confined_agents_get_the_index_inside_the_root() -> TestResult {
     let output = support::command(BINARY, &dir.0)
         .args(["index", "-C"])
         .arg(dir.0.join("root"))
+        .env("SILPHSCOPE_TEMP_DIR", &locked)
         .env("TMPDIR", &locked)
         .env_remove("SILPHSCOPE_INDEX_DIR")
         .output()?;
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(output.stdout)?,
-        "files 1 changed 1 deleted 0\n"
-    );
-    assert!(String::from_utf8(output.stderr)?.contains(".silphscope/ to .gitignore"));
-    assert!(dir.0.join("root/.silphscope").is_dir());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)?.contains("--index-dir"));
+    assert!(!dir.0.join("root/.silphscope").exists());
     Ok(())
 }
 
@@ -4964,12 +4957,220 @@ fn install_warns_when_another_binary_shadows_the_target() -> TestResult {
 }
 
 #[test]
+fn managed_graph_browser_confirms_only_the_selected_project_and_restores_the_terminal() -> TestResult
+{
+    let dir = TempDir::new("managed-terminal")?;
+    for name in ["alpha", "beta"] {
+        dir.write(&format!("{name}/main.go"), "package main\n")?;
+        assert!(
+            support::command(BINARY, &dir.0)
+                .args(["index", "-C"])
+                .arg(dir.0.join(name))
+                .output()?
+                .status
+                .success()
+        );
+    }
+    let base = dir.0.join("managed/silphscope/graphs");
+    let alpha = index_for(&base, "alpha")?;
+    let beta = index_for(&base, "beta")?;
+    let output = support::command("python3", &dir.0)
+        .env_remove("CI")
+        .env("TERM", "xterm-256color")
+        .args([
+            "-c",
+            r#"
+import os, pty, select, subprocess, sys, termios, time
+master, slave = pty.openpty()
+saved = termios.tcgetattr(slave)
+child = subprocess.Popen([sys.argv[1], 'ls'], stdin=slave, stdout=slave)
+def see(text):
+    data = b''
+    end = time.monotonic() + 5
+    while text not in data:
+        if not select.select([master], [], [], max(0, end-time.monotonic()))[0]:
+            raise RuntimeError((text, data[-500:]))
+        data += os.read(master, 8192)
+try:
+    see(b'Enter details')
+    os.write(master, b'\x1b[B/alpha\r\r')
+    see(b'Remove ')
+    os.write(master, b'r')
+    see(b'[y/N]')
+    os.write(master, b'n')
+    see(b'Remove ')
+    assert os.path.isdir(sys.argv[2])
+    os.write(master, b'\r')
+    see(b'[y/N]')
+    os.write(master, b'y')
+    see(b'Graph removed')
+    os.write(master, b'\x03')
+    assert child.wait(5) == 0
+    assert termios.tcgetattr(slave) == saved
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+    os.close(slave)
+"#,
+            BINARY,
+        ])
+        .arg(&alpha)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!alpha.exists());
+    assert!(beta.join("meta").is_file());
+    Ok(())
+}
+
+#[test]
+fn managed_graph_reclaims_orphans_on_stamp_renewal_without_a_new_project() -> TestResult {
+    let dir = TempDir::new("managed-stamp")?;
+    let base = dir.0.join("managed/silphscope/graphs");
+    let query = |root: &str| {
+        support::command(BINARY, &dir.0)
+            .args(["map", "-C"])
+            .arg(dir.0.join(root))
+            .output()
+    };
+    for name in ["gone", "kept"] {
+        dir.write(&format!("{name}/main.go"), "package main\n")?;
+        assert!(query(name)?.status.success());
+    }
+    let gone = index_for(&base, "gone")?;
+    let kept = index_for(&base, "kept")?;
+    fs::remove_dir_all(dir.0.join("gone"))?;
+    let first = query("kept")?;
+    assert!(gone.exists());
+    fs::File::open(kept.join("used"))?
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))?;
+    let next = query("kept")?;
+    assert!(next.status.success() && next.stderr.is_empty());
+    assert_eq!(next.stdout, first.stdout);
+    assert!(!gone.exists());
+    assert!(kept.join("meta").is_file());
+    Ok(())
+}
+
+#[test]
+fn managed_graph_reuses_the_canonical_slot_and_skips_active_readers_and_writers() -> TestResult {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let dir = TempDir::new("managed-graph")?;
+    dir.write("repo/main.go", "package main\nfunc Start() {}\n")?;
+    let root = dir.0.join("repo");
+    symlink(&root, dir.0.join("alias"))?;
+    let tool = |args: &[&str]| {
+        support::command(BINARY, &dir.0)
+            .current_dir(&dir.0)
+            .args(args)
+            .output()
+    };
+    assert!(tool(&["index", "-C", "repo"])?.status.success());
+    let base = dir.0.join("managed/silphscope/graphs");
+    assert_eq!(fs::metadata(&base)?.mode() & 0o077, 0);
+    let store = index_for(&base, "repo")?;
+    let inode = fs::metadata(&store)?.ino();
+    dir.write("repo/main.go", "package main\nfunc Next() {}\n")?;
+    let output = support::command(BINARY, &dir.0)
+        .current_dir(&dir.0)
+        .env("USER", "changed")
+        .env("TMPDIR", dir.0.join("home"))
+        .args(["show", "Next", "-C", "alias"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(fs::metadata(&store)?.ino(), inode);
+    assert_eq!(fs::read_dir(&base)?.count(), 1);
+    assert!(!root.join(".silphscope").exists());
+    let json = String::from_utf8(tool(&["ls", "--json"])?.stdout)?;
+    assert_eq!(json.lines().count(), 1);
+    assert_json_lines_parse(&json, &dir.0)?;
+    assert!(json.contains(&format!("\"root\":\"{}\"", root.display())));
+    assert!(json.contains("\"graph\":\"repo\"") && json.contains("\"status\":\"present\""));
+    let reader = fs::File::open(&store)?;
+    reader.lock_shared()?;
+    assert!(String::from_utf8(tool(&["clean"])?.stdout)?.contains("busy"));
+    drop(reader);
+    let writer = fs::OpenOptions::new()
+        .write(true)
+        .open(store.join("lock"))?;
+    writer.lock()?;
+    assert!(String::from_utf8(tool(&["clean", "repo"])?.stdout)?.contains("busy"));
+    assert!(store.join("meta").is_file());
+    drop(writer);
+    assert!(String::from_utf8(tool(&["clean"])?.stdout)?.starts_with("deleted "));
+    assert!(!store.exists());
+    assert!(tool(&["ls", "--json"])?.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn managed_graph_adopts_a_verified_previous_slot_once_and_rejects_linked_parents() -> TestResult {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
+    let dir = TempDir::new("managed-legacy")?;
+    dir.write("repo/main.go", "package main\n")?;
+    let root = dir.0.join("repo");
+    let temp = dir.0.join("managed");
+    let old = temp.join("silphscope-fixture");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&old)?;
+    assert!(run_in(&root, &old, &["index"])?.status.success());
+    let source = index_for(&old, "repo")?;
+    let inode = fs::metadata(&source)?.ino();
+    let tool = |args: &[&str]| {
+        support::command(BINARY, &dir.0)
+            .env("USER", "fixture")
+            .current_dir(&root)
+            .args(args)
+            .output()
+    };
+    assert!(String::from_utf8(tool(&["ls", "--json"])?.stdout)?.contains("\"storage\":\"legacy\""));
+    assert_eq!(
+        tool(&["map", "--read-only", "-C", "."])?.status.code(),
+        Some(5)
+    );
+    assert!(source.is_dir());
+    symlink(&old, temp.join("silphscope"))?;
+    assert!(!tool(&["index", "-C", "."])?.status.success());
+    assert!(!tool(&["clean"])?.status.success());
+    assert!(source.is_dir());
+    fs::remove_file(temp.join("silphscope"))?;
+    let output = tool(&["index", "-C", "."])?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8(output.stdout)?.contains("changed 0"));
+    let target = index_for(&temp.join("silphscope/graphs"), "repo")?;
+    assert_eq!(fs::metadata(target)?.ino(), inode);
+    assert!(!source.exists());
+    assert_eq!(
+        String::from_utf8(tool(&["ls", "--json"])?.stdout)?
+            .lines()
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn building_a_new_index_removes_indexes_of_vanished_roots() -> TestResult {
     let dir = TempDir::new("prune-orphans")?;
     dir.write("gone/main.go", "package main\n")?;
     dir.write("kept/main.go", "package main\n")?;
     dir.write("next/main.go", "package main\n")?;
-    // The default base lives under TMPDIR, which the test support points at the fixture.
     let index = |root: &str| -> io::Result<Output> {
         support::command(BINARY, &dir.0)
             .args(["index", "-C"])
@@ -4978,15 +5179,7 @@ fn building_a_new_index_removes_indexes_of_vanished_roots() -> TestResult {
     };
     assert_eq!(index("gone")?.status.code(), Some(0));
     assert_eq!(index("kept")?.status.code(), Some(0));
-    let base = fs::read_dir(&dir.0)?
-        .map(|entry| Ok(entry?.path()))
-        .collect::<io::Result<Vec<_>>>()?
-        .into_iter()
-        .find(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("silphscope-"))
-        })
-        .ok_or("default base missing")?;
+    let base = dir.0.join("managed/silphscope/graphs");
     fs::write(base.join("foreign-file"), "keep")?;
     let names = || -> io::Result<Vec<String>> {
         let mut names: Vec<String> = fs::read_dir(&base)?

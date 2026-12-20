@@ -9,6 +9,28 @@ use std::time::{Duration, Instant};
 pub const WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
 
+/// Pin the directory itself through the last query read, independently of short writer locks.
+/// Cleanup takes the exclusive side without waiting. The directory can disappear before locking.
+pub fn pin(dir: &Path, exclusive: bool) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    if exclusive {
+        file.try_lock()?;
+    } else {
+        file.try_lock_shared()?;
+    }
+    let opened = file.metadata()?;
+    let named = std::fs::symlink_metadata(dir)?;
+    if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Err(io::Error::other("graph changed during open"));
+    }
+    Ok(file)
+}
+
 /// Held while a writer refreshes the index; released on drop.
 #[derive(Debug)]
 pub struct WriterLock {

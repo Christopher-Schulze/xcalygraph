@@ -5,7 +5,7 @@ description: Code graph CLI, no setup. Before source reads run `silphscope find 
 
 # SilphScope
 
-Maps directories from files without an LLM. Queries build then refresh the index. Check `path:line` citations. `?` means inferred, otherwise source-based. Missing edges and `audit` never prove safe deletion. Remove filters and check runtime or external use.
+Queries build and refresh a central temporary graph on demand, no LLM. Check `path:line` citations. `?` means inferred, otherwise source-based. Missing edges and `audit` never prove safe deletion. Remove filters and check runtime or external use.
 
 ## Pick the command
 
@@ -21,7 +21,7 @@ Need more? Read the cited `path:line`.
 
 ## Commands
 
-`map`, `find TERMS...`, `show NAME`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; housekeeping: `index`, `ls`, `clean [ROOT...] [--missing]`, `install`, `update [--check]` (repairs missing Claude link if `~/.claude` exists, check only reports), `version`; `help [COMMAND]` for every flag.
+`map`, `find TERMS...`, `show NAME`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; housekeeping: `index`, `ls [--json]` (graph browser or JSON Lines), `clean [ROOT...] [--missing]` (all idle by default), `install`, `update [--check]` (repairs missing Claude link if `~/.claude` exists, check only reports), `version`; `help [COMMAND]` for every flag.
 
 NAME: `pkg.Type.Method`, `crate::mod::fn`, `Store.Get`, `path:line`, `path::name`, a file path or a unique bare name.
 
@@ -34,4 +34,4 @@ Flags: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,method`, `--exact` (d
 - `impact`: `t` test reaching the change, `r` its test command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.
 - `+N more` means truncated. Narrow with `-p`/`-k` or raise `-b`. Keep prior hits since JSON `find` can skip a long hit.
 
-Exit codes: 0 answer, 2 usage error, 3 ambiguous NAME (repeat with a candidate), 4 no match. Never commit `.silphscope/` (fallback index).
+Exit codes: 0 answer, 2 usage error, 3 ambiguous NAME (repeat with a candidate), 4 no match. 5 stale (`--read-only`): rerun without it.

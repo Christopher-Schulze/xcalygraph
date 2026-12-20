@@ -138,7 +138,7 @@ walk (gitignore aware, parallel) -> stat diff -> hash candidates -> extract chan
 
 - **Extraction** runs one generic tree-sitter query engine. Each language is a query file plus small hooks.
 - **Resolution** follows each language's module rules: lexical scope, imports, the same module, receiver typing through bindings, call results and field chains, then interface and trait dispatch.
-- **Storage**: indexes are disposable. They default to the system temp directory and fall back to `.silphscope/` in the repository when the shared location fails. `silphscope ls` lists indexes, and `silphscope clean` removes them. Writes are atomic and unchanged fact shards are reused.
+- **Storage**: SilphScope keeps one disposable graph per project in a private temporary `silphscope/graphs/` directory. Queries refresh it on demand. `silphscope ls` lets you inspect and remove individual graphs. `silphscope clean` clears all verified idle graphs.
 - **Correctness gates**: golden fact and edge fixtures per language, byte-identical output across thread counts, edge precision and recall against compiler indexes, and a retrieval evaluation against Graphify.
 
 SilphScope is a clean-room Rust rewrite of a selected subset of [Graphify](https://github.com/Graphify-Labs/graphify), redesigned around one question: how much useful, verifiable context does the agent get per token?

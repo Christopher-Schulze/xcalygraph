@@ -887,7 +887,10 @@ impl resolve::CleanResolution for OldImage<'_> {
 /// Stored file table and meta when both are valid and current; `None` forces a full rebuild.
 fn stored_state(workspace: &Workspace) -> Option<(Vec<FileRecord>, Meta)> {
     let meta = workspace.store.read_meta().ok()?;
-    if meta.binary_version.is_empty() || meta.extraction_version != extract::extraction_version() {
+    if meta.root != workspace.root.to_string_lossy()
+        || meta.binary_version.is_empty()
+        || meta.extraction_version != extract::extraction_version()
+    {
         return None;
     }
     let files = workspace.store.read_files().ok()?;
@@ -1113,6 +1116,27 @@ mod tests {
                 .iter()
                 .any(|(path, _, facts)| path == "a.go" && facts.lines == 1)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_rejects_metadata_from_a_different_root() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TestDir::new("refresh-root")?;
+        dir.write("root/a.go", "package a\n")?;
+        let workspace = workspace(&dir);
+        refresh(&workspace, Mode::Write)?;
+        let mut meta = workspace
+            .store
+            .read_meta()
+            .map_err(|error| error.to_string())?;
+        meta.root.push_str("-other");
+        workspace.store.write_meta(&meta)?;
+        assert!(matches!(
+            refresh(&workspace, Mode::ReadOnly),
+            Err(AppError::Stale(_))
+        ));
+        assert!(refresh(&workspace, Mode::Write)?.rebuilt);
         Ok(())
     }
 

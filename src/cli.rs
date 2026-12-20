@@ -118,7 +118,7 @@ impl CommandName {
             Self::Path => "path FROM TO",
             Self::Audit => "audit",
             Self::Index => "index",
-            Self::Ls => "ls",
+            Self::Ls => "ls [--json]",
             Self::Clean => "clean [ROOT...] [--missing]",
             Self::Install => "install [--no-link] [--skill-only]",
             Self::Update => "update [--check]",
@@ -142,8 +142,10 @@ impl CommandName {
                 "dead code and unused export candidates, cycles, stale doc references, env drift, hidden coupling, hotspots"
             }
             Self::Index => "build or refresh the index explicitly",
-            Self::Ls => "list indexes: root, size, last use, missing roots",
-            Self::Clean => "delete every index, only those of ROOT..., or --missing roots",
+            Self::Ls => {
+                "browse and remove graphs in a terminal, list by project in pipes or JSON Lines"
+            }
+            Self::Clean => "delete verified idle graphs, optionally by ROOT or --missing roots",
             Self::Install => {
                 "install the binary to ~/.local/bin and the skill to ~/.agents/skills/silphscope"
             }
@@ -180,7 +182,7 @@ impl CommandName {
             Self::Show => &SHOW_FLAGS,
             Self::Impact => &IMPACT_FLAGS,
             Self::Index => &[Flag::Root, Flag::IndexDir],
-            Self::Ls => &[Flag::IndexDir],
+            Self::Ls => &[Flag::IndexDir, Flag::Json],
             Self::Clean => &[Flag::IndexDir, Flag::Missing],
             Self::Install => &[Flag::NoLink, Flag::SkillOnly],
             Self::Update => &[Flag::Check],

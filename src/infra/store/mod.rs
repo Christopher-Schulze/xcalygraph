@@ -247,7 +247,8 @@ impl Store {
     }
 
     /// Stamps the last use (for `ls`), at most once an hour so queries stay write-free.
-    pub fn mark_used(&self) {
+    /// Returns true on a renewed stamp so maintenance needs no separate timer or file.
+    pub fn mark_used(&self) -> bool {
         let stamp = self.path("used");
         match fs::symlink_metadata(&stamp) {
             Ok(metadata) if valid_stamp(&metadata) => {
@@ -258,7 +259,7 @@ impl Store {
                 });
                 if !recent {
                     #[cfg(unix)]
-                    let _ = touch_stamp(&stamp, &metadata);
+                    return touch_stamp(&stamp, &metadata).is_ok();
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -266,6 +267,7 @@ impl Store {
             }
             _ => {}
         }
+        false
     }
 
     /// Last use: the newer of the use stamp and the last index write.

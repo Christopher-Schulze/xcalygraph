@@ -287,7 +287,7 @@ fn unchanged_index_keeps_existing_files_and_metadata() -> TestResult {
 fn corrupt_default_index_read_only_changes_nothing() -> TestResult {
     let fixture = Fixture::new()?;
     assert_success(&fixture.run(&["index"], None)?);
-    let base = fixture.temp.join("silphscope-silphscope-recovery-test");
+    let base = fixture.work.0.join("managed/silphscope/graphs");
     let before = snapshot(&fixture.work.0)?;
     let fresh = fixture.run(&["find", "recoverable_marker", "--read-only"], None)?;
     assert_success(&fresh);
@@ -308,7 +308,7 @@ fn corrupt_default_index_read_only_changes_nothing() -> TestResult {
 }
 
 #[test]
-fn read_only_discovers_a_local_index_without_probing_or_creating_a_shared_base() -> TestResult {
+fn read_only_never_falls_back_to_a_local_index_or_creates_a_shared_base() -> TestResult {
     let fixture = Fixture::new()?;
     let local = fixture.root.join(".silphscope");
     assert_success(&fixture.run(&["index"], Some(&local))?);
@@ -316,8 +316,8 @@ fn read_only_discovers_a_local_index_without_probing_or_creating_a_shared_base()
     assert_success(&expected);
     let before = snapshot(&fixture.work.0)?;
     let actual = fixture.run(&["find", "recoverable_marker", "--read-only"], None)?;
-    assert_success(&actual);
-    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.status.code(), Some(5));
+    assert!(actual.stdout.is_empty());
     let empty_override = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.work.0)
         .args(["find", "recoverable_marker", "--read-only", "-C"])
         .arg(&fixture.root)
@@ -329,8 +329,8 @@ fn read_only_discovers_a_local_index_without_probing_or_creating_a_shared_base()
         .env("USER", "silphscope-recovery-test")
         .env("SILPHSCOPE_INDEX_DIR", "")
         .output()?;
-    assert_success(&empty_override);
-    assert_eq!(empty_override.stdout, expected.stdout);
+    assert_eq!(empty_override.status.code(), Some(5));
+    assert!(empty_override.stdout.is_empty());
     assert!(
         snapshot(&fixture.work.0)? == before,
         "local read-only query wrote files"
@@ -365,7 +365,7 @@ fn every_read_only_command_and_state_leaves_the_filesystem_untouched() -> TestRe
     for args in commands {
         assert_eq!(read_only(args, None)?, (Some(0), true), "fresh {args:?}");
     }
-    let base = fixture.temp.join("silphscope-silphscope-recovery-test");
+    let base = fixture.work.0.join("managed/silphscope/graphs");
     set_writable(&base, false)?;
     let denied: Vec<_> = commands
         .iter()
@@ -909,7 +909,7 @@ fn failed_update_cannot_leave_new_facts_behind_an_old_file_table() -> TestResult
 fn default_index_reuse_does_not_create_or_remove_probe_entries() -> TestResult {
     let fixture = Fixture::new()?;
     assert_success(&fixture.run(&["index"], None)?);
-    let base = fixture.temp.join("silphscope-silphscope-recovery-test");
+    let base = fixture.work.0.join("managed/silphscope/graphs");
     let before = snapshot(&base)?;
     std::thread::sleep(std::time::Duration::from_millis(20));
     let output = fixture.run(&["find", "recoverable_marker"], None)?;
@@ -950,7 +950,7 @@ fn existing_shared_index_is_reused_when_the_base_cannot_create_entries() -> Test
 
     let fixture = Fixture::new()?;
     assert_success(&fixture.run(&["index"], None)?);
-    let base = fixture.temp.join("silphscope-silphscope-recovery-test");
+    let base = fixture.work.0.join("managed/silphscope/graphs");
     let permissions = fs::metadata(&base)?.permissions();
     fs::set_permissions(&base, fs::Permissions::from_mode(0o500))?;
     let result = fixture.run(&["find", "recoverable_marker"], None);
@@ -968,7 +968,7 @@ fn existing_shared_index_is_reused_when_the_base_cannot_create_entries() -> Test
 }
 
 #[test]
-fn shared_write_failure_falls_back_without_publishing_partial_state() -> TestResult {
+fn shared_write_failure_never_publishes_partial_state_or_a_second_index() -> TestResult {
     let fixture = Fixture::new()?;
     let marker_shard = xxhash_rust::xxh3::xxh3_64(b"lib.rs") % 64;
     let changed = (0..100)
@@ -977,7 +977,7 @@ fn shared_write_failure_falls_back_without_publishing_partial_state() -> TestRes
         .ok_or("missing second shard")?;
     fs::write(fixture.root.join(&changed), "pub fn original_marker() {}\n")?;
     assert_success(&fixture.run(&["index"], None)?);
-    let base = fixture.temp.join("silphscope-silphscope-recovery-test");
+    let base = fixture.work.0.join("managed/silphscope/graphs");
     let shared_derived = derived(&base)?;
     let blocked_shard = fact_shard(&shared_derived, "lib.rs")?;
     fs::remove_file(&blocked_shard)?;
@@ -1010,19 +1010,23 @@ fn shared_write_failure_falls_back_without_publishing_partial_state() -> TestRes
     assert_eq!(shared_read_only.status.code(), Some(5));
 
     let local = fixture.run(&["find", "updated_marker"], None)?;
-    assert_success(&local);
-    assert!(String::from_utf8_lossy(&local.stderr).contains(".silphscope"));
-    assert!(String::from_utf8_lossy(&local.stdout).contains("updated_marker"));
+    assert!(!local.status.success());
+    assert!(local.stdout.is_empty());
+    assert!(!fixture.root.join(".silphscope").exists());
     let before = snapshot(&fixture.work.0)?;
     for marker in ["recoverable_marker", "updated_marker"] {
         let output = fixture.run(&["find", marker, "--read-only"], None)?;
-        assert_success(&output);
-        assert!(String::from_utf8_lossy(&output.stdout).contains(marker));
+        assert_eq!(output.status.code(), Some(5));
+        assert!(output.stdout.is_empty());
     }
     assert!(
         snapshot(&fixture.work.0)? == before,
-        "read-only fallback wrote files"
+        "read-only wrote files"
     );
+    fs::remove_dir(&blocked_shard)?;
+    let recovered = fixture.run(&["find", "updated_marker"], None)?;
+    assert_success(&recovered);
+    assert!(String::from_utf8_lossy(&recovered.stdout).contains("updated_marker"));
     Ok(())
 }
 
@@ -1177,20 +1181,20 @@ fn writer_lock_does_not_lock_a_foreign_hard_link() -> TestResult {
 }
 
 #[test]
-fn invalid_default_lock_falls_back_without_touching_its_target() -> TestResult {
+fn invalid_default_lock_fails_without_touching_its_target() -> TestResult {
     use std::os::unix::fs::symlink;
 
     let fixture = Fixture::new()?;
     assert_success(&fixture.run(&["index"], None)?);
-    let base = fixture.temp.join("silphscope-silphscope-recovery-test");
+    let base = fixture.work.0.join("managed/silphscope/graphs");
     let path = derived(&base)?;
     let lock = path.parent().ok_or("missing index store")?.join("lock");
     let target = fixture.work.0.join("foreign");
     fs::remove_file(&lock)?;
     symlink(&target, &lock)?;
     let output = fixture.run(&["find", "recoverable_marker"], None)?;
-    assert_success(&output);
-    assert!(String::from_utf8_lossy(&output.stderr).contains(".silphscope"));
+    assert!(!output.status.success());
+    assert!(!fixture.root.join(".silphscope").exists());
     assert!(!target.exists());
     assert!(lock.is_symlink());
     Ok(())

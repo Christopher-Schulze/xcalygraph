@@ -1,6 +1,9 @@
 //! Root and index directory resolution (`docs/documentation.md`, Command line, `-C` and `--index-dir`).
 
 use std::env;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use super::error::AppError;
@@ -14,7 +17,7 @@ pub struct Workspace {
     /// Canonical root directory.
     pub root: PathBuf,
     pub store: Store,
-    /// Implicit shared base, retained when using the local fallback.
+    /// Only the managed base participates in automatic maintenance.
     pub default_base: Option<PathBuf>,
 }
 
@@ -34,35 +37,12 @@ impl Workspace {
                 root.display()
             )));
         }
-        let base = index_base(options.index_dir.as_deref(), &cwd);
-        let default_base = (options.index_dir.is_none()
-            && env::var_os("SILPHSCOPE_INDEX_DIR").is_none_or(|value| value.is_empty()))
-        .then(|| base.clone());
+        let (base, managed) = index_base(options.index_dir.as_deref(), &cwd)?;
+        let default_base = managed.then(|| base.clone());
         Ok(Self {
             store: Store::new(store::index_dir(&base, &root)),
             root,
             default_base,
-        })
-    }
-
-    /// Creates the implicit shared base only when the command actually needs to write there.
-    pub fn prepare_base(&self) -> Result<(), AppError> {
-        if let Some(base) = &self.default_base
-            && self.store.dir == store::index_dir(base, &self.root)
-        {
-            create_private(base).map_err(AppError::index_io("create shared index base"))?;
-        }
-        Ok(())
-    }
-
-    /// Local index for an implicit shared location; explicit locations have no fallback.
-    pub fn local_fallback(&self) -> Option<Self> {
-        let default_base = self.default_base.as_ref()?;
-        let local = store::index_dir(&self.root.join(LOCAL_DIR), &self.root);
-        (self.store.dir != local).then(|| Self {
-            root: self.root.clone(),
-            store: Store::new(local),
-            default_base: Some(default_base.clone()),
         })
     }
 
@@ -101,39 +81,122 @@ pub fn detect_root(cwd: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-/// Index directory inside the root when the shared location is not writable.
+/// Former fallback, excluded from scans and eligible for targeted cleanup only.
 pub const LOCAL_DIR: &str = ".silphscope";
 
-/// Index base: `--index-dir`, else `$SILPHSCOPE_INDEX_DIR`, else a per-user directory in the
-/// system temp directory. Indexes are disposable: a full build takes seconds, so the operating
-/// system's temp cleanup (reboot, unused files) bounds their number without a cleanup policy.
-pub fn index_base(flag: Option<&Path>, cwd: &Path) -> PathBuf {
+/// A caller-supplied base is never subject to automatic eviction.
+pub fn index_base(flag: Option<&Path>, cwd: &Path) -> Result<(PathBuf, bool), AppError> {
     if let Some(dir) = flag {
-        return absolute(cwd, dir);
+        return Ok((absolute(cwd, dir), false));
     }
     if let Some(dir) = env::var_os("SILPHSCOPE_INDEX_DIR").filter(|value| !value.is_empty()) {
-        return absolute(cwd, &PathBuf::from(dir));
+        return Ok((absolute(cwd, Path::new(&dir)), false));
     }
+    let (parent, _) =
+        temp_paths().map_err(AppError::index_io("locate private temporary storage"))?;
+    let base = parent.join("silphscope/graphs");
+    check_base(&base, false).map_err(AppError::index_io("check private graph storage"))?;
+    Ok((base, true))
+}
+
+/// Hosts may change TMPDIR on every invocation. Use the account's stable temp directory.
+/// A sandbox can explicitly relocate the entire managed tree, including legacy discovery.
+fn temp_paths() -> io::Result<(PathBuf, PathBuf)> {
+    if let Some(path) = env::var_os("SILPHSCOPE_TEMP_DIR").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err(io::Error::other("SILPHSCOPE_TEMP_DIR must be absolute"));
+        }
+        let path = path
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .zip(path.file_name())
+            .map_or_else(|| path.clone(), |(parent, name)| parent.join(name));
+        return Ok((path.clone(), path));
+    }
+    system_temp()
+}
+
+#[cfg(target_os = "macos")]
+fn system_temp() -> io::Result<(PathBuf, PathBuf)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buffer = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: the writable buffer has the supplied byte length. confstr includes the NUL.
+    let len = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    if len <= 1 || len > buffer.len() {
+        return Err(io::Error::other("user temporary directory unavailable"));
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(&buffer[..len - 1])).canonicalize()?;
+    Ok((path.clone(), path))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_temp() -> io::Result<(PathBuf, PathBuf)> {
+    let temp = PathBuf::from("/tmp").canonicalize()?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    Ok((temp.join(format!("user-{uid}")), temp))
+}
+
+pub fn legacy_base() -> Option<PathBuf> {
+    let (_, temp) = temp_paths().ok()?;
     let user = ["USER", "LOGNAME", "USERNAME"]
         .iter()
         .find_map(|name| env::var(name).ok().filter(|value| !value.is_empty()))
         .unwrap_or_else(|| "user".to_owned());
-    absolute(cwd, &env::temp_dir()).join(format!("silphscope-{user}"))
+    if user.contains('/') {
+        return None;
+    }
+    let base = temp.join(format!("silphscope-{user}"));
+    private_directory(&base).ok().map(|()| base)
 }
 
-/// Creates the index base readable by its owner only (the temp directory may be shared).
-fn create_private(base: &Path) -> std::io::Result<()> {
-    if base.is_dir() {
-        return Ok(());
-    }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
+fn private_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no preconditions.
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unsafe graph directory {}", path.display()),
+        ));
     }
-    builder.create(base)
+    Ok(())
+}
+
+pub fn check_base(base: &Path, create: bool) -> io::Result<()> {
+    let app = base
+        .parent()
+        .ok_or_else(|| io::Error::other("missing graph parent"))?;
+    let parent = app
+        .parent()
+        .ok_or_else(|| io::Error::other("missing temp parent"))?;
+    for path in [parent, app, base] {
+        match private_directory(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !create => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => create_private(path)?,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn create_private(base: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(base) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => private_directory(base),
+        Err(error) => Err(error),
+    }
 }
 
 fn absolute(cwd: &Path, path: &Path) -> PathBuf {
@@ -206,13 +269,15 @@ mod tests {
     #[test]
     fn flag_wins_and_relative_paths_are_absolute() -> std::io::Result<()> {
         let dir = TestDir::new("workspace-base")?;
-        let base = index_base(Some(Path::new("idx/new")), dir.path());
+        let (base, managed) =
+            index_base(Some(Path::new("idx/new")), dir.path()).map_err(io::Error::other)?;
+        assert!(!managed);
         assert_eq!(base, dir.path().join("idx/new"));
         Ok(())
     }
 
     #[test]
-    fn both_implicit_index_locations_are_excluded_from_both_walks() -> std::io::Result<()> {
+    fn managed_and_retired_locations_are_excluded_from_scans() -> std::io::Result<()> {
         let dir = TestDir::new("workspace-default-excluded")?;
         let root = dir.path().to_path_buf();
         let base = root.join("tmp/shared");
@@ -221,16 +286,10 @@ mod tests {
             root: root.clone(),
             default_base: Some(base.clone()),
         };
-        let local = shared
-            .local_fallback()
-            .ok_or_else(|| std::io::Error::other("missing fallback"))?;
-        for workspace in [&shared, &local] {
-            assert!(workspace.excluded().contains(&base));
-            for local in [LOCAL_DIR, former_name::LOCAL_DIR] {
-                assert!(workspace.excluded().contains(&root.join(local)));
-            }
+        assert!(shared.excluded().contains(&base));
+        for local in [LOCAL_DIR, former_name::LOCAL_DIR] {
+            assert!(shared.excluded().contains(&root.join(local)));
         }
-        assert!(local.local_fallback().is_none());
         Ok(())
     }
 
@@ -244,7 +303,7 @@ mod tests {
         create_private(&base)?;
         assert_eq!(std::fs::metadata(&base)?.permissions().mode() & 0o077, 0);
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o750))?;
-        create_private(&base)?;
+        assert!(create_private(&base).is_err());
         assert_eq!(
             std::fs::metadata(&base)?.permissions().mode() & 0o777,
             0o750
@@ -259,7 +318,7 @@ mod tests {
 
         let dir = TestDir::new("workspace-probe-file")?;
         let base = dir.path().join("base");
-        std::fs::create_dir(&base)?;
+        create_private(&base)?;
         let probe = base.join(format!(".probe.{}", std::process::id()));
         std::fs::write(&probe, b"preserve")?;
         let before = std::fs::metadata(&probe)?;
@@ -280,7 +339,7 @@ mod tests {
 
         let dir = TestDir::new("workspace-probe-link")?;
         let base = dir.path().join("base");
-        std::fs::create_dir(&base)?;
+        create_private(&base)?;
         let target = dir.path().join("target");
         std::fs::write(&target, b"preserve")?;
         let probe = base.join(format!(".probe.{}", std::process::id()));
@@ -337,7 +396,7 @@ mod tests {
     fn exhausted_probe_names_leave_all_existing_files_untouched() -> std::io::Result<()> {
         let dir = TestDir::new("workspace-probe-exhausted")?;
         let base = dir.path().join("base");
-        std::fs::create_dir(&base)?;
+        create_private(&base)?;
         for attempt in 0..128 {
             let name = if attempt == 0 {
                 format!(".probe.{}", std::process::id())

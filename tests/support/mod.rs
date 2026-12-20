@@ -60,6 +60,7 @@ pub fn command(program: impl AsRef<OsStr>, fixture: &Path) -> Command {
     command
         .env("HOME", fixture.join("home"))
         .env("TMPDIR", fixture)
+        .env("SILPHSCOPE_TEMP_DIR", fixture.join("managed"))
         .env("XDG_CONFIG_HOME", fixture.join("config"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")

@@ -34,7 +34,7 @@ impl AppError {
         move |error| Self::IndexIo(context, error)
     }
 
-    /// Only actual location failures can select a fallback, never lock contention or source I/O.
+    /// Only actual location failures suggest an explicit base, never lock contention or source I/O.
     pub fn is_index_location_failure(&self) -> bool {
         matches!(self, Self::IndexIo(_, error) if matches!(error.kind(),
             io::ErrorKind::PermissionDenied
@@ -64,7 +64,11 @@ impl fmt::Display for AppError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(context, error) | Self::IndexIo(context, error) => {
-                write!(formatter, "{context}: {error}")
+                write!(formatter, "{context}: {error}")?;
+                if self.is_index_location_failure() {
+                    formatter.write_str(" (choose a writable --index-dir)")?;
+                }
+                Ok(())
             }
             Self::Stale(reason) => write!(formatter, "{reason} (--read-only)"),
             Self::Ambiguous(text)
@@ -82,7 +86,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_distinguishes_index_location_from_source_and_lock_errors() {
+    fn location_hint_distinguishes_index_location_from_source_and_lock_errors() {
         for kind in [
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::ReadOnlyFilesystem,

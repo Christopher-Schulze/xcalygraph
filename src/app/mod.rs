@@ -61,9 +61,16 @@ pub fn run(invocation: &Invocation) -> Result<String, AppError> {
     } else {
         Mode::Write
     };
-    let (workspace, report, index) = prepare_workspace(workspace, mode)?;
+    let _pin = indexes::open_slot(&workspace, mode)?;
+    let report = refresh::refresh(&workspace, mode)?;
+    let index = open_index(&workspace, mode)?;
     if mode == Mode::Write {
-        workspace.store.mark_used();
+        let renewed = workspace.store.mark_used();
+        if (report.rebuilt || renewed)
+            && let Some(base) = &workspace.default_base
+        {
+            indexes::maintain(base, &workspace.store.dir, &workspace.root);
+        }
     }
     match invocation.command {
         CommandName::Index => Ok(format!(
@@ -90,51 +97,6 @@ pub fn run(invocation: &Invocation) -> Result<String, AppError> {
     }
 }
 
-/// Selects a local index only when an implicit shared index is actually unusable.
-fn prepare_workspace(
-    workspace: Workspace,
-    mode: Mode,
-) -> Result<(Workspace, refresh::Report, query::Index), AppError> {
-    match prepare_index(&workspace, mode) {
-        Ok((report, index)) => Ok((workspace, report, index)),
-        Err(error) => {
-            let retry = if mode == Mode::Write {
-                error.is_index_location_failure()
-            } else {
-                matches!(
-                    error,
-                    AppError::Stale(_) | AppError::Invalid(_) | AppError::IndexIo(..)
-                )
-            };
-            let Some(local) = workspace.local_fallback().filter(|_| retry) else {
-                return Err(error);
-            };
-            match prepare_index(&local, mode) {
-                Ok((report, index)) => {
-                    if mode == Mode::Write {
-                        eprintln!(
-                            "silphscope: index in {} (shared index unavailable); add {}/ to .gitignore",
-                            local.root.join(workspace::LOCAL_DIR).display(),
-                            workspace::LOCAL_DIR
-                        );
-                    }
-                    Ok((local, report, index))
-                }
-                Err(local_error)
-                    if mode == Mode::ReadOnly
-                        && matches!(
-                            local_error,
-                            AppError::Stale(_) | AppError::Invalid(_) | AppError::IndexIo(..)
-                        ) =>
-                {
-                    Err(error)
-                }
-                Err(local_error) => Err(local_error),
-            }
-        }
-    }
-}
-
 /// A search miss says what was searched, so the agent knows what it does and does not prove.
 fn with_coverage(message: String, note: Option<String>) -> String {
     match note {
@@ -147,24 +109,6 @@ fn no_match(terms: &str) -> String {
     format!(
         "no match for '{terms}' in selected indexed names, signatures, docs and body words; rg checks exact text"
     )
-}
-
-fn prepare_index(
-    workspace: &Workspace,
-    mode: Mode,
-) -> Result<(refresh::Report, query::Index), AppError> {
-    if mode == Mode::Write {
-        workspace.prepare_base()?;
-    }
-    let report = refresh::refresh(workspace, mode)?;
-    // Building a new index is the moment a shared base grows: clear what is left of gone roots.
-    if report.rebuilt
-        && let Some(base) = &workspace.default_base
-    {
-        indexes::prune_orphans(base);
-    }
-    let index = open_index(workspace, mode)?;
-    Ok((report, index))
 }
 
 /// Opens the derived image and, only for writable operations, repairs it once from facts.
