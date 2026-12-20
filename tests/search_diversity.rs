@@ -79,6 +79,52 @@ fn different_query_evidence_in_one_file_survives_duplicate_siblings() -> Result<
 }
 
 #[test]
+fn find_keeps_complementary_operations_ahead_of_repeated_mentions() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("codec.py"),
+        "def pack_message(data): return data\ndef pack_header(data): return data\n",
+    )?;
+    for n in 0..24 {
+        fs::write(
+            root.join(format!("client{n}.py")),
+            format!(
+                "def client_{n}(message, header):\n    return pack_header(message) + pack_message(header)\n"
+            ),
+        )?;
+    }
+    for query in [
+        "find both packing the message and packing the header",
+        "pack_header pack_message",
+    ] {
+        let out = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0)
+            .args(["find", query, "--json", "-b", "600", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(work.0.join("index"))
+            .output()?;
+        let answer = String::from_utf8(out.stdout)?;
+        assert!(out.status.success(), "{answer}");
+        let first = answer
+            .lines()
+            .filter(|l| l.contains("\"t\":\"sym\""))
+            .take(5)
+            .collect::<Vec<_>>();
+        for name in ["pack_message", "pack_header"] {
+            assert!(
+                first
+                    .iter()
+                    .any(|l| l.contains("codec.py") && l.contains(name)),
+                "{answer}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn related_word_forms_find_definitions_without_hiding_exact_matches() -> Result<(), Box<dyn Error>>
 {
     let work = TempDir::new()?;

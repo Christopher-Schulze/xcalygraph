@@ -40,7 +40,7 @@ pub struct Hit {
     pub score: f32,
 }
 
-/// Scores every candidate of the query; sorted by score, then path, then line.
+/// Score candidates and reserve early positions for complementary operations.
 pub fn search(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
     let Some(name) = exact_symbol_name(query) else {
         return search_terms(index, filter, query);
@@ -90,6 +90,133 @@ fn exact_name_token(word: &str) -> &str {
     .trim_end_matches(['.', ',', ';', ':', '?', '!'])
 }
 
+/// For a list of identifiers, a declaration is stronger evidence than
+/// another body that happens to mention every name in the list.
+fn identifier_list(query: &str) -> bool {
+    let mut count = 0;
+    for word in query.split_whitespace() {
+        let word = exact_name_token(word);
+        if !word.contains('_') && !word.chars().skip(1).any(char::is_uppercase) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 1
+}
+
+fn paired_request(query: &str) -> bool {
+    let mut both = false;
+    for word in query.split_whitespace() {
+        if word.eq_ignore_ascii_case("together") || (both && word.eq_ignore_ascii_case("and")) {
+            return true;
+        }
+        both |= word.eq_ignore_ascii_case("both");
+    }
+    false
+}
+
+/// Compare normalized names without changing the indexed vocabulary.
+/// Stemming leaves an extra doubled consonant in scanning and the
+/// nominal suffix in inspection.
+fn operation_term(term: &str, token: &str) -> bool {
+    if matches!(
+        term,
+        "find" | "locat" | "both" | "together" | "its" | "their"
+    ) {
+        return false;
+    }
+    term == token
+        || (token.len() >= 4
+            && (term.strip_suffix("ion") == Some(token)
+                || (term.len() == token.len() + 1
+                    && term.starts_with(token)
+                    && token.as_bytes().last() == term.as_bytes().last())))
+}
+
+/// Preserve the leading result. A pair with complementary name evidence
+/// from the same file is more useful than repeated mentions of one role.
+fn complementary_hits(
+    index: &Index,
+    filter: &Filter,
+    query: &str,
+    terms: &[String],
+    hits: &mut [Hit],
+) {
+    if !query
+        .split_whitespace()
+        .any(|w| w.eq_ignore_ascii_case("and") || w.eq_ignore_ascii_case("together"))
+        || terms.len() > u64::BITS as usize
+    {
+        return;
+    }
+    use crate::domain::graph::EdgeKind;
+    // Outgoing records are target-sorted by the segment permutation.
+    let linked = |from: u32, to: u32| {
+        let edges = index.derived.outgoing(from);
+        let start = edges.partition_point(|edge| edge.node < to);
+        edges[start..]
+            .iter()
+            .take_while(|edge| edge.node == to)
+            .any(|edge| {
+                filter.edge(edge) && matches!(edge.kind(), EdgeKind::Calls | EdgeKind::Tests)
+            })
+    };
+    let mut buffer = String::new();
+    // Bound comparison work even when every hit belongs to the same module.
+    const MAX_PARTNERS: usize = 32;
+    let mut candidates = smallvec::SmallVec::<[(usize, u32, u64, bool); MAX_PARTNERS]>::new();
+    let mut best = None;
+    for (pos, hit) in hits.iter().take(512).enumerate() {
+        let Node::Symbol(symbol) = index.node(hit.node) else {
+            continue;
+        };
+        if !symbol.kind().is_callable() {
+            continue;
+        }
+        let mut mask = 0u64;
+        let mut complete = true;
+        search::for_each_token(index.string(symbol.name), &mut buffer, |token| {
+            if let Some(i) = terms.iter().position(|term| operation_term(term, token)) {
+                mask |= 1 << i;
+            } else if !search::is_stopword(token) {
+                complete = false;
+            }
+        });
+        if mask == 0 {
+            continue;
+        }
+        for &(other, file, prev, prior_complete) in &candidates {
+            if file != symbol.file || mask & !prev == 0 || prev & !mask == 0 {
+                continue;
+            }
+            let covered_terms = (mask | prev).count_ones();
+            let shared = (mask & prev).count_ones();
+            let covered = complete && prior_complete;
+            if !covered && other >= DETAILED_HITS {
+                continue;
+            }
+            let related = linked(hits[other].node, hit.node) || linked(hit.node, hits[other].node);
+            if !related && (!covered || shared == 0) {
+                continue;
+            }
+            let score = (covered, shared, covered_terms, related);
+            if best.is_none_or(|(prior, _, _)| score > prior) {
+                best = Some((score, other, pos));
+            }
+        }
+        if candidates.len() < MAX_PARTNERS && (complete || pos < DETAILED_HITS) {
+            candidates.push((pos, symbol.file, mask, complete));
+        }
+    }
+    if let Some((_, a, b)) = best {
+        if a > 0 {
+            hits[1..=a].rotate_right(1);
+        }
+        let slot = if a == 0 { 1 } else { 2 };
+        hits[slot..=b].rotate_right(1);
+    }
+}
+
 fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
     let terms = search::query_terms(query);
     if terms.is_empty() {
@@ -119,6 +246,11 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
     crate::infra::alloc_stats::stage("find-candidates");
     let raw = query.trim().to_lowercase().replace([' ', '_', '-'], "");
     let ascii_query = raw.is_ascii();
+    let identifiers: HashSet<&str> = if identifier_list(query) {
+        query.split_whitespace().map(exact_name_token).collect()
+    } else {
+        HashSet::new()
+    };
     let qualified_query =
         (query.contains('.') || query.contains("::")).then(|| query.trim().replace("::", "."));
     let max_log_rank = derived
@@ -200,6 +332,7 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
             let coverage = matched as f32 / terms.len() as f32;
             let mut score = bm25 * coverage.powf(COORD_EXPONENT);
             let mut rank = 0.0;
+            let mut named = false;
             if let Node::Symbol(symbol) = index.node(node) {
                 let name = index.string(symbol.name);
                 let exact_name = if ascii_query && name.is_ascii() {
@@ -210,8 +343,9 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
                 } else {
                     name.to_lowercase().replace('_', "") == raw
                 };
-                // Only the whole query naming the symbol earns the bonus; single terms are already
-                // weighted by the name field, and a bonus per term lets common words win.
+                // Explicit identifier lists can name a test and production code
+                // together. Keep the name bonus independent of the file role.
+                named = !identifiers.is_empty() && identifiers.contains(name);
                 if exact_name {
                     score += EXACT_NAME_BONUS;
                 }
@@ -227,7 +361,9 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
             }
             Hit {
                 node,
-                score: score * index.role_weight(node) + RANK_WEIGHT * rank,
+                score: score * index.role_weight(node)
+                    + RANK_WEIGHT * rank
+                    + if named { EXACT_NAME_BONUS } else { 0.0 },
             }
         })
         .collect();
@@ -274,6 +410,7 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
         let is_file = hit.node >= symbol_count;
         shown_files.insert(file) || !is_file
     });
+    complementary_hits(index, filter, query, &terms, &mut hits);
     crate::infra::alloc_stats::stage("find-finalize");
     hits
 }
@@ -425,10 +562,14 @@ fn render_answer_body(
     let Some(first) = hits.first() else {
         return render(index, hits, json, budget);
     };
-    // A single hit leads by definition.
-    if hits
-        .get(1)
-        .is_some_and(|second| first.score < second.score * DOMINANCE)
+    // An excerpt for a single dominant hit can consume all the space for its partner.
+    if identifier_list(query)
+        || paired_request(query)
+        || hits
+            .iter()
+            .skip(1)
+            .take(3)
+            .any(|second| first.score < second.score * DOMINANCE)
     {
         return render_connected(index, filter, hits, json, budget);
     }
