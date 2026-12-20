@@ -272,9 +272,10 @@ mod support {
     }
 }
 
-#[cfg(all(test, feature = "lang-go"))]
+#[cfg(all(test, any(feature = "lang-go", feature = "lang-typescript")))]
 #[allow(clippy::expect_used)]
 mod tests {
+    #[cfg(feature = "lang-go")]
     use super::go;
     use super::support::first_difference;
     use crate::domain::filetype::FileType;
@@ -283,6 +284,7 @@ mod tests {
     /// The engine side of the oracle, mirroring the dispatch for a Src-role Go file:
     /// grammar pack plus the SQL post-parse, before the shared tails (terms, doc, lines)
     /// that production applies to both paths alike.
+    #[cfg(feature = "lang-go")]
     fn engine_parsed(path: &str, source: &[u8]) -> Parsed {
         let (pack, language, query) =
             super::super::lang::lookup_for_source(FileType::Go, path, Some(source))
@@ -300,6 +302,7 @@ mod tests {
     }
 
     /// Ok(true) when the fast path produced identical facts, Ok(false) on bail.
+    #[cfg(feature = "lang-go")]
     fn check(path: &str, source: &[u8]) -> Result<bool, String> {
         let engine = engine_parsed(path, source);
         let (pack, _, _) = super::super::lang::lookup_for_source(FileType::Go, path, Some(source))
@@ -313,6 +316,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-go")]
     const FIXTURES: &[&str] = &[
         "package p\nfunc F() {}\n",
         "package p\nimport \"fmt\"\nvar _ = fmt.Sprint\nfunc F() { fmt.Println(1) }\n",
@@ -357,6 +361,7 @@ mod tests {
         "package p\nfunc f() { stmts[i].Pos(); rows[0].Close(); xs[1:2].Run(); m[k].Get(); a.b[j].Name() }\nvar stmts []T\nvar rows []T\nvar xs []T\nvar m map[string]T\nvar i, j, k, key2 int\ntype T struct{}\ntype U struct{ b []T }\nvar a U\n",
     ];
 
+    #[cfg(feature = "lang-go")]
     #[test]
     fn differential_oracle_fixtures() {
         let mut diffs = Vec::new();
@@ -369,6 +374,7 @@ mod tests {
         assert!(diffs.is_empty(), "{}", diffs.join("\n"));
     }
 
+    #[cfg(feature = "lang-go")]
     #[test]
     fn differential_oracle_bails_on_invalid_go() {
         let invalid: &[&[u8]] = &[
@@ -390,6 +396,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-go")]
     fn corpus_go_files() -> Vec<std::path::PathBuf> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("research/corpora/sqlc");
         let mut files = Vec::new();
@@ -415,6 +422,7 @@ mod tests {
 
     /// Gate sample: the first 48 corpus Go files by path (all of them when the corpus is
     /// smaller). Skips silently when the gitignored corpus is absent.
+    #[cfg(feature = "lang-go")]
     #[test]
     fn differential_oracle_corpus_sample() {
         let files = corpus_go_files();
@@ -433,6 +441,7 @@ mod tests {
 
     /// Full-corpus oracle with bail-share report: `cargo test -- --ignored differential_oracle_corpus_full`
     /// (the gate's `--all` mode runs it when the corpus is present).
+    #[cfg(feature = "lang-go")]
     #[test]
     #[ignore = "full-corpus differential; run with --ignored"]
     fn differential_oracle_corpus_full() {
@@ -489,6 +498,7 @@ mod tests {
     /// fixture, plus sampled brace insertions, must bail or match the engine
     /// exactly. Invalid-code agreement is the hard half of fact identity: the skim
     /// may never accept a mutation the engine's error recovery shapes differently.
+    #[cfg(feature = "lang-go")]
     #[test]
     fn differential_oracle_mutations() {
         let mut diffs = Vec::new();
@@ -528,6 +538,7 @@ mod tests {
 
     /// Paired single-thread extraction throughput on the frozen sqlc Go corpus:
     /// fast skim vs tree-sitter engine over the same bytes, best of 3 rounds.
+    #[cfg(feature = "lang-go")]
     #[test]
     #[ignore = "throughput measurement"]
     fn go_throughput_paired() {
@@ -570,6 +581,7 @@ mod tests {
     // `.tsx`/`.jsx` (JSX), `.js`/`.cjs` (tree-based CommonJS post-parse) and
     // ambient augmentations; the oracle proves identical-or-bail everywhere.
 
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
         (
             "x.ts",
@@ -824,6 +836,7 @@ mod tests {
     ];
 
     /// Text the grammar reads differently from the language; the skim leaves it to the engine.
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_GRAMMAR_QUIRKS: &[(&str, &str)] = &[
         ("x.ts", "f<typeof import(\"x\")>(y);\n"),
         ("x.ts", "let e: import(\"m\").Foo[] = [];\n"),
@@ -859,6 +872,7 @@ mod tests {
         ("x.mjs", "import { a as import } from \"x\";\n"),
     ];
 
+    #[cfg(feature = "lang-typescript")]
     fn ts_file_type(path: &str) -> Option<FileType> {
         let ext = path.rsplit('.').next()?.to_ascii_lowercase();
         match ext.as_str() {
@@ -868,12 +882,16 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-typescript")]
     fn engine_parsed_ts(path: &str, source: &[u8]) -> Parsed {
         let file_type = ts_file_type(path).expect("TS fixture path");
         let (pack, language, query) =
             super::super::lang::lookup_for_source(file_type, path, Some(source)).expect("TS pack");
         // Mirror the production dispatch (`extract/mod.rs`): CommonJS facts precede SQL on
         // JavaScript files except `.mjs`; every other pack shape gets SQL only.
+        #[cfg(not(feature = "lang-javascript"))]
+        let post_parse: engine::PostParse = super::super::sql::post_parse;
+        #[cfg(feature = "lang-javascript")]
         let post_parse: engine::PostParse =
             if file_type == FileType::JavaScript && !path.ends_with(".mjs") {
                 |source, root, parsed, capture_identities| {
@@ -895,6 +913,7 @@ mod tests {
     }
 
     /// Ok(true) when the TS skim produced identical facts, Ok(false) on bail.
+    #[cfg(feature = "lang-typescript")]
     fn check_ts(path: &str, source: &[u8]) -> Result<bool, String> {
         let Some(file_type) = ts_file_type(path) else {
             return Ok(false);
@@ -920,6 +939,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
     fn commonjs_only_identifies_stable_callables() -> std::io::Result<()> {
         use crate::domain::facts::SourceIdentityKind;
@@ -979,6 +999,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     fn corpus_ts_files() -> Vec<std::path::PathBuf> {
         let mut files = Vec::new();
         for repo in ["axios", "express", "hono", "ky"] {
@@ -1017,6 +1038,7 @@ mod tests {
 
     /// Capture probe: `TS_PROBE_FILE=path cargo test -- --ignored ts_capture_probe` prints
     /// every javascript.scm capture with node kind and byte range.
+    #[cfg(feature = "lang-javascript")]
     #[test]
     #[ignore = "development probe"]
     fn ts_capture_probe() {
@@ -1061,6 +1083,7 @@ mod tests {
 
     /// Single-file probe: `TS_PROBE_FILE=path cargo test -- --ignored ts_probe_file` prints
     /// both fact sets with TS_DUMP and the verdict.
+    #[cfg(feature = "lang-typescript")]
     #[test]
     #[ignore = "development probe"]
     fn ts_probe_file() {
@@ -1072,6 +1095,7 @@ mod tests {
 
     /// Span probe: `TS_PROBE_FILE=path cargo test -- --ignored ts_span_probe` prints the
     /// fast and engine span lists side by side.
+    #[cfg(feature = "lang-typescript")]
     #[test]
     #[ignore = "development probe"]
     fn ts_span_probe() {
@@ -1097,6 +1121,7 @@ mod tests {
         eprintln!("engine spans: {:?}", engine.spans);
     }
 
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
     fn differential_oracle_ts_fixtures() {
         let mut failures = Vec::new();
@@ -1117,6 +1142,7 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
     fn differential_oracle_ts_corpus_sample() {
         let files = corpus_ts_files();
@@ -1134,6 +1160,7 @@ mod tests {
     }
 
     /// Full TS/JS corpus oracle with bail-share report (ignored; run with `--ignored`).
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
     #[ignore = "full-corpus differential; run with --ignored"]
     fn differential_oracle_ts_corpus_full() {
@@ -1181,6 +1208,7 @@ mod tests {
 
     /// Source around the last token the skim read before it bailed, marked `>>`; a file refused
     /// before or after parsing has none.
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     fn bail_context(source: &[u8]) -> String {
         let Some(byte) = super::typescript::LAST_BAIL.take() else {
             return "outside the parser".to_owned();
@@ -1201,6 +1229,7 @@ mod tests {
     /// skim verdicts over every `.js`/`.cjs`/`.mjs` file under `/Applications` or the directory
     /// `JS_PROBE_ROOT`, with bail classes grouped by the source around the bail position.
     /// Measurement harness for the skim recall tasks; ignored by default.
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
     #[ignore = "large-tree measurement probe; run with --ignored"]
     fn probe_js_bails_applications() {
@@ -1323,6 +1352,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
     fn differential_oracle_ts_mutations() {
         let mut diffs = Vec::new();
@@ -1361,6 +1391,7 @@ mod tests {
 
     /// Token mutations of the corpus files: a deleted, replaced or inserted token, or a line
     /// break between two tokens, must give the engine's facts or a bail.
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
     #[ignore = "full-corpus differential; run with --ignored"]
     fn differential_oracle_ts_corpus_mutations() {
@@ -1426,6 +1457,7 @@ mod tests {
 
     /// Paired single-thread extraction throughput on the frozen TS/JS corpora:
     /// fast skim vs tree-sitter engine over the same bytes, best of 3 rounds.
+    #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
     #[ignore = "throughput measurement"]
     fn ts_throughput_paired() {

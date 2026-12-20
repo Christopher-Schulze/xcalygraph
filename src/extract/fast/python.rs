@@ -3227,39 +3227,30 @@ impl<'a> Parser<'a> {
         let kw = self.bump()?;
         let start = self.toks[kw].start;
         let line = self.toks[kw].line;
-        let mut expanded: Vec<Import> = Vec::new();
         if from_import {
-            // Leading dots and the module name.
-            let spec_first = self.peek()?;
-            let mut spec_end = self.toks[spec_first].end;
+            // Validate the shape here. Only the language hook materializes imports.
             let mut saw_dot = false;
             while self
                 .peek()
                 .is_some_and(|index| self.is_punct_tok(index, b'.'))
             {
-                let dot = self.bump()?;
-                spec_end = self.toks[dot].end;
+                self.bump()?;
                 saw_dot = true;
             }
             if self.peek().is_some_and(|index| {
                 self.toks[index].kind == Tok::Word && !self.is_word_tok(index, "import")
             }) {
-                let name = self.bump()?;
-                spec_end = self.toks[name].end;
+                self.bump()?;
                 while self
                     .peek()
                     .is_some_and(|index| self.is_punct_tok(index, b'.'))
                 {
                     self.bump()?;
-                    let part = self.expect_ident_token()?;
-                    spec_end = self.toks[part].end;
+                    self.expect_ident_token()?;
                 }
             } else if !saw_dot {
                 return bail();
             }
-            let spec = self
-                .text_of(self.toks[spec_first].start, spec_end)
-                .to_owned();
             self.expect_word("import")?;
             let parenthesized = self
                 .peek()
@@ -3269,31 +3260,18 @@ impl<'a> Parser<'a> {
                 self.nest += 1;
             }
             loop {
-                let name = if self
+                if self
                     .peek()
                     .is_some_and(|index| self.is_punct_tok(index, b'*'))
                 {
                     self.bump()?;
-                    "*".to_owned()
                 } else {
-                    let tok = self.expect_ident_token()?;
-                    self.tok_text(tok).to_owned()
-                };
-                let alias = if self.peek_word("as") {
+                    self.expect_ident_token()?;
+                }
+                if self.peek_word("as") {
                     self.bump()?;
-                    let tok = self.expect_ident_token()?;
-                    Some(Name::from(self.tok_text(tok)))
-                } else {
-                    None
-                };
-                expanded.push(Import {
-                    spec: Name::from(spec.as_str()),
-                    names: vec![Name::from(name.as_str())],
-                    alias,
-                    line,
-                    reexport: false,
-                    type_only: false,
-                });
+                    self.expect_ident_token()?;
+                }
                 if self
                     .peek()
                     .is_some_and(|index| self.is_punct_tok(index, b','))
@@ -3319,34 +3297,18 @@ impl<'a> Parser<'a> {
             }
         } else {
             loop {
-                let first_tok = self.expect_ident_token()?;
-                let mut spec_end = self.toks[first_tok].end;
+                self.expect_ident_token()?;
                 while self
                     .peek()
                     .is_some_and(|index| self.is_punct_tok(index, b'.'))
                 {
                     self.bump()?;
-                    let part = self.expect_ident_token()?;
-                    spec_end = self.toks[part].end;
+                    self.expect_ident_token()?;
                 }
-                let spec = self
-                    .text_of(self.toks[first_tok].start, spec_end)
-                    .to_owned();
-                let alias = if self.peek_word("as") {
+                if self.peek_word("as") {
                     self.bump()?;
-                    let tok = self.expect_ident_token()?;
-                    Some(Name::from(self.tok_text(tok)))
-                } else {
-                    None
-                };
-                expanded.push(Import {
-                    spec: Name::from(spec.as_str()),
-                    names: Vec::new(),
-                    alias,
-                    line,
-                    reexport: false,
-                    type_only: false,
-                });
+                    self.expect_ident_token()?;
+                }
                 if self
                     .peek()
                     .is_some_and(|index| self.is_punct_tok(index, b','))
@@ -3358,11 +3320,11 @@ impl<'a> Parser<'a> {
             }
         }
         let end = self.last_end();
-        // The engine expands the statement text through the language hook; the
-        // token parse above only validates the shape and finds the end.
-        if let engine::ImportExpansion::Text(expand) = self.hooks.expand_import {
-            expanded = expand(self.text_of(start, end), line, false);
-        }
+        let mut expanded = match self.hooks.expand_import {
+            engine::ImportExpansion::Text(expand) => expand(self.text_of(start, end), line, false),
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            engine::ImportExpansion::Tree(_) => return bail(),
+        };
         let is_future = from_import
             && !expanded.is_empty()
             && expanded.iter().all(|import| import.spec == "__future__");

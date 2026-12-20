@@ -267,6 +267,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-python")]
     fn python() -> Result<Language, &'static str> {
         packs()
             .iter()
@@ -275,6 +276,7 @@ mod tests {
             .ok_or("python pack")
     }
 
+    #[cfg(feature = "lang-python")]
     fn match_count(language: &Language, source: &[u8], query: &Query) -> Option<usize> {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(language).ok()?;
@@ -288,6 +290,7 @@ mod tests {
         Some(count)
     }
 
+    #[cfg(feature = "lang-python")]
     #[test]
     fn queries_without_analysis_keep_every_match() -> Result<(), Box<dyn std::error::Error>> {
         let language = python()?;
@@ -319,6 +322,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "lang-python")]
     #[test]
     fn saturated_query_marks_extraction_incomplete() -> Result<(), Box<dyn std::error::Error>> {
         let language = python()?;
@@ -351,6 +355,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "lang-python")]
     #[test]
     fn only_the_analysis_rejects_impossible_patterns() -> Result<(), Box<dyn std::error::Error>> {
         let language = python()?;

@@ -130,7 +130,10 @@ fn patch(def: &GrammarDef, base: *const std::ffi::c_void) -> usize {
     Box::leak(boxed).as_ptr() as usize
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(grammar_patched_julia, grammar_patched_ocaml, grammar_patched_fortran)
+))]
 mod tests {
     fn tables_match(def: &super::GrammarDef, patched: usize, dense: *const u8) -> bool {
         let patched_base = patched as *const u8;

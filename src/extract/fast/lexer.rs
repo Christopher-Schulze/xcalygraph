@@ -444,7 +444,7 @@ impl<'a> Lexer<'a> {
     /// are split at `${` substitutions (segment tokens are `RawStr`, the `${` rides
     /// at the end of the opening segment, substitution braces are ordinary tokens,
     /// and the closing `}` switch resumes segment scanning).
-    #[cfg(feature = "lang-typescript")]
+    #[cfg(any(test, feature = "lang-typescript"))]
     pub fn new_ts(src: &'a [u8]) -> Self {
         // `#!/usr/bin/env node` is a line of its own, not a comment; the grammar skips a byte
         // order mark.
