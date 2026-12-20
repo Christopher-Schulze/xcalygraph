@@ -550,32 +550,55 @@ fn render_connected(
     let leading: Vec<u32> = hits.iter().take(CHAIN_HITS).map(|hit| hit.node).collect();
     let chains = path::chains(index, filter, &leading, MAX_CHAINS);
     crate::infra::alloc_stats::stage("answer-chains");
-    // Single pass after the chains, like [`render`]: stop before the first
-    // hit that overflows (no at-least-one rule here, as before).
-    let detailed = detailed_hits(json);
     let mut writer = Writer::new(json, budget);
     for (start, links) in &chains {
         path::write_chain(index, &mut writer, *start, links);
     }
-    let mut count = 0;
+    finish_hits(index, writer, hits, 0)
+}
+
+/// Preserve every fitting hit in rank order. JSON records are self-contained,
+/// so a shorter callable can still fit after an oversized signature.
+/// Probe only the next two positions, without displacing an earlier record.
+fn finish_hits(index: &Index, mut writer: Writer, hits: &[Hit], start: usize) -> String {
+    let json = writer.is_json();
+    let mut shown = start;
     if !writer.is_full() {
-        count = hits.len();
-        for (position, hit) in hits.iter().enumerate() {
-            let snapshot = writer.snapshot();
-            index.write_hit(
+        let mut blocked_at = None;
+        for (position, hit) in hits.iter().enumerate().skip(start) {
+            if let Some(first_cut) = blocked_at {
+                if position > first_cut + 2 {
+                    break;
+                }
+                if !matches!(index.node(hit.node), Node::Symbol(sym) if sym.kind().is_callable()) {
+                    continue;
+                }
+            }
+            let snapshot = json.then(|| writer.snapshot());
+            if index.write_hit(
                 &mut writer,
                 hit.node,
                 json.then_some(hit.score),
-                position < detailed,
-            );
-            if writer.is_full() {
+                position < detailed_hits(json),
+            ) {
+                shown += 1;
+                if blocked_at.is_some() {
+                    break;
+                }
+            } else if let Some(snapshot) = snapshot {
                 writer.restore(snapshot);
-                count = position;
-                break;
+                if position == 0 {
+                    break;
+                }
+                blocked_at.get_or_insert(position);
+            } else {
+                // A failed text item is atomic and already counted as cut.
+                writer.skip(hits.len() - position - 1);
+                return writer.finish();
             }
         }
     }
-    writer.skip(hits.len() - count);
+    writer.skip(hits.len() - shown);
     writer.finish()
 }
 
@@ -637,52 +660,28 @@ fn render_answer_body(
         return render_connected(index, filter, hits, json, budget);
     }
     let lines = excerpt(index, root, first.node, query);
-    // Single pass (TASK 232), like [`render`]: the former binary search
-    // re-rendered every probe prefix, neighbours and verification included.
-    // The first hit (with its excerpt block) is always kept, as the
-    // search's low bound of one did; later hits roll back on overflow.
-    let detailed = detailed_hits(json);
     let mut writer = Writer::new(json, budget);
-    let mut count = hits.len();
-    for (position, hit) in hits.iter().enumerate() {
-        let snapshot = writer.snapshot();
-        index.write_hit(
-            &mut writer,
-            hit.node,
-            json.then_some(hit.score),
-            position < detailed,
-        );
-        if position == 0 {
-            for (line, text) in &lines {
-                let shown = match line {
-                    Some(line) => format!("    {line} {text}"),
-                    None => format!("    {text}"),
-                };
-                writer.line(
-                    &shown,
-                    &[
-                        ("t", Value::Str("source")),
-                        ("line", Value::Int(u64::from(line.unwrap_or(0)))),
-                        ("text", Value::Str(text)),
-                    ],
-                );
-            }
-            show::neighbours(index, filter, &mut writer, hit.node, NEIGHBOURS);
-            show::verification(index, filter, &mut writer, hit.node, TESTS, CARD_INDENT);
+    index.write_hit(&mut writer, first.node, json.then_some(first.score), true);
+    writer.with_details(|writer| {
+        for (line, text) in &lines {
+            let shown = match line {
+                Some(line) => format!("    {line} {text}"),
+                None => format!("    {text}"),
+            };
+            writer.line(
+                &shown,
+                &[
+                    ("t", Value::Str("source")),
+                    ("line", Value::Int(u64::from(line.unwrap_or(0)))),
+                    ("text", Value::Str(text)),
+                ],
+            );
         }
-        if writer.is_full() {
-            if position == 0 {
-                count = 1;
-            } else {
-                writer.restore(snapshot);
-                count = position;
-            }
-            break;
-        }
-    }
+        show::neighbours(index, filter, writer, first.node, NEIGHBOURS);
+        show::verification(index, filter, writer, first.node, TESTS, CARD_INDENT);
+    });
     crate::infra::alloc_stats::stage("answer-body-search");
-    writer.skip(hits.len() - count);
-    writer.finish()
+    finish_hits(index, writer, hits, 1)
 }
 
 /// Lines of a symbol's body worth reading: all of a short one, otherwise its start and the lines

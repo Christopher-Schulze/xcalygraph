@@ -29,9 +29,9 @@ Flags: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,method`, `--exact` (d
 
 ## Reading the output
 
-- `<line> <signature>` lines group under file paths (`<line> <name>` after the first two hits); `:N` = same file as the line above. A printed `path:line` works as NAME. Indented below the top hit: `<line> <code>` from its body, `+N lines` left out, `<` caller, `>` callee, `t` test, `r` command to run it.
+- Under each path, `<line> <signature>` becomes `<line> <name>` after two hits. `:N` reuses the last file. Use `path:line` as NAME. Top hit details include `<line> <code>`, `+N lines` omitted, `<` caller, `>` callee, `t` test, `r` run command.
 - Card: `m` member, `f` fields, `^` supertype, `v` implementation, `t` direct test, `t2` via caller (JSON `n` 1/2, `@2` test to caller, `@` caller to target), `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
 - `impact`: `t` test reaching the change, `r` its test command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.
-- `+N more` means truncated: narrow with `-p`/`-k` or raise `-b`.
+- `+N more` means truncated. Narrow with `-p`/`-k` or raise `-b`. Keep prior hits since JSON `find` can skip a long hit.
 
 Exit codes: 0 answer, 2 usage error, 3 ambiguous NAME (repeat with a candidate), 4 no match. Never commit `.silphscope/` (fallback index).

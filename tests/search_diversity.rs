@@ -79,6 +79,77 @@ fn different_query_evidence_in_one_file_survives_duplicate_siblings() -> Result<
 }
 
 #[test]
+fn json_keeps_full_hits_after_a_non_fitting_record() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    for stem in ["a", &"b".repeat(132), &"c".repeat(131), "d"] {
+        fs::write(
+            root.join(format!("{stem}.py")),
+            "def flatten(data): return data\n",
+        )?;
+    }
+    let run = |budget: usize| -> Result<String, Box<dyn Error>> {
+        let out = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0)
+            .args(["find", "exact symbol flatten", "--json", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(work.0.join("index"))
+            .arg("-b")
+            .arg(budget.to_string())
+            .output()?;
+        assert!(out.status.success() && out.stdout.len() <= budget * 3);
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    let all = run(1200)?;
+    let rows: Vec<_> = all.lines().collect();
+    assert_eq!(rows.len(), 4, "{all}");
+    assert!(
+        rows[0].contains("a.py") && rows[3].contains("d.py"),
+        "{all}"
+    );
+    // The writer reserves 26 bytes for the JSON truncation notice.
+    let boundary = (rows[0].len() + rows[3].len() + 2 + 26).div_ceil(3);
+    let short = run(boundary)?;
+    assert_eq!(
+        short,
+        format!("{}\n{}\n{{\"t\":\"more\",\"n\":2}}\n", rows[0], rows[3])
+    );
+    let tight = run(boundary - 1)?;
+    assert_eq!(tight, format!("{}\n{{\"t\":\"more\",\"n\":3}}\n", rows[0]));
+    Ok(())
+}
+
+#[test]
+fn find_groups_later_hits_under_the_file_of_the_excerpt() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("paths.py"),
+        "def normalize_path(path):\n    return path.strip()\n\ndef normalize_path_helper(path): return path\n",
+    )?;
+    let out = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0)
+        .args(["find", "normalize_path", "-C"])
+        .arg(&root)
+        .arg("--index-dir")
+        .arg(work.0.join("index"))
+        .output()?;
+    let answer = String::from_utf8(out.stdout)?;
+    assert!(
+        out.status.success() && answer.contains("return path.strip()"),
+        "{answer}"
+    );
+    assert!(answer.contains("  4 def normalize_path_helper"), "{answer}");
+    assert_eq!(
+        answer.lines().filter(|l| *l == "paths.py").count(),
+        1,
+        "{answer}"
+    );
+    Ok(())
+}
+
+#[test]
 fn find_uses_local_spelling_evidence_for_actions_and_compounds() -> Result<(), Box<dyn Error>> {
     let work = TempDir::new()?;
     let root = work.0.join("root");

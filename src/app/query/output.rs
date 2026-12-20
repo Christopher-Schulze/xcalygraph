@@ -194,6 +194,14 @@ impl Writer {
         self.full = false;
     }
 
+    /// Indented details belong to the parent hit. A following symbol
+    /// in the same file can reuse its path even across a source excerpt.
+    pub(super) fn with_details(&mut self, render: impl FnOnce(&mut Self)) {
+        let parent = self.current_file.take();
+        render(self);
+        self.current_file = parent;
+    }
+
     /// Bytes still available before the truncation line.
     pub fn remaining(&self) -> usize {
         self.limit.saturating_sub(self.out.len())
