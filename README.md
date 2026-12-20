@@ -12,11 +12,13 @@ One static binary turns any repository into a precise, verifiable map of symbols
 
 [Install](#install) · [Why](#why) · [Commands](#commands) · [Benchmarks](#benchmarks) · [Languages](#languages) · [How it works](#how-it-works) · [Documentation](docs/documentation.md) · [Releases](https://github.com/Christopher-Schulze/xcalygraph/releases)
 
-Coding agents spend most of their tokens finding things: grepping, opening whole files, and following calls by hand. SilphScope does that work up front and hands the agent the facts it needs, each with `path:line` so it can verify instead of trust.
+An agent tracing a change needs to know where a symbol is defined, who calls it and which tests reach it. SilphScope brings those links together with `path:line` references the agent can check.
 
 ## Install
 
 **macOS & Linux**
+
+If the [latest release](https://github.com/Christopher-Schulze/xcalygraph/releases/latest) is still 0.2.0, **build from source** to use `silphscope`. The 0.2.0 installer uses the previous command name.
 
 ```bash
 curl -fsSL https://github.com/Christopher-Schulze/xcalygraph/releases/latest/download/install.sh | bash
@@ -26,17 +28,18 @@ curl -fsSL https://github.com/Christopher-Schulze/xcalygraph/releases/latest/dow
 
 ```bash
 git clone https://github.com/Christopher-Schulze/xcalygraph && cd xcalygraph
-cargo build --release && target/release/silphscope install
+cargo build --release --locked && target/release/silphscope install
 ```
 
-Both install the binary to `~/.local/bin`, the agent skill to `~/.agents/skills/silphscope/`, and link it for Claude Code when `~/.claude` exists. Your agent then uses SilphScope on its own; the first query builds the index. Update with `silphscope update`. Pinned versions, uninstalling and the installer's checks: [documentation](docs/documentation.md#installation-and-releases).
+SilphScope installs its binary to `~/.local/bin`, maintains a single agent skill in `~/.agents/skills/silphscope/` and links it for Claude Code automatically when `~/.claude` exists. `silphscope update` keeps both in sync. The first query builds the index. See [installation and releases](docs/documentation.md#installation-and-releases).
 
 ## Why
 
 - **Built for agents**: dense, line-oriented output with a stable vocabulary, a token budget on every query, and the most relevant facts first. No decoration, no prose.
-- **Verifiable**: every fact carries file and line. Inferred edges are marked `?`, and ambiguous names stay ambiguous instead of being guessed.
-- **Precomputed analyses**: change impact with the exact test command to run, dead code, unused exports, cycles, layers, stale doc references, env drift and hidden coupling from git history.
-- **Always fresh**: every query checks for changes first (about 30 ms on a 7,500-file repository when nothing changed) and re-extracts only the files that did.
+- **Verifiable context.** Follow relationships back to their source locations. Inspect individual call sites and test paths with `show --all`. Inferred relationships are marked `?`.
+- **Change impact.** Trace affected symbols, discover tests that reach them and get suggested test commands.
+- **Controlled context size.** Set an output budget with `-b`, narrow results by path, language or symbol kind, and exclude inferred relationships with `--exact`.
+- **Automatically up to date.** Every query checks for changes and reuses existing analysis. No background process, no file watcher, no manual reindexing. Use `--read-only` to prevent automatic updates.
 - **Fast and lean**: parallel tree-sitter extraction, a zero-copy memory-mapped index, content hashes per file, atomic shard rewrites.
 - **Deterministic**: the same tree always gives byte-identical output.
 - **Self-contained**: one binary with the agent skill embedded. No LLM calls, no interpreter, no service, no network except `update`.
@@ -56,36 +59,52 @@ silphscope impact --diff            # what your uncommitted changes affect
 |---|---|
 | `map` | How is this repository laid out and run? Languages, largest modules with their top symbols, entrypoints, tasks (Makefile, scripts, CI jobs, services) with what they run, hubs, API operations and framework routes with their handlers, cycles, layers, external dependencies, env vars. |
 | `find TERMS...` | Where is X? Ranked symbols and files (BM25F plus graph rank). A named environment variable or qualified configuration key can show its definition, reads, writes, documentation and relevant tests together. |
-| `show NAME` | What is X? Signature, doc, members, fields, supertypes, implementations, callers, callees, tests, env reads. |
+| `show NAME [--all]` | What is X? Signature, doc, members, fields, supertypes, implementations, callers, callees, tests, env reads. |
 | `impact NAME... \| --diff [REV]` | What does this change affect? Dependents, tests reaching them, test commands to run. |
 | `path FROM TO` | How does A reach B? The shortest dependency path. |
 | `audit` | What should be cleaned up? Dead code, unused exports, cycles, stale doc references, env drift, unreferenced assets, files changed together without a static link, hotspots. |
 | `index`, `ls`, `clean`, `install`, `update`, `version`, `help` | Index control and housekeeping, installation, self-update, versions, syntax. |
 
-Every query takes a token budget (`-b N`), path, language and kind filters (`-p`, `-l`, `-k`) and `--exact` to drop inferred facts. `silphscope help` lists all flags; NAME accepts qualified names, `path:line`, file paths or a unique bare name.
+`-b N` allows up to N estimated tokens (3 bytes each). Use `-p`, `-l` and `-k` to filter by path, language and kind. `silphscope help` lists all flags. NAME accepts qualified names, `path:line`, file paths or a unique bare name.
 
 ## Benchmarks
 
-Real agent runs: headless Codex (`gpt-6-luna`, reasoning `max`) answering 90 questions on three code bases in isolated copies. Ranges span two runs with one answer per question and arm, so differences of a few points are within noise.
+### Context quality
 
-| arm | correct | total tokens per answer | time per answer |
-|---|---|---|---|
-| **SilphScope** | **83 to 87 %** | **70,000 to 78,000** | 16 to 21 s |
-| `rg` and reading files | 85 % | 71,000 to 72,000 | 14 to 18 s |
-| Graphify | 87 to 89 % | 119,000 to 150,000 | 22 to 48 s |
+**SilphScope retrieved every required definition in 208 of 216 searches (96.3%)** with one `find` text response per question. Another 24 searches checked for symbols known to be absent.
 
-So far SilphScope answers these "where is X" questions about as well and as cheaply as plain search, at roughly half of Graphify's cost. On the largest of the three code bases it used about 40 % fewer tokens than `rg`; on the two smaller ones it cost the same or more. Questions about callers, impact and change planning, where search is weakest, are not part of this set yet.
+| Search task | SilphScope | Graphify |
+|---|---:|---:|
+| Single-definition retrieval | **100%** (144/144) | 45.8% (66/144) |
+| Multi-definition retrieval | **88.9%** (64/72) | 26.4% (19/72) |
+| Missing-symbol detection | **100%** (24/24) | 50% (12/24) |
+| Output budget compliance | **100%** (240/240) | 10.4% (25/240) |
 
-Building and updating the index, same files for both tools:
+Both tools received a 600-token budget. We counted a search as complete only if it returned every required definition. We scored the saved Graphify 0.9.97 responses in full, including those exceeding 1,800 bytes.
 
-| corpus | tool | full build | peak memory | index on disk | update after one edit |
-|---|---|---|---|---|---|
-| [hono](https://github.com/honojs/hono) (TypeScript, 577 files) | SilphScope | **0.32 s** | **51 MB** | **1.44 MiB** | **94 ms** |
-| | Graphify | 4.55 s | 202 MB | 7.46 MiB | 3.85 s |
-| [Graphify](https://github.com/Graphify-Labs/graphify) source (Python, 1,111 files) | SilphScope | **0.56 s** | **102 MB** | **7.20 MiB** | **145 ms** |
-| | Graphify | 18.70 s | 918 MB | 59.66 MiB | 12.65 s |
+The [240 development questions](scripts/benchmarks/questions/sealed/manifest.json) cover eight public repositories. They measure source-location coverage. [Earlier Codex runs](docs/documentation.md#measured-results) measured final answer accuracy and total token use separately.
 
-Compiler-index comparisons report source-located target agreement, recall and unknown cases separately across ten corpora. On a frozen suite of 240 source-verified questions in eight corpora, a retained development run of `find` returned every required definition for 91 % of the positive questions at 600 tokens (Graphify at 2,000 tokens: 56 %) and no false hits on absent symbols (Graphify: 12 of 24). Method, limitations and reproduction: [documentation](docs/documentation.md#measured-results).
+### Performance
+
+**SilphScope** checks for changes on each search. The last column measures the cost of updating the index after adding one function to an existing file.
+
+| Repository | Files indexed | Initial indexing | Search | One-file update |
+|---|---:|---:|---:|---:|
+| [ripgrep](https://github.com/BurntSushi/ripgrep/tree/91f5d22ef48bde459d90a8c7dbeab416e97d0f2b) | 225 | 209 ms | 7.5 ms | 68.6 ms |
+| [Tokio](https://github.com/tokio-rs/tokio/tree/5fb19a83dcd29e63fbd1c185c3a478607b67bd67) | 900 | 405 ms | 13.1 ms | 169 ms |
+| [VS Code](https://github.com/microsoft/vscode/tree/7c72ad73f2ddda8ff3036e6e7ec7d6e1e5e7295e) | 21,739 | 15.49 s | 60.9 ms | 9.27 s |
+| [Linux 3.0](https://cdn.kernel.org/pub/linux/kernel/v3.x/linux-3.0.tar.xz) (historical) | 36,771 | 44.06 s | 159 ms | 17.87 s |
+
+We ran **Graphify 0.9.97** on the same ripgrep and Tokio sources with the same search terms and edits. Its default update also generates HTML and a report.
+
+| Repository | Initial indexing | Search | One-file update |
+|---|---:|---:|---:|
+| ripgrep | 2.81 s | 296 ms | 2.57 s |
+| Tokio | 8.40 s | 638 ms | 9.09 s |
+
+We stopped two builds at 180 seconds. SilphScope did not finish Linux 6.12 and Graphify did not finish VS Code. We did not time Graphify on either kernel source tree.
+
+Measured December 21, 2026 with SilphScope [50536aa](https://github.com/Christopher-Schulze/xcalygraph/commit/50536aac5f69ced48d07ff899aa6e127a208d81b). Times include CLI startup. Index and update times are medians of three runs on ripgrep and Tokio and single observations on the larger projects. Search times are medians on an unchanged index at a requested budget of 600 tokens. We searched for `SearcherBuilder`, `JoinSet`, `DisposableStore` and `try_to_wake_up` respectively.
 
 ## Languages
 
@@ -131,12 +150,12 @@ About 60 languages and formats, each resolved by its own module rules rather tha
 ## How it works
 
 ```
-walk (gitignore aware, parallel) -> stat diff -> hash candidates -> extract changed files (tree-sitter, parallel)
+walk (gitignore aware, parallel) -> stat diff -> hash candidates -> extract changed files in parallel
   -> rewrite affected fact shards -> resolve all facts to one symbol graph -> rank, modules, cycles, layers, search index
   -> derived file (fixed-size records, memory-mapped, read zero-copy)
 ```
 
-- **Extraction** runs one generic tree-sitter query engine. Each language is a query file plus small hooks.
+- **Extraction** uses fast scanners for common language patterns, tree-sitter queries for syntax and dedicated readers for documents and assets.
 - **Resolution** follows each language's module rules: lexical scope, imports, the same module, receiver typing through bindings, call results and field chains, then interface and trait dispatch.
 - **Storage**: SilphScope keeps one disposable graph per project in a private temporary `silphscope/graphs/` directory. Queries refresh it on demand. `silphscope ls` lets you inspect and remove individual graphs. `silphscope clean` clears all verified idle graphs.
 - **Correctness gates**: golden fact and edge fixtures per language, byte-identical output across thread counts, edge precision and recall against compiler indexes, and a retrieval evaluation against Graphify.
