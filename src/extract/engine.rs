@@ -3421,12 +3421,14 @@ fn assemble(assembly: Assembly) -> Parsed {
     }
     // Rust and Lua bindings can expire before a later use in the same symbol.
     if !lua && !path.ends_with(".rs") {
+        let python = path.ends_with(".py") || path.ends_with(".pyi");
         let mut seen_values = HashSet::new();
         let first: Vec<bool> = facts_refs
             .iter()
             .map(|entry| {
                 let reference = &entry.reference;
                 !reference.kind.is_value_access()
+                    || (python && reference.qualifier.is_some())
                     || seen_values.insert((
                         reference.kind,
                         reference.name.as_str(),

@@ -1982,6 +1982,110 @@ fn impact_stops_after_reachable_frontiers_are_exhausted() -> TestResult {
 }
 
 #[test]
+fn show_all_keeps_each_call_byte_across_refresh() -> TestResult {
+    let dir = TempDir::new("show-each-call")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    dir.write(
+        "repo/api.py",
+        "def sink(value): pass\ndef decoy(value): pass\n",
+    )?;
+    let show = |name: &str, extra: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let mut args = vec!["show", name, "--json", "-b", "8000"];
+        args.extend_from_slice(extra);
+        let output = run_in(&root, &index, &args)?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    for (step, body) in [
+        "    sink(1)\r\n    sink('ä'); sink(3)",
+        "    sink(1)\r\n    decoy('ä'); sink(3)",
+        "    decoy(1)\r\n    sink('ä'); sink(3)",
+        "    decoy(1)\r\n    sink('ä'); decoy(3)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!("from api import sink, decoy\r\ndef send():\r\n{body}\r\n");
+        dir.write("repo/send.py", &source)?;
+        let expected: Vec<_> = source
+            .match_indices("sink(")
+            .map(|(byte, _)| byte)
+            .collect();
+        for name in ["send", "sink"] {
+            let expanded = show(name, &["--all"])?;
+            let compact = show(name, &[])?;
+            assert!(!compact.contains("\"t\":\"site\""), "{compact}");
+            let sites: Vec<_> = expanded
+                .lines()
+                .filter(|line| {
+                    line.contains("\"t\":\"site\"")
+                        && line.contains("\"role\":\"calls\"")
+                        && line.contains("sink")
+                })
+                .collect();
+            assert_eq!(sites.len(), expected.len(), "step {step}: {expanded}");
+            for (record, byte) in sites.iter().zip(&expected) {
+                let line = source[..*byte].lines().count();
+                assert!(
+                    record.contains(&format!("\"byte\":{byte},"))
+                        && record.contains(&format!("\"line\":{line},"))
+                        && record.contains("send.py")
+                        && record.contains("\"conf\":\"exact\""),
+                    "{record}"
+                );
+            }
+        }
+        let fresh = dir.0.join(format!("fresh-{step}"));
+        let answer = run_in(
+            &root,
+            &fresh,
+            &["show", "sink", "--json", "-b", "8000", "--all"],
+        )?;
+        assert!(answer.status.success());
+        assert_eq!(String::from_utf8(answer.stdout)?, show("sink", &["--all"])?);
+    }
+    Ok(())
+}
+
+#[test]
+fn show_all_filters_each_site_and_keeps_clean_file_occurrences() -> TestResult {
+    let dir = TempDir::new("show-site-confidence")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    dir.write(
+        "repo/app/service.py",
+        include_str!("fixtures/resolve/python-app/app/service.py"),
+    )?;
+    dir.write(
+        "repo/app/store/db.py",
+        include_str!("fixtures/resolve/python-app/app/store/db.py"),
+    )?;
+    let card = |extra: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let mut args = vec!["show", "app/store/db.py:11", "--all"];
+        args.extend_from_slice(extra);
+        let output = run_in(&root, &index, &args)?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let before = card(&[])?;
+    assert!(
+        before.contains(":16+284 calls ") && before.contains(":19+363 calls? "),
+        "{before}"
+    );
+    let exact = card(&["--exact"])?;
+    assert!(
+        exact.contains(":16+284 calls ") && !exact.contains(":19+363"),
+        "{exact}"
+    );
+    dir.write("repo/unrelated.py", "def extra(): pass\n")?;
+    assert_eq!(before, card(&[])?);
+    let small = card(&["-b", "60"])?;
+    assert!(small.len() <= 180 && small.contains("more"), "{small}");
+    Ok(())
+}
+
+#[test]
 fn show_indirect_test_confidence_includes_the_caller_edge() -> TestResult {
     let dir = TempDir::new("show-test-confidence")?;
     let root = dir.0.join("repo");

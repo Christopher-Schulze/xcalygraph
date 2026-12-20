@@ -93,6 +93,10 @@ pub struct Edge {
     pub confidence: Confidence,
     /// Line of the reference in the source's file.
     pub line: u32,
+    /// Zero-based file byte, or NO_BYTE when the producer only knows a line.
+    pub byte: u32,
+    /// A file-level load can belong to a nested symbol (one-based file-local ordinal).
+    pub owner: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +240,8 @@ pub struct Graph {
     /// resolver assembly, empty on graphs built without it.
     pub stable_ids: Vec<u64>,
     pub edges: Vec<Edge>,
+    /// Full groups with distinct witnesses. Never traversed as graph adjacency.
+    pub occurrences: Vec<Edge>,
     pub modules: Vec<Module>,
     pub module_edges: Vec<ModuleEdge>,
     pub externals: Vec<External>,

@@ -9,9 +9,9 @@ Maps any directory (repository, server, documents) from its files, no LLM: the f
 
 ## Pick the command
 
-- Behavior described in words ("where is X handled"): `silphscope find WORDS`. A clear top hit comes with its source lines and neighbours: answer from it without another call. Otherwise `~` lines show how the leading hits connect (`>line` is the relation's site).
+- Behavior in words: `silphscope find WORDS`. Answer from a clear top hit with source and neighbours. Otherwise `~` links hits (`>line` locates the relation).
 - Where/how: name the symbol that performs the behavior, not its constructor, helper or callee.
-- A name you already know: `silphscope show NAME` (signature, members, callers, callees, tests); no prefixes or quotes around NAME.
+- Known caller, symbol or test: `silphscope show NAME`. For repeats use `show NAME --all` (`@` direct site, `+N` zero-based file byte if known).
 - New codebase or directory: `map` first.
 - Who breaks? `impact NAME` or `impact --diff`. Review with `audit`. `path FROM TO` follows dependencies (test calls too). `<` is reverse.
 - Inside documents (Markdown, PDF, Office): `find`; hits name section or page.

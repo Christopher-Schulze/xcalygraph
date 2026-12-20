@@ -10,7 +10,7 @@ use crate::domain::corpus::{DirFingerprint, RuleInput};
 use crate::domain::facts::{Coverage, FLAG_TYPESCRIPT_AUGMENTATION, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{
-    Confidence, EdgeKind, FLAG_TYPESCRIPT_GLOBAL_INTERFACE, Graph, STABLE_SEGMENTS, SiteKind,
+    Confidence, Edge, EdgeKind, FLAG_TYPESCRIPT_GLOBAL_INTERFACE, Graph, STABLE_SEGMENTS, SiteKind,
     path_segment,
 };
 use crate::domain::hash::FastMap;
@@ -64,7 +64,7 @@ pub struct EdgeRecord {
     pub line: u32,
     pub kind: u8,
     pub confidence: u8,
-    pub pad: [u8; 2],
+    pub position: u16,
 }
 
 #[repr(C)]
@@ -228,7 +228,9 @@ mod section {
     pub const DIR_FINGERPRINTS: usize = 26;
     /// Consulted rule files, sorted by path (TASK 232).
     pub const RULE_INPUTS: usize = 27;
-    pub const COUNT: usize = 28;
+    pub const OCCURRENCE_GROUPS: usize = 28;
+    pub const OCCURRENCES: usize = 29;
+    pub const COUNT: usize = 30;
     /// Per-segment sections of the image format, after the global slots. The global
     /// SYMBOLS/FORWARD/REVERSE slots stay empty in an image.
     pub const SEG_KINDS: usize = 7;
@@ -307,6 +309,8 @@ struct Built {
     fields: Vec<FieldsRecord>,
     tokens: Vec<TokenRecord>,
     sites: Vec<SiteRecord>,
+    occurrence_groups: Vec<OccurrenceGroup>,
+    occurrences: Vec<u8>,
     postings: Vec<u8>,
     lengths: Vec<LengthRecord>,
     averages: [f32; FIELDS],
@@ -325,8 +329,11 @@ struct Built {
 fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]) -> Built {
     let graph = &mut graph;
     let nodes = graph.node_count();
-    let (forward_offsets, forward) = adjacency(nodes, graph, false);
-    let (reverse_offsets, reverse) = adjacency(nodes, graph, true);
+    let (positions, occurrence_groups, occurrences) = encode_occurrences(graph);
+    graph.occurrences = Vec::new();
+    let (forward_offsets, forward) = adjacency(nodes, graph, &positions, false);
+    let (reverse_offsets, reverse) = adjacency(nodes, graph, &positions, true);
+    drop(positions);
     crate::infra::alloc_stats::stage("derive-adjacency");
     // The search index only needs the names of callers; edges are its peak's largest input. It
     // runs before the records exist and is the last reader of the body words.
@@ -533,6 +540,8 @@ fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]
         fields,
         tokens,
         sites,
+        occurrence_groups,
+        occurrences,
         postings: index.postings,
         lengths: index.lengths,
         averages: index.averages,
@@ -631,10 +640,21 @@ fn permute(mut graph: Graph) -> (Graph, SegmentRanges, Vec<u32>) {
             symbol
         })
         .collect();
-    for edge in &mut graph.edges {
+    for edge in graph.edges.iter_mut().chain(&mut graph.occurrences) {
         edge.source = node(edge.source);
         edge.target = node(edge.target);
     }
+    graph.occurrences.sort_unstable_by_key(|edge| {
+        (
+            edge.source,
+            edge.target,
+            edge.kind,
+            edge.line,
+            edge.byte,
+            edge.owner,
+            edge.confidence,
+        )
+    });
     graph.edges.sort_by_key(|edge| {
         (
             edge.source,
@@ -713,6 +733,8 @@ pub fn build_image<R>(
     sections[section::FIELDS] = bytemuck::cast_slice(&built.fields);
     sections[section::TOKENS] = bytemuck::cast_slice(&built.tokens);
     sections[section::SITES] = bytemuck::cast_slice(&built.sites);
+    sections[section::OCCURRENCE_GROUPS] = bytemuck::cast_slice(&built.occurrence_groups);
+    sections[section::OCCURRENCES] = &built.occurrences;
     sections[section::POSTINGS] = &built.postings;
     sections[section::LENGTHS] = bytemuck::cast_slice(&built.lengths);
     sections[section::AVERAGES] = bytemuck::cast_slice(&built.averages);
@@ -805,9 +827,81 @@ pub fn build_image<R>(
     sink(&sections)
 }
 
+/// Existing CSR padding holds a one-based byte (zero means unavailable).
+/// Only repeated groups, large offsets and file loads with a local owner
+/// need an external record. Both traversal directions share that record.
+const EXTENDED: u16 = u16::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct OccurrenceGroup {
+    source: u32,
+    target: u32,
+    // Low byte is the kind. The upper 56 bits address the encoded stream.
+    offset_kind: u64,
+}
+
+impl OccurrenceGroup {
+    fn key(&self) -> (u32, u32, u8) {
+        (self.source, self.target, self.offset_kind as u8)
+    }
+
+    fn offset(&self) -> usize {
+        (self.offset_kind >> 8) as usize
+    }
+}
+
+fn encode_occurrences(graph: &Graph) -> (Vec<u16>, Vec<OccurrenceGroup>, Vec<u8>) {
+    let mut codes = Vec::with_capacity(graph.edges.len());
+    let mut groups = Vec::new();
+    let mut encoded = Encoder::default();
+    let key = |edge: &Edge| (edge.source, edge.target, edge.kind);
+    let mut repeats = graph
+        .occurrences
+        .chunk_by(|a, b| key(a) == key(b))
+        .peekable();
+    for edge in &graph.edges {
+        let sites = if let Some(group) = repeats.next_if(|group| key(&group[0]) == key(edge)) {
+            group
+        } else {
+            let code = edge.byte.wrapping_add(1);
+            if edge.owner == 0 && code < u32::from(EXTENDED) {
+                codes.push(code as u16);
+                continue;
+            }
+            std::slice::from_ref(edge)
+        };
+        codes.push(EXTENDED);
+        groups.push(OccurrenceGroup {
+            source: edge.source,
+            target: edge.target,
+            offset_kind: ((encoded.bytes.len() as u64) << 8) | edge.kind as u64,
+        });
+        encoded.var_usize(sites.len());
+        let (mut line, mut byte) = (0, 0);
+        for site in sites {
+            let flags = u64::from(site.confidence == Confidence::Inferred)
+                | (u64::from(site.owner != 0) << 1);
+            encoded.var((u64::from(site.line - line) << 2) | flags);
+            encoded.signed(i64::from(site.byte) - i64::from(byte));
+            if site.owner != 0 {
+                encoded.var_u32(site.owner);
+            }
+            line = site.line;
+            byte = site.byte;
+        }
+    }
+    (codes, groups, encoded.bytes)
+}
+
 /// CSR adjacency by counting sort: `graph.edges` is sorted by source, and a stable placement
 /// by target keeps the reverse lists in source order.
-fn adjacency(nodes: usize, graph: &Graph, reverse: bool) -> (Vec<u32>, Vec<EdgeRecord>) {
+fn adjacency(
+    nodes: usize,
+    graph: &Graph,
+    positions: &[u16],
+    reverse: bool,
+) -> (Vec<u32>, Vec<EdgeRecord>) {
     let mut offsets = vec![0u32; nodes + 1];
     for edge in &graph.edges {
         let from = if reverse { edge.target } else { edge.source };
@@ -818,7 +912,7 @@ fn adjacency(nodes: usize, graph: &Graph, reverse: bool) -> (Vec<u32>, Vec<EdgeR
     }
     let mut cursor: Vec<u32> = offsets[..nodes].to_vec();
     let mut records = vec![EdgeRecord::zeroed(); graph.edges.len()];
-    for edge in &graph.edges {
+    for (edge, &position) in graph.edges.iter().zip(positions) {
         let (from, to) = if reverse {
             (edge.target, edge.source)
         } else {
@@ -830,7 +924,7 @@ fn adjacency(nodes: usize, graph: &Graph, reverse: bool) -> (Vec<u32>, Vec<EdgeR
             line: edge.line,
             kind: edge.kind as u8,
             confidence: edge.confidence as u8,
-            pad: [0; 2],
+            position,
         };
         *slot += 1;
     }
@@ -1215,6 +1309,9 @@ impl Derived {
             && derived.cast::<ExternalRecord>(section::EXTERNALS).is_some()
             && derived.cast::<EnvRecord>(section::ENVS).is_some()
             && derived.cast::<SiteRecord>(section::SITES).is_some()
+            && derived
+                .cast::<OccurrenceGroup>(section::OCCURRENCE_GROUPS)
+                .is_some()
             && derived.cast::<FieldsRecord>(section::FIELDS).is_some()
             && derived.cast::<TokenRecord>(section::TOKENS).is_some()
             && derived.cast::<LengthRecord>(section::LENGTHS).is_some()
@@ -1325,7 +1422,8 @@ impl Derived {
     /// sections. Segment adjacency verifies on access.
     fn verify_open_sections(&self) -> bool {
         use section::SEG_SYMBOLS as SYMBOLS_BY_SEGMENT;
-        const GLOBALS: [usize; 15] = [
+        const GLOBALS: [usize; 16] = [
+            section::OCCURRENCE_GROUPS,
             section::STRING_OFFSETS,
             section::FILES,
             section::MODULES,
@@ -1429,6 +1527,8 @@ impl Derived {
             section::FILES,
             section::SURFACE_HASHES,
             section::AMBIGUOUS_BY_FILE,
+            section::OCCURRENCE_GROUPS,
+            section::OCCURRENCES,
             section::SITES,
             section::STALE,
             section::NAME_HASHES,
@@ -1637,6 +1737,88 @@ impl Derived {
 
     pub fn envs(&self) -> &[EnvRecord] {
         self.slice(section::ENVS)
+    }
+
+    /// Expand a direct relation in source order without allocating or resolving by name.
+    pub fn visit_occurrences(
+        &self,
+        source: u32,
+        target: u32,
+        record: &EdgeRecord,
+        mut visit: impl FnMut(Edge),
+    ) {
+        let mut edge = Edge {
+            source,
+            target,
+            kind: record.kind(),
+            confidence: if record.is_exact() {
+                Confidence::Exact
+            } else {
+                Confidence::Inferred
+            },
+            line: record.line,
+            byte: u32::from(record.position).wrapping_sub(1),
+            owner: 0,
+        };
+        if record.position != EXTENDED {
+            visit(edge);
+            return;
+        }
+        let groups = self.slice::<OccurrenceGroup>(section::OCCURRENCE_GROUPS);
+        let Ok(index) =
+            groups.binary_search_by_key(&(source, target, record.kind), OccurrenceGroup::key)
+        else {
+            return;
+        };
+        let bytes = self.container.section(section::OCCURRENCES);
+        let start = groups[index].offset();
+        let end = groups
+            .get(index + 1)
+            .map_or(bytes.len(), OccurrenceGroup::offset);
+        let Some(data) = bytes.get(start..end) else {
+            return;
+        };
+        if !self
+            .container
+            .verify_range(section::OCCURRENCES, start..end)
+        {
+            return;
+        }
+        let mut decoder = Decoder::new(data);
+        let Ok(count) = decoder.len() else { return };
+        edge.line = 0;
+        edge.byte = 0;
+        for _ in 0..count {
+            let (Ok(packed), Ok(delta)) = (decoder.var(), decoder.signed()) else {
+                return;
+            };
+            let Some(line) = u32::try_from(packed >> 2)
+                .ok()
+                .and_then(|d| edge.line.checked_add(d))
+            else {
+                return;
+            };
+            let Some(byte) = i64::from(edge.byte)
+                .checked_add(delta)
+                .and_then(|pos| u32::try_from(pos).ok())
+            else {
+                return;
+            };
+            edge.confidence = if packed & 1 == 0 {
+                Confidence::Exact
+            } else {
+                Confidence::Inferred
+            };
+            edge.line = line;
+            edge.byte = byte;
+            edge.owner = if packed & 2 == 0 {
+                0
+            } else {
+                let Ok(owner) = decoder.var_u32() else { return };
+                owner
+            };
+            visit(edge);
+        }
     }
 
     pub fn sites(&self) -> &[SiteRecord] {
@@ -1967,6 +2149,8 @@ mod tests {
             kind,
             confidence: Confidence::Exact,
             line,
+            byte: crate::domain::facts::NO_BYTE,
+            owner: 0,
         }
     }
 
@@ -1986,6 +2170,14 @@ mod tests {
                 symbol(1, 2, "delta", "alpha.gamma.delta", 8),
             ],
             stable_ids: Vec::new(),
+            occurrences: vec![
+                edge(0, 2, EdgeKind::Calls, 10),
+                Edge {
+                    byte: 70000,
+                    confidence: Confidence::Inferred,
+                    ..edge(0, 2, EdgeKind::Calls, 11)
+                },
+            ],
             // Old numbering: symbols 0..4, files 4 (zeta), 5 (alpha), 6 (mid).
             edges: vec![
                 edge(0, 2, EdgeKind::Calls, 10),
@@ -2067,6 +2259,25 @@ mod tests {
         assert_eq!(symbols[delta as usize].parent, gamma);
         let members: Vec<u32> = derived.members(gamma).collect();
         assert_eq!(members, [delta]);
+        let mut sites = Vec::new();
+        for record in derived
+            .incoming(gamma)
+            .iter()
+            .filter(|record| record.node == alpha)
+        {
+            derived.visit_occurrences(alpha, gamma, record, |edge| sites.push(edge));
+        }
+        assert_eq!(
+            sites,
+            [
+                edge(alpha, gamma, EdgeKind::Calls, 10),
+                Edge {
+                    byte: 70000,
+                    confidence: Confidence::Inferred,
+                    ..edge(alpha, gamma, EdgeKind::Calls, 11)
+                },
+            ]
+        );
         let expected: [(u32, u32, EdgeKind, u32); 7] = [
             (alpha, gamma, EdgeKind::Calls, 10),
             (gamma, alpha, EdgeKind::Uses, 3),

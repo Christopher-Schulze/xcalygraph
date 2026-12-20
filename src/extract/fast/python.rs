@@ -6111,7 +6111,9 @@ impl<'a> Parser<'a> {
             let mut seen: FastSet<(RefKind, String, Option<String>, Option<u32>)> =
                 FastSet::default();
             refs.retain(|reference| {
+                // A later attribute read can observe a different binding.
                 !reference.kind.is_value_access()
+                    || reference.qualifier.is_some()
                     || seen.insert((
                         reference.kind,
                         reference.name.to_string(),

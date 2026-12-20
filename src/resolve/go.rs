@@ -404,6 +404,8 @@ impl<'a> Index<'a> {
                         kind: EdgeKind::Embeds,
                         confidence: Confidence::Exact,
                         line: embed.line,
+                        byte: crate::domain::facts::NO_BYTE,
+                        owner: 0,
                     });
                 }
             }

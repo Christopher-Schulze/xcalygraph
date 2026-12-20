@@ -12,7 +12,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 pub const MAGIC: [u8; 8] = *b"SILPHSC\x00";
 /// Bumped on every incompatible change of any index file layout.
-pub const FORMAT_VERSION: u32 = 35;
+pub const FORMAT_VERSION: u32 = 36;
 /// Block size of the per-section checksum table (the last directory entry).
 const BLOCK: usize = 64 * 1024;
 const HEADER_LEN: usize = 64;

@@ -72,7 +72,10 @@ impl Index<'_> {
             if target == file {
                 continue;
             }
-            let at = site(facts, SourceIdentityKind::BashImportSite, index);
+            let position = facts
+                .source_identity(SourceIdentityKind::BashImportSite, index as u32)
+                .and_then(BashSite::decode);
+            let at = position.unwrap_or_default();
             sources.edges.push(Edge {
                 source: self.symbols.len() as u32 + file,
                 target: self.symbols.len() as u32 + target,
@@ -83,6 +86,8 @@ impl Index<'_> {
                     Confidence::Inferred
                 },
                 line: import.line,
+                byte: position.map_or(facts::NO_BYTE, |value| value.byte),
+                owner: at.owner.map_or(0, |id| id + 1),
             });
             let segment = Segment {
                 file: target,

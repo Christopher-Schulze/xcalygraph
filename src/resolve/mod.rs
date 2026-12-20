@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 207;
+pub const RESOLVE_VERSION: u32 = 208;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2976,6 +2976,8 @@ impl<'a> Index<'a> {
                             kind,
                             confidence: confidence.max(target_confidence),
                             line: reference.line,
+                            byte: reference.byte,
+                            owner: 0,
                         });
                     }
                 }
@@ -3012,6 +3014,8 @@ impl<'a> Index<'a> {
                 kind: EdgeKind::Imports,
                 confidence: Confidence::Exact,
                 line: 1,
+                byte: facts::NO_BYTE,
+                owner: 0,
             });
         }
         if self.file_type(file) == Some(FileType::Go) {
@@ -3026,6 +3030,8 @@ impl<'a> Index<'a> {
                         kind: EdgeKind::Imports,
                         confidence: Confidence::Inferred,
                         line: 1,
+                        byte: facts::NO_BYTE,
+                        owner: 0,
                     });
                 }
             }
@@ -3213,6 +3219,8 @@ impl<'a> Index<'a> {
                     kind: EdgeKind::Implements,
                     confidence: Confidence::Inferred,
                     line: self.symbols[handler as usize].line,
+                    byte: facts::NO_BYTE,
+                    owner: 0,
                 });
             }
         }
@@ -6671,12 +6679,14 @@ impl<'a> Index<'a> {
                 kind: EdgeKind::Implements,
                 confidence,
                 line,
+                byte: facts::NO_BYTE,
+                owner: 0,
             });
         }
         edges.extend(contract_edges);
         #[cfg(test)]
         tests::record_resolved(&graph, &edges);
-        graph.edges = dedupe_edges(edges);
+        graph.edges = dedupe_edges(edges, &mut graph.occurrences);
         graph.stable_ids = crate::domain::graph::stable_ids(&graph.files, &graph.symbols);
         graph.module_edges = module_imports
             .into_iter()
@@ -6844,16 +6854,16 @@ impl Index<'_> {
 }
 
 /// Edges unique per (source, target, kind); exact wins over inferred, first line kept.
-fn dedupe_edges(mut edges: Vec<Edge>) -> Vec<Edge> {
-    edges.par_sort_unstable_by_key(|edge| {
-        (
-            edge.source,
-            edge.target,
-            edge.kind,
-            edge.confidence,
-            edge.line,
-        )
-    });
+fn dedupe_edges(mut edges: Vec<Edge>, occurrences: &mut Vec<Edge>) -> Vec<Edge> {
+    edges.par_sort_unstable();
+    edges.dedup();
+    for group in
+        edges.chunk_by(|a, b| a.source == b.source && a.target == b.target && a.kind == b.kind)
+    {
+        if group.len() > 1 {
+            occurrences.extend_from_slice(group);
+        }
+    }
     edges.dedup_by(|next, kept| {
         next.source == kept.source && next.target == kept.target && next.kind == kept.kind
     });

@@ -11,8 +11,7 @@ use super::workspace::Workspace;
 use crate::domain::corpus::{ChangeSet, DirFingerprint, FileRecord, RuleInput};
 use crate::domain::facts::{Coverage, Facts};
 use crate::domain::graph::{
-    Confidence, Edge, STABLE_PATH_BITS, STABLE_SEGMENTS, STABLE_SYMBOL_BITS, SiteKind,
-    stable_segment,
+    Edge, STABLE_PATH_BITS, STABLE_SEGMENTS, STABLE_SYMBOL_BITS, SiteKind, stable_segment,
 };
 use crate::domain::name::Name;
 use crate::domain::role::Role;
@@ -841,37 +840,29 @@ impl resolve::CleanResolution for OldImage<'_> {
     fn edges(&self, file: u32) -> Vec<Edge> {
         let mut edges = Vec::new();
         let base = self.base[file as usize] as usize;
-        let push = |edges: &mut Vec<Edge>, source: u32, records: &[derived::EdgeRecord]| {
-            for record in records {
-                edges.push(Edge {
-                    source,
-                    target: self.inverse_node(record.node),
-                    kind: record.kind(),
-                    confidence: if record.is_exact() {
-                        Confidence::Exact
-                    } else {
-                        Confidence::Inferred
-                    },
-                    line: record.line,
-                });
+        let mut push = |source: u32, old: u32| {
+            for record in self.derived.outgoing(old) {
+                let target = self.inverse_node(record.node);
+                self.derived
+                    .visit_occurrences(old, record.node, record, |edge| {
+                        edges.push(Edge {
+                            source,
+                            target,
+                            ..edge
+                        });
+                    });
             }
         };
         let count = self.counts[file as usize];
         for local in 0..count {
             let graph_id = (base + local) as u32;
             let old_id = self.base_old[file as usize] as usize + local;
-            push(
-                &mut edges,
-                graph_id,
-                self.derived.outgoing(self.symbol_forward[old_id]),
-            );
+            push(graph_id, self.symbol_forward[old_id]);
         }
         let file_node = self.symbol_count as u32 + file;
         push(
-            &mut edges,
             file_node,
-            self.derived
-                .outgoing(self.old_symbol_count as u32 + self.file_forward[file as usize]),
+            self.old_symbol_count as u32 + self.file_forward[file as usize],
         );
         edges
     }

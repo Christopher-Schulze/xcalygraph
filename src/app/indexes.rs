@@ -14,9 +14,9 @@ use crate::infra::file_access;
 use crate::infra::store::container::{Container, FORMAT_VERSION, Kind};
 use crate::infra::store::{self, SHARDS, Store};
 
-/// Formats whose envelope and meta encoding this binary reads for ownership checks; a later
-/// `FORMAT_VERSION` adds 35 here when both stay unchanged.
-const CLEANUP_FORMATS: [u32; 1] = [FORMAT_VERSION];
+/// Formats whose envelope and meta encoding this binary reads for ownership checks.
+/// image-only changes keep old formats readable for cleanup.
+const CLEANUP_FORMATS: [u32; 2] = [FORMAT_VERSION, 35];
 
 struct Entry {
     dir: PathBuf,

@@ -131,6 +131,9 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
     let tests = tests_of(index, filter, node);
     write_tests(index, &mut writer, &tests, cap, 0);
     envs(index, filter, &mut writer, node, cap);
+    if options.all {
+        direct_sites(index, filter, &mut writer, node);
+    }
     if !has_subtypes && !has_incoming && tests.is_empty() {
         super::write_inbound_note(
             index,
@@ -152,6 +155,116 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
         );
     }
     writer.finish()
+}
+
+/// Keep the ranked card first. A direct site is independent of traversal
+/// deduplication (including self calls and several kinds to the same target).
+fn direct_sites(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) {
+    let file_node = index.symbol_count() + index.file_index_of(node);
+    for (from, incoming, records) in [
+        (node, false, index.derived.outgoing(node)),
+        (node, true, index.derived.incoming(node)),
+        (
+            file_node,
+            false,
+            if node == file_node {
+                &[][..]
+            } else {
+                index.derived.outgoing(file_node)
+            },
+        ),
+    ] {
+        for record in records {
+            if !OUTGOING.contains(&record.kind())
+                || !filter.edge(record)
+                || (incoming && record.node == node)
+                || (from != node && record.kind() != EdgeKind::Imports)
+                || !filter.includes(index, record.node)
+            {
+                continue;
+            }
+            let (source, target) = if incoming {
+                (record.node, from)
+            } else {
+                (from, record.node)
+            };
+            index
+                .derived
+                .visit_occurrences(source, target, record, |edge| {
+                    let exact = edge.confidence == crate::domain::graph::Confidence::Exact;
+                    if !exact && filter.exact {
+                        return;
+                    }
+                    let owner = if edge.owner == 0 {
+                        source
+                    } else {
+                        let file = index.file_of(source);
+                        if edge.owner > file.symbol_count {
+                            return;
+                        }
+                        file.first_symbol + edge.owner - 1
+                    };
+                    if (from != node && owner != node) || !filter.includes(index, owner) {
+                        return;
+                    }
+                    let known = edge.byte != crate::domain::facts::NO_BYTE;
+                    if !known && edge.kind == EdgeKind::Imports {
+                        // A synthetic line 1 import edge has no source coordinate.
+                        return;
+                    }
+                    if writer.is_full() {
+                        writer.skip(1);
+                        return;
+                    }
+                    let path = index.path_of(source);
+                    let name = index.label(owner);
+                    let destination = index.label(target);
+                    let target_path = index.path_of(target);
+                    let target_line = index.line_of(target);
+                    let byte = if known {
+                        Value::Int(u64::from(edge.byte))
+                    } else {
+                        Value::Str("")
+                    };
+                    let (prefix, suffix) = if writer.is_json() {
+                        (String::new(), String::new())
+                    } else {
+                        let mark = if exact { "" } else { "?" };
+                        let at = if known {
+                            format!("+{}", edge.byte)
+                        } else {
+                            String::new()
+                        };
+                        (
+                            format!("@ {name}"),
+                            format!(
+                                "{at} {}{mark} {destination} {target_path}:{target_line}",
+                                edge.kind.id()
+                            ),
+                        )
+                    };
+                    writer.location_line(
+                        &prefix,
+                        path,
+                        edge.line,
+                        &suffix,
+                        &[
+                            ("t", Value::Str("site")),
+                            ("role", Value::Str(edge.kind.id())),
+                            ("owner", Value::Str(&name)),
+                            ("owner_line", Value::Int(u64::from(index.line_of(owner)))),
+                            ("path", Value::Str(path)),
+                            ("line", Value::Int(u64::from(edge.line))),
+                            ("byte", byte),
+                            ("target", Value::Str(&destination)),
+                            ("target_path", Value::Str(target_path)),
+                            ("target_line", Value::Int(u64::from(target_line))),
+                            ("conf", Value::Str(if exact { "exact" } else { "inferred" })),
+                        ],
+                    );
+                });
+        }
+    }
 }
 
 fn header(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) {
