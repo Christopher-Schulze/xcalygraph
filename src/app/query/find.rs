@@ -218,7 +218,19 @@ fn complementary_hits(
 }
 
 fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
-    let terms = search::query_terms(query);
+    let mut terms = search::query_terms(query);
+    for word in query.split_whitespace().map(exact_name_token) {
+        let spelling = if word.eq_ignore_ascii_case("c++") {
+            "cpp"
+        } else if word.eq_ignore_ascii_case("c#") {
+            "csharp"
+        } else {
+            continue;
+        };
+        if !terms.iter().any(|term| term == spelling) {
+            terms.push(spelling.to_owned());
+        }
+    }
     if terms.is_empty() {
         return Vec::new();
     }
@@ -229,11 +241,26 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
     let lengths = derived.lengths();
     let postings: Vec<(Vec<PostingRecord>, Vec<PostingRecord>)> = terms
         .iter()
-        .map(|term| {
-            let expanded = expanded_term(term)
+        .enumerate()
+        .map(|(i, term)| {
+            let exact = derived.postings(term);
+            // A phrase like "virtual node" can appear as "vnode" in a name.
+            // Avoid guessing a contraction from prose alone.
+            if term.len() >= 4
+                && term.is_ascii()
+                && let Some(next) = terms.get(i + 1).filter(|s| s.len() >= 3)
+            {
+                let mut contraction = format!("{}{next}", &term[..1]);
+                search::stem(&mut contraction);
+                let short = derived.postings(&contraction);
+                if short.iter().any(|p| p.tf(search::NAME) > 0) {
+                    return (exact, short);
+                }
+            }
+            let expanded = expanded_term(term, terms.len() > 1)
                 .map(|word| derived.postings(&word))
                 .unwrap_or_default();
-            (derived.postings(term), expanded)
+            (exact, expanded)
         })
         .collect();
     let mut candidates: Vec<u32> = postings
@@ -246,6 +273,7 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
     crate::infra::alloc_stats::stage("find-candidates");
     let raw = query.trim().to_lowercase().replace([' ', '_', '-'], "");
     let ascii_query = raw.is_ascii();
+    let multi_word = query.split_whitespace().nth(1).is_some();
     let identifiers: HashSet<&str> = if identifier_list(query) {
         query.split_whitespace().map(exact_name_token).collect()
     } else {
@@ -258,6 +286,14 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
         .map(|symbol| (1.0 + symbol.rank * node_count).ln())
         .fold(0.0f32, f32::max)
         .max(f32::EPSILON);
+    // Two expanded words that spell the whole callable together carry
+    // stronger evidence than independent mentions in surrounding prose.
+    let action_target = match terms.as_slice() {
+        [verb, noun] => lexical_root(verb)
+            .zip(lexical_root(noun))
+            .map(|(action, target)| format!("{action}{target}")),
+        _ => None,
+    };
     let mut scores = vec![(0.0f32, 0u32); candidates.len()];
     for (exact, expanded) in &postings {
         let idf = |list: &[PostingRecord]| {
@@ -346,8 +382,21 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
                 // Explicit identifier lists can name a test and production code
                 // together. Keep the name bonus independent of the file role.
                 named = !identifiers.is_empty() && identifiers.contains(name);
-                if exact_name {
+                let action = symbol.kind().is_callable()
+                    && (name.strip_prefix('#').is_some_and(|action| {
+                        multi_word && terms.len() > 1 && action.eq_ignore_ascii_case(&terms[0])
+                    }) || action_target
+                        .as_deref()
+                        .is_some_and(|s| name.eq_ignore_ascii_case(s)));
+                if exact_name
+                    || (multi_word
+                        && name
+                            .strip_prefix('#')
+                            .is_some_and(|full| full.eq_ignore_ascii_case(&raw)))
+                {
                     score += EXACT_NAME_BONUS;
+                } else if action {
+                    score += EXPANSION_WEIGHT * EXACT_NAME_BONUS;
                 }
                 if let Some(qualified) = &qualified_query
                     && index
@@ -415,10 +464,24 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
     hits
 }
 
+fn lexical_root(term: &str) -> Option<&str> {
+    match term {
+        "register" => Some("add"),
+        "retriev" | "retrieval" => Some("get"),
+        // The index already dropped the final e of nouns ending in -ure.
+        _ => term
+            .strip_prefix("sub")
+            .or_else(|| term.strip_suffix("ur"))
+            .filter(|root| root.len() >= 4),
+    }
+}
+
 /// Additional query evidence is weaker than the original term and never changes indexed terms.
-fn expanded_term(term: &str) -> Option<String> {
-    if matches!(term, "retriev" | "retrieval") {
-        return Some("get".to_owned());
+fn expanded_term(term: &str, phrase: bool) -> Option<String> {
+    if (phrase || matches!(term, "retriev" | "retrieval"))
+        && let Some(root) = lexical_root(term)
+    {
+        return Some(root.to_owned());
     }
     if let Some(root) = term.strip_suffix("ization").filter(|root| root.len() >= 3) {
         return Some(format!("{root}iz"));
@@ -661,10 +724,19 @@ fn excerpt(index: &Index, root: &Path, node: u32, query: &str) -> Vec<(Option<u3
             let line = line.to_lowercase();
             words.iter().any(|word| line.contains(word.as_str()))
         });
-        body[..start]
+        let mut selected: Vec<_> = body[..start]
             .iter()
             .chain(named.take(EXCERPT_LINES - start))
-            .collect()
+            .collect();
+        if selected.len() == start
+            && let Some(choice) = body[start..].windows(3).find(|lines| {
+                lines[1].1.trim_start().starts_with("? ")
+                    && lines[2].1.trim_start().starts_with(": ")
+            })
+        {
+            selected.extend(choice);
+        }
+        selected
     };
     let mut lines: Vec<(Option<u32>, String)> = chosen
         .iter()

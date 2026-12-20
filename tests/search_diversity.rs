@@ -79,6 +79,92 @@ fn different_query_evidence_in_one_file_survives_duplicate_siblings() -> Result<
 }
 
 #[test]
+fn find_uses_local_spelling_evidence_for_actions_and_compounds() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("tree.ts"),
+        "export class Tree {
+  addBranch(child: Tree) { this.children.push(child); }
+  #refresh() { return this.read(); }
+  #run() { const hooks = this.request.before; return this.#runBeforeRequestHooks(hooks); }
+  #runBeforeRequestHooks() { return this.read(); }
+  refreshInterval() { return 100; }
+}
+export function emit_cpp() { return 1; }
+export function getVnode() { return 2; }
+export function fail() { return 0; }
+",
+    )?;
+    for (query, expected) in [
+        ("register a subbranch", "addBranch"),
+        ("refresh a tree", "#refresh"),
+        ("emit C++", "emit_cpp"),
+        ("virtual node", "getVnode"),
+        ("report a failure", "fail"),
+        ("refreshInterval", "refreshInterval"),
+        ("run before request hooks", "#runBeforeRequestHooks"),
+        ("#runBeforeRequestHooks", "#runBeforeRequestHooks"),
+    ] {
+        let out = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0)
+            .args(["find", query, "--json", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(work.0.join("index"))
+            .output()?;
+        let answer = String::from_utf8(out.stdout)?;
+        assert!(
+            out.status.success()
+                && answer
+                    .lines()
+                    .find(|line| line.starts_with("{\"t\":\"sym\""))
+                    .is_some_and(|s| s.contains(&format!(".{expected}\""))),
+            "{query} {answer}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn find_shows_the_choice_inside_a_long_callback() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("send.ts"),
+        "export async function publishMessage() {
+  const account = await load();
+  const address = account.address;
+  const body = await read();
+  const to = address.name;
+  const template = account.active
+    ? activeTemplate
+    : welcomeTemplate;
+  const mail = build(to, template, body);
+  return send(mail);
+}\n",
+    )?;
+    for json in [true, false] {
+        let mut cmd = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0);
+        cmd.args(["find", "publishMessage", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(work.0.join("index"));
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output()?;
+        let answer = String::from_utf8(out.stdout)?;
+        assert!(out.status.success(), "{answer}");
+        for branch in ["account.active", "? activeTemplate", ": welcomeTemplate"] {
+            assert!(answer.contains(branch), "{answer}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn find_keeps_complementary_operations_ahead_of_repeated_mentions() -> Result<(), Box<dyn Error>> {
     let work = TempDir::new()?;
     let root = work.0.join("root");
