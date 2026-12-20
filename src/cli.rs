@@ -145,7 +145,9 @@ impl CommandName {
             Self::Ls => {
                 "browse and remove graphs in a terminal, list by project in pipes or JSON Lines"
             }
-            Self::Clean => "delete verified idle graphs, optionally by ROOT or --missing roots",
+            Self::Clean => {
+                "remove idle cached graphs and report count and size, optionally by ROOT or --missing"
+            }
             Self::Install => {
                 "install the binary to ~/.local/bin and the skill to ~/.agents/skills/silphscope"
             }

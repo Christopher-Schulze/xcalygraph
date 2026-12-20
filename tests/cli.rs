@@ -331,13 +331,13 @@ fn index_builds_refreshes_lists_and_cleans() -> TestResult {
         "{listed}"
     );
     let cleaned = String::from_utf8(tool(&["clean", "root"])?.stdout)?;
-    assert!(cleaned.starts_with("deleted "), "{cleaned}");
+    assert!(cleaned.starts_with("1 cached graph removed ("), "{cleaned}");
     let again = String::from_utf8(tool(&["clean", "root"])?.stdout)?;
-    assert_eq!(again, "nothing to delete\n");
+    assert_eq!(again, "No cached graphs to remove\n");
     // Without arguments every index goes.
     run_in(&root, &index, &["index"])?;
     let all = String::from_utf8(tool(&["clean"])?.stdout)?;
-    assert!(all.starts_with("deleted "), "{all}");
+    assert!(all.starts_with("1 cached graph removed ("), "{all}");
     assert!(String::from_utf8(tool(&["ls"])?.stdout)?.starts_with("no indexes"));
     Ok(())
 }
@@ -365,6 +365,58 @@ fn clean_in(dir: &TempDir, base: &Path, args: &[&str]) -> io::Result<Output> {
 }
 
 #[test]
+fn clean_summarizes_only_removed_graphs_and_preserves_every_source() -> TestResult {
+    let dir = TempDir::new("clean-totals")?;
+    let base = dir.0.join("graphs");
+    let build = |name: &str| -> TestResult {
+        dir.write(&format!("{name}/main.go"), "package main\n")?;
+        assert!(
+            run_in(&dir.0.join(name), &base, &["index"])?
+                .status
+                .success()
+        );
+        Ok(())
+    };
+    build("first")?;
+    build("second")?;
+    let listing = support::command(BINARY, &dir.0)
+        .args(["ls", "--index-dir"])
+        .arg(&base)
+        .output()?;
+    assert!(listing.status.success());
+    let listing = String::from_utf8(listing.stdout)?;
+    let total = listing
+        .lines()
+        .last()
+        .and_then(|line| line.strip_prefix("2 indexes, "))
+        .and_then(|line| line.split_once(" in "))
+        .ok_or("missing graph size")?
+        .0;
+    build("busy")?;
+    build("foreign")?;
+    let reader = fs::File::open(index_for(&base, "busy")?)?;
+    reader.lock_shared()?;
+    let foreign = index_for(&base, "foreign")?.join("keep");
+    fs::write(&foreign, "keep")?;
+    let result = clean_in(&dir, &base, &[])?;
+    assert!(result.status.success() && result.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(result.stdout)?,
+        format!("2 cached graphs removed ({total})\nSkipped 1 busy, 1 unverified\n")
+    );
+    for name in ["first", "second", "busy", "foreign"] {
+        assert_eq!(
+            fs::read(dir.0.join(name).join("main.go"))?,
+            b"package main\n"
+        );
+    }
+    assert_eq!(fs::read_dir(&base)?.count(), 2);
+    assert!(index_for(&base, "busy")?.join("meta").is_file());
+    assert_eq!(fs::read(foreign)?, b"keep");
+    Ok(())
+}
+
+#[test]
 fn clean_keeps_foreign_local_entries_and_removes_both_indexes() -> TestResult {
     let dir = TempDir::new("clean-local-ownership")?;
     dir.write("repo/main.go", "package main\n")?;
@@ -383,7 +435,8 @@ fn clean_keeps_foreign_local_entries_and_removes_both_indexes() -> TestResult {
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8(output.stdout)?;
-    assert_eq!(text.matches("deleted ").count(), 2, "{text}");
+    assert!(text.starts_with("2 cached graphs removed ("), "{text}");
+    assert_eq!(text.lines().count(), 1);
     assert!(!shared_store.exists() && !local_store.exists());
     assert_eq!(fs::read(local.join("notes.txt"))?, b"keep local notes");
     Ok(())
@@ -441,7 +494,8 @@ fn clean_preserves_unrecognized_indexes_and_unexpected_contents() -> TestResult 
         fs::read(nested.join("facts/extra"))?,
         b"preserve nested contents"
     );
-    assert_eq!(text.matches("skipped ").count(), 5, "{text}");
+    assert!(text.starts_with("1 cached graph removed ("), "{text}");
+    assert!(text.ends_with("\nSkipped 5 unverified\n"), "{text}");
     Ok(())
 }
 
@@ -507,7 +561,7 @@ fn clean_preserves_linked_entries_and_reports_them() -> TestResult {
     );
     assert_eq!(fs::read(dir.0.join("outside/keep"))?, b"preserve target");
     assert!(dir.0.join("outside/meta").is_file());
-    assert_eq!(text.matches("skipped ").count(), 2, "{text}");
+    assert_eq!(text, "No cached graphs removed\nSkipped 2 unverified\n");
     Ok(())
 }
 
@@ -538,7 +592,7 @@ fn clean_preserves_symlinked_index_directory() -> TestResult {
     );
     assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
     assert!(store.join("meta").is_file());
-    assert!(String::from_utf8(output.stdout)?.contains("skipped "));
+    assert!(String::from_utf8(output.stdout)?.ends_with("\nSkipped 1 unverified\n"));
     Ok(())
 }
 
@@ -569,7 +623,7 @@ fn clean_preserves_symlinked_shards_and_their_target() -> TestResult {
     );
     assert!(shards.is_dir());
     assert!(store.join("meta").is_file());
-    assert!(String::from_utf8(output.stdout)?.contains("skipped "));
+    assert!(String::from_utf8(output.stdout)?.ends_with("\nSkipped 1 unverified\n"));
     Ok(())
 }
 
@@ -587,11 +641,11 @@ fn cleanup_skips_an_index_with_a_foreign_file() -> TestResult {
     let foreign = store.join("foreign");
     fs::write(&foreign, b"preserve")?;
     let skipped = clean_in(&dir, &base, &["repo"])?;
-    assert!(String::from_utf8(skipped.stdout)?.contains("skipped "));
+    assert!(String::from_utf8(skipped.stdout)?.ends_with("\nSkipped 1 unverified\n"));
     assert_eq!(fs::read(&foreign)?, b"preserve");
     fs::remove_file(foreign)?;
     let removed = clean_in(&dir, &base, &["repo"])?;
-    assert!(String::from_utf8(removed.stdout)?.starts_with("deleted "));
+    assert!(String::from_utf8(removed.stdout)?.starts_with("1 cached graph removed ("));
     assert!(!store.exists());
     Ok(())
 }
@@ -625,7 +679,7 @@ fn unsupported_previous_format_is_not_listed_or_cleaned() -> TestResult {
         !String::from_utf8(listed.stdout)?.contains(&root.canonicalize()?.display().to_string())
     );
     let cleaned = clean_in(&dir, &base, &["repo"])?;
-    assert!(String::from_utf8(cleaned.stdout)?.contains("skipped "));
+    assert!(String::from_utf8(cleaned.stdout)?.ends_with("\nSkipped 1 unverified\n"));
     assert_eq!(index_snapshot(&store)?, before);
     Ok(())
 }
@@ -5107,7 +5161,7 @@ fn managed_graph_reuses_the_canonical_slot_and_skips_active_readers_and_writers(
     assert!(String::from_utf8(tool(&["clean", "repo"])?.stdout)?.contains("busy"));
     assert!(store.join("meta").is_file());
     drop(writer);
-    assert!(String::from_utf8(tool(&["clean"])?.stdout)?.starts_with("deleted "));
+    assert!(String::from_utf8(tool(&["clean"])?.stdout)?.starts_with("1 cached graph removed ("));
     assert!(!store.exists());
     assert!(tool(&["ls", "--json"])?.stdout.is_empty());
     Ok(())

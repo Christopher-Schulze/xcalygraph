@@ -156,7 +156,7 @@ pub fn list(options: &Options) -> Result<String, AppError> {
 }
 
 enum Removal {
-    Deleted(PathBuf, u64),
+    Deleted(u64),
     Busy,
     Unverified,
     Kept,
@@ -196,7 +196,7 @@ fn remove(dir: &Path, expected: Option<&Path>, missing: bool) -> io::Result<Remo
     }
     let bytes = size(dir);
     Ok(if Store::new(dir.to_path_buf()).drop_all()? {
-        Removal::Deleted(root, bytes)
+        Removal::Deleted(bytes)
     } else {
         Removal::Kept
     })
@@ -233,28 +233,21 @@ pub fn clean(options: &Options, roots: &[String]) -> Result<String, AppError> {
     }
     targets.sort();
     targets.dedup();
-    let mut out = String::new();
+    let mut summary = super::progress::Cleanup::default();
     for (dir, expected_root) in targets {
-        let label = display_path(&dir);
         match remove(&dir, expected_root.as_deref(), options.missing)
-            .map_err(AppError::io(format!("delete {label}")))?
+            .map_err(|error| AppError::Io(format!("delete graph {}", display_path(&dir)), error))?
         {
-            Removal::Deleted(root, bytes) => out.push_str(&format!(
-                "deleted {} {}\n",
-                display_path(&root),
-                super::progress::byte_count(bytes)
-            )),
-            Removal::Busy => out.push_str(&format!("skipped {label}: busy\n")),
-            Removal::Unverified => {
-                out.push_str(&format!("skipped {label}: ownership unverified\n"))
+            Removal::Deleted(bytes) => {
+                summary.removed += 1;
+                summary.bytes += bytes;
             }
+            Removal::Busy => summary.busy += 1,
+            Removal::Unverified => summary.unverified += 1,
             Removal::Kept => {}
         }
     }
-    if out.is_empty() {
-        out.push_str("nothing to delete\n");
-    }
-    Ok(out)
+    Ok(summary.render())
 }
 
 /// Only a managed build or renewed use stamp pays for inventory. Active readers and the just-built slot always win.
@@ -293,7 +286,7 @@ fn reclaim(mut entries: Vec<Entry>, current: &Path, root: &Path, limit: u64) {
     }
     entries.sort_by(|a, b| a.used.cmp(&b.used).then(a.dir.cmp(&b.dir)));
     for entry in entries {
-        if let Ok(Removal::Deleted(_, removed)) = remove(&entry.dir, Some(&entry.root), false) {
+        if let Ok(Removal::Deleted(removed)) = remove(&entry.dir, Some(&entry.root), false) {
             bytes = bytes.saturating_sub(removed);
             if bytes <= limit {
                 break;
@@ -616,7 +609,7 @@ mod tests {
             "clean --missing must preserve inaccessible roots"
         );
         assert!(!listing?.contains(" missing\n"));
-        assert_eq!(cleaned?, "nothing to delete\n");
+        assert_eq!(cleaned?, "No cached graphs to remove\n");
         assert_eq!(fs::read_to_string(source)?, "package main\n");
         Ok(())
     }

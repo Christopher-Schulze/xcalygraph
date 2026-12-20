@@ -1,4 +1,4 @@
-//! Progress display of `install` and `update` on stderr: one line per finished phase; on a live
+//! Cleanup summary on stdout and progress for `install` and `update` on stderr. On a live
 //! terminal the running phase animates a spinner with its elapsed time, and a download a smooth
 //! bar with bytes, speed and remaining time. Off a terminal (or with `TERM=dumb`) nothing is
 //! drawn: the command's result lines on stdout carry the same facts for logs and agents.
@@ -280,6 +280,49 @@ pub fn bar(done: u64, total: u64) -> String {
         }
     }
     format!("▕{out}▏")
+}
+
+/// Report only the graphs actually removed. A repository path is never a deletion target.
+#[derive(Default)]
+pub(super) struct Cleanup {
+    pub removed: usize,
+    pub bytes: u64,
+    pub busy: usize,
+    pub unverified: usize,
+}
+
+impl Cleanup {
+    pub fn render(self) -> String {
+        if self.removed == 0 && self.busy == 0 && self.unverified == 0 {
+            return "No cached graphs to remove\n".to_owned();
+        }
+        let count = self.removed;
+        let noun = if count == 1 { "graph" } else { "graphs" };
+        let size = byte_count(self.bytes);
+        let mut out = if count == 0 {
+            "No cached graphs removed\n".to_owned()
+        } else if std::io::stdout().is_terminal()
+            && std::env::var("TERM")
+                .is_ok_and(|term| !term.is_empty() && !term.eq_ignore_ascii_case("dumb"))
+        {
+            if std::env::var_os("NO_COLOR").is_none() {
+                format!(
+                    "{GREEN}✓{RESET} {BOLD}{count}{RESET} cached {noun} removed  {DIM}·{RESET}  {size}\n"
+                )
+            } else {
+                format!("✓ {count} cached {noun} removed  ·  {size}\n")
+            }
+        } else {
+            format!("{count} cached {noun} removed ({size})\n")
+        };
+        match (self.busy, self.unverified) {
+            (0, 0) => {}
+            (n, 0) => out.push_str(&format!("Skipped {n} busy\n")),
+            (0, n) => out.push_str(&format!("Skipped {n} unverified\n")),
+            (busy, other) => out.push_str(&format!("Skipped {busy} busy, {other} unverified\n")),
+        }
+        out
+    }
 }
 
 pub fn byte_count(bytes: u64) -> String {
