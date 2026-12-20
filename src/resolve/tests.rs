@@ -258,6 +258,95 @@ fn node_location(graph: &Graph, node: u32) -> Option<NodeLocation<'_>> {
 }
 
 #[test]
+fn javascript_default_object_calls_follow_exposed_bindings() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("js-default-alias")?;
+    root.write(
+        "service.mjs",
+        "function send() {}\nfunction deliver() {}\nfunction localOnly() {}\nexport default { deliver: send, send };\n",
+    )?;
+    root.write(
+        "spread.js",
+        "function send() {}\nfunction deliver() {}\nexport default { deliver: send, ...external };\n",
+    )?;
+    root.write(
+        "use.js",
+        r#"import client from './service.mjs'
+import other from './spread.js'
+function invoke() {
+  client.deliver()
+}
+function direct() { client.send()
+  client.localOnly()
+  other.deliver()
+}
+function shadow(client) { client.deliver() }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (edge.kind == EdgeKind::Calls).then_some((
+                edge.line,
+                target.name.as_str(),
+                edge.confidence,
+            ))
+        })
+        .collect();
+    calls.sort_unstable_by_key(|row| row.0);
+    assert_eq!(
+        calls,
+        [
+            (4, "send", Confidence::Inferred),
+            (6, "send", Confidence::Exact)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn javascript_default_object_respects_property_order_and_namespace() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("js-default-order")?;
+    root.write(
+        "service.js",
+        "function old() {}\nfunction send() {}\nfunction deliver() {}\nexport function reset() {}\nexport default { deliver: old, ...other, deliver: send, enabled: true };\n",
+    )?;
+    root.write(
+        "use.js",
+        r#"import client, * as service from './service.js'
+function invoke() { client.deliver() }
+function absent() { service.deliver() }
+function named() { service.reset() }
+function nested() { return [1].map(client => client.deliver()) }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (edge.kind == EdgeKind::Calls).then_some((
+                edge.line,
+                target.name.as_str(),
+                edge.confidence,
+            ))
+        })
+        .collect();
+    calls.sort_unstable_by_key(|row| row.0);
+    assert_eq!(
+        calls,
+        [
+            (2, "send", Confidence::Inferred),
+            (4, "reset", Confidence::Exact)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn javascript_unknown_receiver_reaches_imported_methods_only_as_inferred() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("javascript-unknown-render")?;
     fs::write(

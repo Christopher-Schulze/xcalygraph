@@ -331,6 +331,10 @@ Deno chooses configuration from the invocation directory, which the indexed file
 
 CommonJS bare calls and construction through a literal `require` can reach a unique local function exported by a direct top-level `module.exports = name`, including `exports = module.exports = name`, or through literal `module.exports = require(...)` forwarding (at most eight modules). Sparse export and import identities retain this proof in fact shards. The importing binding must be unique, top-level and unchanged, and `require` and `module` must be unshadowed in their respective files. Incomplete parsing, conditional or repeated export writes, mutated function bindings, ES module syntax and ambiguous targets establish no callable edge through this rule. `.cjs` uses CommonJS scope; `.mjs`, a nearest `package.json` with `type: module`, and unproven package metadata do not. Existing namespace-member resolution remains separate; forwarding adds a file dependency without exposing private declarations as star exports.
 
+A stable CommonJS directory request ending in `/`, `/.` or `/..` can select an in-root `index.js`, including at the repository root. A sibling file with the directory's name is ineligible. A competing package entry prevents this inference. An unresolved require binding does not identify a local callable.
+
+For a JavaScript default object literal that renames an identifier, a direct default import can follow the property to its local binding. A renamed property produces an inferred call candidate. A later spread or computed key invalidates earlier mappings. A subsequent direct property can establish a new mapping. Namespace imports retain named exports, and local parameter shadows take precedence. This identifies source bindings. Runtime mutations and dynamic dispatch still require verification.
+
 Bare doc mentions accept ASCII capitalization variants of lowercase Common Lisp declarations; other languages keep case-sensitive matching and cross-language collisions remain ambiguous.
 
 ## Query semantics

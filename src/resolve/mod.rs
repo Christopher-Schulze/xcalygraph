@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 205;
+pub const RESOLVE_VERSION: u32 = 206;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4575,7 +4575,10 @@ impl<'a> Index<'a> {
                     && self.commonjs_require(file, name)
                     && symbol.parent.is_none()
                     && symbol.kind() == SymKind::Const
-                    && matches!(imports.names.get(name), Some(Target::Module(_)))
+                    && matches!(
+                        imports.names.get(name),
+                        Some(Target::Module(_) | Target::External(_))
+                    )
                     && facts.imports.iter().any(|import| {
                         import.names.is_empty()
                             && import.alias.as_deref() == Some(name)
@@ -4982,6 +4985,16 @@ impl<'a> Index<'a> {
                 .binding(file, reference.scope, head, reference.line, reference.byte)
                 .is_some();
         let plain_head = chain.len() == 1 && is_identifier(head) && !shadowed;
+        if plain_head
+            && reference.kind == RefKind::Call
+            && let Some(Target::Module(module)) = imports.names.get(head)
+            && let Some((found, confidence)) = self.js_default_member(file, *module, head, name)
+        {
+            if found.len() != 1 {
+                return Outcome::External;
+            }
+            return pick_members(self, found, confidence, reference.arity);
+        }
         // `this` resolves to its owner type for member lookup, but is an instance value.
         if plain_head
             && head != "this"

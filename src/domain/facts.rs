@@ -452,6 +452,8 @@ pub enum SourceIdentityKind {
     /// Bash import and function visibility, indexed in the respective fact table.
     BashImportSite,
     BashDefinitionSite,
+    /// File-level ordered key-to-binding pairs for a JavaScript default object.
+    JavaScriptDefaultObject,
 }
 
 impl SourceIdentityKind {
@@ -509,6 +511,9 @@ impl SourceIdentityKind {
             }
             value if value == Self::BashImportSite as u8 => Some(Self::BashImportSite),
             value if value == Self::BashDefinitionSite as u8 => Some(Self::BashDefinitionSite),
+            value if value == Self::JavaScriptDefaultObject as u8 => {
+                Some(Self::JavaScriptDefaultObject)
+            }
             _ => None,
         }
     }
@@ -789,7 +794,7 @@ pub struct SourceIdentity {
 }
 
 /// Declared or constructed type of a name in a scope, for receiver typing (resolution step 5).
-/// The type is empty when Rust retains only the local name for lexical call shadowing.
+/// An empty type retains a lexical shadow or a write of unknown type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub scope: Option<u32>,

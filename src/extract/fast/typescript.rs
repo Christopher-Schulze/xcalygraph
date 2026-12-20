@@ -124,6 +124,7 @@ pub fn extract(
         test_role: engine::js_test_role(path),
         has_module_syntax: false,
         has_complex_export: false,
+        default_object: None,
         in_for_init: false,
         nest_depth: 0,
         in_stmt_expr: false,
@@ -610,6 +611,7 @@ struct Skim<'a> {
     test_role: bool,
     has_module_syntax: bool,
     has_complex_export: bool,
+    default_object: Option<(usize, engine::DefaultObject)>,
     in_for_init: bool,
     /// Expression nesting within the current statement (setup directness).
     nest_depth: usize,
@@ -5203,7 +5205,11 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_object_literal(&mut self) -> SkimResult<Shape> {
-        self.expect_punct(b'{')?;
+        let opening = self.expect_punct(b'{')?.start;
+        let exposed = self
+            .default_object
+            .as_ref()
+            .is_some_and(|(byte, _)| *byte == opening as usize);
         let brackets = std::mem::replace(&mut self.in_brackets, true);
         self.nest_depth += 1;
         let mut pair_methods: Vec<PairMethod> = Vec::new();
@@ -5217,7 +5223,25 @@ impl<'a> Skim<'a> {
                     method.overridable = true;
                 }
             }
+            let first = self.pos;
             self.parse_object_member(&mut pair_methods)?;
+            if exposed {
+                let mut tokens = self.tokens[first..self.pos]
+                    .iter()
+                    .filter(|t| !Self::is_comment(t));
+                let key = tokens.next().ok_or(())?;
+                let names = match (key.kind, tokens.next(), tokens.next(), tokens.next()) {
+                    (Tok::Word, None, None, None) => Some((self.text(key), self.text(key))),
+                    (Tok::Word, Some(colon), value, tail) if self.text(colon) == ":" => {
+                        let local = value
+                            .filter(|v| tail.is_none() && v.kind == Tok::Word)
+                            .map_or("", |v| self.text(v));
+                        Some((self.text(key), local))
+                    }
+                    _ => None,
+                };
+                self.default_object.as_mut().ok_or(())?.1.member(names);
+            }
             if !self.eat_punct(b',') && !self.at_punct(b'}') {
                 return Err(());
             }
@@ -6160,7 +6184,20 @@ impl<'a> Skim<'a> {
             return Ok(());
         }
         self.has_complex_export = true;
+        let object = !self.is_ts && self.at_punct(b'{');
+        if object {
+            if self.default_object.is_some() {
+                return Err(());
+            }
+            self.default_object = Some((
+                self.tokens[next].start as usize,
+                engine::DefaultObject::default(),
+            ));
+        }
         let value = self.nested(Self::parse_assignment_expr)?;
+        if object && !matches!(value, Shape::Object { .. }) {
+            self.default_object = None;
+        }
         self.emit_value(&value)?;
         // `export default { m() {} }`: the object's methods sit inside the export statement,
         // but not through a `satisfies`/`as` assertion or another wrapping expression.
@@ -7198,7 +7235,13 @@ impl<'a> Skim<'a> {
                 }
             }
         }
-        let facts_bindings = self.assemble_bindings(&symbols, &scope_of);
+        let facts_bindings =
+            self.assemble_bindings(&symbols, &scope_of, &facts_imports, &final_refs);
+        if let Some((_, object)) = self.default_object.take()
+            && let Some(identity) = object.identity()
+        {
+            source_identities.push(identity);
+        }
         let facts_fields = self.assemble_fields(&symbols, &scope_of);
         let facts_envs = self.assemble_envs(&scope_of);
         self.cjs_post_parse(&mut symbols, &mut facts_imports, &mut source_identities);
@@ -7684,6 +7727,8 @@ impl<'a> Skim<'a> {
         &self,
         symbols: &[crate::domain::facts::Symbol],
         scope_of: &dyn Fn(usize) -> Option<u32>,
+        imports: &[Import],
+        refs: &[Ref],
     ) -> Vec<Binding> {
         let mut bindings = self.bindings.clone();
         if bindings.iter().any(|raw| raw.reassignment) {
@@ -7778,6 +7823,22 @@ impl<'a> Skim<'a> {
                 value_byte: u32::try_from(raw.position).unwrap_or(facts::NO_BYTE),
                 declared: raw.declared,
             });
+        }
+        if !self.is_ts && !self.locals.is_empty() {
+            engine::js_import_shadows(
+                imports,
+                &mut facts_bindings,
+                refs,
+                self.locals.iter().map(|local| {
+                    (
+                        local.name.as_str(),
+                        local.byte,
+                        self.line_at(local.byte),
+                        self.local_bounds(local),
+                    )
+                }),
+                scope_of,
+            );
         }
         for (position, type_name) in &self.returns {
             if let Some(scope) = scope_of(*position) {

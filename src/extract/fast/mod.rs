@@ -584,6 +584,31 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
         (
+            "client.mjs",
+            "export default { send, deliver: /* local */ send };",
+        ),
+        (
+            "callback.ts",
+            "function make(): Handler { return function work(c, next/** meta */) { c.send() } }",
+        ),
+        (
+            "options.js",
+            "import flag from './flag'; const defaults = { handlers: [function run() { const flag = get(); return flag && flag.enabled; }] };",
+        ),
+        ("spread.js", "export default { deliver: send, ...other };"),
+        (
+            "literals.js",
+            "export default { flag: true, reset: false, key: null };",
+        ),
+        (
+            "order.js",
+            "export default { deliver: old, ...other, deliver: send, flag: true };",
+        ),
+        (
+            "masked.js",
+            "import client from './client.mjs'; function shadow(client) { client.deliver() }",
+        ),
+        (
             "alias.ts",
             "type A<Env = {}, P extends string = string> = [Env, P, other.Env]; type B = Env;",
         ),

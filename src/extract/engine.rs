@@ -2127,6 +2127,10 @@ fn collect(
                     && reference.qualifier.is_none()
             })
             .map(|reference| reference.name.as_str())
+            .chain(
+                refs.values()
+                    .filter_map(|reference| reference.qualifier.as_deref()),
+            )
             .collect()
     } else {
         HashSet::new()
@@ -2357,6 +2361,54 @@ fn collect(
     if path.ends_with(".go") {
         super::go_embed::collect(root, source, &mut parsed);
     }
+    #[cfg(feature = "lang-javascript")]
+    if coverage == Coverage::Complete
+        && matches!(path.rsplit('.').next(), Some("js" | "jsx" | "mjs" | "cjs"))
+    {
+        let mut cursor = root.walk();
+        let mut objects = root
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "export_statement")
+            .filter_map(|n| n.child_by_field_name("value"))
+            .filter(|n| n.kind() == "object");
+        if let Some(object) = objects.next()
+            && objects.next().is_none()
+        {
+            let mut exposed = DefaultObject::default();
+            let mut members = object.walk();
+            for member in object.named_children(&mut members) {
+                let names = match member.kind() {
+                    "comment" => continue,
+                    "shorthand_property_identifier" => Some((text(member), text(member))),
+                    "pair" => member
+                        .child_by_field_name("key")
+                        .zip(member.child_by_field_name("value"))
+                        .filter(|(k, _)| k.kind() == "property_identifier")
+                        .map(|(k, v)| {
+                            (
+                                text(k),
+                                if v.kind() == "identifier" {
+                                    text(v)
+                                } else {
+                                    ""
+                                },
+                            )
+                        }),
+                    _ => None,
+                };
+                exposed.member(names);
+            }
+            if let Some(identity) = exposed.identity() {
+                let mut identities = parsed
+                    .facts
+                    .source_identities
+                    .take()
+                    .map_or_else(Vec::new, |items| items.into_vec());
+                identities.push(identity);
+                parsed.facts.source_identities = Some(identities.into_boxed_slice());
+            }
+        }
+    }
     #[cfg(feature = "lang-typescript")]
     if super::lang::typescript::is_typescript_path(path) {
         let module_syntax = super::lang::typescript::module_syntax(
@@ -2465,6 +2517,98 @@ fn js_env_access(node: Node) -> (bool, bool) {
             (true, true)
         }
         _ => (true, false),
+    }
+}
+
+/// Only direct identifier properties prove an exposed local name. A spread or
+/// computed key may replace all preceding values. Later properties win.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+#[derive(Default)]
+pub(super) struct DefaultObject {
+    entries: String,
+    renamed: bool,
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+impl DefaultObject {
+    pub(super) fn member(&mut self, names: Option<(&str, &str)>) {
+        let Some((key, value)) = names else {
+            self.entries.clear();
+            return;
+        };
+        if key.contains('\\') || value.contains('\\') {
+            self.entries.clear();
+            return;
+        }
+        if key == "__proto__" {
+            return;
+        }
+        // The skim also tokenizes these literal values as words.
+        let value = match value {
+            "true" | "false" | "null" | "undefined" | "this" | "super" => "",
+            other => other,
+        };
+        self.renamed |= !value.is_empty() && key != value;
+        self.entries.push_str(key);
+        self.entries.push(':');
+        self.entries.push_str(value);
+        self.entries.push(',');
+    }
+
+    pub(super) fn identity(self) -> Option<SourceIdentity> {
+        self.renamed.then_some(SourceIdentity {
+            kind: SourceIdentityKind::JavaScriptDefaultObject,
+            index: 0,
+            identity: if self.entries.is_empty() {
+                "*".to_owned()
+            } else {
+                self.entries
+            },
+        })
+    }
+}
+
+/// Keep only collisions with actual imports. An untyped local must still
+/// prevent a qualified call from using the outer module.
+pub(super) fn js_import_shadows<'a>(
+    imports: &[Import],
+    bindings: &mut Vec<Binding>,
+    refs: &[Ref],
+    locals: impl Iterator<Item = (&'a str, usize, u32, Option<(usize, usize, usize)>)>,
+    scope_of: &dyn Fn(usize) -> Option<u32>,
+) {
+    let aliases: HashSet<_> = imports
+        .iter()
+        .filter(|import| !import.reexport && !import.type_only && !import.names.is_empty())
+        .filter_map(|import| import.alias.as_deref())
+        .collect();
+    if aliases.is_empty() {
+        return;
+    }
+    for (name, byte, line, bounds) in locals {
+        if !aliases.contains(name) || !refs.iter().any(|r| r.qualifier.as_deref() == Some(name)) {
+            continue;
+        }
+        let scope = scope_of(byte);
+        if scope.is_none() && bounds.is_none() {
+            continue;
+        }
+        let value_byte = byte as u32;
+        if bindings
+            .iter()
+            .any(|b| b.name == name && b.value_byte == value_byte)
+        {
+            continue;
+        }
+        bindings.push(Binding {
+            scope,
+            name: name.into(),
+            type_name: Name::default(),
+            line,
+            visibility: bounds.map(|(start, end, _)| start as u32..end as u32),
+            value_byte,
+            declared: false,
+        });
     }
 }
 
@@ -3406,6 +3550,22 @@ fn assemble(assembly: Assembly) -> Parsed {
             })
         })
         .collect();
+    if !locals.is_empty() && matches!(path.rsplit('.').next(), Some("js" | "jsx" | "mjs" | "cjs")) {
+        js_import_shadows(
+            &facts_imports,
+            &mut facts_bindings,
+            &refs,
+            locals.iter().map(|local| {
+                (
+                    local.name.as_str(),
+                    local.node.start_byte(),
+                    row(local.node),
+                    local.bounds,
+                )
+            }),
+            &scope_of,
+        );
+    }
     for (position, type_name) in returns {
         if let Some(scope) = scope_of(position) {
             facts_bindings.push(Binding {
@@ -4336,11 +4496,17 @@ fn typescript_callback_bindings(
         let mut complex = false;
         if let Some(formal) = function.child_by_field_name("parameters") {
             let mut walker = formal.walk();
-            for param in formal.named_children(&mut walker) {
+            for param in formal
+                .named_children(&mut walker)
+                .filter(|child| !child.is_extra())
+            {
                 match param.kind() {
                     "required_parameter" | "optional_parameter" => {
                         let mut inner = param.walk();
-                        let children: Vec<Node> = param.named_children(&mut inner).collect();
+                        let children: Vec<Node> = param
+                            .named_children(&mut inner)
+                            .filter(|child| !child.is_extra())
+                            .collect();
                         match children.first() {
                             Some(first) if first.kind() == "identifier" => {
                                 let typed = children

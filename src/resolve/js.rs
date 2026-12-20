@@ -4,6 +4,7 @@
 //! otherwise.
 
 use super::Ids;
+use crate::domain::name::Name;
 use std::collections::{HashMap, HashSet};
 
 use super::modules::parent_dir;
@@ -43,6 +44,8 @@ pub fn strip_extension(path: &str) -> &str {
 /// Path aliases and workspace packages, computed once per resolution.
 #[derive(Debug, Default)]
 pub struct JsTables {
+    /// Direct default-object exports, keyed by runtime file and exposed name.
+    default_objects: HashMap<u32, HashMap<Name, Name>>,
     /// Project config by root-relative path.
     configs: HashMap<String, JsConfig>,
     /// Directory -> `tsconfig.json`, else `jsconfig.json` of that directory.
@@ -285,7 +288,22 @@ pub fn tables(
 ) -> JsTables {
     let mut tables = JsTables::default();
     let mut raw = HashMap::new();
-    for (record, surface) in files.iter().zip(surfaces) {
+    for (file, (record, surface)) in files.iter().zip(surfaces).enumerate() {
+        if record.file_type == Some(FileType::JavaScript)
+            && let Some(entries) = surface.as_ref().and_then(|s| {
+                s.source_identity(
+                    crate::domain::facts::SourceIdentityKind::JavaScriptDefaultObject,
+                    0,
+                )
+            })
+        {
+            let properties = tables.default_objects.entry(file as u32).or_default();
+            for entry in entries.split_terminator(',') {
+                if let Some((key, value)) = entry.split_once(':') {
+                    properties.insert(Name::new(key), Name::new(value));
+                }
+            }
+        }
         // SvelteKit's default `$lib` alias; the generated tsconfig declaring it is not checked in.
         let name = role::file_name(&record.path);
         if name.starts_with("svelte.config.") {
@@ -573,6 +591,44 @@ impl JsTables {
 }
 
 impl Index<'_> {
+    /// A default object is a value, not the namespace of every local in the module.
+    pub(super) fn js_default_member(
+        &self,
+        file: u32,
+        module: u32,
+        alias: &str,
+        name: &str,
+    ) -> Option<(Ids, super::Confidence)> {
+        if self.js_tables.default_objects.is_empty() {
+            return None;
+        }
+        let path = self.modules.modules[module as usize]
+            .key
+            .strip_prefix("js:")?;
+        let source = self.path_index.get(path)?;
+        let properties = self.js_tables.default_objects.get(source)?;
+        let import = self.facts(file)?.imports.iter().find(|import| {
+            import.alias.as_deref() == Some(alias) && !import.type_only && !import.reexport
+        })?;
+        if import.names.as_slice() == ["*"] {
+            let mut named = self.js_exported(module, name);
+            named.retain(|id| self.symbols[*id as usize].exported);
+            return Some((named, super::Confidence::Exact));
+        }
+        if import.names.as_slice() != ["default"] {
+            return None;
+        }
+        let Some(local) = properties.get(name).filter(|local| !local.is_empty()) else {
+            return Some((Ids::new(), super::Confidence::Inferred));
+        };
+        let confidence = if local.as_str() == name {
+            super::Confidence::Exact
+        } else {
+            super::Confidence::Inferred
+        };
+        Some((self.module_symbol(module, local, None), confidence))
+    }
+
     pub(super) fn commonjs_require(&self, file: u32, name: &str) -> bool {
         self.commonjs_context(file)
             && self.facts(file).is_some_and(|facts| {
@@ -746,6 +802,11 @@ impl Index<'_> {
                             .or_insert((found, import.type_only));
                     }
                 }
+                if require && let Some(alias) = import.alias {
+                    imports
+                        .names
+                        .insert(alias.to_string(), Target::External(import.spec.to_string()));
+                }
                 let package = package_name(&import.spec);
                 if !package.is_empty() {
                     imports.externals.push(package.clone());
@@ -782,6 +843,19 @@ impl Index<'_> {
                         imports
                             .names
                             .insert(local.to_string(), Target::Module(target));
+                    }
+                    "default"
+                        if !import.type_only
+                            && selected.type_file == selected.value_file
+                            && self
+                                .js_tables
+                                .default_objects
+                                .contains_key(&selected.value_file) =>
+                    {
+                        imports.names.insert(
+                            local.to_string(),
+                            Target::Module(self.module_of(selected.value_file)),
+                        );
                     }
                     "default" => {
                         let found = self.default_export(target, &local);
@@ -903,18 +977,30 @@ impl Index<'_> {
         let tables = &self.js_tables;
         let mut bases: Vec<String> = Vec::new();
         if spec.starts_with('.') {
-            bases.push(normalize(&join(dir, spec)));
-            if require
-                && (spec == ".." || spec.ends_with("/.."))
-                && !typescript
-                && self.commonjs_context(file)
-            {
-                let directory = normalize_in_root(dir, spec)?;
-                if directory.is_empty() {
-                    bases.push("index".to_owned());
+            if require && !typescript && self.commonjs_context(file) {
+                let base = normalize_in_root(dir, spec)?;
+                // Explicit directories cannot select a sibling file. A package
+                // entry can override index.js, so do not guess through one.
+                if matches!(spec.rsplit('/').next(), Some("" | "." | "..")) {
+                    if let Some(&package) =
+                        self.path_index.get(join(&base, "package.json").as_str())
+                    {
+                        let manifest = self.facts(package)?.manifest.as_ref()?;
+                        if manifest.source_roots.first().is_some_and(|entry| {
+                            !matches!(
+                                entry.as_str(),
+                                "index.js" | "./index.js" | "index" | "./index"
+                            )
+                        }) {
+                            return None;
+                        }
+                    }
+                    bases.push(join(&base, "index.js"));
                 } else {
-                    bases.push(format!("{directory}/index"));
+                    bases.push(base);
                 }
+            } else {
+                bases.push(normalize(&join(dir, spec)));
             }
         } else {
             let unproven =
@@ -1554,6 +1640,42 @@ mod tests {
             })
             .collect();
         assert_eq!(callers, ["esm.mjs", "explicit.cjs"]);
+        Ok(())
+    }
+
+    #[test]
+    fn commonjs_directory_spelling_never_selects_a_file_sibling() -> std::io::Result<()> {
+        use crate::domain::graph::EdgeKind;
+        use crate::infra::testdir::TestDir;
+        let root = TestDir::new("js-trailing-slash")?;
+        root.write("index.js", "module.exports = function rootFactory() {};")?;
+        root.write("nested.js", "module.exports = function decoy() {};")?;
+        root.write(
+            "nested/index.js",
+            "module.exports = function directory() {};",
+        )?;
+        root.write(
+            "nested/child/use.js",
+            r#"const make = require('../../');
+const inner = require('../');
+const outside = require('../../../');
+make();
+inner();
+outside();"#,
+        )?;
+        root.write("client.cjs", "const run = require('./nested/'); run();")?;
+        let graph = super::super::tests::graph_of(root.path())?;
+        let mut calls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| (e.line, graph.symbols[e.target as usize].name.as_str()))
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            [(1, "directory"), (4, "rootFactory"), (5, "directory")]
+        );
         Ok(())
     }
 
