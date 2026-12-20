@@ -162,11 +162,8 @@ pub fn update(check: bool, progress: &mut Progress) -> Result<String, AppError> 
     }
     let home = super::install::home()?;
     if !available {
-        progress.start("Skill");
-        let line =
-            super::install::install_skill(&home).inspect_err(|_| progress.fail("not written"))?;
-        progress.pass(line.trim_end().trim_start_matches("skill "));
-        return Ok(format!("silphscope {VERSION} is current\n{line}"));
+        let lines = super::install::refresh_skill(&home, true, progress)?;
+        return Ok(format!("silphscope {VERSION} is current\n{lines}"));
     }
     let exe = std::env::current_exe()
         .and_then(|path| path.canonicalize())

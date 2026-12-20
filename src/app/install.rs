@@ -93,21 +93,7 @@ pub fn install(home: &Path, options: Options, progress: &mut Progress) -> Result
         out.push_str(&line);
         out.push_str(&path_notice(&dir));
     }
-    progress.start("Skill");
-    let line = install_skill(home).inspect_err(|_| progress.fail("not written"))?;
-    progress.pass(line.trim_end().trim_start_matches("skill "));
-    out.push_str(&line);
-    if options.link && home.join(".claude").is_dir() {
-        progress.start("Claude link");
-        let line = link(&claude_link(home), &skill_dir(home))
-            .inspect_err(|_| progress.fail("not linked"))?;
-        if line.starts_with('!') {
-            progress.fail(line.trim_end().trim_start_matches("! "));
-        } else {
-            progress.pass(line.trim_end().trim_start_matches("link "));
-        }
-        out.push_str(&line);
-    }
+    out.push_str(&refresh_skill(home, options.link, progress)?);
     if binary && former_name::installed(home, &dir) {
         progress.start("Former name");
         let new = dir.join(NAME);
@@ -128,8 +114,31 @@ pub fn install(home: &Path, options: Options, progress: &mut Progress) -> Result
     Ok(out)
 }
 
+/// Share skill refresh and link policy without running binary installation or migration.
+pub(super) fn refresh_skill(
+    home: &Path,
+    link_claude: bool,
+    progress: &mut Progress,
+) -> Result<String, AppError> {
+    progress.start("Skill");
+    let mut out = install_skill(home).inspect_err(|_| progress.fail("not written"))?;
+    progress.pass(out.trim_end().trim_start_matches("skill "));
+    if link_claude && home.join(".claude").is_dir() {
+        progress.start("Claude link");
+        let line = link(&claude_link(home), &skill_dir(home))
+            .inspect_err(|_| progress.fail("not linked"))?;
+        if line.starts_with('!') {
+            progress.fail(line.trim_end().trim_start_matches("! "));
+        } else {
+            progress.pass(line.trim_end().trim_start_matches("link "));
+        }
+        out.push_str(&line);
+    }
+    Ok(out)
+}
+
 /// Writes the embedded skill and its version stamp atomically.
-pub fn install_skill(home: &Path) -> Result<String, AppError> {
+fn install_skill(home: &Path) -> Result<String, AppError> {
     let dir = skill_dir(home);
     fs::create_dir_all(&dir).map_err(AppError::io(format!("create {}", dir.display())))?;
     let changed = write_if_changed(&dir.join("SKILL.md"), SKILL.as_bytes(), 0o644)

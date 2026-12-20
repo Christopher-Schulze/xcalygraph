@@ -950,6 +950,59 @@ fn product_gate_leaves_shellcheck_to_the_script_tier() -> TestResult {
 }
 
 #[test]
+fn current_update_links_a_later_claude_installation() -> TestResult {
+    let dir = TempDir::new("update-claude")?;
+    let home = dir.0.join("home");
+    let skill = home.join(".agents/skills/silphscope");
+    let claude = home.join(".claude");
+    let link = claude.join("skills/silphscope");
+    dir.write(
+        "latest.json",
+        &format!(
+            r#"{{"tag_name":"v{}","assets":[]}}"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )?;
+    let invoke = |args: &[&str]| -> Result<String, Box<dyn Error>> {
+        let out = support::command(BINARY, &dir.0)
+            .args(args)
+            .env("HOME", &home)
+            .env(
+                "SILPHSCOPE_UPDATE_URL",
+                format!("file://{}", dir.0.join("latest.json").display()),
+            )
+            .output()?;
+        assert!(out.status.success(), "{out:?}");
+        Ok(String::from_utf8(out.stdout)?)
+    };
+
+    invoke(&["install", "--skill-only"])?;
+    invoke(&["update"])?;
+    assert!(!claude.try_exists()?);
+    fs::create_dir(&claude)?;
+    invoke(&["update", "--check"])?;
+    assert!(!claude.join("skills").try_exists()?);
+
+    let created = invoke(&["update"])?;
+    assert!(created.contains(" created\n"), "{created}");
+    assert_eq!(fs::read_link(&link)?, skill);
+    assert_eq!(
+        fs::read(link.join("SKILL.md"))?,
+        include_bytes!("../skills/silphscope/SKILL.md")
+    );
+    let repeated = invoke(&["update"])?;
+    assert_eq!(repeated.matches(" unchanged\n").count(), 2, "{repeated}");
+    assert!(!home.join(".local/bin/silphscope").try_exists()?);
+
+    fs::remove_file(&link)?;
+    fs::write(&link, "keep")?;
+    let conflict = invoke(&["update"])?;
+    assert!(conflict.contains("not replaced"), "{conflict}");
+    assert_eq!(fs::read_to_string(link)?, "keep");
+    Ok(())
+}
+
+#[test]
 fn update_check_compares_with_the_latest_release() -> TestResult {
     let dir = TempDir::new("update")?;
     dir.write("latest.json", "{\"tag_name\": \"v0.0.1\", \"assets\": []}")?;
