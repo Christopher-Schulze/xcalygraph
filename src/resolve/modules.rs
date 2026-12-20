@@ -47,6 +47,14 @@ enum CargoRootKind {
 }
 
 impl ModuleMap {
+    /// Explicit non-library targets. Conventional siblings are separate targets unless
+    /// an actual module declaration links them to the suite.
+    pub(super) fn rust_targets(&self) -> impl Iterator<Item = &str> {
+        self.rust_target_roots
+            .iter()
+            .filter_map(|(path, kind)| (*kind == CargoRootKind::Target).then_some(path.as_str()))
+    }
+
     pub fn get(&self, key: &str) -> Option<u32> {
         self.by_key.get(key).copied()
     }

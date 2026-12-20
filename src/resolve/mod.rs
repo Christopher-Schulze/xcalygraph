@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 202;
+pub const RESOLVE_VERSION: u32 = 203;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -112,6 +112,7 @@ struct Index<'a> {
     rust_generic_bounds: HashMap<(u32, u32), Vec<RustGenericBound>>,
     /// The `#[path]` reference of a Rust `mod` declaration, by file and symbol.
     rust_path_refs: HashMap<(u32, u32), u32>,
+    rust_suite_roots: HashMap<u32, Option<u32>>,
     /// Every symbol per name, for the unique-name fallback.
     by_name: HashMap<&'a str, Ids>,
     /// Declared result type of callables (bindings named "").
@@ -761,6 +762,7 @@ impl<'a> Index<'a> {
             rust_generic_parameters,
             rust_generic_bounds,
             rust_path_refs,
+            rust_suite_roots: HashMap::default(),
             by_name: HashMap::default(),
             returns: HashMap::default(),
             field_types: HashMap::default(),
@@ -775,6 +777,7 @@ impl<'a> Index<'a> {
             macro_arguments,
             tables: HashMap::default(),
         };
+        index.rust_suite_roots = index.rust_suite_roots();
         index.build_tables();
         #[cfg(feature = "lang-typescript")]
         {
@@ -1933,9 +1936,20 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        if let Some(imports) = imports
-            && let Some(Target::Symbols(symbols)) = imports.names.get(name)
-        {
+        // A receiver can be named differently from its declared type. Resolve the
+        // type alias in the declaring scope even if the receiver had no competing import.
+        let imported = imports.and_then(|imports| {
+            if let Some(lines) = imports
+                .rust_names
+                .as_ref()
+                .and_then(|names| names.get(name))
+            {
+                let line = self.facts(file)?.symbols.get(scope? as usize)?.line;
+                return self.rust_use_at(file, lines, line);
+            }
+            imports.names.get(name)
+        });
+        if let Some(Target::Symbols(symbols)) = imported {
             let types: Ids = symbols
                 .iter()
                 .copied()
@@ -1956,8 +1970,7 @@ impl<'a> Index<'a> {
         // type found by bare name.
         if (self.file_type(file) == Some(FileType::Rust)
             || jvm::is_class_based(self.file_type(file)))
-            && let Some(imports) = imports
-            && matches!(imports.names.get(name), Some(Target::External(_)))
+            && matches!(imported, Some(Target::External(_)))
         {
             return None;
         }
@@ -2922,7 +2935,12 @@ impl<'a> Index<'a> {
                             && !self
                                 .namespaces(source)
                                 .starts_with(&self.namespaces(target));
-                        let target_confidence = if dispatch || foreign_namespace {
+                        // A file-level macro argument can name a precise method without
+                        // proving that its expansion runs that method as a test.
+                        let unowned_test = kind == EdgeKind::Tests
+                            && file_type == Some(FileType::Rust)
+                            && source == file_node;
+                        let target_confidence = if dispatch || foreign_namespace || unowned_test {
                             Confidence::Inferred
                         } else {
                             target_confidence
@@ -3894,6 +3912,21 @@ impl<'a> Index<'a> {
 
     fn resolve_ref(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
         let wants_type = reference.kind == RefKind::Type;
+        if wants_type
+            && reference.qualifier.is_none()
+            && self.file_type(file) == Some(FileType::Rust)
+            && let Some(scope) = reference.scope
+            && self
+                .rust_generic_parameters
+                .get(&(file, scope))
+                .is_some_and(|parameters| {
+                    parameters
+                        .iter()
+                        .any(|name| **name == *reference.name.as_str())
+                })
+        {
+            return Outcome::External;
+        }
         if wants_type
             && reference.qualifier.is_none()
             && self.file_type(file) == Some(FileType::Elixir)

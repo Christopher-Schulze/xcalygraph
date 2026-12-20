@@ -11,7 +11,7 @@ pub(super) fn visibility(path: &str, binding: Node<'_>) -> Option<Range<u32>> {
     if !rust && !javascript {
         return None;
     }
-    if rust && binding.kind() == "identifier" {
+    if rust && matches!(binding.kind(), "identifier" | "shorthand_field_identifier") {
         return pattern_visibility(binding);
     }
     if (javascript && binding.kind() == "for_in_statement")

@@ -111,7 +111,11 @@ impl<'a> Index<'a> {
                 }
             }
             if let Some(bound) = imports.names.get(local.as_str())
-                && *bound != target
+                && (*bound != target
+                    || imports
+                        .rust_names
+                        .as_ref()
+                        .is_some_and(|names| names.contains_key(local.as_str())))
             {
                 let lines = imports
                     .rust_names
@@ -119,12 +123,17 @@ impl<'a> Index<'a> {
                     .entry(local.to_string())
                     .or_default();
                 if lines.is_empty() {
-                    let previous = facts
-                        .imports
-                        .iter()
-                        .filter(|known| known.line <= import.line)
-                        .find(|known| known.alias.as_ref().or(known.names.first()) == Some(&local));
-                    lines.push((previous.map_or(0, |known| known.line), bound.clone()));
+                    // Earlier scopes can bind the same alias to the same target.
+                    lines.extend(
+                        facts
+                            .imports
+                            .iter()
+                            .take_while(|known| !std::ptr::eq(*known, import))
+                            .filter(|known| {
+                                known.alias.as_ref().or(known.names.first()) == Some(&local)
+                            })
+                            .map(|known| (known.line, bound.clone())),
+                    );
                 }
                 lines.push((import.line, target.clone()));
             }
@@ -161,7 +170,12 @@ impl<'a> Index<'a> {
                 if symbol.parent.is_some() {
                     continue;
                 }
-                let Some(child) = self.rust_child(&key, &symbol.name) else {
+                let child = if self.rust_suite_roots.get(&file) == Some(&Some(file)) {
+                    self.rust_declared_child(file, symbol_index as u32, &symbol.name)
+                } else {
+                    self.rust_child(&key, &symbol.name)
+                };
+                let Some(child) = child else {
                     continue;
                 };
                 imports
@@ -195,6 +209,21 @@ impl<'a> Index<'a> {
             .unwrap_or(path);
         let head = path.split([':', '.', ',', '(', '?']).next()?;
         let lines = bound.get(head)?;
+        let target = self.rust_use_at(file, lines, reference.line).cloned();
+        let mut visible = imports.clone();
+        match target {
+            Some(target) => visible.names.insert(head.to_owned(), target),
+            None => visible.names.remove(head),
+        };
+        Some(visible)
+    }
+
+    pub(super) fn rust_use_at<'b>(
+        &self,
+        file: u32,
+        lines: &'b [RustUseLine],
+        line: u32,
+    ) -> Option<&'b Target> {
         let facts = self.facts(file)?;
         let block = |line: u32| {
             facts
@@ -209,19 +238,12 @@ impl<'a> Index<'a> {
                 .max()
                 .unwrap_or((0, u32::MAX))
         };
-        let target = lines
+        lines
             .iter()
-            .map(|(line, target)| (block(*line), target))
-            .filter(|((start, end), _)| (*start..=*end).contains(&reference.line))
+            .map(|(site, target)| (block(*site), target))
+            .filter(|((start, end), _)| (*start..=*end).contains(&line))
             .max_by_key(|(range, _)| *range)
-            .map(|(_, target)| target.clone());
-        let mut visible = imports.clone();
-        visible.rust_names = None;
-        match target {
-            Some(target) => visible.names.insert(head.to_owned(), target),
-            None => visible.names.remove(head),
-        };
-        Some(visible)
+            .map(|(_, target)| target)
     }
 
     /// Inline modules of `file` around the symbol `scope`.
@@ -298,8 +320,75 @@ impl<'a> Index<'a> {
             .unwrap_or_default()
     }
 
+    /// A sibling of an explicit suite can also be a target in its own right.
+    /// Keep only unambiguous declarations and never route conflicts to the library.
+    pub(super) fn rust_suite_roots(&self) -> HashMap<u32, Option<u32>> {
+        let mut roots = HashMap::default();
+        for path in self.modules.rust_targets() {
+            if !matches!(
+                modules::parent_dir(path).rsplit('/').next(),
+                Some("tests" | "benches" | "examples")
+            ) {
+                continue;
+            }
+            let Some(&root) = self.path_index.get(path) else {
+                continue;
+            };
+            let Some(facts) = self.surface(root) else {
+                continue;
+            };
+            let mut register = |file| {
+                let owner = roots.entry(file).or_insert(Some(root));
+                if *owner != Some(root) {
+                    *owner = None;
+                }
+            };
+            register(root);
+            for (index, item) in facts.symbols.iter().enumerate() {
+                if item.parent.is_none()
+                    && item.kind() == SymKind::Mod
+                    && item.flags & FLAG_DECLARATION != 0
+                    && let Some(module) = self.rust_declared_child(root, index as u32, &item.name)
+                    && let &[file] = self.modules.files_of(module)
+                {
+                    register(file);
+                }
+            }
+        }
+        roots
+    }
+
+    fn rust_declared_child(&self, root: u32, index: u32, name: &str) -> Option<u32> {
+        if let Some(&reference) = self.rust_path_refs.get(&(root, index)) {
+            return self.modules.rust_path_module(root, reference);
+        }
+        let directory = modules::parent_dir(&self.input.files[root as usize].path);
+        let direct = self
+            .path_index
+            .get(format!("{directory}/{name}.rs").as_str());
+        let nested = self
+            .path_index
+            .get(format!("{directory}/{name}/mod.rs").as_str());
+        direct.xor(nested).map(|child| self.module_of(*child))
+    }
+
     /// Resolves a Rust path prefix (`crate::a::b`, `super::x`, `other_crate::y`).
     pub(super) fn rust_path(&self, file: u32, segments: &[&str]) -> Option<Target> {
+        if let [prefix @ ("crate" | "super" | "self"), rest @ ..] = segments
+            && let Some(owner) = self.rust_suite_roots.get(&file)
+        {
+            let root = (*owner)?;
+            let base = match *prefix {
+                "self" => file,
+                "super" if root == file => return None,
+                _ => root,
+            };
+            let mut target = Target::Module(self.module_of(base));
+            for segment in rest {
+                target = self.rust_member(file, &target, segment)?;
+            }
+            return Some(target);
+        }
         let module = self.module_of(file);
         let key = self.modules.modules[module as usize].key.as_str();
         let (crate_name, current) = key.split_once("::").unwrap_or((key, ""));
@@ -411,7 +500,32 @@ impl<'a> Index<'a> {
             Target::Module(module) => {
                 // A child module wins over its `mod name;` declaration symbol.
                 let key = &self.modules.modules[*module as usize].key;
-                if let Some(child) = self.rust_child(key, name) {
+                let child = match self.modules.files_of(*module) {
+                    &[root] if self.rust_suite_roots.get(&root) == Some(&Some(root)) => {
+                        let symbols = &self.surface(root)?.symbols;
+                        let mut declarations = named_indices(
+                            &self.named[root as usize].symbols,
+                            symbols,
+                            |item| &item.name,
+                            name,
+                        )
+                        .filter(|&index| {
+                            let item = &symbols[index];
+                            item.name.as_str() == name
+                                && item.parent.is_none()
+                                && item.kind() == SymKind::Mod
+                                && item.flags & FLAG_DECLARATION != 0
+                        });
+                        match declarations.next() {
+                            Some(index) if declarations.next().is_none() => {
+                                self.rust_declared_child(root, index as u32, name)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => self.rust_child(key, name),
+                };
+                if let Some(child) = child {
                     return Some(Target::Module(child));
                 }
                 // `mod name;` declarations lose to the child file module above and never

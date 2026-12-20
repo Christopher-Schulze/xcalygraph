@@ -3288,6 +3288,116 @@ fn python_not_implemented_bases_dispatch_to_local_overrides() -> std::io::Result
 }
 
 #[test]
+fn rust_scoped_receiver_aliases_follow_each_import_site() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-local-alias")?;
+    root.write(
+        "src/lib.rs",
+        r#"mod items;
+fn first() {
+    use crate::items::Left as Slot;
+    let f = |item: Slot| item.run();
+}
+fn second() {
+    use crate::items::Left as Slot;
+    let f = |item: Slot| item.run();
+}
+fn last() {
+    use crate::items::Right as Slot;
+    let f = |item: Slot| item.run();
+}
+"#,
+    )?;
+    root.write("src/items.rs", "pub struct Left;\nimpl Left { pub fn run(self) {} }\npub struct Right;\nimpl Right { pub fn run(self) {} }\n")?;
+    let graph = graph_of(root.path())?;
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (target.name == "run").then_some((edge.line, target.line))
+        })
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(calls, [(4, 2), (8, 2), (12, 4)]);
+    Ok(())
+}
+
+#[test]
+fn rust_file_macro_arguments_do_not_prove_a_test_entry() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-test-macro-entry")?;
+    root.write(
+        "tests/suite.rs",
+        r#"struct Dir;
+impl Dir { fn path(&self) {} }
+macro_rules! suite { ($name:ident, $body:expr) => { #[test] fn $name() { ($body)(Dir); } }; }
+suite!(case, |dir: Dir| { dir.path(); });
+#[test]
+fn explicit() { let dir: Dir = Dir; dir.path(); }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut paths: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (target.name == "path").then_some((edge.line, edge.kind, edge.confidence))
+        })
+        .collect();
+    paths.sort_unstable_by_key(|row| row.0);
+    assert_eq!(
+        paths,
+        [
+            (4, EdgeKind::Tests, Confidence::Inferred),
+            (6, EdgeKind::Tests, Confidence::Exact),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_explicit_test_target_resolves_declared_siblings_before_library_modules() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-test-target-siblings")?;
+    root.write(
+        "Cargo.toml",
+        "[package]\nname = \"sibling\"\nversion = \"1.0.0\"\nautotests = false\n[[test]]\nname = \"suite\"\npath = \"tests/all.rs\"\n",
+    )?;
+    root.write("src/lib.rs", "pub mod service;\n")?;
+    root.write("tests/all.rs", "mod service;\nmod cases;\n")?;
+    let implementation = "pub struct Client;\nimpl Client { pub fn send(&self) {} }\n";
+    root.write("src/service.rs", implementation)?;
+    root.write("tests/service.rs", implementation)?;
+    root.write("tests/unused.rs", implementation)?;
+    root.write(
+        "tests/cases.rs",
+        "use crate::service::Client;\nuse sibling::service::Client as Library;\nfn dispatch(c: Client) { c.send(); }\nfn library(c: Library) { c.send(); }\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let source = graph.symbols.get(edge.source as usize)?;
+            let target = graph.symbols.get(edge.target as usize)?;
+            (target.name == "send").then(|| {
+                (
+                    source.name.as_str(),
+                    graph.files[target.file as usize].path.as_str(),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("dispatch", "tests/service.rs"),
+            ("library", "src/service.rs")
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn rust_methods_do_not_cross_cargo_target_roots() -> std::io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("rust-cargo-target-method-scope")?;
     fs::create_dir_all(root.path().join("src"))?;
@@ -3888,6 +3998,33 @@ pub fn by_result(value: Result<Entry, Failure>) -> Result<Entry, u32> {
 pub fn by_ok(value: Result<Entry, Failure>) -> Result<u32, Failure> {
     value.map(|item| item.rank())
 }
+pub fn fallback(value: Result<Entry, Failure>) -> u32 {
+    value.map_or_else(|error| error.rank(), |_| 0)
+}
+pub fn both(value: Result<Entry, Failure>) -> u32 {
+    value.map_or_else(|error| error.rank(), /* success */ move |item| item.rank())
+}
+pub fn reversed(value: Result<Failure, Entry>) -> u32 {
+    value.map_or_else(
+        |error| error.rank(),
+        |_| 0,
+    )
+}
+pub fn success(value: Result<Failure, Entry>) -> u32 {
+    value.map_or_else(|_| 0, |item| item.rank())
+}
+pub fn optional(value: Option<Entry>) -> u32 {
+    value.map_or_else(|| 0, |item| item.rank())
+}
+pub struct Custom;
+impl Custom {
+    fn map_or_else(&self, first: fn(Key) -> u32, second: fn(Entry) -> u32) -> u32 {
+        first(Key(1)) + second(Entry(2))
+    }
+}
+pub fn custom(value: Custom) -> u32 {
+    value.map_or_else(|key| key.rank(), |_| 0)
+}
 pub fn by_filter(items: &[Entry]) -> u32 {
     items.iter().filter(|item| item.rank() > 0).fold(0, |sum, item| sum + item.rank())
 }
@@ -3920,6 +4057,8 @@ pub fn by_error(value: Result<Entry, Failure>) -> Option<u32> {
     assert_eq!(
         calls,
         [
+            ("both", "crate::Entry::rank"),
+            ("both", "crate::Failure::rank"),
             ("by_error", "crate::Failure::rank"),
             ("by_filter", "crate::Entry::rank"),
             ("by_get", "crate::Entry::rank"),
@@ -3930,9 +4069,92 @@ pub fn by_error(value: Result<Entry, Failure>) -> Option<u32> {
             ("by_result", "crate::Failure::rank"),
             ("by_value", "crate::Entry::rank"),
             ("compare", "crate::Entry::rank"),
+            ("fallback", "crate::Failure::rank"),
             ("keep", "crate::Entry::rank"),
             ("keep", "crate::Key::rank"),
+            ("optional", "crate::Entry::rank"),
+            ("reversed", "crate::Entry::rank"),
             ("stable", "crate::Entry::rank"),
+            ("success", "crate::Failure::rank"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_borrowed_values_keep_their_declaration_and_ignore_local_names() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-borrowed-values")?;
+    root.write(
+        "lib.rs",
+        r#"trait Flag {}
+struct First;
+struct Second;
+impl Flag for First {}
+impl Flag for Second {}
+const FLAGS: &[&dyn Flag] = &[&First, &Second];
+fn select() {}
+fn register(select: u32) -> u32 { let n = &select; *n }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut used = Vec::new();
+    for edge in &graph.edges {
+        if edge.kind != EdgeKind::Uses {
+            continue;
+        }
+        let target = &graph.symbols[edge.target as usize];
+        if edge.line == 6 && matches!(target.name.as_str(), "First" | "Second") {
+            let source = &graph.symbols[edge.source as usize];
+            assert_eq!(source.name.as_str(), "FLAGS");
+            assert_eq!(edge.confidence, Confidence::Exact);
+            used.push(target.name.as_str());
+        }
+        assert!(edge.line != 8 || target.name != "select");
+    }
+    used.sort_unstable();
+    assert_eq!(used, ["First", "Second"]);
+    Ok(())
+}
+
+#[test]
+fn rust_pattern_names_and_type_parameters_hide_unrelated_items() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-pattern-shadowing")?;
+    root.write(
+        "lib.rs",
+        r#"fn local() -> u32 { 3 }
+fn consume<T>(_: T) {}
+enum Input { Item { local: u32 } }
+fn tuple() {
+    let (local, _) = (local(), 2);
+    consume(&local);
+}
+fn field(input: Input) {
+    match input { Input::Item { local } => consume(local) }
+    consume(local);
+}
+struct Parameter;
+struct Holder<Parameter> { item: Parameter }
+fn generic<Parameter>(item: Parameter) { consume(item) }
+fn concrete(item: Parameter) { consume(item) }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut witnesses = Vec::new();
+    for edge in &graph.edges {
+        let Some(target) = graph.symbols.get(edge.target as usize) else {
+            continue;
+        };
+        if matches!(target.name.as_str(), "local" | "Parameter") {
+            witnesses.push((edge.line, edge.kind.id(), target.name.as_str()));
+        }
+    }
+    witnesses.sort_unstable();
+    assert_eq!(
+        witnesses,
+        [
+            (5, "calls", "local"),
+            (10, "uses", "local"),
+            (15, "uses", "Parameter"),
         ]
     );
     Ok(())

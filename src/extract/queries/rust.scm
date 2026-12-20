@@ -38,6 +38,18 @@
       name: (type_identifier) @qualifier
       bounds: (trait_bounds [(type_identifier) (scoped_type_identifier) (generic_type)] @name)
         @reference.implement)))
+[
+  (struct_item type_parameters: (type_parameters
+    (type_parameter name: (type_identifier) @name) @reference.implement))
+  (union_item type_parameters: (type_parameters
+    (type_parameter name: (type_identifier) @name) @reference.implement))
+  (enum_item type_parameters: (type_parameters
+    (type_parameter name: (type_identifier) @name) @reference.implement))
+  (trait_item type_parameters: (type_parameters
+    (type_parameter name: (type_identifier) @name) @reference.implement))
+  (type_item type_parameters: (type_parameters
+    (type_parameter name: (type_identifier) @name) @reference.implement))
+]
 (function_item
   (where_clause
     (where_predicate
@@ -146,6 +158,7 @@
   (mut_pattern (identifier) @binding.name @binding.leaf @binding)
   (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
 ])
+(field_pattern name: (shorthand_field_identifier) @binding.name @binding.leaf @binding)
 (field_pattern pattern: [
   (identifier) @binding.name @binding.leaf @binding
   (ref_pattern (identifier) @binding.name @binding.leaf @binding)
@@ -181,6 +194,7 @@
 (field_initializer value: (identifier) @name @reference.value)
 (let_declaration value: (identifier) @name @reference.value)
 (return_expression (identifier) @name @reference.value)
+(reference_expression value: (identifier) @name @reference.value)
 
 ; Calls and values inside macro arguments (`vec![f(x)]`, `assert_eq!(parse(x), Store::open(p))`):
 ; the token tree is unparsed, so an identifier directly followed by a parenthesized group is a

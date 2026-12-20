@@ -396,11 +396,11 @@ pub fn value_binding(statement: Node, value: Node, source: &[u8]) -> Option<Stri
 }
 
 /// Binding of a name inside a tuple, slice, field or reference pattern or of an untyped closure parameter.
-/// A closure parameter of unknown type still hides outer variables of its name.
+/// A local of unknown type still hides outer variables of its name.
 pub fn pattern_binding(name: Node, source: &[u8]) -> Option<String> {
     match pattern_source(name, source) {
         PatternSource::Chain(chain) => Some(chain),
-        PatternSource::ClosureParameter => Some(PATTERN_BINDING.to_owned()),
+        PatternSource::Local => Some(PATTERN_BINDING.to_owned()),
         PatternSource::Unknown => None,
     }
 }
@@ -415,7 +415,7 @@ pub fn wrapped_pattern_binding(name: Node, source: &[u8]) -> Option<String> {
 
 enum PatternSource {
     Chain(String),
-    ClosureParameter,
+    Local,
     Unknown,
 }
 
@@ -455,9 +455,11 @@ fn pattern_source(name: Node, source: &[u8]) -> PatternSource {
                 if parent
                     .child_by_field_name("pattern")
                     .is_none_or(|pattern| pattern.id() != node.id())
-                    || parent.child_by_field_name("type").is_some()
                 {
                     return PatternSource::Unknown;
+                }
+                if parent.child_by_field_name("type").is_some() {
+                    return PatternSource::Local;
                 }
                 parent.child_by_field_name("value")
             }
@@ -473,7 +475,7 @@ fn pattern_source(name: Node, source: &[u8]) -> PatternSource {
                 return closure_parameter_chain(parent, node, source)
                     .filter(|_| known)
                     .and_then(|chain| join_steps(chain, &steps))
-                    .map_or(PatternSource::ClosureParameter, PatternSource::Chain);
+                    .map_or(PatternSource::Local, PatternSource::Chain);
             }
             "or_pattern" => {
                 known = false;
@@ -492,7 +494,7 @@ fn pattern_source(name: Node, source: &[u8]) -> PatternSource {
                 .then(|| crate::extract::engine::rust_value_chain(value, source))
                 .flatten()
                 .and_then(|chain| join_steps(chain, &steps))
-                .map_or(PatternSource::Unknown, PatternSource::Chain);
+                .map_or(PatternSource::Local, PatternSource::Chain);
         }
         node = parent;
     }
@@ -530,7 +532,16 @@ fn pattern_position(pattern: Node, element: Node, skipped: Option<Node>) -> Opti
     None
 }
 
-/// `recv,method(),#argN` for parameter N of a closure passed to a method call.
+/// Keep the common first callback compact. Later arguments need an independent slot.
+pub(crate) fn closure_binding(chain: &str, argument: usize, parameter: usize) -> String {
+    if argument == 0 {
+        format!("{chain},{STEP_CLOSURE_PARAMETER}{parameter}")
+    } else {
+        format!("{chain},{STEP_CLOSURE_PARAMETER}{argument}:{parameter}")
+    }
+}
+
+/// The argument index selects the closure, its parameter index selects the binding.
 fn closure_parameter_chain(parameters: Node, element: Node, source: &[u8]) -> Option<String> {
     let closure = parameters.parent()?;
     let head = closure.utf8_text(source).ok()?;
@@ -554,9 +565,10 @@ fn closure_parameter_chain(parameters: Node, element: Node, source: &[u8]) -> Op
     }) {
         return None;
     }
+    let argument = pattern_position(arguments, closure, None)?;
     let position = pattern_position(parameters, element, None)?;
     let chain = crate::extract::engine::rust_value_chain(call, source)?;
-    Some(format!("{chain},{STEP_CLOSURE_PARAMETER}{position}"))
+    Some(closure_binding(&chain, argument, position))
 }
 
 /// Token before `node` inside a token tree.

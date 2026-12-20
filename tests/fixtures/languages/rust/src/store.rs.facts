@@ -43,6 +43,7 @@ ref 47 Value client qualifier=- scope=open
 ref 47 Call new qualifier=HashMap scope=open args=0
 ref 50 Type Row qualifier=- scope=insert
 ref 51 Call log qualifier=self.client scope=insert args=1
+ref 51 Value row qualifier=- scope=insert
 ref 52 Call insert qualifier=self.rows scope=insert args=2
 ref 52 Value row qualifier=- scope=insert
 ref 56 Type Reader qualifier=- scope=-
@@ -51,6 +52,7 @@ ref 56 Type Store qualifier=- scope=-
 ref 57 Type Id qualifier=- scope=get
 ref 57 Type Row qualifier=- scope=get
 ref 58 Call get qualifier=self.rows scope=get args=1
+ref 58 Value id qualifier=- scope=get
 ref 62 Call len qualifier=self.rows scope=len args=0
 ref 66 Type Reader qualifier=- scope=load
 ref 67 Type Store qualifier=- scope=load
@@ -62,6 +64,7 @@ ref 68 Call default qualifier=Store scope=load args=0
 ref 69 Call row qualifier=- scope=load
 ref 70 Call check qualifier=helpers scope=load args=1
 ref 70 Type helpers qualifier=- scope=load
+ref 70 Value row qualifier=- scope=load
 ref 71 Call len qualifier=other scope=load args=0
 ref 71 Call len qualifier=reader scope=load args=0
 ref 71 Call len qualifier=store scope=load args=0

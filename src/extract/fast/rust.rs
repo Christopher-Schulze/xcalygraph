@@ -317,8 +317,8 @@ struct Parser<'a> {
     pattern_steps: Vec<Option<String>>,
     /// Names bound by the patterns of the open statements.
     leaves: Vec<PatternLeaf>,
-    /// Receiver range and name of the method call whose argument starts with a closure.
-    closure_host: Option<(usize, usize)>,
+    /// Receiver start, opening parenthesis and argument slot of a method callback.
+    closure_host: Option<(usize, usize, usize)>,
 }
 
 /// One name bound inside a pattern.
@@ -1109,9 +1109,8 @@ impl<'a> Parser<'a> {
         });
     }
 
-    /// Types the names of a pattern from the `chain` of the value it takes apart. A name without
-    /// a known type gets a binding only with `hides` (closure parameters hide outer variables).
-    fn bind_leaves(&mut self, from: usize, chain: Option<&str>, hides: bool) {
+    /// A destructured local shadows outer items even when its type cannot be recovered.
+    fn bind_leaves(&mut self, from: usize, chain: Option<&str>) {
         if self.leaves.len() == from {
             return;
         }
@@ -1129,11 +1128,7 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            let range_type = match typed {
-                Some(typed) => Some(typed),
-                None if hides => Some(PATTERN_BINDING.to_owned()),
-                None => continue,
-            };
+            let range_type = Some(typed.unwrap_or_else(|| PATTERN_BINDING.to_owned()));
             self.bindings.push(RawBinding {
                 name: self.tok_text(leaf.tok).to_owned(),
                 typed: None,
@@ -2174,8 +2169,8 @@ impl<'a> Parser<'a> {
         Some(())
     }
 
-    /// Emit implement observations for generic parameters (fn context).
-    fn emit_param_implements(&mut self, params: &[TypeParam]) {
+    /// Item parameters shadow bare types. Function parameters also type receivers.
+    fn emit_param_implements(&mut self, params: &[TypeParam], include_bounds: bool) {
         for param in params {
             let position = self.byte_of(param.name_tok);
             self.emit_ref(RawRefObs {
@@ -2188,6 +2183,9 @@ impl<'a> Parser<'a> {
                 arity: 0,
                 identity: None,
             });
+            if !include_bounds {
+                continue;
+            }
             for bound in &param.bounds {
                 let bpos = self.bound_position(bound);
                 self.emit_implement_bound(bound, Some(param.name.clone()), bpos);
@@ -3287,7 +3285,14 @@ impl<'a> Parser<'a> {
                         self.bump()?;
                         self.bump()?;
                     }
-                    let (_, _, end) = self.parse_prefix(no_struct)?;
+                    let (value, _, end) = self.parse_prefix(no_struct)?;
+                    if let Atom::Path {
+                        segs, turbo: false, ..
+                    } = value
+                        && segs.len() == 1
+                    {
+                        self.emit_value_plain(segs[0].tok);
+                    }
                     return Some((Atom::Other, first, end));
                 }
                 b'.' => {
@@ -3560,9 +3565,12 @@ impl<'a> Parser<'a> {
             self.bump()?;
         } else {
             // `recv.method(|x| ..)`: the receiver chain with the call types the parameters.
-            let host = host.and_then(|(receiver, open)| {
+            let host = host.and_then(|(receiver, open, argument)| {
                 self.borrowed_chain(receiver, self.strip_turbofish(open))
-                    .map(|chain| format!("{chain}()"))
+                    .map(|mut chain| {
+                        chain.push_str("()");
+                        (chain, argument)
+                    })
             });
             let mut parameter = 0usize;
             loop {
@@ -3586,13 +3594,10 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if typed.is_none() {
-                    let chain = host.as_ref().map(|chain| {
-                        format!(
-                            "{chain},{}{parameter}",
-                            crate::domain::facts::STEP_CLOSURE_PARAMETER
-                        )
+                    let chain = host.as_ref().map(|(chain, argument)| {
+                        crate::extract::lang::rust::closure_binding(chain, *argument, parameter)
                     });
-                    self.bind_leaves(leaves, chain.as_deref(), true);
+                    self.bind_leaves(leaves, chain.as_deref());
                 }
                 self.leaves.truncate(leaves);
                 parameter += 1;
@@ -3854,7 +3859,7 @@ impl<'a> Parser<'a> {
                                             .next_code(arg_first + 1)
                                             .is_some_and(|next| self.is_punct(next, b'|')) =>
                             {
-                                Some((*recv_start, at))
+                                Some((*recv_start, at, args.len()))
                             }
                             _ => None,
                         };
@@ -4213,9 +4218,16 @@ impl<'a> Parser<'a> {
             for binding in &mut self.bindings[bindings_before..] {
                 binding.variant_scrutinee = None;
             }
+            // Bare alternatives may be unit variants. Only nested patterns bind leaves here.
+            if first.plain_ident.is_some() {
+                self.leaves.truncate(leaves_before);
+            }
             while self.peek_is_punct(b'|') {
                 self.bump()?;
-                self.parse_single_pattern(None)?;
+                let before = self.leaves.len();
+                if self.parse_single_pattern(None)?.plain_ident.is_some() {
+                    self.leaves.truncate(before);
+                }
             }
             for leaf in &mut self.leaves[leaves_before..] {
                 leaf.steps = None;
@@ -4567,7 +4579,10 @@ impl<'a> Parser<'a> {
                     .peek()
                     .is_some_and(|at| self.toks[at].kind == Tok::Word)
                 {
-                    self.bump()?;
+                    let field = self.bump()?;
+                    self.pattern_steps.push(None);
+                    self.add_leaf(field, None);
+                    self.pattern_steps.pop();
                 } else {
                     return None;
                 }
@@ -4628,7 +4643,7 @@ impl<'a> Parser<'a> {
                     self.leaves.truncate(leaves);
                 } else if self.leaves.len() > leaves {
                     let chain = self.value_chain(start, end);
-                    self.bind_leaves(leaves, chain.as_deref(), false);
+                    self.bind_leaves(leaves, chain.as_deref());
                 }
                 let end_byte = if end > 0 { self.end_of(end - 1) } else { 0 };
                 self.pop_frame(cond_frame, end_byte);
@@ -4713,7 +4728,7 @@ impl<'a> Parser<'a> {
             if plain {
                 self.leaves.truncate(leaves);
             }
-            self.bind_leaves(leaves, scrutinee_chain.as_deref(), false);
+            self.bind_leaves(leaves, scrutinee_chain.as_deref());
             if self.peek_word("if") {
                 self.bump()?;
                 self.parse_expr(0, false)?;
@@ -4762,7 +4777,7 @@ impl<'a> Parser<'a> {
         if pattern.plain_ident.is_some() {
             self.leaves.truncate(leaves);
         }
-        self.bind_leaves(leaves, item_chain.as_deref(), false);
+        self.bind_leaves(leaves, item_chain.as_deref());
         let (open, close) = self.parse_block_expr()?;
         self.frames[frame].body_start = self.byte_of(open);
         let end_byte = self.end_of(close);
@@ -4966,7 +4981,7 @@ impl<'a> Parser<'a> {
                 value_chain = self.value_chain(value_start, value_end);
             }
             if pattern.plain_ident.is_none() {
-                self.bind_leaves(leaves, value_chain.as_deref(), false);
+                self.bind_leaves(leaves, value_chain.as_deref());
             } else {
                 // A call alone is recorded as a call result, a path names an item.
                 value_chain = value_chain.filter(|chain| {
@@ -5431,7 +5446,7 @@ impl<'a> Parser<'a> {
             match &ctx {
                 ItemCtx::Impl(id) => {
                     let id = *id;
-                    self.emit_param_implements(&params);
+                    self.emit_param_implements(&params, true);
                     for (bound, qualifier) in &where_bounds {
                         let position = self.bound_position(bound);
                         self.emit_implement_bound(bound, qualifier.clone(), position);
@@ -5440,7 +5455,7 @@ impl<'a> Parser<'a> {
                     self.impls[id].fn_name_starts.push(name_byte);
                 }
                 _ => {
-                    self.emit_param_implements(&params);
+                    self.emit_param_implements(&params, true);
                     for (bound, qualifier) in &where_bounds {
                         let position = self.bound_position(bound);
                         self.emit_implement_bound(bound, qualifier.clone(), position);
@@ -5561,7 +5576,8 @@ impl<'a> Parser<'a> {
         }
         let declared_name = self.tok_text(name_tok).to_owned();
         self.record_declared(&declared_name);
-        self.parse_generic_params()?;
+        let params = self.parse_generic_params()?;
+        self.emit_param_implements(&params, false);
         self.parse_where(WhereSink::Discard)?;
         let (body_start, end) = if self.peek_is_punct(b';') {
             let semi = self.bump()?;
@@ -5631,7 +5647,8 @@ impl<'a> Parser<'a> {
         }
         let declared_name = self.tok_text(name_tok).to_owned();
         self.record_declared(&declared_name);
-        self.parse_generic_params()?;
+        let params = self.parse_generic_params()?;
+        self.emit_param_implements(&params, false);
         self.parse_where(WhereSink::Discard)?;
         let open = self.expect_punct(b'{')?;
         let body_start = self.byte_of(open);
@@ -5726,7 +5743,8 @@ impl<'a> Parser<'a> {
         }
         let trait_name = self.tok_text(name_tok).to_owned();
         self.record_declared(&trait_name);
-        self.parse_generic_params()?;
+        let params = self.parse_generic_params()?;
+        self.emit_param_implements(&params, false);
         if self.peek_is_punct(b':') && self.peek2().is_none_or(|next| !self.is_punct(next, b':')) {
             self.bump()?;
             let bounds = self.parse_bounds()?;
@@ -5763,7 +5781,8 @@ impl<'a> Parser<'a> {
         }
         let declared_name = self.tok_text(name_tok).to_owned();
         self.record_declared(&declared_name);
-        self.parse_generic_params()?;
+        let params = self.parse_generic_params()?;
+        self.emit_param_implements(&params, false);
         let mut has_bounds = false;
         if self.peek_is_punct(b':') && self.peek2().is_none_or(|next| !self.is_punct(next, b':')) {
             has_bounds = true;
@@ -6682,24 +6701,9 @@ impl<'a> Parser<'a> {
                 .then_with(|| a.reference.scope.cmp(&b.reference.scope))
                 .then_with(|| a.position.cmp(&b.position))
         });
-        type SeenValue = (String, Option<String>, Option<u32>, Option<String>);
-        let mut seen_values: HashSet<SeenValue> = HashSet::new();
-        let mut refs: Vec<Ref> = Vec::new();
+        // A later value can outlive a shadowing match arm or block.
+        let mut refs = Vec::with_capacity(assembled.len());
         for item in assembled {
-            if item.reference.kind == RefKind::Value {
-                let key = (
-                    item.reference.name.as_str().to_owned(),
-                    item.reference
-                        .qualifier
-                        .as_ref()
-                        .map(|q| q.as_str().to_owned()),
-                    item.reference.scope,
-                    item.identity.clone(),
-                );
-                if !seen_values.insert(key) {
-                    continue;
-                }
-            }
             let index = u32::try_from(refs.len()).unwrap_or(u32::MAX);
             if let Some(identity) = item.identity {
                 source_identities.push(SourceIdentity {

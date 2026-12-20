@@ -228,9 +228,28 @@ fn closure_parameter(
     kind: Container,
     parts: &[&str],
     method: &str,
+    argument: usize,
     index: usize,
 ) -> Option<String> {
     let first = *parts.first()?;
+    // The fallback of Result::map_or_else receives E. Option's fallback takes no argument.
+    if kind == Container::Wrapper && method == "map_or_else" && argument == 0 && index == 0 {
+        return Some((*parts.get(1)?).to_owned());
+    }
+    let callback = match method {
+        "map_or"
+        | "map_or_else"
+        | "fold"
+        | "try_fold"
+        | "scan"
+        | "binary_search_by_key"
+        | "select_nth_unstable_by_key"
+        | "select_nth_unstable_by" => 1,
+        _ => 0,
+    };
+    if argument != callback {
+        return None;
+    }
     let part = match (kind, index) {
         (Container::Wrapper, 0) => match method {
             "map" | "and_then" | "filter" | "inspect" | "is_some_and" | "is_ok_and"
@@ -455,9 +474,11 @@ impl Index<'_> {
             if let Some(next) = tail.first()
                 && let Some(index) = next.name.strip_prefix(facts::STEP_CLOSURE_PARAMETER)
             {
+                let (argument, index) = index.split_once(':').unwrap_or(("0", index));
+                let argument = argument.parse().map_err(|_| ChainFailure::Unknown)?;
                 let index = index.parse().map_err(|_| ChainFailure::Unknown)?;
                 value = self.rust_part(&value, |kind, parts| {
-                    closure_parameter(kind, parts, step.name, index)
+                    closure_parameter(kind, parts, step.name, argument, index)
                 })?;
                 rest = &tail[1..];
                 continue;

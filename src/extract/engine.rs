@@ -3165,8 +3165,9 @@ fn assemble(assembly: Assembly) -> Parsed {
                     b.position,
                 ))
         });
-        // A value reference repeated in its scope adds no edge: binding shadowing only grows with
-        // the line and edges keep their first line, so the first occurrence decides.
+    }
+    // Rust and Lua bindings can expire before a later use in the same symbol.
+    if !lua && !path.ends_with(".rs") {
         let mut seen_values = HashSet::new();
         let first: Vec<bool> = facts_refs
             .iter()
