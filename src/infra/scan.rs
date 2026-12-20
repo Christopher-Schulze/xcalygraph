@@ -510,6 +510,39 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_headers_follow_a_renamed_cpp_sibling() -> io::Result<()> {
+        let dir = TestDir::new("scan-header-sibling")?;
+        dir.write("first.h", "int first(void);")?;
+        dir.write("second.h", "int second(void);")?;
+        let source = dir.write("first.cpp", "int first() { return 1; }")?;
+        let before = scan(dir.path(), &[], &[], 0, None)?;
+        std::fs::rename(source, dir.path().join("second.cpp"))?;
+
+        // Recent ctimes force hashing even with an aged mtime. Exercise the
+        // stat reuse path explicitly so a full rehash cannot hide a stale type.
+        let walked = walk::walk(dir.path(), &[])?;
+        let (decisions, _) = corpus::compare(&before.records, &walked, FAR_FUTURE);
+        let after = scan(dir.path(), &[], &before.records, FAR_FUTURE, None)?;
+        for (path, old, new) in [
+            ("first.h", FileType::Cpp, FileType::C),
+            ("second.h", FileType::C, FileType::Cpp),
+        ] {
+            let position = walked
+                .iter()
+                .position(|file| file.path == path)
+                .ok_or_else(|| io::Error::other(format!("missing header {path}")))?;
+            assert!(
+                matches!(decisions[position], Decision::Unchanged(_)),
+                "{path}"
+            );
+            assert_eq!(record(&before, path).and_then(|r| r.file_type), Some(old));
+            assert_eq!(record(&after, path).and_then(|r| r.file_type), Some(new));
+            assert!(after.changed.contains(&position), "{path}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rescan_reports_only_real_changes() -> io::Result<()> {
         let dir = TestDir::new("scan-rescan")?;
         dir.write("a.go", "package a")?;

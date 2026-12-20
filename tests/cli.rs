@@ -2852,7 +2852,21 @@ fn derived_image(base: &Path) -> io::Result<Vec<u8>> {
     Ok(canonical)
 }
 
-/// Writes a file whose mtime lies in the past, so a later scan trusts its stat record.
+/// Full-image comparisons include the macOS bulk walk's time-dependent
+/// fingerprint eligibility. Keep both captures in the recent-entry window
+/// even if a process stalls. The rule file participates in the listing but
+/// excludes only itself, leaving every source file and its timestamps intact.
+fn pin_fingerprint_window(root: &Path) -> io::Result<()> {
+    if cfg!(target_os = "macos") {
+        let path = root.join(".silphscopeignore");
+        let mut rule = fs::File::create_new(path)?;
+        rule.write_all(b".silphscopeignore\n")?;
+        rule.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))?;
+    }
+    Ok(())
+}
+
+/// Sets only mtime in the past. A fresh ctime can still force a content check.
 fn write_aged(path: &Path, content: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -2898,6 +2912,7 @@ fn preserved_mtime_edits_and_replacements_invalidate_the_index() -> TestResult {
         let source = root.join("main.go");
         let index = dir.0.join("index");
         write_aged(&source, BEFORE)?;
+        pin_fingerprint_window(&root)?;
         let initial = run_in(&root, &index, &["show", "Alpha"])?;
         assert_eq!(initial.status.code(), Some(0));
         let original_mtime = fs::metadata(&source)?.modified()?;
@@ -3036,6 +3051,7 @@ fn incremental_updates_equal_a_fresh_build() -> TestResult {
             write_aged(&root.join("widget.cpp"), CPP)?;
         }
         git(&root, &["init", "-q"])?;
+        pin_fingerprint_window(&root)?;
         let incremental = dir.0.join("incremental");
         assert!(run_in(&root, &incremental, &["index"])?.status.success());
         change(&root)?;
@@ -3064,6 +3080,7 @@ fn final_tree_decides_the_index_regardless_of_change_order_and_threads() -> Test
     write_aged(&root.join("main.c"), "int main(void) { return 0; }\n")?;
     write_aged(&root.join("util.c"), "int util(void) { return 1; }\n")?;
     git(&root, &["init", "-q"])?;
+    pin_fingerprint_window(&root)?;
     let orders: [&[&str]; 2] = [&["add", "edit", "delete"], &["delete", "add", "edit"]];
     let mut images = Vec::new();
     let mut indexes = Vec::new();
