@@ -4014,6 +4014,50 @@ fn hyphenated_ui_text_is_searchable_while_class_lists_are_not() -> TestResult {
 }
 
 #[test]
+fn go_test_filters_distinguish_entries_from_setup_and_helpers() -> TestResult {
+    let dir = TempDir::new("go-test-owners")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    dir.write("repo/go.mod", "module example.com/app\n\ngo 1.23\n")?;
+    dir.write(
+        "repo/box/store.go",
+        "package box\nfunc Open() {}\ntype Store struct{}\nfunc (Store) Open() {}\n",
+    )?;
+    dir.write(
+        "repo/box/store_test.go",
+        r#"package box
+import "testing"
+func TestMain(m *testing.M) { Open(); m.Run() }
+func Testhelper() { Open() }
+func TestOpen(t *testing.T) { t.Run("sub", func(t *testing.T) { Open() }) }
+func BenchmarkOpen(b *testing.B) { Open() }
+func FuzzOpen(f *testing.F) { Open() }
+func ExampleOpen() { Open() }
+"#,
+    )?;
+    for json in [false, true] {
+        let mut args = vec!["impact", "box/store.go:2", "-b", "2000"];
+        if json {
+            args.push("--json");
+        }
+        let output = run_in(&root, &index, &args)?;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout)?;
+        let runs: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("go test "))
+            .collect();
+        assert_eq!(runs.len(), 1, "{text}");
+        assert!(
+            runs[0].contains("go test ./box -run '^(TestOpen)$'"),
+            "{text}"
+        );
+        assert!(!text.contains("Store.Open"), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn impact_run_commands_stay_inside_the_budget() -> TestResult {
     let dir = TempDir::new("impact-budget")?;
     let root = dir.0.join("repo");

@@ -1695,6 +1695,13 @@ fn collect(
                             entry.call = false;
                             entry.try_result = false;
                         }
+                    } else if let (Some(base), Some(field)) =
+                        (get("binding.base"), get("binding.field"))
+                    {
+                        entry.type_name = Some(
+                            format!("{}{}.{}", facts::TYPEOF_PREFIX, text(base), text(field))
+                                .into(),
+                        );
                     } else if let Some(node) = get("binding.ctor") {
                         // A constructor call fixes the type as firmly as a declaration.
                         entry.type_name = Some(type_name(text(node)).into());
@@ -1751,6 +1758,42 @@ fn collect(
                                 .and_then(|call| call.parent())
                                 .is_some_and(|parent| parent.kind() == "try_expression");
                         entry.declared = false;
+                        if primary_node.kind() == "short_var_declaration"
+                            && path.ends_with(".go")
+                            && let Some(left) = primary_node.child_by_field_name("left")
+                            && let Some(right) = primary_node.child_by_field_name("right")
+                            && left.named_child_count() > 1
+                            && right
+                                .named_children(&mut right.walk())
+                                .filter(|n| !n.is_extra())
+                                .count()
+                                == 1
+                            && let Some(call) = entry.type_name
+                        {
+                            for (slot, name) in left
+                                .named_children(&mut left.walk())
+                                .filter(|n| !n.is_extra())
+                                .enumerate()
+                                .skip(1)
+                            {
+                                if name.kind() == "identifier" && text(name) != "_" {
+                                    bindings.insert(
+                                        name.id(),
+                                        RawBinding {
+                                            position: name.start_byte(),
+                                            name: Some(Name::new(text(name))),
+                                            type_name: Some(
+                                                format!("{}{slot}:{call}", facts::GO_RESULT_PREFIX)
+                                                    .into(),
+                                            ),
+                                            line,
+                                            call: true,
+                                            ..RawBinding::default()
+                                        },
+                                    );
+                                }
+                            }
+                        }
                     } else if let Some(node) = get("binding.chain") {
                         #[cfg(feature = "lang-rust")]
                         if entry.type_name.is_none() {

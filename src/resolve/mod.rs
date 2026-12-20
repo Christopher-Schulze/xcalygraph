@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 203;
+pub const RESOLVE_VERSION: u32 = 204;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -5109,7 +5109,19 @@ impl<'a> Index<'a> {
                 .iter()
                 .all(|segment| is_identifier(segment) || tuple_field(segment))
         {
-            let receiver = self.receiver_type(file, imports, reference, &chain);
+            let mut receiver = self.receiver_type(file, imports, reference, &chain);
+            if self.file_type(file) == Some(FileType::Go)
+                && chain.len() == 1
+                && qualifier.ends_with(']')
+                && !qualifier.contains(':')
+                && let Receiver::Known(types, confidence) = &receiver
+                && let Some(element) = self.go_slice_element(types)
+            {
+                receiver = match element {
+                    Receiver::Known(ids, proof) => Receiver::Known(ids, proof.max(*confidence)),
+                    other => other,
+                };
+            }
             #[cfg(feature = "lang-typescript")]
             let receiver = match receiver {
                 Receiver::Composite(branches, confidence) => {
@@ -5575,6 +5587,10 @@ impl<'a> Index<'a> {
                 }
                 None => return Receiver::External,
             }
+        } else if self.file_type(file) == Some(FileType::Go)
+            && let Some(types) = self.go_package_value(file, head)
+        {
+            Some((types, Confidence::Inferred))
         } else if let Some(field) = jvm::has_implicit_this(self.file_type(file))
             .then(|| self.enclosing_field_type(file, scope, head))
             .flatten()
@@ -5894,9 +5910,16 @@ impl<'a> Index<'a> {
                     .ok()
                     .map(|types| (types, Confidence::Inferred));
             }
-            return self
-                .binding_type(file, imports, scope, source)
-                .map(|(types, _)| (types, Confidence::Inferred));
+            let (types, _) = self.binding_type(file, imports, scope, source)?;
+            if self.file_type(file) == Some(FileType::Go)
+                && let Some(element) = self.go_slice_element(&types)
+            {
+                return match element {
+                    Receiver::Known(ids, _) => Some((ids, Confidence::Inferred)),
+                    _ => None,
+                };
+            }
+            return Some((types, Confidence::Inferred));
         }
         // A declared array is a container, not a value of its element type.
         if binding.type_name.starts_with("elements:") {
@@ -5930,6 +5953,12 @@ impl<'a> Index<'a> {
         let awaited = binding.type_name.strip_prefix("await:");
         if let Some((call, _)) = chains::call_binding(awaited.unwrap_or(&binding.type_name)) {
             // Result of a call: resolve the callee, then its declared result type.
+            let (slot, call) = if let Some(encoded) = call.strip_prefix(facts::GO_RESULT_PREFIX) {
+                let (index, call) = encoded.split_once(':')?;
+                (index.parse::<usize>().ok()?, call)
+            } else {
+                (0, call)
+            };
             let reference = receiver_call(call, scope, binding.line, binding.value_byte);
             // Rust constructors by convention (`Type::new()`, `Type::default()`, `Type::with_x()`,
             // `Type::from_x()`): derived or external constructors have no source, yet return
@@ -5947,9 +5976,22 @@ impl<'a> Index<'a> {
                     .flatten()
                     .map(|(types, _)| (types, Confidence::Inferred))
             };
-            let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &reference) else {
+            let Outcome::Targets(callees, call_confidence) =
+                self.resolve_ref(file, imports, &reference)
+            else {
                 return rust_self();
             };
+            if self.file_type(file) == Some(FileType::Go) {
+                let &[(callee, target_confidence)] = callees.as_slice() else {
+                    return None;
+                };
+                if let Some((types, proof)) = self.go_result_type(callee, slot) {
+                    return Some((types, proof.max(call_confidence).max(target_confidence)));
+                }
+                if slot != 0 {
+                    return None;
+                }
+            }
             let Some(&(callee, _)) = callees.first() else {
                 return rust_self();
             };

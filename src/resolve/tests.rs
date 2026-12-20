@@ -166,7 +166,7 @@ fn golden_edges_match() -> Result<(), Box<dyn std::error::Error>> {
             ));
         }
     }
-    assert_eq!(checked, 14, "missing source obligations");
+    assert_eq!(checked, 15, "missing source obligations");
     assert!(
         failures.is_empty(),
         "golden mismatches:\n{}",
@@ -4189,6 +4189,148 @@ fn rust_macro_closures_tuple_fields_and_method_bounds_type_receivers() -> io::Re
         assert!(text.contains(edge), "{edge}\n{text}");
     }
     assert!(!text.contains("crate::Printer::find"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn go_result_positions_keep_concrete_and_interface_dispatch_separate() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("go-position")?;
+    root.write("go.mod", "module example.com/dispatch\n\ngo 1.22\n")?;
+    root.write(
+        "store.go",
+        r#"package dispatch
+type Reader interface { Read() }
+type First struct{}
+func (*First) Read() {}
+type Second struct{}
+func (*Second) Read() {}
+func pair() (*First, *Second) { return nil, nil }
+func swap() (*Second, *First) { return nil, nil }
+func mixed() (*First, Reader) { return nil, nil }
+func usePair() {
+    a, b := pair()
+    a.Read()
+    b.Read()
+}
+func useSwap() {
+    _, b := swap()
+    b.Read()
+}
+func useMixed() {
+    a, r := mixed()
+    a.Read()
+    r.Read()
+}
+func named() (a *Second, b *First) { return nil, nil }
+func useNamed() {
+    a, b := named()
+    a.Read()
+    b.Read()
+}
+func fault() (*First, error) { return nil, nil }
+func (*First) Error() string { return "" }
+func useFault() {
+    _, err := fault()
+    if err != nil { _ = err.Error() }
+}
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut exact = Vec::new();
+    let mut inferred = Vec::new();
+    for edge in &graph.edges {
+        let Some(method) = graph.symbols.get(edge.target as usize) else {
+            continue;
+        };
+        assert!(edge.line != 34 || method.name != "Error");
+        if edge.kind == EdgeKind::Calls && method.name == "Read" {
+            if edge.confidence == Confidence::Exact {
+                exact.push((edge.line, method.line));
+            } else {
+                inferred.push((edge.line, method.line));
+            }
+        }
+    }
+    exact.sort_unstable();
+    inferred.sort_unstable();
+    assert_eq!(
+        exact,
+        [(12, 4), (13, 6), (17, 4), (21, 4), (27, 6), (28, 4)]
+    );
+    assert!(inferred.contains(&(22, 6)), "{inferred:?}");
+    Ok(())
+}
+
+#[test]
+fn go_package_values_and_indexed_named_slices_resolve_in_their_declaring_package() -> io::Result<()>
+{
+    let root = crate::infra::testdir::TestDir::new("go-package-value")?;
+    root.write("go.mod", "module example.com/dispatch\n\ngo 1.22\n")?;
+    root.write(
+        "model/item.go",
+        r#"package model
+type Item struct{}
+func (*Item) Label() {}
+func New() *Item { return nil }
+"#,
+    )?;
+    root.write(
+        "decl.go",
+        r#"package dispatch
+import m "example.com/dispatch/model"
+type Items []*m.Item
+func (Items) Label() {}
+var current = m.New()
+var literal = &m.Item{}
+"#,
+    )?;
+    root.write(
+        "read.go",
+        r#"package dispatch
+type Other struct{}
+func (Other) Label() {}
+func display(items Items) {
+    items[0].Label()
+    items.Label()
+}
+func fromCall() { current.Label() }
+func fromLiteral() { literal.Label() }
+func shadow(current Other) {
+    current.Label()
+}
+func ranged(items Items) {
+    for _, item := range items { item.Label() }
+}
+type Holder struct { item Other }
+func fromField(h Holder) {
+    current := h.item
+    current.Label()
+}
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut calls: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let method = graph.symbols.get(edge.target as usize)?;
+            (edge.kind == EdgeKind::Calls && method.name == "Label")
+                .then(|| (edge.line, graph.files[method.file as usize].path.as_str()))
+        })
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        [
+            (5, "model/item.go"),
+            (6, "decl.go"),
+            (8, "model/item.go"),
+            (9, "model/item.go"),
+            (11, "read.go"),
+            (14, "model/item.go"),
+            (19, "read.go")
+        ]
+    );
     Ok(())
 }
 

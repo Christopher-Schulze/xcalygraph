@@ -1865,6 +1865,29 @@ fn python_selector(index: &Index, node: u32) -> Option<String> {
     Some(classes.join("::"))
 }
 
+/// Go's test loader accepts Test or a non-lowercase suffix, and a single *T
+/// parameter. TestMain(*M) is suite setup, while TestMain(*T) is a normal test.
+fn go_test_entry(name: &str, signature: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("Test") else {
+        return false;
+    };
+    if suffix.starts_with(char::is_lowercase) {
+        return false;
+    }
+    let Some((_, params)) = signature.split_once('(') else {
+        return false;
+    };
+    let Some(params) = params.strip_suffix(')') else {
+        return false;
+    };
+    let Some((param, ty)) = params.trim_end_matches(',').split_once('*') else {
+        return false;
+    };
+    !param.contains(',')
+        && !ty.contains([',', '*', '(', ')'])
+        && ty.rsplit('.').next().is_some_and(|tail| tail.trim() == "T")
+}
+
 /// Commands that run exactly the selected tests: Go per module/package, Cargo per manifest,
 /// pytest per node ID, and supported project runners. Unsupported tests stay listed as `t` facts.
 /// Run commands as (precise, package-level): the second is shorter and still correct, running
@@ -1954,7 +1977,11 @@ pub(super) fn run_lines(index: &Index, tests: &BTreeMap<u32, bool>) -> Vec<(Stri
         let path = index.path_of(test);
         let name = index.string(symbol.name).to_owned();
         match file_type {
-            Some(FileType::Go) if symbol.kind() == SymKind::Fn && name.starts_with("Test") => {
+            Some(FileType::Go)
+                if symbol.kind() == SymKind::Fn
+                    && path.ends_with("_test.go")
+                    && go_test_entry(&name, index.string(symbol.signature)) =>
+            {
                 let dir = parent(path);
                 let module = nearest(&paths, dir, "go.mod").unwrap_or_default();
                 let relative = dir

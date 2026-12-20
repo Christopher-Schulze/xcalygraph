@@ -4,6 +4,6 @@ hasExternalFlags -uses-> Command @13
 hasExternalFlagsDirect -calls-> Command.NonInheritedFlags @19
 hasExternalFlagsDirect -uses-> Command @18
 hasLocalFlags -calls-> Command.LocalFlags @23
-hasLocalFlags -calls?-> LocalFlagSet.Count @24
+hasLocalFlags -calls-> LocalFlagSet.Count @24
 hasLocalFlags -uses-> Command @22
 ext . github.com/spf13/pflag 1

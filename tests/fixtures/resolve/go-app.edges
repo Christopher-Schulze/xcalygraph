@@ -3,7 +3,7 @@ Store -mentions?-> internal/store.NewStore @7
 Store -mentions?-> internal/store.Store.Get @7
 Store -references-> file:internal/store/store.go @7
 cmd/app.main -calls-> internal/store.NewStore @6
-cmd/app.main -calls?-> internal/store.Store.Len @10
+cmd/app.main -calls-> internal/store.Store.Len @10
 internal/database.Connect -uses-> internal/database.Client @9
 internal/store.Drain -uses-> internal/store.ReadCloser @11
 internal/store.Drain -uses-> internal/store.Reader.Len @12
@@ -18,7 +18,7 @@ internal/store.Store -uses-> internal/store.Row @18
 internal/store.Store.Get -calls-> internal/database.Client.Log @32
 internal/store.Store.Get -uses-> internal/store.Row @30
 internal/store.TestGet -tests-> internal/store.NewStore @6
-internal/store.TestGet -tests?-> internal/store.Store.Get @7
+internal/store.TestGet -tests-> internal/store.Store.Get @7
 internal/store.count -calls-> internal/store.Reader.Len @39
 internal/store.count -calls?-> internal/store.Store.Len @39
 internal/store.count -uses-> internal/store.Reader @38
@@ -29,7 +29,7 @@ internal/store.labels -uses-> internal/database.Mode @15
 internal/store.limits -uses-> internal/store.Timeout @17
 internal/store.modes -uses-> internal/database.Mode @19
 internal/store.warm -calls-> internal/store.NewStore @4
+internal/store.warm -calls-> internal/store.Store.Get @5
 internal/store.warm -calls-> internal/store.count @6
-internal/store.warm -calls?-> internal/store.Store.Get @5
 ambiguous README.md 1
 ext internal/database github.com/lib/pq 1

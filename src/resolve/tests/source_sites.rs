@@ -77,6 +77,15 @@ const SITES: &[Site] = &[
         decoy: Symbol("internal/store/store.go", 38, "count"),
     },
     Site {
+        fixture: "go-app",
+        owner: Symbol("internal/store/store_test.go", 5, "TestGet"),
+        role: Test,
+        line: 7,
+        relation: (Tests, Exact),
+        target: Symbol("internal/store/store.go", 30, "Get"),
+        decoy: Symbol("internal/store/store.go", 11, "Get"),
+    },
+    Site {
         fixture: "ts-app",
         owner: Symbol("src/service.ts", 15, "makeService"),
         role: Src,

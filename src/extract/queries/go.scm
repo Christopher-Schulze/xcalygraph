@@ -53,6 +53,10 @@
 (short_var_declaration
   left: (expression_list . (identifier) @binding.name)
   right: (expression_list . (call_expression function: (_) @binding.call))) @binding
+(short_var_declaration
+  left: (expression_list . (identifier) @binding.name)
+  right: (expression_list . (selector_expression operand: (identifier) @binding.base
+    field: (field_identifier) @binding.field))) @binding
 (var_spec
   name: (identifier) @binding.name
   value: (expression_list . (call_expression function: (_) @binding.call))) @binding

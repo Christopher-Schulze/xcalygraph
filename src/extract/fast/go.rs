@@ -2409,8 +2409,10 @@ impl<'a> Skim<'a> {
         self.expect_punct(b':')?;
         self.expect_punct(b'=')?;
         let mut first_shape: Option<Shape> = None;
+        let mut expressions = 0;
         loop {
             let shape = self.parse_expr(in_header)?;
+            expressions += 1;
             if first_shape.is_none() {
                 first_shape = Some(shape.clone());
             }
@@ -2424,6 +2426,20 @@ impl<'a> Skim<'a> {
         let first_name = self.slice(first_name_byte, first_name_end).to_owned();
         let _ = first_name_byte;
         let binding = match &first_shape {
+            Some(Shape::Selector { start, name_byte }) => {
+                let (begin, end) = self.operand_range(*start, *name_byte);
+                let name = self.token_at(*name_byte).ok_or(())?;
+                Some((
+                    format!(
+                        "{}{}.{}",
+                        crate::domain::facts::TYPEOF_PREFIX,
+                        self.qualifier_text(begin, end),
+                        self.text(name)
+                    ),
+                    false,
+                    false,
+                ))
+            }
             Some(Shape::Call { start, end }) => Some((
                 crate::domain::facts::normalize_space(self.slice(*start, *end)),
                 true,
@@ -2445,6 +2461,26 @@ impl<'a> Skim<'a> {
             _ => None,
         };
         if let Some((type_name, call, declared)) = binding {
+            if call && expressions == 1 {
+                for (slot, &(start, end)) in names.iter().enumerate().skip(1) {
+                    let name = self.slice(start, end);
+                    if name == "_" {
+                        continue;
+                    }
+                    self.bindings.push(RawBind {
+                        scope_byte: start,
+                        name: name.to_owned(),
+                        type_name: format!(
+                            "{}{slot}:{type_name}",
+                            crate::domain::facts::GO_RESULT_PREFIX
+                        ),
+                        call: true,
+                        declared: false,
+                        line: first_tok.line,
+                    });
+                    self.bump()?;
+                }
+            }
             self.bindings.push(RawBind {
                 scope_byte: first_byte,
                 name: first_name,
