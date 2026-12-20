@@ -5,7 +5,7 @@ description: Code graph CLI, no setup. Before source reads run `silphscope find 
 
 # SilphScope
 
-Maps any directory (repository, server, documents) from its files, no LLM: the first query builds the index, later ones refresh it. Answers cite `path:line`. Unmarked facts are read from source, `?` facts are inferred. Missing edges and `audit` candidates never prove safe deletion. Remove filters and check runtime or external use.
+Maps directories from files without an LLM. Queries build then refresh the index. Check `path:line` citations. `?` means inferred, otherwise source-based. Missing edges and `audit` never prove safe deletion. Remove filters and check runtime or external use.
 
 ## Pick the command
 
@@ -30,7 +30,7 @@ Flags: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,method`, `--exact` (d
 ## Reading the output
 
 - `<line> <signature>` lines group under file paths (`<line> <name>` after the first two hits); `:N` = same file as the line above. A printed `path:line` works as NAME. Indented below the top hit: `<line> <code>` from its body, `+N lines` left out, `<` caller, `>` callee, `t` test, `r` command to run it.
-- Card: `m` member, `f` fields, `^` supertype, `v` implementation, `t` test, `t2` one caller, `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
+- Card: `m` member, `f` fields, `^` supertype, `v` implementation, `t` direct test, `t2` via caller (JSON `n` 1/2, `@2` test to caller, `@` caller to target), `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
 - `impact`: `t` test reaching the change, `r` its test command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.
 - `+N more` means truncated: narrow with `-p`/`-k` or raise `-b`.
 

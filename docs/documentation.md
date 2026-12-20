@@ -361,6 +361,8 @@ An agent goes from `find` (ranked hits) over `show` (one card) to reading the so
 
 `show`: the card keeps the order of the command table; edges are sorted by rank, at most 10 lines per section without `--all`, and follow `--depth` hops, indented per hop. The confidence of a test covers every edge on the path shown; an exact alternative wins, and `--exact` requires every edge to be exact. Outgoing `>` lines include calls made by test code. Incoming `t` lines cite invocation sites. A test-file helper can own a call without being a runnable entry.
 
+For test links in `show` and the verification card in `find`, JSON `rel=test` with `kind=tests` reports the number of hops in `n`. Direct (`t`) has 1. Through one caller (`t2`) has 2. Earlier binaries reported 1 for both. Regenerate old answers before scoring directness. The compact card recommends each test once, preferring an exact path and then a direct path. In `show --all`, `@2` (JSON `via`) gives the test's invocation of an intervening caller. Match its target to the owner of the caller's `@` call into the selected node by path, declaration and name. Each site has its own confidence. Only a pair of exact sites supports an exact route. Truncation can leave a route incomplete. A test in `impact` without a hop count is a reachable candidate. None of these links proves execution or an assertion.
+
 With `show NAME --all`, each `@ OWNER path:line+BYTE kind TARGET target_path:target_line` identifies a resolved use by or of the selected node. The line is one-based. The optional byte is a zero-based offset into the source file, including line endings. A `?` on the kind marks that occurrence as inferred, even when another exact occurrence exists. JSON `site` records carry `owner`, `owner_line`, `path`, `line`, optional `byte`, `role` (the relation kind), `target`, `target_path`, `target_line` and `conf`. One dispatch can have several targets. Equal locations without distinct offsets cannot establish multiplicity. Nested shell loads retain their enclosing owner. Synthetic file dependencies without a loading position have no site. Use `--exact` to exclude inferred sites and increase `-b` if truncated.
 
 `impact`:
@@ -469,7 +471,8 @@ Text markers:
 | `^` | supertype or implemented interface or trait |
 | `v` | subtype or implementation |
 | `m`, `f` | member, field names |
-| `t`, `t2`, `t3` | test: direct, through one caller, through two |
+| `t`, `t2`, `t3` | test direct, through one caller, through two. In `impact`, `t` means reachable |
+| `@`, `@2` | direct site, test site calling an intervening caller |
 | `e`, `w` | environment variable read, written |
 | `r` | run command |
 | `c` | file that often changed together with a target's file |
@@ -482,7 +485,7 @@ JSON Lines (`--json`), one object per line, absent fields omitted:
 
 | field | type | description |
 |-------|------|-------------|
-| `t` | string | record type: `sym`, `file`, `source`, `edge`, `chain`, `evidence`, `sec`, `note`, `more`, `root`, `mod`, `cycle`, `layer`, `ext`, `env` |
+| `t` | string | record type: `sym`, `file`, `source`, `edge`, `site`, `via`, `chain`, `evidence`, `sec`, `note`, `more`, `root`, `mod`, `cycle`, `layer`, `ext`, `env` |
 | `path` | string | root-relative path |
 | `text` | string | source line (`source` records) |
 | `line`, `end`, `new_line` | int | 1-based source or current line |

@@ -16,7 +16,7 @@ struct EdgeDisplay<'a> {
     marker: &'a str,
     relation: &'a str,
     depth: usize,
-    /// Extra levels of text indentation.
+    /// Visual nesting, independent of graph distance for test links.
     indent: usize,
     site: bool,
     exact: bool,
@@ -157,10 +157,27 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
     writer.finish()
 }
 
+fn callers<'a>(
+    index: &'a Index,
+    filter: &Filter,
+    node: u32,
+) -> impl Iterator<Item = &'a EdgeRecord> {
+    index.derived.incoming(node).iter().filter(move |edge| {
+        edge.kind() == EdgeKind::Calls
+            && edge.node != node
+            && filter.edge(edge)
+            && filter.includes(index, edge.node)
+    })
+}
+
 /// Keep the ranked card first. A direct site is independent of traversal
 /// deduplication (including self calls and several kinds to the same target).
 fn direct_sites(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) {
     let file_node = index.symbol_count() + index.file_index_of(node);
+    // Emit each test-to-caller site once. Its caller-to-focus sites
+    // already appear on the card, so there is no product of both sets.
+    let indirect = callers(index, filter, node)
+        .map(|caller| (caller.node, true, index.derived.incoming(caller.node)));
     for (from, incoming, records) in [
         (node, false, index.derived.outgoing(node)),
         (node, true, index.derived.incoming(node)),
@@ -173,12 +190,18 @@ fn direct_sites(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) 
                 index.derived.outgoing(file_node)
             },
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(indirect)
+    {
+        let via = incoming && from != node;
+        let nested = !incoming && from != node;
         for record in records {
             if !OUTGOING.contains(&record.kind())
                 || !filter.edge(record)
                 || (incoming && record.node == node)
-                || (from != node && record.kind() != EdgeKind::Imports)
+                || (nested && record.kind() != EdgeKind::Imports)
+                || (via && record.kind() != EdgeKind::Tests)
                 || !filter.includes(index, record.node)
             {
                 continue;
@@ -204,7 +227,7 @@ fn direct_sites(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) 
                         }
                         file.first_symbol + edge.owner - 1
                     };
-                    if (from != node && owner != node) || !filter.includes(index, owner) {
+                    if (nested && owner != node) || !filter.includes(index, owner) {
                         return;
                     }
                     let known = edge.byte != crate::domain::facts::NO_BYTE;
@@ -236,7 +259,7 @@ fn direct_sites(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) 
                             String::new()
                         };
                         (
-                            format!("@ {name}"),
+                            format!("{} {name}", if via { "@2" } else { "@" }),
                             format!(
                                 "{at} {}{mark} {destination} {target_path}:{target_line}",
                                 edge.kind.id()
@@ -249,7 +272,7 @@ fn direct_sites(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) 
                         edge.line,
                         &suffix,
                         &[
-                            ("t", Value::Str("site")),
+                            ("t", Value::Str(if via { "via" } else { "site" })),
                             ("role", Value::Str(edge.kind.id())),
                             ("owner", Value::Str(&name)),
                             ("owner_line", Value::Int(u64::from(index.line_of(owner)))),
@@ -555,7 +578,7 @@ fn write_edge(
     };
     let label = index.label(edge.node);
     let inferred = if display.exact { "" } else { "?" };
-    let indent = "  ".repeat(display.depth + display.indent);
+    let indent = "  ".repeat(display.indent);
     let kind = match edge.kind() {
         EdgeKind::Calls | EdgeKind::Tests | EdgeKind::Inherits | EdgeKind::Implements => {
             String::new()
@@ -651,7 +674,7 @@ fn traverse(
                     marker,
                     relation: rel,
                     depth: level,
-                    indent: 0,
+                    indent: level,
                     site: direction == Direction::In,
                     exact: edge.is_exact(),
                 },
@@ -697,15 +720,7 @@ pub(super) fn tests_of<'a>(index: &'a Index, filter: &Filter, node: u32) -> Vec<
             });
         }
     }
-    for caller in index
-        .derived
-        .incoming(node)
-        .iter()
-        .filter(|edge| edge.kind() == EdgeKind::Calls)
-    {
-        if !filter.edge(caller) || !filter.includes(index, caller.node) {
-            continue;
-        }
+    for caller in callers(index, filter, node) {
         for edge in index.derived.incoming(caller.node) {
             if edge.kind() == EdgeKind::Tests
                 && filter.edge(edge)
@@ -754,7 +769,7 @@ fn write_tests(
             EdgeDisplay {
                 marker,
                 relation: "test",
-                depth: 0,
+                depth: usize::from(test.caller.is_some()),
                 indent,
                 site: true,
                 exact: test.exact,

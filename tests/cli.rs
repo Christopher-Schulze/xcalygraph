@@ -2163,6 +2163,80 @@ fn show_indirect_test_confidence_includes_the_caller_edge() -> TestResult {
 }
 
 #[test]
+fn show_distinguishes_test_routes_without_recommending_the_case_twice() -> TestResult {
+    let dir = TempDir::new("show-test-routes")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    dir.write("repo/go.mod", "module example.com/app\n\ngo 1.23\n")?;
+    dir.write("repo/app.go", DISPATCH_GO)?;
+    let show = |flags: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let mut args = vec!["show", "FileStore.Write", "--all", "-b", "8000"];
+        args.extend_from_slice(flags);
+        let output = run_in(&root, &index, &args)?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    for (body, direct, via, depth, exact_direct, exact_via) in [
+        ("Direct()", 0, 1, 2, 0, 1),
+        ("f.Write(\"x\"); Direct(); Direct()", 1, 2, 1, 1, 2),
+        ("f.Write(\"x\")", 1, 0, 1, 1, 0),
+        ("Send(f)", 0, 1, 2, 0, 0),
+        ("f.Write(\"x\"); Send(f)", 1, 1, 1, 1, 0),
+        ("s.Write(\"x\"); Direct()", 1, 1, 2, 0, 1),
+        ("s.Write(\"x\"); Send(f)", 1, 1, 1, 0, 0),
+        ("Direct(); Send(f)", 0, 2, 2, 0, 1),
+    ] {
+        dir.write("repo/app_test.go", &format!(
+            "package app\nimport \"testing\"\nfunc TestCase(t *testing.T) {{\n f := &FileStore{{}}\n var s Store = f\n _ = s\n {body}\n}}\n"
+        ))?;
+        let json = show(&["--json"])?;
+        let text = show(&[])?;
+        let roles: Vec<_> = json
+            .lines()
+            .filter(|l| l.contains("\"rel\":\"test\""))
+            .collect();
+        assert_eq!(roles.len(), 1, "{json}");
+        let marker = if depth == 1 { "t " } else { "t2 " };
+        assert!(roles[0].contains(&format!("\"n\":{depth}")), "{json}");
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with(marker) && l.contains("TestCase")),
+            "{text}"
+        );
+        for (tag, mark, count) in [("site", "@ ", direct), ("via", "@2 ", via)] {
+            assert_eq!(
+                json.lines()
+                    .filter(|l| l.contains(&format!("\"t\":\"{tag}\"")) && l.contains("TestCase"))
+                    .count(),
+                count,
+                "{json}"
+            );
+            assert_eq!(
+                text.lines()
+                    .filter(|l| l.starts_with(mark) && l.contains("TestCase"))
+                    .count(),
+                count,
+                "{text}"
+            );
+        }
+        let exact = show(&["--exact"])?;
+        for (mark, count) in [("@ ", exact_direct), ("@2 ", exact_via)] {
+            let sites = exact
+                .lines()
+                .filter(|l| l.starts_with(mark) && l.contains("TestCase"));
+            assert_eq!(sites.count(), count, "{exact}");
+        }
+        assert_eq!(
+            exact.contains("TestCase"),
+            exact_direct + exact_via > 0,
+            "{exact}"
+        );
+        assert!(!show(&["--no-tests"])?.contains("TestCase"));
+    }
+    Ok(())
+}
+
+#[test]
 fn impact_diff_exact_drops_inferred_removed_test_chains() -> TestResult {
     let dir = TempDir::new("impact-removed-test-confidence")?;
     let root = dir.0.join("repo");

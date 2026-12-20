@@ -291,7 +291,7 @@ impl Flag {
             Self::Depth => "traversal depth (show 1, impact 3)",
             Self::Exact => "drop inferred facts",
             Self::NoTests => "drop test, generated and fixture files",
-            Self::All => "lift show section caps and list direct reference sites",
+            Self::All => "lift show section caps and list direct sites and test routes",
             Self::Diff => "impact of git changes against REV (default HEAD, work tree included)",
             Self::Missing => "clean: indexes whose root no longer exists",
             Self::NoLink => "skip the Claude Code link (made when ~/.claude exists)",
