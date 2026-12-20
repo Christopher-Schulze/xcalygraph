@@ -1,16 +1,16 @@
 file:bin/main -calls-> lib/base.sh.base_log @6
 file:bin/main -calls-> lib/tool.sh.tool_run @5
-file:bin/main -imports-> file:lib/tool.sh @1
+file:bin/main -imports-> file:lib/tool.sh @3
 file:bin/unproven -calls?-> lib/tool.sh.tool_run @4
-file:bin/unproven -imports?-> file:lib/tool.sh @1
-file:lib/tool.sh -imports-> file:lib/base.sh @1
+file:bin/unproven -imports?-> file:lib/tool.sh @2
+file:lib/tool.sh -imports-> file:lib/base.sh @2
 file:test/shows only version 0.0.2 -calls-> test/shows only version 0.0.2.retry @21
 file:test/shows only version 0.0.2 -calls-> test/shows only version 0.0.2.say @22
 file:test/shows only version 0.0.2 -calls-> test/shows only version 0.0.2.try @20
 file:test/shows only version 0.0.2 -calls?-> lib/tool.sh.tool_check @21
 file:test/shows only version 0.0.2 -calls?-> lib/tool.sh.tool_run @20
-file:test/shows only version 0.0.2 -imports-> file:lib/tool.sh @1
-file:test/tool.bats -imports-> file:test/helper.bash @1
+file:test/shows only version 0.0.2 -imports-> file:lib/tool.sh @18
+file:test/tool.bats -imports-> file:test/helper.bash @2
 lib/tool.sh.tool_check -calls-> lib/base.sh.base_log @9
 lib/tool.sh.tool_run -calls-> lib/base.sh.base_log @5
 test/tool.bats.@test runs the check -tests-> test/helper.bash.fixture @9

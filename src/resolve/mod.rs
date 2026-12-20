@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 201;
+pub const RESOLVE_VERSION: u32 = 202;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -237,6 +237,7 @@ struct Imports {
     python_names: Option<Box<HashMap<String, Vec<python::PythonImport>>>>,
     /// Rust names that several `use` lines of one file bind to different targets, by line.
     rust_names: Option<Box<HashMap<String, Vec<RustUseLine>>>>,
+    bash: Option<Box<bash::Sources>>,
 }
 
 /// Line of a `use` and the target it binds.
@@ -2958,6 +2959,9 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        if let Some(sources) = imports.bash.as_deref() {
+            resolved.edges.extend_from_slice(&sources.edges);
+        }
         for &(from, to) in &imports.files {
             resolved.edges.push(Edge {
                 source: self.symbols.len() as u32 + from,
@@ -4334,6 +4338,9 @@ impl<'a> Index<'a> {
         wants_macro: bool,
         construct: bool,
     ) -> Outcome {
+        if reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Bash) {
+            return self.bash_call(file, imports, reference);
+        }
         let name = reference.name.as_str();
         if !wants_type
             && !wants_macro
@@ -4579,15 +4586,6 @@ impl<'a> Index<'a> {
                     } else {
                         Outcome::Ambiguous
                     };
-                }
-                // Shell functions defined within one test may be alternatives on
-                // different branches. Only visible definitions are candidates.
-                if best_depth > 0 && self.file_type(file) == Some(FileType::Bash) {
-                    let targets = found
-                        .iter()
-                        .map(|&(_, id)| (id, Confidence::Inferred))
-                        .collect();
-                    return Outcome::Targets(targets, Confidence::Inferred);
                 }
                 // Rust: same-named items at the same depth are `cfg` variants; each is a target.
                 if self.file_type(file) == Some(FileType::Rust) {

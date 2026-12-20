@@ -2,12 +2,6 @@
 
 (function_definition name: (word) @name) @definition.function
 
-(command
-  name: (command_name (word) @_source)
-  .
-  argument: [(word) (string) (raw_string) (concatenation)] @import.tree
-  (#any-of? @_source "source" "." "\\.")) @import
-
 (command name: (command_name [(word) (string) (raw_string) (concatenation)
                               (simple_expansion) (expansion)] @name)) @reference.call
 

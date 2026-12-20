@@ -601,6 +601,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::InterfaceGroup
             | SourceIdentityKind::InterfaceGenericFields
             | SourceIdentityKind::TypeScriptAugmentation
+            | SourceIdentityKind::BashDefinitionSite
             | SourceIdentityKind::PythonDirectDefinition
             | SourceIdentityKind::PythonContextManager => facts.symbols.len(),
             SourceIdentityKind::PythonContextBindingCall => facts.bindings.len(),
@@ -616,6 +617,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire
             | SourceIdentityKind::PythonDirectImport
+            | SourceIdentityKind::BashImportSite
             | SourceIdentityKind::PythonImportScope
             | SourceIdentityKind::PythonImportAfterTry
             | SourceIdentityKind::PythonImportOptionalTry
@@ -642,6 +644,15 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
         let identity = decoder.string()?;
         if identity.is_empty() {
             return Err(DecodeError("empty source identity"));
+        }
+        if matches!(
+            kind,
+            SourceIdentityKind::BashImportSite | SourceIdentityKind::BashDefinitionSite
+        ) && crate::domain::facts::BashSite::decode(&identity).is_none_or(|site| {
+            site.owner
+                .is_some_and(|owner| owner as usize >= facts.symbols.len())
+        }) {
+            return Err(DecodeError("Bash source scope"));
         }
         if kind == SourceIdentityKind::PythonDirectImport && identity != "direct" {
             return Err(DecodeError("Python direct import"));

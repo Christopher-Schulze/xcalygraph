@@ -1,4 +1,4 @@
-//! End-to-end Bash CLI option facts and trap handler references.
+//! End-to-end Bash dispatch, source visibility, option facts and trap handlers.
 
 mod support;
 
@@ -53,6 +53,157 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.directory);
     }
+}
+
+#[test]
+fn shell_loads_preserve_execution_order_and_do_not_escape_their_scope() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("one.bash", "handle() { echo one; }\n")?;
+    fixture.write("two.bash", "handle() { echo two; }\n")?;
+    fixture.write(
+        "order.sh",
+        "handle; source one.bash; handle\nsource two.bash; handle\nsource one.bash; handle\n",
+    )?;
+    fixture.write(
+        "conditional.sh",
+        "source one.bash\nif active; then source two.bash; fi\nhandle\n",
+    )?;
+    fixture.write(
+        "scope.bats",
+        "@test 'isolated' { load one; handle; }\n@test 'other' { handle; }\n",
+    )?;
+    fixture.write(
+        "isolated.sh",
+        "(source one.bash; handle)\nhandle\nsource one.bash | handle\nhandle\n",
+    )?;
+    fixture.write(
+        "invoke.sh",
+        "activate() { source one.bash; }\nhandle\nactivate\nhandle\n",
+    )?;
+    fixture.write(
+        "inactive.sh",
+        "activate() { source one.bash; }\n(activate)\nhandle\n",
+    )?;
+    fixture.write(
+        "switch.sh",
+        "activate() { source one.bash; }\nsource two.bash\nactivate\nhandle\n",
+    )?;
+    fixture.write(
+        "late.sh",
+        "activate() { source one.bash; }\nactivate() { :; }\nactivate\nhandle\n",
+    )?;
+    fixture.write("outside.sh", "source ../one.bash\nhandle\n")?;
+    fixture.write(
+        "branch.sh",
+        "source one.bash\nif active; then handle() { :; }; fi\nhandle\n",
+    )?;
+    fixture.write("pipeline.sh", "source one.bash | handle\nhandle\n")?;
+    fixture.write("background.sh", "{ source one.bash; } &\nhandle\n")?;
+    fixture.write("quoted.sh", "('source' one.bash)\nhandle\n")?;
+    fixture.write(
+        "helper.sh",
+        "launch() { source one.bash; consume; }\nconsume() { handle; }\n",
+    )?;
+    fixture.write(
+        "second.sh",
+        "source one.bash\nsource two.bash\nsource one.bash\nhandle\n",
+    )?;
+    fixture.write(
+        "replace.sh",
+        "source one.bash\ncaller() { handle; }\ncaller\nsource two.bash\ncaller() { :; }\ncaller\n",
+    )?;
+    fixture.write(
+        "deferred.sh",
+        "source one.bash\ncaller() { handle; }\nsource two.bash\ncaller\n",
+    )?;
+    let expected_one = [
+        ("replace.sh", 2, "exact"),
+        ("order.sh", 1, "exact"),
+        ("second.sh", 4, "exact"),
+        ("conditional.sh", 3, "inferred"),
+        ("branch.sh", 3, "inferred"),
+        ("isolated.sh", 1, "exact"),
+        ("invoke.sh", 4, "exact"),
+        ("switch.sh", 4, "exact"),
+        ("scope.bats", 1, "exact"),
+        ("helper.sh", 2, "inferred"),
+    ];
+    let expected_two = [
+        ("order.sh", 2, "exact"),
+        ("conditional.sh", 3, "inferred"),
+        ("deferred.sh", 2, "exact"),
+    ];
+    for (target, expected) in [
+        ("one.bash::handle", expected_one.as_slice()),
+        ("two.bash::handle", expected_two.as_slice()),
+    ] {
+        let output = fixture.run(&["show", target, "--all", "--json", "-b", "4000"])?;
+        let shown = String::from_utf8(output.stdout)?;
+        assert!(output.status.success(), "{shown}");
+        let mut edges: Vec<_> = shown
+            .lines()
+            .filter(|l| l.contains("\"t\":\"edge\""))
+            .collect();
+        for (path, line, confidence) in expected {
+            let site = format!("\"path\":\"{path}\",\"line\":{line},\"conf\":\"{confidence}\"");
+            let index = edges
+                .iter()
+                .position(|edge| edge.contains(&site))
+                .ok_or_else(|| io::Error::other(format!("missing {site} in {shown}")))?;
+            let edge = edges.swap_remove(index);
+            if *path == "scope.bats" {
+                assert!(
+                    edge.contains("@test isolated\"") && edge.contains("\"kind\":\"tests\""),
+                    "{edge}"
+                );
+            } else {
+                assert!(edge.contains("\"kind\":\"calls\""), "{edge}");
+            }
+        }
+        assert!(edges.is_empty(), "unexpected calls to {target}: {edges:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn transitive_shell_bindings_follow_incremental_source_changes() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("main.sh", "source middle.bash\nselect_helper\n")?;
+    fixture.write("middle.bash", "source base.bash\nsource override.bash\n")?;
+    fixture.write("base.bash", "select_helper() { echo base; }\n")?;
+    let check = |visible: bool| -> TestResult {
+        let output = fixture.run(&["show", "base.bash::select_helper", "--all", "--json"])?;
+        let shown = String::from_utf8(output.stdout)?;
+        assert!(output.status.success(), "{shown}");
+        assert_eq!(
+            shown.lines().any(|line| line.contains("\"kind\":\"calls\"")
+                && line.contains("\"path\":\"main.sh\",\"line\":2,\"conf\":\"exact\"")),
+            visible,
+            "{shown}"
+        );
+        Ok(())
+    };
+    check(true)?;
+    fixture.write("override.bash", "select_helper() { echo replacement; }\n")?;
+    check(false)?;
+    fixture.write("middle.bash", "source override.bash\nsource base.bash\n")?;
+    check(true)?;
+    fixture.write(
+        "middle.bash",
+        "source base.bash\nsource override.bash\nsource base.bash\n",
+    )?;
+    check(true)?;
+    fixture.write("middle.bash", "source base.bash\nsource override.bash\n")?;
+    check(false)?;
+    fs::rename(
+        fixture.root.join("override.bash"),
+        fixture.root.join("moved.bash"),
+    )?;
+    check(true)?;
+    fixture.write("middle.bash", "source base.bash\nsource moved.bash\n")?;
+    check(false)?;
+    fs::remove_file(fixture.root.join("moved.bash"))?;
+    check(true)
 }
 
 #[test]

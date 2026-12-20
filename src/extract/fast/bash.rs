@@ -8,9 +8,9 @@
 use std::collections::HashSet;
 
 use crate::domain::facts::{
-    self, Coverage, EnvAccess, EnvRead, Facts, Import, Ref, RefKind, SymKind, Symbol,
+    self, Coverage, EnvAccess, EnvRead, Facts, Ref, RefKind, SymKind, Symbol,
 };
-use crate::extract::engine::{self, Hooks, ImportExpansion, Parsed};
+use crate::extract::engine::{self, Hooks, Parsed};
 
 /// Extracts Bash facts without a syntax tree, or returns `None` (bail) for the engine path.
 pub fn extract(
@@ -34,8 +34,8 @@ pub fn extract(
         pos: 0,
         defs: Vec::new(),
         refs: Vec::new(),
-        imports: Vec::new(),
-        pending_imports: Vec::new(),
+        plain_depth: 0,
+        source_commands: 0,
         assigned: Vec::new(),
         traps: Vec::new(),
         depth: 0,
@@ -44,7 +44,7 @@ pub fn extract(
     skim.program().ok()?;
     let traps = std::mem::take(&mut skim.traps);
     let mut parsed = skim.assemble(path, hooks);
-    crate::extract::lang::bash::complete(text, &mut parsed.facts);
+    crate::extract::lang::bash::complete(text, &mut parsed, None)?;
     for (name, line) in traps {
         if !trap_name(&name) || (hooks.builtin)(&name) {
             continue;
@@ -884,8 +884,8 @@ struct Skim<'a> {
     pos: usize,
     defs: Vec<RawDef>,
     refs: Vec<RawRef>,
-    imports: Vec<Import>,
-    pending_imports: Vec<(String, u32)>,
+    plain_depth: usize,
+    source_commands: usize,
     assigned: Vec<String>,
     /// Trap actions resolved to literal function names: (name, line of the action).
     traps: Vec<(String, u32)>,
@@ -1059,12 +1059,20 @@ impl<'a> Skim<'a> {
         self.pos = index;
         match self.toks[index].kind {
             Bk::Punct(b'{') => {
+                let before = (self.defs.len(), self.source_commands);
                 self.pos = index + 1;
                 self.enter()?;
+                self.plain_depth += 1;
                 self.list(&[], b"}", false)?;
                 self.expect_punct(b'}')?;
+                self.plain_depth -= 1;
                 self.leave();
                 self.redirects()?;
+                if before != (self.defs.len(), self.source_commands)
+                    && (self.needs_shell_scope(index) || self.ends_in_pipeline())
+                {
+                    return Err(());
+                }
                 Ok(())
             }
             Bk::Punct(b'(') => {
@@ -1339,6 +1347,9 @@ impl<'a> Skim<'a> {
     }
 
     fn function_def(&mut self, start_tok: usize, has_keyword: bool) -> ParseResult<()> {
+        if self.needs_shell_scope(start_tok) {
+            return Err(());
+        }
         let name_tok = if has_keyword {
             self.sig(start_tok + 1)
         } else {
@@ -1363,6 +1374,7 @@ impl<'a> Skim<'a> {
         }
         let body_start = self.toks[body].start as usize;
         self.enter()?;
+        self.plain_depth += 1;
         self.pos = body + 1;
         let close_byte = if self.is_punct(body, b'{') {
             self.list(&[], b"}", false)?;
@@ -1375,11 +1387,15 @@ impl<'a> Skim<'a> {
         } else {
             return Err(());
         };
+        self.plain_depth -= 1;
         self.leave();
         let end = match self.redirects()? {
             Some(last) => last,
             None => close_byte,
         };
+        if self.ends_in_pipeline() {
+            return Err(());
+        }
         let doc = self.def_doc(start_tok);
         self.defs.push(RawDef {
             name,
@@ -1805,6 +1821,22 @@ impl<'a> Skim<'a> {
         }
     }
 
+    // The grammar owns conditional and isolated source events. A plain
+    // function body or brace group already has an exact owner on the skim path.
+    fn needs_shell_scope(&self, token: usize) -> bool {
+        self.depth != self.plain_depth
+            || token
+                .checked_sub(1)
+                .is_some_and(|prev| matches!(self.toks[prev].kind, Bk::Punct(b'&' | b'|')))
+    }
+
+    fn ends_in_pipeline(&self) -> bool {
+        matches!(
+            self.toks.get(self.peek()).map(|tok| tok.kind),
+            Some(Bk::Punct(b'|' | b'&'))
+        )
+    }
+
     /// A simple command: assignment prefixes, an optional name word, arguments and
     /// redirects to the next separator.
     fn simple_command(&mut self) -> ParseResult<()> {
@@ -1927,13 +1959,17 @@ impl<'a> Skim<'a> {
                 line: *line,
             });
         }
-        if let Some((word, _, line)) = &cmd_name
-            && matches!(*word, "source" | "." | "\\.")
-            && let Some((g0, g1)) = first_group
-            && group_candidate(self, g0, g1)
+        if let Some((word, token, _)) = cmd_name
+            && matches!(word, "source" | "." | "\\." | "load")
+            && first_group.is_some_and(|(first, end)| {
+                let arg = &self.src[self.toks[first].start as usize..self.token_end(end - 1)];
+                !arg.starts_with('/') && (!arg.contains(['$', '`']) || arg.contains('/'))
+            })
         {
-            let text = &self.src[self.toks[g0].start as usize..self.toks[g1 - 1].end as usize];
-            self.pending_imports.push((text.to_owned(), *line));
+            if self.needs_shell_scope(token) || self.ends_in_pipeline() {
+                return Err(());
+            }
+            self.source_commands += 1;
         }
         if trap_pending
             && let Some((g0, _)) = first_group
@@ -2070,16 +2106,6 @@ impl<'a> Skim<'a> {
 
     fn assemble(mut self, _path: &str, hooks: &Hooks) -> Parsed {
         let src = self.src;
-        let hooks_expand = &hooks.expand_import;
-        for (text, line) in std::mem::take(&mut self.pending_imports) {
-            match hooks_expand {
-                ImportExpansion::Text(expand) => {
-                    self.imports.extend(expand(&text, line, false));
-                }
-                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                ImportExpansion::Tree(_) => {}
-            }
-        }
         let mut defs = std::mem::take(&mut self.defs);
         defs.sort_by(|a, b| {
             (a.start, std::cmp::Reverse(a.end)).cmp(&(b.start, std::cmp::Reverse(b.end)))
@@ -2185,17 +2211,6 @@ impl<'a> Skim<'a> {
                 b.byte,
             ))
         });
-        let mut imports = std::mem::take(&mut self.imports);
-        imports.sort_by(|a, b| {
-            (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-                b.line,
-                &b.spec,
-                &b.names,
-                &b.alias,
-                b.reexport,
-                b.type_only,
-            ))
-        });
         let assigned: HashSet<&str> = self.assigned.iter().map(String::as_str).collect();
         let mut envs: Vec<EnvRead> = Vec::new();
         for token in &self.toks {
@@ -2222,7 +2237,6 @@ impl<'a> Skim<'a> {
                 doc,
                 coverage: Coverage::Complete,
                 symbols,
-                imports,
                 refs,
                 envs,
                 ..Facts::default()
@@ -2266,18 +2280,6 @@ fn leading_name(text: &str) -> Option<&str> {
     } else {
         None
     }
-}
-
-/// Whether an argument group is a word/string/raw-string node for the import rule:
-/// everything except a lone expansion, an ANSI-C string, or a substitution.
-fn group_candidate(skim: &Skim<'_>, g0: usize, g1: usize) -> bool {
-    if g1 <= g0 || g1 > skim.toks.len() {
-        return false;
-    }
-    if g1 == g0 + 1 {
-        return matches!(skim.toks[g0].kind, Bk::Word | Bk::RawStr);
-    }
-    !skim.subst_ahead(g0) && !skim.is_punct(g0, b'`')
 }
 
 #[cfg(test)]

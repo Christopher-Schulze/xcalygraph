@@ -18,7 +18,7 @@ pub static PACK: Pack = Pack {
         exported: |_| true,
         signature_prefix: |_, _| "",
         flags: |_: &Definition, _: &FileContext| 0,
-        expand_import: ImportExpansion::Text(expand_import),
+        expand_import: ImportExpansion::Text(engine::single_import),
         builtin,
     },
 };
@@ -39,12 +39,13 @@ pub fn post_parse(
     }
     let identities = capture_identities.then_some(&mut parsed.identities);
     extract_constructs(source, root, &parsed.spans, &mut parsed.facts, identities);
-    complete(&text, &mut parsed.facts);
+    // With a syntax tree every source event has a known enclosing shell.
+    let _ = complete(&text, parsed, Some(root));
 }
 
-/// Facts both extraction paths add from the source text.
-pub fn complete(source: &str, facts: &mut crate::domain::facts::Facts) {
-    super::bash_idioms::complete(source, facts, builtin);
+/// Facts both extraction paths add from the source text. None requests a grammar pass.
+pub fn complete(source: &str, parsed: &mut engine::Parsed, root: Option<Node<'_>>) -> Option<()> {
+    super::bash_idioms::complete(source, &mut parsed.facts, builtin, &parsed.spans, root)
 }
 
 pub use super::bash_idioms::unescape_source_commands;
@@ -706,18 +707,6 @@ fn command_words(line: &str) -> Vec<&str> {
     words
 }
 
-/// `source` and `.` paths; one with an expansion stays as written until `bash_idioms` proves it.
-fn expand_import(path: &str, line: u32, reexport: bool) -> Vec<crate::domain::facts::Import> {
-    if path.contains('$') || path.contains('`') {
-        return vec![crate::domain::facts::Import {
-            spec: path.into(),
-            line,
-            ..Default::default()
-        }];
-    }
-    engine::single_import(path, line, reexport)
-}
-
 /// Shell builtins and ubiquitous utilities: calls to them are no graph edges.
 fn builtin(name: &str) -> bool {
     matches!(
@@ -742,9 +731,6 @@ fn builtin(name: &str) -> bool {
             | "exec"
             | "trap"
             | "getopts"
-            | "source"
-            | "\\."
-            | "."
             | "command"
             | "type"
             | "cat"

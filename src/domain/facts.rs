@@ -272,7 +272,7 @@ pub const COMPUTED_SOURCE: &str = "silphscope:computed-source/";
 
 /// Qualifier prefix of a Bash word that names a function as an argument; the command follows
 /// (`try parse` has `parse` with `silphscope:argument-of:try`), the position is the arity.
-/// A space after the command introduces a validated Bats role (command, stage or bats_pipe).
+/// A space introduces the validated dispatch role (command, stage, bats_pipe or eval program).
 pub const BASH_ARGUMENT: &str = "silphscope:argument-of:";
 /// Marker qualifier on a macro-body call of one of the macro's parameters (`f(x)`).
 pub const MACRO_BODY_PARAMETER: &str = "silphscope:macro-body-parameter";
@@ -448,6 +448,9 @@ pub enum SourceIdentityKind {
     PythonContextManager,
     /// Binding-indexed proof of the original context-manager call's source location.
     PythonContextBindingCall,
+    /// Bash import and function visibility, indexed in the respective fact table.
+    BashImportSite,
+    BashDefinitionSite,
 }
 
 impl SourceIdentityKind {
@@ -503,8 +506,61 @@ impl SourceIdentityKind {
             value if value == Self::PythonContextBindingCall as u8 => {
                 Some(Self::PythonContextBindingCall)
             }
+            value if value == Self::BashImportSite as u8 => Some(Self::BashImportSite),
+            value if value == Self::BashDefinitionSite as u8 => Some(Self::BashDefinitionSite),
             _ => None,
         }
+    }
+}
+
+/// Source order and the enclosing shell in which a binding can be observed.
+/// A finite end isolates substitutions and subshells. An activation is a
+/// direct file-level call of the enclosing function.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BashSite {
+    pub byte: u32,
+    pub owner: Option<u32>,
+    pub end: Option<u32>,
+    pub conditional: bool,
+    pub activation: Option<(u32, u32)>,
+}
+
+impl BashSite {
+    #[cfg(feature = "lang-bash")]
+    pub fn encode(self) -> String {
+        let (line, byte) = self.activation.unwrap_or_default();
+        format!(
+            "{}:{}:{}:{}:{line}:{byte}",
+            self.byte,
+            self.owner.map_or(0, |i| i + 1),
+            self.end.unwrap_or(0),
+            u8::from(self.conditional)
+        )
+    }
+
+    pub fn decode(text: &str) -> Option<Self> {
+        let mut values = text.split(':').map(|v| v.parse::<u32>().ok());
+        let byte = values.next()??;
+        let owner = values.next()??.checked_sub(1);
+        let end = values.next()??;
+        let conditional = values.next()??;
+        let line = values.next()??;
+        let activation = values.next()??;
+        if values.next().is_some()
+            || conditional > 1
+            || (end != 0 && end <= byte)
+            || (line == 0) != (activation == 0)
+            || (line != 0 && (activation <= byte || owner.is_none() || end != 0))
+        {
+            return None;
+        }
+        Some(Self {
+            byte,
+            owner,
+            end: (end != 0).then_some(end),
+            conditional: conditional == 1,
+            activation: (activation != 0).then_some((line, activation)),
+        })
     }
 }
 

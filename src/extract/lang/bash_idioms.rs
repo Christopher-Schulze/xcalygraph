@@ -5,8 +5,8 @@
 use std::borrow::Cow;
 
 use crate::domain::facts::{
-    BASH_ARGUMENT, BASH_WRAPPED_POSITIONS as WRAPPED_POSITIONS, COMPUTED_SOURCE, Facts, Import,
-    NO_BYTE, Ref, RefKind, SymKind, bash_wrapper_flag,
+    BASH_ARGUMENT, BASH_WRAPPED_POSITIONS as WRAPPED_POSITIONS, BashSite, COMPUTED_SOURCE, Facts,
+    Import, NO_BYTE, Ref, RefKind, SourceIdentity, SourceIdentityKind, SymKind, bash_wrapper_flag,
 };
 
 /// Text after a command name searched for its arguments: an unclosed quote must not read the rest
@@ -35,11 +35,17 @@ pub fn unescape_source_commands(source: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Completes the parsed facts of one shell file.
-pub fn complete(source: &str, facts: &mut Facts, builtin: fn(&str) -> bool) {
+pub fn complete(
+    source: &str,
+    facts: &mut Facts,
+    builtin: fn(&str) -> bool,
+    spans: &[(usize, usize)],
+    root: Option<tree_sitter::Node<'_>>,
+) -> Option<()> {
     mark_wrappers(source, facts);
-    resolve_source_paths(source, facts);
     let mut found: Vec<Ref> = Vec::new();
-    let mut loads: Vec<Import> = Vec::new();
+    let mut loads = Vec::new();
+    let mut quoted_load = false;
     let local = |name: &str| facts.symbols.iter().any(|s| *s.name == *name);
     facts.refs.retain_mut(|reference| {
         if reference.kind != RefKind::Call
@@ -54,10 +60,16 @@ pub fn complete(source: &str, facts: &mut Facts, builtin: fn(&str) -> bool) {
         else {
             return true;
         };
-        let Some(command) = literal_command(reference.name.as_str()) else {
+        let command = if reference.name == "\\." {
+            Some(Cow::Borrowed("."))
+        } else {
+            literal_command(reference.name.as_str())
+        };
+        let Some(command) = command else {
             return false;
         };
         if let Cow::Owned(decoded) = command {
+            quoted_load |= matches!(decoded.as_str(), "source" | "." | "load");
             if builtin(&decoded)
                 && !facts.symbols.iter().any(|symbol| {
                     *symbol.name == *decoded
@@ -73,11 +85,21 @@ pub fn complete(source: &str, facts: &mut Facts, builtin: fn(&str) -> bool) {
         if name == "eval" && complete {
             eval_calls(source, reference, &words, &mut found);
         }
-        if name == "load" && !local(name) {
-            if let Some(word) = words.first() {
-                loads.extend(load_import(source, word, reference.line));
+        if matches!(name, "source" | "." | "\\." | "load") && !local(name) {
+            if let Some(word) = words.first()
+                && let Some(import) = load_import(
+                    &source[..reference.byte as usize],
+                    word,
+                    reference.line,
+                    name == "load",
+                )
+            {
+                loads.push((
+                    import,
+                    shell_site(root, reference.byte, reference.scope, false),
+                ));
             }
-            return true;
+            return name == "load";
         }
         // Keep real argument positions for locally defined wrappers. Only a
         // validated command position may also use implicit Bats dispatch.
@@ -132,8 +154,12 @@ pub fn complete(source: &str, facts: &mut Facts, builtin: fn(&str) -> bool) {
         }
         true
     });
+    if quoted_load && root.is_none() {
+        return None;
+    }
+    record_sites(source, facts, spans, root, loads)?;
     facts.refs.extend(found);
-    facts.imports.extend(loads);
+    Some(())
 }
 
 /// Decode only a complete command word. Quote removal never turns a dynamic
@@ -307,33 +333,149 @@ fn command_names(program: &str, mut visit: impl FnMut(tree_sitter::Node<'_>)) {
     }
 }
 
-/// Rewrites every `source` path with an expansion: below the script's own directory it becomes a
-/// plain relative path, below an unknown base it keeps its literal tail, otherwise it is dropped.
-fn resolve_source_paths(source: &str, facts: &mut Facts) {
-    facts.imports.retain_mut(|import| {
-        if !import.spec.contains(['$', '`']) {
-            return true;
-        }
-        match source_path(source, &import.spec) {
-            Some(spec) => {
-                import.spec = spec.into();
-                true
+/// The grammar supplies the boundaries of conditional and isolated commands.
+/// The skim declines such declarations before arriving here.
+fn shell_site(
+    root: Option<tree_sitter::Node<'_>>,
+    byte: u32,
+    owner: Option<u32>,
+    definition: bool,
+) -> BashSite {
+    let mut site = BashSite {
+        byte,
+        owner,
+        ..BashSite::default()
+    };
+    let start = byte as usize;
+    let mut cursor = root.and_then(|node| node.named_descendant_for_byte_range(start, start + 1));
+    while let Some(node) = cursor {
+        match node.kind() {
+            "function_definition" if !definition || node.start_byte() != start => break,
+            "subshell" | "command_substitution" | "process_substitution" => {
+                site.end = Some(node.end_byte() as u32);
+                break;
             }
-            None => false,
+            "if_statement"
+            | "case_item"
+            | "while_statement"
+            | "for_statement"
+            | "c_style_for_statement" => site.conditional = true,
+            "list" if node.start_byte() < start => site.conditional = true,
+            _ if node.next_sibling().is_some_and(|s| s.kind() == "&")
+                || node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "pipeline") =>
+            {
+                site.end = Some(node.end_byte() as u32);
+                break;
+            }
+            _ => {}
         }
-    });
+        cursor = node.parent();
+    }
+    site
 }
 
-/// `load NAME` of a Bats file: `NAME.bash` or `NAME` next to it.
-fn load_import(source: &str, word: &str, line: u32) -> Option<Import> {
-    let path = if word.contains(['$', '`']) {
+fn record_sites(
+    source: &str,
+    facts: &mut Facts,
+    spans: &[(usize, usize)],
+    root: Option<tree_sitter::Node<'_>>,
+    mut loads: Vec<(Import, BashSite)>,
+) -> Option<()> {
+    let mut identities = Vec::new();
+    loads.sort_by_key(|(_, site)| site.byte);
+    // Only an unambiguous file-level function can install helpers on return.
+    // Index invocations once, even if an initializer loads many files.
+    let mut activations = std::collections::HashMap::new();
+    if loads.iter().any(|(_, site)| site.owner.is_some()) {
+        for (index, symbol) in facts.symbols.iter().enumerate() {
+            if symbol.parent.is_none() && symbol.kind() == SymKind::Fn {
+                activations
+                    .entry(symbol.name)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some((index, None)));
+            }
+        }
+        for call in &facts.refs {
+            if call.scope.is_none()
+                && call.qualifier.is_none()
+                && call.kind == RefKind::Call
+                && call.byte != NO_BYTE
+                && let Some(Some((index, activation))) = activations.get_mut(&call.name)
+                && spans
+                    .get(*index)
+                    .is_some_and(|&(_, end)| end <= call.byte as usize)
+                && activation.is_none_or(|(_, byte)| call.byte < byte)
+            {
+                let outer = shell_site(root, call.byte, None, false);
+                if outer.end.is_none() && !outer.conditional {
+                    *activation = Some((call.line, call.byte));
+                }
+            }
+        }
+    }
+    for (import, mut site) in loads {
+        if site.end.is_none()
+            && let Some(owner) = site.owner
+            && let Some(Some((index, activation))) =
+                activations.get(&facts.symbols[owner as usize].name)
+            && *index == owner as usize
+        {
+            // The skim knows function ownership but a call in a subshell
+            // cannot install definitions in the parent shell.
+            if activation.is_some() && root.is_none() {
+                return None;
+            }
+            site.activation = *activation;
+        }
+        identities.push(SourceIdentity {
+            kind: SourceIdentityKind::BashImportSite,
+            index: facts.imports.len() as u32,
+            identity: site.encode(),
+        });
+        facts.imports.push(import);
+    }
+    for (index, &(start, _)) in spans.iter().enumerate() {
+        let Some(symbol) = facts.symbols.get(index) else {
+            continue;
+        };
+        if symbol.kind() != SymKind::Fn {
+            continue;
+        }
+        let site = shell_site(root, start as u32, symbol.parent, true);
+        // Line order is sufficient for ordinary definitions starting a line.
+        if site.conditional
+            || site.end.is_some()
+            || source.as_bytes()[..start]
+                .iter()
+                .rev()
+                .take_while(|&&b| b != b'\n')
+                .any(|&b| !matches!(b, b' ' | b'\t'))
+        {
+            identities.push(SourceIdentity {
+                kind: SourceIdentityKind::BashDefinitionSite,
+                index: index as u32,
+                identity: site.encode(),
+            });
+        }
+    }
+    if !identities.is_empty() {
+        facts.source_identities = Some(identities.into_boxed_slice());
+    }
+    Some(())
+}
+
+/// Bats load adds an extension. Shell source and dot preserve the path.
+fn load_import(source: &str, word: &str, line: u32, bats: bool) -> Option<Import> {
+    let path = if word.contains(['$', '`']) && !word.starts_with('\'') {
         source_path(source, word)?
     } else {
         unquoted(word).to_owned()
     };
     let named = path.rsplit('/').next().is_some_and(|name| !name.is_empty());
     named.then(|| Import {
-        spec: if path.ends_with(".bash") || path.ends_with(".sh") {
+        spec: if !bats || path.ends_with(".bash") || path.ends_with(".sh") {
             path
         } else {
             format!("{path}.bash")
@@ -350,6 +492,11 @@ fn source_path(source: &str, word: &str) -> Option<String> {
     let tail = tail.trim_start_matches('/');
     if tail.is_empty() || tail.contains(['$', '`', '*', '?', '\'', '{', '(', ' ']) {
         return None;
+    }
+    if matches!(base, "$BATS_TEST_DIRNAME" | "${BATS_TEST_DIRNAME}")
+        && !source.contains("BATS_TEST_DIRNAME=")
+    {
+        return Some(format!("$BATS_TEST_DIRNAME/{tail}"));
     }
     Some(match directory(source, base, 0) {
         Some(own) if own.is_empty() => tail.to_owned(),
