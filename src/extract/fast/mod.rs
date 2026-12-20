@@ -1851,6 +1851,54 @@ def local(flag):
     }
 
     #[test]
+    fn python_annotation_lists_are_types_and_runtime_lists_are_values() -> std::io::Result<()> {
+        use crate::domain::facts::RefKind;
+        let source = r#"from typing import Callable as Handler
+class Service:
+    def __init__(self, send: Handler[[Row, str], bool]):
+        self.send: Handler[[Row, str], bool] = send
+    def update(self, f: typing.Callable[[pkg.Row, list[Row] | None], Row] | None) -> Handler[..., Row]:
+        consume([Row])
+"#;
+        let path = "service.py";
+        let bytes = source.as_bytes();
+        let (pack, _, _) =
+            super::super::lang::lookup_for_source(FileType::Python, path, Some(bytes))
+                .ok_or_else(|| std::io::Error::other("Python pack"))?;
+        let fast = super::python::extract(path, bytes, false, true, &pack.hooks)
+            .ok_or_else(|| std::io::Error::other("unexpected fallback"))?;
+        for parsed in [fast, engine_parsed_py(path, bytes)] {
+            let mut rows: Vec<_> = parsed
+                .facts
+                .refs
+                .iter()
+                .filter(|r| r.name.as_str() == "Row")
+                .map(|r| (r.line, r.byte as usize, r.kind, r.qualifier.as_deref()))
+                .collect();
+            rows.sort_unstable_by_key(|row| row.1);
+            let expected: Vec<_> = source
+                .match_indices("Row")
+                .map(|(byte, _)| {
+                    let line = source[..byte].lines().count() as u32;
+                    let kind = if line == 6 {
+                        RefKind::Value
+                    } else {
+                        RefKind::Type
+                    };
+                    (
+                        line,
+                        byte,
+                        kind,
+                        source[..byte].ends_with("pkg.").then_some("pkg"),
+                    )
+                })
+                .collect();
+            assert_eq!(rows, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn python_patterns_and_containers_match_the_engine() -> std::io::Result<()> {
         let mut errors = Vec::new();
         for source in [
@@ -1870,6 +1918,31 @@ def local(flag):
             return retry(code)
         case _:
             return discard()
+"#,
+            r#"from typing import Callable, Optional, Tuple
+class Service:
+    def __init__(self, send: Callable[[Row, str], bool]):
+        self.send: Callable[[Row, str], bool] = send
+        self.last: Optional[Tuple[Row, str]] = None
+
+    def process(self, row: Row, **kwargs):
+        self.last = (row, kwargs["name"])
+        return self.send(*self.last)
+"#,
+            r#"import typing as t
+if t.TYPE_CHECKING:
+    class Base(Generic[T]):
+        pass
+class Manager(Base, metaclass=Meta):
+    def load(self, f: t.Callable[..., Row]):
+        self.items: queue.Queue = self.make()
+        self.token = value = next_token()
+        return [*dict.fromkeys(self.items)]
+def dispatch():
+    item = 1  # only this statement
+    @register(mode)  # registration
+    def callback(): return item
+    return callback
 "#,
             r#"def stream(rows):
     for (name, *values) in rows:

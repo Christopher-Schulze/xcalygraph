@@ -5,6 +5,7 @@
  (lambda_parameters) (for_in_clause) (global_statement) (nonlocal_statement)
  (try_statement) (function_definition) (class_definition) (import_statement)
  (import_from_statement) (decorated_definition)] @python_post_parse
+(if_statement condition: (not_operator)) @python_post_parse
 
 (function_definition name: (identifier) @name) @definition.function
 (function_definition return_type: (type) @return.type) @return
@@ -34,6 +35,12 @@
 (attribute object: (_) @qualifier attribute: (identifier) @name) @reference.value
 ; The engine classifies the outer target through nested patterns before folding references.
 (type (identifier) @name) @reference.type
+; These expression forms also occur outside annotations. Check the enclosing type.
+(subscript subscript: (identifier) @name @python_type_candidate) @reference.type
+(binary_operator "|" (identifier) @name @python_type_candidate) @reference.type
+(binary_operator (identifier) @name @python_type_candidate "|") @reference.type
+(parenthesized_expression (identifier) @name @python_type_candidate) @reference.type
+(tuple (identifier) @name @python_type_candidate) @reference.type
 (type (attribute object: (_) @qualifier attribute: (identifier) @name)) @reference.type
 
 (typed_parameter (identifier) @binding.name type: (type) @binding.type) @binding
@@ -64,6 +71,7 @@
 
 (assignment
   left: (attribute object: (identifier) @_self attribute: (identifier) @field.name)
+  !type
   right: (call function: [(identifier) (attribute)] @field.type)
   (#eq? @_self "self")) @field
 (assignment
@@ -72,7 +80,13 @@
   (#eq? @_self "self")) @field
 (assignment
   left: (attribute object: (identifier) @_self attribute: (identifier) @field.name)
+  !type
   right: (conditional_expression) @field.cond
+  (#eq? @_self "self")) @field
+; Keep unknown writes too. They invalidate an otherwise unique constructor.
+(assignment
+  left: (attribute object: (identifier) @_self attribute: (identifier) @field.name)
+  right: (_)
   (#eq? @_self "self")) @field
 
 (call

@@ -1113,6 +1113,10 @@ fn collect(
             .iter()
             .filter(|capture| names[capture.index as usize] == "python_list_value")
         {
+            #[cfg(feature = "lang-python")]
+            if super::lang::python::annotation_item(capture.node) {
+                continue;
+            }
             python_list_values.insert(capture.node.id());
         }
         for capture in captures
@@ -1333,7 +1337,20 @@ fn collect(
             }
             let kind = ref_kind(kind);
             #[cfg(feature = "lang-python")]
+            if python_post_parse_capture.is_some()
+                && get("python_type_candidate").is_some()
+                && !super::lang::python::annotation_item(name)
+            {
+                continue;
+            }
+            #[cfg(feature = "lang-python")]
             let kind = if python_post_parse_capture.is_some()
+                && kind == Some(RefKind::Value)
+                && (primary_node.kind() == "attribute" || get("python_list_value").is_some())
+                && super::lang::python::annotation_item(primary_node)
+            {
+                Some(RefKind::Type)
+            } else if python_post_parse_capture.is_some()
                 && kind == Some(RefKind::Value)
                 && primary_node.kind() == "attribute"
             {
@@ -1506,6 +1523,11 @@ fn collect(
                     .flatten();
                 let qualifier_text = || {
                     let source_text = text(qualifier);
+                    let source_text = if path.ends_with(".py") && qualifier.kind() == "list_splat" {
+                        source_text.trim_start_matches('*').trim_start()
+                    } else {
+                        source_text
+                    };
                     #[cfg(feature = "lang-typescript")]
                     if super::lang::typescript::is_typescript_path(path)
                         && source_text.contains('\\')
@@ -2941,7 +2963,7 @@ fn assemble(assembly: Assembly) -> Parsed {
             },
             end_line: def.last_clause.unwrap_or(node).end_position().row as u32 + 1,
             signature: signature.into(),
-            doc: doc_comment(node, source).into(),
+            doc: doc_comment(node, source, path.ends_with(".py")).into(),
             terms: String::new().into(),
             exported,
             flags,
@@ -5492,7 +5514,7 @@ fn file_doc(root: Node, source: &[u8]) -> String {
 }
 
 /// First sentence of the comment block directly above the definition.
-fn doc_comment(node: Node, source: &[u8]) -> String {
+fn doc_comment(node: Node, source: &[u8], python: bool) -> String {
     let anchor = anchor(node);
     let mut expected_row = anchor.start_position().row;
     let mut lines: Vec<String> = Vec::new();
@@ -5505,6 +5527,14 @@ fn doc_comment(node: Node, source: &[u8]) -> String {
             break;
         }
         if kind.contains("comment") {
+            let start = sibling.start_position();
+            if python
+                && !source[sibling.start_byte() - start.column..sibling.start_byte()]
+                    .iter()
+                    .all(u8::is_ascii_whitespace)
+            {
+                break;
+            }
             let text = sibling.utf8_text(source).unwrap_or_default();
             if text.starts_with("//!") || text.starts_with("/*!") {
                 break;
@@ -5792,7 +5822,7 @@ mod tests {
                 .ok_or_else(|| {
                     std::io::Error::other(format!("{language_id} omitted its declaration"))
                 })?;
-            let doc = doc_comment(first_non_comment, source);
+            let doc = doc_comment(first_non_comment, source, false);
             assert!(!doc.contains("/usr/bin/env"), "{language_id}: {doc:?}");
             assert!(
                 doc.contains("Retain this comment."),

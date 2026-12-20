@@ -25,6 +25,88 @@ pub static PACK: Pack = Pack {
     },
 };
 
+/// Both parsers prove a top-level method guard with an unconditional exit.
+/// Restrict its evidence to a single field and the remaining method body.
+pub(in crate::extract) fn field_guard(
+    parsed: &mut crate::extract::engine::Parsed,
+    condition: &str,
+    line: u32,
+    start: usize,
+    end: usize,
+) -> Option<()> {
+    let args = condition
+        .strip_prefix("not isinstance(")?
+        .strip_suffix(')')?;
+    let (receiver, ty) = args.split_once(',')?;
+    let receiver = receiver.trim();
+    let ty = ty.trim();
+    let field = receiver.strip_prefix("self.")?;
+    let identifier = |name: &str| {
+        !name.is_empty()
+            && name.bytes().enumerate().all(|(i, b)| {
+                b == b'_' || b.is_ascii_alphabetic() || (i != 0 && b.is_ascii_digit())
+            })
+    };
+    if !identifier(field) || !identifier(ty) {
+        return None;
+    }
+    let owner = import_owner(start, parsed)?;
+    let method = parsed.facts.symbols.get(owner as usize)?;
+    if method.kind() != SymKind::Method
+        || method.signature.contains("isinstance")
+        || parsed
+            .facts
+            .symbols
+            .iter()
+            .any(|s| s.name.as_str() == "isinstance")
+        || parsed
+            .facts
+            .imports
+            .iter()
+            .any(|i| bound_import_name(i) == Some("isinstance"))
+        || parsed.facts.bindings.iter().any(|b| {
+            b.name.as_str() == "isinstance" || (b.scope == Some(owner) && b.name.as_str() == "self")
+        })
+    {
+        return None;
+    }
+    let first = u32::try_from(end).ok()?;
+    let limit = u32::try_from(parsed.spans.get(owner as usize)?.1).ok()?;
+    let mut call = false;
+    for r in &parsed.facts.refs {
+        if r.scope != Some(owner) {
+            continue;
+        }
+        if r.qualifier.as_deref() == Some("self")
+            && r.name.as_str() == field
+            && matches!(
+                r.kind,
+                RefKind::Write | RefKind::ReadWrite | RefKind::Delete
+            )
+        {
+            return None;
+        }
+        if (first..limit).contains(&r.byte)
+            && r.kind == RefKind::Call
+            && r.qualifier.as_deref() == Some(receiver)
+        {
+            call = true;
+        }
+    }
+    if call {
+        parsed.facts.bindings.push(facts::Binding {
+            scope: Some(owner),
+            name: Name::from(receiver),
+            type_name: Name::from(ty),
+            line,
+            value_byte: first,
+            visibility: Some(first..limit),
+            declared: false,
+        });
+    }
+    Some(())
+}
+
 /// Preserve direct module imports separately from imports nested in executable branches.
 pub(in crate::extract) fn post_parse(
     source: &[u8],
@@ -34,6 +116,31 @@ pub(in crate::extract) fn post_parse(
 ) {
     if root.has_error() || parsed.facts.coverage != Coverage::Complete {
         return;
+    }
+    for &node in nodes {
+        if node.kind() == "if_statement"
+            && node
+                .parent()
+                .and_then(|block| block.parent())
+                .is_some_and(|parent| parent.kind() == "function_definition")
+            && node.child_by_field_name("alternative").is_none()
+            && let Some(condition) = node.child_by_field_name("condition")
+            && condition.kind() == "not_operator"
+            && let Ok(text) = condition.utf8_text(source)
+            && let Some(body) = node.child_by_field_name("consequence")
+            && body.named_child_count() == 1
+            && body
+                .named_child(0)
+                .is_some_and(|exit| matches!(exit.kind(), "raise_statement" | "return_statement"))
+        {
+            field_guard(
+                parsed,
+                text,
+                node.start_position().row as u32 + 1,
+                node.start_byte(),
+                node.end_byte(),
+            );
+        }
     }
     if parsed.facts.imports.is_empty() {
         let mut names = FastSet::default();
@@ -1640,6 +1747,25 @@ fn raises_not_implemented(statement: Node, source: &[u8]) -> bool {
     })
 }
 
+/// Qualified generics and unions can be parsed as ordinary expressions. Only
+/// descend through annotation containers, never through a call or its arguments.
+pub(crate) fn annotation_item(mut node: Node<'_>) -> bool {
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "type" => return true,
+            "list" | "tuple" | "parenthesized_expression" => {}
+            "binary_operator"
+                if parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "|") => {}
+            "subscript" if parent.child_by_field_name("value") != Some(node) => {}
+            _ => return false,
+        }
+        node = parent;
+    }
+    false
+}
+
 /// Follow only target containers. In `obj.a.b = ...` and `obj.a[i] = ...` the
 /// receiver `obj.a` is read. An annotation without an initializer does not set it.
 pub(crate) fn attribute_access(mut node: Node<'_>) -> Option<RefKind> {
@@ -1703,6 +1829,7 @@ fn flags(definition: &Definition, context: &FileContext) -> u8 {
     let registered = definition
         .decorations
         .split('@')
+        .skip(1)
         .map(str::trim)
         .filter(|decorator| !decorator.is_empty())
         .any(|decorator| {

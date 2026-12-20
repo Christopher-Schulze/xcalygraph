@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 206;
+pub const RESOLVE_VERSION: u32 = 207;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -911,6 +911,26 @@ impl<'a> Index<'a> {
             }
             for fields in surface.fields {
                 let owner = self.canonical_interface(base + fields.owner);
+                // Python instance writes are alternatives, independent of method order.
+                // A previously seen name without a type stays unknown after a conflict.
+                if record_type == Some(FileType::Python) {
+                    for (field, kind) in fields.names.iter().zip(&fields.types) {
+                        let Some(name) = field.text() else { continue };
+                        let key = (owner, name);
+                        if self.field_names.insert(key) {
+                            if !kind.is_empty() {
+                                self.field_types.insert(key, kind.as_str());
+                            }
+                        } else if self
+                            .field_types
+                            .get(&key)
+                            .is_some_and(|known| *known != kind)
+                        {
+                            self.field_types.remove(&key);
+                        }
+                    }
+                    continue;
+                }
                 for name in fields.names.iter().filter_map(|name| name.text()) {
                     self.field_names.insert((owner, name));
                 }
@@ -5515,6 +5535,21 @@ impl<'a> Index<'a> {
         let scope = reference.scope;
         let head = chain[0];
         let objc = self.file_type(file) == Some(FileType::ObjC);
+        if head == "self"
+            && chain.len() == 2
+            && self.file_type(file) == Some(FileType::Python)
+            && reference.kind == RefKind::Call
+            && reference.byte != facts::NO_BYTE
+            && let Some(qualifier) = reference.qualifier.as_deref()
+            && let Some(guard) =
+                self.binding(file, scope, qualifier, reference.line, reference.byte)
+            && guard.scope == scope
+            && guard.visibility.is_some()
+            && let Some((types, _)) =
+                self.resolve_type(file, Some(imports), scope, &guard.type_name)
+        {
+            return Receiver::Known(types, Confidence::Inferred);
+        }
         let start = if head == "this"
             && let Some(binding) =
                 self.kotlin_receiver_binding(file, scope, reference.line, reference.byte)

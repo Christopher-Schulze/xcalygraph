@@ -313,6 +313,7 @@ struct Parser<'a> {
     returns: Vec<(u32, u32, String)>,
     entry: bool,
     matches: u32,
+    field_guards: Vec<(u32, u32, u32, u32)>,
     frames: Vec<Frame>,
     frame_stack: Vec<usize>,
     /// Decorator ranges `(start, end, start_line, end_line)` for doc comments.
@@ -498,6 +499,7 @@ impl<'a> Parser<'a> {
             returns: Vec::new(),
             entry: false,
             matches: 0,
+            field_guards: Vec::new(),
             frames: Vec::new(),
             frame_stack: Vec::new(),
             decorators: Vec::new(),
@@ -2537,224 +2539,24 @@ impl<'a> Parser<'a> {
                 self.walk(expr.x)
             }
             EK::Subscript => {
-                let head_is_ident = self.exprs[expr.x as usize].kind == EK::Ident;
                 self.walk(expr.x)?;
                 for index in expr.y..(expr.y + expr.z) {
-                    let child = self.elems[index as usize];
-                    if head_is_ident {
-                        self.walk_generic_arg(child)?;
-                    } else {
-                        self.walk_generic(child)?;
-                    }
+                    self.walk_type(self.elems[index as usize])?;
                 }
                 Some(())
             }
-            EK::Slice => {
-                for part in [expr.x, expr.y, expr.z] {
-                    if part != NONE {
-                        self.walk_generic(part)?;
-                    }
-                }
-                Some(())
+            EK::Binary if self.is_punct_tok(expr.tok as usize, b'|') => {
+                self.walk_type(expr.x)?;
+                self.walk_type(expr.y)
             }
-            EK::Binary => {
-                self.walk_generic(expr.x)?;
-                self.walk_generic(expr.y)
-            }
-            EK::Tuple | EK::List | EK::Set => {
+            EK::List | EK::Tuple if expr.x != NONE => {
                 for index in expr.x..(expr.x + expr.y) {
-                    let child = self.elems[index as usize];
-                    self.walk_type(child)?;
+                    self.walk_type(self.elems[index as usize])?;
                 }
                 Some(())
             }
             EK::Paren => self.walk_type(expr.x),
             EK::StrLit | EK::Leaf => Some(()),
-            _ => self.walk(id),
-        }
-    }
-
-    /// One generic-type argument: the engine wraps arguments in `type` nodes,
-    /// so an attribute argument is a Type reference while a bare name is silent.
-    fn walk_generic_arg(&mut self, id: u32) -> Option<()> {
-        let expr = self.exprs[id as usize];
-        match expr.kind {
-            EK::Ident => {
-                let tok = expr.tok as usize;
-                let name = self.tok_text(tok).to_owned();
-                self.emit_ref(
-                    name,
-                    RefKind::Type,
-                    None,
-                    tok,
-                    crate::domain::facts::NO_ARITY,
-                )
-            }
-            EK::Leaf | EK::StrLit => Some(()),
-            EK::Attr => {
-                self.emit_attr_ref(id, RefKind::Type, crate::domain::facts::NO_ARITY)?;
-                self.walk(expr.x)
-            }
-            EK::Subscript => {
-                let head_is_ident = self.exprs[expr.x as usize].kind == EK::Ident;
-                self.walk(expr.x)?;
-                for index in expr.y..(expr.y + expr.z) {
-                    let child = self.elems[index as usize];
-                    if head_is_ident {
-                        self.walk_generic_arg(child)?;
-                    } else {
-                        self.walk_generic(child)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Slice => {
-                for part in [expr.x, expr.y, expr.z] {
-                    if part != NONE {
-                        self.walk_generic(part)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Binary => {
-                self.walk_generic(expr.x)?;
-                self.walk_generic(expr.y)
-            }
-            EK::List => {
-                if expr.x != NONE {
-                    for index in expr.x..(expr.x + expr.y) {
-                        let child = self.elems[index as usize];
-                        self.walk_generic(child)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Tuple | EK::Set => {
-                if expr.x != NONE {
-                    for index in expr.x..(expr.x + expr.y) {
-                        let child = self.elems[index as usize];
-                        self.walk_generic_arg(child)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Paren | EK::Starred => self.walk_generic_arg(expr.x),
-            _ => self.walk(id),
-        }
-    }
-
-    /// Generic argument reached through an unwrapped context (union member,
-    /// attribute-headed subscript): bare names still surface as types, but
-    /// attributes only as plain value references.
-    fn walk_generic_arg_loose(&mut self, id: u32) -> Option<()> {
-        let expr = self.exprs[id as usize];
-        match expr.kind {
-            EK::Ident => {
-                let tok = expr.tok as usize;
-                let name = self.tok_text(tok).to_owned();
-                self.emit_ref(
-                    name,
-                    RefKind::Type,
-                    None,
-                    tok,
-                    crate::domain::facts::NO_ARITY,
-                )
-            }
-            EK::Leaf | EK::StrLit => Some(()),
-            EK::Attr => self.walk(id),
-            EK::Subscript => {
-                let head_is_ident = self.exprs[expr.x as usize].kind == EK::Ident;
-                self.walk(expr.x)?;
-                for index in expr.y..(expr.y + expr.z) {
-                    let child = self.elems[index as usize];
-                    if head_is_ident {
-                        self.walk_generic_arg_loose(child)?;
-                    } else {
-                        self.walk_generic(child)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Slice => {
-                for part in [expr.x, expr.y, expr.z] {
-                    if part != NONE {
-                        self.walk_generic(part)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Binary => {
-                self.walk_generic(expr.x)?;
-                self.walk_generic(expr.y)
-            }
-            EK::List => {
-                if expr.x != NONE {
-                    for index in expr.x..(expr.x + expr.y) {
-                        let child = self.elems[index as usize];
-                        self.walk_generic(child)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Tuple | EK::Set => {
-                if expr.x != NONE {
-                    for index in expr.x..(expr.x + expr.y) {
-                        let child = self.elems[index as usize];
-                        self.walk_generic_arg_loose(child)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Paren => self.walk(expr.x),
-            EK::Starred => self.walk_generic_arg_loose(expr.x),
-            _ => self.walk(id),
-        }
-    }
-
-    /// Inside a generic argument list or union: the engine query has no
-    /// `(type (identifier))` capture there, so bare names are silent and
-    /// attributes surface as plain value references.
-    fn walk_generic(&mut self, id: u32) -> Option<()> {
-        let expr = self.exprs[id as usize];
-        match expr.kind {
-            EK::Ident | EK::Leaf | EK::StrLit => Some(()),
-            EK::Attr => self.walk(id),
-            EK::Subscript => {
-                let head_is_ident = self.exprs[expr.x as usize].kind == EK::Ident;
-                self.walk(expr.x)?;
-                for index in expr.y..(expr.y + expr.z) {
-                    let child = self.elems[index as usize];
-                    if head_is_ident {
-                        self.walk_generic_arg_loose(child)?;
-                    } else {
-                        self.walk_generic(child)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Slice => {
-                for part in [expr.x, expr.y, expr.z] {
-                    if part != NONE {
-                        self.walk_generic(part)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Binary => {
-                self.walk_generic(expr.x)?;
-                self.walk_generic(expr.y)
-            }
-            EK::Tuple | EK::List | EK::Set => {
-                if expr.x != NONE {
-                    for index in expr.x..(expr.x + expr.y) {
-                        let child = self.elems[index as usize];
-                        self.walk_generic(child)?;
-                    }
-                }
-                Some(())
-            }
-            EK::Paren => self.walk(expr.x),
-            EK::Starred => self.walk_generic(expr.x),
             _ => self.walk(id),
         }
     }
@@ -3651,7 +3453,7 @@ impl<'a> Parser<'a> {
             if target_expr.kind == EK::Ident {
                 let name_tok = target_expr.tok as usize;
                 self.apply_assignment_binding(name_tok, target, right, is_final)?;
-            } else if is_final && let Some(field_tok) = self.self_field_name(target) {
+            } else if let Some(field_tok) = self.self_field_name(target) {
                 self.apply_self_field(field_tok, right)?;
             }
             self.walk_target(target, RefKind::Write)?;
@@ -3813,36 +3615,23 @@ impl<'a> Parser<'a> {
     fn apply_self_field(&mut self, name_tok: usize, right: u32) -> Option<()> {
         let right_expr = self.exprs[right as usize];
         let token = self.toks[name_tok];
-        match right_expr.kind {
-            EK::Call => {
-                let Some(callee) = self.callee_text(right) else {
-                    return Some(());
-                };
-                let type_name = engine::declared_type(".py", &callee).unwrap_or_default();
-                self.tick()?;
-                self.fields.push(RawField {
-                    name: self.tok_text(name_tok).to_owned(),
-                    type_name,
-                    conditional_callee: None,
-                    position: token.start,
-                });
-            }
-            EK::Conditional => {
-                let conditional = self.agreeing_callee(right).and_then(|callee| {
-                    (!callee.contains('.'))
-                        .then(|| engine::declared_type(".py", &callee))
-                        .flatten()
-                });
-                self.tick()?;
-                self.fields.push(RawField {
-                    name: self.tok_text(name_tok).to_owned(),
-                    type_name: String::new(),
-                    conditional_callee: conditional,
-                    position: token.start,
-                });
-            }
-            _ => {}
-        }
+        let type_name = (right_expr.kind == EK::Call)
+            .then(|| self.callee_text(right))
+            .flatten()
+            .and_then(|callee| engine::declared_type(".py", &callee))
+            .unwrap_or_default();
+        let conditional_callee = (right_expr.kind == EK::Conditional)
+            .then(|| self.agreeing_callee(right))
+            .flatten()
+            .filter(|callee| !callee.contains('.'))
+            .and_then(|callee| engine::declared_type(".py", &callee));
+        self.tick()?;
+        self.fields.push(RawField {
+            name: self.tok_text(name_tok).to_owned(),
+            type_name,
+            conditional_callee,
+            position: token.start,
+        });
         Some(())
     }
 
@@ -4206,7 +3995,7 @@ impl<'a> Parser<'a> {
                 let mut take = 0usize;
                 for candidate in MERGED {
                     let need = candidate.len();
-                    if need < 2 {
+                    if need < 2 || candidate.as_bytes()[0] != self.src[token.start as usize] {
                         continue;
                     }
                     let mut cursor = index;
@@ -4583,7 +4372,7 @@ impl<'a> Parser<'a> {
                     self.bump()?;
                     self.bump()?;
                     let value = self.parse_conditional()?;
-                    self.walk(value)?;
+                    self.direct_value(value)?;
                 } else {
                     let base = self.parse_conditional()?;
                     match self.exprs[base as usize].kind {
@@ -4966,6 +4755,22 @@ impl<'a> Parser<'a> {
             }
             break;
         }
+        if end == suite.block_end
+            && matches!(suite.sigs.as_slice(), [StmtSig::Return | StmtSig::Raise(_)])
+            && self.frames[frame]
+                .parent
+                .and_then(|block| self.frames[block].parent)
+                .is_some_and(|id| self.frames[id].kind == "function_definition")
+        {
+            let expr = self.exprs[condition as usize];
+            if self
+                .text_of(expr.start, expr.end)
+                .starts_with("not isinstance(")
+            {
+                self.field_guards
+                    .push((expr.start, expr.end, end, self.toks[kw].line));
+            }
+        }
         self.pop_frame(frame, end);
         Some(StmtOut {
             kind: "other",
@@ -5299,6 +5104,7 @@ impl<'a> Parser<'a> {
             imports: self.imports.len(),
             returns: self.returns.len(),
             matches: self.matches,
+            field_guards: self.field_guards.len(),
             frames: self.frames.len(),
             frame_stack: self.frame_stack.len(),
             decorators: self.decorators.len(),
@@ -5340,6 +5146,7 @@ impl<'a> Parser<'a> {
         self.imports.truncate(snap.imports);
         self.returns.truncate(snap.returns);
         self.matches = snap.matches;
+        self.field_guards.truncate(snap.field_guards);
         self.frames.truncate(snap.frames);
         self.frame_stack.truncate(snap.frame_stack);
         self.decorators.truncate(snap.decorators);
@@ -5779,6 +5586,7 @@ struct Snap {
     imports: usize,
     returns: usize,
     matches: u32,
+    field_guards: usize,
     frames: usize,
     frame_stack: usize,
     decorators: usize,
@@ -5901,6 +5709,16 @@ impl<'a> Parser<'a> {
                 && !items[position + 1..]
                     .iter()
                     .any(|item| item.4 && item.1 <= start && item.3 + 1 >= line)
+            {
+                break;
+            }
+            // A trailing comment belongs to the preceding statement or decorator.
+            if !self.text[..start as usize]
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
             {
                 break;
             }
@@ -6641,6 +6459,15 @@ impl<'a> Parser<'a> {
     }
 
     fn post_parse(&mut self, parsed: &mut Parsed) {
+        for &(start, stop, end, line) in &self.field_guards {
+            crate::extract::lang::python::field_guard(
+                parsed,
+                self.text_of(start, stop),
+                line,
+                start as usize,
+                end as usize,
+            );
+        }
         let symbols = &parsed.facts.symbols;
         // Duplicate top-level function names.
         let mut name_counts: std::collections::HashMap<String, usize> =

@@ -563,6 +563,117 @@ fn python_receivers_flow_through_packages_context_managers_and_properties() -> i
 }
 
 #[test]
+fn python_field_guards_expire_on_writes_and_scope_exit() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("python-field-guard")?;
+    fs::write(
+        root.path().join("guard.py"),
+        r#"class Reader:
+    def read(self): pass
+class Decoy:
+    def read(self): pass
+class Client:
+    def consume(self):
+        self.stream.read()
+        if not isinstance(self.stream, Reader):
+            raise TypeError()
+        self.stream.read()
+    def unrelated(self):
+        self.stream.read()
+    def writes(self):
+        if not isinstance(self.stream, Reader):
+            return
+        self.stream = unknown()
+        self.stream.read()
+    def continues(self):
+        if not isinstance(self.stream, Reader):
+            pass
+        self.stream.read()
+    def branch(self, active):
+        if active:
+            if not isinstance(self.stream, Reader):
+                raise TypeError()
+        self.stream.read()
+    def shadow(self, isinstance):
+        if not isinstance(self.stream, Reader):
+            raise TypeError()
+        self.stream.read()
+"#,
+    )?;
+    let text = render(&graph_of(root.path())?);
+    let edges: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains(".read @"))
+        .collect();
+    assert_eq!(
+        edges,
+        ["guard.Client.consume -calls?-> guard.Reader.read @10"],
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn python_field_dispatch_requires_consistent_writes() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("python-field-dispatch")?;
+    fs::write(
+        root.path().join("stream.py"),
+        r#"class Base:
+    def read(self): pass
+class Detached(Base):
+    def read(self): pass
+class Other(Base):
+    def read(self): pass
+class Request:
+    def __init__(self, stream):
+        self.stream = stream
+    def restore(self):
+        self.stream = Detached()
+class Mixed:
+    def __init__(self):
+        self.stream = Detached()
+    def change(self):
+        self.stream = Other()
+    def restore(self):
+        self.stream = Detached()
+class Stable:
+    def __init__(self):
+        self.stream = Detached()
+    def restore(self):
+        self.stream = Detached()
+def maybe(req: Request):
+    assert isinstance(req.stream, Base)
+    req.stream.read()
+def mixed(req: Mixed):
+    req.stream.read()
+def stable(req: Stable):
+    req.stream.read()
+def direct():
+    detached = Detached()
+    detached.read()
+"#,
+    )?;
+    let text = render(&graph_of(root.path())?);
+    for caller in ["maybe", "mixed", "stable", "direct"] {
+        let prefix = format!("stream.{caller} ");
+        let edges: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.split_once(" @").map(|(edge, _)| edge))
+            .filter(|edge| edge.starts_with(&prefix) && edge.ends_with(".read"))
+            .collect();
+        if matches!(caller, "stable" | "direct") {
+            assert_eq!(
+                edges,
+                [format!("stream.{caller} -calls-> stream.Detached.read")],
+                "{text}"
+            );
+        } else {
+            assert!(edges.is_empty(), "{text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn python_value_reads_flow_through_call_results() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("python-value-flow")?;
     fs::write(
