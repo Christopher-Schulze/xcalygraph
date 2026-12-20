@@ -2415,6 +2415,267 @@ fn python_conditional_call_results_type_when_branches_agree() -> io::Result<()> 
 }
 
 #[test]
+fn typescript_overload_owners_survive_an_implicit_member_separator() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("ts-overloads")?;
+    root.write(
+        "model.ts",
+        "export type Input = string\nexport type Output = string\n",
+    )?;
+    root.write(
+        "use.ts",
+        r#"import type { Input, Output } from './model'
+export interface Builder {
+  <T>(a: T): Promise<T>
+  // a generic overload, with no explicit separator
+  <T extends Input>(a: T): Promise<T>
+}
+export type Result = { value: Output }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let sites: Vec<_> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == EdgeKind::Uses)
+        .filter_map(|edge| {
+            let name = graph.symbols.get(edge.target as usize)?.name.as_str();
+            matches!(name, "Input" | "Output").then(|| {
+                (
+                    edge.line,
+                    graph
+                        .symbols
+                        .get(edge.source as usize)
+                        .map(|s| s.name.as_str()),
+                    name,
+                )
+            })
+        })
+        .collect();
+    assert_eq!(sites.len(), 2, "{sites:?}");
+    assert!(sites.contains(&(5, Some("Builder"), "Input")), "{sites:?}");
+    assert!(sites.contains(&(7, Some("Result"), "Output")), "{sites:?}");
+    Ok(())
+}
+
+#[test]
+fn typescript_overload_getter_owner_keeps_its_generic_parameters() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("ts-generic-owner")?;
+    root.write(
+        "owner.ts",
+        r#"interface Operation { schedule(): void }
+class Context<
+  // The generic header has comments which are irrelevant to type lookup.
+  Env extends object = {},
+  // A second comment puts the closing bracket beyond the signature budget.
+  Path extends string = string
+> {
+    get op(): Operation { throw new Error() }
+}
+function use(c: Context) { c.op.schedule() }
+interface Other { schedule(): void }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    assert!(graph.edges.iter().any(|e| {
+        e.line == 10
+            && e.kind == EdgeKind::Calls
+            && graph
+                .symbols
+                .get(e.target as usize)
+                .is_some_and(|s| s.line == 1 && s.name == "schedule")
+    }));
+    Ok(())
+}
+
+#[test]
+fn typescript_overload_returned_functions_use_the_alias_declaration_scope() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("ts-context")?;
+    root.write(
+        "model.ts",
+        r#"export class Request { send() {} }
+export class Port { wait() {} }
+export class Context { get port(): Port { return new Port() } }
+export type Handler<
+    T = string
+> = (ctx: Context, req: Request) => void
+export type Choice = ((req: Request) => void) | ((ctx: Context) => void)
+"#,
+    )?;
+    root.write(
+        "use.ts",
+        r#"import type { Handler as Alias, Choice } from './model'
+class Request { send() {} }
+class Context { wait() {} }
+export const make = (): Alias => {
+    return async function work(c, r) {
+        c.port.wait()
+        r.send()
+    }
+}
+export function other(): Alias {
+    return (c,r) => r.send()
+}
+export function either(): Choice {
+    return (r) => r.send()
+}
+export const explicit = (): Alias => {
+    return (c, r: Request) => r.send()
+}
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut sites: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (edge.kind == EdgeKind::Calls && matches!(target.name.as_str(), "wait" | "send")).then(
+                || {
+                    (
+                        edge.line,
+                        graph.files[target.file as usize].path.as_str(),
+                        target.line,
+                        edge.confidence == Confidence::Exact,
+                    )
+                },
+            )
+        })
+        .collect();
+    sites.sort_unstable();
+    assert_eq!(
+        sites,
+        [
+            (6, "model.ts", 2, false),
+            (7, "model.ts", 1, false),
+            (11, "model.ts", 1, false),
+            (17, "use.ts", 2, true)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn typescript_overload_bodies_keep_declarations_and_option_callbacks_distinct() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("ts-callback-owner")?;
+    root.write(
+        "source.ts",
+        r#"export class API {
+    load(key: string): string
+    load(): string
+    load(key?: string) { return key ?? '' }
+}
+export function lookup(api: API) { return api.load('item') }
+function notify() {}
+const options = { providers: [plugin({
+    deliver: async () => { notify() }
+})] }
+const other = plugin({ deliver: () => 1, ...overrides })
+const named = plugin({ deliver: notify })
+function unrelated() { deliver(); options.deliver() }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut callbacks: Vec<_> = graph
+        .symbols
+        .iter()
+        .filter(|s| s.name == "deliver")
+        .map(|s| s.line)
+        .collect();
+    callbacks.sort_unstable();
+    assert_eq!(callbacks, [9, 11]);
+    assert!(graph.symbols.iter().filter(|s|s.name=="deliver").all(|s|s.kind==crate::domain::facts::SymKind::Option && s.signature.ends_with("=>")));
+    assert_eq!(graph.symbols.iter().filter(|s| s.name == "load").count(), 3);
+    let mut loads = Vec::new();
+    let mut owners = Vec::new();
+    for edge in &graph.edges {
+        let Some(target) = graph.symbols.get(edge.target as usize) else {
+            continue;
+        };
+        assert_ne!(target.name.as_str(), "deliver");
+        if edge.line == 6 && target.name == "load" {
+            loads.push((target.line, edge.confidence == Confidence::Exact));
+        }
+        if edge.line == 9 && target.name == "notify" {
+            owners.push(
+                graph
+                    .symbols
+                    .get(edge.source as usize)
+                    .map(|s| s.name.as_str()),
+            );
+        }
+    }
+    assert_eq!(loads, [(4, true)]);
+    assert_eq!(owners, [Some("deliver")]);
+    Ok(())
+}
+
+#[test]
+fn typescript_overload_alias_parameters_shadow_only_their_own_type_body() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("ts-parameter-scope")?;
+    root.write("model.ts", "export type Env = { remote: true }\n")?;
+    root.write(
+        "use.ts",
+        r#"import type { Env } from './model'
+type Params = string
+export type Context<Env = {}> = { env: Env, params: Params }
+declare type Handler<
+    Env = unknown,
+    Params extends string = string,
+> = (ctx: Context<Env>, p: Params) => void
+export type Default = Context<Env>
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut uses: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (edge.kind == EdgeKind::Uses && matches!(target.name.as_str(), "Env" | "Params"))
+                .then_some((edge.line, target.name.as_str(), target.line))
+        })
+        .collect();
+    uses.sort_unstable();
+    assert_eq!(uses, [(3, "Params", 2), (8, "Env", 1)]);
+    Ok(())
+}
+
+#[test]
+fn typescript_overload_sibling_blocks_do_not_capture_imported_aliases() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("ts-block-alias")?;
+    root.write("model.ts", "export type Env = { remote: true }\n")?;
+    root.write(
+        "use.ts",
+        r#"import type { Env } from './model'
+declare function scope(f: () => void): void
+declare function consume<T>(): void
+scope(() => {
+  type Env = { first: true }
+  consume<Env>()
+})
+scope(() => {
+  type Env = { second: true }
+  consume<Env>()
+})
+consume<Env>()
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let mut uses: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let target = graph.symbols.get(edge.target as usize)?;
+            (edge.kind == EdgeKind::Uses && target.name == "Env")
+                .then_some((edge.line, target.line))
+        })
+        .collect();
+    uses.sort_unstable();
+    assert_eq!(uses, [(6, 5), (10, 9), (12, 1)]);
+    Ok(())
+}
+
+#[test]
 fn typescript_literal_implementations_use_the_declaration_node() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("ts-literal-owner")?;
     fs::write(

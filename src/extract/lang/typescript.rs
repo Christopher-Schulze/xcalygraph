@@ -63,6 +63,61 @@ pub(in crate::extract) fn is_typescript_path(path: &str) -> bool {
     })
 }
 
+/// The grammar refuses automatic semicolons before '<', even between generic
+/// call signatures. Retry only failed parses, borrowing all source text from
+/// the original buffer. A space before '<' can carry the separator without
+/// shifting any line, column or byte. Reject edits outside interface members.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn recover_overloads(
+    parser: &mut tree_sitter::Parser,
+    source: &[u8],
+) -> Option<tree_sitter::Tree> {
+    let mut positions = Vec::new();
+    for newline in memchr::memchr_iter(b'\n', source) {
+        let start = newline + 1;
+        let width = source[start..]
+            .iter()
+            .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        if width != 0 && source.get(start + width) == Some(&b'<') {
+            positions.push(start + width - 1);
+        }
+    }
+    if positions.is_empty() {
+        return None;
+    }
+    let mut candidate = source.to_vec();
+    for &offset in &positions {
+        candidate[offset] = b';';
+    }
+    let tree = parser.parse(&candidate, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut consecutive = false;
+    for offset in positions {
+        let separator = root.descendant_for_byte_range(offset, offset + 1)?;
+        if separator.kind() != ";"
+            || separator.parent()?.kind() != "interface_body"
+            || separator.next_sibling()?.kind() != "call_signature"
+        {
+            return None;
+        }
+        let mut previous = separator.prev_named_sibling();
+        while let Some(comment) = previous.filter(|node| node.kind() == "comment") {
+            previous = comment.prev_named_sibling();
+        }
+        if let Some(member) = previous {
+            if member.kind() != "call_signature" {
+                return None;
+            }
+            consecutive = true;
+        }
+    }
+    consecutive.then_some(tree)
+}
+
 /// Record whether file-wide augmentation and parse completeness can be established.
 #[cfg(feature = "lang-typescript")]
 pub(in crate::extract) fn file_scope(
@@ -1752,7 +1807,10 @@ fn flags(definition: &Definition, _context: &FileContext) -> u8 {
     if definition.test_declaration {
         return crate::domain::facts::FLAG_TEST;
     }
-    if definition.node_kind == "function_signature" {
+    if definition.node_kind == "function_signature"
+        || definition.node_kind == "method_signature"
+            && matches!(definition.parent, Some((SymKind::Class, _)))
+    {
         FLAG_DECLARATION
     } else {
         0

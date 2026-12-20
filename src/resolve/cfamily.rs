@@ -199,7 +199,7 @@ impl Index<'_> {
     /// kind and owner, preferring the declaring header's paired implementation file.
     pub(super) fn definition_of(&self, declaration: u32) -> Option<u32> {
         let symbol = self.symbols.get(declaration as usize)?;
-        if symbol.flags & FLAG_DECLARATION == 0 {
+        if symbol.flags & FLAG_DECLARATION == 0 || !is_cfamily(self.file_type(symbol.file)) {
             return None;
         }
         let owner = Self::normalized_owner(&self.owner_name(declaration));

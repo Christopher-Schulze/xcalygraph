@@ -510,6 +510,15 @@ pub fn extract_with_post_parse(
         };
         match parser.parse(parse_source, None) {
             Some(tree) => {
+                #[cfg(feature = "lang-typescript")]
+                let tree = if tree.root_node().has_error()
+                    && super::lang::typescript::is_typescript_path(path)
+                {
+                    super::lang::typescript::recover_overloads(&mut parser, parse_source)
+                        .unwrap_or(tree)
+                } else {
+                    tree
+                };
                 let root = tree.root_node();
                 let mut parsed = collect(query, hooks, path, source, root, capture_identities);
                 if let Some(post_parse) = post_parse {
@@ -1039,6 +1048,8 @@ fn collect(
     let mut impls: Vec<(Node, String, Option<String>)> = Vec::new();
     let mut literal_impls: Vec<(Node, Node, String)> = Vec::new();
     let mut refs: FastMap<usize, RawRef> = FastMap::default();
+    #[cfg(feature = "lang-typescript")]
+    let mut alias_parameters: FastMap<&str, Vec<std::ops::Range<usize>>> = FastMap::default();
     let mut imports: FastMap<usize, RawImport> = FastMap::default();
     let mut bindings: FastMap<usize, RawBinding> = FastMap::default();
     let mut returns: Vec<(usize, String)> = Vec::new();
@@ -1204,6 +1215,22 @@ fn collect(
             let Some(name_text) = normalize_captured_name(path, name, text(name)) else {
                 continue;
             };
+            #[cfg(feature = "lang-typescript")]
+            if primary_node.kind() == "type_alias_declaration"
+                && super::lang::typescript::is_typescript_path(path)
+                && let Some(parameters) = primary_node.child_by_field_name("type_parameters")
+            {
+                // A type parameter shadows a same-named import even in a multiline header.
+                let mut cursor = parameters.walk();
+                for parameter in parameters.named_children(&mut cursor) {
+                    if let Some(name) = parameter.child_by_field_name("name") {
+                        alias_parameters
+                            .entry(text(name))
+                            .or_default()
+                            .push(primary_node.byte_range());
+                    }
+                }
+            }
             let entry = defs.entry(key).or_default();
             entry.node = Some(primary_node);
             entry.kind = def_kind(kind);
@@ -2022,6 +2049,23 @@ fn collect(
         }
     }
     drop(matches);
+    #[cfg(feature = "lang-typescript")]
+    if !alias_parameters.is_empty() {
+        // Alias declarations cannot nest in a type expression.
+        for ranges in alias_parameters.values_mut() {
+            ranges.sort_unstable_by_key(|r| r.start);
+        }
+        refs.retain(|_, raw| {
+            raw.kind != Some(RefKind::Type)
+                || raw.qualifier.is_some()
+                || alias_parameters
+                    .get(raw.name.as_str())
+                    .is_none_or(|ranges| {
+                        let i = ranges.partition_point(|r| r.end <= raw.position);
+                        ranges.get(i).is_none_or(|r| !r.contains(&raw.position))
+                    })
+        });
+    }
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     if !cb_pairs.is_empty() {
         typescript_callback_bindings(path, source, &cb_pairs, &mut bindings);
@@ -2727,7 +2771,7 @@ fn assemble(assembly: Assembly) -> Parsed {
         let prefix = (hooks.signature_prefix)(kind, node_text);
         let signature = facts::clip(
             &compact_parameters(
-                &format!("{prefix}{}", signature(node, source)),
+                &format!("{prefix}{}", signature(node, source, kind)),
                 &def.name,
                 160,
             ),
@@ -3645,6 +3689,7 @@ fn def_kind(kind: &str) -> Option<SymKind> {
     Some(match kind {
         "function" => SymKind::Fn,
         "method" => SymKind::Method,
+        "option" => SymKind::Option,
         "class" => SymKind::Class,
         "struct" => SymKind::Struct,
         "interface" => SymKind::Iface,
@@ -3925,7 +3970,50 @@ fn julia_arguments(arguments: Node, source: &[u8]) -> Vec<(u8, String)> {
     result
 }
 
+/// The display signature stops at the first newline. Preserve the generic
+/// constraints and parameter list of direct callable aliases across files.
+pub(super) fn callback_alias(declaration: &str) -> Option<String> {
+    let (left, _) = declaration.split_once("=>")?;
+    let (header, params) = left.rsplit_once('=')?;
+    let params = params.trim().strip_prefix('(')?.strip_suffix(')')?;
+    if params.contains([
+        '(', ')', '[', ']', '{', '}', '|', '&', '/', '\'', '"', '`', '.',
+    ]) || header.contains(['(', ')', '|', '&', '/', '\'', '"', '`'])
+        || params
+            .split_once(':')
+            .is_none_or(|(name, _)| name.trim() == "this")
+    {
+        return None;
+    }
+    let generics = header.split_once('<').map_or("", |(_, types)| types);
+    Some(format!(
+        "ts-params:{}=({})",
+        facts::normalize_space(generics),
+        facts::normalize_space(params)
+    ))
+}
+
 fn source_definition_identity(path: &str, node: Node, name: &str, source: &[u8]) -> Option<String> {
+    if node.kind() == "type_alias_declaration"
+        && let Some(block) = node
+            .parent()
+            .filter(|parent| parent.kind() == "statement_block")
+        && !block.parent().is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                "internal_module" | "module" | "ambient_declaration"
+            )
+        })
+    {
+        return Some(format!(
+            "ts-local:{}:{}",
+            block.start_byte(),
+            block.end_byte()
+        ));
+    }
+    if node.kind() == "type_alias_declaration" {
+        return callback_alias(node.utf8_text(source).ok()?);
+    }
     if node.kind() == "function_expression"
         && let Some(assignment) = node.parent().filter(|parent| {
             parent.kind() == "assignment_expression"
@@ -4215,21 +4303,33 @@ fn typescript_callback_bindings(
 ) {
     let text = |node: Node| node.utf8_text(source).unwrap_or_default();
     for &(callee, function) in pairs {
-        let chain = match callee.kind() {
-            "identifier" => Some(format!("{}{}", facts::CHAIN_QUALIFIER_PREFIX, text(callee))),
-            _ => tagged_chain(path, callee, source),
-        };
-        let Some(chain) = chain else { continue };
-        let Some(arguments) = function.parent().filter(|node| node.kind() == "arguments") else {
-            continue;
-        };
-        let mut walker = arguments.walk();
-        let arguments_children: Vec<Node> = arguments.named_children(&mut walker).collect();
-        let Some(argpos) = arguments_children
-            .iter()
-            .position(|node| node.id() == function.id())
-        else {
-            continue;
+        let (chain, argpos) = if callee.kind() == "type_identifier" {
+            (
+                format!("{}#return,{}", facts::CHAIN_QUALIFIER_PREFIX, text(callee)),
+                0,
+            )
+        } else {
+            let chain = match callee.kind() {
+                "identifier" => Some(format!("{}{}", facts::CHAIN_QUALIFIER_PREFIX, text(callee))),
+                _ => tagged_chain(path, callee, source),
+            };
+            let Some(chain) = chain else { continue };
+            let Some(arguments) = function.parent().filter(|node| node.kind() == "arguments")
+            else {
+                continue;
+            };
+            let mut walker = arguments.walk();
+            let arguments_children: Vec<Node> = arguments
+                .named_children(&mut walker)
+                .filter(|child| !child.is_extra())
+                .collect();
+            let Some(argpos) = arguments_children
+                .iter()
+                .position(|node| node.id() == function.id())
+            else {
+                continue;
+            };
+            (chain, argpos)
         };
         // (outer node for visibility, identifier node for name and position, simple untyped)
         let mut slots: Vec<(Node, Node, bool)> = Vec::new();
@@ -4866,7 +4966,28 @@ fn rust_scoped_value_is_covered_elsewhere(node: Node) -> bool {
     }
 }
 
-fn signature(node: Node, source: &[u8]) -> String {
+/// Standalone line comments in generic class headers can consume the whole
+/// signature budget and hide the parameter boundary. Leave literals alone.
+pub(super) fn class_header(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains('<')
+        || !raw.contains("//")
+        || raw.contains("/*")
+        || raw.contains(['\'', '"', '`'])
+    {
+        return raw.into();
+    }
+    let mut header = String::with_capacity(raw.len());
+    for line in raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+    {
+        header.push_str(line);
+        header.push('\n');
+    }
+    header.into()
+}
+
+fn signature(node: Node, source: &[u8], kind: SymKind) -> String {
     let start = node.start_byte();
     let mut walker = node.walk();
     // Julia `function f(x::Union{A, B}) where T`: braces are type parameters, the `signature`
@@ -4879,14 +5000,29 @@ fn signature(node: Node, source: &[u8]) -> String {
         let raw = String::from_utf8_lossy(&source[start..header.end_byte().min(source.len())]);
         return tidy_brackets(&facts::normalize_space(&raw));
     }
-    let body = body_start(node, source);
+    let body = if kind == SymKind::Option {
+        node.child_by_field_name("value")
+            .and_then(|value| value.child_by_field_name("body"))
+            .map(|body| body.start_byte())
+    } else {
+        body_start(node, source)
+    };
     let end = body.unwrap_or_else(|| node.end_byte()).max(start);
     let raw = String::from_utf8_lossy(&source[start..end.min(source.len())]);
     let raw = match body {
         Some(_) => raw.as_ref(),
         None => raw.split(['{', '\n']).next().unwrap_or_default(),
     };
-    let text = tidy_brackets(&facts::normalize_space(raw));
+    let header = if matches!(
+        node.kind(),
+        "class_declaration" | "abstract_class_declaration"
+    ) && node.child_by_field_name("type_parameters").is_some()
+    {
+        class_header(raw)
+    } else {
+        raw.into()
+    };
+    let text = tidy_brackets(&facts::normalize_space(&header));
     text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
         .trim_end_matches(" =")
         .to_owned()

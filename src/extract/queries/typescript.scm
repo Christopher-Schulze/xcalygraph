@@ -83,6 +83,10 @@
 (variable_declarator
   name: (identifier) @binding.name
   value: (as_expression (_) @_asserted . [(type_identifier) (predefined_type)] @binding.type)) @binding
+; The grammar nests the assertion in an unparenthesized await expression.
+(variable_declarator
+  name: (identifier) @binding.name
+  value: (await_expression (as_expression (_) @_asserted . [(type_identifier) (predefined_type)] @binding.type))) @binding
 (variable_declarator name: (identifier) @binding.name value: (await_expression (call_expression function: (_) @binding.call))) @binding
 ; A reassignment is another write of the variable: it keeps the receiver type from being proven.
 (assignment_expression left: (identifier) @binding.name right: (identifier)) @binding
@@ -163,3 +167,13 @@
 (call_expression
   function: [(identifier) (member_expression)] @cb.callee
   arguments: (arguments [(arrow_function) (function_expression) (generator_function)] @cb.fn))
+; A callback supplied in an options object owns a body, not a global binding.
+(call_expression arguments: (arguments (object
+  (pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.option)))
+; Only direct returns of a function whose annotated result names a callback alias.
+[
+  (arrow_function return_type: (type_annotation (type_identifier) @cb.callee)
+    body: (statement_block (return_statement [(arrow_function) (function_expression)] @cb.fn)))
+  (function_declaration return_type: (type_annotation (type_identifier) @cb.callee)
+    body: (statement_block (return_statement [(arrow_function) (function_expression)] @cb.fn)))
+]

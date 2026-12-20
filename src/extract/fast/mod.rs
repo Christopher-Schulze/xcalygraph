@@ -584,6 +584,30 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
         (
+            "alias.ts",
+            "type A<Env = {}, P extends string = string> = [Env, P, other.Env]; type B = Env;",
+        ),
+        (
+            "callback.ts",
+            "listen(/* metadata */ (value) => value.name);",
+        ),
+        (
+            "callback.js",
+            "listen('ready', /* contextual argument */ (event) => event.send());",
+        ),
+        (
+            "cast.ts",
+            "const f = () => source as Service; const v = source as Service;",
+        ),
+        (
+            "cast.ts",
+            "async function f() { const v = await send() as Service; }",
+        ),
+        (
+            "context.ts",
+            "type Handler = (arg: Box) => void; function make(): Handler { return (box) => box.send() }",
+        ),
+        (
             "x.ts",
             "import def, { a, b as c, type T } from \"mod\";\nimport * as ns from \"ns\";\nimport \"side\";\nimport type { U } from \"types\";\nconst v = def(a, c, ns);\n",
         ),

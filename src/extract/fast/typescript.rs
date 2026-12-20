@@ -405,6 +405,8 @@ struct Frame {
     start: usize,
     end: usize,
     parent: Option<usize>,
+    /// Simple callback alias in the function's return annotation.
+    return_alias: Option<usize>,
     /// Catch-clause body span (statement block start/end), for local bounds.
     body_start: usize,
     body_end: usize,
@@ -921,6 +923,7 @@ struct PairMethod {
     name: String,
     start: usize,
     end: usize,
+    body_start: Option<usize>,
     /// `name: function`, not method syntax.
     pair: bool,
     /// A later spread or computed key may override it.
@@ -1228,6 +1231,7 @@ impl<'a> Skim<'a> {
             start,
             end: start,
             parent,
+            return_alias: None,
             body_start: 0,
             body_end: 0,
             module_name: None,
@@ -1904,6 +1908,25 @@ impl<'a> Skim<'a> {
                 {
                     let shape = self.parse_sequence()?;
                     self.emit_value(&shape)?;
+                    if self.is_ts
+                        && matches!(shape, Shape::Arrow { .. } | Shape::Function { .. })
+                        && let Some(owner) = self.frames[self.current_frame()].parent
+                        && let Some(from) = self.frames[owner].return_alias
+                        && let Some(alias) = self.token_at(from)
+                    {
+                        let chain = format!(
+                            "{}#return,{}",
+                            facts::CHAIN_QUALIFIER_PREFIX,
+                            self.text(alias)
+                        );
+                        self.type_callback_params(
+                            &chain,
+                            &[ArgInfo {
+                                shape,
+                                string: None,
+                            }],
+                        );
+                    }
                     return self.end_statement(Ends::Expression);
                 }
                 self.end_bare_statement()
@@ -2495,7 +2518,9 @@ impl<'a> Skim<'a> {
     ) -> SkimResult<()> {
         // `const x = value as Name`: the cast at the end of the value declares x's type.
         let type_info = type_info.or_else(|| {
-            value.as_ref()?;
+            if matches!(value.as_ref()?, Shape::Arrow { .. }) {
+                return None;
+            }
             match &self.last_assertion {
                 Some((cast_end, info)) if *cast_end == end => Some(info.clone()),
                 _ => None,
@@ -2779,6 +2804,15 @@ impl<'a> Skim<'a> {
             .at_punct(b'{')
             .then(|| self.peek_code().map(|token| token.start as usize))
             .flatten();
+        if declaration
+            && !generator
+            && let Some((from, to)) = return_type
+            && self
+                .token_at(from)
+                .is_some_and(|token| token.kind == Tok::Word && token.end as usize == to)
+        {
+            self.frames[frame].return_alias = Some(from);
+        }
         if body_start.is_some() {
             self.parse_block(!declaration || !self.plain_export(start))?;
         } else if declaration && !generator && self.is_ts {
@@ -3487,7 +3521,8 @@ impl<'a> Skim<'a> {
         }
     }
 
-    fn parse_type_params(&mut self) -> SkimResult<()> {
+    fn parse_type_params(&mut self) -> SkimResult<smallvec::SmallVec<[&'a str; 4]>> {
+        let mut names = smallvec::SmallVec::new();
         if !self.is_ts {
             return Err(());
         }
@@ -3500,6 +3535,7 @@ impl<'a> Skim<'a> {
                 self.next_code()?;
             }
             let name = self.next_name()?;
+            names.push(self.text(&name));
             self.emit_type_ref(self.text(&name), None, name.start as usize)?;
             if self.eat_word("extends") {
                 self.parse_type()?;
@@ -3509,7 +3545,7 @@ impl<'a> Skim<'a> {
             }
             let more = self.eat_punct(b',');
             if self.eat_punct(b'>') {
-                return Ok(());
+                return Ok(names);
             }
             if !more {
                 return Err(());
@@ -4126,7 +4162,7 @@ impl<'a> Skim<'a> {
             cjs.shadow.push(byte);
         }
         self.push_owner();
-        self.push_frame(FrameKind::Arrow, start);
+        let frame = self.push_frame(FrameKind::Arrow, start);
         if let Some(name) = parameter {
             self.record_name_local(name);
             let byte = name.start as usize;
@@ -4160,8 +4196,13 @@ impl<'a> Skim<'a> {
             self.expect_punct(b'(')?;
             let params = self.parse_params()?;
             self.expect_punct(b')')?;
-            if self.eat_punct(b':') {
-                self.parse_return_type()?;
+            if self.eat_punct(b':')
+                && let Some((from, to)) = self.parse_return_type()?
+                && self
+                    .token_at(from)
+                    .is_some_and(|token| token.kind == Tok::Word && token.end as usize == to)
+            {
+                self.frames[frame].return_alias = Some(from);
             }
             let complex = params.iter().any(|param| param.complex);
             let slots = params
@@ -4747,6 +4788,25 @@ impl<'a> Skim<'a> {
         {
             cjs.require_callees.push(byte);
         }
+        if self.is_ts {
+            for argument in &arguments {
+                let Shape::Object { pair_methods } = &argument.shape else {
+                    continue;
+                };
+                for method in pair_methods.iter().filter(|method| method.pair) {
+                    self.defs.push(RawDef {
+                        body_start: method.body_start,
+                        ..self.raw_def(
+                            SymKind::Option,
+                            &method.name,
+                            (method.start, method.end),
+                            method.start,
+                            "pair",
+                        )
+                    });
+                }
+            }
+        }
         self.emit_named(RefKind::Call, &function, argc)?;
         self.emit_arg_value_refs(&arguments)?;
         self.register_call_roles(&function, &arguments);
@@ -5211,6 +5271,7 @@ impl<'a> Skim<'a> {
                     name,
                     start,
                     end: tail.end,
+                    body_start: tail.body_start,
                     pair: false,
                     overridable: false,
                 });
@@ -5222,8 +5283,9 @@ impl<'a> Skim<'a> {
         }
         let value = self.parse_assignment_expr()?;
         self.emit_value(&value)?;
-        if let Some(name) = name.filter(|_| callback(&value).is_some()) {
+        if let (Some(name), Some((_, _, _, body_start))) = (name, callback(&value)) {
             pair_methods.push(PairMethod {
+                body_start,
                 name,
                 start,
                 end: self.last_end,
@@ -5804,12 +5866,24 @@ impl<'a> Skim<'a> {
     fn parse_type_alias_stmt(&mut self, ambient: bool) -> SkimResult<()> {
         let start = self.next_code()?.start as usize;
         let name = self.next_name()?;
-        if self.at_punct(b'<') {
-            self.parse_type_params()?;
-        }
+        let first = self.refs.len();
+        let parameters = if self.at_punct(b'<') {
+            self.parse_type_params()?
+        } else {
+            smallvec::SmallVec::new()
+        };
         self.expect_punct(b'=')?;
         self.parse_type()?;
         self.end_statement(Ends::Type)?;
+        if !parameters.is_empty() {
+            self.refs
+                .extract_if(first.., |r| {
+                    r.kind == RefKind::Type
+                        && r.qualifier.is_none()
+                        && parameters.contains(&r.name.as_str())
+                })
+                .for_each(drop);
+        }
         let def = self.wrapped_def(
             SymKind::Alias,
             name,
@@ -6869,7 +6943,12 @@ impl<'a> Skim<'a> {
                     .unwrap_or_default()
                     .to_owned(),
             };
-            let signature_text = engine::tidy_brackets(&facts::normalize_space(&raw))
+            let header = if self.is_ts && kind == SymKind::Class {
+                engine::class_header(&raw)
+            } else {
+                std::borrow::Cow::Borrowed(raw.as_str())
+            };
+            let signature_text = engine::tidy_brackets(&facts::normalize_space(&header))
                 .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
                 .trim_end_matches(" =")
                 .to_owned();
@@ -6896,6 +6975,27 @@ impl<'a> Skim<'a> {
                 exported,
                 flags,
             });
+            if def.node_kind == "type_alias_declaration"
+                && let Some(block) = def.block_frame.map(|frame| &self.frames[frame])
+                && block.kind == FrameKind::StatementBlock
+                && block.module_name.is_none()
+                && let Ok(index) = u32::try_from(symbol_index)
+            {
+                source_identities.push(SourceIdentity {
+                    kind: SourceIdentityKind::Symbol,
+                    index,
+                    identity: format!("ts-local:{}:{}", block.start, block.end),
+                });
+            } else if def.node_kind == "type_alias_declaration"
+                && let Some(identity) = engine::callback_alias(self.slice(def.start, def.end))
+                && let Ok(index) = u32::try_from(symbol_index)
+            {
+                source_identities.push(SourceIdentity {
+                    kind: SourceIdentityKind::Symbol,
+                    index,
+                    identity,
+                });
+            }
             if def.module_exports_fn
                 && let Ok(index) = u32::try_from(symbol_index)
             {

@@ -47,7 +47,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 204;
+pub const RESOLVE_VERSION: u32 = 205;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1532,7 +1532,10 @@ impl<'a> Index<'a> {
                 want.is_none_or(|want| want(self.symbols[symbol as usize].kind))
                     && !self
                         .source_identity_of_symbol(symbol)
-                        .is_some_and(|identity| identity.starts_with("js-expression:"))
+                        .is_some_and(|identity| {
+                            identity.starts_with("js-expression:")
+                                || identity.starts_with("ts-local:")
+                        })
             })
             .collect();
         if found.len() > 1 {
@@ -2139,7 +2142,9 @@ impl<'a> Index<'a> {
             let members: Ids = self
                 .named_symbols(file, facts, &reference.name)
                 .filter(|(_, symbol)| {
-                    symbol.parent == Some(object as u32) && *symbol.name == *reference.name
+                    symbol.parent == Some(object as u32)
+                        && *symbol.name == *reference.name
+                        && symbol.kind() != SymKind::Option
                 })
                 .map(|(local, _)| base + local as u32)
                 .collect();
@@ -3836,7 +3841,13 @@ impl<'a> Index<'a> {
                 && self
                     .file_type(source - symbols)
                     .is_some_and(crate::extract::lang::records_local_bindings);
+            let local_type = reference_kind == RefKind::Type
+                && target < symbols
+                && self
+                    .source_identity_of_symbol(target)
+                    .is_some_and(|identity| identity.starts_with("ts-local:"));
             return !value_use
+                && !local_type
                 && !matches!(kind, EdgeKind::Calls | EdgeKind::Tests)
                 && target < symbols
                 && self.symbols[target as usize].file == source - symbols;
@@ -4419,6 +4430,7 @@ impl<'a> Index<'a> {
                 identity
                     .strip_prefix("html-local:")
                     .or_else(|| identity.strip_prefix("js-expression:"))
+                    .or_else(|| identity.strip_prefix("ts-local:"))
             }) {
                 let visible = bounds
                     .split_once(':')
@@ -5792,6 +5804,30 @@ impl<'a> Index<'a> {
         if steps.is_empty() {
             return None;
         }
+        if let ["#return", alias] = steps.as_slice() {
+            let (types, _) = self.resolve_type(file, Some(imports), scope, alias)?;
+            let &[id] = types.as_slice() else { return None };
+            let (generics, params) = self
+                .source_identity_of_symbol(id)?
+                .strip_prefix("ts-params:")?
+                .rsplit_once('=')?;
+            let ty = typescript_function_parameter(params, param)?;
+            let nominal = ty
+                .split_once('<')
+                .map_or(ty.as_str(), |(name, _)| name)
+                .trim();
+            if !is_identifier(nominal)
+                || generics
+                    .split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$')))
+                    .any(|word| word == nominal)
+            {
+                return None;
+            }
+            let owner = self.symbols[id as usize].file;
+            return self
+                .resolve_type(owner, None, None, nominal)
+                .map(|(types, _)| (types, Confidence::Inferred));
+        }
         let reference = receiver_call(&steps.join("."), scope, binding.line, binding.value_byte);
         let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &reference) else {
             return None;
@@ -7109,6 +7145,21 @@ fn prefer_definitions(index: &Index<'_>, candidates: &[u32]) -> Option<Ids> {
             #[cfg(feature = "lang-typescript")]
             if index.is_typescript_declaration_file(graph_symbol.file) {
                 return true;
+            }
+            if graph_symbol.kind == SymKind::Method
+                && index.file_type(graph_symbol.file) == Some(FileType::TypeScript)
+            {
+                let mut bodies = candidates.iter().filter(|&&other| {
+                    let body = &index.symbols[other as usize];
+                    body.flags & FLAG_DECLARATION == 0
+                        && body.kind == SymKind::Method
+                        && graph_symbol.parent != NONE
+                        && body.parent == graph_symbol.parent
+                        && body.name == graph_symbol.name
+                        && static_modifier(&body.signature, &body.name)
+                            == static_modifier(&graph_symbol.signature, &graph_symbol.name)
+                });
+                return bodies.next().is_none() || bodies.next().is_some();
             }
             false
         });
