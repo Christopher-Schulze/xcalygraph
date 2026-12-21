@@ -144,6 +144,52 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
     )
     assert [row[0] for row in csv.reader(macro_verdicts.open(), delimiter="\t")] == ["target", "target"], \
         macro_verdicts.read_text()
+    # A generated function declared on a macro invocation line owns references whose source file
+    # has no declaration; the compiler names the target, while a plain generated declaration
+    # without a macro on its line stays incorrect.
+    wrap = "rust-analyzer cargo oracle_caller_identities 0.0.0 macros/wrap!"
+    generated_fn = "rust-analyzer cargo oracle_caller_identities 0.0.0 lib/wrapped()."
+    plain_fn = "rust-analyzer cargo oracle_caller_identities 0.0.0 lib/plain()."
+    helper_fn = "rust-analyzer cargo oracle_caller_identities 0.0.0 lib/helper()."
+    owner_compiler = work / "macro-owner.scip.json"
+    owner_compiler.write_text(json.dumps({
+        "documents": [{
+            "language": "rust", "relative_path": "src/lib.rs",
+            "occurrences": [
+                {"range": [0, 0, 5], "symbol": wrap, "symbol_roles": 1,
+                 "enclosing_range": [0, 0, 1, 1]},
+                {"range": [5, 0, 4], "symbol": wrap},
+                {"range": [5, 5, 12], "symbol": generated_fn, "symbol_roles": 1,
+                 "enclosing_range": [5, 0, 9, 1]},
+                {"range": [7, 4, 10], "symbol": helper_fn,
+                 "enclosing_range": [5, 0, 9, 1]},
+                {"range": [10, 5, 12], "symbol": plain_fn, "symbol_roles": 1,
+                 "enclosing_range": [10, 0, 14, 1]},
+                {"range": [12, 4, 10], "symbol": helper_fn,
+                 "enclosing_range": [10, 0, 14, 1]},
+                {"range": [15, 0, 5], "symbol": helper_fn, "symbol_roles": 1,
+                 "enclosing_range": [15, 0, 20, 1]},
+            ],
+            "symbols": [
+                {"symbol": wrap, "kind": 17, "display_name": "wrap!"},
+                {"symbol": generated_fn, "kind": 17, "display_name": "wrapped"},
+                {"symbol": plain_fn, "kind": 17, "display_name": "plain"},
+                {"symbol": helper_fn, "kind": 17, "display_name": "helper"},
+            ],
+        }],
+    }))
+    owner_edges = work / "macro-owner.edges.tsv"
+    owner_edges.write_text(
+        "tests\t1\tsrc/lib.rs\t8\tsrc/lib.rs\t16\thelper\t1\tsrc/lib.rs\tfile\n"
+        "tests\t1\tsrc/lib.rs\t13\tsrc/lib.rs\t16\thelper\t1\tsrc/lib.rs\tfile\n"
+    )
+    owner_verdicts = work / "macro-owner.verdicts.tsv"
+    subprocess.run(
+        [sys.executable, "-I", "-", "macro", "rust", str(owner_compiler), str(owner_edges), str(owner_verdicts)],
+        input=program, text=True, capture_output=True, env=dict(os.environ, HOME=str(home)), check=True,
+    )
+    assert [row[0] for row in csv.reader(owner_verdicts.open(), delimiter="\t")] == ["target", "incorrect"], \
+        owner_verdicts.read_text()
     # Missing pairs must retain every compiler reference line after bulky SCIP input is pruned.
     for name, language, expected in [
         ("caller-identities", "rust", {"src/lib.rs:1": "3,4", "src/lib.rs:2": "3"}),

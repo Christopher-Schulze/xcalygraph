@@ -324,6 +324,16 @@ def generated_owner(path, line, expected):
               if values & expected]
     return bool(owners) and all(owner is not None and owner[1][0] + 1 == line for owner in owners)
 
+def macro_owner(path, line, expected):
+    owners = [owner for values, owner in reference_owners.get((path, line), ())
+              if values & expected]
+    if not owners or any(owner is None for owner in owners):
+        return False
+    macro_lines = {owner[1][0] + 1 for owner in owners}
+    return all(any(symbol.endswith("!") for values, _ in reference_owners.get((path, macro_line), ())
+                   for symbol in values)
+               for macro_line in macro_lines)
+
 indexed = {document["relative_path"] for document in index["documents"]}
 stats = collections.Counter()
 with open(verdicts_path, "w") as verdicts:
@@ -393,13 +403,14 @@ with open(verdicts_path, "w") as verdicts:
             # reference to the expansion owner instead of the source caller. The compiler names
             # the macro target on this line, while caller ownership stays unproven.
             verdict = "target"
-        elif (kind in ("calls", "uses") and caller_known
+        elif (kind in ("calls", "uses", "tests") and caller_known
               and (caller is None or kinds.get(caller[0]) == 29)
               and expected & references.get((source, int(line)), set())
-              and generated_owner(source, int(line), expected)):
-            # A module- or file-owned reference expands to an item declared on the same line
-            # (macro-generated tests or tees). The compiler names the target on this line; the
-            # generated owner has no source declaration to attribute the reference to.
+              and (generated_owner(source, int(line), expected)
+                   or macro_owner(source, int(line), expected))):
+            # A module- or file-owned reference expands to an item declared on the same or a
+            # macro-invocation line (generated tests or tees). The compiler names the target on
+            # this line; the generated owner has no source declaration to attribute the reference to.
             verdict = "target"
         elif wrong_owner:
             verdict = "incorrect"
