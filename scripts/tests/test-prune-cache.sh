@@ -236,5 +236,87 @@ with tempfile.TemporaryDirectory(prefix="prune-regression.", dir=base) as tempor
     assert not (runs / "sealed.fresh/corpus").exists()
     for name in ("sealed.incomplete", "sealed.invalid"):
         assert (runs / name / "corpus/source.txt").read_text() == "live data", name
-    print("PASS: age bounds, marked ownership, protected evidence, links, foreign data, size reporting and run compaction")
+    # Open TASK references protect completed runs whole while shared: repeated prune 0 keeps the
+    # nested result and the file over 1 MiB. Closing one owner keeps the evidence; closing the
+    # last releases it to normal pruning and compaction.
+    shared_project = work / "shared"
+    shared_script = shared_project / "scripts/utils/prune-cache.sh"
+    shared_script.parent.mkdir(parents=True)
+    shutil.copyfile(repo / "scripts/utils/prune-cache.sh", shared_script)
+    shared_runs = shared_project / ".cache/evaluation"
+    shared_tasks = shared_project / "docs/tasks"
+    shared_tasks.mkdir(parents=True)
+
+    def digest(root_path):
+        return sorted((str(path.relative_to(root_path)), path.read_bytes())
+                      for path in root_path.rglob("*") if path.is_file())
+
+    def run_shared(age):
+        return subprocess.run(["bash", str(shared_script), age], env=environment, text=True, capture_output=True)
+
+    shared = shared_runs / "sealed.shared"
+    (shared / "nested").mkdir(parents=True)
+    (shared / "nested/result.json").write_text('{"cases": 3}')
+    (shared / "graphify.sites.tsv").write_bytes(b"x" * (1536 * 1024))
+    (shared / "report.json").write_text('{"cases": 240}')
+    (shared / marker).write_bytes(b"silphscope-cache-v1\n")
+    for path in (shared, shared / "nested", shared / "nested/result.json", shared / "report.json",
+                 shared / "graphify.sites.tsv", shared / marker):
+        os.utime(path, (past, past))
+    before = digest(shared)
+    (shared_tasks / "900-one.md").write_text("needs .cache/evaluation/sealed.shared\n")
+    (shared_tasks / "901-two.md").write_text("also needs .cache/evaluation/sealed.shared\n")
+    for _ in range(2):
+        result = run_shared("0")
+        assert result.returncode == 0, result.stderr
+        assert digest(shared) == before
+        assert (shared / "nested/result.json").is_file()
+        assert (shared / "graphify.sites.tsv").read_bytes() == b"x" * (1536 * 1024)
+    (shared_tasks / "900-one.md").unlink()
+    result = run_shared("0")
+    assert result.returncode == 0 and digest(shared) == before, result.stderr
+    (shared_tasks / "901-two.md").unlink()
+    result = run_shared("0")
+    assert result.returncode == 0 and not shared.exists(), result.stderr
+    result = run_shared("0")
+    assert result.returncode == 0 and "removed 0 entries" in result.stdout
+
+    for name in ("sealed.newer1", "sealed.newer2"):
+        newer = shared_runs / name
+        newer.mkdir(parents=True)
+        (newer / "report.json").write_text("{}")
+        (newer / marker).write_bytes(b"silphscope-cache-v1\n")
+    compactable = shared_runs / "sealed.compact"
+    (compactable / "nested").mkdir(parents=True)
+    (compactable / "nested/result.json").write_text('{"cases": 3}')
+    big = compactable / "graphify.sites.tsv"
+    big.write_bytes(b"y" * (1536 * 1024))
+    (compactable / "report.json").write_text('{"cases": 240}')
+    (compactable / ".keep").write_text("shared evidence")
+    (compactable / marker).write_bytes(b"silphscope-cache-v1\n")
+    for path in (compactable, compactable / "nested", compactable / "nested/result.json", big,
+                 compactable / "report.json", compactable / ".keep", compactable / marker):
+        os.utime(path, (past, past))
+    (shared_tasks / "902-three.md").write_text("needs .cache/evaluation/sealed.compact\n")
+    (shared_tasks / "903-four.md").write_text("also needs .cache/evaluation/sealed.compact\n")
+    result = run_shared("24")
+    assert result.returncode == 0, result.stderr
+    assert (compactable / "nested/result.json").is_file() and big.is_file()
+    assert not (compactable / ".compacted").exists()
+    (shared_tasks / "902-three.md").unlink()
+    result = run_shared("24")
+    assert result.returncode == 0, result.stderr
+    assert (compactable / "nested/result.json").is_file() and big.is_file()
+    assert not (compactable / ".compacted").exists()
+    (shared_tasks / "903-four.md").unlink()
+    result = run_shared("24")
+    assert result.returncode == 0, result.stderr
+    assert (compactable / "report.json").read_text() == '{"cases": 240}'
+    assert (compactable / ".compacted").exists()
+    assert not big.exists() and not (compactable / "nested").exists()
+    result = run_shared("24")
+    assert result.returncode == 0 and "compacted 0 runs" in result.stdout
+    result = run_shared("0")
+    assert result.returncode == 0 and (compactable / "report.json").is_file(), result.stderr
+    print("PASS: age bounds, marked ownership, protected evidence, links, foreign data, size reporting, run compaction and open-task retention")
 PYTHON

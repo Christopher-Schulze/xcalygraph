@@ -37,6 +37,14 @@ compacted=0
 age_filter=()
 (( age_hours > 0 )) && age_filter=(-mmin "+$((age_hours * 60 - 1))")
 
+# A completed run named in an open TASK file is required evidence: keep it whole until the
+# last dependent TASK closes (its file leaves docs/tasks/) or an owner verifies a replacement.
+needs_open_task() {
+  local name="$1"
+  [[ -d "${REPO_ROOT}/docs/tasks" ]] || return 1
+  grep -qsF -- "${name}" "${REPO_ROOT}"/docs/tasks/*.md
+}
+
 # Remove only a completed run with the expected marker and no protected descendant.
 prune_children() {
   local dir="$1"
@@ -58,6 +66,7 @@ prune_children() {
     (( matched )) || continue
     [[ -f "${entry}/${MARKER}" && ! -L "${entry}/${MARKER}" ]] || continue
     cmp -s "${entry}/${MARKER}" <(printf 'silphscope-cache-v1\n') || continue
+    needs_open_task "${name}" && continue
     if ! protected="$(find "${entry}" -name .keep -print -quit 2>/dev/null)"; then
       echo "prune-cache.sh: cannot inspect ${entry}; preserving it" >&2
       continue
@@ -87,7 +96,7 @@ prune_work_directories() {
       fresh="$(find "${entry}" -mmin "-$((age_hours * 60))" -print -quit)" || continue
       [[ -z "${fresh}" ]] || continue
     fi
-    if [[ -d "${REPO_ROOT}/docs/tasks" ]] && grep -qsF -- "$(basename "${entry}")" "${REPO_ROOT}"/docs/tasks/*.md; then
+    if needs_open_task "$(basename "${entry}")"; then
       continue
     fi
     rm -rf -- "${entry}"
@@ -117,6 +126,7 @@ for name in sorted(names, key=lambda name: os.stat(os.path.join(base, name)).st_
     [[ -d "${entry}" && ! -L "${entry}" && ! -e "${entry}/.keep-full" && ! -e "${entry}/.compacted" ]] || continue
     [[ -f "${entry}/${MARKER}" && ! -L "${entry}/${MARKER}" ]] || continue
     cmp -s "${entry}/${MARKER}" <(printf 'silphscope-cache-v1\n') || continue
+    needs_open_task "$(basename "${entry}")" && continue
     if (( age_hours > 0 )); then
       aged="$(find "${entry}" -maxdepth 0 ${age_filter[@]+"${age_filter[@]}"} -print)" || return 1
       [[ -n "${aged}" ]] || continue

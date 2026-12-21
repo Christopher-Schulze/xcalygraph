@@ -250,6 +250,14 @@ with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache
                                                 "--reuse-graphify", str(focused_evidence)],
                                env=environment, capture_output=True, text=True)
     assert corrupted.returncode != 0 and "checksum mismatch" in corrupted.stderr
+    baseline_output = final_evidence / "silphscope/correct/graphify-legacy.stdout"
+    baseline_bytes = baseline_output.read_bytes()
+    baseline_output.unlink()
+    missing = subprocess.run(arguments[:3] + ["development", arguments[4], "--budget", "600",
+                                              "--reuse-graphify", str(final_evidence)],
+                             env=environment, capture_output=True, text=True)
+    assert missing.returncode != 0 and "No such file" in missing.stderr, missing.stderr
+    baseline_output.write_bytes(baseline_bytes)
     linked = work / "linked-repo"
     linked_runner = linked / "scripts/benchmarks/evaluate-sealed.sh"
     linked_runner.parent.mkdir(parents=True)
