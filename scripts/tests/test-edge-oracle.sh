@@ -104,6 +104,46 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
     assert actual == expected, f"caller oracle verdicts: {actual}; expected {expected}"
     recall = next(row for row in csv.reader(caller_result.stdout.splitlines(), delimiter="\t") if row[2] == "recall-calls")
     assert recall[4:] == ["5", "3", "0", "2", "100.0"], recall
+    # A macro invocation resolved to its definition under a generated expansion owner names the
+    # target on the line without proving the caller.
+    macro_compiler = work / "macro.scip.json"
+    macro_symbol = "rust-analyzer cargo oracle_caller_identities 0.0.0 lib/syntax!"
+    generated = "rust-analyzer cargo oracle_caller_identities 0.0.0 lib/literal1()."
+    helper = "rust-analyzer cargo oracle_caller_identities 0.0.0 lib/class()."
+    macro_compiler.write_text(json.dumps({
+        "documents": [{
+            "language": "rust", "relative_path": "src/lib.rs",
+            "occurrences": [
+                {"range": [1, 4, 10], "symbol": macro_symbol, "symbol_roles": 1,
+                 "enclosing_range": [1, 0, 3, 1]},
+                {"range": [2, 4, 10], "symbol": macro_symbol,
+                 "enclosing_range": [1, 0, 3, 1]},
+                {"range": [2, 12, 20], "symbol": generated, "symbol_roles": 1,
+                 "enclosing_range": [2, 4, 30]},
+                {"range": [2, 21, 26], "symbol": helper,
+                 "enclosing_range": [2, 4, 30]},
+                {"range": [3, 0, 5], "symbol": helper, "symbol_roles": 1,
+                 "enclosing_range": [3, 0, 10]},
+            ],
+            "symbols": [
+                {"symbol": macro_symbol, "kind": 17, "display_name": "syntax!"},
+                {"symbol": generated, "kind": 17, "display_name": "literal1"},
+                {"symbol": helper, "kind": 17, "display_name": "class"},
+            ],
+        }],
+    }))
+    macro_edges = work / "macro.edges.tsv"
+    macro_edges.write_text(
+        "calls\t1\tsrc/lib.rs\t3\tsrc/lib.rs\t2\tsyntax\t1\tsrc/lib.rs\tfile\n"
+        "calls\t1\tsrc/lib.rs\t3\tsrc/lib.rs\t4\tclass\t1\tsrc/lib.rs\tfile\n"
+    )
+    macro_verdicts = work / "macro.verdicts.tsv"
+    macro_result = subprocess.run(
+        [sys.executable, "-I", "-", "macro", "rust", str(macro_compiler), str(macro_edges), str(macro_verdicts)],
+        input=program, text=True, capture_output=True, env=dict(os.environ, HOME=str(home)), check=True,
+    )
+    assert [row[0] for row in csv.reader(macro_verdicts.open(), delimiter="\t")] == ["target", "target"], \
+        macro_verdicts.read_text()
     # Missing pairs must retain every compiler reference line after bulky SCIP input is pruned.
     for name, language, expected in [
         ("caller-identities", "rust", {"src/lib.rs:1": "3,4", "src/lib.rs:2": "3"}),

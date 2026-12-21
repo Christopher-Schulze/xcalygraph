@@ -258,6 +258,7 @@ source_scopes = collections.defaultdict(set)
 owned_references = collections.defaultdict(set)
 unknown_ownership = collections.defaultdict(set)
 missing_scopes = set()
+reference_owners = collections.defaultdict(list)
 for document in index["documents"]:
     path = document["relative_path"]
     scopes = []
@@ -304,6 +305,7 @@ for document in index["documents"]:
                 unknown_ownership[location].update(values)
             else:
                 owned_references[(*location, None)].update(values)
+                reference_owners[location].append((values, None))
             continue
         start = max(scope[0] for scope in active)
         end = min(scope[1] for scope in active)
@@ -315,6 +317,12 @@ for document in index["documents"]:
         if enclosing[0].endswith(("/", "__init__:")):
             enclosing = None
         owned_references[(*location, enclosing)].update(values)
+        reference_owners[location].append((values, enclosing))
+
+def generated_owner(path, line, expected):
+    owners = [owner for values, owner in reference_owners.get((path, line), ())
+              if values & expected]
+    return bool(owners) and all(owner is not None and owner[1][0] + 1 == line for owner in owners)
 
 indexed = {document["relative_path"] for document in index["documents"]}
 stats = collections.Counter()
@@ -379,6 +387,20 @@ with open(verdicts_path, "w") as verdicts:
         elif confidence == "inferred" and name in names:
             # A matching method name alone does not prove a relationship to this candidate.
             verdict = "unknown"
+        elif (kind == "calls" and any(symbol.endswith("!") for symbol in expected)
+              and expected & references.get((source, int(line)), set())):
+            # A macro invocation generates items or statements; rust-analyzer attributes the
+            # reference to the expansion owner instead of the source caller. The compiler names
+            # the macro target on this line, while caller ownership stays unproven.
+            verdict = "target"
+        elif (kind in ("calls", "uses") and caller_known
+              and (caller is None or kinds.get(caller[0]) == 29)
+              and expected & references.get((source, int(line)), set())
+              and generated_owner(source, int(line), expected)):
+            # A module- or file-owned reference expands to an item declared on the same line
+            # (macro-generated tests or tees). The compiler names the target on this line; the
+            # generated owner has no source declaration to attribute the reference to.
+            verdict = "target"
         elif wrong_owner:
             verdict = "incorrect"
         elif not oracle:
