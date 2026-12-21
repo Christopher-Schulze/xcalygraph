@@ -11,3 +11,10 @@ closure_trait_bounds::shadowed -calls-> closure_trait_bounds::Other::value @26
 closure_trait_bounds::shadowed -uses-> closure_trait_bounds::Other @25
 closure_trait_bounds::where_bounded -calls-> closure_trait_bounds::Readable::value @39
 closure_trait_bounds::where_bounded -calls?-> closure_trait_bounds::Concrete::value @39
+file:src/lib.rs -uses-> closure_trait_bounds::Concrete @57
+file:src/lib.rs -uses-> closure_trait_bounds::Other @13
+file:src/lib.rs -uses-> closure_trait_bounds::Readable @57
+file:src/lib.rs -uses-> closure_trait_bounds::T @47
+file:src/lib.rs -uses-> closure_trait_bounds::Unrelated @13
+file:src/lib.rs -uses-> closure_trait_bounds::WhereWrapper @74
+file:src/lib.rs -uses-> closure_trait_bounds::Wrapper @65

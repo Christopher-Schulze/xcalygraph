@@ -505,3 +505,53 @@ fn shadowed_vec_does_not_prove_its_generic_argument_is_the_loop_element()
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn rust_type_uses_cover_qualified_paths_impls_and_imports() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-type-uses",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod m;\nuse crate::m::Thing;\npub struct Local;\nimpl Local {\n    pub fn new() -> Local { Local }\n}\npub fn entry() {\n    let _ = crate::m::Thing::make();\n    let _ = Local::new();\n}\n#[cfg(test)]\nmod tests {\n    use super::Local;\n    #[test]\n    fn t() { let _ = Local; }\n}\n",
+            ),
+            (
+                "src/m.rs",
+                "pub struct Thing;\nimpl Thing {\n    pub fn make() -> Thing { Thing }\n}\n",
+            ),
+        ],
+    )?;
+    let show = |name: &str| -> Result<String, Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .args(["show", name, "--all", "-C"])
+            .arg(&root)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let thing = show("Thing")?;
+    assert!(
+        thing.contains("src/lib.rs:2 uses m::Thing src/m.rs:1"),
+        "{thing}"
+    );
+    assert!(thing.contains("p::entry src/lib.rs:8"), "{thing}");
+    let local = show("Local")?;
+    assert!(
+        local.lines().any(|line| line.starts_with("@ src/lib.rs :4")
+            && line.contains("uses p::Local src/lib.rs:3")),
+        "{local}"
+    );
+    assert!(
+        local
+            .lines()
+            .any(|line| line.starts_with("@ src/lib.rs :13")
+                && line.contains("uses p::Local src/lib.rs:3")),
+        "{local}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

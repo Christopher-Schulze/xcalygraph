@@ -1389,7 +1389,14 @@ fn collect(
             if path.ends_with(".rs")
                 && kind == Some(RefKind::Type)
                 && primary_node.kind() == "scoped_identifier"
-                && rust_inside_use_tree(primary_node)
+                && (rust_inside_use_tree(primary_node)
+                    || (get("qualifier").is_some()
+                        && primary_node.parent().is_some_and(|parent| {
+                            parent.kind() == "scoped_identifier"
+                                && parent
+                                    .child_by_field_name("path")
+                                    .is_some_and(|path| path.id() == primary_node.id())
+                        })))
             {
                 continue;
             }
@@ -1523,6 +1530,11 @@ fn collect(
                     .flatten();
                 let qualifier_text = || {
                     let source_text = text(qualifier);
+                    let source_text = if path.ends_with(".rs") && kind == Some(RefKind::Type) {
+                        source_text.strip_prefix("::").unwrap_or(source_text)
+                    } else {
+                        source_text
+                    };
                     let source_text = if path.ends_with(".py") && qualifier.kind() == "list_splat" {
                         source_text.trim_start_matches('*').trim_start()
                     } else {

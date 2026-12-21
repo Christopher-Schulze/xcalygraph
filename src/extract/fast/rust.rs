@@ -2934,6 +2934,23 @@ impl<'a> Parser<'a> {
             {
                 self.emit_type(segs[0].tok, None);
             }
+            if segs.len() >= 3 {
+                let penultimate = segs[segs.len() - 2];
+                let text = self.tok_text(penultimate.tok);
+                let existing_value = self.refs.iter().any(|obs| {
+                    obs.key == (penultimate.tok as u32, 0) && obs.kind == RefKind::Value
+                });
+                if !existing_value
+                    && text.starts_with(|ch: char| ch.is_ascii_uppercase())
+                    && !is_primitive(text)
+                    && !root_ref_suppressed(text)
+                    && !is_hard_keyword(text)
+                    && !matches!(text, "Self" | "default" | "union")
+                {
+                    let type_qualifier = self.path_qualifier(&segs[..segs.len() - 1], false)?;
+                    self.emit_type(penultimate.tok, type_qualifier);
+                }
+            }
             self.path_qualifier(segs, true)?
         } else {
             None
@@ -3810,12 +3827,30 @@ impl<'a> Parser<'a> {
         // A scoped path in expression position uses the type or module of its head and
         // references the leaf as a value with the remaining segments as qualifier; a call
         // parenthesis turns the leaf into a call instead, and struct literals report through
-        // the type channel above.
+        // the type channel above. A rooted or associated path (`crate::m::Type::method`,
+        // `super::m::Enum::Variant`) carries its type on the segment before the leaf.
         if segs.len() >= 2 {
             if !root_ref_suppressed(self.tok_text(segs[0].tok))
                 && self.rooted_start(segs[0].tok).is_none()
             {
                 self.emit_type(segs[0].tok, None);
+            }
+            if segs.len() >= 3 {
+                let penultimate = segs[segs.len() - 2];
+                let text = self.tok_text(penultimate.tok);
+                let existing_value = self.refs.iter().any(|obs| {
+                    obs.key == (penultimate.tok as u32, 0) && obs.kind == RefKind::Value
+                });
+                if !existing_value
+                    && text.starts_with(|ch: char| ch.is_ascii_uppercase())
+                    && !is_primitive(text)
+                    && !root_ref_suppressed(text)
+                    && !is_hard_keyword(text)
+                    && !matches!(text, "Self" | "default" | "union")
+                {
+                    let qualifier = self.path_qualifier(&segs[..segs.len() - 1], false)?;
+                    self.emit_type(penultimate.tok, qualifier);
+                }
             }
             if !self.peek_is_punct(b'(') {
                 self.emit_value_scoped(&segs)?;

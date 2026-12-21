@@ -219,5 +219,11 @@
 ; call functions, macro paths and use trees for the value capture
 ; (`src/extract/engine.rs`, the rust scoped-identifier filter).
 (scoped_identifier path: (identifier) @name) @reference.type
+((scoped_identifier
+  path: (scoped_identifier
+    path: (_) @qualifier
+    name: (identifier) @name)) @reference.type
+ (#match? @name "^[A-Z]")
+ (#not-match? @name "^(Self|default|union)$"))
 (tuple_struct_pattern type: (scoped_identifier path: (identifier) @name)) @reference.type
 (scoped_identifier path: (_) @qualifier name: (identifier) @name) @reference.value

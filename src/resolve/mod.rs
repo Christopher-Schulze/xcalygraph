@@ -2625,9 +2625,41 @@ impl<'a> Index<'a> {
         let file_is_test = self.input.files[file as usize].role == Role::Test;
         let mut mention_owner: Option<(u32, u32)> = None;
         // Taken, not borrowed: dropped when this file is done.
-        let references = std::mem::take(&mut *lock(&self.input.refs[file as usize]));
+        let mut references = std::mem::take(&mut *lock(&self.input.refs[file as usize]));
         let linked_chains = (file_type == Some(FileType::Rust))
             .then(|| self.linked_rust_chains(file, imports, &references));
+        if file_type == Some(FileType::Rust) {
+            let import_scope = |line: u32| {
+                facts
+                    .symbols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, symbol)| symbol.line <= line && line <= symbol.end_line)
+                    .min_by_key(|(_, symbol)| symbol.end_line - symbol.line)
+                    .and_then(|(index, symbol)| {
+                        (symbol.kind() != SymKind::Mod).then_some(index as u32)
+                    })
+            };
+            for import in &facts.imports {
+                for name in &import.names {
+                    let text = name.as_str();
+                    if text == "*" || !text.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+                        continue;
+                    }
+                    let qualifier =
+                        (!import.spec.is_empty()).then(|| Name::new(import.spec.as_str()));
+                    references.push(Ref {
+                        kind: RefKind::Type,
+                        name: *name,
+                        qualifier,
+                        scope: import_scope(import.line),
+                        line: import.line,
+                        byte: facts::NO_BYTE,
+                        arity: facts::NO_ARITY,
+                    });
+                }
+            }
+        }
         for (reference_index, reference) in references.iter().enumerate() {
             let local_reference = u32::try_from(reference_index).ok();
             let source = reference.scope.map_or(file_node, |scope| base + scope);
@@ -3874,8 +3906,11 @@ impl<'a> Index<'a> {
                 && self
                     .source_identity_of_symbol(target)
                     .is_some_and(|identity| identity.starts_with("ts-local:"));
+            let rust_type = reference_kind == RefKind::Type
+                && self.file_type(source - symbols) == Some(FileType::Rust);
             return !value_use
                 && !local_type
+                && !rust_type
                 && !matches!(kind, EdgeKind::Calls | EdgeKind::Tests)
                 && target < symbols
                 && self.symbols[target as usize].file == source - symbols;
@@ -3884,6 +3919,11 @@ impl<'a> Index<'a> {
             return false;
         }
         let method = &self.symbols[source as usize];
+        if reference_kind == RefKind::Type && self.file_type(method.file) == Some(FileType::Rust) {
+            // Rust compiler references count every type annotation and impl owner in the
+            // type namespace; these remain distinct from the method's own owner declaration.
+            return false;
+        }
         let owner = &self.symbols[target as usize];
         let facts = self.facts(method.file);
         let local = source - self.base[method.file as usize];
