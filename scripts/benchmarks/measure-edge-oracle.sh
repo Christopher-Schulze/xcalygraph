@@ -269,7 +269,7 @@ for document in index["documents"]:
         # descriptor contains only an ID. Missing accessor ranges must not bless their parent.
         callable_kind = document_kinds.get(symbol) in {9, 17, 18, 26, 45, 80}
         if not occurrence.get("symbol_roles", 0) & DEFINITION or not (
-                callable_kind or symbol.endswith((").", "#", "/", "__init__:"))):
+                callable_kind or (language != "rust" and symbol.endswith((").", "#", "/", "__init__:")))):
             continue
         body = points(occurrence.get("enclosing_range"), occurrence.get("TypedEnclosingRange"))
         declaration = points(occurrence.get("range"), occurrence.get("TypedRange"))
@@ -301,9 +301,11 @@ for document in index["documents"]:
         values = {symbol, owner(symbol)}
         location = (path, start_line(occurrence) + 1)
         if not active:
-            if path in missing_scopes:
+            if path in missing_scopes or language == "rust":
+                # Rust module declarations have no compiler body scope; a module-owned edge
+                # cannot be attributed to a function and target agreement is the strongest claim.
                 unknown_ownership[location].update(values)
-            else:
+            if path not in missing_scopes:
                 owned_references[(*location, None)].update(values)
                 reference_owners[location].append((values, None))
             continue
@@ -323,6 +325,19 @@ def generated_owner(path, line, expected):
     owners = [owner for values, owner in reference_owners.get((path, line), ())
               if values & expected]
     return bool(owners) and all(owner is not None and owner[1][0] + 1 == line for owner in owners)
+
+def trait_method_dispatch(expected, oracle):
+    for symbol in expected:
+        match = re.match(r"^(.*?)([^/#]+)#([^#/]+)\(\)\.$", symbol)
+        if not match:
+            continue
+        trait_symbol = match.group(1) + match.group(2) + "#"
+        if kinds.get(trait_symbol) != 53 or trait_symbol not in oracle:
+            continue
+        method = match.group(3)
+        if any(f"][{match.group(2)}]{method}()." in implementation for implementation in oracle):
+            return True
+    return False
 
 def macro_owner(path, line, expected):
     owners = [owner for values, owner in reference_owners.get((path, line), ())
@@ -386,7 +401,7 @@ with open(verdicts_path, "w") as verdicts:
         # functions, CommonJS export objects), the compiler cannot judge the edge.
         if not expected or not caller_known:
             verdict = "unknown"
-        elif oracle & expected or oracle & dispatch:
+        elif oracle & expected or oracle & dispatch or trait_method_dispatch(expected, oracle):
             verdict = "correct"
         elif kind not in ("inherits", "implements") and (source, int(line)) in opaque_references:
             verdict = "unknown"

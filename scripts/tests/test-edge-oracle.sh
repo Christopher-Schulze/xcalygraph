@@ -190,6 +190,54 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
     )
     assert [row[0] for row in csv.reader(owner_verdicts.open(), delimiter="\t")] == ["target", "incorrect"], \
         owner_verdicts.read_text()
+    # A Rust trait-qualified method reference is named by the compiler through one of its
+    # implementations; the trait's own method declaration remains the same target, while a
+    # different method name on the same line stays incorrect.
+    trait = "rust-analyzer cargo oracle_trait 0.0.0 lib/T#"
+    trait_method = "rust-analyzer cargo oracle_trait 0.0.0 lib/T#method()."
+    other_method = "rust-analyzer cargo oracle_trait 0.0.0 lib/T#other()."
+    other_impl = "rust-analyzer cargo oracle_trait 0.0.0 lib/T#other()."
+    receiver_type = "rust-analyzer cargo oracle_trait 0.0.0 lib/S#"
+    impl_method = "rust-analyzer cargo oracle_trait 0.0.0 impl#[S][T]method()."
+    trait_compiler = work / "trait.scip.json"
+    trait_compiler.write_text(json.dumps({
+        "documents": [{
+            "language": "rust", "relative_path": "src/lib.rs",
+            "occurrences": [
+                {"range": [0, 0, 1], "symbol": trait, "symbol_roles": 1,
+                 "enclosing_range": [0, 0, 3, 1]},
+                {"range": [1, 4, 10], "symbol": trait_method, "symbol_roles": 1,
+                 "enclosing_range": [0, 0, 3, 1]},
+                {"range": [2, 4, 9], "symbol": other_method, "symbol_roles": 1,
+                 "enclosing_range": [0, 0, 3, 1]},
+                {"range": [4, 0, 1], "symbol": receiver_type, "symbol_roles": 1,
+                 "enclosing_range": [4, 0, 6, 1]},
+                {"range": [5, 4, 10], "symbol": impl_method, "symbol_roles": 1,
+                 "enclosing_range": [5, 0, 7, 0]},
+                {"range": [7, 0, 1], "symbol": trait},
+                {"range": [7, 2, 8], "symbol": impl_method},
+            ],
+            "symbols": [
+                {"symbol": trait, "kind": 53, "display_name": "T"},
+                {"symbol": trait_method, "kind": 26, "display_name": "method"},
+                {"symbol": other_method, "kind": 26, "display_name": "other"},
+                {"symbol": receiver_type, "kind": 49, "display_name": "S"},
+                {"symbol": impl_method, "kind": 26, "display_name": "method"},
+            ],
+        }],
+    }))
+    trait_edges = work / "trait.edges.tsv"
+    trait_edges.write_text(
+        "uses\t1\tsrc/lib.rs\t8\tsrc/lib.rs\t2\tmethod\t1\tsrc/lib.rs\tfile\n"
+        "uses\t1\tsrc/lib.rs\t8\tsrc/lib.rs\t3\tother\t1\tsrc/lib.rs\tfile\n"
+    )
+    trait_verdicts = work / "trait.verdicts.tsv"
+    subprocess.run(
+        [sys.executable, "-I", "-", "trait", "rust", str(trait_compiler), str(trait_edges), str(trait_verdicts)],
+        input=program, text=True, capture_output=True, env=dict(os.environ, HOME=str(home)), check=True,
+    )
+    assert [row[0] for row in csv.reader(trait_verdicts.open(), delimiter="\t")] == ["correct", "incorrect"], \
+        trait_verdicts.read_text()
     # Missing pairs must retain every compiler reference line after bulky SCIP input is pruned.
     for name, language, expected in [
         ("caller-identities", "rust", {"src/lib.rs:1": "3,4", "src/lib.rs:2": "3"}),

@@ -3,6 +3,23 @@
 use super::Ids;
 use super::*;
 
+thread_local! {
+    static RUST_ALIAS_STACK: std::cell::RefCell<std::collections::HashSet<(u32, usize, usize)>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+struct RustAliasVisit {
+    key: (u32, usize, usize),
+}
+
+impl Drop for RustAliasVisit {
+    fn drop(&mut self) {
+        RUST_ALIAS_STACK.with(|stack| {
+            stack.borrow_mut().remove(&self.key);
+        });
+    }
+}
+
 /// The variable or path behind `(*x)` and `(&x)`; any other receiver stays as written.
 pub(super) fn borrowed_place(receiver: &str) -> &str {
     receiver
@@ -305,6 +322,12 @@ impl<'a> Index<'a> {
         let Some(_guard) = DepthGuard::enter() else {
             return Ids::new();
         };
+        let key = (symbol, name.as_ptr() as usize, name.len());
+        let inserted = RUST_ALIAS_STACK.with(|stack| stack.borrow_mut().insert(key));
+        if !inserted {
+            return Ids::new();
+        }
+        let _visit = RustAliasVisit { key };
         let Some((_, aliased)) = record.signature.split_once('=') else {
             return Ids::new();
         };

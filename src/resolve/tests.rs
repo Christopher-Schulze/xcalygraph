@@ -4059,7 +4059,7 @@ fn rust_calls_respect_mutually_exclusive_unix_cfg_gates() -> std::io::Result<()>
     )?;
     let graph = graph_of(root.path())?;
     let targets = |caller: &str, line: u32| {
-        let mut lines: Vec<u32> = graph
+        let mut lines: Vec<(u32, Confidence)> = graph
             .edges
             .iter()
             .filter(|edge| edge.kind == EdgeKind::Calls && edge.line == line)
@@ -4068,7 +4068,7 @@ fn rust_calls_respect_mutually_exclusive_unix_cfg_gates() -> std::io::Result<()>
                 let target = graph.symbols.get(edge.target as usize)?;
                 (source.qualified.ends_with(caller)
                     && target.qualified.ends_with("api::open_existing_regular"))
-                .then_some(target.line)
+                .then_some((target.line, edge.confidence))
             })
             .collect();
         lines.sort_unstable();
@@ -4076,14 +4076,14 @@ fn rust_calls_respect_mutually_exclusive_unix_cfg_gates() -> std::io::Result<()>
     };
     assert_eq!(
         targets("touch_stamp", 9),
-        vec![3],
-        "a Unix-only caller must exclude the not(unix) implementation:\n{}",
+        vec![(3, Confidence::Inferred)],
+        "a Unix-only caller must exclude the not(unix) implementation and keep the conflicting sibling ambiguous:\n{}",
         render(&graph)
     );
     assert_eq!(
         targets("acquire", 12),
-        vec![3, 5],
-        "an unguarded caller must retain both platform alternatives:\n{}",
+        vec![(3, Confidence::Inferred), (5, Confidence::Inferred)],
+        "an unguarded caller must retain both platform alternatives without exact dispatch:\n{}",
         render(&graph)
     );
     Ok(())

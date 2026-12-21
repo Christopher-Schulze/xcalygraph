@@ -1249,8 +1249,8 @@ fn collect(
                 entry.owner = Some(owner);
             } else if let Some(owner) = get("owner").or(derived_owner) {
                 entry.owner = Some(type_name(text(owner)));
-            } else if let Some(owner) = rust_associated_type_owner(primary_node, path) {
-                entry.owner = Some(type_name(text(owner)));
+            } else if let Some(owner) = rust_associated_type_owner(primary_node, path, source) {
+                entry.owner = Some(owner);
             }
             // A result type captured with the definition (one pattern instead of two).
             if let Some(node) = get("return.type") {
@@ -4921,14 +4921,29 @@ pub fn type_name(text: &str) -> String {
 }
 
 /// The impl type or trait around a Rust `type` item: such a type is reachable through its owner only.
-fn rust_associated_type_owner<'tree>(node: Node<'tree>, path: &str) -> Option<Node<'tree>> {
+fn rust_associated_type_owner(node: Node, path: &str, source: &[u8]) -> Option<String> {
     if !path.ends_with(".rs") || node.kind() != "type_item" {
         return None;
     }
     let container = node.parent()?.parent()?;
+    let node_text = |node: Node| std::str::from_utf8(&source[node.byte_range()]).unwrap_or("");
     match container.kind() {
-        "impl_item" => container.child_by_field_name("type"),
-        "trait_item" => container.child_by_field_name("name"),
+        "impl_item" => {
+            let target = container.child_by_field_name("type")?;
+            let name = type_name(node_text(target));
+            if !name.is_empty() {
+                return Some(name);
+            }
+            container
+                .child_by_field_name("trait")
+                .map(|node| type_name(node_text(node)))
+                .filter(|name| !name.is_empty())
+                .or_else(|| Some("impl".to_owned()))
+        }
+        "trait_item" => {
+            let name = container.child_by_field_name("name")?;
+            Some(type_name(node_text(name)))
+        }
         _ => None,
     }
 }

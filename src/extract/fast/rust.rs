@@ -5845,7 +5845,19 @@ impl<'a> Parser<'a> {
             return Some(());
         }
         let owner = match &ctx {
-            ItemCtx::Impl(id) => Some(self.impls[*id].target.clone()),
+            ItemCtx::Impl(id) => {
+                let record = &self.impls[*id];
+                if record.target.trim().is_empty() {
+                    Some(
+                        record
+                            .trait_name
+                            .clone()
+                            .unwrap_or_else(|| "impl".to_owned()),
+                    )
+                } else {
+                    Some(record.target.clone())
+                }
+            }
             ItemCtx::Trait(name) => Some(name.clone()),
             _ => None,
         };

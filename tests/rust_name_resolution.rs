@@ -142,17 +142,21 @@ fn rust_pattern_names_shadow_only_their_arm() -> Result<(), Box<dyn Error>> {
     fs::write(
         fixture.join("lib.rs"),
         "pub struct Item;\nimpl Item { pub fn size(&self) -> usize { 1 } }\n\
-        pub enum Value { Str(String), One(Item) }\n\
+        pub enum Value { Str(String), Other(String), One(Item) }\n\
         impl Value { pub fn size(&self) -> usize { 0 } pub fn twin(&self) -> Value { Value::Str(String::new()) } }\n\
         pub fn in_arm(value: Value) -> usize { match value { Value::Str(value) => value.size(), _ => 0 } }\n\
+        pub fn in_alternation(value: Value) -> usize { match value { Value::Str(value) | Value::Other(value) => value.size(), _ => 0 } }\n\
         pub fn after_match(value: Value) -> usize { match &value { Value::Str(value) => 0, _ => 0 }; value.size() }\n\
+        pub fn after_alternation(value: Value) -> usize { match &value { Value::Str(value) | Value::Other(value) => 0, _ => 0 }; value.size() }\n\
         pub fn in_consequence(value: Value) -> usize { if let Value::Str(value) = value.twin() { value.size() } else { 0 } }\n\
         pub fn in_else(value: Value) -> usize { if let Value::Str(inner) = value.twin() { 0 } else { value.size() } }\n\
         pub fn let_else(value: Value) -> usize { let Value::Str(value) = value.twin() else { return value.size() }; value.size() }\n",
     )?;
     for (caller, wanted, wanted_twin) in [
         ("in_arm", false, false),
+        ("in_alternation", false, false),
         ("after_match", true, false),
+        ("after_alternation", true, false),
         ("in_consequence", false, true),
         ("in_else", true, true),
         ("let_else", true, true),
@@ -551,6 +555,38 @@ fn rust_type_uses_cover_qualified_paths_impls_and_imports() -> Result<(), Box<dy
             .any(|line| line.starts_with("@ src/lib.rs :13")
                 && line.contains("uses p::Local src/lib.rs:3")),
         "{local}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn rust_generic_parameters_in_impl_headers_do_not_reach_associated_types()
+-> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-impl-header-generics",
+        &[(
+            "src/lib.rs",
+            "pub trait TextProvider<I> where I: AsRef<[u8]> {\n    type I: Iterator<Item = I>;\n}\nimpl<'a> TextProvider<&'a [u8]> for &'a [u8] {\n    type I = std::iter::Once<&'a [u8]>;\n}\npub struct QueryMatches<I> { p: std::marker::PhantomData<I> }\nimpl<'tree, T: TextProvider<I>, I: AsRef<[u8]>> Iterator for QueryMatches<I> {\n    type Item = u32;\n    fn next(&mut self) -> Option<u32> { None }\n}\n",
+        )],
+    )?;
+    let output = support::command(BINARY, &root)
+        .args(["show", "I", "--all", "-C"])
+        .arg(&root)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout)?;
+    assert!(
+        !text.contains("uses p::I src/lib.rs:5") && !text.contains("uses p::I src/lib.rs:7"),
+        "{text}"
+    );
+    assert!(
+        text.contains("src/lib.rs:5-5 alias TextProvider::I"),
+        "{text}"
     );
     fs::remove_dir_all(root)?;
     Ok(())
