@@ -41,7 +41,15 @@ fn result_name<'a>(signature: &'a str, name: &str, slot: usize) -> Option<&'a st
     } else {
         (slot == 0).then_some(result)?
     };
-    let result = result.strip_prefix('*').unwrap_or(result);
+    let mut result = result.trim();
+    loop {
+        let before = result;
+        result = result.strip_prefix('*').unwrap_or(result);
+        result = result.strip_prefix("[]").unwrap_or(result);
+        if result == before {
+            break;
+        }
+    }
     result.split('.').all(is_identifier).then_some(result)
 }
 
@@ -85,22 +93,32 @@ impl<'a> Index<'a> {
                 .resolve_type(symbol.file, None, scope, name)
                 .map(|(ids, _)| ids);
         }
-        let (call, _) = value.split_once('(')?;
-        if !call.split('.').all(is_identifier) || !value.ends_with(')') {
+        if let Some((call, _)) = value.split_once('(')
+            && call.split('.').all(is_identifier)
+            && value.ends_with(')')
+        {
+            let imports = self.file_imports.get(symbol.file as usize)?;
+            let reference = receiver_call(call, scope, symbol.line, facts::NO_BYTE);
+            let _guard = DepthGuard::enter()?;
+            let Outcome::Targets(targets, Confidence::Exact) =
+                self.resolve_ref(symbol.file, imports, &reference)
+            else {
+                return None;
+            };
+            let &[(callee, Confidence::Exact)] = targets.as_slice() else {
+                return None;
+            };
+            return self.go_result_type(callee, 0).map(|(ids, _)| ids);
+        }
+        // A package-level composite literal (`var Settings = []Info{}` or a map literal)
+        // names the type its elements or values have.
+        let head = value.split('{').next()?.trim();
+        let name = crate::extract::engine::type_name(head);
+        if name.is_empty() {
             return None;
         }
-        let imports = self.file_imports.get(symbol.file as usize)?;
-        let reference = receiver_call(call, scope, symbol.line, facts::NO_BYTE);
-        let _guard = DepthGuard::enter()?;
-        let Outcome::Targets(targets, Confidence::Exact) =
-            self.resolve_ref(symbol.file, imports, &reference)
-        else {
-            return None;
-        };
-        let &[(callee, Confidence::Exact)] = targets.as_slice() else {
-            return None;
-        };
-        self.go_result_type(callee, 0).map(|(ids, _)| ids)
+        self.resolve_type(symbol.file, None, scope, &name)
+            .map(|(ids, _)| ids)
     }
 
     /// Indexing a named slice selects its element, even if the slice has its own method.

@@ -158,6 +158,7 @@ struct RawBind {
     call: bool,
     declared: bool,
     line: u32,
+    visibility: Option<(usize, usize)>,
 }
 
 struct RawField {
@@ -1232,27 +1233,25 @@ impl<'a> Skim<'a> {
                     }
                     let info = self.parse_type()?;
                     let type_range = Some((info.start, info.end));
-                    // A variadic parameter is no @local and no binding in the engine.
                     if !variadic {
                         for (byte, name) in &names {
                             self.locals.push((*byte, name.clone()));
                         }
-                        let (_, last_name) = names.last().cloned().ok_or(())?;
-                        let type_name =
-                            engine::declared_type(self.path, self.slice(info.start, info.end))
-                                .unwrap_or_else(|| {
-                                    crate::domain::facts::PATTERN_BINDING.to_owned()
-                                });
-                        self.bindings.push(RawBind {
-                            scope_byte: elem_start,
-                            name: last_name,
-                            type_name,
-                            call: false,
-                            declared: true,
-                            line: elem_start_tok.line,
-                        });
-                        self.bump()?;
                     }
+                    let (_, last_name) = names.last().cloned().ok_or(())?;
+                    let type_name =
+                        engine::declared_type(self.path, self.slice(info.start, info.end))
+                            .unwrap_or_else(|| crate::domain::facts::PATTERN_BINDING.to_owned());
+                    self.bindings.push(RawBind {
+                        scope_byte: elem_start,
+                        name: last_name,
+                        type_name,
+                        call: false,
+                        declared: true,
+                        line: elem_start_tok.line,
+                        visibility: None,
+                    });
+                    self.bump()?;
                     elems.push(ParamElem { type_range });
                 } else {
                     self.rollback(snap);
@@ -2477,6 +2476,7 @@ impl<'a> Skim<'a> {
                         call: true,
                         declared: false,
                         line: first_tok.line,
+                        visibility: None,
                     });
                     self.bump()?;
                 }
@@ -2488,6 +2488,7 @@ impl<'a> Skim<'a> {
                 call,
                 declared,
                 line: first_tok.line,
+                visibility: None,
             });
             self.bump()?;
         }
@@ -2757,22 +2758,27 @@ impl<'a> Skim<'a> {
             for (byte, name) in &names {
                 self.locals.push((*byte, name.clone()));
             }
-            let shape = self.parse_expr(true)?;
-            if names.len() == 2
-                && let Shape::Ident { byte } = shape
-                && let Some(token) = self.token_at(byte).copied()
-            {
+            let expression_start = self.peek_code().map_or(0, |token| token.start as usize);
+            self.parse_expr(true)?;
+            let visibility_start = self.last_end;
+            let range_type = names
+                .get(1)
+                .map(|_| format!("range:{}", self.slice(expression_start, self.last_end)));
+            self.parse_block()?;
+            let visibility_end = self.last_end;
+            if let (Some(name), Some(type_name)) = (names.get(1), range_type) {
                 self.bindings.push(RawBind {
                     scope_byte: for_tok.start as usize,
-                    name: names[1].1.clone(),
-                    type_name: format!("range:{}", self.text(&token)),
+                    name: name.1.clone(),
+                    type_name,
                     call: false,
                     declared: false,
                     line: for_tok.line,
+                    visibility: Some((visibility_start, visibility_end)),
                 });
                 self.bump()?;
             }
-            return self.parse_block();
+            return Ok(());
         }
         self.header_assign = false;
         self.parse_simple_stmt(true)?;
@@ -3224,6 +3230,7 @@ impl<'a> Skim<'a> {
                         call,
                         declared,
                         line: first.line,
+                        visibility: None,
                     });
                     self.bump()?;
                 }
@@ -3593,7 +3600,9 @@ impl<'a> Skim<'a> {
                 name: binding.name.into(),
                 type_name: type_name.into(),
                 line: binding.line,
-                visibility: None,
+                visibility: binding
+                    .visibility
+                    .map(|(start, end)| start as u32..end as u32),
                 value_byte: binding.scope_byte as u32,
                 declared: binding.declared,
             });

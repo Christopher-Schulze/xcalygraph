@@ -2944,7 +2944,11 @@ impl<'a> Index<'a> {
                         } else {
                             kind
                         };
-                        if target == source || self.is_trivial(source, target, kind, reference.kind)
+                        let self_call = target == source
+                            && file_type == Some(FileType::Go)
+                            && matches!(kind, EdgeKind::Calls | EdgeKind::Tests);
+                        if (target == source && !self_call)
+                            || self.is_trivial(source, target, kind, reference.kind)
                         {
                             continue;
                         }
@@ -3919,12 +3923,19 @@ impl<'a> Index<'a> {
             return false;
         }
         let method = &self.symbols[source as usize];
-        if reference_kind == RefKind::Type && self.file_type(method.file) == Some(FileType::Rust) {
-            // Rust compiler references count every type annotation and impl owner in the
-            // type namespace; these remain distinct from the method's own owner declaration.
+        let owner = &self.symbols[target as usize];
+        if reference_kind == RefKind::Type
+            && matches!(
+                self.file_type(method.file),
+                Some(FileType::Rust | FileType::Go)
+            )
+            && owner.kind.is_type()
+        {
+            // Rust and Go compiler references count type annotations, receiver declarations
+            // and impl headers in the type namespace; these remain distinct from the method's
+            // own member edge.
             return false;
         }
-        let owner = &self.symbols[target as usize];
         let facts = self.facts(method.file);
         let local = source - self.base[method.file as usize];
         let owner_name = facts
@@ -6006,6 +6017,41 @@ impl<'a> Index<'a> {
             return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
         if let Some(collection) = binding.type_name.strip_prefix("range:") {
+            if self.file_type(file) == Some(FileType::Go) {
+                let element = |types: Ids| -> Option<Ids> {
+                    match self.go_slice_element(&types) {
+                        Some(Receiver::Known(ids, _)) => Some(ids),
+                        Some(_) => None,
+                        None => Some(types),
+                    }
+                };
+                if !is_identifier(collection) {
+                    let steps = chains::receiver_steps(collection)?;
+                    let chain: Vec<&str> = steps.iter().map(|step| step.name).collect();
+                    let reference = Ref {
+                        kind: RefKind::Value,
+                        name: Name::new(chain[0]),
+                        qualifier: None,
+                        scope,
+                        line: binding.line,
+                        byte: binding.value_byte,
+                        arity: facts::NO_ARITY,
+                    };
+                    return match self.receiver_type(file, imports, &reference, &chain) {
+                        Receiver::Known(types, _) => {
+                            element(types).map(|types| (types, Confidence::Inferred))
+                        }
+                        _ => None,
+                    };
+                }
+                if self
+                    .binding(file, scope, collection, binding.line, binding.value_byte)
+                    .is_none()
+                    && let Some(types) = self.go_package_value(file, collection)
+                {
+                    return element(types).map(|types| (types, Confidence::Inferred));
+                }
+            }
             // A const or static collection of this module or an import: its declared element type.
             if self.file_type(file) == Some(FileType::Rust)
                 && self

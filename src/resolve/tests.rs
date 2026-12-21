@@ -4796,6 +4796,85 @@ func fromField(h Holder) {
 }
 
 #[test]
+fn go_range_values_follow_fields_methods_variadics_and_package_tables() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("go-range-values")?;
+    root.write("go.mod", "module example.com/range\n\ngo 1.22\n")?;
+    root.write(
+        "main.go",
+        r#"package rangecheck
+
+type Setting struct{}
+func (s *Setting) IsSet() bool { return false }
+var registry = map[string]*Setting{}
+
+type Arg struct{}
+func (a *Arg) Show() {}
+func (a *Arg) GetType() *Arg { return nil }
+type Expr struct{}
+func (e *Expr) GetArgs() []*Arg { return nil }
+type Args []*Arg
+type Holder struct { args Args }
+func (h *Holder) RangeNamedSlice() { for _, a := range h.args { a.Show() } }
+
+type Command struct {
+    commands []*Command
+    parent *Command
+    others []*Other
+}
+type Other struct{}
+func (o *Other) Run() {}
+func (c *Command) Ping() {}
+func (c *Command) After() {}
+func (c *Command) RangeShadow() { for _, c := range c.others { c.Run() }; c.After() }
+func (c *Command) RangeField() { for _, x := range c.commands { x.Ping() } }
+func (c *Command) RangeMethod(e *Expr) { for _, a := range e.GetArgs() { a.Show(); a.GetType() } }
+func (c *Command) RangeVariadic(cmds ...*Command) { for _, x := range cmds { x.Ping() } }
+func (c *Command) RangeParent() { for _, x := range c.parent.commands { x.Ping() } }
+func RangeMap() { for _, s := range registry { s.IsSet() } }
+type Stmt interface { Run() }
+type StmtImpl struct{}
+func (StmtImpl) Run() {}
+func makeStmts() []Stmt { return []Stmt{StmtImpl{}} }
+func UseStmts() { stmts := makeStmts(); stmts[0].Run() }
+func (c *Command) Recursive() { c.Recursive() }
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let targets = |caller: &str| -> Vec<String> {
+        let mut names: Vec<String> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Calls)
+            .filter_map(|edge| {
+                let source = graph.symbols.get(edge.source as usize)?;
+                let target = graph.symbols.get(edge.target as usize)?;
+                source
+                    .qualified
+                    .ends_with(caller)
+                    .then(|| target.qualified.to_string())
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(targets("RangeField"), ["Command.Ping"]);
+    assert_eq!(targets("RangeShadow"), ["Command.After", "Other.Run"]);
+    assert_eq!(
+        targets("RangeMethod"),
+        ["Arg.GetType", "Arg.Show", "Expr.GetArgs"]
+    );
+    assert_eq!(targets("RangeVariadic"), ["Command.Ping"]);
+    assert_eq!(targets("RangeParent"), ["Command.Ping"]);
+    assert_eq!(targets("RangeNamedSlice"), ["Arg.Show"]);
+    assert_eq!(targets("RangeMap"), ["Setting.IsSet"]);
+    let stmts = targets("UseStmts");
+    assert!(stmts.contains(&"Stmt.Run".to_string()), "{stmts:?}");
+    assert!(stmts.contains(&"makeStmts".to_string()), "{stmts:?}");
+    assert_eq!(targets("Recursive"), ["Command.Recursive"]);
+    Ok(())
+}
+
+#[test]
 fn go_embed_patterns_resolve_to_indexed_files() -> io::Result<()> {
     // Expectations mirror a verified `go run` oracle (TASK 262 notes): a glob-matched
     // directory embeds its whole tree (the exclusion never applies to the match

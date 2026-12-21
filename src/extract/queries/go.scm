@@ -43,6 +43,7 @@
 (struct_type (field_declaration_list (field_declaration !name type: (pointer_type (generic_type type: (qualified_type package: (package_identifier) @qualifier name: (type_identifier) @name)))) @reference.inherit))
 
 (parameter_declaration name: (identifier) @binding.name type: (_) @binding.type) @binding
+(variadic_parameter_declaration name: (identifier) @binding.name type: (_) @binding.type) @binding
 (var_spec name: (identifier) @binding.name type: (_) @binding.type) @binding
 (short_var_declaration
   left: (expression_list . (identifier) @binding.name)
@@ -95,7 +96,7 @@
 (for_statement
   (range_clause
     left: (expression_list (_) (identifier) @binding.name)
-    right: (identifier) @binding.range)) @binding
+    right: (_) @binding.range)) @binding
 
 ; Locals and parameters shadow package names in their function.
 (short_var_declaration left: (expression_list (identifier) @local))
