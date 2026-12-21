@@ -3,6 +3,7 @@
 pub mod corpus;
 pub mod facts;
 pub mod filetype;
+pub mod go_text;
 pub mod graph;
 pub mod hash;
 pub mod history;

@@ -564,3 +564,40 @@ fn destructured_exports_resolve_to_each_apps_own_binding() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// `path` reaches a type of another module that shares its name with the owner of the method.
+#[test]
+fn a_method_reaches_the_foreign_type_named_like_its_owner() -> TestResult {
+    for (label, files) in [
+        (
+            "python",
+            [
+                (
+                    "a.py",
+                    "from b import Store as Base\n\n\nclass Store:\n    def load(self) -> Base:\n        return None\n",
+                ),
+                ("b.py", "class Store:\n    pass\n"),
+            ],
+        ),
+        (
+            "java",
+            [
+                (
+                    "a/Store.java",
+                    "package a;\n\nclass Store {\n    b.Store load() { return null; }\n}\n",
+                ),
+                ("b/Store.java", "package b;\n\npublic class Store {}\n"),
+            ],
+        ),
+    ] {
+        let root = support::exclusive_dir(&format!("foreign-namesake-{label}"))?;
+        write(
+            &root,
+            &files.map(|(path, content)| (path, content.as_bytes())),
+        )?;
+        let answer = query(&root, &["path", "a.Store.load", "b.Store"])?;
+        assert!(answer.contains("> Store b"), "{label}: {answer}");
+        fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}

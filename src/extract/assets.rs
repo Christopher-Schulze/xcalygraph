@@ -388,7 +388,8 @@ fn for_each_quoted(line: &str, mut emit: impl FnMut(&str, &str)) {
             break;
         }
         // Byte comparison: `index` may sit inside a multi-byte character.
-        if bytes[index..].starts_with(b"url(")
+        if byte == b'u'
+            && bytes[index..].starts_with(b"url(")
             && let Some(end) = line[index + 4..].find(')')
         {
             emit(

@@ -517,11 +517,16 @@ fn rust_type_uses_cover_qualified_paths_impls_and_imports() -> Result<(), Box<dy
         &[
             (
                 "src/lib.rs",
-                "pub mod m;\nuse crate::m::Thing;\npub struct Local;\nimpl Local {\n    pub fn new() -> Local { Local }\n}\npub fn entry() {\n    let _ = crate::m::Thing::make();\n    let _ = Local::new();\n}\n#[cfg(test)]\nmod tests {\n    use super::Local;\n    #[test]\n    fn t() { let _ = Local; }\n}\n",
+                "pub mod m; pub mod api; pub mod pair;\nuse crate::m::Thing;\npub struct Local;\nimpl Local {\n    pub fn new() -> Local { Local }\n}\npub fn entry() {\n    let _ = crate::m::Thing::make();\n    let _ = Local::new();\n}\n#[cfg(test)]\nmod tests {\n    use super::Local;\n    #[test]\n    fn t() { let _ = Local; }\n}\n",
             ),
             (
                 "src/m.rs",
-                "pub struct Thing;\nimpl Thing {\n    pub fn make() -> Thing { Thing }\n}\n",
+                "pub struct Thing;\nimpl Thing {\n    pub fn make() -> Thing { Thing }\n}\npub struct Shared;\n",
+            ),
+            ("src/api.rs", "pub use crate::m::Shared;\n"),
+            (
+                "src/pair.rs",
+                "use crate::m::Shared as Other;\npub fn pair() -> usize {\n    use crate::m::Shared; Shared as usize\n}\npub fn other(_: Other) {}\n",
             ),
         ],
     )?;
@@ -537,25 +542,26 @@ fn rust_type_uses_cover_qualified_paths_impls_and_imports() -> Result<(), Box<dy
         );
         Ok(String::from_utf8(output.stdout)?)
     };
+    // The `use` line of a file that names the type elsewhere adds nothing, and neither does the
+    // type's own `impl`.
     let thing = show("Thing")?;
-    assert!(
-        thing.contains("src/lib.rs:2 uses m::Thing src/m.rs:1"),
-        "{thing}"
-    );
-    assert!(thing.contains("p::entry src/lib.rs:8"), "{thing}");
+    assert!(thing.contains("< entry src/lib.rs:8 uses"), "{thing}");
+    assert!(!thing.contains("src/lib.rs:2"), "{thing}");
     let local = show("Local")?;
-    assert!(
-        local.lines().any(|line| line.starts_with("@ src/lib.rs :4")
-            && line.contains("uses p::Local src/lib.rs:3")),
-        "{local}"
-    );
-    assert!(
-        local
-            .lines()
-            .any(|line| line.starts_with("@ src/lib.rs :13")
-                && line.contains("uses p::Local src/lib.rs:3")),
-        "{local}"
-    );
+    assert!(local.contains("< entry :9 uses"), "{local}");
+    assert!(local.contains("< tests::t :15 uses"), "{local}");
+    for own in [":4", ":5", ":13"] {
+        assert!(
+            !local.lines().any(|line| line.contains("uses p::Local")
+                && line.contains(&format!("src/lib.rs {own}"))),
+            "{own}: {local}"
+        );
+    }
+    // A re-export is the only trace of its file, so it stays; a `use` inside a function belongs
+    // to that function, whatever the rest of the file names.
+    let shared = show("Shared")?;
+    assert!(shared.contains("src/api.rs:1"), "{shared}");
+    assert!(shared.contains("< pair src/pair.rs:3 uses"), "{shared}");
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -588,6 +594,143 @@ fn rust_generic_parameters_in_impl_headers_do_not_reach_associated_types()
         text.contains("src/lib.rs:5-5 alias TextProvider::I"),
         "{text}"
     );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Runs `show NAME --all` on a Rust fixture.
+fn shown(root: &std::path::Path, name: &str) -> Result<String, Box<dyn Error>> {
+    let output = support::command(BINARY, root)
+        .args(["show", name, "--all", "-C"])
+        .arg(root)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Source sites that `show NAME --all` lists, as `path:line`. A line without a path continues the
+/// first path of the line before.
+fn users(root: &std::path::Path, name: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut path = String::new();
+    let mut sites = Vec::new();
+    for line in shown(root, name)?.lines() {
+        for word in line.split(' ').filter(|word| !word.contains("::")) {
+            if let Some((file, position)) = word.split_once(':') {
+                if file.ends_with(".rs") {
+                    file.clone_into(&mut path);
+                }
+                if line.starts_with("@ ") {
+                    let line = position.split('+').next().unwrap_or_default();
+                    sites.push(format!("{path}:{line}"));
+                }
+                break;
+            } else if word.ends_with(".rs") {
+                word.clone_into(&mut path);
+            }
+        }
+    }
+    Ok(sites)
+}
+
+#[test]
+fn rust_types_are_used_by_bounds_macros_and_through_the_parent_module() -> Result<(), Box<dyn Error>>
+{
+    let root = rust_root(
+        "rust-type-users",
+        &[
+            ("src/lib.rs", "pub mod model;\npub mod run;\n"),
+            (
+                "src/model.rs",
+                r#"#[derive(Default)]
+pub struct Config { pub deep: bool }
+pub struct Dir;
+pub struct Error;
+pub trait Sink { type Error; fn put(&self); }
+pub enum Mode { Fast { deep: bool }, Slow }
+pub struct Span;
+impl Span {
+    pub fn end(&self) -> usize { 0 }
+    pub fn stdout() -> Span { Span }
+}
+pub fn zero() -> u8 { 0 }
+"#,
+            ),
+            (
+                "src/run/mod.rs",
+                r#"mod child;
+use crate::model::{Config, Dir, Error, Mode, Sink, zero};
+use regex::Regex;
+
+pub struct Runner<S>(S);
+impl<S: Sink> Runner<S> {
+    pub fn first(&self) {}
+    pub fn second(&self) {}
+}
+pub struct Plain;
+impl Sink for Plain {
+    type Error = Error;
+    fn put(&self) {}
+}
+pub fn bounded<S: Sink>(sink: S) {}
+pub fn failing() -> std::result::Result<u8, Error> { Ok(0) }
+pub fn literals() { vec![Config { deep: true }]; }
+pub fn defaults() { vec![Config::default()]; }
+pub fn fast(mode: Mode) { if let Mode::Fast { deep } = mode {} }
+suite!(named, |dir: Dir| { dir.run(); });
+pub fn spans(re: &Regex) -> usize { re.find("x").map(|m| m.end()).unwrap_or(0) }
+pub fn external() { termcolor::Span::stdout(); }
+pub fn pick(kind: u8) -> fn() -> u8 { match kind { _ => zero } }
+"#,
+            ),
+            (
+                "src/run/child.rs",
+                r#"use super::*;
+pub fn nested(config: &Config) -> Mode { Mode::Slow }
+"#,
+            ),
+        ],
+    )?;
+    for (name, expected) in [
+        // `Config { .. }` and `Config::default()` in a macro; `use super::*` brings the import.
+        (
+            "Config",
+            &[
+                "src/run/mod.rs:17",
+                "src/run/mod.rs:18",
+                "src/run/child.rs:2",
+            ][..],
+        ),
+        // A closure parameter in macro arguments.
+        ("Dir", &["src/run/mod.rs:20"]),
+        // Neither `trait Sink { type Error; }` nor the associated type next to the import.
+        ("model::Error", &["src/run/mod.rs:12", "src/run/mod.rs:16"]),
+        // A bound of the `impl` header once, not once per method.
+        (
+            "Sink",
+            &["src/run/mod.rs:6", "src/run/mod.rs:15", "src/run/mod.rs:11"],
+        ),
+        // The parameter type and the head of the pattern `Mode::Fast { .. }`.
+        (
+            "Mode",
+            &[
+                "src/run/mod.rs:19",
+                "src/run/mod.rs:19",
+                "src/run/child.rs:2",
+                "src/run/child.rs:2",
+            ],
+        ),
+        // The value of a match arm.
+        ("zero", &["src/run/mod.rs:23"]),
+        // Members of external values: a closure parameter and a path outside the root.
+        ("Span::end", &[]),
+        ("Span::stdout", &[]),
+    ] {
+        assert_eq!(users(&root, name)?, expected, "{name}");
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }

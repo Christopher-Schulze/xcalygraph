@@ -571,62 +571,6 @@ fn closure_parameter_chain(parameters: Node, element: Node, source: &[u8]) -> Op
     Some(closure_binding(&chain, argument, position))
 }
 
-/// Token before `node` inside a token tree.
-fn previous_token(node: Node<'_>) -> Option<Node<'_>> {
-    let mut previous = node.prev_sibling()?;
-    while previous.is_extra() {
-        previous = previous.prev_sibling()?;
-    }
-    Some(previous)
-}
-
-/// Receiver of `.name(..)` inside macro arguments, read back from the unparsed tokens: `a.b` for
-/// plain members, else the tagged chain.
-pub fn macro_receiver(name: Node, source: &[u8]) -> Option<String> {
-    let mut dot = previous_token(name).filter(|token| token.kind() == ".")?;
-    let mut steps = MacroSteps::default();
-    loop {
-        let mut token = previous_token(dot)?;
-        while token.kind() == "?" {
-            steps.tries += 1;
-            token = previous_token(token)?;
-        }
-        while token.kind() == "token_tree" && source.get(token.start_byte()) == Some(&b'[') {
-            let range = {
-                let mut cursor = token.walk();
-                token
-                    .children(&mut cursor)
-                    .any(|child| matches!(child.kind(), ".." | "..="))
-            };
-            steps.index(range)?;
-            token = previous_token(token)?;
-        }
-        let call = token.kind() == "token_tree" && source.get(token.start_byte()) == Some(&b'(');
-        if call {
-            token = previous_token(token)?;
-        }
-        if !matches!(token.kind(), "identifier" | "self" | "super" | "crate") {
-            return None;
-        }
-        let mut text = token.utf8_text(source).ok()?.to_owned();
-        let mut before = previous_token(token);
-        while let Some(separator) = before.filter(|token| token.kind() == "::") {
-            let parent = previous_token(separator)?;
-            if !matches!(parent.kind(), "identifier" | "self" | "super" | "crate") {
-                return None;
-            }
-            text = format!("{}::{text}", parent.utf8_text(source).ok()?);
-            before = previous_token(parent);
-        }
-        steps.member(text, call)?;
-        match before.map(|token| token.kind()) {
-            Some(".") => dot = before?,
-            Some("$") => return None,
-            _ => return steps.finish(),
-        }
-    }
-}
-
 /// Steps of a macro receiver, collected from the last one to the head.
 #[derive(Default)]
 pub struct MacroSteps {
@@ -696,58 +640,13 @@ impl MacroSteps {
 /// Longest closure parameter list read from macro tokens.
 pub const MACRO_PARAMETER_TOKENS: usize = 64;
 
-/// Written type of `name` when it is a closure parameter `|.., name: Type, ..|` inside macro
-/// arguments.
-pub fn macro_parameter_type(name: Node, source: &[u8]) -> Option<String> {
-    let mut before = previous_token(name)?;
-    if before.kind() == "mutable_specifier" || before.kind() == "mut" {
-        before = previous_token(before)?;
-    }
-    if !matches!(before.kind(), "|" | ",") {
-        return None;
-    }
-    let mut steps = 0;
-    while before.kind() != "|" {
-        steps += 1;
-        if steps > MACRO_PARAMETER_TOKENS || matches!(before.kind(), ";" | "=>") {
-            return None;
-        }
-        before = previous_token(before)?;
-    }
-    // Only a bar at the start of an expression opens parameters.
-    let opens = previous_token(before).is_none_or(|token| {
-        matches!(
-            token.kind(),
-            "(" | "[" | "{" | "," | "=" | "=>" | "move" | ";"
-        )
-    });
-    if !opens {
-        return None;
-    }
-    let colon = name.next_sibling()?;
-    let mut depth = 0i32;
-    let mut token = colon.next_sibling()?;
-    let start = token.start_byte();
-    let mut end = start;
-    for _ in 0..MACRO_PARAMETER_TOKENS {
-        match token.kind() {
-            "<" => depth += 1,
-            ">" => depth -= 1,
-            ">>" => depth -= 2,
-            "|" | "," if depth == 0 => {
-                return std::str::from_utf8(source.get(start..end)?)
-                    .ok()
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned);
-            }
-            ";" | "=>" | "=" | "||" => return None,
-            _ => {}
-        }
-        end = token.end_byte();
-        token = token.next_sibling()?;
-    }
-    None
+/// Whether an identifier in macro tokens names a type by the naming convention.
+pub fn names_type(text: &str) -> bool {
+    text != "Self" && text.starts_with(|ch: char| ch.is_ascii_uppercase())
 }
+
+/// Keywords whose following name and `{` declare an item instead of using a type.
+pub const MACRO_DECLARATIONS: [&str; 5] = ["struct", "enum", "trait", "impl", "mod"];
 
 /// Scrutinee of the `match` whose arm directly holds `tuple`, if that chain is exact.
 fn match_scrutinee(tuple: Node) -> Option<Node> {

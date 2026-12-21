@@ -39,19 +39,13 @@ ref 62 Call Len qualifier=reader scope=load args=0
 ref 63 Call Get qualifier=st scope=load args=1
 ref 63 Value ID qualifier=r scope=load
 ref 64 Call LookupEnv qualifier=os scope=load args=1
-bind 18 "id": int declared scope=Get
-bind 38 "": Store declared scope=NewStore
-bind 38 "path": string declared scope=NewStore
-bind 42 "client": db.Connect() inferred scope=NewStore
-bind 47 "": Row declared scope=Get
-bind 47 "id": int declared scope=Get
 bind 47 "s": Store declared scope=Get
-bind 56 "": int declared scope=Len
+bind 48 "row": typeof:s.rows[] inferred scope=Get
 bind 56 "s": Store declared scope=Len
-bind 59 "st": NewStore() inferred scope=load
+bind 59 "st": typeof:NewStore() inferred scope=load
 bind 60 "r": Row declared scope=load
 bind 61 "reader": Reader declared scope=load
 fields Row ID:int Name:string
-fields Store rows:Row client:db.Client
+fields Store rows:[]Row client:db.Client
 env 42 DB_URL access=read scope=NewStore
 env 64 STORE_MODE access=read scope=load

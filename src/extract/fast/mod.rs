@@ -31,6 +31,7 @@ pub mod kotlin;
     feature = "lang-php",
     feature = "lang-python",
     feature = "lang-ruby",
+    feature = "lang-rust",
     feature = "lang-swift",
     feature = "lang-typescript"
 ))]
@@ -359,6 +360,10 @@ mod tests {
         "package p\ntype Box[T any] struct{ v T }\ntype GB struct{ Box[int] }\ntype PG struct{ *Box[int] }\ntype GQ struct{ printer.Box[string] }\ntype PGQ struct{ *printer.Box[string] }\ntype NG struct{ box Box[int] }\n",
         "package p\ntype Closer interface{ Close() error }\ntype IB interface{ Closer }\ntype IQ interface{ io.Reader }\ntype IG interface{ Box[int] }\ntype Box[T any] struct{ v T }\n",
         "package p\nfunc f() { stmts[i].Pos(); rows[0].Close(); xs[1:2].Run(); m[k].Get(); a.b[j].Name() }\nvar stmts []T\nvar rows []T\nvar xs []T\nvar m map[string]T\nvar i, j, k, key2 int\ntype T struct{}\ntype U struct{ b []T }\nvar a U\n",
+        "package p\nfunc f(a, b T, rest ...*T) (out, last *T, err error) { a.F(); b.F(); rest[0].F(); out.F(); last.F(); x, y := a, b; x.F(); y.F(); { x := y; x.F() }; x.F(); return }\n",
+        "package p\nfunc f(x any, ch <-chan T) {\nif v, ok := x.(*T); ok { v.F() } else if v := g(); v != nil { v.F() }\nswitch x := x.(type) {\ncase *T: x.F()\ncase nil, U:\n x.F()\ndefault: x.F(); y := x; y.F()\n}\nswitch v := g(); v.K { case 1: w := v; w.F(); case 2: w := g(); w.F() }\nselect {\ncase m, ok := <-ch: m.F(); _ = ok\ncase ch2 <- g():\ndefault: m := g(); m.F()\n}\n}\n",
+        "package p\nvar root = &Cmd{Run: func(c *Cmd, args []string) { s := c.Sub(1)[0]; s.F() }}\nfunc f(cb func(c Cmd) error, xs map[string][]T) {\nfor k, v := range xs { k.F(); v[0].F(); for i := range v { i.F() } }\nfor v := range ch { v.F() }\nfor _, v = range xs { v.F() }\nfor i, v := 0, g(); i < 1; i++ { v.F() }\ngo func(c T) (d T) { c.F(); d.F(); return }(c)\nc.F()\nvar a, b T; var c, d = g(), h(1, 2); var e, g2 = pair(); a.F(); b.F(); c.F(); d.F(); e.F(); g2.F()\n}\ntype I interface{ M(c T) (d T) }\ntype F func(c T) T\n",
+        "package p\nfunc f() { rows := make([]*T, 3); p := new(T); q := append(rows, p); m := []T{{}}[0]; n := (&T{A: 1}).With(\"a)\", 'b'); z := a + b; rows[0].F(); p.F(); q[1:][0].F(); m.F(); n.F(); z.F(); (*p).F(); Map[int, T](rows).F(); w := func() T { return T{} }; w().F() // it's (\n}\n",
     ];
 
     #[cfg(feature = "lang-go")]
@@ -2298,6 +2303,43 @@ mod tests_rust {
             "x.rs",
             "struct F;\n\nimpl F {\n    // Section plain one.\n    // Section plain two.\n\n    #[inline(always)]\n    fn find_small(&self) {}\n}\n",
         ),
+        (
+            "x.rs",
+            "rgtest!(named, |dir: Dir, mut cmd: Vec<TestCommand>, at: &pack::Finder, f: fn(x: Item, (A, u8)) -> Self| {
+    cmd.run(Mode::Fast { deep: true }); let x = Config { ..Config::default() }; g(Map::<Key, u8>::new());
+    struct Local { a: Item } impl Local { } impl Show for Local { } enum Kind { A } union Raw { a: u8 } trait T { } mod M { }
+    f::<Item>(); X { }; Outer::Inner { a: 1 }; lower { }; lower::default(); Self { }; Self::default();
+});
+
+macro_rules! build { ($Name:ident) => { $Name { a: Item { } }; $Name::default(); Item::default() }; }
+
+pub fn heads(shape: Shape) -> Result<S::Error, io::Error> {
+    if let Shape::Ident { byte, .. } = shape { return Ok(Shape::Call { byte }); }
+    let _: Vec<M::Captures> = pack::Shape::Other { };
+    match shape { Shape::Other { .. } | default::X { .. } => {} Self::Item { .. } => {} }
+    match shape { pack::Shape::Unit | self::pack::Shape::Pair(_, true) => {} _ => <Item as Show>::show }
+}
+
+#[suite::case]
+#[path = \"deep/other.rs\"] pub(crate) mod other;
+
+impl<'a, S: Show + ?Sized> Show for &'a S {
+    #[inline]
+    fn show(#[cfg(unix)] item: Item, _: fn(_) -> u8) -> Flag<true> { for part in self { part.0(); } }
+}
+
+trait Paint { fn paint(brush: Brush) -> u8; fn fill(brush: Brush) { brush.dip(); } }
+extern \"C\" { fn poke(brush: *const Brush); }
+
+////////////////////
+/// Runs over lines.
+fn after_separator<I: Iterator<Item: Show>>(items: I) -> ::pack::Shape { drop(items) }
+
+fn pick(kind: u8) -> fn(&str) -> u8 {
+    match kind { 0 => zero, 1 => (one), 2 => &two, 3 => { three } 4 => four::<u8>, 5 => self, 6 => true, _ => crate::rest }
+}
+",
+        ),
     ];
 
     #[test]
@@ -2310,6 +2352,71 @@ mod tests_rust {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Explicit expectations: both extraction paths read macro tokens through one function, so
+    /// their comparison proves nothing about it.
+    #[test]
+    fn macro_tokens_name_calls_paths_and_types() {
+        let source = r#"
+fn entry() {
+    check!(size_of::<Entry>(), Map::<Key, u8>::open(1), <Item as Show>::show(&x), <Item>::make());
+    check!(store.get(1).name::<u8>(), ..edge(2), $x.lost(), $T::lost(), a::B::C, io::Error::new(3));
+    check!(vec![1], self::go(), u8::max(1, 2), if (a) { 1 }, for y in (0..2).chain(z) {}, 'a: Low {});
+}
+macro_rules! build {
+    ($name:ident ( $value:expr ) => $body:block) => {
+        fn declared(x: u8) {}
+        struct Hidden { a: u8 }
+        $crate::wrap!($value);
+        $crate::text::Item::from($value);
+        $(impl Show for Shape { })*
+    };
+}
+"#;
+        let engine = engine_parsed_rs("x.rs", source.as_bytes());
+        let found: Vec<String> = engine
+            .facts
+            .refs
+            .iter()
+            .filter(|found| found.name.as_str() != "check")
+            .map(|found| {
+                let qualifier = found.qualifier.as_ref().map_or("", |path| path.as_str());
+                format!("{} {:?} {qualifier}|{}", found.line, found.kind, found.name)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "3 Type |Entry",
+                "3 Type |Item",
+                "3 Type |Item",
+                "3 Type |Key",
+                "3 Type |Map",
+                "3 Type |Show",
+                "3 Call Item|make",
+                "3 Call Map|open",
+                "3 Call Show|show",
+                "3 Call |size_of",
+                "4 Type a|B",
+                "4 Value a::B|C",
+                "4 Type io|Error",
+                "4 Type |a",
+                "4 Call |edge",
+                "4 Call store|get",
+                "4 Type |io",
+                "4 Call silphscope:chain:store,get()|name",
+                "4 Call io::Error|new",
+                "5 Type |Low",
+                "5 Call self::|go",
+                "5 Call u8|max",
+                "11 Call |wrap",
+                "12 Type crate::text|Item",
+                "12 Call crate::text::Item|from",
+                "13 Type |Shape",
+            ]
+        );
+        assert_eq!(check_rs("x.rs", source.as_bytes()), Ok(true));
     }
 
     #[test]
@@ -2364,6 +2471,7 @@ mod tests_rust {
                         if ["memchr-", "smallvec-", "itoa-", "globset-"]
                             .iter()
                             .any(|prefix| name.starts_with(prefix))
+                            || true
                         {
                             walk(&entry.path(), &mut files);
                         }

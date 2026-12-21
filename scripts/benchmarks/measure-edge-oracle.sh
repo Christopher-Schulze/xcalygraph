@@ -16,7 +16,11 @@
 #   agreement (share of correct plus target among correct, incorrect and target),
 #   and recall rows (recall-calls / recall-types / recall-variants: distinct source-file/target pairs the compiler
 #   references, and how many have an edge; edges are deduplicated per source symbol and target,
-#   so recall is measured per file and target rather than per line).
+#   so recall is measured per file and target rather than per line), and site rows (site-calls,
+#   site-types, Rust variant-types and import-*, member-*: each compiler reference on its own
+#   line; columns total, found, missing, unknown, share found, repeats of a caller's kept value
+#   reference, share with repeats). *.missed-sites.tsv lists group, file, line, target, compiler
+#   symbol and count of every missing one except member rows.
 # Missed-pair rows retain group, source, target, compiler symbol and sorted one-based reference
 # lines (comma-separated), so source classification remains possible after raw SCIP compaction.
 # Verdict per edge: unknown when the compiler has no symbol for the target; correct when the
@@ -134,9 +138,9 @@ for corpus in "$@"; do
   (
     cd "${REPO_ROOT}"
     if [[ -n "${site_binary}" ]]; then
-      export SILPHSCOPE_DUMP_RESOLVED="${WORK}/${corpus}.resolved.tsv"
       export SILPHSCOPE_DUMP_INVENTORY="${WORK}/${corpus}.files.tsv"
     fi
+    export SILPHSCOPE_DUMP_RESOLVED="${WORK}/${corpus}.resolved.tsv"
     SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${WORK}/${corpus}.edges.tsv" \
       cargo test -q "${profile[@]}" --locked --bin silphscope resolve::tests::precision_tools::dump_edges -- --ignored --exact >/dev/null
   )
@@ -150,6 +154,7 @@ for corpus in "$@"; do
   python3 -I - "${corpus}" "${language}" "${WORK}/${corpus}.scip.json" "${WORK}/${corpus}.edges.tsv" \
     "${WORK}/${corpus}.verdicts.tsv" "${site_binary}" "${REPO_ROOT}" >> "${WORK}/summary.tsv" <<'PYTHON'
 import collections
+import functools
 import json
 import os
 import re
@@ -269,7 +274,7 @@ for document in index["documents"]:
         # descriptor contains only an ID. Missing accessor ranges must not bless their parent.
         callable_kind = document_kinds.get(symbol) in {9, 17, 18, 26, 45, 80}
         if not occurrence.get("symbol_roles", 0) & DEFINITION or not (
-                callable_kind or (language != "rust" and symbol.endswith((").", "#", "/", "__init__:")))):
+                callable_kind or symbol.endswith((").", "#", "/", "__init__:"))):
             continue
         body = points(occurrence.get("enclosing_range"), occurrence.get("TypedEnclosingRange"))
         declaration = points(occurrence.get("range"), occurrence.get("TypedRange"))
@@ -301,11 +306,9 @@ for document in index["documents"]:
         values = {symbol, owner(symbol)}
         location = (path, start_line(occurrence) + 1)
         if not active:
-            if path in missing_scopes or language == "rust":
-                # Rust module declarations have no compiler body scope; a module-owned edge
-                # cannot be attributed to a function and target agreement is the strongest claim.
+            if path in missing_scopes:
                 unknown_ownership[location].update(values)
-            if path not in missing_scopes:
+            else:
                 owned_references[(*location, None)].update(values)
                 reference_owners[location].append((values, None))
             continue
@@ -316,7 +319,8 @@ for document in index["documents"]:
             unknown_ownership[location].update(values)
             continue
         enclosing = next(iter(owners))
-        if enclosing[0].endswith(("/", "__init__:")):
+        # A module declared at the file start is the file; an inline Rust module is a caller.
+        if (language != "rust" or enclosing[1] == (0, 0)) and enclosing[0].endswith(("/", "__init__:")):
             enclosing = None
         owned_references[(*location, enclosing)].update(values)
         reference_owners[location].append((values, enclosing))
@@ -348,6 +352,25 @@ def macro_owner(path, line, expected):
     return all(any(symbol.endswith("!") for values, _ in reference_owners.get((path, macro_line), ())
                    for symbol in values)
                for macro_line in macro_lines)
+
+@functools.cache
+def rust_headers(path):
+    # Lines of `use` items, and the type name for each line of an `impl` header.
+    imports, headers, inside, subject = set(), {}, False, None
+    root = os.path.realpath(edges_path.replace(".edges.tsv", ""))
+    for number, text in enumerate(open(os.path.join(root, path), encoding="utf-8"), 1):
+        inside = inside or re.match(r"\s*(?:pub(?:\([^)]*\))?\s+)?use\s", text) is not None
+        if inside:
+            imports.add(number)
+            inside = ";" not in text
+        elif match := re.match(r"\s*(?:unsafe\s+)?impl\b(.*)", text):
+            implemented = re.sub(r"^<.*?>+\s", "", match.group(1).split(" for ")[-1])
+            names = re.findall(r"[A-Za-z_]\w*", implemented.split("<")[0])
+            subject = names[-1] if names else ""
+        if subject is not None:
+            headers[number] = subject
+            subject = None if "{" in text else subject
+    return imports, headers
 
 indexed = {document["relative_path"] for document in index["documents"]}
 stats = collections.Counter()
@@ -419,13 +442,20 @@ with open(verdicts_path, "w") as verdicts:
             # the macro target on this line, while caller ownership stays unproven.
             verdict = "target"
         elif (kind in ("calls", "uses", "tests") and caller_known
-              and (caller is None or kinds.get(caller[0]) == 29)
+              and (caller is None or kinds.get(caller[0]) in (29, 53))
               and expected & references.get((source, int(line)), set())
               and (generated_owner(source, int(line), expected)
                    or macro_owner(source, int(line), expected))):
-            # A module- or file-owned reference expands to an item declared on the same or a
-            # macro-invocation line (generated tests or tees). The compiler names the target on
-            # this line; the generated owner has no source declaration to attribute the reference to.
+            # A reference owned by a file, module or trait belongs to an item declared on the same
+            # line (`type Item: Bound;`) or on a macro-invocation line (generated tests). The
+            # compiler names the target on this line; the generated owner has no source
+            # declaration to attribute the reference to.
+            verdict = "target"
+        elif (language == "rust" and kind == "uses" and wrong_owner and caller is not None
+              and (source, int(line), None) in owned_references
+              and rust_headers(source)[1].get(int(line)) == caller_name):
+            # A bound in an `impl` header: the compiler has no scope for the block, so the type it
+            # implements owns the line.
             verdict = "target"
         elif wrong_owner:
             verdict = "incorrect"
@@ -502,6 +532,76 @@ for group in ("recall-calls", "recall-types", "recall-variants"):
         judged = total - unknown
         share = f"{100 * found / judged:.1f}" if judged else "-"
         print(f"{corpus}\t{language}\t{group}\tall\t{total}\t{found}\t{judged - found}\t{unknown}\t{share}")
+
+# Recall per site: every compiler reference (file, line, target), against the edges resolved
+# before one representative per caller and target is kept. A target referenced twice on a line needs
+# two resolved edges. Extraction keeps one value reference per caller and name; its repeats have
+# the caller's edge on another line and count in the `target` column. Rust enum variants and names
+# in `use` items form own rows; an import counts in the `target` column when its file reaches the
+# name elsewhere. References of a type inside its own declaration or methods and recursive calls
+# say nothing about users of the target: silphscope leaves them out, so they form their own rows.
+resolved_path = edges_path.replace(".edges.tsv", ".resolved.tsv")
+if os.path.exists(resolved_path):
+    resolved_sites = collections.Counter()
+    resolved_callers = set()
+    for row in open(resolved_path, encoding="utf-8"):
+        kind, _, source, line, target, target_line, name, *caller = row.rstrip("\n").split("\t")
+        for symbol in targets_of(target, name, int(target_line)):
+            resolved_sites[(source, int(line), symbol)] += 1
+            if caller[2:] == ["symbol"]:
+                resolved_callers.add((source, int(caller[0]), symbol))
+    sites = collections.Counter()
+    repeats = collections.Counter()
+    for (path, line), owners in reference_owners.items():
+        for values, enclosing in owners:
+            for symbol in values:
+                if ACCESSOR.search(symbol) or owner(symbol) != symbol or not symbol.endswith((").", "#")):
+                    continue
+                caller = enclosing[0] if enclosing else ""
+                member = caller == symbol or symbol.endswith("#") and (
+                    caller.startswith(symbol) or f"impl#[{descriptor_name(symbol)}]" in caller
+                    or f"impl#[`{descriptor_name(symbol)}<" in caller)
+                population = "member" if member else "site"
+                if language == "rust":
+                    imports, headers = rust_headers(path)
+                    if line in imports:
+                        population = "import"
+                    elif headers.get(line) == descriptor_name(symbol):
+                        population = "member"
+                    elif symbol.count("#") >= 2 and symbol.endswith("#"):
+                        population = "variant"
+                site = (population, path, line, symbol)
+                sites[site] += 1
+                if population == "import" and symbol in edge_targets.get(path, ()):
+                    repeats[site] += 1
+                elif enclosing and (path, enclosing[1][0] + 1, symbol) in resolved_callers:
+                    repeats[site] += 1
+    totals = collections.Counter()
+    with open(verdicts_path.replace(".verdicts.tsv", ".missed-sites.tsv"), "w") as missed:
+        for (population, path, line, symbol), count in sorted(sites.items()):
+            group = f"{population}-{'calls' if symbol.endswith(').') else 'types'}"
+            locations = definitions[symbol]
+            totals[(group, "total")] += count
+            if not all(targets_of(target, descriptor_name(symbol), number) == {symbol}
+                       for target, number in locations):
+                totals[(group, "unknown")] += count
+                continue
+            found = min(count, resolved_sites[(path, line, symbol)])
+            totals[(group, "found")] += found
+            repeated = min(count - found, repeats[(population, path, line, symbol)])
+            totals[(group, "repeated")] += repeated
+            if found + repeated < count and population != "member":
+                [(target, number)] = locations
+                missed.write(f"{group}\t{path}\t{line}\t{target}:{number}\t{symbol}\t{count - found - repeated}\n")
+    for group in ("site-calls", "site-types", "variant-types", "import-calls", "import-types",
+                  "member-calls", "member-types"):
+        total, found, repeated, unknown = (
+            totals[(group, value)] for value in ("total", "found", "repeated", "unknown"))
+        if total:
+            judged = total - unknown
+            shares = (f"{100 * count / judged:.1f}" if judged else "-" for count in (found, found + repeated))
+            share, covered = shares
+            print(f"{corpus}\t{language}\t{group}\tall\t{total}\t{found}\t{judged - found - repeated}\t{unknown}\t{share}\t{repeated}\t{covered}")
 
 # Python call sites. SCIP references alone also include imports, passing a function as
 # a value and annotations. Enumerate invocations from the AST independently of the dump.

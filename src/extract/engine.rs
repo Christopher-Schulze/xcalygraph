@@ -13,7 +13,8 @@
 //!   (constructed type), `@binding.call` (result of a call), `@binding.range` (element of the
 //!   named collection), `@binding.chain` (Rust value recorded as a chain), or only a name for
 //!   Rust local shadowing; `@binding.leaf` marks a Rust pattern name typed by its position in
-//!   the value, `@binding.macro` a typed closure parameter inside macro arguments.
+//!   the value.
+//! - `@macro.tokens`: an unparsed Rust token group, read by `macro_facts` of the Rust fast path.
 //! - `@return` with `@return.type` inside a definition: its declared result type.
 //! - `@field` with `@field.name` and `@field.type` inside a type definition.
 //! - `@env` with `@env.name`; `@package` for the declared package or namespace.
@@ -699,15 +700,6 @@ fn chain_kinds(path: &str) -> Option<ChainKinds> {
             name: "attribute",
             generic: "generic_function",
         })
-    } else if path.ends_with(".go") {
-        Some(ChainKinds {
-            call: "call_expression",
-            callee: "function",
-            member: "selector_expression",
-            object: "operand",
-            name: "field",
-            generic: "generic_function",
-        })
     } else {
         None
     }
@@ -893,13 +885,6 @@ fn tagged_chain_of(
                 tries = 0;
             }
             node = node.named_child(0)?;
-        } else if !rust
-            && path.ends_with(".go")
-            && matches!(kind, "index_expression" | "slice_expression")
-        {
-            // `stmts[i]` and `stmts[i:j]` stay elements of `stmts`: Go container types already
-            // collapse to their element type, so indexing continues the chain unchanged.
-            node = node.child_by_field_name("operand")?;
         } else {
             steps.push((
                 node.utf8_text(source).unwrap_or_default().into(),
@@ -946,30 +931,6 @@ fn ordered_field_position(field: Node) -> Option<u32> {
         }
     }
     None
-}
-
-/// Full path before `name` inside a Rust token tree (`a::b` of `a::b::f(x)`, `super` of
-/// `super::f(x)`); one plain segment needs no path.
-fn token_tree_path(name: Node, source: &[u8]) -> Option<String> {
-    let mut segments = Vec::new();
-    let mut head = name;
-    while let Some(separator) = head.prev_sibling().filter(|node| node.kind() == "::")
-        && let Some(parent) = separator.prev_sibling()
-    {
-        if !matches!(parent.kind(), "identifier" | "self" | "super" | "crate") {
-            return None;
-        }
-        segments.push(parent.utf8_text(source).ok()?);
-        head = parent;
-    }
-    if head.prev_sibling().is_some_and(|node| node.kind() == "$")
-        || segments.len() < 2 && !matches!(segments.first(), Some(&("super" | "crate")))
-    {
-        return None;
-    }
-    segments.reverse();
-    let path = segments.join("::");
-    (path.len() <= facts::QUALIFIER_TEXT_BUDGET).then_some(path)
 }
 
 /// `(#parent? @capture "kind" "grandparent kind"...)`: a pattern rooted at the declaration with
@@ -1053,6 +1014,7 @@ fn collect(
     let mut imports: FastMap<usize, RawImport> = FastMap::default();
     let mut bindings: FastMap<usize, RawBinding> = FastMap::default();
     let mut returns: Vec<(usize, String)> = Vec::new();
+    let mut macro_groups: Vec<usize> = Vec::new();
     let mut fields: FastMap<usize, RawField> = FastMap::default();
     let mut variants: FastMap<usize, RawVariantField> = FastMap::default();
     let mut envs = FastMap::default();
@@ -1198,6 +1160,10 @@ fn collect(
         }) else {
             continue;
         };
+        if primary == "macro.tokens" {
+            macro_groups.push(primary_node.start_byte());
+            continue;
+        }
         let get = |wanted: &str| {
             captures
                 .iter()
@@ -1289,37 +1255,6 @@ fn collect(
                 );
                 continue;
             }
-            // Rust macro token trees: `.method(...)` after anything but a plain receiver name
-            // (`a.b().len()`) has an unknown receiver; query anchors skip the anonymous `.`.
-            // The anchor also skips anonymous `::` and keywords such as `default`, so a type
-            // before `::default()` must not be mistaken for the called identifier.
-            if path.ends_with(".rs")
-                && primary_node.kind() == "token_tree"
-                && (get("qualifier").is_none()
-                    || name
-                        .prev_sibling()
-                        .is_some_and(|previous| previous.kind() == "."))
-                && name
-                    .next_sibling()
-                    .is_none_or(|next| next.id() != primary_node.id())
-            {
-                continue;
-            }
-            #[cfg(feature = "lang-rust")]
-            let macro_receiver = (path.ends_with(".rs") && primary_node.kind() == "token_tree")
-                .then(|| super::lang::rust::macro_receiver(name, source))
-                .flatten();
-            #[cfg(not(feature = "lang-rust"))]
-            let macro_receiver: Option<String> = None;
-            if primary_node.kind() == "token_tree"
-                && get("qualifier").is_none()
-                && macro_receiver.is_none()
-                && name
-                    .prev_sibling()
-                    .is_some_and(|previous| previous.kind() == ".")
-            {
-                continue;
-            }
             if elixir && kind == "call" && in_type_specification(name, source) {
                 continue;
             }
@@ -1365,14 +1300,21 @@ fn collect(
             if priority(kind) < priority(reference.kind) {
                 continue;
             }
-            // `Item` in `Iterator<Item = T>` names a member of that trait, nothing in scope.
+            // `Item` in `Iterator<Item = T>` and `Iterator<Item: Bound>` names a member of that
+            // trait, `type Item;` declares one: nothing in scope. `_` names nothing at all.
             if path.ends_with(".rs")
                 && kind == Some(RefKind::Type)
-                && name.parent().is_some_and(|parent| {
-                    parent.kind() == "type_binding"
-                        && parent.child_by_field_name("name").map(|node| node.id())
-                            == Some(name.id())
-                })
+                && (name_text == "_"
+                    || name.parent().is_some_and(|parent| match parent.kind() {
+                        "type_binding" | "associated_type" => {
+                            parent.child_by_field_name("name").map(|node| node.id())
+                                == Some(name.id())
+                        }
+                        "type_arguments" => name
+                            .next_named_sibling()
+                            .is_some_and(|bounds| bounds.kind() == "trait_bounds"),
+                        _ => false,
+                    }))
             {
                 continue;
             }
@@ -1399,90 +1341,6 @@ fn collect(
                         })))
             {
                 continue;
-            }
-            // Macro token trees: a `::` pair is one reference to its leaf. Mid-chain pairs
-            // (the leaf is itself followed by `::`), call groups and macro calls report
-            // through their own captures; `$x` metavariables are no paths. The type use of
-            // the chain head drops mid-chain segments the same way.
-            if path.ends_with(".rs")
-                && kind == Some(RefKind::Value)
-                && matches!(primary_node.kind(), "identifier" | "primitive_type")
-                && primary_node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "token_tree")
-            {
-                // Primitive leaves are no macro identifiers; the fast path never emits them.
-                if primary_node.kind() == "primitive_type" {
-                    continue;
-                }
-                let followed = |offset: usize| {
-                    let mut next = name;
-                    for _ in 0..offset {
-                        next = next.next_sibling()?;
-                    }
-                    Some(next)
-                };
-                let followed_call_group = followed(1).is_some_and(|next| {
-                    next.kind() == "token_tree"
-                        && next
-                            .utf8_text(source)
-                            .is_ok_and(|text| text.starts_with('('))
-                });
-                let followed_macro = followed(1).is_some_and(|next| next.kind() == "!")
-                    && followed(2).is_some_and(|next| {
-                        next.kind() == "token_tree"
-                            && next
-                                .utf8_text(source)
-                                .is_ok_and(|text| text.starts_with('('))
-                    });
-                let mid_chain = followed(1).is_some_and(|next| next.kind() == "::");
-                let metavariable = get("qualifier")
-                    .and_then(|qualifier| qualifier.prev_sibling())
-                    .is_some_and(|before| before.kind() == "$");
-                // Tree-sitter `.` anchors ignore anonymous nodes: turbofish shapes
-                // (`f::<T>`, `None::<&str>`) false-match across `<`. The pair is real only
-                // when the leaf's previous sibling is the `::` whose own previous sibling
-                // is the qualifier (`A::B`; whitespace is no node, `A :: B` stays a path).
-                let broken_chain = name
-                    .prev_sibling()
-                    .filter(|separator| separator.kind() == "::")
-                    .and_then(|separator| separator.prev_sibling())
-                    .is_none_or(|before| {
-                        Some(before.id()) != get("qualifier").map(|qualifier| qualifier.id())
-                    });
-                if mid_chain
-                    || followed_call_group
-                    || followed_macro
-                    || metavariable
-                    || broken_chain
-                {
-                    continue;
-                }
-            }
-            if path.ends_with(".rs")
-                && kind == Some(RefKind::Type)
-                && primary_node.kind() == "identifier"
-                && primary_node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "token_tree")
-            {
-                // Chain heads only: mid-chain segments and `$` metavariables drop, and the
-                // head is real only when a strict `::`+identifier sibling chain follows
-                // (turbofish `f::<T>` and `<T as X>::MAX` false-match across `<`/`>`).
-                let mid_chain = name
-                    .prev_sibling()
-                    .is_some_and(|before| before.kind() == "::");
-                let metavariable = name
-                    .prev_sibling()
-                    .is_some_and(|before| before.kind() == "$");
-                let chain_head = name
-                    .next_sibling()
-                    .filter(|separator| separator.kind() == "::")
-                    .and_then(|separator| separator.next_sibling())
-                    .is_some_and(|leaf| leaf.kind() == "identifier");
-                if mid_chain || metavariable || !chain_head {
-                    continue;
-                }
             }
             reference.kind = kind;
             reference.arity = match kind {
@@ -1516,12 +1374,6 @@ fn collect(
             };
             reference.line = row(name);
             if let Some(qualifier) = get("qualifier") {
-                #[cfg(feature = "lang-go")]
-                let qualifier = if path.ends_with(".go") {
-                    super::lang::go::composite_receiver_type(qualifier, source).unwrap_or(qualifier)
-                } else {
-                    qualifier
-                };
                 let linked = (path.ends_with(".rs")
                     && kind == Some(RefKind::Call)
                     && qualifier.end_byte() - qualifier.start_byte()
@@ -1540,6 +1392,12 @@ fn collect(
                     } else {
                         source_text
                     };
+                    #[cfg(feature = "lang-go")]
+                    if path.ends_with(".go") {
+                        return std::borrow::Cow::Owned(crate::domain::go_text::receiver(
+                            source_text,
+                        ));
+                    }
                     #[cfg(feature = "lang-typescript")]
                     if super::lang::typescript::is_typescript_path(path)
                         && source_text.contains('\\')
@@ -1555,32 +1413,10 @@ fn collect(
                         std::borrow::Cow::Borrowed(source_text)
                     }
                 };
-                // A scoped pair inside a macro token tree qualifies through its whole
-                // `::` chain, not through the single captured segment (`a::b` of `a::b::c`).
-                let macro_chain = (path.ends_with(".rs")
-                    && kind == Some(RefKind::Value)
-                    && primary_node.kind() == "identifier"
-                    && primary_node
-                        .parent()
-                        .is_some_and(|parent| parent.kind() == "token_tree"))
-                .then(|| token_tree_path(name, source))
-                .flatten();
-                let self_module = path.ends_with(".rs")
-                    && kind == Some(RefKind::Value)
-                    && primary_node.kind() == "identifier"
-                    && primary_node
-                        .parent()
-                        .is_some_and(|parent| parent.kind() == "token_tree")
-                    && macro_chain.is_none()
-                    && text(qualifier) == "self";
                 reference.qualifier = Some(
-                    macro_chain
-                        .or(linked)
+                    linked
                         .unwrap_or_else(|| {
                             let text = qualifier_text();
-                            if self_module {
-                                return "self::".to_owned();
-                            }
                             // The path `self::f` is no receiver, unlike `self.f()`.
                             if text == "self"
                                 && qualifier
@@ -1588,6 +1424,9 @@ fn collect(
                                     .is_some_and(|parent| parent.kind() == "scoped_identifier")
                             {
                                 return "self::".to_owned();
+                            }
+                            if path.ends_with(".go") {
+                                return text.into_owned();
                             }
                             if text.len() > facts::QUALIFIER_TEXT_BUDGET
                                 && text.chars().nth(facts::QUALIFIER_TEXT_BUDGET).is_some()
@@ -1599,12 +1438,6 @@ fn collect(
                         })
                         .into(),
                 );
-            }
-            if path.ends_with(".rs")
-                && primary_node.kind() == "token_tree"
-                && let Some(scoped) = macro_receiver.or_else(|| token_tree_path(name, source))
-            {
-                reference.qualifier = Some(scoped.into());
             }
             if path.ends_with(".jl")
                 && kind == Some(RefKind::Call)
@@ -1756,13 +1589,6 @@ fn collect(
                             entry.call = false;
                             entry.try_result = false;
                         }
-                    } else if let (Some(base), Some(field)) =
-                        (get("binding.base"), get("binding.field"))
-                    {
-                        entry.type_name = Some(
-                            format!("{}{}.{}", facts::TYPEOF_PREFIX, text(base), text(field))
-                                .into(),
-                        );
                     } else if let Some(node) = get("binding.ctor") {
                         // A constructor call fixes the type as firmly as a declaration.
                         entry.type_name = Some(type_name(text(node)).into());
@@ -1819,42 +1645,6 @@ fn collect(
                                 .and_then(|call| call.parent())
                                 .is_some_and(|parent| parent.kind() == "try_expression");
                         entry.declared = false;
-                        if primary_node.kind() == "short_var_declaration"
-                            && path.ends_with(".go")
-                            && let Some(left) = primary_node.child_by_field_name("left")
-                            && let Some(right) = primary_node.child_by_field_name("right")
-                            && left.named_child_count() > 1
-                            && right
-                                .named_children(&mut right.walk())
-                                .filter(|n| !n.is_extra())
-                                .count()
-                                == 1
-                            && let Some(call) = entry.type_name
-                        {
-                            for (slot, name) in left
-                                .named_children(&mut left.walk())
-                                .filter(|n| !n.is_extra())
-                                .enumerate()
-                                .skip(1)
-                            {
-                                if name.kind() == "identifier" && text(name) != "_" {
-                                    bindings.insert(
-                                        name.id(),
-                                        RawBinding {
-                                            position: name.start_byte(),
-                                            name: Some(Name::new(text(name))),
-                                            type_name: Some(
-                                                format!("{}{slot}:{call}", facts::GO_RESULT_PREFIX)
-                                                    .into(),
-                                            ),
-                                            line,
-                                            call: true,
-                                            ..RawBinding::default()
-                                        },
-                                    );
-                                }
-                            }
-                        }
                     } else if let Some(node) = get("binding.chain") {
                         #[cfg(feature = "lang-rust")]
                         if entry.type_name.is_none() {
@@ -1868,18 +1658,6 @@ fn collect(
                         }
                         #[cfg(not(feature = "lang-rust"))]
                         let _ = node;
-                    } else if get("binding.macro").is_some() {
-                        #[cfg(feature = "lang-rust")]
-                        {
-                            entry.type_name =
-                                super::lang::rust::macro_parameter_type(primary_node, source)
-                                    .and_then(|declared| declared_type(path, &declared))
-                                    .map(Name::from);
-                            entry.declared = true;
-                        }
-                        if entry.type_name.is_none() {
-                            entry.name = None;
-                        }
                     } else if get("binding.leaf").is_some() {
                         #[cfg(feature = "lang-rust")]
                         {
@@ -2367,6 +2145,10 @@ fn collect(
         unprove_rebound_bindings(root, &mut bindings);
     }
     test_definitions.extend(setup_suites.into_values());
+    #[cfg(feature = "lang-rust")]
+    if !macro_groups.is_empty() {
+        collect_macro_tokens(source, hooks, &macro_groups, &mut refs, &mut bindings);
+    }
     let doc = file_doc(root, source);
     let mut parsed = assemble(Assembly {
         hooks,
@@ -2390,6 +2172,12 @@ fn collect(
         python_list_locals,
         python_list_lambdas,
         python_list_globals,
+        #[cfg(feature = "lang-go")]
+        go_locals: if path.ends_with(".go") {
+            super::lang::go::locals(root, source)
+        } else {
+            Vec::new()
+        },
     });
     #[cfg(feature = "lang-go")]
     if path.ends_with(".go") {
@@ -2754,6 +2542,50 @@ fn js_setup_suite<'tree>(
     (!title.is_empty() && !title.contains('\\')).then(|| (suite, title.to_owned(), hook_callee))
 }
 
+/// References and typed closure parameters inside macro arguments.
+#[cfg(feature = "lang-rust")]
+fn collect_macro_tokens(
+    source: &[u8],
+    hooks: &Hooks,
+    groups: &[usize],
+    refs: &mut FastMap<usize, RawRef>,
+    bindings: &mut FastMap<usize, RawBinding>,
+) {
+    let found = super::fast::rust::macro_facts(source, hooks, groups);
+    // Keys above every node address stay clear of the captured nodes.
+    let key = |byte: u32| usize::MAX - byte as usize;
+    for reference in found.references {
+        let entry = refs.entry(key(reference.byte)).or_default();
+        if priority(Some(reference.kind)) < priority(entry.kind) {
+            continue;
+        }
+        *entry = RawRef {
+            kind: Some(reference.kind),
+            name: reference.name.into(),
+            source_identity: reference.identity,
+            qualifier: reference.qualifier.map(Name::from),
+            position: reference.byte as usize,
+            line: reference.line,
+            arity: facts::NO_ARITY,
+            ..RawRef::default()
+        };
+    }
+    for parameter in found.parameters {
+        bindings.insert(
+            key(parameter.byte),
+            RawBinding {
+                name: Some(parameter.name.into()),
+                type_name: Some(parameter.declared.into()),
+                declared: true,
+                position: parameter.byte as usize,
+                line: parameter.line,
+                visibility: Some(parameter.visibility),
+                ..RawBinding::default()
+            },
+        );
+    }
+}
+
 struct Assembly<'a, 'tree> {
     hooks: &'a Hooks,
     path: &'a str,
@@ -2776,6 +2608,8 @@ struct Assembly<'a, 'tree> {
     python_list_locals: Vec<(usize, String)>,
     python_list_lambdas: Vec<(usize, usize, String)>,
     python_list_globals: Vec<(usize, String)>,
+    #[cfg(feature = "lang-go")]
+    go_locals: Vec<super::lang::go::Local>,
 }
 
 fn assemble(assembly: Assembly) -> Parsed {
@@ -2801,6 +2635,8 @@ fn assemble(assembly: Assembly) -> Parsed {
         python_list_locals,
         python_list_lambdas,
         python_list_globals,
+        #[cfg(feature = "lang-go")]
+        go_locals,
     } = assembly;
     let text = |node: Node| node.utf8_text(source).unwrap_or_default();
     let mut defs: Vec<RawDef> = defs
@@ -3056,7 +2892,7 @@ fn assemble(assembly: Assembly) -> Parsed {
                 || (symbol.kind == Some(SymKind::Method)
                     && symbol.parent.is_some_and(|parent| {
                         let parent_kind = symbols[parent as usize].kind;
-                        parent_kind == Some(SymKind::Mod)
+                        (parent_kind == Some(SymKind::Mod) && !path.ends_with(".rs"))
                             || (elixir && parent_kind == Some(SymKind::Class))
                     }))
         })
@@ -3219,6 +3055,16 @@ fn assemble(assembly: Assembly) -> Parsed {
                 let Some(current) = scope else { return true };
                 scope = symbols[current as usize].parent;
             }
+        });
+    }
+    #[cfg(feature = "lang-go")]
+    if !go_locals.is_empty() {
+        let shadows = super::lang::go::Shadows::new(&go_locals, scope_of);
+        facts_refs.retain(|entry| {
+            let reference = &entry.reference;
+            !matches!(reference.kind, RefKind::Value | RefKind::Call)
+                || reference.qualifier.is_some()
+                || !shadows.hide(&reference.name, entry.position, reference.scope)
         });
     }
     if !locals.is_empty() {
@@ -3586,6 +3432,8 @@ fn assemble(assembly: Assembly) -> Parsed {
             })
         })
         .collect();
+    #[cfg(feature = "lang-go")]
+    facts_bindings.extend(super::lang::go::bindings(go_locals, &refs, scope_of));
     if !locals.is_empty() && matches!(path.rsplit('.').next(), Some("js" | "jsx" | "mjs" | "cjs")) {
         js_import_shadows(
             &facts_imports,
@@ -3797,6 +3645,7 @@ fn is_primary(name: &str) -> bool {
                 | "env"
                 | "package"
                 | "literal"
+                | "macro.tokens"
         )
 }
 
@@ -4987,6 +4836,9 @@ fn is_null_alternative(path: &str, alternative: &str) -> bool {
 /// The one type a declaration proves: `Left | null` is `Left`, a union of two values or a composed
 /// type proves none. `Some("elements:T")` for an array left over from such a union.
 pub fn declared_type(path: &str, text: &str) -> Option<String> {
+    if path.ends_with(".go") {
+        return Some(crate::domain::go_text::shape(text));
+    }
     let normalized = facts::normalize_space(text);
     if path.ends_with(".rs") && full_rust_type(&normalized) {
         return Some(format!("{}{normalized}", facts::FULL_TYPE_PREFIX));

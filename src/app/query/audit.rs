@@ -392,8 +392,15 @@ fn unreferenced(
         };
         if symbol.exported == 0 {
             // A name with ambiguous references may be one of their targets; a type whose members
-            // are used from outside (`Type.CONSTANT`, static imports) is alive.
-            if incoming().next().is_none()
+            // are used from outside (`Type.CONSTANT`, static imports) is alive. Its own members
+            // constructing it (`fn new() -> Self`) keep nothing alive.
+            let own = |user: u32| {
+                kind.is_type()
+                    && parts().any(|part| {
+                        user == part || index.derived.members(part).any(|member| member == user)
+                    })
+            };
+            if incoming().all(|edge| own(edge.node))
                 && !index.derived.is_ambiguous_name(index.string(symbol.name))
                 && !(kind.is_type()
                     && parts().any(|part| {

@@ -639,8 +639,13 @@ fn identifier_continue(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }
 
+#[inline]
 fn comment_end(text: &[u8], start: usize, limit: usize) -> Option<usize> {
     let tail = text.get(start..limit)?;
+    // Runs once per byte of text: most bytes leave here.
+    if !matches!(tail.first(), Some(b'/' | b'<')) {
+        return None;
+    }
     if tail.starts_with(b"//") {
         return Some(
             start

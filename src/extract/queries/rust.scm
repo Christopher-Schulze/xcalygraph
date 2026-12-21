@@ -166,8 +166,6 @@
   (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
 ])
 (reference_pattern (identifier) @binding.name @binding.leaf @binding)
-; `|dir: Dir, mut cmd: Command| ..` inside macro arguments.
-(token_tree (identifier) @binding.name @binding.macro @binding . ":")
 (closure_parameters [
   (identifier) @binding.name @binding.leaf @binding
   (ref_pattern (identifier) @binding.name @binding.leaf @binding)
@@ -189,29 +187,23 @@
   (token_tree . (string_literal) @env.name)
   (#any-of? @_macro "env" "option_env")) @env
 
-; Identifiers used as values in callback positions: arguments, literals, returns, assignments.
+; Identifiers used as values in callback positions: arguments, literals, returns, assignments,
+; results of a match arm.
+(match_arm value: (identifier) @name @reference.value)
 (arguments (identifier) @name @reference.value)
 (field_initializer value: (identifier) @name @reference.value)
 (let_declaration value: (identifier) @name @reference.value)
 (return_expression (identifier) @name @reference.value)
 (reference_expression value: (identifier) @name @reference.value)
 
-; Calls and values inside macro arguments (`vec![f(x)]`, `assert_eq!(parse(x), Store::open(p))`):
-; the token tree is unparsed, so an identifier directly followed by a parenthesized group is a
-; call (the group is the call node, so its size is the argument count), `recv.method(...)` and
-; `Path::name(...)` qualified calls.
-((token_tree (identifier) @name . (token_tree) @reference.call)
- (#match? @reference.call "^\\("))
-((token_tree (identifier) @qualifier . "." . (identifier) @name . (token_tree) @reference.call)
- (#match? @reference.call "^\\("))
-((token_tree (identifier) @qualifier . "::" . [(identifier) (primitive_type)] @name . (token_tree) @reference.call)
- (#match? @reference.call "^\\("))
-; Scoped paths inside macro arguments without a call group (`matches!(x, Env::A | Env::B)`,
-; `vec![Env::A]`): the leaf pair of a `::` chain is a value reference whose qualifier the
-; engine rebuilds from the token chain; mid-chain pairs, call groups and `$` metavariables
-; are dropped in `src/extract/engine.rs`. The chain head is a type use of its own.
-((token_tree [(identifier) (primitive_type) (self) (super) (crate)] @qualifier . "::" . [(identifier) (primitive_type)] @name @reference.value))
-((token_tree (identifier) @name @reference.type . "::" . (identifier)))
+; Macro and attribute arguments (`vec![f(x)]`, `assert_eq!(parse(x), Store::open(p))`) are
+; unparsed token trees: `macro_facts` (`src/extract/fast/rust.rs`) reads their calls, paths and
+; types for both extraction paths.
+[
+  (macro_invocation (token_tree) @macro.tokens)
+  (macro_rule right: (token_tree) @macro.tokens)
+  (attribute arguments: (token_tree) @macro.tokens)
+]
 (shorthand_field_initializer (identifier) @name @reference.value)
 ; Scoped paths in expression and pattern position carry two relations: the head names its
 ; type or module (`Type::assoc` uses the type), and the leaf is the precise target with the
@@ -226,4 +218,8 @@
  (#match? @name "^[A-Z]")
  (#not-match? @name "^(Self|default|union)$"))
 (tuple_struct_pattern type: (scoped_identifier path: (identifier) @name)) @reference.type
+; `Enum::Variant { .. }` and associated types: the head names its type there, too.
+((scoped_type_identifier path: (identifier) @name) @reference.type
+ (#match? @name "^[A-Z]")
+ (#not-match? @name "^(Self|default|union)$"))
 (scoped_identifier path: (_) @qualifier name: (identifier) @name) @reference.value

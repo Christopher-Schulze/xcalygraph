@@ -3,23 +3,6 @@
 use super::Ids;
 use super::*;
 
-thread_local! {
-    static RUST_ALIAS_STACK: std::cell::RefCell<std::collections::HashSet<(u32, usize, usize)>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-}
-
-struct RustAliasVisit {
-    key: (u32, usize, usize),
-}
-
-impl Drop for RustAliasVisit {
-    fn drop(&mut self) {
-        RUST_ALIAS_STACK.with(|stack| {
-            stack.borrow_mut().remove(&self.key);
-        });
-    }
-}
-
 /// The variable or path behind `(*x)` and `(&x)`; any other receiver stays as written.
 pub(super) fn borrowed_place(receiver: &str) -> &str {
     receiver
@@ -206,6 +189,73 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        self.rust_glob_names(file, &key, imports);
+    }
+
+    /// Names a glob brings in besides the items of its module: re-exports, and for an enclosing
+    /// module (`use super::*`) its private imports and child modules, too.
+    fn rust_glob_names(&self, file: u32, key: &str, imports: &mut Imports) {
+        let mut at = 0;
+        while let Some(&module) = imports.globs.get(at) {
+            at += 1;
+            let glob_key = self.modules.modules[module as usize].key.as_str();
+            let encloses = key.strip_prefix(glob_key).is_some_and(|rest| {
+                rest.is_empty() || rest.starts_with("::") || glob_key.ends_with("::")
+            });
+            for &source in self.modules.files_of(module) {
+                let Some(facts) = self.facts(source).filter(|_| source != file) else {
+                    continue;
+                };
+                for import in facts.imports.iter().filter(|import| {
+                    (encloses || import.reexport)
+                        && !facts.symbols.iter().any(|symbol| {
+                            symbol.line <= import.line && import.line <= symbol.end_line
+                        })
+                }) {
+                    let segments: Vec<&str> =
+                        import.spec.split("::").filter(|s| !s.is_empty()).collect();
+                    let Some(name) = import.names.first() else {
+                        continue;
+                    };
+                    let local = import.alias.as_ref().unwrap_or(name);
+                    if imports.names.contains_key(local.as_str()) {
+                        continue;
+                    }
+                    let target = if segments.is_empty() {
+                        self.rust_root_segment(source, name)
+                    } else {
+                        self.rust_path(source, &segments).and_then(|base| {
+                            match (&base, name.as_str()) {
+                                (Target::Module(module), "*") => {
+                                    if !imports.globs.contains(module) {
+                                        imports.globs.push(*module);
+                                    }
+                                    None
+                                }
+                                (_, "*") => None,
+                                _ => self.rust_member(source, &base, name),
+                            }
+                        })
+                    };
+                    if let Some(target) = target {
+                        imports.names.insert(local.to_string(), target);
+                    }
+                }
+                for symbol in facts.symbols.iter().filter(|symbol| {
+                    encloses
+                        && symbol.parent.is_none()
+                        && symbol.kind() == SymKind::Mod
+                        && symbol.flags & facts::FLAG_DECLARATION != 0
+                }) {
+                    if let Some(child) = self.rust_child(glob_key, &symbol.name) {
+                        imports
+                            .names
+                            .entry(symbol.name.to_string())
+                            .or_insert(Target::Module(child));
+                    }
+                }
+            }
+        }
     }
 
     /// The imports as the reference sees them, when its first name is bound by several `use`
@@ -322,12 +372,6 @@ impl<'a> Index<'a> {
         let Some(_guard) = DepthGuard::enter() else {
             return Ids::new();
         };
-        let key = (symbol, name.as_ptr() as usize, name.len());
-        let inserted = RUST_ALIAS_STACK.with(|stack| stack.borrow_mut().insert(key));
-        if !inserted {
-            return Ids::new();
-        }
-        let _visit = RustAliasVisit { key };
         let Some((_, aliased)) = record.signature.split_once('=') else {
             return Ids::new();
         };
@@ -558,7 +602,9 @@ impl<'a> Index<'a> {
                     .into_iter()
                     .filter(|&symbol| {
                         let member = &self.symbols[symbol as usize];
-                        member.kind != SymKind::Mod || member.flags & facts::FLAG_DECLARATION == 0
+                        // `type Item = ..` of an `impl` belongs to its owner, not to the module.
+                        (member.kind != SymKind::Mod || member.flags & facts::FLAG_DECLARATION == 0)
+                            && !self.rust_associated_type(symbol)
                     })
                     .collect();
                 if found.is_empty() {

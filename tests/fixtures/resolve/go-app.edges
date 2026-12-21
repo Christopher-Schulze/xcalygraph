@@ -4,7 +4,6 @@ Store -mentions?-> internal/store.Store.Get @7
 Store -references-> file:internal/store/store.go @7
 cmd/app.main -calls-> internal/store.NewStore @6
 cmd/app.main -calls-> internal/store.Store.Len @10
-internal/database.Client.Log -uses-> internal/database.Client @15
 internal/database.Connect -uses-> internal/database.Client @9
 internal/store.Drain -uses-> internal/store.ReadCloser @11
 internal/store.Drain -uses-> internal/store.Reader.Len @12
@@ -18,8 +17,6 @@ internal/store.Store -uses-> internal/database.Client @19
 internal/store.Store -uses-> internal/store.Row @18
 internal/store.Store.Get -calls-> internal/database.Client.Log @32
 internal/store.Store.Get -uses-> internal/store.Row @30
-internal/store.Store.Get -uses-> internal/store.Store @30
-internal/store.Store.Len -uses-> internal/store.Store @36
 internal/store.TestGet -tests-> internal/store.NewStore @6
 internal/store.TestGet -tests-> internal/store.Store.Get @7
 internal/store.count -calls-> internal/store.Reader.Len @39

@@ -336,8 +336,12 @@ pub const RUST_CONTAINERS: [&str; 18] = [
 /// Marks a declared Rust type kept with its arguments, because a standard container or tuple
 /// says nothing without them (`type:Option<Store>`).
 pub const FULL_TYPE_PREFIX: &str = "type:";
-/// Non-leading result of one Go call. Slot zero keeps the ordinary call binding.
+/// Non-leading result of one Go call (`go-result:1:load()`); slot zero is the call itself.
 pub const GO_RESULT_PREFIX: &str = "go-result:";
+/// Second variable of a Go range loop: an element of the ranged expression.
+pub const GO_RANGE_PREFIX: &str = "range:";
+/// Only variable of a Go range loop: a value of a channel or one-value iterator.
+pub const GO_RANGE_FIRST_PREFIX: &str = "range-first:";
 /// A binding takes the type of an expression (Objective-C `__typeof__`, Go field selection).
 pub const TYPEOF_PREFIX: &str = "typeof:";
 /// Chain steps that are no member access: an item of a loop, an indexed element, the value inside

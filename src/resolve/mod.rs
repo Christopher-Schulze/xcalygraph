@@ -7,6 +7,7 @@ mod chains;
 pub mod derive;
 mod dotnet;
 mod go;
+mod go_values;
 mod imports;
 mod js;
 mod julia;
@@ -47,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 208;
+pub const RESOLVE_VERSION: u32 = 209;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1769,44 +1770,9 @@ impl<'a> Index<'a> {
                 }
                 (types, confidence)
             })
-            .filter(|(types, _)| {
-                // A bare Rust name never reaches an associated type: `I` is a generic parameter.
-                self.file_type(file) != Some(FileType::Rust)
-                    || name.contains("::")
-                    || !types
-                        .iter()
-                        .all(|&symbol| self.rust_associated_type(symbol))
-            })
     }
 
-    /// A bare Rust type name is a generic parameter or a type in scope, never an associated type.
-    fn without_rust_associated_types(
-        &self,
-        file_type: Option<FileType>,
-        reference: &Ref,
-        outcome: Outcome,
-    ) -> Outcome {
-        if reference.kind != RefKind::Type
-            || reference.qualifier.is_some()
-            || file_type != Some(FileType::Rust)
-        {
-            return outcome;
-        }
-        match outcome {
-            Outcome::Targets(mut targets, confidence) => {
-                targets.retain(|(target, _)| {
-                    *target >= self.symbols.len() as u32 || !self.rust_associated_type(*target)
-                });
-                if targets.is_empty() {
-                    Outcome::External
-                } else {
-                    Outcome::Targets(targets, confidence)
-                }
-            }
-            outcome => outcome,
-        }
-    }
-
+    /// A `type` item of an `impl` or trait.
     fn rust_associated_type(&self, symbol: u32) -> bool {
         let record = &self.symbols[symbol as usize];
         let local = (symbol - self.base[record.file as usize]) as usize;
@@ -1854,7 +1820,13 @@ impl<'a> Index<'a> {
         } else {
             (Vec::new(), None)
         };
+        let rust = self.file_type(file) == Some(FileType::Rust);
         let nested_visible = |symbol: u32| {
+            // A bare name never reaches an associated type (`Self::Error`): `I` is a generic
+            // parameter, `Error` the type in scope.
+            if rust && self.rust_associated_type(symbol) {
+                return false;
+            }
             if !cfamily {
                 return true;
             }
@@ -2628,31 +2600,24 @@ impl<'a> Index<'a> {
         let mut references = std::mem::take(&mut *lock(&self.input.refs[file as usize]));
         let linked_chains = (file_type == Some(FileType::Rust))
             .then(|| self.linked_rust_chains(file, imports, &references));
+        // A type named only by a `use` line (a re-export, a trait in scope for its methods) is
+        // used there. Every other reference of the file is better evidence, so imports come last
+        // and add only targets the file, or the function around the `use`, does not reach otherwise.
+        let first_import = references.len();
         if file_type == Some(FileType::Rust) {
-            let import_scope = |line: u32| {
-                facts
-                    .symbols
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, symbol)| symbol.line <= line && line <= symbol.end_line)
-                    .min_by_key(|(_, symbol)| symbol.end_line - symbol.line)
-                    .and_then(|(index, symbol)| {
-                        (symbol.kind() != SymKind::Mod).then_some(index as u32)
-                    })
-            };
             for import in &facts.imports {
-                for name in &import.names {
-                    let text = name.as_str();
-                    if text == "*" || !text.starts_with(|ch: char| ch.is_ascii_uppercase()) {
-                        continue;
-                    }
-                    let qualifier =
-                        (!import.spec.is_empty()).then(|| Name::new(import.spec.as_str()));
+                let types = import
+                    .names
+                    .iter()
+                    .filter(|name| name.starts_with(|ch: char| ch.is_ascii_uppercase()));
+                let mut scope = None;
+                for name in types {
                     references.push(Ref {
                         kind: RefKind::Type,
                         name: *name,
-                        qualifier,
-                        scope: import_scope(import.line),
+                        qualifier: (!import.spec.is_empty())
+                            .then(|| Name::new(import.spec.as_str())),
+                        scope: *scope.get_or_insert_with(|| enclosing_item(facts, import.line)),
                         line: import.line,
                         byte: facts::NO_BYTE,
                         arity: facts::NO_ARITY,
@@ -2660,9 +2625,24 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        let mut reached: Option<HashSet<(u32, u32)>> = None;
         for (reference_index, reference) in references.iter().enumerate() {
             let local_reference = u32::try_from(reference_index).ok();
-            let source = reference.scope.map_or(file_node, |scope| base + scope);
+            let mut source = reference.scope.map_or(file_node, |scope| base + scope);
+            let mut byte = reference.byte;
+            // A bound of an `impl` header holds in every method below it: its owner is the type.
+            if file_type == Some(FileType::Rust)
+                && reference.kind == RefKind::Implement
+                && let Some(method) = self.symbols.get(source as usize)
+                && method.line > reference.line
+            {
+                source = match self.owner_type(file, reference.scope).as_deref() {
+                    Some(&[owner]) => owner,
+                    _ => file_node,
+                };
+                // Extraction repeats the bound for each method, at the byte of the method.
+                byte = facts::NO_BYTE;
+            }
             if reference.kind == RefKind::Call
                 && reference.qualifier.as_deref() == Some(facts::MACRO_CALL_ARGUMENT)
             {
@@ -2752,23 +2732,18 @@ impl<'a> Index<'a> {
                 self.resolve_julia_base_call(file, imports, facts, reference_index, reference)
             } else {
                 match reference.kind {
-                    RefKind::Call | RefKind::Type => {
-                        let outcome = linked_chains
-                            .as_ref()
-                            .and_then(|chains| chains.get(&reference.byte))
-                            .and_then(|state| self.linked_chain_outcome(state, &reference.name))
-                            .unwrap_or_else(|| {
-                                source_identity.map_or_else(
-                                    || self.resolve_ref(file, imports, reference),
-                                    |identity| {
-                                        self.resolve_source_identity(
-                                            file, imports, reference, identity,
-                                        )
-                                    },
-                                )
-                            });
-                        self.without_rust_associated_types(file_type, reference, outcome)
-                    }
+                    RefKind::Call | RefKind::Type => linked_chains
+                        .as_ref()
+                        .and_then(|chains| chains.get(&reference.byte))
+                        .and_then(|state| self.linked_chain_outcome(state, &reference.name))
+                        .unwrap_or_else(|| {
+                            source_identity.map_or_else(
+                                || self.resolve_ref(file, imports, reference),
+                                |identity| {
+                                    self.resolve_source_identity(file, imports, reference, identity)
+                                },
+                            )
+                        }),
                     // A value reference only counts when it certainly names a symbol: no fallback,
                     // no ambiguity count (most identifiers are locals).
                     RefKind::Value | RefKind::Write | RefKind::Delete | RefKind::ReadWrite => {
@@ -2788,6 +2763,21 @@ impl<'a> Index<'a> {
                         }
                     }
                     RefKind::Inherit => self.resolve_supertype(file, imports, reference),
+                    // `T: Bound` of a Rust function or `impl`: a use of the trait. An `impl Trait
+                    // for Type` line has no scope and becomes an implements relation.
+                    RefKind::Implement
+                        if file_type == Some(FileType::Rust)
+                            && reference.scope.is_some()
+                            && reference.qualifier.is_some() =>
+                    {
+                        self.resolve_type(file, Some(imports), reference.scope, &reference.name)
+                            .map_or(Outcome::Unresolved, |(targets, confidence)| {
+                                Outcome::Targets(
+                                    targets.into_iter().map(|id| (id, confidence)).collect(),
+                                    confidence,
+                                )
+                            })
+                    }
                     RefKind::Path
                         if reference
                             .qualifier
@@ -2931,6 +2921,26 @@ impl<'a> Index<'a> {
                         })
                         .collect();
                     for (target, target_confidence) in targets {
+                        if reference_index >= first_import {
+                            let local = self
+                                .symbols
+                                .get(source as usize)
+                                .is_some_and(|scope| scope.kind != SymKind::Mod);
+                            let user = if local { source } else { file_node };
+                            if !reached
+                                .get_or_insert_with(|| {
+                                    let edges = resolved.edges.iter();
+                                    edges
+                                        .flat_map(|edge| {
+                                            [(edge.source, edge.target), (file_node, edge.target)]
+                                        })
+                                        .collect()
+                                })
+                                .insert((user, target))
+                            {
+                                continue;
+                            }
+                        }
                         // Go T(x) converts a value when T resolves to a type; it does not call T.
                         let kind = if reference.kind == RefKind::Call
                             && self.symbols.get(target as usize).is_some_and(|s| {
@@ -2944,11 +2954,7 @@ impl<'a> Index<'a> {
                         } else {
                             kind
                         };
-                        let self_call = target == source
-                            && file_type == Some(FileType::Go)
-                            && matches!(kind, EdgeKind::Calls | EdgeKind::Tests);
-                        if (target == source && !self_call)
-                            || self.is_trivial(source, target, kind, reference.kind)
+                        if target == source || self.is_trivial(source, target, kind, reference.kind)
                         {
                             continue;
                         }
@@ -3012,7 +3018,7 @@ impl<'a> Index<'a> {
                             kind,
                             confidence: confidence.max(target_confidence),
                             line: reference.line,
-                            byte: reference.byte,
+                            byte,
                             owner: 0,
                         });
                     }
@@ -3910,11 +3916,8 @@ impl<'a> Index<'a> {
                 && self
                     .source_identity_of_symbol(target)
                     .is_some_and(|identity| identity.starts_with("ts-local:"));
-            let rust_type = reference_kind == RefKind::Type
-                && self.file_type(source - symbols) == Some(FileType::Rust);
             return !value_use
                 && !local_type
-                && !rust_type
                 && !matches!(kind, EdgeKind::Calls | EdgeKind::Tests)
                 && target < symbols
                 && self.symbols[target as usize].file == source - symbols;
@@ -3923,29 +3926,10 @@ impl<'a> Index<'a> {
             return false;
         }
         let method = &self.symbols[source as usize];
-        let owner = &self.symbols[target as usize];
-        if reference_kind == RefKind::Type
-            && matches!(
-                self.file_type(method.file),
-                Some(FileType::Rust | FileType::Go)
-            )
-            && owner.kind.is_type()
-        {
-            // Rust and Go compiler references count type annotations, receiver declarations
-            // and impl headers in the type namespace; these remain distinct from the method's
-            // own member edge.
-            return false;
-        }
-        let facts = self.facts(method.file);
-        let local = source - self.base[method.file as usize];
-        let owner_name = facts
-            .and_then(|facts| facts.symbols.get(local as usize))
-            .map(|symbol| symbol.owner.as_ref())
-            .unwrap_or_default();
-        method.kind == SymKind::Method
-            && owner.kind.is_type()
-            && owner_base(owner_name) == owner.name
-            || method.parent == target
+        method.parent == target
+            || method.kind == SymKind::Method
+                && self.symbols[target as usize].kind.is_type()
+                && self.members_direct(target, &method.name).contains(&source)
     }
 
     fn resolve_supertype(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
@@ -4491,6 +4475,13 @@ impl<'a> Index<'a> {
             reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Lisp);
         let kind_ok = |symbol: u32| {
             let candidate = &self.symbols[symbol as usize];
+            // `Error` never means the associated type next to it (`type Error = Error`).
+            if wants_type
+                && self.file_type(file) == Some(FileType::Rust)
+                && self.rust_associated_type(symbol)
+            {
+                return false;
+            }
             if self.file_type(file) == Some(FileType::Lua)
                 && candidate.file == file
                 && (!candidate.exported
@@ -4981,6 +4972,7 @@ impl<'a> Index<'a> {
     ) -> Outcome {
         let name = reference.name.as_str();
         let rust = self.file_type(file) == Some(FileType::Rust);
+        let go = self.file_type(file) == Some(FileType::Go);
         let is_static_method = |member: u32| {
             let symbol = &self.symbols[member as usize];
             symbol.kind == SymKind::Method && static_modifier(&symbol.signature, &symbol.name)
@@ -5037,17 +5029,6 @@ impl<'a> Index<'a> {
             Cow::Owned(qualifier.replace("?->", ".").replace("->", "."))
         } else {
             Cow::Borrowed(qualifier)
-        };
-        // Indexing is type-neutral in Go (`stmts[i]` types as `stmts`): Go container types
-        // collapse to their element type. Rust `Vec<T>` and TypeScript `T[]` do not, so
-        // stripping their index segments would mistype the receiver.
-        let dotted = if self.file_type(file) == Some(FileType::Go) {
-            match chains::without_index_segments(&dotted) {
-                Cow::Owned(stripped) => Cow::Owned(stripped),
-                Cow::Borrowed(_) => dotted,
-            }
-        } else {
-            dotted
         };
         let chain: smallvec::SmallVec<[&str; 4]> = dotted.split('.').map(str::trim).collect();
         let head = chain[0];
@@ -5118,6 +5099,18 @@ impl<'a> Index<'a> {
         {
             return Outcome::External;
         }
+        // `(left, right).cmp(&other)`: a tuple has only standard members.
+        if rust && rust_values::is_tuple(qualifier) {
+            return Outcome::External;
+        }
+        // `termcolor::BufferWriter::stdout()`: a path that leaves the root names no member here.
+        if rust
+            && qualifier.contains("::")
+            && qualifier.split("::").all(is_identifier)
+            && self.rust_external_path(file, imports, qualifier)
+        {
+            return Outcome::External;
+        }
         // `std.heap.ArenaAllocator.init`: a chain through an external import stays external.
         if !shadowed
             && !rust_local
@@ -5152,7 +5145,10 @@ impl<'a> Index<'a> {
         }
         // 5a. Receiver that is itself a call (`Service().run()`, `open(x).read()`): the result
         // type of the call, inferred.
-        if !rust && let Some(callee) = call_receiver(qualifier) {
+        if !rust
+            && !go
+            && let Some(callee) = call_receiver(qualifier)
+        {
             if self.call_result_is_external(
                 file,
                 imports,
@@ -5189,7 +5185,8 @@ impl<'a> Index<'a> {
             }
         }
         // 5b. Receiver chain through calls and getters (`Builder::new().depth(1).build()`).
-        if let Some(steps) = chains::receiver_steps(qualifier)
+        if !go
+            && let Some(steps) = chains::receiver_steps(qualifier)
             && (rust || steps.len() > 1)
             && steps.iter().any(|step| step.call)
         {
@@ -5208,24 +5205,17 @@ impl<'a> Index<'a> {
         let tuple_field = |segment: &str| {
             rust && !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
         };
-        if is_identifier(head)
-            && chain[1..]
-                .iter()
-                .all(|segment| is_identifier(segment) || tuple_field(segment))
+        if go
+            || is_identifier(head)
+                && chain[1..]
+                    .iter()
+                    .all(|segment| is_identifier(segment) || tuple_field(segment))
         {
-            let mut receiver = self.receiver_type(file, imports, reference, &chain);
-            if self.file_type(file) == Some(FileType::Go)
-                && chain.len() == 1
-                && qualifier.ends_with(']')
-                && !qualifier.contains(':')
-                && let Receiver::Known(types, confidence) = &receiver
-                && let Some(element) = self.go_slice_element(types)
-            {
-                receiver = match element {
-                    Receiver::Known(ids, proof) => Receiver::Known(ids, proof.max(*confidence)),
-                    other => other,
-                };
-            }
+            let receiver = if go {
+                self.go_receiver(file, imports, reference, qualifier)
+            } else {
+                self.receiver_type(file, imports, reference, &chain)
+            };
             #[cfg(feature = "lang-typescript")]
             let receiver = match receiver {
                 Receiver::Composite(branches, confidence) => {
@@ -5591,6 +5581,9 @@ impl<'a> Index<'a> {
         reference: &Ref,
         chain: &[&str],
     ) -> Receiver {
+        if self.file_type(file) == Some(FileType::Go) {
+            return self.go_receiver(file, imports, reference, &chain.join("."));
+        }
         let scope = reference.scope;
         let head = chain[0];
         let objc = self.file_type(file) == Some(FileType::ObjC);
@@ -5690,12 +5683,11 @@ impl<'a> Index<'a> {
                     // cannot see (closure parameter, pattern binding) blocked resolution.
                     // A chain walking into an external type fails `External` and stays
                     // external: its receiver is not a project type, whatever the names say.
-                    return if self.file_type(file) == Some(FileType::Rust)
-                        && matches!(
-                            self.rust_binding(file, imports, scope, binding),
-                            Err(chains::ChainFailure::Unknown)
-                        ) {
-                        Receiver::Unknown
+                    return if self.file_type(file) == Some(FileType::Rust) {
+                        match self.rust_binding(file, imports, scope, binding) {
+                            Err(chains::ChainFailure::Unknown) => Receiver::Unknown,
+                            _ => Receiver::External,
+                        }
                     } else if binding.type_name.contains(",#arg") {
                         // An untyped callback parameter whose callee or signature does not
                         // resolve: its type is honestly unknown, never external (TASK 263).
@@ -5706,10 +5698,6 @@ impl<'a> Index<'a> {
                 }
                 None => return Receiver::External,
             }
-        } else if self.file_type(file) == Some(FileType::Go)
-            && let Some(types) = self.go_package_value(file, head)
-        {
-            Some((types, Confidence::Inferred))
         } else if let Some(field) = jvm::has_implicit_this(self.file_type(file))
             .then(|| self.enclosing_field_type(file, scope, head))
             .flatten()
@@ -6017,41 +6005,6 @@ impl<'a> Index<'a> {
             return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
         if let Some(collection) = binding.type_name.strip_prefix("range:") {
-            if self.file_type(file) == Some(FileType::Go) {
-                let element = |types: Ids| -> Option<Ids> {
-                    match self.go_slice_element(&types) {
-                        Some(Receiver::Known(ids, _)) => Some(ids),
-                        Some(_) => None,
-                        None => Some(types),
-                    }
-                };
-                if !is_identifier(collection) {
-                    let steps = chains::receiver_steps(collection)?;
-                    let chain: Vec<&str> = steps.iter().map(|step| step.name).collect();
-                    let reference = Ref {
-                        kind: RefKind::Value,
-                        name: Name::new(chain[0]),
-                        qualifier: None,
-                        scope,
-                        line: binding.line,
-                        byte: binding.value_byte,
-                        arity: facts::NO_ARITY,
-                    };
-                    return match self.receiver_type(file, imports, &reference, &chain) {
-                        Receiver::Known(types, _) => {
-                            element(types).map(|types| (types, Confidence::Inferred))
-                        }
-                        _ => None,
-                    };
-                }
-                if self
-                    .binding(file, scope, collection, binding.line, binding.value_byte)
-                    .is_none()
-                    && let Some(types) = self.go_package_value(file, collection)
-                {
-                    return element(types).map(|types| (types, Confidence::Inferred));
-                }
-            }
             // A const or static collection of this module or an import: its declared element type.
             if self.file_type(file) == Some(FileType::Rust)
                 && self
@@ -6089,14 +6042,6 @@ impl<'a> Index<'a> {
                     .map(|types| (types, Confidence::Inferred));
             }
             let (types, _) = self.binding_type(file, imports, scope, source)?;
-            if self.file_type(file) == Some(FileType::Go)
-                && let Some(element) = self.go_slice_element(&types)
-            {
-                return match element {
-                    Receiver::Known(ids, _) => Some((ids, Confidence::Inferred)),
-                    _ => None,
-                };
-            }
             return Some((types, Confidence::Inferred));
         }
         // A declared array is a container, not a value of its element type.
@@ -6131,12 +6076,6 @@ impl<'a> Index<'a> {
         let awaited = binding.type_name.strip_prefix("await:");
         if let Some((call, _)) = chains::call_binding(awaited.unwrap_or(&binding.type_name)) {
             // Result of a call: resolve the callee, then its declared result type.
-            let (slot, call) = if let Some(encoded) = call.strip_prefix(facts::GO_RESULT_PREFIX) {
-                let (index, call) = encoded.split_once(':')?;
-                (index.parse::<usize>().ok()?, call)
-            } else {
-                (0, call)
-            };
             let reference = receiver_call(call, scope, binding.line, binding.value_byte);
             // Rust constructors by convention (`Type::new()`, `Type::default()`, `Type::with_x()`,
             // `Type::from_x()`): derived or external constructors have no source, yet return
@@ -6154,22 +6093,9 @@ impl<'a> Index<'a> {
                     .flatten()
                     .map(|(types, _)| (types, Confidence::Inferred))
             };
-            let Outcome::Targets(callees, call_confidence) =
-                self.resolve_ref(file, imports, &reference)
-            else {
+            let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &reference) else {
                 return rust_self();
             };
-            if self.file_type(file) == Some(FileType::Go) {
-                let &[(callee, target_confidence)] = callees.as_slice() else {
-                    return None;
-                };
-                if let Some((types, proof)) = self.go_result_type(callee, slot) {
-                    return Some((types, proof.max(call_confidence).max(target_confidence)));
-                }
-                if slot != 0 {
-                    return None;
-                }
-            }
             let Some(&(callee, _)) = callees.first() else {
                 return rust_self();
             };
@@ -6277,9 +6203,12 @@ impl<'a> Index<'a> {
             self.file_type(file),
             Some(FileType::JavaScript | FileType::TypeScript | FileType::Python)
         );
+        // A Go local is visible behind its declaration: `x := x.Next()` reads the outer `x`.
+        let go = self.file_type(file) == Some(FileType::Go);
         let active = |binding: &Binding| {
             *binding.name == *name
                 && binding.line <= line
+                && (!go || byte == facts::NO_BYTE || binding.value_byte < byte)
                 && (!ordered_writes
                     || byte == facts::NO_BYTE
                     || binding.value_byte == facts::NO_BYTE
@@ -7227,6 +7156,21 @@ enum Outcome {
     External,
     Ambiguous,
     Unresolved,
+}
+
+/// Innermost symbol around `line`; `None` at file level.
+/// Symbols are in source order, so a `use` line at the top ends the walk at once.
+fn enclosing_item(facts: &Facts, line: u32) -> Option<u32> {
+    let mut innermost = None;
+    for (index, symbol) in facts.symbols.iter().enumerate() {
+        if symbol.line > line {
+            break;
+        }
+        if symbol.end_line >= line {
+            innermost = Some(index as u32);
+        }
+    }
+    innermost
 }
 
 fn exact(symbol: u32) -> Outcome {

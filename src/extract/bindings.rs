@@ -7,20 +7,9 @@ use tree_sitter::Node;
 /// Byte visibility for the Rust and ECMAScript binding forms emitted by their queries.
 pub(super) fn visibility(path: &str, binding: Node<'_>) -> Option<Range<u32>> {
     let rust = path.ends_with(".rs");
-    let go = path.ends_with(".go");
     let javascript = javascript(path);
-    if !rust && !javascript && !go {
+    if !rust && !javascript {
         return None;
-    }
-    if go {
-        if binding.kind() != "for_statement" {
-            return None;
-        }
-        let mut cursor = binding.walk();
-        let clause = binding
-            .named_children(&mut cursor)
-            .find(|child| child.kind() == "range_clause")?;
-        return bytes(clause.end_byte(), binding.end_byte());
     }
     if rust && matches!(binding.kind(), "identifier" | "shorthand_field_identifier") {
         return pattern_visibility(binding);
@@ -72,7 +61,6 @@ fn pattern_visibility(name: Node<'_>) -> Option<Range<u32>> {
     let mut scrutinee_end = None;
     while let Some(current) = node {
         let limit = match current.kind() {
-            "token_tree" => return bytes(name.end_byte(), current.end_byte()),
             "match_arm" => {
                 let start = name.end_byte();
                 return bytes(start, current.end_byte());

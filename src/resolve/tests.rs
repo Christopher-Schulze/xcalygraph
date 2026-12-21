@@ -3784,6 +3784,30 @@ fn last() {
 }
 
 #[test]
+fn rust_imports_never_reach_an_associated_type_of_the_same_name() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("rust-import-associated")?;
+    root.write("src/lib.rs", "mod items;\nmod user;\n")?;
+    root.write(
+        "src/items.rs",
+        "pub trait Item {}\npub trait Named { type Item; }\nimpl<T: Copy> Named for &T {\n    type Item = u8;\n}\n",
+    )?;
+    root.write(
+        "src/user.rs",
+        "use crate::items::Item;\nstruct Own;\nimpl Item for Own {}\n",
+    )?;
+    let graph = graph_of(root.path())?;
+    let targets: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| graph.symbols.get(edge.target as usize))
+        .filter(|target| target.name == "Item")
+        .map(|target| target.line)
+        .collect();
+    assert_eq!(targets, [1, 1]);
+    Ok(())
+}
+
+#[test]
 fn rust_file_macro_arguments_do_not_prove_a_test_entry() -> io::Result<()> {
     let root = crate::infra::testdir::TestDir::new("rust-test-macro-entry")?;
     root.write(
@@ -4870,7 +4894,273 @@ func (c *Command) Recursive() { c.Recursive() }
     let stmts = targets("UseStmts");
     assert!(stmts.contains(&"Stmt.Run".to_string()), "{stmts:?}");
     assert!(stmts.contains(&"makeStmts".to_string()), "{stmts:?}");
-    assert_eq!(targets("Recursive"), ["Command.Recursive"]);
+    // A recursive call is no use of the method by someone else (`audit`, `show`).
+    assert!(targets("Recursive").is_empty());
+    Ok(())
+}
+
+#[test]
+fn go_values_give_up_one_layer_per_use() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("go-value-layers")?;
+    root.write("go.mod", "module example.com/layers\n\ngo 1.23\n")?;
+    root.write(
+        "types.go",
+        r#"package layers
+
+type Customer struct{ N int }
+func (c Customer) Name() string { return "" }
+type Group []Customer
+func (g Group) Name() string { return "" }
+type Item struct{}
+func (i Item) Run() {}
+type Registry map[string]Item
+func (r Registry) Run() {}
+type Seq func(yield func(int, Item) bool)
+func (s Seq) Run() {}
+type Base struct { Regs map[string]*Registry }
+type Holder struct {
+    Base
+    Groups []Group
+    Reg Registry
+    Seq Seq
+    Build func(n int) *Item
+    Rows [][]Customer
+}
+type Loader interface { Load(key string) *Customer }
+type Local = Group
+var PkgGroups = []Group{}
+var PkgReg = Registry{}
+var first, second []*Item
+var pkgTests = []struct {
+    item *Item
+    want string
+}{
+    {item: nil},
+}
+func AllGroups() []Group { return nil }
+func Matrix() [][]Customer { return nil }
+func MakeReg() (Registry, error) { return nil, nil }
+"#,
+    )?;
+    // (body, receiver type of the only `Name` or `Run` call on line 3)
+    let cases = [
+        ("for _, g := range AllGroups() {\ng.Name() }", "Group"),
+        ("for _, g := range h.Groups {\ng.Name() }", "Group"),
+        ("for _, g := range PkgGroups {\ng.Name() }", "Group"),
+        ("for _, g := range groups {\ng.Name() }", "Group"),
+        ("for _, c := range customers {\nc.Name() }", "Customer"),
+        (
+            "for _, r := range Matrix() { for _, c := range r {\nc.Name() } }",
+            "Customer",
+        ),
+        ("for _, r := range h.Rows {\nr[0].Name() }", "Customer"),
+        ("for _, v := range h.Reg {\nv.Run() }", "Item"),
+        ("for _, v := range PkgReg {\nv.Run() }", "Item"),
+        ("for _, v := range h.Seq {\nv.Run() }", "Item"),
+        (
+            "r, _ := MakeReg(); for _, v := range r {\nv.Run() }",
+            "Item",
+        ),
+        ("for _, v := range h.Regs {\nv.Run() }", "Registry"),
+        ("for v := range items {\nv.Run() }", "Item"),
+        ("for _, v := range second {\nv.Run() }", "Item"),
+        ("p := h.Groups[0]\np.Name()", "Group"),
+        ("p := h.Groups[1:][0][2]\np.Name()", "Customer"),
+        ("p := h.Groups[0]; q := p\nq.Name()", "Group"),
+        ("p, ok := h.Reg[\"a\"]; _ = ok\np.Run()", "Item"),
+        ("p := <-items\np.Run()", "Item"),
+        (
+            "rows := make([]*Item, 2); rows = append(rows, nil)\nrows[0].Run()",
+            "Item",
+        ),
+        ("rows := append(second, nil)\nrows[0].Run()", "Item"),
+        ("p := new(Item)\np.Run()", "Item"),
+        ("\nh.Build(1).Run()", "Item"),
+        ("build := h.Build\nbuild(1).Run()", "Item"),
+        (
+            "build := func() *Item { return nil }\nbuild().Run()",
+            "Item",
+        ),
+        ("p := l.Load(\"k\")\np.Name()", "Customer"),
+        ("if v, ok := x.(*Item); ok {\nv.Run() }", "Item"),
+        (
+            "switch v := x.(type) { case Group:\nv.Name(); case *Customer: _ = v }",
+            "Group",
+        ),
+        (
+            "switch v := x.(type) { case Group: _ = v; case *Customer:\nv.Name() }",
+            "Customer",
+        ),
+        ("select { case v := <-items:\nv.Run() }", "Item"),
+        ("var a, b Group; _ = b\na.Name()", "Group"),
+        (
+            "g := groups; { g := customers[0]; _ = g }\ng[0].Name()",
+            "Group",
+        ),
+        (
+            "g := groups[0]; if true { g := g[0]\ng.Name() }",
+            "Customer",
+        ),
+        (
+            "func(g Customer) { _ = g }(h.Rows[0][0]); g := groups[0]\ng.Name()",
+            "Group",
+        ),
+        ("var a Local\na.Name()", "Group"),
+        (
+            "tests := []struct{ name string; in *Item }{{}}; for _, tt := range tests {\ntt.in.Run() }",
+            "Item",
+        ),
+        (
+            "for _, tt := range []struct{ g Group }{} {\ntt.g.Name() }",
+            "Group",
+        ),
+        (
+            "tests := map[string]struct{ in struct{ g, h Customer } }{}; for _, tt := range tests {\ntt.in.h.Name() }",
+            "Customer",
+        ),
+        (
+            "for _, tt := range pkgTests { tt := tt\ntt.item.Run() }",
+            "Item",
+        ),
+        ("one := struct{ Item }{}\none.Item.Run()", "Item"),
+        ("for _, tt := range pkgTests {\ntt.want.Run() }", ""),
+        ("for _, tt := range pkgTests {\ntt.Run() }", ""),
+        // No type of the root has the called method on these values.
+        ("\nh.Rows.Name()", ""),
+        ("\nh.Rows[0].Name()", ""),
+        ("for i := range h.Groups {\ni.Name() }", ""),
+        ("for k := range h.Reg {\nk.Run() }", ""),
+        ("PkgReg := x\nPkgReg.Run()", ""),
+        ("second := len(groups) + 1\nsecond.Run()", ""),
+    ];
+    for (index, (body, _)) in cases.iter().enumerate() {
+        root.write(
+            &format!("case_{index}.go"),
+            &format!(
+                "package layers\nfunc Case{index}(h Holder, groups []Group, items chan Item, l Loader, x any, customers ...Customer) {{ {body}\n}}\n"
+            ),
+        )?;
+    }
+    let graph = graph_of(root.path())?;
+    for (index, (body, expected)) in cases.iter().enumerate() {
+        let file = format!("case_{index}.go");
+        let owners: Vec<&str> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Calls && edge.line == 3)
+            .filter(|edge| {
+                graph
+                    .symbols
+                    .get(edge.source as usize)
+                    .is_some_and(|source| graph.files[source.file as usize].path.as_str() == file)
+            })
+            .filter_map(|edge| graph.symbols.get(edge.target as usize))
+            .filter(|target| matches!(target.name.as_str(), "Name" | "Run"))
+            .filter_map(|target| target.qualified.split('.').next())
+            .collect();
+        let expected: &[&str] = if expected.is_empty() {
+            &[]
+        } else {
+            &[expected]
+        };
+        assert_eq!(owners, expected, "{body}");
+    }
+    Ok(())
+}
+
+#[test]
+fn go_names_are_hidden_only_where_a_local_declares_them() -> io::Result<()> {
+    let root = crate::infra::testdir::TestDir::new("go-local-extent")?;
+    root.write("go.mod", "module example.com/extent\n\ngo 1.23\n")?;
+    root.write("other/error.go", "package other\n\ntype Error struct{}\n")?;
+    root.write(
+        "extent.go",
+        r#"package extent
+
+import "example.com/extent/other"
+
+type Row struct{}
+type Reader interface{ Read() }
+type Error struct{}
+
+const Limit = 4
+
+func (r *Row) Read()  {}
+func size() int       { return 1 }
+func parse[T any](v any) {}
+
+var _ Reader = (*Row)(nil)
+
+func Own() int {
+    size := size()
+    return size
+}
+
+func Sibling(on bool) {
+    if on {
+        size := "any"
+        _ = size
+    }
+    size()
+}
+
+func Hidden(size func() int) {
+    size()
+    const Limit = 2
+    _ = parse(Limit)
+}
+
+func Types(rows []int, i int) {
+    use(parse[Row])
+    _ = rows[Limit]
+    _ = rows[i]
+    _ = (*Row)(nil)
+}
+
+func (e *Error) As(err any) {
+    _ = err.(*other.Error)
+    _ = err.(*Error)
+}
+"#,
+    )?;
+    let graph = graph_of(root.path())?;
+    let edges = |target: &str| -> Vec<(String, u32)> {
+        graph
+            .edges
+            .iter()
+            .filter(|edge| {
+                graph
+                    .symbols
+                    .get(edge.target as usize)
+                    .is_some_and(|symbol| {
+                        let path = &graph.files[symbol.file as usize].path;
+                        format!("{path}:{}", symbol.name) == target
+                    })
+            })
+            .map(|edge| {
+                let source = graph.symbols.get(edge.source as usize);
+                let name = source.map_or("file", |symbol| symbol.qualified.as_str());
+                (name.to_owned(), edge.line)
+            })
+            .collect()
+    };
+    let expected = |rows: &[(&str, u32)]| -> Vec<(String, u32)> {
+        rows.iter()
+            .map(|&(name, line)| (name.to_owned(), line))
+            .collect()
+    };
+    assert_eq!(
+        edges("extent.go:size"),
+        expected(&[("Own", 18), ("Sibling", 27)])
+    );
+    assert_eq!(edges("extent.go:Limit"), expected(&[("Types", 38)]));
+    // The method of a same-named type in another package is a user; its own type is not.
+    assert_eq!(edges("other/error.go:Error"), expected(&[("Error.As", 44)]));
+    assert_eq!(edges("extent.go:Error"), expected(&[]));
+    assert_eq!(
+        edges("extent.go:Row"),
+        expected(&[("_", 15), ("Types", 37)])
+    );
     Ok(())
 }
 

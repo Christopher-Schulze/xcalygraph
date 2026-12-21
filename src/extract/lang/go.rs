@@ -1,8 +1,10 @@
 //! Go: package-level visibility by capitalization, `_test.go` test functions, `main` entry.
 
 use super::Pack;
-use crate::domain::facts::{FLAG_ENTRY, FLAG_TEST, SymKind};
+use crate::domain::facts::{self, Binding, FLAG_ENTRY, FLAG_TEST, Ref, RefKind, SymKind};
 use crate::domain::filetype::FileType;
+use crate::domain::go_text;
+use crate::domain::hash::{FastMap, FastSet as HashSet};
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion};
 use tree_sitter::Node;
 
@@ -20,37 +22,409 @@ pub static PACK: Pack = Pack {
     },
 };
 
-/// Nominal type of a literal receiver, borrowing the existing AST instead of its initializer.
-pub(in crate::extract) fn composite_receiver_type<'tree>(
-    mut node: Node<'tree>,
-    source: &[u8],
-) -> Option<Node<'tree>> {
-    if node.has_error() || node.is_missing() {
-        return None;
-    }
-    loop {
-        node = match node.kind() {
-            "parenthesized_expression" => node.named_child(0)?,
-            "unary_expression"
-                if node
-                    .child_by_field_name("operator")?
-                    .utf8_text(source)
-                    .ok()?
-                    == "&" =>
-            {
-                node.child_by_field_name("operand")?
-            }
-            "composite_literal" => {
-                let mut nominal = node.child_by_field_name("type")?;
-                if nominal.kind() == "generic_type" {
-                    nominal = nominal.child_by_field_name("type")?;
+/// One declared local: a parameter, a named result or a variable of a function body.
+pub(in crate::extract) struct Local {
+    /// Start of the name; selects the enclosing symbol.
+    pub position: usize,
+    /// End of the declaration (start for a parameter): its value reads the names before this
+    /// byte, the local is visible behind it.
+    pub value_byte: usize,
+    /// End of the innermost block, clause or function literal; `None` for the whole symbol.
+    pub end: Option<usize>,
+    pub line: u32,
+    pub name: String,
+    pub type_name: String,
+    pub declared: bool,
+}
+
+/// Name, start byte and line of a declared local.
+pub(in crate::extract) type LocalName<'a> = (&'a str, usize, u32);
+
+/// Locals of `names := values` and `var names = values` ending at `value_byte`.
+pub(in crate::extract) fn declare_values(
+    names: &[LocalName],
+    values: &[&str],
+    value_byte: usize,
+    end: Option<usize>,
+    locals: &mut Vec<Local>,
+) {
+    for (slot, &(name, position, line)) in names.iter().enumerate() {
+        let (type_name, declared) = if names.len() == values.len() {
+            go_text::binding_type(values[slot])
+        } else if let [value] = values {
+            let (value, declared) = go_text::binding_type(value);
+            match value.strip_prefix(facts::TYPEOF_PREFIX) {
+                _ if slot == 0 => (value, declared),
+                Some(call) if call.ends_with(go_text::CALL) => {
+                    (format!("{}{slot}:{call}", facts::GO_RESULT_PREFIX), false)
                 }
-                return matches!(nominal.kind(), "type_identifier" | "qualified_type")
-                    .then_some(nominal);
+                _ => (facts::PATTERN_BINDING.to_owned(), false),
             }
-            _ => return None,
+        } else {
+            (facts::PATTERN_BINDING.to_owned(), false)
         };
+        declare(
+            (name, position, line),
+            (type_name, declared),
+            value_byte,
+            end,
+            locals,
+        );
     }
+}
+
+/// Locals of `names := range value`.
+pub(in crate::extract) fn declare_range(
+    names: &[LocalName],
+    value: &str,
+    value_byte: usize,
+    end: Option<usize>,
+    locals: &mut Vec<Local>,
+) {
+    let value = go_text::value(value);
+    for (slot, &name) in names.iter().enumerate() {
+        // A single name takes the values of a channel or a one-value iterator, else an index.
+        let (layer, prefix) = match (slot, names.len()) {
+            (0, 1) => (go_text::CHANNEL, facts::GO_RANGE_FIRST_PREFIX),
+            (1, _) => (go_text::ELEMENT, facts::GO_RANGE_PREFIX),
+            _ => {
+                let unknown = (facts::PATTERN_BINDING.to_owned(), false);
+                declare(name, unknown, value_byte, end, locals);
+                continue;
+            }
+        };
+        let kind = match &value {
+            Some(go_text::Value::Shape(shape)) => shape
+                .strip_prefix(layer)
+                .map(|element| (element.to_owned(), true)),
+            Some(go_text::Value::Expression(value)) => Some((format!("{prefix}{value}"), false)),
+            None => None,
+        };
+        declare(
+            name,
+            kind.unwrap_or_else(|| (facts::PATTERN_BINDING.to_owned(), false)),
+            value_byte,
+            end,
+            locals,
+        );
+    }
+}
+
+/// Locals of `names T`: parameters, results and `var` declarations.
+pub(in crate::extract) fn declare_typed(
+    names: &[LocalName],
+    type_text: &str,
+    value_byte: usize,
+    end: Option<usize>,
+    locals: &mut Vec<Local>,
+) {
+    let shape = go_text::shape(type_text);
+    for &name in names {
+        declare(name, (shape.clone(), true), value_byte, end, locals);
+    }
+}
+
+/// The type of a package variable whose signature cannot tell it: a table of anonymous structs.
+pub(in crate::extract) fn declare_package(
+    names: &[LocalName],
+    type_text: Option<&str>,
+    values: &[&str],
+    value_byte: usize,
+    locals: &mut Vec<Local>,
+) {
+    let shape = match (names, type_text, values) {
+        ([_], Some(kind), _) => go_text::shape(kind),
+        ([_], None, [value]) => go_text::binding_type(value).0,
+        _ => return,
+    };
+    if shape.contains(go_text::ANONYMOUS) {
+        locals.push(Local {
+            position: names[0].1,
+            value_byte,
+            end: None,
+            line: names[0].2,
+            name: String::new(),
+            type_name: shape,
+            declared: true,
+        });
+    }
+}
+
+/// The variable of a type switch in one clause: the only listed type, else the switched value.
+pub(in crate::extract) fn declare_case(
+    name: LocalName,
+    value: &str,
+    types: &[&str],
+    clause: (usize, usize),
+    locals: &mut Vec<Local>,
+) {
+    let kind = match types {
+        [single] if *single != "nil" => (go_text::shape(single), true),
+        _ => go_text::binding_type(value),
+    };
+    declare(name, kind, clause.0, Some(clause.1), locals);
+}
+
+fn declare(
+    (name, position, line): LocalName,
+    (type_name, declared): (String, bool),
+    value_byte: usize,
+    end: Option<usize>,
+    locals: &mut Vec<Local>,
+) {
+    if name == "_" {
+        return;
+    }
+    locals.push(Local {
+        position,
+        value_byte,
+        end,
+        line,
+        name: name.to_owned(),
+        type_name: if type_name.is_empty() {
+            facts::PATTERN_BINDING.to_owned()
+        } else {
+            type_name
+        },
+        declared,
+    });
+}
+
+/// Bindings of the locals that a receiver, a bare name or another local reads.
+pub(in crate::extract) fn bindings(
+    locals: Vec<Local>,
+    refs: &[Ref],
+    scope_of: impl Fn(usize) -> Option<u32>,
+) -> Vec<Binding> {
+    let read: HashSet<String> = refs
+        .iter()
+        .filter(|reference| reference.kind != RefKind::Type)
+        .filter_map(|reference| match reference.qualifier.as_deref() {
+            Some(qualifier) => go_text::head(qualifier),
+            None => Some(reference.name.as_str()),
+        })
+        .chain(locals.iter().filter_map(|local| {
+            let (_, expression) = local.type_name.rsplit_once(':')?;
+            go_text::head(expression)
+        }))
+        .map(str::to_owned)
+        .collect();
+    locals
+        .into_iter()
+        .filter(|local| local.name.is_empty() || read.contains(&local.name))
+        .map(|local| Binding {
+            scope: scope_of(local.position),
+            name: local.name.into(),
+            type_name: local.type_name.into(),
+            line: local.line,
+            visibility: local.end.map(|end| local.value_byte as u32 + 1..end as u32),
+            value_byte: local.value_byte as u32,
+            declared: local.declared,
+        })
+        .collect()
+}
+
+/// Where a local hides the package declaration of its name.
+pub(in crate::extract) struct Shadows<'a> {
+    extents: FastMap<&'a str, Vec<Extent>>,
+}
+
+/// Scope, first and last byte.
+type Extent = (Option<u32>, usize, usize);
+
+impl<'a> Shadows<'a> {
+    pub fn new(locals: &'a [Local], scope_of: impl Fn(usize) -> Option<u32>) -> Self {
+        let mut extents: FastMap<&str, Vec<_>> = FastMap::default();
+        for local in locals {
+            extents.entry(local.name.as_str()).or_default().push((
+                scope_of(local.position),
+                local.value_byte,
+                local.end.unwrap_or(usize::MAX),
+            ));
+        }
+        Self { extents }
+    }
+
+    /// Whether the bare `name` at `byte` in `scope` is a local.
+    pub fn hide(&self, name: &str, byte: usize, scope: Option<u32>) -> bool {
+        self.extents.get(name).is_some_and(|extents| {
+            extents
+                .iter()
+                .any(|&(owner, from, end)| owner == scope && from <= byte && byte < end)
+        })
+    }
+}
+
+fn named(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .collect()
+}
+
+/// Every local of a file, with the lexical extent Go gives it.
+pub(in crate::extract) fn locals(root: Node, source: &[u8]) -> Vec<Local> {
+    let text = |node: Node| node.utf8_text(source).unwrap_or_default();
+    let defines = |node: Node| {
+        let mut cursor = node.walk();
+        node.children(&mut cursor).any(|child| child.kind() == ":=")
+    };
+    let mut locals = Vec::new();
+    let mut open: Vec<(Node, Option<usize>)> = vec![(root, None)];
+    while let Some((node, end)) = open.pop() {
+        let names = |field: &str| -> Vec<Node> {
+            let mut cursor = node.walk();
+            node.children_by_field_name(field, &mut cursor)
+                .flat_map(|child| {
+                    if child.kind() == "expression_list" {
+                        named(child)
+                    } else {
+                        vec![child]
+                    }
+                })
+                .filter(|child| child.is_named() && !child.is_extra())
+                .collect()
+        };
+        let local_names = |field: &str| -> Vec<LocalName> {
+            names(field)
+                .into_iter()
+                .map(|name| {
+                    let line = name.start_position().row as u32 + 1;
+                    (text(name), name.start_byte(), line)
+                })
+                .collect()
+        };
+        let mut inner = end;
+        match node.kind() {
+            "function_declaration" | "method_declaration" | "func_literal" => {
+                let end = (node.kind() == "func_literal").then(|| node.end_byte());
+                for field in ["receiver", "parameters", "result"] {
+                    let Some(list) = node
+                        .child_by_field_name(field)
+                        .filter(|list| list.kind() == "parameter_list")
+                    else {
+                        continue;
+                    };
+                    for parameter in named(list) {
+                        let Some(kind) = parameter.child_by_field_name("type") else {
+                            continue;
+                        };
+                        let mut cursor = parameter.walk();
+                        let names: Vec<LocalName> = parameter
+                            .children_by_field_name("name", &mut cursor)
+                            .filter(Node::is_named)
+                            .map(|name| {
+                                let line = name.start_position().row as u32 + 1;
+                                (text(name), name.start_byte(), line)
+                            })
+                            .collect();
+                        let written = if parameter.kind() == "variadic_parameter_declaration" {
+                            format!("...{}", text(kind))
+                        } else {
+                            text(kind).to_owned()
+                        };
+                        declare_typed(&names, &written, parameter.start_byte(), end, &mut locals);
+                    }
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    open.extend(named(body).into_iter().map(|child| (child, end)));
+                }
+                continue;
+            }
+            "block" | "if_statement" => inner = Some(node.end_byte()),
+            "for_statement" => {
+                inner = Some(node.end_byte());
+                if let Some(range) = named(node)
+                    .into_iter()
+                    .find(|child| child.kind() == "range_clause")
+                    && defines(range)
+                    && let Some(left) = range.child_by_field_name("left")
+                    && let Some(right) = range.child_by_field_name("right")
+                {
+                    let names: Vec<LocalName> = named(left)
+                        .into_iter()
+                        .map(|name| {
+                            let line = name.start_position().row as u32 + 1;
+                            (text(name), name.start_byte(), line)
+                        })
+                        .collect();
+                    declare_range(&names, text(right), right.end_byte(), inner, &mut locals);
+                }
+            }
+            "expression_switch_statement" | "type_switch_statement" | "select_statement" => {
+                let children = named(node);
+                let close = node.end_byte().saturating_sub(1);
+                let is_clause = |child: &Node| {
+                    matches!(
+                        child.kind(),
+                        "expression_case" | "type_case" | "default_case" | "communication_case"
+                    )
+                };
+                let alias = local_names("alias");
+                for (index, &child) in children.iter().enumerate() {
+                    if !is_clause(&child) {
+                        open.push((child, Some(node.end_byte())));
+                        continue;
+                    }
+                    let end = children[index + 1..]
+                        .iter()
+                        .find(|next| is_clause(next))
+                        .map_or(close, Node::start_byte);
+                    open.push((child, Some(end)));
+                    if let (Some(&name), Some(value)) =
+                        (alias.first(), node.child_by_field_name("value"))
+                    {
+                        let mut cursor = child.walk();
+                        let types: Vec<&str> = child
+                            .children_by_field_name("type", &mut cursor)
+                            .filter(|kind| kind.is_named() && !kind.is_extra())
+                            .map(text)
+                            .collect();
+                        let clause = (child.start_byte(), end);
+                        declare_case(name, text(value), &types, clause, &mut locals);
+                    }
+                }
+                continue;
+            }
+            "short_var_declaration" | "receive_statement" if defines(node) => {
+                let values: Vec<&str> = names("right").into_iter().map(text).collect();
+                let names = local_names("left");
+                declare_values(&names, &values, node.end_byte(), end, &mut locals);
+            }
+            "var_spec" | "const_spec" => {
+                let declared = local_names("name");
+                if package_level(node) {
+                    if node.kind() == "var_spec" {
+                        let values: Vec<&str> = names("value").into_iter().map(text).collect();
+                        let kind = node.child_by_field_name("type").map(text);
+                        declare_package(&declared, kind, &values, node.end_byte(), &mut locals);
+                    }
+                } else if let Some(kind) = node.child_by_field_name("type") {
+                    declare_typed(&declared, text(kind), node.end_byte(), end, &mut locals);
+                } else {
+                    let values: Vec<&str> = names("value").into_iter().map(text).collect();
+                    declare_values(&declared, &values, node.end_byte(), end, &mut locals);
+                }
+            }
+            _ => {}
+        }
+        open.extend(named(node).into_iter().map(|child| (child, inner)));
+    }
+    locals
+}
+
+/// Whether a `var` or `const` spec declares package values, which other files resolve by signature.
+fn package_level(spec: Node) -> bool {
+    let mut parent = spec.parent();
+    while let Some(node) = parent
+        && matches!(
+            node.kind(),
+            "var_spec_list" | "var_declaration" | "const_declaration"
+        )
+    {
+        parent = node.parent();
+    }
+    parent.is_none_or(|node| node.kind() == "source_file")
 }
 
 /// Predeclared Go functions and types.
@@ -181,7 +555,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                ("called", "Disk", Confidence::Inferred),
+                ("called", "Disk", Confidence::Exact),
                 ("different", "Other", Confidence::Exact),
                 ("direct", "Disk", Confidence::Exact),
                 ("generic", "Box", Confidence::Exact),

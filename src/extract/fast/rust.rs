@@ -198,7 +198,7 @@ struct ImplRec {
     /// resolved once the body (and its first function) is known.
     pending_bounds: Vec<(BoundInfo, Option<String>)>,
     pending_names: Vec<usize>,
-    pending_obs: Vec<usize>,
+    pending_obs: Range<usize>,
 }
 
 struct AttrRec {
@@ -614,12 +614,16 @@ impl<'a> Parser<'a> {
             // group or one `=` value. Anything else is not an attribute.
             {
                 let mut state = 0u32;
+                let mut segs: Vec<Seg> = Vec::new();
                 let mut at = self.next_code(bracket + 1);
                 while let Some(tok_at) = at {
                     if tok_at >= close {
                         break;
                     }
                     if self.toks[tok_at].kind == Tok::Word {
+                        if matches!(state, 0 | 6) {
+                            segs.push(Seg { tok: tok_at });
+                        }
                         state = match state {
                             0 | 6 => 1,
                             5 => 1,
@@ -668,6 +672,11 @@ impl<'a> Parser<'a> {
                 if state != 1 && state != 4 {
                     return None;
                 }
+                // `#[suite::case]` uses the attribute macro.
+                if segs.len() >= 2 {
+                    self.emit_path_types(&segs)?;
+                    self.emit_value_scoped(&segs)?;
+                }
             }
             // The attribute token tree (its first group) carries the same
             // call patterns as macro bodies: `#[cfg(not(unix))]` refs `not`.
@@ -679,7 +688,7 @@ impl<'a> Parser<'a> {
                         || self.is_punct(at, b'{'))
                 {
                     let group_close = self.group_close(at, close + 1)?;
-                    self.scan_tokens_in_group(at + 1, group_close, false, false)?;
+                    self.macro_facts(at + 1, group_close)?;
                     break;
                 }
                 at += 1;
@@ -787,7 +796,10 @@ impl<'a> Parser<'a> {
             let token = &self.toks[at];
             if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
                 let text = self.tok_text(at);
-                let slack = if token.kind == Tok::LineComment && text.starts_with("///") {
+                let slack = if token.kind == Tok::LineComment
+                    && text.starts_with("///")
+                    && !text.starts_with("////")
+                {
                     2
                 } else {
                     1
@@ -869,6 +881,9 @@ impl<'a> Parser<'a> {
     }
 
     fn emit_type(&mut self, name_tok: usize, qualifier: Option<String>) {
+        if matches!(self.tok_text(name_tok), "_" | "true" | "false") {
+            return;
+        }
         self.emit_ref(RawRefObs {
             kind: RefKind::Type,
             name: self.tok_text(name_tok).to_owned(),
@@ -1455,16 +1470,20 @@ enum WhereSink<'x> {
 impl<'a> Parser<'a> {
     fn emit_type_path(&mut self, info: &PathTypeInfo) -> Option<()> {
         // The leaf carries the qualified type reference; the head of a long path (three
-        // segments or more) is a type or module use of its own.
+        // segments or more) or a type head (`Enum::Variant { .. }`) is a use of its own.
         let last_index = info.segs.len() - 1;
         for (index, seg) in info.segs.iter().enumerate() {
             if index != 0 && index != last_index {
                 continue;
             }
-            if index == 0 && index != last_index && info.segs.len() < 3 {
+            let text = self.tok_text(seg.tok);
+            if index == 0
+                && last_index > 0
+                && (self.rooted_start(seg.tok).is_some()
+                    || last_index == 1 && !crate::extract::lang::rust::names_type(text))
+            {
                 continue;
             }
-            let text = self.tok_text(seg.tok);
             if is_primitive(text) || root_ref_suppressed(text) {
                 continue;
             }
@@ -2296,77 +2315,6 @@ impl<'a> Parser<'a> {
         None
     }
 
-    /// Token-tree call patterns inside one macro group body (engine query
-    /// lines for `token_tree`): `name(...)`, `qual.name(...)`,
-    /// `qual::name(...)` where the argument group starts with `(`.
-    /// For a turbofish `<` at `lt`: the first word inside the angle brackets
-    /// plus the matching `>`, when no other word (except `_`) intervenes —
-    /// the named-adjacency shape of the engine token-tree turbofish pattern.
-    fn turbofish_name_at(&self, lt: usize, last_excl: usize) -> Option<(usize, usize)> {
-        let mut depth = 0usize;
-        let mut first_word: Option<usize> = None;
-        let mut blocked = false;
-        let mut at = lt;
-        while at < last_excl {
-            if self.is_punct(at, b'<') {
-                depth += 1;
-            } else if self.is_punct(at, b'>') {
-                depth -= 1;
-                if depth == 0 {
-                    if blocked {
-                        return None;
-                    }
-                    return first_word.map(|word| (word, at));
-                }
-            } else if self.toks[at].kind == Tok::Word {
-                if first_word.is_none() {
-                    first_word = Some(at);
-                } else if self.tok_text(at) != "_" {
-                    blocked = true;
-                }
-            }
-            at += 1;
-        }
-        None
-    }
-
-    /// Full path ending at the segment `last` inside a token tree (`a::b` of `a::b::f(x)`,
-    /// `super` of `super::f(x)`); one plain segment needs no path.
-    fn token_tree_path(&self, last: usize, first: usize) -> Option<String> {
-        let segment = |at: usize| {
-            self.toks[at].kind == Tok::Word
-                && (is_macro_ident(self.tok_text(at))
-                    || matches!(self.tok_text(at), "self" | "Self" | "super" | "crate"))
-        };
-        let previous = |at: usize| self.prev_code(at).filter(|&found| found >= first);
-        let mut segments = vec![last];
-        let mut head = last;
-        while let Some(second) = previous(head).filter(|&at| self.is_punct(at, b':'))
-            && let Some(colon) = previous(second).filter(|&at| self.is_punct(at, b':'))
-            && self.adjacent(colon, second)
-            && let Some(parent) = previous(colon)
-        {
-            if !segment(parent) {
-                return None;
-            }
-            segments.push(parent);
-            head = parent;
-        }
-        if previous(head).is_some_and(|at| self.is_punct(at, b'$'))
-            || !segment(last)
-            || segments.len() == 1 && !matches!(self.tok_text(last), "super" | "crate")
-        {
-            return None;
-        }
-        let path = segments
-            .iter()
-            .rev()
-            .map(|&at| self.tok_text(at))
-            .collect::<Vec<_>>()
-            .join("::");
-        (path.len() <= QUALIFIER_BUDGET).then_some(path)
-    }
-
     /// Receiver of `.name(..)` inside macro arguments (the pack's `macro_receiver`).
     fn macro_receiver(&self, name: usize, first: usize) -> Option<String> {
         let previous = |at: usize| self.prev_code(at).filter(|&found| found >= first);
@@ -2375,13 +2323,7 @@ impl<'a> Parser<'a> {
                 && (is_macro_ident(self.tok_text(at))
                     || matches!(self.tok_text(at), "self" | "Self" | "super" | "crate"))
         };
-        // `..x` is a range, no member access.
-        let dot = |at: usize| {
-            self.is_punct(at, b'.')
-                && previous(at).is_none_or(|before| {
-                    !(self.is_punct(before, b'.') && self.adjacent(before, at))
-                })
-        };
+        let dot = |at: usize| self.is_member_dot(at);
         let mut steps = crate::extract::lang::rust::MacroSteps::default();
         let mut at = previous(name).filter(|&at| dot(at))?;
         loop {
@@ -2437,6 +2379,7 @@ impl<'a> Parser<'a> {
             return;
         };
         let text = self.tok_range_text(from, to);
+        self.macro_type_names(from, to);
         let Some(declared) = crate::extract::engine::declared_type("x.rs", &text) else {
             return;
         };
@@ -2579,344 +2522,330 @@ impl<'a> Parser<'a> {
         None
     }
 
-    fn scan_tokens_in_group(
-        &mut self,
-        first: usize,
-        last_excl: usize,
-        in_macro_rules: bool,
-        rules_top: bool,
-    ) -> Option<()> {
-        let mut index = first;
-        let mut prev: Option<usize> = None;
-        while index < last_excl {
+    /// Facts of the rules of one `macro_rules!`: only the expansions, no matcher names anything.
+    fn macro_rule_facts(&mut self, first: usize, last_excl: usize) -> Option<()> {
+        let mut at = self.next_code(first).filter(|&at| at < last_excl);
+        while let Some(matcher) = at {
+            let close = self.group_close(matcher, last_excl)?;
+            let equals = self.next_code(close + 1)?;
+            let arrow = self.next_code(equals + 1)?;
+            if !self.is_punct(equals, b'=') || !self.is_punct(arrow, b'>') {
+                return None;
+            }
+            let body = self.next_code(arrow + 1).filter(|&at| at < last_excl)?;
+            let close = self.group_close(body, last_excl)?;
+            self.macro_facts(body + 1, close)?;
+            at = self.next_code(close + 1).filter(|&at| at < last_excl);
+            if let Some(semicolon) = at {
+                if !self.is_punct(semicolon, b';') {
+                    return None;
+                }
+                at = self.next_code(semicolon + 1).filter(|&at| at < last_excl);
+            }
+        }
+        Some(())
+    }
+
+    /// Facts in the unparsed tokens of a macro group, for this parser and the engine alike:
+    /// - `f(..)`, `a::B::f(..)`, `f::<T>(..)`, `x.f(..)` and `m!(..)` are calls;
+    /// - `a::B::c` references its leaf; the head and a type before the leaf are type uses;
+    /// - `Type { .. }` uses the type; `|x: Type|` binds a closure parameter.
+    ///
+    /// A path or receiver that a `$` variable takes part in names nothing.
+    fn macro_facts(&mut self, first: usize, last_excl: usize) -> Option<()> {
+        let mut tok = first;
+        while tok < last_excl {
             self.tick()?;
-            if self.is_comment(index) {
-                index += 1;
+            if self.is_punct(tok, b'(') || self.is_punct(tok, b'[') || self.is_punct(tok, b'{') {
+                let close = self.group_close(tok, last_excl)?;
+                self.macro_facts(tok + 1, close)?;
+                tok = close + 1;
                 continue;
             }
-            let tok = index;
-            if rules_top
-                && (self.is_punct(tok, b'!')
-                    || (self.is_punct(tok, b'=')
-                        && !self
-                            .next_code(tok + 1)
-                            .is_some_and(|n| self.is_punct(n, b'>'))))
+            if self.toks[tok].kind == Tok::Word {
+                self.macro_word(tok, first, last_excl)?;
+            } else if self.is_punct(tok, b'<')
+                && let Some(close) = self.angle_close(tok)
+                && (self.path_separator_ends(tok)
+                    || self
+                        .next_code(close + 1)
+                        .is_some_and(|next| self.path_separator_at(next).is_some()))
+            {
+                // `::<T>` and `<T as Trait>::` hold types, a comparison does not.
+                self.macro_type_names(tok + 1, close);
+            }
+            tok += 1;
+        }
+        Some(())
+    }
+
+    /// Plain type names in a written type; paths report themselves.
+    fn macro_type_names(&mut self, from: usize, to: usize) {
+        for at in from..to {
+            if self.toks[at].kind == Tok::Word
+                && crate::extract::lang::rust::names_type(self.tok_text(at))
+                && !is_hard_keyword(self.tok_text(at))
+                && self.path_separator_before(at).is_none()
+                && self
+                    .next_code(at + 1)
+                    .is_none_or(|next| self.path_separator_at(next).is_none())
+                && self.prev_code(at).is_none_or(|before| {
+                    !self.is_punct(before, b'$') && !self.is_punct(before, b'\'')
+                })
+            {
+                self.emit_type(at, None);
+            }
+        }
+    }
+
+    fn macro_word(&mut self, tok: usize, first: usize, last_excl: usize) -> Option<()> {
+        let text = self.tok_text(tok);
+        let ident = is_macro_ident(text) || is_reserved_ident(text);
+        let previous = self.prev_code(tok);
+        let marked = previous.is_some_and(|before| {
+            (self.is_punct(before, b'$') || self.is_punct(before, b'\''))
+                && self.adjacent(before, tok)
+        });
+        if marked || !ident && !is_primitive(text) {
+            return Some(());
+        }
+        if ident {
+            self.bind_macro_parameter(tok, first, last_excl);
+        }
+        let text = self.tok_text(tok);
+        let names_type = ident && crate::extract::lang::rust::names_type(text);
+        let in_path = self.path_separator_before(tok).is_some();
+        let turbofish = self.turbofish_close(tok);
+        let next = self.next_code(turbofish.unwrap_or(tok) + 1)?;
+        if let Some(leaf) = self.path_separator_at(next) {
+            // Head or middle of a path.
+            if !in_path && ident {
+                self.emit_type(tok, None);
+            } else if names_type
+                && self
+                    .next_code(self.turbofish_close(leaf).unwrap_or(leaf) + 1)
+                    .is_none_or(|after| self.path_separator_at(after).is_none())
+                && let Some(qualifier) = self.macro_path(tok)
+            {
+                self.emit_type(tok, Some(qualifier));
+            }
+            return Some(());
+        }
+        if !ident && !in_path {
+            return Some(());
+        }
+        let invoked = self.is_punct(next, b'!')
+            && turbofish.is_none()
+            && self.next_code(next + 1).is_some_and(|open| {
+                self.is_punct(open, b'(') || self.is_punct(open, b'[') || self.is_punct(open, b'{')
+            });
+        let called = self.is_punct(next, b'(');
+        let declared = previous.is_some_and(|before| {
+            self.is_word(before, "fn")
+                || crate::extract::lang::rust::MACRO_DECLARATIONS.contains(&self.tok_text(before))
+        });
+        let literal = names_type && self.is_punct(next, b'{');
+        if declared || !(in_path || called || invoked || literal) {
+            return Some(());
+        }
+        let member = previous.is_some_and(|before| self.is_member_dot(before));
+        let qualifier = if member {
+            if !called {
+                return Some(());
+            }
+            self.macro_receiver(tok, first)
+        } else if in_path {
+            self.macro_path(tok)
+        } else {
+            None
+        };
+        if (member || in_path) && qualifier.is_none() {
+            return Some(());
+        }
+        if literal {
+            self.emit_type(tok, qualifier);
+            return Some(());
+        }
+        let kind = if called || invoked {
+            RefKind::Call
+        } else {
+            RefKind::Value
+        };
+        self.emit_ref(RawRefObs {
+            kind,
+            name: self.tok_text(tok).to_owned(),
+            // Exported macros live at the crate root, whatever module declares them.
+            qualifier: qualifier.filter(|path| !(invoked && path == "crate")),
+            key: (tok as u32, 0),
+            position: self.byte_of(tok),
+            line: self.toks[tok].line,
+            arity: crate::domain::facts::NO_ARITY,
+            identity: (kind == RefKind::Call)
+                .then(|| if invoked { "rust:macro" } else { "rust:item" }.to_owned()),
+        });
+        Some(())
+    }
+
+    /// First token behind the `::` that starts at `colon`.
+    fn path_separator_at(&self, colon: usize) -> Option<usize> {
+        let second = self.next_code(colon + 1)?;
+        (self.is_punct(colon, b':') && self.is_punct(second, b':') && self.adjacent(colon, second))
+            .then(|| self.next_code(second + 1))
+            .flatten()
+    }
+
+    /// Last token before the `::` that ends in front of `tok`.
+    fn path_separator_before(&self, tok: usize) -> Option<usize> {
+        self.path_separator_ends(tok)
+            .then(|| self.prev_code(self.prev_code(self.prev_code(tok)?)?))
+            .flatten()
+    }
+
+    /// Whether `::` ends in front of `tok`.
+    fn path_separator_ends(&self, tok: usize) -> bool {
+        self.prev_code(tok).is_some_and(|second| {
+            self.is_punct(second, b':')
+                && self
+                    .prev_code(second)
+                    .is_some_and(|colon| self.is_punct(colon, b':') && self.adjacent(colon, second))
+        })
+    }
+
+    /// `>` of the `::<..>` behind `tok`.
+    fn turbofish_close(&self, tok: usize) -> Option<usize> {
+        let open = self.path_separator_at(self.next_code(tok + 1)?)?;
+        self.is_punct(open, b'<')
+            .then(|| self.angle_close(open))
+            .flatten()
+    }
+
+    /// `>` that closes the `<` at `open`.
+    fn angle_close(&self, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut at = open;
+        loop {
+            if self.is_punct(at, b'<') {
+                depth += 1;
+            } else if self.is_punct(at, b'>') && !self.is_arrow_head(at) {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            } else if self.is_punct(at, b'(') || self.is_punct(at, b'[') || self.is_punct(at, b'{')
+            {
+                at = self.group_close(at, self.toks.len())?;
+            } else if self.is_punct(at, b')')
+                || self.is_punct(at, b']')
+                || self.is_punct(at, b'}')
+                || self.is_punct(at, b';')
             {
                 return None;
             }
-            if self.is_punct(tok, b'(') || self.is_punct(tok, b'[') || self.is_punct(tok, b'{') {
-                let close = self.group_close(tok, last_excl)?;
-                self.scan_tokens_in_group(tok + 1, close, in_macro_rules, false)?;
-                prev = Some(close);
-                index = close + 1;
-                continue;
-            }
-            if self.toks[tok].kind == Tok::Word
-                && (is_macro_ident(self.tok_text(tok))
-                    || is_primitive(self.tok_text(tok))
-                    || matches!(self.tok_text(tok), "self" | "Self" | "super" | "crate"))
-            {
-                self.bind_macro_parameter(tok, first, last_excl);
-                // The head of a `::` chain inside a macro is a type use, whatever follows
-                // its leaf (`Path` of `Path::new(..)`, `Env` of `Env::A`): emit it once,
-                // at the chain's first segment. Primitive and `self`/`super`/`crate`
-                // heads are no types; mid-chain segments drop through `prev`.
-                {
-                    let head = self.tok_text(tok);
-                    let type_use = !matches!(head, "self" | "Self" | "super" | "crate")
-                        && !is_primitive(head)
-                        && !root_ref_suppressed(head);
-                    let preceded = prev.is_some_and(|p| {
-                        self.is_punct(p, b':')
-                            && self.prev_code(p).is_some_and(|before| {
-                                self.is_punct(before, b':') && self.adjacent(before, p)
-                            })
-                    });
-                    let starts_chain = tok + 3 < last_excl
-                        && self.is_punct(tok + 1, b':')
-                        && self.is_punct(tok + 2, b':')
-                        && self.adjacent(tok + 1, tok + 2)
-                        && self.toks[tok + 3].kind == Tok::Word
-                        && is_macro_ident(self.tok_text(tok + 3));
-                    let metavar = prev.is_some_and(|p| self.is_punct(p, b'$')) && in_macro_rules;
-                    if type_use && !preceded && !metavar && starts_chain {
-                        self.emit_type(tok, None);
-                    }
-                }
-                let n1 = tok + 1;
-                let n2 = tok + 2;
-                let n3 = tok + 3;
-                let n4 = tok + 4;
-                let word_at = |at: usize| {
-                    at < last_excl
-                        && self.toks[at].kind == Tok::Word
-                        && is_macro_ident(self.tok_text(at))
-                };
-                let head_text = self.tok_text(tok);
-                let head_suppressed = head_text == "self"
-                    || is_primitive(head_text)
-                    || matches!(head_text, "super" | "crate");
-                let self_head = head_text == "self";
-                let dollar_prev = prev.is_some_and(|p| self.is_punct(p, b'$'));
-                if !self_head
-                    && !(dollar_prev && in_macro_rules)
-                    && n3 < last_excl
-                    && self.is_punct(n1, b'.')
-                    && word_at(n2)
-                    && self.is_punct(n3, b'(')
-                {
-                    self.emit_ref(RawRefObs {
-                        kind: RefKind::Call,
-                        name: self.tok_text(n2).to_owned(),
-                        qualifier: (!head_suppressed)
-                            .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET)),
-                        key: (n2 as u32, 0),
-                        position: self.byte_of(n2),
-                        line: self.toks[n2].line,
-                        arity: crate::domain::facts::NO_ARITY,
-                        identity: Some("rust:item".to_owned()),
-                    });
-                } else if !self_head
-                    && !(dollar_prev && in_macro_rules)
-                    && n4 < last_excl
-                    && self.is_punct(n1, b'?')
-                    && self.is_punct(n2, b'.')
-                    && word_at(n3)
-                    && self.is_punct(n4, b'(')
-                {
-                    self.emit_ref(RawRefObs {
-                        kind: RefKind::Call,
-                        name: self.tok_text(n3).to_owned(),
-                        qualifier: (!head_suppressed)
-                            .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET)),
-                        key: (n3 as u32, 0),
-                        position: self.byte_of(n3),
-                        line: self.toks[n3].line,
-                        arity: crate::domain::facts::NO_ARITY,
-                        identity: Some("rust:item".to_owned()),
-                    });
-                } else if !self_head
-                    && !(dollar_prev && in_macro_rules)
-                    && n4 < last_excl
-                    && self.is_punct(n1, b'!')
-                    && self.is_punct(n2, b'.')
-                    && word_at(n3)
-                    && self.is_punct(n4, b'(')
-                {
-                    self.emit_ref(RawRefObs {
-                        kind: RefKind::Call,
-                        name: self.tok_text(n3).to_owned(),
-                        qualifier: (!head_suppressed)
-                            .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET)),
-                        key: (n3 as u32, 0),
-                        position: self.byte_of(n3),
-                        line: self.toks[n3].line,
-                        arity: crate::domain::facts::NO_ARITY,
-                        identity: Some("rust:item".to_owned()),
-                    });
-                } else if let bang = usize::from(
-                    n2 < last_excl && self.is_punct(n1, b'!') && self.is_punct(n2, b':'),
-                ) && let (n1, n2, n3, n4) = (n1 + bang, n2 + bang, n3 + bang, n4 + bang)
-                    // The query's anchors skip the `!` of `Name!::f(` like any anonymous token.
-                    && !self_head
-                    && n4 < last_excl
-                    && self.is_punct(n1, b':')
-                    && self.is_punct(n2, b':')
-                    && n3 < last_excl
-                    && self.toks[n3].kind == Tok::Word
-                    && (is_macro_ident(self.tok_text(n3)) || is_primitive(self.tok_text(n3)))
-                    && (self.is_punct(n4, b'(')
-                        || (self.is_punct(n4, b'!')
-                            && n4 + 1 < last_excl
-                            && self.is_punct(n4 + 1, b'(')))
-                {
-                    self.emit_ref(RawRefObs {
-                        kind: RefKind::Call,
-                        name: self.tok_text(n3).to_owned(),
-                        qualifier: self.token_tree_path(tok, first).or_else(|| {
-                            (!(dollar_prev && in_macro_rules) && !head_suppressed)
-                                .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET))
-                        }),
-                        key: (n3 as u32, 0),
-                        position: self.byte_of(n3),
-                        line: self.toks[n3].line,
-                        arity: crate::domain::facts::NO_ARITY,
-                        identity: Some("rust:item".to_owned()),
-                    });
-                } else if !self_head
-                    && n4 < last_excl
-                    && self.is_punct(n1, b':')
-                    && self.is_punct(n2, b':')
-                    && self.adjacent(n1, n2)
-                    && self.is_punct(n3, b'<')
-                    && self
-                        .turbofish_name_at(n3, last_excl)
-                        .is_some_and(|(_, gt)| gt + 1 < last_excl && self.is_punct(gt + 1, b'('))
-                {
-                    let (name_tok, _) = self.turbofish_name_at(n3, last_excl)?;
-                    self.emit_ref(RawRefObs {
-                        kind: RefKind::Call,
-                        name: self.tok_text(name_tok).to_owned(),
-                        qualifier: (!(dollar_prev && in_macro_rules) && !head_suppressed)
-                            .then(|| clip_space(self.tok_text(tok), QUALIFIER_BUDGET)),
-                        key: (name_tok as u32, 0),
-                        position: self.byte_of(name_tok),
-                        line: self.toks[name_tok].line,
-                        arity: crate::domain::facts::NO_ARITY,
-                        identity: Some("rust:item".to_owned()),
-                    });
-                } else if n1 < last_excl
-                    && self.is_punct(n1, b':')
-                    && self.is_punct(n2, b':')
-                    && self.adjacent(n1, n2)
-                    && self.is_punct(n3, b'<')
-                    && self
-                        .turbofish_name_at(n3, last_excl)
-                        .is_some_and(|(word, gt)| {
-                            is_macro_ident(self.tok_text(word))
-                                && gt + 4 < last_excl
-                                && self.is_punct(gt + 1, b':')
-                                && self.is_punct(gt + 2, b':')
-                                && self.adjacent(gt + 1, gt + 2)
-                                && self.toks[gt + 3].kind == Tok::Word
-                                && (is_macro_ident(self.tok_text(gt + 3))
-                                    || is_primitive(self.tok_text(gt + 3)))
-                                && self.is_punct(gt + 4, b'(')
-                        })
-                {
-                    let (word, gt) = self.turbofish_name_at(n3, last_excl)?;
-                    let name_tok = gt + 3;
-                    self.emit_ref(RawRefObs {
-                        kind: RefKind::Call,
-                        name: self.tok_text(name_tok).to_owned(),
-                        qualifier: Some(clip_space(self.tok_text(word), QUALIFIER_BUDGET)),
-                        key: (name_tok as u32, 0),
-                        position: self.byte_of(name_tok),
-                        line: self.toks[name_tok].line,
-                        arity: crate::domain::facts::NO_ARITY,
-                        identity: Some("rust:item".to_owned()),
-                    });
-                } else if !(dollar_prev && in_macro_rules)
-                    && n3 < last_excl
-                    && self.is_punct(n1, b':')
-                    && self.is_punct(n2, b':')
-                    && self.adjacent(n1, n2)
-                    && self.toks[n3].kind == Tok::Word
-                    && is_macro_ident(self.tok_text(n3))
-                    && !self.is_punct(n4, b'(')
-                    && !(self.is_punct(n4, b'!')
-                        && n4 + 1 < last_excl
-                        && self.is_punct(n4 + 1, b'('))
-                    && !(n4 + 1 < last_excl
-                        && self.is_punct(n4, b':')
-                        && self.is_punct(n4 + 1, b':')
-                        && self.adjacent(n4, n4 + 1))
-                {
-                    // A scoped path `A::B` inside macro arguments without a call group:
-                    // the leaf is a value reference with the path as qualifier, the head
-                    // a type use of its own (`matches!(x, Env::A | Env::B)` patterns).
-                    let qualifier = self
-                        .token_tree_path(tok, first)
-                        .or_else(|| Some(clip_space(self.tok_text(tok), QUALIFIER_BUDGET)))
-                        .map(|path| {
-                            if path == "self" {
-                                "self::".to_owned()
-                            } else {
-                                path
-                            }
-                        });
-                    let leaf_name = self.tok_text(n3).to_owned();
-                    let (position, line) = (self.byte_of(n3), self.toks[n3].line);
-                    self.emit_ref(RawRefObs {
-                        kind: RefKind::Value,
-                        name: leaf_name,
-                        qualifier,
-                        key: (n3 as u32, 0),
-                        position,
-                        line,
-                        arity: crate::domain::facts::NO_ARITY,
-                        identity: None,
-                    });
-                } else if n1 < last_excl
-                    && is_macro_ident(self.tok_text(tok))
-                    && self.is_punct(n1, b'(')
-                {
-                    let prev_code = self.prev_code(tok);
-                    let prev_is_dot =
-                        prev_code.is_some_and(|p| self.is_punct(p, b'.') || self.is_punct(p, b'$'));
-                    let fragment_prev = prev_code.is_some_and(|c1| self.is_punct(c1, b':'))
-                        && prev_code
-                            .and_then(|c1| self.prev_code(c1))
-                            .is_some_and(|w| self.toks[w].kind == Tok::Word)
-                        && prev_code
-                            .and_then(|c1| self.prev_code(c1))
-                            .and_then(|w| self.prev_code(w))
-                            .is_some_and(|d| self.is_punct(d, b'$'));
-                    let turbo_cont_prev = prev_code.is_some_and(|c1| self.is_punct(c1, b':'))
-                        && prev_code
-                            .and_then(|c1| self.prev_code(c1))
-                            .is_some_and(|c2| self.is_punct(c2, b':'))
-                        && prev_code
-                            .and_then(|c1| self.prev_code(c1))
-                            .and_then(|c2| self.prev_code(c2))
-                            .is_some_and(|g| self.is_punct(g, b'>'))
-                        && prev_code
-                            .and_then(|c1| self.prev_code(c1))
-                            .and_then(|c2| self.prev_code(c2))
-                            .and_then(|g| self.prev_code(g))
-                            .is_some_and(|w| {
-                                self.toks[w].kind == Tok::Word && is_macro_ident(self.tok_text(w))
-                            });
-                    let scoped_prev = prev_code.is_some_and(|c1| self.is_punct(c1, b':'))
-                        && prev_code
-                            .and_then(|c1| self.prev_code(c1))
-                            .is_some_and(|c2| self.is_punct(c2, b':'))
-                        && prev_code
-                            .and_then(|c1| self.prev_code(c1))
-                            .and_then(|c2| self.prev_code(c2))
-                            .is_some_and(|h| self.toks[h].kind == Tok::Word);
-                    let turbo_prev = prev.is_some_and(|p| self.is_punct(p, b'<'))
-                        && prev
-                            .and_then(|p| self.prev_code(p))
-                            .is_some_and(|c2| self.is_punct(c2, b':'))
-                        && prev
-                            .and_then(|p| self.prev_code(p))
-                            .and_then(|c2| self.prev_code(c2))
-                            .is_some_and(|c1| self.is_punct(c1, b':'));
-                    if let Some(receiver) = self.macro_receiver(tok, first) {
-                        self.emit_ref(RawRefObs {
-                            kind: RefKind::Call,
-                            name: self.tok_text(tok).to_owned(),
-                            qualifier: Some(receiver),
-                            key: (tok as u32, 0),
-                            position: self.byte_of(tok),
-                            line: self.toks[tok].line,
-                            arity: crate::domain::facts::NO_ARITY,
-                            identity: Some("rust:item".to_owned()),
-                        });
-                    } else if !prev_is_dot
-                        && !turbo_prev
-                        && !scoped_prev
-                        && !fragment_prev
-                        && !turbo_cont_prev
-                    {
-                        self.emit_ref(RawRefObs {
-                            kind: RefKind::Call,
-                            name: self.tok_text(tok).to_owned(),
-                            qualifier: None,
-                            key: (tok as u32, 0),
-                            position: self.byte_of(tok),
-                            line: self.toks[tok].line,
-                            arity: crate::domain::facts::NO_ARITY,
-                            identity: Some("rust:item".to_owned()),
-                        });
-                    }
-                }
-            }
-            prev = Some(tok);
-            index += 1;
+            at = self.next_code(at + 1)?;
         }
-        Some(())
+    }
+
+    /// `<` that opens the angle brackets closed at `close`.
+    fn angle_open(&self, close: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut at = close;
+        loop {
+            if self.is_punct(at, b'>') && !self.is_arrow_head(at) {
+                depth += 1;
+            } else if self.is_punct(at, b'<') {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            } else if self.is_punct(at, b')') || self.is_punct(at, b']') || self.is_punct(at, b'}')
+            {
+                at = self.group_open_back(at, 0)?;
+            } else if self.is_punct(at, b'(')
+                || self.is_punct(at, b'[')
+                || self.is_punct(at, b'{')
+                || self.is_punct(at, b';')
+            {
+                return None;
+            }
+            at = self.prev_code(at)?;
+        }
+    }
+
+    /// `>` of `->` or `=>`.
+    fn is_arrow_head(&self, at: usize) -> bool {
+        self.is_punct(at, b'>')
+            && self.prev_code(at).is_some_and(|before| {
+                (self.is_punct(before, b'-') || self.is_punct(before, b'='))
+                    && self.adjacent(before, at)
+            })
+    }
+
+    /// `.` of a member access, unlike the dots of `..x`.
+    fn is_member_dot(&self, at: usize) -> bool {
+        self.is_punct(at, b'.')
+            && self
+                .prev_code(at)
+                .is_none_or(|before| !(self.is_punct(before, b'.') && self.adjacent(before, at)))
+    }
+
+    /// Path in front of the segment `tok` in macro tokens: `a::B` of `a::B::f`, `B` of
+    /// `B::<T>::f` and `<A as B>::f`, `A` of `<A>::f`; `$crate` is the declaring crate.
+    fn macro_path(&self, tok: usize) -> Option<String> {
+        let mut segments: Vec<&str> = Vec::new();
+        let mut before = self.path_separator_before(tok);
+        while let Some(mut segment) = before {
+            if self.is_arrow_head(segment) {
+                break;
+            }
+            if self.is_punct(segment, b'>') {
+                let open = self.angle_open(segment)?;
+                let generic = self
+                    .path_separator_before(open)
+                    .or_else(|| self.prev_code(open))
+                    .filter(|&at| self.toks[at].kind == Tok::Word)
+                    .filter(|&at| !is_hard_keyword(self.tok_text(at)));
+                segment = match generic {
+                    Some(generic) => generic,
+                    None => {
+                        // `<A as B>` or `<A>`: the last path names the owner.
+                        let last = self.prev_code(segment)?;
+                        if self.is_punct(last, b'>') {
+                            self.prev_code(self.angle_open(last)?)?
+                        } else {
+                            last
+                        }
+                    }
+                };
+            }
+            // A path starts with a word, `::std` included.
+            if self.toks[segment].kind != Tok::Word {
+                break;
+            }
+            let text = self.tok_text(segment);
+            let variable = self.prev_code(segment).is_some_and(|before| {
+                (self.is_punct(before, b'$') || self.is_punct(before, b'\''))
+                    && self.adjacent(before, segment)
+            });
+            let root = matches!(text, "self" | "Self" | "super" | "crate");
+            if variable && text != "crate"
+                || !root && is_hard_keyword(text) && !is_reserved_ident(text)
+            {
+                // `return ::std::f()` ends the path, `$module::f()` leaves it unknown.
+                if variable {
+                    return None;
+                }
+                break;
+            }
+            segments.push(text);
+            before = self.path_separator_before(segment);
+        }
+        segments.reverse();
+        let path = match segments.as_slice() {
+            [] => return None,
+            ["self"] => "self::".to_owned(),
+            segments => segments.join("::"),
+        };
+        (path.len() <= QUALIFIER_BUDGET).then_some(path)
     }
 
     /// Facts for one macro invocation whose path and group are known.
@@ -2929,28 +2858,7 @@ impl<'a> Parser<'a> {
     ) -> Option<()> {
         let last = *segs.last()?;
         let qualifier = if segs.len() >= 2 {
-            if !root_ref_suppressed(self.tok_text(segs[0].tok))
-                && self.rooted_start(segs[0].tok).is_none()
-            {
-                self.emit_type(segs[0].tok, None);
-            }
-            if segs.len() >= 3 {
-                let penultimate = segs[segs.len() - 2];
-                let text = self.tok_text(penultimate.tok);
-                let existing_value = self.refs.iter().any(|obs| {
-                    obs.key == (penultimate.tok as u32, 0) && obs.kind == RefKind::Value
-                });
-                if !existing_value
-                    && text.starts_with(|ch: char| ch.is_ascii_uppercase())
-                    && !is_primitive(text)
-                    && !root_ref_suppressed(text)
-                    && !is_hard_keyword(text)
-                    && !matches!(text, "Self" | "default" | "union")
-                {
-                    let type_qualifier = self.path_qualifier(&segs[..segs.len() - 1], false)?;
-                    self.emit_type(penultimate.tok, type_qualifier);
-                }
-            }
+            self.emit_path_types(segs)?;
             self.path_qualifier(segs, true)?
         } else {
             None
@@ -2978,7 +2886,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        self.scan_tokens_in_group(open + 1, close, false, false)
+        self.macro_facts(open + 1, close)
     }
 
     fn emit_call_obs(
@@ -2989,6 +2897,10 @@ impl<'a> Parser<'a> {
         qualifier: Option<String>,
         arity: usize,
     ) {
+        // `self.0(..)` calls a value, no name.
+        if is_tuple_index(&name) {
+            return;
+        }
         self.emit_ref(RawRefObs {
             kind: RefKind::Call,
             name,
@@ -3066,6 +2978,43 @@ impl<'a> Parser<'a> {
             arity: crate::domain::facts::NO_ARITY,
             identity: None,
         });
+    }
+
+    /// Type uses of a scoped path in expression, pattern or macro position: its head names a type
+    /// or module, and the segment before the leaf of a longer path (`crate::m::Type::method`,
+    /// `m::Enum::Variant`) its type; `m::Type::<T>::new` already carries it as a value.
+    fn emit_path_types(&mut self, segs: &[Seg]) -> Option<()> {
+        let head = segs.first()?.tok;
+        if !root_ref_suppressed(self.tok_text(head)) && self.rooted_start(head).is_none() {
+            self.emit_type(head, None);
+        }
+        if let [_, .., owner, _] = segs
+            && crate::extract::lang::rust::names_type(self.tok_text(owner.tok))
+            && !self.turbofish_after(owner.tok)
+        {
+            let qualifier = self
+                .path_qualifier(&segs[..segs.len() - 1], false)?
+                .map(|path| {
+                    if path == "self" {
+                        "self::".to_owned()
+                    } else {
+                        path
+                    }
+                });
+            self.emit_type(owner.tok, qualifier);
+        }
+        Some(())
+    }
+
+    /// `::<` behind a path segment.
+    fn turbofish_after(&self, tok: usize) -> bool {
+        let mut at = tok;
+        b"::<".iter().all(|&byte| {
+            self.next_code(at + 1).is_some_and(|next| {
+                at = next;
+                self.is_punct(next, byte)
+            })
+        })
     }
 
     fn emit_value_scoped(&mut self, segs: &[Seg]) -> Option<()> {
@@ -3510,8 +3459,7 @@ impl<'a> Parser<'a> {
                         // Qualified-path call `<T as Trait>::name(args)`:
                         // the type parse emitted a Type ref for `name`;
                         // convert it to a call observation.
-                        if self.peek_is_punct(b'(')
-                            && let Some(name_tok) = self.prev_code(last)
+                        if let Some(name_tok) = self.prev_code(last)
                             && self.toks[name_tok].kind == Tok::Word
                             && let Some(c1) = self.prev_code(name_tok)
                             && self.is_punct(c1, b':')
@@ -3519,19 +3467,26 @@ impl<'a> Parser<'a> {
                             && self.is_punct(c2, b':')
                             && let Some(qualifier) = self.qualifier_slice(first, c2)
                         {
+                            let called = self.peek_is_punct(b'(');
                             if let Some(at) = self.refs.iter().rposition(|obs| {
                                 obs.key == (name_tok as u32, 0) && obs.kind == RefKind::Type
                             }) {
+                                if !called {
+                                    self.refs[at].kind = RefKind::Value;
+                                    return Some((Atom::Other, first, last));
+                                }
                                 self.refs.remove(at);
                             }
-                            return Some((
-                                Atom::Qualified {
-                                    name_tok,
-                                    qualifier,
-                                },
-                                first,
-                                last,
-                            ));
+                            if called {
+                                return Some((
+                                    Atom::Qualified {
+                                        name_tok,
+                                        qualifier,
+                                    },
+                                    first,
+                                    last,
+                                ));
+                            }
                         }
                         Some((Atom::Other, first, last))
                     }
@@ -3830,28 +3785,7 @@ impl<'a> Parser<'a> {
         // the type channel above. A rooted or associated path (`crate::m::Type::method`,
         // `super::m::Enum::Variant`) carries its type on the segment before the leaf.
         if segs.len() >= 2 {
-            if !root_ref_suppressed(self.tok_text(segs[0].tok))
-                && self.rooted_start(segs[0].tok).is_none()
-            {
-                self.emit_type(segs[0].tok, None);
-            }
-            if segs.len() >= 3 {
-                let penultimate = segs[segs.len() - 2];
-                let text = self.tok_text(penultimate.tok);
-                let existing_value = self.refs.iter().any(|obs| {
-                    obs.key == (penultimate.tok as u32, 0) && obs.kind == RefKind::Value
-                });
-                if !existing_value
-                    && text.starts_with(|ch: char| ch.is_ascii_uppercase())
-                    && !is_primitive(text)
-                    && !root_ref_suppressed(text)
-                    && !is_hard_keyword(text)
-                    && !matches!(text, "Self" | "default" | "union")
-                {
-                    let qualifier = self.path_qualifier(&segs[..segs.len() - 1], false)?;
-                    self.emit_type(penultimate.tok, qualifier);
-                }
-            }
+            self.emit_path_types(&segs)?;
             if !self.peek_is_punct(b'(') {
                 self.emit_value_scoped(&segs)?;
             }
@@ -4508,11 +4442,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_punct(b')')?;
             if segs.len() >= 2 {
-                if !root_ref_suppressed(self.tok_text(segs[0].tok))
-                    && self.rooted_start(segs[0].tok).is_none()
-                {
-                    self.emit_type(segs[0].tok, None);
-                }
+                self.emit_path_types(&segs)?;
                 self.emit_value_scoped(&segs)?;
             }
             let path_end = segs.last().map_or(first, |seg| seg.tok + 1);
@@ -4634,11 +4564,7 @@ impl<'a> Parser<'a> {
             return Some(PatternInfo { plain_ident: None });
         }
         if segs.len() >= 2 {
-            if !root_ref_suppressed(self.tok_text(segs[0].tok))
-                && self.rooted_start(segs[0].tok).is_none()
-            {
-                self.emit_type(segs[0].tok, None);
-            }
+            self.emit_path_types(&segs)?;
             self.emit_value_scoped(&segs)?;
         }
         if segs.len() == 1
@@ -4770,7 +4696,15 @@ impl<'a> Parser<'a> {
             }
             self.expect_punct(b'=')?;
             self.expect_punct(b'>')?;
-            let (_, _, body_end) = self.parse_expr(0, false)?;
+            let (body, body_first, body_end) = self.parse_expr(0, false)?;
+            if let Atom::Path {
+                segs, turbo: false, ..
+            } = &body
+                && let [only] = segs.as_slice()
+                && body_first + 1 == body_end
+            {
+                self.emit_value_plain(only.tok);
+            }
             let mut end_byte = if body_end > 0 {
                 self.end_of(body_end - 1)
             } else {
@@ -4822,6 +4756,7 @@ impl<'a> Parser<'a> {
                 && !turbo
                 && segs.len() == 1
                 && code.len() == 1
+                && !self.is_word(segs[0].tok, "self")
             {
                 Some(format!("range:{}", self.tok_text(segs[0].tok)))
             } else if code.len() == 2
@@ -5383,7 +5318,8 @@ impl<'a> Parser<'a> {
                     self.bump()?;
                     break;
                 }
-                let _param_attrs = self.collect_attrs()?;
+                self.collect_attrs()?;
+                let seg_first = self.peek()?;
                 // Self parameter?
                 if !self.try_parse_self_param() {
                     if matches!(ctx, ItemCtx::Trait(_) | ItemCtx::Extern)
@@ -5417,17 +5353,10 @@ impl<'a> Parser<'a> {
                                     call_try: false,
                                     position: self.byte_of(seg_first),
                                     line: self.toks[seg_first].line,
-                                    vis: if matches!(ctx, ItemCtx::Trait(_)) {
-                                        Vis::Pattern {
-                                            name_end: self.end_of(ident),
-                                            ancestors: self.ancestors(),
-                                        }
-                                    } else {
-                                        Vis::Generic {
-                                            end: self.end_of(seg_end_tok),
-                                            local: false,
-                                            ancestors: self.ancestors(),
-                                        }
+                                    vis: Vis::Generic {
+                                        end: self.end_of(seg_end_tok),
+                                        local: false,
+                                        ancestors: self.ancestors(),
                                     },
                                 });
                             }
@@ -5835,13 +5764,8 @@ impl<'a> Parser<'a> {
         if has_bounds && has_default {
             return None;
         }
-        if matches!(ctx, ItemCtx::Trait(_)) {
-            self.emit_type(name_tok, None);
-        }
+        // `type Error;` of a trait declares a member, and nothing else in scope.
         if !has_default {
-            if !matches!(ctx, ItemCtx::Trait(_)) {
-                self.emit_type(name_tok, None);
-            }
             return Some(());
         }
         let owner = match &ctx {
@@ -6084,14 +6008,14 @@ impl<'a> Parser<'a> {
             return None;
         }
         let (open, close, _) = self.consume_group()?;
-        self.scan_tokens_in_group(open + 1, close, true, true)?;
+        self.macro_rule_facts(open + 1, close)?;
         self.push_def(
             self.tok_text(name_tok).to_owned(),
             SymKind::Macro,
             start_tok,
             self.end_of(close),
             name_tok,
-            Some(self.byte_of(open)),
+            None,
             None,
             None,
             "macro_definition",
@@ -6134,13 +6058,12 @@ impl<'a> Parser<'a> {
             fn_name_starts: Vec::new(),
             pending_bounds,
             pending_names,
-            pending_obs: Vec::new(),
+            pending_obs: 0..0,
         });
         // Emit deferred observations now (positions resolved at body end).
         let last = self.impls.len() - 1;
-        let mut pending_obs: Vec<usize> = Vec::new();
+        let first_pending = self.refs.len();
         for &name_tok in &self.impls[last].pending_names.clone() {
-            pending_obs.push(self.refs.len());
             self.emit_ref(RawRefObs {
                 kind: RefKind::Implement,
                 name: self.tok_text(name_tok).to_owned(),
@@ -6153,10 +6076,10 @@ impl<'a> Parser<'a> {
             });
         }
         for (bound, qualifier) in self.impls[last].pending_bounds.clone() {
-            pending_obs.push(self.refs.len());
             self.emit_implement_bound(&bound, qualifier, 0);
         }
-        self.impls[last].pending_obs = pending_obs;
+        // `?Sized` emits nothing.
+        self.impls[last].pending_obs = first_pending..self.refs.len();
         let frame = self.push_frame(FKind::DeclList, self.byte_of(open));
         self.impl_stack.push(impl_id);
         let decl_result = self.parse_decl_list(ItemCtx::Impl(impl_id), true);
@@ -6168,16 +6091,10 @@ impl<'a> Parser<'a> {
         // Resolve deferred generic-scope positions.
         let starts = self.impls[impl_id].fn_name_starts.clone();
         if starts.is_empty() {
-            let drop: HashSet<usize> = self.impls[impl_id].pending_obs.iter().copied().collect();
-            let mut index = 0usize;
-            self.refs.retain(|_| {
-                let keep = !drop.contains(&index);
-                index += 1;
-                keep
-            });
+            self.refs.drain(self.impls[impl_id].pending_obs.clone());
         } else if let Some((&scope, others)) = starts.split_last() {
             // Every function of the block sees its bounds.
-            for &obs_index in &self.impls[impl_id].pending_obs.clone() {
+            for obs_index in self.impls[impl_id].pending_obs.clone() {
                 let Some(obs) = self.refs.get_mut(obs_index) else {
                     continue;
                 };
@@ -6195,7 +6112,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_mod_item(&mut self, attrs: Vec<AttrRec>, start_tok: usize) -> Option<()> {
-        let mod_tok = self.bump()?;
+        self.bump()?;
         let name_tok = self.bump()?;
         if self.toks[name_tok].kind != Tok::Word {
             return None;
@@ -6243,7 +6160,7 @@ impl<'a> Parser<'a> {
                     name: decoded.clone(),
                     qualifier: Some(qualifier),
                     key: (path_values[0].0 as u32, 0),
-                    position: self.byte_of(mod_tok),
+                    position: self.byte_of(start_tok),
                     line: self.toks[path_values[0].0].line,
                     arity: crate::domain::facts::NO_ARITY,
                     identity: None,
@@ -6378,6 +6295,74 @@ pub fn extract(
     Some(parsed)
 }
 
+/// References and closure parameters in macro tokens, for sources only the grammar reads.
+#[derive(Default)]
+pub struct MacroFacts {
+    pub references: Vec<MacroReference>,
+    pub parameters: Vec<MacroParameter>,
+}
+
+pub struct MacroReference {
+    pub kind: RefKind,
+    pub name: String,
+    pub qualifier: Option<String>,
+    /// Namespace: `rust:macro` or `rust:item`.
+    pub identity: Option<String>,
+    pub byte: u32,
+    pub line: u32,
+}
+
+/// A closure parameter with a written type.
+pub struct MacroParameter {
+    pub name: String,
+    pub declared: String,
+    pub byte: u32,
+    pub line: u32,
+    pub visibility: Range<u32>,
+}
+
+/// Facts of the token groups that open at the given bytes. A group stops at a shape the reader
+/// does not know.
+pub fn macro_facts(source: &[u8], hooks: &Hooks, groups: &[usize]) -> MacroFacts {
+    let Some(mut parser) = Parser::new(source, hooks) else {
+        return MacroFacts::default();
+    };
+    for &start in groups {
+        let open = parser
+            .toks
+            .partition_point(|token| (token.start as usize) < start);
+        if open < parser.toks.len()
+            && let Some(close) = parser.group_close(open, parser.toks.len())
+        {
+            let _stopped = parser.macro_facts(open + 1, close);
+        }
+    }
+    let references = parser.refs.into_iter().map(|found| MacroReference {
+        kind: found.kind,
+        name: found.name,
+        qualifier: found.qualifier,
+        identity: found.identity,
+        byte: found.position,
+        line: found.line,
+    });
+    let parameters = parser.bindings.into_iter().filter_map(|found| {
+        let Vis::ForBody { body_start, end } = found.vis else {
+            return None;
+        };
+        Some(MacroParameter {
+            name: found.name,
+            declared: found.ctor_type?,
+            byte: found.position,
+            line: found.line,
+            visibility: body_start..end,
+        })
+    });
+    MacroFacts {
+        references: references.collect(),
+        parameters: parameters.collect(),
+    }
+}
+
 fn reference_priority(kind: Option<RefKind>) -> u8 {
     match kind {
         None => 0,
@@ -6504,7 +6489,7 @@ impl<'a> Parser<'a> {
             let frame = &self.frames[frame_index];
             let is_function = matches!(frame.kind, FKind::FnItem | FKind::Closure);
             let is_block = local && frame.kind == FKind::Block;
-            if is_function || is_block || frame.kind == FKind::File {
+            if is_function || is_block {
                 return (end < frame.end).then_some(end..frame.end);
             }
         }
@@ -6766,6 +6751,7 @@ impl<'a> Parser<'a> {
         let mut imports: Vec<Import> = Vec::new();
         let expand = match &self.hooks.expand_import {
             ImportExpansion::Text(expand) => *expand,
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
             ImportExpansion::Tree(_) => return None,
         };
         for raw in std::mem::take(&mut self.imports) {

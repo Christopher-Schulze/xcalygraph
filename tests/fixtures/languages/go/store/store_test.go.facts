@@ -5,5 +5,4 @@ import 3 "testing" names= alias=- reexport=false
 ref 5 Type T qualifier=testing scope=TestGet
 ref 6 Call NewStore qualifier=- scope=TestGet args=1
 ref 7 Call Get qualifier=s scope=TestGet args=1
-bind 5 "t": testing.T declared scope=TestGet
-bind 6 "s": NewStore() inferred scope=TestGet
+bind 6 "s": typeof:NewStore() inferred scope=TestGet

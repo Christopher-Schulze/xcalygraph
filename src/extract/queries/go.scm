@@ -3,11 +3,9 @@
 (package_clause (package_identifier) @package)
 
 (function_declaration name: (identifier) @name) @definition.function
-(function_declaration result: (_) @return.type) @return
 (method_declaration
   receiver: (parameter_list (parameter_declaration type: (_) @owner))
   name: (field_identifier) @name) @definition.method
-(method_declaration result: (_) @return.type) @return
 (type_spec name: (type_identifier) @name type: (struct_type)) @definition.struct
 (type_spec name: (type_identifier) @name type: (interface_type)) @definition.interface
 (type_spec
@@ -42,26 +40,6 @@
 (struct_type (field_declaration_list (field_declaration !name type: (pointer_type (generic_type type: (type_identifier) @name))) @reference.inherit))
 (struct_type (field_declaration_list (field_declaration !name type: (pointer_type (generic_type type: (qualified_type package: (package_identifier) @qualifier name: (type_identifier) @name)))) @reference.inherit))
 
-(parameter_declaration name: (identifier) @binding.name type: (_) @binding.type) @binding
-(variadic_parameter_declaration name: (identifier) @binding.name type: (_) @binding.type) @binding
-(var_spec name: (identifier) @binding.name type: (_) @binding.type) @binding
-(short_var_declaration
-  left: (expression_list . (identifier) @binding.name)
-  right: (expression_list . (composite_literal type: (_) @binding.ctor))) @binding
-(short_var_declaration
-  left: (expression_list . (identifier) @binding.name)
-  right: (expression_list . (unary_expression operand: (composite_literal type: (_) @binding.ctor)))) @binding
-(short_var_declaration
-  left: (expression_list . (identifier) @binding.name)
-  right: (expression_list . (call_expression function: (_) @binding.call))) @binding
-(short_var_declaration
-  left: (expression_list . (identifier) @binding.name)
-  right: (expression_list . (selector_expression operand: (identifier) @binding.base
-    field: (field_identifier) @binding.field))) @binding
-(var_spec
-  name: (identifier) @binding.name
-  value: (expression_list . (call_expression function: (_) @binding.call))) @binding
-
 (field_declaration name: (field_identifier) @field.name type: (_) @field.type) @field
 
 (call_expression
@@ -91,15 +69,12 @@
   type: (map_type)
   body: (literal_value (keyed_element key: (literal_element (identifier) @name @reference.value))))
 (literal_element (selector_expression operand: (identifier) @qualifier field: (field_identifier) @name) @reference.value)
-
-; `for _, v := range xs`: v has the element type of xs.
-(for_statement
-  (range_clause
-    left: (expression_list (_) (identifier) @binding.name)
-    right: (_) @binding.range)) @binding
-
-; Locals and parameters shadow package names in their function.
-(short_var_declaration left: (expression_list (identifier) @local))
-(parameter_declaration name: (identifier) @local)
-(range_clause left: (expression_list (identifier) @local))
-((var_declaration (var_spec name: (identifier) @local)) @_top (#parent? @_top "statement_list" "block"))
+; A type or constant as index or instantiation, a pointer conversion: `parse[Row]`, `(*Row)(nil)`.
+(index_expression index: (identifier) @name @reference.value)
+(index_expression index: (selector_expression operand: (identifier) @qualifier field: (field_identifier) @name) @reference.value)
+(call_expression
+  function: (parenthesized_expression (unary_expression operator: "*" operand: (identifier) @name @reference.value)))
+(call_expression
+  function: (parenthesized_expression (unary_expression
+    operator: "*"
+    operand: (selector_expression operand: (identifier) @qualifier field: (field_identifier) @name) @reference.value)))

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 
 use super::output::{Value, Writer};
 use super::{Filter, Index};
-use crate::domain::facts::SymKind;
 use crate::domain::graph::EdgeKind;
 
 const KINDS: [EdgeKind; 6] = [
@@ -68,8 +67,7 @@ pub fn shortest(
                 // Test-owned calls are directed dependencies. A shared test must never
                 // connect unrelated callees through the undirected fallback.
                 let kind = edge.kind();
-                if method_owner_type_use(index, node, edge.node)
-                    || !(KINDS.contains(&kind) || (!undirected && kind == EdgeKind::Tests))
+                if !(KINDS.contains(&kind) || (!undirected && kind == EdgeKind::Tests))
                     || !filter.edge(edge)
                 {
                     continue;
@@ -122,23 +120,6 @@ pub fn shortest(
         last.node = requested_to;
     }
     Some(hops)
-}
-
-/// A method-to-owning-type type use records structural membership, not a dependency between
-/// callers; ordinary paths should not route through it.
-fn method_owner_type_use(index: &Index, source: u32, target: u32) -> bool {
-    let (Some(source), Some(target)) = (
-        index.derived.symbol_at(source as usize),
-        index.derived.symbol_at(target as usize),
-    ) else {
-        return false;
-    };
-    target.kind().is_type()
-        && source.kind() == SymKind::Method
-        && index
-            .qualified(source)
-            .rsplit_once('.')
-            .is_some_and(|(owner, _)| owner == index.qualified(target).as_ref())
 }
 
 /// Edge kinds that connect ranked hits: what runs what, what extends what.

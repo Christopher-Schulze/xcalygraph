@@ -8,18 +8,23 @@
 //! `capture_identities` (signature identities follow tree-sitter leaf boundaries).
 //!
 //! The skim mirrors the engine contract measured by the differential oracle in
-//! `super::tests`: multi-name declarations bind and define only their last name, grouped
-//! parameter names bind once, only the first short-var pair can bind, conversions are calls,
-//! instantiations are type references, and builtin names drop out at assembly.
+//! `super::tests`: multi-name package declarations define only their last name, conversions are
+//! calls, instantiations are type references, and builtin names drop out at assembly. The rules
+//! for locals and receivers are shared with the engine (`lang::go`, `domain::go_text`).
 
 use std::collections::HashSet;
 
 use super::lexer::{Lexer, Tok, Token};
 use super::strip_comment;
 use crate::domain::facts::{
-    Binding, Coverage, EnvAccess, EnvRead, Facts, FieldName, Fields, Import, Ref, RefKind, SymKind,
+    Coverage, EnvAccess, EnvRead, Facts, FieldName, Fields, Import, Ref, RefKind, SymKind,
 };
+use crate::domain::go_text;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, Parsed};
+use crate::extract::lang::go::{
+    Local, LocalName, Shadows, bindings as bindings_of, declare_case, declare_package,
+    declare_range, declare_typed, declare_values,
+};
 
 /// The skim refuses files whose engine match count could approach the cursor limit.
 const MAX_MATCHES: usize = 3072;
@@ -79,7 +84,6 @@ pub fn extract(
         last_end: 0,
         last_line: 1,
         last_end_line: 1,
-        in_clause: false,
         stop_compound: false,
         header_assign: false,
         package: None,
@@ -89,8 +93,6 @@ pub fn extract(
         fields: Vec::with_capacity(token_count / 24),
         envs: Vec::new(),
         imports: Vec::new(),
-        locals: Vec::with_capacity(token_count / 12),
-        returns: Vec::with_capacity(token_count / 24),
         matches: 0,
         embed: false,
         peek_pos: std::cell::Cell::new(usize::MAX),
@@ -112,10 +114,18 @@ fn token_text<'a>(src: &'a str, token: &Token) -> &'a str {
         .unwrap_or_default()
 }
 
-/// Go identifiers are unicode letters or `_`, then letters, digits, or `_`. Words the lexer
-/// accepted through non-ASCII bytes must satisfy that here, or the file bails.
+/// Words, numbers and runes the lexer accepts but the grammar rejects; the file bails. Go identifiers are
+/// unicode letters or `_`, then letters, digits, or `_`.
 fn words_invalid(text: &str, tokens: &[Token]) -> bool {
     tokens.iter().any(|token| {
+        if token.kind == Tok::Number {
+            return !is_number(token_text(text, token));
+        }
+        // One character or one escape: `''` and `'ab'` are grammar errors.
+        if token.kind == Tok::Rune {
+            let content = token_text(text, token).trim_matches('\'');
+            return !content.contains('\\') && content.chars().count() != 1;
+        }
         token.kind == Tok::Word
             && !token_text(text, token).is_ascii()
             && !token_text(text, token)
@@ -125,6 +135,19 @@ fn words_invalid(text: &str, tokens: &[Token]) -> bool {
                     ch == '_' || ch.is_alphanumeric() && (index > 0 || ch.is_alphabetic())
                 })
     })
+}
+
+/// The lexer takes every letter behind a digit into the number: `2.F()` is no selector.
+fn is_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let prefixed = bytes.first() == Some(&b'0')
+        && bytes
+            .get(1)
+            .is_some_and(|byte| matches!(byte | 0x20, b'x' | b'b' | b'o'));
+    prefixed
+        || text.strip_suffix('i').unwrap_or(text).bytes().all(|byte| {
+            byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'e' | b'E' | b'+' | b'-')
+        })
 }
 
 type SkimResult<T> = Result<T, ()>;
@@ -151,16 +174,6 @@ struct RawRef {
     arity: u8,
 }
 
-struct RawBind {
-    scope_byte: usize,
-    name: String,
-    type_name: String,
-    call: bool,
-    declared: bool,
-    line: u32,
-    visibility: Option<(usize, usize)>,
-}
-
 struct RawField {
     byte: usize,
     name: String,
@@ -178,9 +191,8 @@ struct RawEnv {
 enum Shape {
     Ident { byte: usize },
     Selector { start: usize, name_byte: usize },
-    Call { start: usize, end: usize },
-    Composite { type_start: usize, type_end: usize },
-    UnaryComposite { type_start: usize, type_end: usize },
+    Call,
+    Composite,
     Other,
 }
 
@@ -188,12 +200,10 @@ enum Shape {
 enum PostfixHead {
     Ident {
         byte: usize,
-        end: usize,
     },
     Selector {
         start: usize,
         name_byte: usize,
-        name_end: usize,
         simple: bool,
     },
     Generic {
@@ -201,7 +211,8 @@ enum PostfixHead {
     },
     Paren {
         start: usize,
-        end: usize,
+        /// `T` or `pkg.T` when the parentheses hold exactly `*T`.
+        pointer: Option<Shape>,
     },
     TypeExpr {
         info: TypeInfo,
@@ -243,12 +254,10 @@ struct Snapshot {
     pos: usize,
     refs: usize,
     bindings: usize,
-    locals: usize,
     matches: usize,
     last_end: usize,
     last_line: u32,
     last_end_line: u32,
-    in_clause: bool,
     header_assign: bool,
     defs: usize,
     fields: usize,
@@ -267,18 +276,15 @@ struct Skim<'a> {
     last_end: usize,
     last_line: u32,
     last_end_line: u32,
-    in_clause: bool,
     stop_compound: bool,
     header_assign: bool,
     package: Option<String>,
     defs: Vec<Def>,
     refs: Vec<RawRef>,
-    bindings: Vec<RawBind>,
+    bindings: Vec<Local>,
     fields: Vec<RawField>,
     envs: Vec<RawEnv>,
     imports: Vec<Import>,
-    locals: Vec<(usize, String)>,
-    returns: Vec<(usize, String)>,
     matches: usize,
     embed: bool,
     peek_pos: std::cell::Cell<usize>,
@@ -461,12 +467,10 @@ impl<'a> Skim<'a> {
             pos: self.pos,
             refs: self.refs.len(),
             bindings: self.bindings.len(),
-            locals: self.locals.len(),
             matches: self.matches,
             last_end: self.last_end,
             last_line: self.last_line,
             last_end_line: self.last_end_line,
-            in_clause: self.in_clause,
             header_assign: self.header_assign,
             defs: self.defs.len(),
             fields: self.fields.len(),
@@ -478,12 +482,10 @@ impl<'a> Skim<'a> {
         self.pos = snap.pos;
         self.refs.truncate(snap.refs);
         self.bindings.truncate(snap.bindings);
-        self.locals.truncate(snap.locals);
         self.matches = snap.matches;
         self.last_end = snap.last_end;
         self.last_line = snap.last_line;
         self.last_end_line = snap.last_end_line;
-        self.in_clause = snap.in_clause;
         self.header_assign = snap.header_assign;
         self.defs.truncate(snap.defs);
         self.fields.truncate(snap.fields);
@@ -602,206 +604,40 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
-    /// The qualifier text of a selector reference over operand tokens `[start, end)`: the
-    /// operand's source text, with a Go composite-literal receiver reduced to its nominal
-    /// type (mirrors `composite_receiver_type` plus the engine's clip). Parenthesized and
-    /// `&`-prefixed operands unwrap first; only a plain, qualified, or generic type head
-    /// before the literal's `{` reduces, anything else keeps the whole operand text.
+    /// The selector operand as the facts record it (`go_text::receiver`).
     fn qualifier_text(&self, start: usize, end: usize) -> String {
-        let fallback = |tokens: &[&Token]| -> String {
-            let raw = self.slice(start, end);
-            if raw.len() > 80
-                && raw.chars().nth(80).is_some()
-                && let Some(tagged) = self.chain_tag(tokens)
-            {
-                return tagged;
-            }
-            crate::domain::facts::clip_space(&crate::domain::facts::normalize_space(raw), 80)
-        };
-        // The operand's tokens are a contiguous slice; jump straight to it
-        // instead of scanning the whole file's tokens per call.
-        let begin = self
-            .tokens
-            .partition_point(|token| (token.start as usize) < start);
-        let mut code: Vec<&Token> = Vec::new();
-        for token in &self.tokens[begin..] {
-            if (token.end as usize) > end {
-                break;
-            }
-            if !matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
-                code.push(token);
-            }
-        }
-        let mut from = 0usize;
-        // Unwrap whole-operand parentheses and a leading `&`.
-        loop {
-            if code.len().saturating_sub(from) >= 2 {
-                let first = code[from];
-                let last = code[code.len() - 1];
-                if first.kind == Tok::Punct
-                    && self.slice(first.start as usize, first.end as usize) == "("
-                    && last.kind == Tok::Punct
-                    && self.slice(last.start as usize, last.end as usize) == ")"
-                {
-                    from += 1;
-                    continue;
-                }
-                if first.kind == Tok::Punct
-                    && self.slice(first.start as usize, first.end as usize) == "&"
-                {
-                    from += 1;
-                    continue;
-                }
-            }
-            break;
-        }
-        let rest = &code[from..];
-        // The literal head must be the whole remaining operand up to its `{`.
-        let brace = rest.iter().position(|token| {
-            token.kind == Tok::Punct && self.slice(token.start as usize, token.end as usize) == "{"
-        });
-        let Some(brace) = brace else {
-            return fallback(rest);
-        };
-        let head = &rest[..brace];
-        let nominal_end = |tokens: &[&Token]| -> Option<usize> {
-            // Plain, qualified, or generic type head; returns the nominal name end byte.
-            let is_word = |token: &Token| token.kind == Tok::Word;
-            let is_punct = |token: &Token, byte: u8| {
-                token.kind == Tok::Punct && self.src.as_bytes()[token.start as usize] == byte
-            };
-            if tokens.len() == 1 && is_word(tokens[0]) {
-                return Some(tokens[0].end as usize);
-            }
-            if tokens.len() == 3
-                && is_word(tokens[0])
-                && is_punct(tokens[1], b'.')
-                && is_word(tokens[2])
-            {
-                return Some(tokens[2].end as usize);
-            }
-            if tokens.len() >= 3 && is_word(tokens[0]) && is_punct(tokens[1], b'[') {
-                // Generic instantiation: the nominal type is the head word alone.
-                let mut depth = 0i32;
-                for token in &tokens[1..] {
-                    if is_punct(token, b'[') {
-                        depth += 1;
-                    } else if is_punct(token, b']') {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(tokens[0].end as usize);
-                        }
-                    }
-                }
-            }
-            None
-        };
-        match nominal_end(head) {
-            Some(end) => crate::domain::facts::clip_space(
-                &crate::domain::facts::normalize_space(self.slice(head[0].start as usize, end)),
-                80,
-            ),
-            None => fallback(rest),
+        go_text::receiver(self.slice(start, end))
+    }
+
+    /// Runs one lexical block: its locals end with it.
+    fn scoped(&mut self, parse: fn(&mut Self) -> SkimResult<()>) -> SkimResult<()> {
+        let from = self.bindings.len();
+        parse(self)?;
+        self.close_locals(from, self.last_end);
+        Ok(())
+    }
+
+    fn close_locals(&mut self, from: usize, end: usize) {
+        for local in &mut self.bindings[from..] {
+            local.end.get_or_insert(end);
         }
     }
 
-    /// The engine's tagged-chain qualifier for an over-budget operand: head-first
-    /// `silphscope:chain:` steps when the operand is a pure member/call chain of
-    /// chain-step names (mirrors `tagged_chain` in the engine).
-    fn chain_tag(&self, tokens: &[&Token]) -> Option<String> {
-        fn is_step(text: &str) -> bool {
-            !text.is_empty()
-                && text.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric()
-                        || matches!(byte, b'_' | b'#' | b'$' | b':')
-                        || byte >= 0x80
-                })
-        }
-        fn punct(token: &Token, text: &str, src: &[u8]) -> bool {
-            token.kind == Tok::Punct
-                && src[token.start as usize..token.end as usize] == *text.as_bytes()
-        }
-        fn skip_balanced(
-            tokens: &[&Token],
-            mut index: usize,
-            open: &str,
-            close: &str,
-            src: &[u8],
-        ) -> Option<usize> {
-            if tokens.get(index).is_none_or(|t| !punct(t, open, src)) {
-                return None;
-            }
-            let mut depth = 0usize;
-            while let Some(token) = tokens.get(index) {
-                if punct(token, open, src) {
-                    depth += 1;
-                } else if punct(token, close, src) {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(index + 1);
-                    }
-                }
-                index += 1;
-            }
-            None
-        }
-        let src = self.src.as_bytes();
-        let first = tokens.first()?;
-        if first.kind != Tok::Word {
-            return None;
-        }
-        let mut steps: Vec<(String, bool)> = Vec::new();
-        let mut index = 1usize;
-        let mut head_call = false;
-        if tokens.get(index).is_some_and(|t| punct(t, "[", src)) {
-            index = skip_balanced(tokens, index, "[", "]", src)?;
-            if tokens.get(index).is_some_and(|t| punct(t, "(", src)) {
-                index = skip_balanced(tokens, index, "(", ")", src)?;
-                head_call = true;
-            }
-            // Otherwise the head is indexed (`stmts[i].Pos()`): containers already collapse to
-            // their element type, so the chain continues unchanged.
-        } else if tokens.get(index).is_some_and(|t| punct(t, "(", src)) {
-            index = skip_balanced(tokens, index, "(", ")", src)?;
-            head_call = true;
-        }
-        steps.push((self.text(first).to_owned(), head_call));
-        while let Some(token) = tokens.get(index) {
-            if !punct(token, ".", src) {
-                break;
-            }
-            let name = tokens.get(index + 1)?;
-            if name.kind != Tok::Word {
-                return None;
-            }
-            index += 2;
-            let mut call = false;
-            if tokens.get(index).is_some_and(|t| punct(t, "[", src)) {
-                index = skip_balanced(tokens, index, "[", "]", src)?;
-            }
-            if tokens.get(index).is_some_and(|t| punct(t, "(", src)) {
-                index = skip_balanced(tokens, index, "(", ")", src)?;
-                call = true;
-            }
-            steps.push((self.text(name).to_owned(), call));
-        }
-        if index != tokens.len() || steps.len() < 2 || steps.len() > 32 {
-            return None;
-        }
-        if !steps.iter().all(|(name, _)| is_step(name)) {
-            return None;
-        }
-        let mut tagged = String::from(crate::domain::facts::CHAIN_QUALIFIER_PREFIX);
-        for (position, (name, call)) in steps.iter().enumerate() {
-            if position > 0 {
-                tagged.push(',');
-            }
-            tagged.push_str(name);
-            if *call {
-                tagged.push_str("()");
-            }
-        }
-        Some(tagged)
+    /// Text of the next expression, which `parse_expr` consumes.
+    fn parse_value(&mut self, in_header: bool) -> SkimResult<(Shape, &'a str)> {
+        let start = self.peek_code().map_or(0, |token| token.start as usize);
+        let shape = self.parse_expr(in_header)?;
+        Ok((shape, self.slice(start, self.last_end)))
+    }
+
+    /// The names starting at these bytes, as the shared declaration rules take them.
+    fn local_names(&self, starts: impl Iterator<Item = usize>) -> Vec<LocalName<'a>> {
+        starts
+            .filter_map(|start| {
+                let token = self.token_at(start)?;
+                Some((token_text(self.src, token), start, token.line))
+            })
+            .collect()
     }
 
     /// Byte range of a selector operand: from its first token to the token before the
@@ -862,6 +698,26 @@ impl<'a> Skim<'a> {
             }
             _ => Ok(false),
         }
+    }
+
+    /// The name behind `*` when the tokens since `from` are exactly `*T` or `*pkg.T`.
+    fn pointer_operand(&self, from: usize) -> Option<Shape> {
+        let mut code = self.tokens[from..self.pos]
+            .iter()
+            .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment));
+        let word = |token: &&Token| {
+            token.kind == Tok::Word
+                && !matches!(self.text(token), "true" | "false" | "nil" | "iota")
+        };
+        code.next().filter(|token| self.text(token) == "*")?;
+        let start = code.next().filter(word)?.start as usize;
+        if code.next().is_none() {
+            return Some(Shape::Ident { byte: start });
+        }
+        let name_byte = code.next().filter(word)?.start as usize;
+        code.next()
+            .is_none()
+            .then_some(Shape::Selector { start, name_byte })
     }
 
     fn token_at(&self, byte: usize) -> Option<&Token> {
@@ -994,11 +850,14 @@ impl<'a> Skim<'a> {
             if self.at_punct(b'[') {
                 self.parse_type_params()?;
             }
+            // The parameters of a function type name no variable.
+            let locals = self.bindings.len();
             self.parse_params()?;
             let end = match self.parse_result_list()? {
                 Some((_, end)) => end,
                 None => self.last_end,
             };
+            self.bindings.truncate(locals);
             return Ok(TypeInfo {
                 start,
                 end,
@@ -1156,9 +1015,8 @@ impl<'a> Skim<'a> {
         Ok(None)
     }
 
-    /// One parenthesized parameter list: named elements bind once under their last name
-    /// (later names win by primary-node merge) and every name is a local; unnamed elements
-    /// are bare types. Returns the elements for receiver and result handling.
+    /// One parenthesized parameter list: every name is a local; unnamed elements are bare
+    /// types. Returns the elements for receiver and result handling.
     fn parse_params(&mut self) -> SkimResult<Vec<ParamElem>> {
         self.expect_punct(b'(')?;
         let mut elems = Vec::new();
@@ -1222,6 +1080,9 @@ impl<'a> Skim<'a> {
                         && self.peek_code2().is_some_and(|t| self.text(t) == ".")
                         && self.peek_code3().is_some_and(|t| self.text(t) == ".");
                     if variadic {
+                        if names.len() > 1 {
+                            return Err(());
+                        }
                         self.next_code()?;
                         self.next_code()?;
                         self.next_code()?;
@@ -1233,25 +1094,13 @@ impl<'a> Skim<'a> {
                     }
                     let info = self.parse_type()?;
                     let type_range = Some((info.start, info.end));
-                    if !variadic {
-                        for (byte, name) in &names {
-                            self.locals.push((*byte, name.clone()));
-                        }
-                    }
-                    let (_, last_name) = names.last().cloned().ok_or(())?;
-                    let type_name =
-                        engine::declared_type(self.path, self.slice(info.start, info.end))
-                            .unwrap_or_else(|| crate::domain::facts::PATTERN_BINDING.to_owned());
-                    self.bindings.push(RawBind {
-                        scope_byte: elem_start,
-                        name: last_name,
-                        type_name,
-                        call: false,
-                        declared: true,
-                        line: elem_start_tok.line,
-                        visibility: None,
-                    });
-                    self.bump()?;
+                    let written = if variadic {
+                        format!("...{}", self.slice(info.start, info.end))
+                    } else {
+                        self.slice(info.start, info.end).to_owned()
+                    };
+                    let names = self.local_names(names.iter().map(|(byte, _)| *byte));
+                    declare_typed(&names, &written, elem_start, None, &mut self.bindings);
                     elems.push(ParamElem { type_range });
                 } else {
                     self.rollback(snap);
@@ -1432,8 +1281,10 @@ impl<'a> Skim<'a> {
                     .is_some_and(|t| t.kind == Tok::Punct && self.text(t) == "(");
             if is_method {
                 let name_tok = self.expect_word()?;
+                let locals = self.bindings.len();
                 self.parse_params()?;
                 self.parse_result_list()?;
+                self.bindings.truncate(locals);
                 self.bump()?;
                 self.defs.push(Def {
                     kind: SymKind::Method,
@@ -1572,21 +1423,8 @@ impl<'a> Skim<'a> {
                 b'&' | b'*' | b'-' | b'+' | b'!' | b'^'
             )
         {
-            let op = self.src.as_bytes()[token.start as usize];
             self.next_code()?;
-            let inner = self.parse_unary(in_header)?;
-            if op == b'&'
-                && let Shape::Composite {
-                    type_start,
-                    type_end,
-                    ..
-                } = inner
-            {
-                return Ok(Shape::UnaryComposite {
-                    type_start,
-                    type_end,
-                });
-            }
+            self.parse_unary(in_header)?;
             return Ok(Shape::Other);
         }
         self.parse_postfix(in_header)
@@ -1695,14 +1533,13 @@ impl<'a> Skim<'a> {
         if self.at_punct(b'[') {
             return Err(());
         }
+        let locals = self.bindings.len();
         self.parse_params()?;
         self.parse_result_list()?;
         self.expect_punct(b'{')?;
-        let saved_clause = self.in_clause;
-        self.in_clause = false;
         self.parse_statements()?;
-        self.in_clause = saved_clause;
         self.expect_punct(b'}')?;
+        self.close_locals(locals, self.last_end);
         Ok(())
     }
 
@@ -1819,15 +1656,12 @@ impl<'a> Skim<'a> {
     fn parse_postfix(&mut self, in_header: bool) -> SkimResult<Shape> {
         use PostfixHead as Head;
         let first = self.peek_code().copied().ok_or(())?;
-        let mut funclit_end: Option<usize> = None;
-        let mut called_once = false;
         let (mut head, mut shape) = match first.kind {
             Tok::Word => {
                 let word = self.text(&first);
                 if word == "func" {
                     self.next_code()?;
                     self.parse_func_literal()?;
-                    funclit_end = Some(self.last_end);
                     (
                         Head::Other {
                             start: first.start as usize,
@@ -1877,7 +1711,6 @@ impl<'a> Skim<'a> {
                     (
                         Head::Ident {
                             byte: first.start as usize,
-                            end: first.end as usize,
                         },
                         Shape::Ident {
                             byte: first.start as usize,
@@ -1887,12 +1720,14 @@ impl<'a> Skim<'a> {
             }
             Tok::Punct if self.text(&first) == "(" => {
                 self.next_code()?;
+                let from = self.pos;
                 self.parse_expr(false)?;
-                let close = self.expect_punct(b')')?;
+                let pointer = self.pointer_operand(from);
+                self.expect_punct(b')')?;
                 (
                     Head::Paren {
                         start: first.start as usize,
-                        end: close.end as usize,
+                        pointer,
                     },
                     Shape::Other,
                 )
@@ -1923,14 +1758,12 @@ impl<'a> Skim<'a> {
                 self.next_code()?;
                 let name_tok = self.next_code()?;
                 let name_byte = name_tok.start as usize;
-                let name_end = name_tok.end as usize;
                 let start = head.start();
                 let (next_head, next_shape) = match &head {
                     Head::Ident { byte, .. } => (
                         Head::Selector {
                             start: *byte,
                             name_byte,
-                            name_end,
                             simple: true,
                         },
                         Shape::Selector {
@@ -1942,7 +1775,6 @@ impl<'a> Skim<'a> {
                         Head::Selector {
                             start,
                             name_byte,
-                            name_end,
                             simple: false,
                         },
                         Shape::Other,
@@ -2047,7 +1879,6 @@ impl<'a> Skim<'a> {
                             || second_typey
                             || (matches!(head_before, Head::Generic { .. }) && qualified_single))
                     {
-                        let bracket_end = self.last_end;
                         if empty_qualified_call && !type_only_content && !second_typey {
                             match &head_before {
                                 Head::Ident { byte, .. } => {
@@ -2110,10 +1941,7 @@ impl<'a> Skim<'a> {
                         if self.at_punct(b'{') && !in_header {
                             let type_start = head_before.start();
                             self.parse_literal_body(false)?;
-                            shape = Shape::Composite {
-                                type_start,
-                                type_end: bracket_end,
-                            };
+                            shape = Shape::Composite;
                             head = Head::Other { start: type_start };
                             continue;
                         }
@@ -2132,7 +1960,10 @@ impl<'a> Skim<'a> {
                     return Err(());
                 }
                 if !self.at_punct(b':') {
-                    self.parse_expr(false)?;
+                    let index = self.parse_expr(false)?;
+                    if self.at_punct(b']') {
+                        self.emit_value(&index, true)?;
+                    }
                 }
                 if self.eat_punct(b':') {
                     if !self.at_punct(b']') && !self.at_punct(b':') {
@@ -2152,7 +1983,7 @@ impl<'a> Skim<'a> {
             // Call or conversion: `(`...
             if self.at_punct(b'(') && self.same_line_cont() {
                 match &head {
-                    Head::Ident { byte, end } => {
+                    Head::Ident { byte } => {
                         let name = self
                             .token_at(*byte)
                             .map_or_else(String::new, |t| self.text(t).to_owned());
@@ -2167,16 +1998,10 @@ impl<'a> Skim<'a> {
                             line,
                             arity,
                         })?;
-                        shape = Shape::Call {
-                            start: *byte,
-                            end: *end,
-                        };
+                        shape = Shape::Call;
                     }
                     Head::Selector {
-                        start,
-                        name_byte,
-                        name_end,
-                        ..
+                        start, name_byte, ..
                     } => {
                         let (op_start, op_end) = self.operand_range(*start, *name_byte);
                         let qualifier = self.qualifier_text(op_start, op_end);
@@ -2204,41 +2029,31 @@ impl<'a> Skim<'a> {
                             line,
                             arity,
                         })?;
-                        shape = Shape::Call {
-                            start: *start,
-                            end: *name_end,
-                        };
+                        shape = Shape::Call;
                     }
-                    Head::Paren { start, end } => {
+                    Head::Paren { pointer, .. } => {
+                        // `(*T)(x)` converts to a pointer type.
+                        if let Some(pointer) = pointer {
+                            self.emit_value(pointer, true)?;
+                        }
                         // A parenthesized callee earns no call reference (the function
                         // node is no bare identifier or selector), but a var binding
                         // still reads it as the call pattern's function text.
                         self.parse_call_args(false, false)?;
-                        shape = Shape::Call {
-                            start: *start,
-                            end: *end,
-                        };
+                        shape = Shape::Call;
                     }
                     _ => {
                         // A type-headed (conversion) or generic callee earns no value
                         // references for its arguments in the engine.
                         let suppress = matches!(head, Head::TypeExpr { .. } | Head::Generic { .. });
-                        let callee_end = self.last_end;
                         self.parse_call_args(suppress, false)?;
-                        shape = match (funclit_end, called_once) {
-                            (Some(end), false) => Shape::Call {
-                                start: head.start(),
-                                end,
-                            },
-                            _ if matches!(head, Head::Other { .. }) => Shape::Call {
-                                start: head.start(),
-                                end: callee_end,
-                            },
-                            _ => Shape::Other,
+                        shape = if matches!(head, Head::Other { .. }) {
+                            Shape::Call
+                        } else {
+                            Shape::Other
                         };
                     }
                 }
-                called_once = true;
                 head = Head::Other {
                     start: head.start(),
                 };
@@ -2251,22 +2066,18 @@ impl<'a> Skim<'a> {
                 && (!in_header || matches!(head, Head::TypeExpr { .. }))
             {
                 match &head {
-                    Head::Ident { byte, end } => {
+                    Head::Ident { byte } => {
                         if let Some(token) = self.token_at(*byte).copied() {
                             self.emit_type_ref(self.text(&token).to_owned(), None, &token)?;
                         }
                         self.parse_literal_body(false)?;
-                        shape = Shape::Composite {
-                            type_start: *byte,
-                            type_end: *end,
-                        };
+                        shape = Shape::Composite;
                         head = Head::Other { start: *byte };
                         continue;
                     }
                     Head::Selector {
                         start,
                         name_byte,
-                        name_end,
                         simple: true,
                     } => {
                         let (op_start, op_end) = self.operand_range(*start, *name_byte);
@@ -2279,20 +2090,14 @@ impl<'a> Skim<'a> {
                             )?;
                         }
                         self.parse_literal_body(false)?;
-                        shape = Shape::Composite {
-                            type_start: *start,
-                            type_end: *name_end,
-                        };
+                        shape = Shape::Composite;
                         head = Head::Other { start: *start };
                         continue;
                     }
                     Head::TypeExpr { info } => {
-                        let (type_start, type_end, is_map) = (info.start, info.end, info.is_map);
+                        let (type_start, is_map) = (info.start, info.is_map);
                         self.parse_literal_body(is_map)?;
-                        shape = Shape::Composite {
-                            type_start,
-                            type_end,
-                        };
+                        shape = Shape::Composite;
                         head = Head::Other { start: type_start };
                         continue;
                     }
@@ -2300,6 +2105,10 @@ impl<'a> Skim<'a> {
                 }
             }
             break;
+        }
+        // A written type is no value: it needs a literal body or a conversion.
+        if matches!(head, Head::TypeExpr { .. }) {
+            return Err(());
         }
         Ok(shape)
     }
@@ -2334,11 +2143,12 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_block(&mut self) -> SkimResult<()> {
+        self.scoped(Self::parse_block_body)
+    }
+
+    fn parse_block_body(&mut self) -> SkimResult<()> {
         self.expect_punct(b'{')?;
-        let saved_clause = self.in_clause;
-        self.in_clause = false;
         self.parse_statements()?;
-        self.in_clause = saved_clause;
         self.expect_punct(b'}')?;
         Ok(())
     }
@@ -2388,15 +2198,7 @@ impl<'a> Skim<'a> {
         names: Vec<(usize, usize)>,
         in_header: bool,
         register_locals: bool,
-    ) -> SkimResult<()> {
-        let (first_byte, _) = names[0];
-        let first_tok = self.token_at(first_byte).copied().ok_or(())?;
-        if register_locals {
-            for (byte, end) in &names {
-                self.locals
-                    .push((*byte, self.slice(*byte, *end).to_owned()));
-            }
-        }
+    ) -> SkimResult<&'a str> {
         for _ in 0..names.len() {
             self.expect_word()?;
             if self.at_punct(b',') && self.peek_code2().is_some_and(|t| t.kind == Tok::Word) {
@@ -2407,92 +2209,21 @@ impl<'a> Skim<'a> {
         }
         self.expect_punct(b':')?;
         self.expect_punct(b'=')?;
-        let mut first_shape: Option<Shape> = None;
-        let mut expressions = 0;
+        let mut values: Vec<&'a str> = Vec::new();
         loop {
-            let shape = self.parse_expr(in_header)?;
-            expressions += 1;
-            if first_shape.is_none() {
-                first_shape = Some(shape.clone());
-            }
+            let (shape, value) = self.parse_value(in_header)?;
+            values.push(value);
             self.emit_value(&shape, true)?;
             if self.eat_punct(b',') {
                 continue;
             }
             break;
         }
-        let (first_name_byte, first_name_end) = names[0];
-        let first_name = self.slice(first_name_byte, first_name_end).to_owned();
-        let _ = first_name_byte;
-        let binding = match &first_shape {
-            Some(Shape::Selector { start, name_byte }) => {
-                let (begin, end) = self.operand_range(*start, *name_byte);
-                let name = self.token_at(*name_byte).ok_or(())?;
-                Some((
-                    format!(
-                        "{}{}.{}",
-                        crate::domain::facts::TYPEOF_PREFIX,
-                        self.qualifier_text(begin, end),
-                        self.text(name)
-                    ),
-                    false,
-                    false,
-                ))
-            }
-            Some(Shape::Call { start, end }) => Some((
-                crate::domain::facts::normalize_space(self.slice(*start, *end)),
-                true,
-                false,
-            )),
-            Some(Shape::Composite {
-                type_start,
-                type_end,
-                ..
-            })
-            | Some(Shape::UnaryComposite {
-                type_start,
-                type_end,
-            }) => Some((
-                engine::type_name(self.slice(*type_start, *type_end)),
-                false,
-                true,
-            )),
-            _ => None,
-        };
-        if let Some((type_name, call, declared)) = binding {
-            if call && expressions == 1 {
-                for (slot, &(start, end)) in names.iter().enumerate().skip(1) {
-                    let name = self.slice(start, end);
-                    if name == "_" {
-                        continue;
-                    }
-                    self.bindings.push(RawBind {
-                        scope_byte: start,
-                        name: name.to_owned(),
-                        type_name: format!(
-                            "{}{slot}:{type_name}",
-                            crate::domain::facts::GO_RESULT_PREFIX
-                        ),
-                        call: true,
-                        declared: false,
-                        line: first_tok.line,
-                        visibility: None,
-                    });
-                    self.bump()?;
-                }
-            }
-            self.bindings.push(RawBind {
-                scope_byte: first_byte,
-                name: first_name,
-                type_name,
-                call,
-                declared,
-                line: first_tok.line,
-                visibility: None,
-            });
-            self.bump()?;
+        if register_locals {
+            let names = self.local_names(names.iter().map(|(byte, _)| *byte));
+            declare_values(&names, &values, self.last_end, None, &mut self.bindings);
         }
-        Ok(())
+        Ok(values[0])
     }
 
     /// Assignment, send, or expression statement (also the form headers take). Stops at
@@ -2508,7 +2239,8 @@ impl<'a> Skim<'a> {
         }
         if let Some(names) = self.shortvar_lookahead() {
             self.header_assign = true;
-            return self.parse_shortvar(names, in_header, true);
+            self.parse_shortvar(names, in_header, true)?;
+            return Ok(());
         }
         let saved_compound = self.stop_compound;
         self.stop_compound = true;
@@ -2637,10 +2369,10 @@ impl<'a> Skim<'a> {
             }
         });
         match word {
-            Some("if") => return self.parse_if(),
-            Some("for") => return self.parse_for(),
-            Some("switch") => return self.parse_switch(),
-            Some("select") => return self.parse_select(),
+            Some("if") => return self.scoped(Self::parse_if),
+            Some("for") => return self.scoped(Self::parse_for),
+            Some("switch") => return self.scoped(Self::parse_switch),
+            Some("select") => return self.scoped(Self::parse_select),
             Some("return") => {
                 self.next_code()?;
                 if !self.at_punct(b';') && !self.at_punct(b'}') && !self.at_eof() {
@@ -2658,7 +2390,7 @@ impl<'a> Skim<'a> {
             Some("go" | "defer") => {
                 self.next_code()?;
                 let shape = self.parse_expr(false)?;
-                return if matches!(shape, Shape::Call { .. }) {
+                return if matches!(shape, Shape::Call) {
                     Ok(())
                 } else {
                     Err(())
@@ -2723,7 +2455,7 @@ impl<'a> Skim<'a> {
         self.parse_block()?;
         if self.eat_word("else") {
             if self.at_word("if") {
-                self.parse_if()?;
+                self.scoped(Self::parse_if)?;
             } else {
                 self.parse_block()?;
             }
@@ -2732,7 +2464,7 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_for(&mut self) -> SkimResult<()> {
-        let for_tok = self.next_code()?; // `for`
+        self.next_code()?; // `for`
         if self.at_punct(b'{') {
             return self.parse_block();
         }
@@ -2750,34 +2482,15 @@ impl<'a> Skim<'a> {
                 }
                 break;
             }
-            if self.at_punct(b':') {
-                self.next_code()?;
-            }
+            let defines = self.eat_punct(b':');
             self.expect_punct(b'=')?;
             self.next_code()?; // `range`
-            for (byte, name) in &names {
-                self.locals.push((*byte, name.clone()));
+            let (_, value) = self.parse_value(true)?;
+            if defines {
+                let names = self.local_names(names.iter().map(|(byte, _)| *byte));
+                declare_range(&names, value, self.last_end, None, &mut self.bindings);
             }
-            let expression_start = self.peek_code().map_or(0, |token| token.start as usize);
-            self.parse_expr(true)?;
-            let visibility_start = self.last_end;
-            let range_type = names
-                .get(1)
-                .map(|_| format!("range:{}", self.slice(expression_start, self.last_end)));
             self.parse_block()?;
-            let visibility_end = self.last_end;
-            if let (Some(name), Some(type_name)) = (names.get(1), range_type) {
-                self.bindings.push(RawBind {
-                    scope_byte: for_tok.start as usize,
-                    name: name.1.clone(),
-                    type_name,
-                    call: false,
-                    declared: false,
-                    line: for_tok.line,
-                    visibility: Some((visibility_start, visibility_end)),
-                });
-                self.bump()?;
-            }
             return Ok(());
         }
         self.header_assign = false;
@@ -2890,8 +2603,6 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_clause_statements(&mut self) -> SkimResult<()> {
-        let saved_clause = self.in_clause;
-        self.in_clause = true;
         let mut terminated = true;
         loop {
             if self.eat_punct(b';') {
@@ -2921,7 +2632,6 @@ impl<'a> Skim<'a> {
             }
             terminated = false;
         }
-        self.in_clause = saved_clause;
         Ok(())
     }
 
@@ -2930,9 +2640,12 @@ impl<'a> Skim<'a> {
         let type_switch = self.header_is_type_switch();
         self.header_assign = false;
         // A type-switch guard is its own grammar node, not a short_var_declaration: its
-        // names are neither locals nor bindings in the engine.
+        // name is a local of every clause.
+        let mut alias = None;
+        let mut value = "";
         if type_switch && let Some(names) = self.shortvar_lookahead() {
-            self.parse_shortvar(names, true, false)?;
+            alias = names.first().copied();
+            value = self.parse_shortvar(names, true, false)?;
         } else {
             self.parse_simple_stmt(true)?;
         }
@@ -2951,10 +2664,14 @@ impl<'a> Skim<'a> {
             if self.eat_punct(b';') {
                 continue;
             }
+            let locals = self.bindings.len();
+            let clause = self.peek_code().map_or(0, |token| token.start as usize);
+            let mut types: Vec<&'a str> = Vec::new();
             if self.eat_word("case") {
                 if type_switch {
                     loop {
-                        self.parse_type()?;
+                        let info = self.parse_type()?;
+                        types.push(self.slice(info.start, info.end));
                         if self.eat_punct(b',') {
                             continue;
                         }
@@ -2976,6 +2693,14 @@ impl<'a> Skim<'a> {
                 return Err(());
             }
             self.parse_clause_statements()?;
+            let end = self.peek_code().map_or(0, |token| token.start as usize);
+            self.close_locals(locals, end);
+            if let Some((start, _)) = alias {
+                let name = *self.local_names(std::iter::once(start)).first().ok_or(())?;
+                // The guard is `operand.(type)`.
+                let operand = value.rsplit_once('.').map_or(value, |(operand, _)| operand);
+                declare_case(name, operand, &types, (clause, end), &mut self.bindings);
+            }
         }
         Ok(())
     }
@@ -2990,6 +2715,7 @@ impl<'a> Skim<'a> {
             if self.eat_punct(b';') {
                 continue;
             }
+            let locals = self.bindings.len();
             if self.eat_word("case") {
                 self.parse_simple_stmt(false)?;
                 self.expect_punct(b':')?;
@@ -2999,6 +2725,8 @@ impl<'a> Skim<'a> {
                 return Err(());
             }
             self.parse_clause_statements()?;
+            let end = self.peek_code().map_or(0, |token| token.start as usize);
+            self.close_locals(locals, end);
         }
         Ok(())
     }
@@ -3023,19 +2751,12 @@ impl<'a> Skim<'a> {
             self.parse_type_params()?;
         }
         self.parse_params()?;
-        if let Some((rs, re)) = self.parse_result_list()? {
-            self.returns
-                .push((start, engine::result_type(self.path, self.slice(rs, re))));
-            self.bump()?;
-        }
+        self.parse_result_list()?;
         let mut body_brace = None;
         if self.at_punct(b'{') {
             body_brace = Some(self.peek_code().map_or(0, |t| t.start as usize));
             self.next_code()?;
-            let saved_clause = self.in_clause;
-            self.in_clause = false;
             self.parse_statements()?;
-            self.in_clause = saved_clause;
             self.expect_punct(b'}')?;
         }
         self.bump()?;
@@ -3166,12 +2887,14 @@ impl<'a> Skim<'a> {
                 type_range = Some((info.start, info.end));
             }
             let mut first_shape: Option<Shape> = None;
+            let mut values: Vec<&'a str> = Vec::new();
             if self.at_punct(b'=') && self.peek_code().is_some_and(|t| t.line != self.last_line) {
                 return Err(());
             }
             if self.eat_punct(b'=') {
                 loop {
-                    let shape = self.parse_expr(false)?;
+                    let (shape, value) = self.parse_value(false)?;
+                    values.push(value);
                     if first_shape.is_none() {
                         first_shape = Some(shape.clone());
                     }
@@ -3194,45 +2917,20 @@ impl<'a> Skim<'a> {
             if first_shape.is_some() {
                 seen_init = true;
             }
-            // Engine @local mirror: only an ungrouped var spec directly in a plain
-            // block statement list shadows; grouped specs and clause bodies do not.
-            if is_var && !top_level && !grouped && !self.in_clause {
-                for (byte, name) in &names {
-                    self.locals.push((*byte, name.clone()));
-                }
-            }
             let spec_end = self.last_end;
             let end_line = self.last_end_line;
             let (_, last_name) = names.last().cloned().ok_or(())?;
             let (last_byte, _) = names.last().cloned().ok_or(())?;
-            if is_var {
-                let binding = match &first_shape {
-                    Some(Shape::Call { start, end }) => Some((
-                        crate::domain::facts::normalize_space(self.slice(*start, *end)),
-                        true,
-                        false,
-                    )),
-                    _ => type_range.map(|(ts, te)| {
-                        (
-                            engine::declared_type(self.path, self.slice(ts, te)).unwrap_or_else(
-                                || crate::domain::facts::PATTERN_BINDING.to_owned(),
-                            ),
-                            false,
-                            true,
-                        )
-                    }),
-                };
-                if let Some((type_name, call, declared)) = binding {
-                    self.bindings.push(RawBind {
-                        scope_byte: spec_start,
-                        name: last_name.clone(),
-                        type_name,
-                        call,
-                        declared,
-                        line: first.line,
-                        visibility: None,
-                    });
-                    self.bump()?;
+            let names = self.local_names(names.iter().map(|(byte, _)| *byte));
+            if is_var && top_level {
+                let written = type_range.map(|(start, end)| self.slice(start, end));
+                declare_package(&names, written, &values, spec_end, &mut self.bindings);
+            } else if !top_level {
+                if let Some((start, end)) = type_range {
+                    let written = self.slice(start, end);
+                    declare_typed(&names, written, spec_end, None, &mut self.bindings);
+                } else {
+                    declare_values(&names, &values, spec_end, None, &mut self.bindings);
                 }
             }
             if top_level {
@@ -3324,8 +3022,6 @@ impl<'a> Skim<'a> {
             fields,
             envs,
             mut imports,
-            locals,
-            returns,
             ..
         } = self;
         defs.sort_by_key(|def| (def.start, std::cmp::Reverse(def.end)));
@@ -3479,15 +3175,9 @@ impl<'a> Skim<'a> {
             .filter(|symbol| symbol.kind == Some(SymKind::Fn))
             .map(|symbol| symbol.name.as_ref())
             .collect();
-        let local_names: HashSet<(Option<u32>, &str)> = locals
-            .iter()
-            .map(|(byte, name)| {
-                (
-                    scope_of(*byte).and_then(|s| u32::try_from(s).ok()),
-                    name.as_str(),
-                )
-            })
-            .collect();
+        let shadows = Shadows::new(&bindings, |byte| {
+            scope_of(byte).and_then(|s| u32::try_from(s).ok())
+        });
         let mut rows: Vec<(Ref, usize)> = Vec::with_capacity(folded.len());
         for raw in folded {
             if def_name_starts.binary_search(&raw.byte).is_ok() {
@@ -3502,7 +3192,7 @@ impl<'a> Skim<'a> {
             let scope = scope_of(raw.byte).and_then(|s| u32::try_from(s).ok());
             if (raw.kind == RefKind::Value || raw.kind == RefKind::Call)
                 && raw.qualifier.is_none()
-                && local_names.contains(&(scope, raw.name.as_str()))
+                && shadows.hide(&raw.name, raw.byte, scope)
             {
                 continue;
             }
@@ -3570,43 +3260,9 @@ impl<'a> Skim<'a> {
                 b.type_only,
             ))
         });
-        let mut facts_bindings: Vec<Binding> = Vec::with_capacity(bindings.len() + returns.len());
-        for (position, type_name) in &returns {
-            if let Some(scope) = scope_of(*position)
-                && let Ok(scope_u32) = u32::try_from(scope)
-            {
-                facts_bindings.push(Binding {
-                    scope: Some(scope_u32),
-                    name: String::new().into(),
-                    type_name: type_name.clone().into(),
-                    line: symbols[scope].line,
-                    visibility: None,
-                    value_byte: crate::domain::facts::NO_BYTE,
-                    declared: true,
-                });
-            }
-        }
-        for binding in bindings {
-            let type_name = if binding.call {
-                format!("{}()", binding.type_name)
-            } else {
-                binding.type_name
-            };
-            if type_name.is_empty() {
-                continue;
-            }
-            facts_bindings.push(Binding {
-                scope: scope_of(binding.scope_byte).and_then(|s| u32::try_from(s).ok()),
-                name: binding.name.into(),
-                type_name: type_name.into(),
-                line: binding.line,
-                visibility: binding
-                    .visibility
-                    .map(|(start, end)| start as u32..end as u32),
-                value_byte: binding.scope_byte as u32,
-                declared: binding.declared,
-            });
-        }
+        let mut facts_bindings = bindings_of(bindings, &facts_refs, |position| {
+            scope_of(position).and_then(|scope| u32::try_from(scope).ok())
+        });
         facts_bindings.sort_by(|a, b| {
             (
                 a.line,

@@ -129,6 +129,11 @@ fn container(text: &str) -> Option<(Container, Vec<&str>)> {
     (!parts.is_empty()).then_some((kind, parts))
 }
 
+/// Whether a receiver is written as a tuple.
+pub(super) fn is_tuple(text: &str) -> bool {
+    text.starts_with('(') && matches!(container(text), Some((Container::Tuple, _)))
+}
+
 /// Type that a call of `method` on the container gives, `None` when its arguments are lost.
 fn method_result(kind: Container, parts: &[&str], method: &str) -> Option<String> {
     let first = *parts.first()?;
