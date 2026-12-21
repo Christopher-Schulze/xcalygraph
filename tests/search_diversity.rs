@@ -79,7 +79,7 @@ fn different_query_evidence_in_one_file_survives_duplicate_siblings() -> Result<
 }
 
 #[test]
-fn json_keeps_full_hits_after_a_non_fitting_record() -> Result<(), Box<dyn Error>> {
+fn json_names_hits_whose_full_record_does_not_fit() -> Result<(), Box<dyn Error>> {
     let work = TempDir::new()?;
     let root = work.0.join("root");
     fs::create_dir(&root)?;
@@ -101,22 +101,36 @@ fn json_keeps_full_hits_after_a_non_fitting_record() -> Result<(), Box<dyn Error
         assert!(out.status.success() && out.stdout.len() <= budget * 3);
         Ok(String::from_utf8(out.stdout)?)
     };
+    let long = ["b".repeat(132), "c".repeat(131)];
+    let named = |stems: &[&str]| {
+        let hits: Vec<_> = stems
+            .iter()
+            .map(|stem| format!("\"{stem}.py:1 flatten\""))
+            .collect();
+        format!("{{\"t\":\"hits\",\"hits\":[{}]}}\n", hits.join(","))
+    };
     let all = run(1200)?;
-    let rows: Vec<_> = all.lines().collect();
-    assert_eq!(rows.len(), 4, "{all}");
+    let rows: Vec<_> = all.split_inclusive('\n').collect();
+    assert_eq!(rows.len(), 3, "{all}");
     assert!(
-        rows[0].contains("a.py") && rows[3].contains("d.py"),
+        rows[0].contains("a.py") && rows[0].contains("\"sig\":"),
         "{all}"
     );
-    // The writer reserves 26 bytes for the JSON truncation notice.
-    let boundary = (rows[0].len() + rows[3].len() + 2 + 26).div_ceil(3);
-    let short = run(boundary)?;
-    assert_eq!(
-        short,
-        format!("{}\n{}\n{{\"t\":\"more\",\"n\":2}}\n", rows[0], rows[3])
+    assert!(
+        rows[1].contains(&long[0]) && rows[1].contains("\"sig\":"),
+        "{all}"
     );
-    let tight = run(boundary - 1)?;
-    assert_eq!(tight, format!("{}\n{{\"t\":\"more\",\"n\":3}}\n", rows[0]));
+    assert_eq!(rows[2], named(&[&long[1], "d"]));
+    // The writer reserves 26 bytes for the JSON truncation notice. Every name fits before the
+    // full second record does.
+    let names = named(&[&long[0], &long[1], "d"]);
+    let boundary = (rows[0].len() + names.len() + 26).div_ceil(3);
+    assert_eq!(run(boundary)?, format!("{}{names}", rows[0]));
+    let names = named(&[&long[0], &long[1]]);
+    assert_eq!(
+        run(boundary - 1)?,
+        format!("{}{names}{{\"t\":\"more\",\"n\":1}}\n", rows[0])
+    );
     Ok(())
 }
 
@@ -264,9 +278,16 @@ fn find_keeps_complementary_operations_ahead_of_repeated_mentions() -> Result<()
             .output()?;
         let answer = String::from_utf8(out.stdout)?;
         assert!(out.status.success(), "{answer}");
-        let first = answer
+        // Full records first, then the names of one `hits` record.
+        let (full, names): (Vec<_>, Vec<_>) = answer
             .lines()
-            .filter(|l| l.contains("\"t\":\"sym\""))
+            .filter(|line| line.contains("\"t\":\"sym\"") || line.contains("\"t\":\"hits\""))
+            .partition(|line| line.contains("\"t\":\"sym\""));
+        let names = names.iter().flat_map(|line| line.split("\",\""));
+        let first = full
+            .iter()
+            .copied()
+            .chain(names)
             .take(5)
             .collect::<Vec<_>>();
         for name in ["pack_message", "pack_header"] {
@@ -685,6 +706,7 @@ fn later_find_hits_print_their_name_and_stay_reachable() -> Result<(), Box<dyn s
         json.matches("\"t\":\"sym\"").count(),
         "{json}"
     );
+    assert!(json.contains(&format!("\"a.rs:{handle} ")), "{json}");
     fs::remove_dir_all(root)?;
     Ok(())
 }

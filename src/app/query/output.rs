@@ -207,6 +207,28 @@ impl Writer {
         self.limit.saturating_sub(self.out.len())
     }
 
+    /// One JSON record of `path:line name` strings: as many leading ones as fit. Returns how many.
+    pub fn locators(&mut self, locators: impl Iterator<Item = String>) -> usize {
+        let mut record = String::from("{\"t\":\"hits\",\"hits\":[");
+        const END: &str = "]}\n";
+        let mut count = 0;
+        for locator in locators {
+            let item = json_string(&locator);
+            let separator = usize::from(count > 0);
+            if self.full || record.len() + separator + item.len() + END.len() > self.remaining() {
+                break;
+            }
+            record.push_str(&","[..separator]);
+            record.push_str(&item);
+            count += 1;
+        }
+        if count > 0 {
+            record.push_str(END);
+            self.raw(&record);
+        }
+        count
+    }
+
     /// A pre-rendered JSON Lines record.
     pub fn raw(&mut self, record: &str) -> bool {
         if self.full || record.len() > self.remaining() {

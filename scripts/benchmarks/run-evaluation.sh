@@ -178,7 +178,10 @@ tokens() {
 # and the expected file anywhere in the answer (Graphify's hit criterion).
 json_hit() {
   local path="$1" name="$2"
-  jq -r 'select(.t == "sym" or .t == "file") | [.path, (.name // "")] | @tsv' \
+  jq -r 'if .t == "sym" or .t == "file" then [.path, (.name // "")]
+      elif .t == "hits" then .hits[] | (capture("^(?<path>.*?):[0-9]+ (?<name>.*)$") // {path: ., name: ""})
+        | [.path, .name]
+      else empty end | @tsv' \
     | awk -F'\t' -v path="${path}" -v name="${name}" '
         NR <= 5 && $1 == path { file = 1 }
         NR <= 5 && $1 == path && name != "" && ($2 == name || $2 ~ ("(\\.|::)" name "$")) { symbol = 1 }

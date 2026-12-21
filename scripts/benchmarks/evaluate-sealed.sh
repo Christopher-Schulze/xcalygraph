@@ -122,6 +122,9 @@ def records(text, form):
             record = json.loads(line)
             if record.get("t") in ("sym", "file"):
                 result.append((record["path"], record.get("line", 0), record.get("name", "")))
+            for locator in record.get("hits", ()):
+                match = re.fullmatch(r"(.*?):(\d+) (.*)", locator)
+                result.append((match[1], int(match[2]), match[3]) if match else (locator, 0, ""))
     elif form == "graphify":
         for line in text.splitlines():
             match = re.match(r"NODE (.*?) \[src=(.*?) loc=L(\d+)(?:-L?\d+)?(?: |\])", line)

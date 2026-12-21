@@ -31,7 +31,7 @@ const NEIGHBOURS: usize = 3;
 /// Tests of the first answer, with one command to run them.
 const TESTS: usize = 2;
 const CARD_INDENT: usize = 2;
-/// Hits of a text answer with their full signature.
+/// Leading hits of an answer with their full signature.
 const DETAILED_HITS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -501,41 +501,7 @@ fn posting(list: &[PostingRecord], node: u32) -> Option<&PostingRecord> {
 /// Renders the best hits that fit the budget in score order; adjacent hits of one file share
 /// its path line, so a weak sibling never pushes a stronger hit of another file down.
 pub fn render(index: &Index, hits: &[Hit], json: bool, budget: usize) -> String {
-    // Single pass (TASK 232): the former binary search re-rendered every
-    // probe prefix from scratch, which dominated common-word queries. The
-    // count stops where the search stopped: before the first hit that
-    // overflows the budget, rolled back when it wrote half a hit. A first
-    // hit that alone overflows keeps its partial write, as the search's
-    // at-least-one rule did.
-    let detailed = detailed_hits(json);
-    let mut writer = Writer::new(json, budget);
-    let mut count = hits.len();
-    for (position, hit) in hits.iter().enumerate() {
-        let snapshot = writer.snapshot();
-        index.write_hit(
-            &mut writer,
-            hit.node,
-            json.then_some(hit.score),
-            position < detailed,
-        );
-        if writer.is_full() {
-            if position == 0 {
-                count = 1;
-            } else {
-                writer.restore(snapshot);
-                count = position;
-            }
-            break;
-        }
-    }
-    writer.skip(hits.len() - count);
-    writer.finish()
-}
-
-/// Hits with their full signature; later ones print `line name`, and the budget this frees shows
-/// further hits: more required facts per answer at the same tokens. JSON keeps its fields.
-fn detailed_hits(json: bool) -> usize {
-    if json { usize::MAX } else { DETAILED_HITS }
+    finish_hits(index, Writer::new(json, budget), hits, 0)
 }
 
 /// [`render`] without a clear top hit: the edges joining the leading hits come first, because
@@ -557,47 +523,47 @@ fn render_connected(
     finish_hits(index, writer, hits, 0)
 }
 
-/// Preserve every fitting hit in rank order. JSON records are self-contained,
-/// so a shorter callable can still fit after an oversized signature.
-/// Probe only the next two positions, without displacing an earlier record.
+/// Every hit that fits, in rank order: the leading ones with their signature, the others by
+/// location and name, because more required facts per answer beat more fields per hit.
 fn finish_hits(index: &Index, mut writer: Writer, hits: &[Hit], start: usize) -> String {
-    let json = writer.is_json();
-    let mut shown = start;
-    if !writer.is_full() {
-        let mut blocked_at = None;
-        for (position, hit) in hits.iter().enumerate().skip(start) {
-            if let Some(first_cut) = blocked_at {
-                if position > first_cut + 2 {
-                    break;
-                }
-                if !matches!(index.node(hit.node), Node::Symbol(sym) if sym.kind().is_callable()) {
-                    continue;
-                }
-            }
-            let snapshot = json.then(|| writer.snapshot());
-            if index.write_hit(
-                &mut writer,
-                hit.node,
-                json.then_some(hit.score),
-                position < detailed_hits(json),
-            ) {
-                shown += 1;
-                if blocked_at.is_some() {
-                    break;
-                }
-            } else if let Some(snapshot) = snapshot {
-                writer.restore(snapshot);
-                if position == 0 {
-                    break;
-                }
-                blocked_at.get_or_insert(position);
-            } else {
-                // A failed text item is atomic and already counted as cut.
-                writer.skip(hits.len() - position - 1);
-                return writer.finish();
-            }
-        }
+    if writer.is_full() {
+        writer.skip(hits.len() - start);
+        return writer.finish();
     }
+    let mut shown = start;
+    while shown < hits.len().min(DETAILED_HITS) {
+        let before = writer.snapshot();
+        let score = writer.is_json().then_some(hits[shown].score);
+        if !index.write_symbol(&mut writer, hits[shown].node, score) {
+            writer.restore(before);
+            break;
+        }
+        shown += 1;
+    }
+    let names = hits[shown..].iter().map(|hit| {
+        let path = index.path_of(hit.node);
+        (path, index.name_line(hit.node))
+    });
+    shown += if writer.is_json() {
+        writer.locators(names.map(|(path, name)| match name {
+            Some((line, name)) => format!("{path}:{line} {name}"),
+            None => path.to_owned(),
+        }))
+    } else {
+        names
+            .take_while(|(path, name)| {
+                let before = writer.snapshot();
+                let written = match name {
+                    Some((line, name)) => writer.item(Some(path), &format!("{line} {name}"), &[]),
+                    None => writer.file(path, &[]),
+                };
+                if !written {
+                    writer.restore(before);
+                }
+                written
+            })
+            .count()
+    };
     writer.skip(hits.len() - shown);
     writer.finish()
 }
@@ -661,27 +627,42 @@ fn render_answer_body(
     }
     let lines = excerpt(index, root, first.node, query);
     let mut writer = Writer::new(json, budget);
-    index.write_hit(&mut writer, first.node, json.then_some(first.score), true);
+    if !index.write_symbol(&mut writer, first.node, json.then_some(first.score)) {
+        return render(index, hits, json, budget);
+    }
     writer.with_details(|writer| {
-        for (line, text) in &lines {
-            let shown = match line {
-                Some(line) => format!("    {line} {text}"),
-                None => format!("    {text}"),
-            };
-            writer.line(
-                &shown,
-                &[
-                    ("t", Value::Str("source")),
-                    ("line", Value::Int(u64::from(line.unwrap_or(0)))),
-                    ("text", Value::Str(text)),
-                ],
-            );
-        }
+        write_excerpt(writer, &lines);
         show::neighbours(index, filter, writer, first.node, NEIGHBOURS);
         show::verification(index, filter, writer, first.node, TESTS, CARD_INDENT);
     });
     crate::infra::alloc_stats::stage("answer-body-search");
     finish_hits(index, writer, hits, 1)
+}
+
+/// The excerpt, one line each; JSON joins adjacent source lines in one record.
+fn write_excerpt(writer: &mut Writer, lines: &[(Option<u32>, String)]) {
+    let adjacent = |left: &(Option<u32>, String), right: &(Option<u32>, String)| {
+        left.0.is_some() && left.0.map(|line| line + 1) == right.0
+    };
+    let json = writer.is_json();
+    for run in lines.chunk_by(|left, right| json && adjacent(left, right)) {
+        let Some((line, first)) = run.first() else {
+            continue;
+        };
+        let shown = match line {
+            Some(line) => format!("    {line} {first}"),
+            None => format!("    {first}"),
+        };
+        let texts: Vec<&str> = run.iter().map(|(_, text)| text.as_str()).collect();
+        writer.line(
+            &shown,
+            &[
+                ("t", Value::Str("source")),
+                ("line", Value::Int(u64::from(line.unwrap_or(0)))),
+                ("text", Value::Str(&texts.join("\n"))),
+            ],
+        );
+    }
 }
 
 /// Lines of a symbol's body worth reading: all of a short one, otherwise its start and the lines
