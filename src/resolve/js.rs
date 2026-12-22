@@ -9,7 +9,9 @@ use crate::domain::name::Name;
 
 use super::modules::parent_dir;
 use super::{Imports, Index, Target};
-use crate::domain::facts::{Facts, Manifest, SourceIdentityKind, SymKind, TypeScriptProjectConfig};
+use crate::domain::facts::{
+    Facts, MODULE_VALUE, Manifest, SourceIdentityKind, SymKind, TypeScriptProjectConfig,
+};
 use crate::domain::filetype::FileType;
 use crate::domain::role;
 use crate::extract::manifest::{is_deno_config, is_project_config};
@@ -688,73 +690,81 @@ impl Index<'_> {
         Some((self.module_symbol(module, local, None), confidence))
     }
 
-    pub(super) fn commonjs_require(&self, file: u32, name: &str) -> bool {
-        self.commonjs_context(file)
-            && self.facts(file).is_some_and(|facts| {
-                facts.imports.iter().enumerate().any(|(index, import)| {
-                    import.alias.as_deref() == Some(name)
-                        && import.names.is_empty()
-                        && u32::try_from(index).ok().is_some_and(|index| {
-                            facts.source_identity(SourceIdentityKind::CommonJsRequire, index)
-                                == Some("unshadowed")
-                        })
+    /// `exports.name` of a required module whose exported value is `alias`.
+    pub(super) fn commonjs_member(&self, file: u32, alias: &str, name: &str) -> Ids {
+        let Some(module) = self
+            .surface(file)
+            .filter(|_| self.commonjs_context(file))
+            .and_then(|surface| {
+                surface.imports.iter().find(|import| {
+                    import.names.is_empty() && import.alias.as_deref() == Some(alias)
                 })
             })
-    }
-
-    /// Resolve only explicit CommonJS callable evidence; namespace member lookup stays separate.
-    pub(super) fn commonjs_callable(&self, module: u32, depth: usize, construct: bool) -> Ids {
-        if depth >= 8 {
-            return Ids::new();
-        }
-        let Some(path) = self.modules.modules[module as usize]
-            .key
-            .strip_prefix("js:")
+            .and_then(|import| self.required_module(file, &import.spec))
         else {
             return Ids::new();
         };
-        let Some(&file) = self.path_index.get(path) else {
+        let mut found = self.js_exported(module, name);
+        found.retain(|id| {
+            let symbol = &self.symbols[*id as usize];
+            symbol.exported
+                || self.surface(symbol.file).is_some_and(|surface| {
+                    surface.imports.iter().any(|import| {
+                        import.reexport
+                            && import
+                                .names
+                                .iter()
+                                .any(|own| import.alias.as_deref().unwrap_or(own) == name)
+                    })
+                })
+        });
+        found
+    }
+
+    /// The declaration behind `module.exports = value`.
+    pub(super) fn commonjs_value(&self, module: u32, depth: usize) -> Ids {
+        if depth >= 8 {
+            return Ids::new();
+        }
+        let Some(&file) = self.modules.modules[module as usize]
+            .key
+            .strip_prefix("js:")
+            .and_then(|path| self.path_index.get(path))
+        else {
             return Ids::new();
         };
         if !self.commonjs_context(file) {
             return Ids::new();
         }
-        if let Some(identity) = self
-            .facts(file)
-            .and_then(|facts| facts.source_identity(SourceIdentityKind::CommonJsExport, 0))
-        {
-            if let Some(index) = identity
-                .strip_prefix("expression:")
-                .and_then(|value| value.parse::<u32>().ok())
-                && let Some(symbol) = self
-                    .facts(file)
-                    .and_then(|facts| facts.symbols.get(index as usize))
-                && symbol.kind() == SymKind::Fn
-                && self
-                    .facts(file)
-                    .and_then(|facts| facts.source_identity(SourceIdentityKind::Symbol, index))
-                    .is_some_and(|identity| identity.starts_with("js-expression:"))
-            {
-                return smallvec::smallvec![self.base[file as usize] + index];
-            }
-            if let Some(name) = identity.strip_prefix("local:") {
-                let targets = self.module_symbol(module, name, None);
-                return if targets.len() == 1
-                    && (self.symbols[targets[0] as usize].kind == SymKind::Fn
-                        || (construct && self.symbols[targets[0] as usize].kind == SymKind::Class))
-                {
-                    targets
-                } else {
-                    Ids::new()
-                };
-            }
-            if let Some(spec) = identity.strip_prefix("module:") {
-                return self.js_module(file, spec).map_or_else(Ids::new, |target| {
-                    self.commonjs_callable(target, depth + 1, construct)
-                });
-            }
+        let Some(identity) = self
+            .surface(file)
+            .and_then(|surface| surface.source_identity(SourceIdentityKind::CommonJsExport, 0))
+        else {
+            return self.exported_at(module, MODULE_VALUE, depth + 1, false);
+        };
+        if let Some(index) = identity.strip_prefix("expression:") {
+            return index.parse::<u32>().map_or_else(
+                |_| Ids::new(),
+                |index| smallvec::smallvec![self.base[file as usize] + index],
+            );
         }
-        Ids::new()
+        if let Some(name) = identity.strip_prefix("local:") {
+            let own = self.module_symbol(module, name, None);
+            return match own.len() {
+                0 => self.imported_as(file, name, depth + 1, false),
+                1 => own,
+                _ => Ids::new(),
+            };
+        }
+        identity
+            .strip_prefix("module:")
+            .and_then(|spec| self.required_module(file, spec))
+            .map_or_else(Ids::new, |target| self.commonjs_value(target, depth + 1))
+    }
+
+    fn required_module(&self, file: u32, spec: &str) -> Option<u32> {
+        self.js_import_target(file, spec, true)
+            .map(|target| self.module_of(target.value_file))
     }
 
     pub(super) fn commonjs_context(&self, file: u32) -> bool {
@@ -873,13 +883,22 @@ impl Index<'_> {
             imports.modules.push(target);
             let mut type_dependency = import.type_only;
             let mut value_dependency = !import.type_only && import.names.is_empty();
-            // `const util = require("./util")`: the alias names the whole module.
+            // `const util = require("./util")`: the alias names the exported value or, where the
+            // source shows none, the whole module.
             if import.names.is_empty()
                 && let Some(alias) = &import.alias
             {
-                imports
-                    .names
-                    .insert(alias.to_string(), Target::Module(target));
+                let value = if require {
+                    self.commonjs_value(self.module_of(selected.value_file), 0)
+                } else {
+                    Ids::new()
+                };
+                let bound = if value.is_empty() {
+                    Target::Module(target)
+                } else {
+                    Target::Symbols(value)
+                };
+                imports.names.insert(alias.to_string(), bound);
             }
             for name in &import.names {
                 let local = import.alias.unwrap_or(*name);
@@ -1208,6 +1227,9 @@ impl Index<'_> {
                     } else {
                         own
                     }
+                } else if original == MODULE_VALUE {
+                    self.required_module(file as u32, &import.spec)
+                        .map_or_else(Ids::new, |target| self.commonjs_value(target, depth + 1))
                 } else if let Some(target) = self.js_module(file as u32, &import.spec) {
                     if original == "default" {
                         self.default_export(target, name, depth + 1)
@@ -1262,6 +1284,11 @@ impl Index<'_> {
             .iter()
             .filter(|import| !import.reexport && !import.spec.is_empty())
             .find_map(|import| {
+                // `const run = require("./run")`.
+                if import.names.is_empty() && import.alias.as_deref() == Some(local) {
+                    let target = self.required_module(file, &import.spec)?;
+                    return Some(self.commonjs_value(target, depth + 1));
+                }
                 let name = import.names.iter().find(|name| {
                     **name != "*" && import.alias.as_deref().unwrap_or(name) == local
                 })?;
@@ -1335,6 +1362,10 @@ impl Index<'_> {
     /// The declaration a module exports as default. Where the source names none, a declaration
     /// called like the import, then the only exported class or function, stands for it.
     fn default_export(&self, module: u32, local: &str, depth: usize) -> Option<Ids> {
+        let value = self.commonjs_value(module, depth);
+        if !value.is_empty() {
+            return Some(value);
+        }
         let files = self.modules.files_of(module);
         let exports = files.iter().filter_map(|&file| self.surface(file));
         let written = exports
@@ -1881,15 +1912,27 @@ outside();"#,
             .map(|edge| {
                 let source = &graph.symbols[edge.source as usize];
                 let target = &graph.symbols[edge.target as usize];
-                assert_eq!(source.name.as_str(), "uses the factory");
                 (
+                    source.name.as_str(),
                     graph.files[source.file as usize].path.as_str(),
                     graph.files[target.file as usize].path.as_str(),
                     target.name.as_str(),
                 )
             })
             .collect();
-        assert_eq!(tests, [("test/application.js", "lib/factory.js", "build")]);
+        // A default import of a CommonJS module is its `module.exports`.
+        assert_eq!(
+            tests,
+            [
+                (
+                    "uses the factory",
+                    "test/application.js",
+                    "lib/factory.js",
+                    "build"
+                ),
+                ("call", "test/static.js", "lib/factory.js", "build"),
+            ]
+        );
         Ok(())
     }
 }

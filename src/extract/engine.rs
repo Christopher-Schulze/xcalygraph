@@ -1967,6 +1967,17 @@ fn collect(
         locals.retain(|local| runtime(local.node.start_byte()));
         bindings.retain(|_, raw| runtime(raw.position));
     }
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let modules = {
+        let mut modules = super::require::read_source(path, source);
+        dynamic_names.append(&mut modules.names);
+        defs.retain(|_, def| {
+            !def.node.is_some_and(|node| {
+                node.kind() == "variable_declarator" && modules.binds(node.start_byte())
+            })
+        });
+        modules
+    };
     // Few identifiers name a declaration or an import; the climb to the parent is only for them.
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     if !read_names.is_empty() {
@@ -2342,6 +2353,22 @@ fn collect(
     #[cfg(feature = "lang-go")]
     if path.ends_with(".go") {
         super::go_embed::collect(root, source, &mut parsed);
+    }
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    {
+        let mut identities = parsed
+            .facts
+            .source_identities
+            .take()
+            .map_or_else(Vec::new, |items| items.into_vec());
+        modules.finish(
+            &mut parsed.facts.symbols,
+            &mut parsed.facts.imports,
+            &mut identities,
+        );
+        identities.sort_by_key(|item| (item.kind, item.index));
+        parsed.facts.source_identities =
+            (!identities.is_empty()).then(|| identities.into_boxed_slice());
     }
     #[cfg(feature = "lang-javascript")]
     if coverage == Coverage::Complete

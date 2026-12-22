@@ -163,6 +163,9 @@ impl Symbol {
     }
 }
 
+/// The imported name that stands for the whole value of `module.exports`.
+pub const MODULE_VALUE: &str = "module.exports";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Import {
     /// Module specifier as written (path, package, namespace).

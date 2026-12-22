@@ -2193,7 +2193,8 @@ pub(in crate::extract) fn bind_dynamic_names(
     symbols: &[Symbol],
 ) -> Vec<usize> {
     let mut meanings: FastMap<&str, Option<(Name, Name)>> = FastMap::default();
-    for symbol in symbols {
+    // A method is reached through its object only.
+    for symbol in symbols.iter().filter(|it| it.kind() != SymKind::Method) {
         meanings.insert(symbol.name.as_str(), None);
     }
     let known: Vec<(Name, (Name, Name))> = imports

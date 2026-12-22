@@ -21,6 +21,7 @@ use crate::domain::typescript_text;
 use crate::extract::engine::{self, Hooks, Parsed};
 use crate::extract::lang::typescript::{self, DynamicName};
 use crate::extract::narrowing::Guard;
+use crate::extract::require::{self, Modules};
 
 use super::lexer::{Lexer, Tok, Token};
 
@@ -75,26 +76,14 @@ pub fn extract(
         Vec::new()
     };
     let is_ts = is_typescript_path(path);
-    let cjs_track = (!is_ts && !path.ends_with(".mjs")).then(|| CjsTrack {
-        leaf: Vec::new(),
-        require_callees: Vec::new(),
-        module_exports_objects: Vec::new(),
-        writes: Vec::new(),
-        shadow: Vec::new(),
-        shorthand_values: Vec::new(),
-        declarators: Vec::new(),
-        export_assignments: Vec::new(),
-        export_dead: false,
-        esm: false,
-        shadow_depth: 0,
-        assign_target_depth: 0,
-        rhs_chain: Vec::new(),
-        assign_pattern_exports: false,
-        decl_depth: 0,
-        decl_scratch: Vec::new(),
-    });
+    let modules = if is_ts {
+        Modules::default()
+    } else {
+        require::read(path, text, &tokens)
+    };
     let mut skim = Skim {
         path,
+        modules,
         src: text,
         tokens,
         pairs,
@@ -156,7 +145,6 @@ pub fn extract(
         named_functions: Vec::new(),
         hook_calls: Vec::new(),
         iface_members: Vec::new(),
-        cjs: cjs_track,
     };
     if skim.file().is_err() {
         #[cfg(test)]
@@ -712,8 +700,8 @@ struct Skim<'a> {
     named_functions: Vec<(usize, (usize, usize))>,
     hook_calls: Vec<HookCall>,
     iface_members: Vec<(usize, Vec<IfaceMember>)>,
-    /// CommonJS evidence; `None` for TypeScript and `.mjs` files.
-    cjs: Option<CjsTrack>,
+    /// What the file requires and exports as a CommonJS module.
+    modules: Modules<'a>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -785,138 +773,6 @@ const OPERATORS: &[(&[u8], Operator)] = &[
 enum Ends {
     Expression,
     Type,
-}
-
-/// CommonJS post-parse evidence for `src/extract/commonjs.rs`, collected only for
-/// JavaScript files the engine runs it on (not TypeScript, not `.mjs`). Every scan of the
-/// engine is reproduced over these parse-time events; positions the skim cannot classify
-/// exactly turn the file into a bail rather than a wrong fact.
-struct CjsTrack {
-    /// Identifier-kind word bytes in value positions (the `parse_primary` leaf).
-    leaf: Vec<u32>,
-    /// `require` leaf bytes that are the direct function of a call expression.
-    require_callees: Vec<u32>,
-    /// `module` leaf bytes validated as the object of an `.exports` member.
-    module_exports_objects: Vec<u32>,
-    /// Identifier bytes in write positions: assignment, augmented assignment and update
-    /// targets, `for-in`/`for-of` lefts.
-    writes: Vec<u32>,
-    /// Identifier bytes in shadowing positions: writes plus formal parameter subtrees,
-    /// catch parameters, function and class names, arrow parameters.
-    shadow: Vec<u32>,
-    /// `shorthand_property_identifier` bytes of value object literals (`{ module }`).
-    shorthand_values: Vec<u32>,
-    /// Variable declarators in source order, with the names of their pattern subtree.
-    declarators: Vec<CjsDecl>,
-    /// `module.exports = ...` assignments anywhere in the file.
-    export_assignments: Vec<CjsAssign>,
-    /// A write, update, unary operand or destructuring target hits `module.exports`.
-    export_dead: bool,
-    /// While positive, leaf reads also mirror into `shadow` (parameter subtrees).
-    shadow_depth: usize,
-    /// An `import` or `export` statement exists (the scan's ESM death, not `import.meta`).
-    esm: bool,
-    /// While positive, the parse is inside a destructuring assignment target.
-    assign_target_depth: usize,
-    /// Right sides of assignments being parsed: `(nest depth of the right side, whether an
-    /// `exports =` chain from a top-level statement reaches it)`.
-    rhs_chain: Vec<(usize, bool)>,
-    /// A `module.exports` member appeared inside a destructuring assignment target.
-    assign_pattern_exports: bool,
-    /// While positive, leaf reads also mirror into `decl_scratch` (declarator patterns).
-    decl_depth: usize,
-    decl_scratch: Vec<u32>,
-}
-
-#[derive(Clone)]
-struct CjsSnapshot {
-    leaf: usize,
-    require_callees: usize,
-    module_exports_objects: usize,
-    writes: usize,
-    shadow: usize,
-    shorthand_values: usize,
-    declarators: usize,
-    export_assignments: usize,
-    export_dead: bool,
-    esm: bool,
-    shadow_depth: usize,
-    decl_depth: usize,
-    decl_scratch: usize,
-    assign_target_depth: usize,
-    assign_pattern_exports: bool,
-    rhs_chain: Vec<(usize, bool)>,
-}
-
-impl CjsTrack {
-    fn snapshot(&self) -> CjsSnapshot {
-        CjsSnapshot {
-            leaf: self.leaf.len(),
-            require_callees: self.require_callees.len(),
-            module_exports_objects: self.module_exports_objects.len(),
-            writes: self.writes.len(),
-            shadow: self.shadow.len(),
-            shorthand_values: self.shorthand_values.len(),
-            declarators: self.declarators.len(),
-            export_assignments: self.export_assignments.len(),
-            export_dead: self.export_dead,
-            esm: self.esm,
-            shadow_depth: self.shadow_depth,
-            decl_depth: self.decl_depth,
-            decl_scratch: self.decl_scratch.len(),
-            assign_target_depth: self.assign_target_depth,
-            assign_pattern_exports: self.assign_pattern_exports,
-            rhs_chain: self.rhs_chain.clone(),
-        }
-    }
-
-    fn restore(&mut self, snap: CjsSnapshot) {
-        self.leaf.truncate(snap.leaf);
-        self.require_callees.truncate(snap.require_callees);
-        self.module_exports_objects
-            .truncate(snap.module_exports_objects);
-        self.writes.truncate(snap.writes);
-        self.shadow.truncate(snap.shadow);
-        self.shorthand_values.truncate(snap.shorthand_values);
-        self.declarators.truncate(snap.declarators);
-        self.export_assignments.truncate(snap.export_assignments);
-        self.export_dead = snap.export_dead;
-        self.esm = snap.esm;
-        self.shadow_depth = snap.shadow_depth;
-        self.decl_depth = snap.decl_depth;
-        self.decl_scratch.truncate(snap.decl_scratch);
-        self.assign_target_depth = snap.assign_target_depth;
-        self.assign_pattern_exports = snap.assign_pattern_exports;
-        self.rhs_chain = snap.rhs_chain;
-    }
-}
-
-struct CjsDecl {
-    /// Identifier bytes inside the name pattern subtree, default values included.
-    names: Vec<u32>,
-    /// The pattern is exactly one identifier: its byte.
-    simple: Option<u32>,
-    /// Direct child of a `lexical`/`variable` declaration under the program.
-    top_direct: bool,
-    /// Value is `require('x')` with exactly one argument: the specifier.
-    require_spec: Option<String>,
-}
-
-struct CjsAssign {
-    /// Direct top-level expression statement.
-    top_level: bool,
-    kind: CjsAssignKind,
-}
-
-enum CjsAssignKind {
-    /// `module.exports = name`: byte of the identifier.
-    Ident(u32),
-    /// `module.exports = function ...`: byte of the `function` keyword.
-    Function(u32),
-    /// `module.exports = require('x')` with exactly one string argument: specifier and
-    /// byte of the call expression.
-    RequireCall(String, u32),
-    Other,
 }
 
 /// Expression shape the binding, field, value-reference and test rules read.
@@ -1069,7 +925,6 @@ struct Snapshot {
     named_functions: usize,
     hook_calls: usize,
     iface_members: usize,
-    cjs: Option<CjsSnapshot>,
 }
 
 #[derive(Clone)]
@@ -2274,13 +2129,6 @@ impl<'a> Skim<'a> {
             let frame = self.push_frame(FrameKind::Catch, start);
             if self.eat_punct(b'(') {
                 let parameter = self.parse_pattern()?;
-                if let Some(cjs) = &mut self.cjs {
-                    for ident in &parameter.idents {
-                        if let Ok(byte) = u32::try_from(ident.byte) {
-                            cjs.shadow.push(byte);
-                        }
-                    }
-                }
                 if self.is_ts && self.eat_punct(b':') {
                     self.parse_type()?;
                 }
@@ -2344,60 +2192,6 @@ impl<'a> Skim<'a> {
             catch_param_of: catch_of,
             forin_left_of: forin_of,
         });
-    }
-
-    /// Identifier-kind leaf word at `byte`: the scan positions of `commonjs.rs`.
-    fn cjs_leaf(&mut self, byte: usize) {
-        let Some(cjs) = &mut self.cjs else { return };
-        let Ok(byte) = u32::try_from(byte) else {
-            return;
-        };
-        cjs.leaf.push(byte);
-        if cjs.shadow_depth > 0 {
-            cjs.shadow.push(byte);
-        }
-        if cjs.decl_depth > 0 {
-            cjs.decl_scratch.push(byte);
-        }
-    }
-
-    /// The innermost assignment right side at exactly this nesting is an unbroken
-    /// `exports =` chain link.
-    fn cjs_rhs_chain_valid(&self) -> bool {
-        self.cjs
-            .as_ref()
-            .and_then(|cjs| cjs.rhs_chain.last())
-            .is_some_and(|&(depth, valid)| valid && depth == self.nest_depth)
-    }
-
-    /// Write or update of an operand: identifier targets count as writes, a direct
-    /// `module.exports` target kills the export scan.
-    fn cjs_write_operand(&mut self, shape: &Shape) {
-        let Some(cjs) = &mut self.cjs else { return };
-        if let Shape::Ident { start, .. } = shape
-            && let Ok(byte) = u32::try_from(*start)
-        {
-            cjs.shadow.push(byte);
-            cjs.writes.push(byte);
-        }
-        if Self::module_exports_object(shape).is_some() {
-            cjs.export_dead = true;
-        }
-    }
-
-    /// `module.exports` member shape: the object byte when it is exactly that member.
-    fn module_exports_object(shape: &Shape) -> Option<usize> {
-        if let Shape::Member {
-            name,
-            object_ident: Some((byte, object)),
-            ..
-        } = shape
-            && name == "exports"
-            && object == "module"
-        {
-            return Some(*byte);
-        }
-        None
     }
 
     /// Query `@local` rules for pattern identifiers: elements are always
@@ -2620,14 +2414,7 @@ impl<'a> Skim<'a> {
             Some(parsed) => parsed,
             None => {
                 let start = self.peek_code().ok_or(())?.start as usize;
-                if let Some(cjs) = &mut self.cjs {
-                    cjs.decl_scratch.clear();
-                    cjs.decl_depth += 1;
-                }
                 let pattern = self.parse_pattern();
-                if let Some(cjs) = &mut self.cjs {
-                    cjs.decl_depth -= 1;
-                }
                 let pattern = pattern?;
                 self.refuse_ended_declaration()?;
                 (start, pattern)
@@ -2677,44 +2464,6 @@ impl<'a> Skim<'a> {
         });
         if type_info.is_some() {
             self.last_assertion = None;
-        }
-        if self.cjs.is_some() {
-            let mut names: Vec<u32> = Vec::new();
-            for ident in &pattern.idents {
-                if let Ok(byte) = u32::try_from(ident.byte) {
-                    names.push(byte);
-                }
-            }
-            let scratch = self
-                .cjs
-                .as_mut()
-                .map(|cjs| std::mem::take(&mut cjs.decl_scratch))
-                .unwrap_or_default();
-            let require_spec = match &value {
-                Some(Shape::Call {
-                    func_start,
-                    func_end,
-                    string_arg: Some(spec),
-                    argc: 1,
-                    ..
-                }) if self.slice(*func_start, *func_end) == "require"
-                    && !self.text(spec).contains('\\') =>
-                {
-                    Some(engine::unquote(self.text(spec)).to_owned())
-                }
-                _ => None,
-            };
-            names.extend(scratch);
-            if let Some(cjs) = self.cjs.as_mut() {
-                cjs.declarators.push(CjsDecl {
-                    names,
-                    simple: pattern
-                        .name
-                        .and_then(|name| u32::try_from(name.start as usize).ok()),
-                    top_direct: scope.top,
-                    require_spec,
-                });
-            }
         }
         self.record_pattern_locals(pattern, scope.local, None, None);
         if let Some(value) = &value {
@@ -2952,12 +2701,6 @@ impl<'a> Skim<'a> {
         } else {
             None
         };
-        if let Some(name) = name
-            && let Some(cjs) = &mut self.cjs
-            && let Ok(byte) = u32::try_from(name.start as usize)
-        {
-            cjs.shadow.push(byte);
-        }
         self.push_owner();
         let frame = self.push_frame(
             match (declaration, generator) {
@@ -3072,13 +2815,7 @@ impl<'a> Skim<'a> {
     /// parameter bindings; the caller decides constructor fields.
     fn parse_params(&mut self) -> SkimResult<Vec<ParamInfo>> {
         let saved = std::mem::replace(&mut self.in_brackets, true);
-        if let Some(cjs) = &mut self.cjs {
-            cjs.shadow_depth += 1;
-        }
         let result = self.parse_params_inner();
-        if let Some(cjs) = &mut self.cjs {
-            cjs.shadow_depth -= 1;
-        }
         self.in_brackets = saved;
         result
     }
@@ -3138,13 +2875,6 @@ impl<'a> Skim<'a> {
         };
         if self.eat_punct(b'=') {
             self.nested(Self::parse_assignment_expr)?;
-        }
-        if let Some(cjs) = &mut self.cjs {
-            for ident in &pattern.idents {
-                if let Ok(byte) = u32::try_from(ident.byte) {
-                    cjs.shadow.push(byte);
-                }
-            }
         }
         self.record_pattern_locals(&pattern, !rest, None, None);
         let name = pattern.name.filter(|_| !rest);
@@ -3228,7 +2958,6 @@ impl<'a> Skim<'a> {
             named_functions: self.named_functions.len(),
             hook_calls: self.hook_calls.len(),
             iface_members: self.iface_members.len(),
-            cjs: self.cjs.as_ref().map(CjsTrack::snapshot),
         }
     }
 
@@ -3273,9 +3002,6 @@ impl<'a> Skim<'a> {
         self.named_functions.truncate(snap.named_functions);
         self.hook_calls.truncate(snap.hook_calls);
         self.iface_members.truncate(snap.iface_members);
-        if let (Some(cjs), Some(cjs_snap)) = (&mut self.cjs, snap.cjs) {
-            cjs.restore(cjs_snap);
-        }
     }
 
     fn emit_type_ref(
@@ -3908,26 +3634,8 @@ impl<'a> Skim<'a> {
             return self.parse_yield();
         }
         if (self.at_punct(b'{') || self.at_punct(b'[')) && self.assignment_after_bracket() {
-            if let Some(cjs) = &mut self.cjs {
-                cjs.shadow_depth += 1;
-                cjs.assign_target_depth += 1;
-            }
             let pattern = self.parse_pattern_inner(0, true);
-            if let Some(cjs) = &mut self.cjs {
-                cjs.shadow_depth -= 1;
-                cjs.assign_target_depth -= 1;
-                cjs.export_dead |= cjs.assign_pattern_exports;
-                cjs.assign_pattern_exports = false;
-            }
             let pattern = pattern?;
-            if let Some(cjs) = &mut self.cjs {
-                for ident in &pattern.idents {
-                    if let Ok(byte) = u32::try_from(ident.byte) {
-                        cjs.shadow.push(byte);
-                        cjs.writes.push(byte);
-                    }
-                }
-            }
             self.expect_punct(b'=')?;
             self.record_pattern_locals(&pattern, false, None, None);
             let value = self.nested(Self::parse_assignment_expr)?;
@@ -3950,25 +3658,6 @@ impl<'a> Skim<'a> {
             return Err(());
         }
         self.eat_op(length);
-        if operator == Operator::Assign && self.cjs.is_some() {
-            // `exports = module.exports = x`: the inner assignment is top-level when the
-            // unbroken chain of `exports =` right sides ends at a top-level statement.
-            let chain_valid = self.cjs_rhs_chain_valid()
-                || (self.at_program() && self.in_stmt_expr && self.nest_depth == 0);
-            let exports_lhs = matches!(&lhs, Shape::Ident { name, .. } if name == "exports");
-            let depth = self.nest_depth + 1;
-            let frame = exports_lhs && chain_valid;
-            if let Some(cjs) = self.cjs.as_mut() {
-                cjs.rhs_chain.push((depth, frame));
-            }
-            let rhs = self.nested(Self::parse_assignment_expr);
-            if let Some(cjs) = self.cjs.as_mut() {
-                cjs.rhs_chain.pop();
-            }
-            let rhs = rhs?;
-            self.record_assignment(&lhs, &rhs, operator == Operator::Compound)?;
-            return Ok(Shape::Other);
-        }
         let rhs = self.nested(Self::parse_assignment_expr)?;
         self.record_assignment(&lhs, &rhs, operator == Operator::Compound)?;
         Ok(Shape::Other)
@@ -4098,47 +3787,6 @@ impl<'a> Skim<'a> {
             && self.whole_statement()
         {
             self.member_values.assign(owner, name, value);
-        }
-        if let Shape::Ident { start, .. } = lhs
-            && let Some(cjs) = &mut self.cjs
-            && let Ok(byte) = u32::try_from(*start)
-        {
-            cjs.shadow.push(byte);
-            cjs.writes.push(byte);
-        }
-        if Self::module_exports_object(lhs).is_some() {
-            let kind = match rhs {
-                Shape::Ident { start, .. } => {
-                    u32::try_from(*start).map_or(CjsAssignKind::Other, CjsAssignKind::Ident)
-                }
-                Shape::Function { start, .. } => {
-                    u32::try_from(*start).map_or(CjsAssignKind::Other, CjsAssignKind::Function)
-                }
-                Shape::Call {
-                    func_start,
-                    func_end,
-                    string_arg: Some(spec),
-                    argc: 1,
-                    ..
-                } if self.slice(*func_start, *func_end) == "require"
-                    && !self.text(spec).contains('\\') =>
-                {
-                    CjsAssignKind::RequireCall(
-                        engine::unquote(self.text(spec)).to_owned(),
-                        u32::try_from(*func_start).unwrap_or(u32::MAX),
-                    )
-                }
-                _ => CjsAssignKind::Other,
-            };
-            let top_level = self.at_program() && self.whole_statement()
-                || self.cjs_rhs_chain_valid() && !self.at_punct(b',');
-            if let Some(cjs) = &mut self.cjs {
-                if compound {
-                    cjs.export_dead = true;
-                } else {
-                    cjs.export_assignments.push(CjsAssign { top_level, kind });
-                }
-            }
         }
         if let Shape::Member { env: Some(env), .. } | Shape::EnvSubscript { env } = lhs {
             let mark = if compound { None } else { self.setup_mark() };
@@ -4411,12 +4059,6 @@ impl<'a> Skim<'a> {
 
     /// Arrow function from its type parameters or parameters on, after `async`.
     fn parse_arrow_from(&mut self, start: usize, parameter: Option<Token>) -> SkimResult<Shape> {
-        if let Some(parameter) = parameter
-            && let Some(cjs) = &mut self.cjs
-            && let Ok(byte) = u32::try_from(parameter.start as usize)
-        {
-            cjs.shadow.push(byte);
-        }
         self.push_owner();
         let frame = self.push_frame(FrameKind::Arrow, start);
         if let Some(name) = parameter {
@@ -4782,14 +4424,8 @@ impl<'a> Skim<'a> {
             if let Shape::Member { env: Some(env), .. } | Shape::EnvSubscript { env } = shape {
                 self.envs[env].write = true;
             }
-            self.cjs_write_operand(&shape);
         } else {
             // `typeof`/`delete`/`void`/`!` on `module.exports`: no callable export identity.
-            if Self::module_exports_object(&shape).is_some()
-                && let Some(cjs) = &mut self.cjs
-            {
-                cjs.export_dead = true;
-            }
         }
         Ok(Shape::Other)
     }
@@ -4981,7 +4617,6 @@ impl<'a> Skim<'a> {
             if let Shape::Member { env: Some(env), .. } | Shape::EnvSubscript { env } = shape {
                 self.envs[env].write = true;
             }
-            self.cjs_write_operand(&shape);
             self.eat_op(2);
             return Ok(Shape::Other);
         }
@@ -5031,22 +4666,6 @@ impl<'a> Skim<'a> {
             } if self.slice(*func_start, *func_end) == "require" => *string_arg,
             _ => None,
         };
-        if name == "exports"
-            && let Shape::Ident {
-                start: object_byte,
-                name: object,
-                ..
-            } = &object
-            && object == "module"
-            && let Some(cjs) = &mut self.cjs
-        {
-            if cjs.assign_target_depth > 0 {
-                cjs.assign_pattern_exports = true;
-            }
-            if let Ok(byte) = u32::try_from(*object_byte) {
-                cjs.module_exports_objects.push(byte);
-            }
-        }
         let object_ident = match object {
             Shape::Ident { start, name, .. } => Some((start, name)),
             _ => None,
@@ -5224,16 +4843,6 @@ impl<'a> Skim<'a> {
                 .any(Self::is_comment)
         {
             return Err(());
-        }
-        if let Shape::Ident {
-            start: callee,
-            name,
-        } = &function
-            && name == "require"
-            && let Some(cjs) = &mut self.cjs
-            && let Ok(byte) = u32::try_from(*callee)
-        {
-            cjs.require_callees.push(byte);
         }
         if self.is_ts {
             for argument in &arguments {
@@ -5572,7 +5181,6 @@ impl<'a> Skim<'a> {
                     } else {
                         self.next_name()?
                     };
-                    self.cjs_leaf(name.start as usize);
                     self.record_name(&name);
                     Ok(Shape::Ident {
                         start,
@@ -5736,11 +5344,6 @@ impl<'a> Skim<'a> {
             && (self.peek_punct2(b',') || self.peek_punct2(b'}'))
         {
             let name = self.next_name()?;
-            if let Some(cjs) = &mut self.cjs
-                && let Ok(byte) = u32::try_from(name.start as usize)
-            {
-                cjs.shorthand_values.push(byte);
-            }
             return self.emit_ref(RefKind::Value, self.text(&name), None, start, NO_ARITY);
         }
         let (byte, name) = self.parse_member_name()?;
@@ -5866,12 +5469,6 @@ impl<'a> Skim<'a> {
         } else {
             None
         };
-        if let Some(name) = name
-            && let Some(cjs) = &mut self.cjs
-            && let Ok(byte) = u32::try_from(name.start as usize)
-        {
-            cjs.shadow.push(byte);
-        }
         // The name of a class expression is an ordinary type name.
         if let Some(name) = name
             && !declaration
@@ -6536,9 +6133,6 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_import_stmt(&mut self) -> SkimResult<()> {
-        if let Some(cjs) = &mut self.cjs {
-            cjs.esm = true;
-        }
         let keyword = self.next_code()?;
         self.has_module_syntax = true;
         let type_only = self.is_ts
@@ -6604,9 +6198,6 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_export_stmt(&mut self) -> SkimResult<()> {
-        if let Some(cjs) = &mut self.cjs {
-            cjs.esm = true;
-        }
         let keyword = self.next_code()?;
         // Decorators before `export` belong to the export statement.
         let start = self.decorated.take().unwrap_or(keyword.start as usize);
@@ -6789,13 +6380,7 @@ impl<'a> Skim<'a> {
         let brackets = std::mem::replace(&mut self.in_brackets, true);
         if !matches!(self.peek_word(), Some("const" | "let" | "var")) {
             if self.peek2_word("in") {
-                let name = self.next_name()?;
-                if let Some(cjs) = &mut self.cjs
-                    && let Ok(byte) = u32::try_from(name.start as usize)
-                {
-                    cjs.shadow.push(byte);
-                    cjs.writes.push(byte);
-                }
+                self.next_name()?;
                 self.next_code()?;
                 self.in_brackets = brackets;
                 return self.parse_for_in_body(for_start, &PatternOut::default(), false, false);
@@ -6808,18 +6393,6 @@ impl<'a> Skim<'a> {
                         Shape::Ident { .. } | Shape::Member { env: None, .. } | Shape::Target
                     )
                 {
-                    if let Shape::Ident { start, .. } = &target
-                        && let Some(cjs) = &mut self.cjs
-                        && let Ok(byte) = u32::try_from(*start)
-                    {
-                        cjs.shadow.push(byte);
-                        cjs.writes.push(byte);
-                    }
-                    if Self::module_exports_object(&target).is_some()
-                        && let Some(cjs) = &mut self.cjs
-                    {
-                        cjs.export_dead = true;
-                    }
                     self.next_code()?;
                     self.in_brackets = brackets;
                     return self.parse_for_in_body(for_start, &PatternOut::default(), false, false);
@@ -6830,27 +6403,12 @@ impl<'a> Skim<'a> {
         let keyword = self.next_code()?;
         let var = self.text(&keyword) == "var";
         let start = self.peek_code().ok_or(())?.start as usize;
-        if let Some(cjs) = &mut self.cjs {
-            cjs.decl_scratch.clear();
-            cjs.decl_depth += 1;
-        }
         let pattern = self.parse_pattern();
-        if let Some(cjs) = &mut self.cjs {
-            cjs.decl_depth -= 1;
-        }
         let pattern = pattern?;
         self.refuse_ended_declaration()?;
         if self.at_word("of") || self.at_word("in") {
             let of = self.at_word("of");
             self.next_code()?;
-            if let Some(cjs) = &mut self.cjs {
-                for ident in &pattern.idents {
-                    if let Ok(byte) = u32::try_from(ident.byte) {
-                        cjs.shadow.push(byte);
-                        cjs.writes.push(byte);
-                    }
-                }
-            }
             self.in_brackets = brackets;
             return self.parse_for_in_body(for_start, &pattern, !var, of);
         }
@@ -7224,6 +6782,9 @@ impl<'a> Skim<'a> {
     }
 
     fn assemble(mut self, hooks: &Hooks) -> Option<Parsed> {
+        self.dynamic_names.append(&mut self.modules.names);
+        let modules = &self.modules;
+        self.defs.retain(|def| !modules.binds(def.name_byte));
         // Rewritten callback candidates join the bindings; the rest never had a type.
         let rewritten = std::mem::take(&mut self.callback_candidates);
         self.bindings.extend(
@@ -7746,7 +7307,11 @@ impl<'a> Skim<'a> {
         source_identities.extend(std::mem::take(&mut self.member_values).identity());
         let facts_fields = self.assemble_fields(&symbols, &scope_of);
         let facts_envs = self.assemble_envs(&scope_of);
-        self.cjs_post_parse(&mut symbols, &mut facts_imports, &mut source_identities);
+        std::mem::take(&mut self.modules).finish(
+            &mut symbols,
+            &mut facts_imports,
+            &mut source_identities,
+        );
         // File-level TypeScript identities.
         if self.is_ts {
             let module_syntax = if [".d.ts", ".d.mts", ".d.cts", ".d.ets"]
@@ -7807,178 +7372,6 @@ impl<'a> Skim<'a> {
             identities: Vec::new(),
             incomplete: false,
         })
-    }
-
-    /// Word of a tracked byte: the identifier characters from `byte` on.
-    fn word_at(&self, byte: u32) -> &str {
-        let start = byte as usize;
-        let bytes = self.src.as_bytes();
-        let end = bytes[start..]
-            .iter()
-            .position(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'$')))
-            .map_or(self.src.len(), |len| start + len);
-        &self.src[start..end]
-    }
-
-    /// The CommonJS post-parse of `src/extract/commonjs.rs` over the parse-time events.
-    /// Runs after symbols, imports and identities are final; mirrors the engine's order:
-    /// require identities first, then the export assignment analysis.
-    fn cjs_post_parse(
-        &mut self,
-        symbols: &mut [crate::domain::facts::Symbol],
-        facts_imports: &mut Vec<Import>,
-        source_identities: &mut Vec<SourceIdentity>,
-    ) {
-        let Some(cjs) = std::mem::take(&mut self.cjs) else {
-            return;
-        };
-        let eval_unclean = cjs
-            .leaf
-            .iter()
-            .chain(cjs.shadow.iter())
-            .chain(cjs.declarators.iter().flat_map(|decl| decl.names.iter()))
-            .any(|&byte| self.word_at(byte) == "eval");
-        // `require` outside the call-function position, `eval` or ESM syntax shadow it.
-        let require_unclean = |cjs: &CjsTrack, skim: &Self| {
-            cjs.leaf
-                .iter()
-                .chain(cjs.shadow.iter())
-                .chain(cjs.declarators.iter().flat_map(|decl| decl.names.iter()))
-                .filter(|&&byte| skim.word_at(byte) == "require")
-                .any(|byte| !cjs.require_callees.contains(byte))
-        };
-        let unshadowed = !cjs.esm && !eval_unclean && !require_unclean(&cjs, self);
-        // CommonJsRequire identities.
-        if facts_imports.iter().any(|import| import.alias.is_some()) && unshadowed {
-            let stable: Vec<bool> = facts_imports
-                .iter()
-                .map(|import| {
-                    let Some(name) = import.alias.as_deref().filter(|_| import.names.is_empty())
-                    else {
-                        return false;
-                    };
-                    if cjs.shadow.iter().any(|&byte| self.word_at(byte) == name) {
-                        return false;
-                    }
-                    let declarators: Vec<&CjsDecl> = cjs
-                        .declarators
-                        .iter()
-                        .filter(|decl| decl.names.iter().any(|&byte| self.word_at(byte) == name))
-                        .collect();
-                    let [only] = declarators.as_slice() else {
-                        return false;
-                    };
-                    only.top_direct
-                        && only.simple.is_some_and(|byte| self.word_at(byte) == name)
-                        && only.require_spec.as_deref() == Some(import.spec.as_ref())
-                })
-                .collect();
-            for (index, stable) in stable.iter().enumerate() {
-                if *stable && let Ok(index) = u32::try_from(index) {
-                    source_identities.push(SourceIdentity {
-                        kind: SourceIdentityKind::CommonJsRequire,
-                        index,
-                        identity: "unshadowed".to_owned(),
-                    });
-                }
-            }
-        }
-        // The export assignment scan.
-        if cjs.esm || eval_unclean || cjs.export_dead {
-            return;
-        }
-        let module_unclean = cjs
-            .leaf
-            .iter()
-            .chain(cjs.shadow.iter())
-            .chain(cjs.declarators.iter().flat_map(|decl| decl.names.iter()))
-            .chain(cjs.shorthand_values.iter())
-            .filter(|&&byte| self.word_at(byte) == "module")
-            .any(|byte| !cjs.module_exports_objects.contains(byte));
-        if module_unclean {
-            return;
-        }
-        if cjs
-            .export_assignments
-            .iter()
-            .any(|assignment| !assignment.top_level)
-        {
-            return;
-        }
-        let top: Vec<&CjsAssign> = cjs
-            .export_assignments
-            .iter()
-            .filter(|assignment| assignment.top_level)
-            .collect();
-        let [assignment] = top.as_slice() else {
-            return;
-        };
-        let identity = match &assignment.kind {
-            CjsAssignKind::Ident(byte) => {
-                let name = self.word_at(*byte);
-                let mut definitions = symbols
-                    .iter()
-                    .filter(|symbol| symbol.parent.is_none() && symbol.name.as_ref() == name);
-                let definition = definitions.next();
-                if definition.is_some()
-                    && definitions.next().is_none()
-                    && matches!(
-                        definition.map(|symbol| symbol.kind()),
-                        Some(SymKind::Fn | SymKind::Class)
-                    )
-                    && !cjs.writes.iter().any(|&byte| self.word_at(byte) == name)
-                    && !cjs
-                        .declarators
-                        .iter()
-                        .any(|decl| decl.names.iter().any(|&byte| self.word_at(byte) == name))
-                {
-                    Some(format!("local:{name}"))
-                } else {
-                    None
-                }
-            }
-            &CjsAssignKind::Function(start) => {
-                // `js-expression:{start}:{end}` of the function expression at this byte;
-                // an anonymous function leaves no such identity and no export.
-                let prefix = format!("js-expression:{start}:");
-                let matches: Vec<u32> = source_identities
-                    .iter()
-                    .filter(|identity| {
-                        identity.kind == SourceIdentityKind::Symbol
-                            && identity.identity.starts_with(&prefix)
-                    })
-                    .map(|identity| identity.index)
-                    .collect();
-                let [index] = matches.as_slice() else {
-                    return;
-                };
-                symbols[*index as usize].parent = None;
-                Some(format!("expression:{index}"))
-            }
-            CjsAssignKind::RequireCall(spec, call_start) => {
-                if !unshadowed {
-                    return;
-                }
-                let line = self.line_at(*call_start as usize);
-                facts_imports.push(Import {
-                    spec: spec.clone().into(),
-                    alias: None,
-                    names: Vec::new(),
-                    line,
-                    reexport: false,
-                    type_only: false,
-                });
-                Some(format!("module:{spec}"))
-            }
-            CjsAssignKind::Other => None,
-        };
-        if let Some(identity) = identity {
-            source_identities.push(SourceIdentity {
-                kind: SourceIdentityKind::CommonJsExport,
-                index: 0,
-                identity,
-            });
-        }
     }
 
     fn interface_member_identity(&self, members: &[IfaceMember]) -> Option<String> {

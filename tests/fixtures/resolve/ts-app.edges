@@ -17,7 +17,6 @@ lib/app.app.render -calls-> lib/app.app.enabled @11
 lib/app.app.render -calls-> lib/util.trim @12
 lib/app.compile -calls-> lib/app.app.render @18
 lib/format.format -calls-> lib/util.trim @5
-lib/format.format -uses-> lib/format.util @5
 src/cache/lru.Lru.set -calls-> src/cache/lru.Lru.#evict @6
 src/geometry/use.config.total -calls-> src/geometry/shapes.Geometry.unit @6
 src/geometry/use.config.total -calls-> src/geometry/shapes.scale @6
@@ -45,4 +44,5 @@ src/ui/View.View -calls?-> src/service.Service.find @9
 tools/warm.warm -calls-> src/cache/lru.Lru @6
 tools/warm.warm -calls-> src/cache/lru.Lru.set @7
 tools/warm.warm -uses-> src/cache/lru.Lru @5
+ext lib/format path 1
 ext src/service react 1

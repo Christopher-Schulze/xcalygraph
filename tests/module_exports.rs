@@ -284,3 +284,98 @@ fn an_assigned_member_leads_to_its_value() -> TestResult {
     }
     Ok(())
 }
+
+const BOX: (&str, &str) = (
+    "box.js",
+    "class Box { static of() {} open() {} }\nfunction parse() {}\nfunction hidden() {}\n",
+);
+
+/// `module.exports = ..` of `box.js`, the code of `main.js` and what `main` reaches.
+#[test]
+fn a_required_module_leads_to_what_it_exports() -> TestResult {
+    for (case, exports, main, expected) in [
+        (
+            "cjs-destructured",
+            "module.exports = { parse };",
+            "const { parse } = require('./box');\nfunction main() { parse(); }\n",
+            "> parse box.js:2",
+        ),
+        (
+            "cjs-renamed",
+            "module.exports = { read: parse };",
+            "const { read: start } = require('./box');\nfunction main() { start(); }\n",
+            "> parse box.js:2",
+        ),
+        (
+            "cjs-class-value",
+            "module.exports = Box;",
+            "const Crate = require('./box');\nfunction main() { const box = new Crate(); box.open(); }\n",
+            "> Box box.js:1\n> Box.open :1",
+        ),
+        (
+            "cjs-static",
+            "module.exports = Box;",
+            "const Crate = require('./box');\nfunction main() { Crate.of(); }\n",
+            "> Box.of box.js:1\n> Box :1 uses",
+        ),
+        (
+            "cjs-value-and-member",
+            "exports = module.exports = Box;\nexports.parse = parse;",
+            "const Crate = require('./box');\nfunction main() { Crate.parse(); }\n",
+            "> parse box.js:2\n> Box :1 uses",
+        ),
+        (
+            "cjs-member-is-not-exported",
+            "exports = module.exports = Box;\nexports.parse = parse;",
+            "const Crate = require('./box');\nfunction main() { Crate.hidden(); }\n",
+            "> Box box.js:1 uses",
+        ),
+        (
+            "cjs-class-without-new",
+            "module.exports = Box;",
+            "const Crate = require('./box');\nfunction main() { Crate(); }\n",
+            "",
+        ),
+        (
+            "cjs-parameter-shadows",
+            "module.exports = { parse };",
+            "const { parse } = require('./box');\nfunction main(parse) { parse(); }\n",
+            "",
+        ),
+        (
+            "cjs-replaced-export",
+            "module.exports = { parse };\nmodule.exports = other;",
+            "const { read } = require('./box');\nfunction main() { read(); }\n",
+            "",
+        ),
+        (
+            "cjs-require-is-local",
+            "module.exports = Box;",
+            "const require = load();\nconst Crate = require('./box');\nfunction main() { new Crate(); }\n",
+            "> Crate main.js:2",
+        ),
+    ] {
+        let source = format!("{}{exports}\n", BOX.1);
+        let found = reached(case, &[(BOX.0, &source), ("main.js", main)])?;
+        assert_eq!(found, expected, "{case}");
+    }
+    for (case, index) in [
+        ("cjs-forwarded", "module.exports = require('./box');\n"),
+        ("cjs-spread", "module.exports = { ...require('./box') };\n"),
+        (
+            "cjs-picked",
+            "module.exports = { parse: require('./box').parse };\n",
+        ),
+        ("cjs-key", "exports.parse = require('./box').parse;\n"),
+    ] {
+        let source = format!("{}module.exports = {{ parse }};\n", BOX.1);
+        let main = "const { parse } = require('./index');\nfunction main() { parse(); }\n";
+        let files = [
+            (BOX.0, source.as_str()),
+            ("index.js", index),
+            ("main.js", main),
+        ];
+        assert_eq!(reached(case, &files)?, "> parse box.js:2", "{case}");
+    }
+    Ok(())
+}

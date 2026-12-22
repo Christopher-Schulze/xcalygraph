@@ -453,7 +453,7 @@ impl Index<'_> {
         // A user definition always wins, with its original argument positions.
         let (wrapper, role) = command.split_once(' ').unwrap_or((command, ""));
         lookup.name = wrapper.into();
-        let runs = match self.resolve_plain(file, imports, &lookup, false, false, false) {
+        let runs = match self.resolve_plain(file, imports, &lookup, false, false) {
             Outcome::Targets(targets, _)
                 if usize::from(reference.arity) < facts::BASH_WRAPPED_POSITIONS =>
             {
@@ -474,7 +474,7 @@ impl Index<'_> {
                     }
                     lookup.name = "run".into();
                     matches!(
-                        self.resolve_plain(file, imports, &lookup, false, false, false),
+                        self.resolve_plain(file, imports, &lookup, false, false),
                         Outcome::Unresolved
                     )
                 })
@@ -492,7 +492,7 @@ impl Index<'_> {
                     ("run", "bats_pipe") => {
                         lookup.name = "bats_pipe".into();
                         matches!(
-                            self.resolve_plain(file, imports, &lookup, false, false, false),
+                            self.resolve_plain(file, imports, &lookup, false, false),
                             Outcome::Unresolved
                         )
                     }
@@ -505,7 +505,7 @@ impl Index<'_> {
             return Outcome::External;
         }
         lookup.name = reference.name;
-        match self.resolve_plain(file, imports, &lookup, false, false, false) {
+        match self.resolve_plain(file, imports, &lookup, false, false) {
             Outcome::Targets(targets, _) => Outcome::Targets(
                 targets
                     .into_iter()

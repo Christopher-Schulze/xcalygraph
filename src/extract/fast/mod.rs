@@ -27,6 +27,7 @@ pub mod kotlin;
     feature = "lang-erlang",
     feature = "lang-go",
     feature = "lang-java",
+    feature = "lang-javascript",
     feature = "lang-kotlin",
     feature = "lang-php",
     feature = "lang-python",
@@ -128,7 +129,18 @@ fn strip_comment(text: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "lang-bash",
+        feature = "lang-go",
+        feature = "lang-julia",
+        feature = "lang-python",
+        feature = "lang-ruby",
+        feature = "lang-rust",
+        feature = "lang-typescript"
+    )
+))]
 mod support {
     use crate::extract::engine::Parsed;
 
@@ -1008,20 +1020,6 @@ mod tests {
         let file_type = ts_file_type(path).expect("TS fixture path");
         let (pack, language, query) =
             super::super::lang::lookup_for_source(file_type, path, Some(source)).expect("TS pack");
-        // Mirror the production dispatch (`extract/mod.rs`): CommonJS facts precede SQL on
-        // JavaScript files except `.mjs`; every other pack shape gets SQL only.
-        #[cfg(not(feature = "lang-javascript"))]
-        let post_parse: engine::PostParse = super::super::sql::post_parse;
-        #[cfg(feature = "lang-javascript")]
-        let post_parse: engine::PostParse =
-            if file_type == FileType::JavaScript && !path.ends_with(".mjs") {
-                |source, root, parsed, capture_identities| {
-                    super::super::commonjs::post_parse(source, root, parsed, capture_identities);
-                    super::super::sql::post_parse(source, root, parsed, capture_identities);
-                }
-            } else {
-                super::super::sql::post_parse
-            };
         engine::extract_with_post_parse(
             &language,
             query,
@@ -1029,7 +1027,7 @@ mod tests {
             path,
             source,
             false,
-            Some(post_parse),
+            Some(super::super::sql::post_parse),
         )
     }
 

@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 219;
+pub const RESOLVE_VERSION: u32 = 220;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2678,6 +2678,9 @@ impl<'a> Index<'a> {
                         let values = symbols.iter().map(|&s| self.js_member_value(s, name));
                         found = values.flatten().collect();
                     }
+                    if found.is_empty() {
+                        found = self.commonjs_member(file, qualifier, name);
+                    }
                     (!found.is_empty()).then_some(found)
                 }
                 Target::External(_) => None,
@@ -3026,6 +3029,20 @@ impl<'a> Index<'a> {
                     _ => Outcome::Unresolved,
                 }
             };
+            // Only `new` calls a class.
+            if reference.kind == RefKind::Call
+                && source_identity.is_none()
+                && reference.qualifier.is_none()
+                && file_type == Some(FileType::JavaScript)
+                && imports.names.contains_key(reference.name.as_str())
+                && let Outcome::Targets(targets, _) = &outcome
+                && targets.iter().all(|&(target, _)| {
+                    (target as usize) < self.symbols.len()
+                        && self.symbols[target as usize].kind == SymKind::Class
+                })
+            {
+                outcome = Outcome::External;
+            }
             if matches!(outcome, Outcome::External | Outcome::Unresolved)
                 && matches!(reference.kind, RefKind::Call | RefKind::Type)
                 && reference.qualifier.is_none()
@@ -4235,7 +4252,7 @@ impl<'a> Index<'a> {
         let visible = self.rust_visible_imports(file, imports, reference);
         let imports = visible.as_ref().unwrap_or(imports);
         let outcome = match reference.qualifier.as_deref() {
-            None => self.resolve_plain(file, imports, reference, wants_type, false, false),
+            None => self.resolve_plain(file, imports, reference, wants_type, false),
             Some(qualifier) => self.resolve_qualified(file, imports, reference, qualifier),
         };
         if self.file_type(file) == Some(FileType::Cpp)
@@ -4345,7 +4362,7 @@ impl<'a> Index<'a> {
                 return Outcome::Unresolved;
             }
             return match reference.qualifier.as_deref() {
-                None => self.resolve_plain(file, imports, reference, false, false, true),
+                None => self.resolve_plain(file, imports, reference, false, false),
                 Some(qualifier) => self.resolve_qualified(file, imports, reference, qualifier),
             };
         }
@@ -4423,7 +4440,7 @@ impl<'a> Index<'a> {
             && identity == "rust:macro"
             && lookup.qualifier.is_none()
         {
-            self.resolve_plain(file, imports, &lookup, false, true, false)
+            self.resolve_plain(file, imports, &lookup, false, true)
         } else {
             self.resolve_ref(file, imports, &lookup)
         };
@@ -4664,7 +4681,6 @@ impl<'a> Index<'a> {
         reference: &Ref,
         wants_type: bool,
         wants_macro: bool,
-        construct: bool,
     ) -> Outcome {
         if reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Bash) {
             return self.bash_call(file, imports, reference);
@@ -4874,25 +4890,6 @@ impl<'a> Index<'a> {
                 {
                     continue;
                 }
-                // A top-level require binding names the module value, not a callable at
-                // the declaration line. Actual lexical locals keep their precedence.
-                if js_like
-                    && reference.kind == RefKind::Call
-                    && self.commonjs_require(file, name)
-                    && symbol.parent.is_none()
-                    && symbol.kind() == SymKind::Const
-                    && matches!(
-                        imports.names.get(name),
-                        Some(Target::Module(_) | Target::External(_))
-                    )
-                    && facts.imports.iter().any(|import| {
-                        import.names.is_empty()
-                            && import.alias.as_deref() == Some(name)
-                            && import.line == symbol.line
-                    })
-                {
-                    continue;
-                }
                 let depth = match symbol.parent {
                     None => 0,
                     Some(parent) => match chain.iter().position(|&p| p == parent) {
@@ -4990,24 +4987,24 @@ impl<'a> Index<'a> {
         if let Some(target) = imports.names.get(name) {
             return match target {
                 Target::Symbols(symbols) => {
-                    let mut wanted: Ids = symbols.iter().copied().filter(|&s| kind_ok(s)).collect();
+                    // The name of `module.exports = function name() {}` is private to its body, its
+                    // value is what the module exports.
+                    let exported = |symbol: u32| {
+                        self.symbols[symbol as usize].file != file
+                            && self
+                                .source_identity_of_symbol(symbol)
+                                .is_some_and(|identity| identity.starts_with("js-expression:"))
+                    };
+                    let mut wanted: Ids = symbols
+                        .iter()
+                        .copied()
+                        .filter(|&s| kind_ok(s) || exported(s))
+                        .collect();
                     self.retain_values(js_like, wants_type, &mut wanted);
                     if self.overload_set(&wanted) {
                         pick_members(self, wanted, Confidence::Exact, reference.arity)
                     } else {
                         pick(&wanted, Confidence::Exact)
-                    }
-                }
-                Target::Module(module)
-                    if reference.kind == RefKind::Call
-                        && self.file_type(file) == Some(FileType::JavaScript)
-                        && self.commonjs_require(file, name) =>
-                {
-                    let targets = self.commonjs_callable(*module, 0, construct);
-                    if targets.is_empty() {
-                        Outcome::External
-                    } else {
-                        pick(&targets, Confidence::Exact)
                     }
                 }
                 Target::Module(_) | Target::External(_) => Outcome::External,
@@ -5211,7 +5208,7 @@ impl<'a> Index<'a> {
                     None => Outcome::Unresolved,
                 }
             }
-            None => self.resolve_plain(file, imports, reference, false, false, false),
+            None => self.resolve_plain(file, imports, reference, false, false),
         };
         match outcome {
             Outcome::Targets(targets, Confidence::Exact) => {
@@ -5352,11 +5349,14 @@ impl<'a> Index<'a> {
             && let Some((types, confidence)) =
                 self.resolve_type(file, Some(imports), reference.scope, head)
         {
-            let static_methods: Ids = types
+            let mut static_methods: Ids = types
                 .iter()
                 .flat_map(|&type_symbol| self.members(type_symbol, name))
                 .filter(|&member| is_static_method(member))
                 .collect();
+            if static_methods.is_empty() {
+                static_methods = self.commonjs_member(file, head, name);
+            }
             return pick_members(self, static_methods, confidence, reference.arity);
         }
         // `x.f()` and `x::f()` share their qualifier in Rust: a visible local `x` whose type
