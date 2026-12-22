@@ -172,6 +172,14 @@
 (arrow_function parameter: (identifier) @local)
 ((lexical_declaration (variable_declarator name: (identifier) @local)) @_top (#parent? @_top "statement_block"))
 ((variable_declaration (variable_declarator name: (identifier) @local)) @_top (#parent? @_top "statement_block"))
+; `cb: (error: Error) => void` names a parameter of the type, which hides nothing. The parameters
+; of a method signature belong to the method, which has a symbol of its own.
+[
+  (function_type parameters: (formal_parameters) @type.parameters)
+  (constructor_type parameters: (formal_parameters) @type.parameters)
+  (call_signature parameters: (formal_parameters) @type.parameters)
+  (construct_signature parameters: (formal_parameters) @type.parameters)
+]
 ; Destructured parameters and locals (`({text, onResponse}) => ...`, `const [a, b] = ...`).
 (object_pattern (shorthand_property_identifier_pattern) @local)
 (object_pattern (pair_pattern value: (identifier) @local))
@@ -187,6 +195,20 @@
 (call_expression
   function: [(identifier) (member_expression)] @cb.callee
   arguments: (arguments [(arrow_function) (function_expression) (generator_function)] @cb.fn))
+; `const run: Handler = (context) => ...`: the annotation types the parameters of the value.
+[
+  (variable_declarator
+    type: (type_annotation [(type_identifier) @cb.callee (generic_type name: (type_identifier) @cb.callee) (function_type) @cb.callee])
+    value: [
+      (arrow_function) @cb.fn
+      (function_expression) @cb.fn
+      (ternary_expression consequence: [(arrow_function) (function_expression)] @cb.fn)
+      (ternary_expression alternative: [(arrow_function) (function_expression)] @cb.fn)
+    ])
+  (public_field_definition
+    type: (type_annotation [(type_identifier) @cb.callee (generic_type name: (type_identifier) @cb.callee) (function_type) @cb.callee])
+    value: [(arrow_function) (function_expression)] @cb.fn)
+]
 ; A callback supplied in an options object owns a body, not a global binding.
 (call_expression arguments: (arguments (object
   (pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.option)))

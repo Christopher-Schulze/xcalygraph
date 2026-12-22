@@ -313,6 +313,25 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
         )
         actual = [row[0] for row in csv.reader(verdicts.open(), delimiter="\t")]
         assert actual == [case[-1] for case in cases], f"{fixture_name}: {actual}"
+    # The overloads of a method are one compiler symbol. An inferred edge to the same name in
+    # another class is wrong, because the compiler found a method of a class.
+    fixture = repo / "tests/fixtures/oracle/overload-identities"
+    compiler = fixture / "compiler.json"
+    for relative, expected_hash in json.loads(compiler.read_text())["provenance"]["source_sha256"].items():
+        assert hashlib.sha256((fixture / relative).read_bytes()).hexdigest() == expected_hash, relative
+    (work / "overloads").symlink_to(fixture)
+    for kind in ("edges", "resolved"):
+        with (work / f"overloads.{kind}.tsv").open("x") as rows:
+            for line in (4, 9):
+                rows.write(f"calls\t2\tindex.ts\t12\tindex.ts\t{line}\theader\t11\tread\tsymbol\n")
+    result = subprocess.run(
+        [sys.executable, "-I", "-", "overloads", "typescript", str(compiler),
+         str(work / "overloads.edges.tsv"), str(work / "overloads.verdicts.tsv")],
+        input=program, text=True, capture_output=True, env=dict(os.environ, HOME=str(home)), check=True,
+    )
+    actual = [row[0] for row in csv.reader((work / "overloads.verdicts.tsv").open(), delimiter="\t")]
+    assert actual == ["correct", "incorrect"], actual
+    assert "\tsite-calls\tall\t1\t1\t0\t0\t" in result.stdout, result.stdout
     # Names in import and export lists (lines 2, 3 and 5) are no call or type sites. One written
     # name with a value and a type meaning is one site, found by an edge to either declaration.
     merged = [

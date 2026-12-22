@@ -2193,6 +2193,15 @@ pub(in crate::extract) fn dynamic_names(
         .collect()
 }
 
+/// Callee chain of a function whose variable declares the function type `annotation`.
+pub(in crate::extract) fn typed_chain(annotation: &str) -> String {
+    format!(
+        "{}#typed,{}",
+        crate::domain::facts::CHAIN_QUALIFIER_PREFIX,
+        crate::domain::facts::normalize_space(annotation)
+    )
+}
+
 /// Callee and receiver at the end of `await api.get`, `!isReady` or `a ?? b.load`, where the
 /// grammar takes the whole expression for the function of a call with type arguments.
 #[cfg(feature = "lang-typescript")]

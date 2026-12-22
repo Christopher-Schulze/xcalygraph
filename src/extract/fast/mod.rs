@@ -589,6 +589,14 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
         (
+            "annotated_functions.ts",
+            "import type { Context, Handler, Generic, Lib } from './a';\nexport const alias: Handler = (c) => { c.header() };\nexport const generic: Generic<string> = async (c, t) => { c.header() };\nexport const inline: (c: Context, n?: Map<string, number>) => void = (x, y) => { x.header() };\nexport const either: (c: Context) => void = alias ? (x) => { x.header() } : function (y) { y.status() };\nexport const poly: <T>(c: T) => void = (c) => c.header();\nexport const nested: Lib.Handler = (c) => c.header();\nexport const made: Handler = make((c) => c.header());\nexport const gen: Handler = function* (c) { c.header() };\nexport const plain: Handler = function (c) { c.header() };\nexport const wrapped: ((c: Context) => void) = (c) => c.header();\nexport class Box { run: Handler = (c) => { c.header() }; go: (c: Context) => void = (x) => { x.status() }; pick: Handler = a ? (c) => c.b() : d }\nfunction local() { let f: Handler = c => c.header(); f = c => c.status(); for (const g: Handler = (c) => c.x();;) {} }\n",
+        ),
+        (
+            "type_level_parameters.ts",
+            "function fail(m: string): boolean { return true }\nexport function run(cb: (fail: string, { a, b: c }?: X) => void, k: { on(fail: number): void; (fail: A): B; new (fail: C): D }): void {\n  fail('a');\n  const f = cb as (fail: (deep: Error) => void) => new (fail: D) => E;\n  type G = { on(fail: number): void };\n}\ninterface Q { on(fail: number): Q; (fail: A): B }\ndeclare function amb(fail: string): void;\nexport const v = (cb: (fail: Error) => void) => fail('c');\n",
+        ),
+        (
             "awaited_type_arguments.ts",
             "import { api, load } from './api';\nexport class Client {\n  async get<T>(path: string): Promise<T> { return null as T }\n  #raw<T>(): T { return null as T }\n  async run(other: Client) {\n    const user = await this.get<User>('/u');\n    let page = await api.pages.first<Page>();\n    page = await other.get<Page>('/p', 1);\n    if (!other.get<Page>('/q') || !api.ready<A>()) return await load<Page>();\n    const both = user ?? (await api.get<B>(1, 2));\n    const sum = page + api.count<number>();\n    await this.#raw<string>();\n    return typeof load<D>('x');\n  }\n}\n",
         ),

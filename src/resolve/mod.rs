@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 216;
+pub const RESOLVE_VERSION: u32 = 217;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -124,6 +124,8 @@ struct Index<'a> {
     returns: HashMap<u32, &'a str>,
     /// Field types per (type symbol, field name).
     field_types: HashMap<(u32, &'a str), &'a str>,
+    /// The types that declare a field, per field name, ascending.
+    field_owners: HashMap<&'a str, Ids>,
     /// Declaration file for a field contributed by a cross-file TypeScript augmentation.
     augmentation_field_files: HashMap<(u32, &'a str), u32>,
     /// Every (type symbol, field name), typed or not.
@@ -474,6 +476,7 @@ impl<'a> Index<'a> {
         self.types_by_name.clear();
         self.returns.clear();
         self.field_types.clear();
+        self.field_owners.clear();
         self.augmentation_field_files.clear();
         self.field_names.clear();
         self.python_exports
@@ -788,6 +791,7 @@ impl<'a> Index<'a> {
             types_by_name: HashMap::default(),
             returns: HashMap::default(),
             field_types: HashMap::default(),
+            field_owners: HashMap::default(),
             augmentation_field_files: HashMap::default(),
             field_names: HashSet::default(),
             implementations: HashMap::default(),
@@ -950,6 +954,9 @@ impl<'a> Index<'a> {
             }
             for fields in surface.fields {
                 let owner = self.canonical_interface(base + fields.owner);
+                for name in fields.names.iter().filter_map(|name| name.text()) {
+                    self.field_owners.entry(name).or_default().push(owner);
+                }
                 // Python instance writes are alternatives, independent of method order.
                 // A previously seen name without a type stays unknown after a conflict.
                 if record_type == Some(FileType::Python) {
@@ -992,6 +999,10 @@ impl<'a> Index<'a> {
                     }
                 }
             }
+        }
+        for owners in self.field_owners.values_mut() {
+            owners.sort_unstable();
+            owners.dedup();
         }
     }
 
@@ -1612,6 +1623,17 @@ impl<'a> Index<'a> {
 
     /// Methods and associated items `name` of a type, including those of its supertypes.
     fn members(&self, type_symbol: u32, name: &str) -> Ids {
+        let mut found = self.members_beside_aliases(type_symbol, name);
+        if found.is_empty() {
+            found = self.alias_members(type_symbol, name);
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// [`Self::members`] without what the type is an alias of.
+    fn members_beside_aliases(&self, type_symbol: u32, name: &str) -> Ids {
         let mut found = self.members_direct(type_symbol, name);
         if found.is_empty()
             && self.symbols[type_symbol as usize].kind == SymKind::Alias
@@ -1663,22 +1685,31 @@ impl<'a> Index<'a> {
                     }
                     level = next;
                 }
-                if found.is_empty() {
-                    found = self.alias_members(type_symbol, name);
-                }
             }
         }
-        found.sort_unstable();
-        found.dedup();
         found
     }
 
     /// Members reached through `type Range = Match;` or `type Client = Base & Extra`.
     fn alias_members(&self, symbol: u32, name: &str) -> Ids {
-        self.alias_targets(symbol)
-            .into_iter()
-            .flat_map(|target| self.members(target, name))
-            .collect()
+        let mut found = Ids::new();
+        // Aliases can name each other in a circle.
+        let mut aliases: Ids = smallvec::smallvec![symbol];
+        let mut cursor = 0;
+        while cursor < aliases.len() {
+            for target in self.alias_targets(aliases[cursor]) {
+                if aliases.contains(&target) {
+                    continue;
+                }
+                let members = self.members_beside_aliases(target, name);
+                if members.is_empty() {
+                    aliases.push(target);
+                }
+                found.extend(members);
+            }
+            cursor += 1;
+        }
+        found
     }
 
     /// Named types a Rust or TypeScript alias stands for.
@@ -2385,6 +2416,49 @@ impl<'a> Index<'a> {
         }
         parts.sort_unstable();
         parts.dedup();
+        parts
+    }
+
+    /// The class in `types` with the interfaces TypeScript merges into it: same name, same file,
+    /// same enclosing declaration. A `field` is looked up in one type, so only its declaring part
+    /// remains.
+    fn merged_class(&self, types: &[u32], field: Option<&str>) -> Ids {
+        let mut parts = Ids::from_slice(types);
+        let &[class] = types else { return parts };
+        let owner = &self.symbols[class as usize];
+        if owner.kind != SymKind::Class {
+            return parts;
+        }
+        let parent = |id: u32| {
+            let file = self.symbols[id as usize].file;
+            let local = id - self.base[file as usize];
+            self.facts(file)
+                .and_then(|facts| facts.symbols[local as usize].parent)
+        };
+        let enclosing = parent(class);
+        parts.extend(
+            self.types_by_name
+                .get(owner.name.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&part| {
+                    let symbol = &self.symbols[part as usize];
+                    symbol.kind == SymKind::Iface
+                        && symbol.file == owner.file
+                        && parent(part) == enclosing
+                }),
+        );
+        if let Some(field) = field
+            && parts.len() > 1
+        {
+            let declaring = parts
+                .iter()
+                .copied()
+                .find(|&part| self.field_types.contains_key(&(part, field)))
+                .unwrap_or(class);
+            parts = Ids::from_slice(&[declaring]);
+        }
         parts
     }
 
@@ -5828,6 +5902,10 @@ impl<'a> Index<'a> {
         } else if matches!(head, "self" | "this" | "Self" | "$this") {
             match self.owner_type(file, scope) {
                 Some(types) if objc => Some((self.objc_class_parts(&types), Confidence::Exact)),
+                Some(types) if self.file_type(file) == Some(FileType::TypeScript) => Some((
+                    self.merged_class(&types, chain.get(1).copied()),
+                    Confidence::Exact,
+                )),
                 Some(types) => Some((types, Confidence::Exact)),
                 None => return Receiver::Unknown,
             }
@@ -5938,6 +6016,13 @@ impl<'a> Index<'a> {
         } else {
             self.resolve_type(file, Some(imports), scope, head)
         };
+        let start = start.or_else(|| {
+            if is_common_member(&reference.name) {
+                return None;
+            }
+            let owner = self.field_owner(file, imports, scope, chain.get(1)?)?;
+            Some((smallvec::smallvec![owner], Confidence::Inferred))
+        });
         let Some((mut types, mut confidence)) = start else {
             return Receiver::Unknown;
         };
@@ -6122,14 +6207,17 @@ impl<'a> Index<'a> {
         let payload = binding
             .type_name
             .strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)?;
-        let mut steps: Vec<&str> = payload.split(',').collect();
-        let marker = steps.pop()?;
+        let (callee, marker) = payload.rsplit_once(',')?;
         let positions = marker.strip_prefix("#arg")?;
         let (arg, param) = positions.split_once('x')?;
         let (arg, param) = (arg.parse::<usize>().ok()?, param.parse::<usize>().ok()?);
-        if steps.is_empty() {
-            return None;
+        if let Some(annotation) = callee.strip_prefix("#typed,") {
+            let declared = typescript_function_parameter(annotation, param)?;
+            return self
+                .resolve_type(file, Some(imports), scope, &declared)
+                .map(|(types, _)| (types, Confidence::Inferred));
         }
+        let steps: Vec<&str> = callee.split(',').collect();
         if let ["#return", alias] = steps.as_slice() {
             let (types, _) = self.resolve_type(file, Some(imports), scope, alias)?;
             let &[id] = types.as_slice() else { return None };
@@ -6582,6 +6670,52 @@ impl<'a> Index<'a> {
             Ok(types) => Receiver::Known(types, Confidence::Inferred),
             Err(chains::ChainFailure::External) => Receiver::External,
             Err(chains::ChainFailure::Unknown) => Receiver::Unknown,
+        }
+    }
+
+    /// The one type among the visible modules with a field or getter `name`: `c.req.json()` on an
+    /// untyped `c` reads `Context.req`, whatever else is called `json`.
+    fn field_owner(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        name: &str,
+    ) -> Option<u32> {
+        let modules: Ids = imports
+            .modules
+            .iter()
+            .copied()
+            .chain([self.module_of(file)])
+            .collect();
+        let fields = self.field_owners.get(name).map_or(&[][..], |ids| ids);
+        let mut owners = self.in_modules(fields, &modules);
+        let named = self.by_name.get(name).map_or(&[][..], |ids| ids);
+        owners.extend(
+            self.in_modules(named, &modules)
+                .into_iter()
+                .filter(|&member| {
+                    let symbol = &self.symbols[member as usize];
+                    symbol.kind == SymKind::Method && self.returns.contains_key(&member)
+                })
+                .map(|member| self.symbols[member as usize].parent)
+                .filter(|&parent| parent != NONE && self.symbols[parent as usize].kind.is_type()),
+        );
+        if !self.caller_is_test(file, scope) {
+            owners.retain(|owner| !self.is_test(*owner));
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        match owners[..] {
+            [owner]
+                if self
+                    .file_type(self.symbols[owner as usize].file)
+                    .map(FileType::family)
+                    == self.file_type(file).map(FileType::family) =>
+            {
+                Some(owner)
+            }
+            _ => None,
         }
     }
 

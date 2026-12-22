@@ -453,3 +453,160 @@ fn awaited_calls_with_type_arguments_keep_their_target() -> TestResult {
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+#[test]
+fn parameters_of_a_type_hide_no_function() -> TestResult {
+    let root = support::exclusive_dir("receiver-type-level-parameters")?;
+    let source = "function fail(text: string): void {}\n\nexport function viaType(run: (fail: string) => void): void {\n  fail('a')\n}\n\nexport function viaCast(value: unknown): void {\n  fail('b')\n  const run = value as { on(fail: number): void; (fail: string): void }\n}\n\nexport function hidden(fail: (text: string) => void): void {\n  fail('c')\n}\n";
+    write(&root, &[("skim.ts", source), ("tree.tsx", source)])?;
+    for file in ["skim.ts", "tree.tsx"] {
+        for name in ["viaType", "viaCast"] {
+            assert_members(
+                &root,
+                &format!("{file}::{name}"),
+                &[&format!("fail {file}:1")],
+                &[],
+            )?;
+        }
+        assert_members(
+            &root,
+            &format!("{file}::hidden"),
+            &[],
+            &[&format!("fail {file}:1")],
+        )?;
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn this_reaches_members_of_an_interface_merged_into_the_class() -> TestResult {
+    let root = support::exclusive_dir("receiver-merged-class")?;
+    write(
+        &root,
+        &[(
+            "queue.ts",
+            "export class Queue extends EventTarget {\n  start(): void { this.listen('a') }\n}\nexport interface Queue {\n  listen(name: string): void\n}\nexport class Decoy {\n  listen(name: string): void {}\n}\nnamespace Other {\n  export interface Lone {\n    ping(): void\n  }\n}\nexport class Lone extends EventTarget {\n  go(): void { this.ping() }\n}\n",
+        )],
+    )?;
+    assert_members(
+        &root,
+        "Queue.start",
+        &["listen queue.ts:5"],
+        &["listen queue.ts:8"],
+    )?;
+    assert_members(&root, "Lone.go", &[], &["ping queue.ts:12"])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn an_annotation_types_the_parameters_of_the_assigned_function() -> TestResult {
+    let root = support::exclusive_dir("receiver-annotated-function")?;
+    let source = "import { Context, Handler, Other } from './context'\n\nexport const named: Handler = (c) => { c.header() }\nexport const inline: (c: Context) => void = (x) => { x.header() }\nexport const either: Handler = named ? (x) => { x.header() } : function (y) { y.status() }\nexport class Box { run: Handler = (c) => { c.header() } }\nexport const other: Other = (c) => { c.header() }\nexport const second: Handler = (c, d) => { d.header() }\nexport const unknown: Missing = (c) => { c.header() }\n";
+    write(
+        &root,
+        &[
+            (
+                "context.ts",
+                "export class Context {\n  header(): void {}\n  status(): void {}\n}\nexport class Decoy {\n  header(): void {}\n}\nexport type Handler = (c: Context) => void\nexport type Other = (c: Decoy) => void\n",
+            ),
+            ("skim.ts", source),
+            ("tree.tsx", source),
+        ],
+    )?;
+    let (header, status, decoy) = (
+        "header context.ts:2",
+        "status context.ts:3",
+        "header context.ts:6",
+    );
+    for file in ["skim.ts", "tree.tsx"] {
+        let caller = |name: &str| format!("{file}::{name}");
+        assert_members(&root, &caller("named"), &[header], &[decoy])?;
+        assert_members(&root, &caller("inline"), &[header], &[decoy])?;
+        assert_members(&root, &caller("either"), &[header, status], &[decoy])?;
+        assert_members(&root, &caller("Box.run"), &[header], &[decoy])?;
+        assert_members(&root, &caller("other"), &[decoy], &[header])?;
+        assert_members(&root, &caller("second"), &[], &[header, decoy])?;
+        assert_members(&root, &caller("unknown"), &[], &[header, decoy])?;
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn the_field_before_a_member_decides_over_the_member_name() -> TestResult {
+    let root = support::exclusive_dir("receiver-field-evidence")?;
+    write(
+        &root,
+        &[
+            (
+                "context.ts",
+                "import { Request } from './request'\nexport class Context {\n  get req(): Request { return null as never }\n  json(): void {}\n}\nexport class Left { side: Request }\nexport class Right { side: Context }\n",
+            ),
+            (
+                "request.ts",
+                "export class Request {\n  json(): void {}\n  body(): void {}\n}\n",
+            ),
+            (
+                "use.ts",
+                "import { Context, Left, Right } from './context'\n\nexport function through(c) {\n  c.req.json()\n}\n\nexport function direct(c) {\n  c.json()\n}\n\nexport function missing(c) {\n  c.req.side()\n}\n\nexport function ambiguous(c) {\n  c.side.body()\n}\n",
+            ),
+        ],
+    )?;
+    assert_members(
+        &root,
+        "through",
+        &["json request.ts:2"],
+        &["json context.ts:4"],
+    )?;
+    assert_members(
+        &root,
+        "direct",
+        &["json context.ts:4"],
+        &["json request.ts:2"],
+    )?;
+    assert_members(&root, "missing", &[], &["side context.ts"])?;
+    assert_members(&root, "ambiguous", &[], &["body request.ts:3"])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn aliases_that_name_each_other_end() -> TestResult {
+    let root = support::exclusive_dir("receiver-alias-circle")?;
+    write(
+        &root,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"circle\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\npub fn circle(x: a::T) { x.go() }\npub fn chain(x: a::Outer) { x.go() }\n",
+            ),
+            (
+                "src/a.rs",
+                "pub type T = crate::b::T;\npub type Outer = crate::b::Inner;\n",
+            ),
+            (
+                "src/b.rs",
+                "pub type T = crate::a::T;\npub type Inner = Real;\npub struct Real;\nimpl Real {\n    pub fn go(&self) {}\n}\n",
+            ),
+            (
+                "web/a.ts",
+                "import { T as U } from './b'\nexport type T = U\nexport function turn(x: T) {\n  x.go()\n}\n",
+            ),
+            (
+                "web/b.ts",
+                "import { T as U } from './a'\nexport type T = U\n",
+            ),
+        ],
+    )?;
+    assert_members(&root, "circle", &[], &["go src/b.rs:5"])?;
+    assert_members(&root, "chain", &["go src/b.rs:5"], &[])?;
+    assert_members(&root, "turn", &[], &["go src/b.rs:5"])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

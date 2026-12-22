@@ -925,6 +925,8 @@ enum Shape {
         pair_methods: Vec<PairMethod>,
     },
     Parenthesized(Box<Shape>),
+    /// `a ? f : g`: where its arms that are functions start.
+    Choice(smallvec::SmallVec<[usize; 2]>),
     /// Assignable expression without facts of its own (`a[0]`, `a!`).
     Target,
 }
@@ -952,6 +954,8 @@ struct TypeInfo {
     /// Dotted path for a plain or nested identifier type (`A.B.C`).
     path_name: Option<String>,
     predefined: bool,
+    /// `(name: Type) => Result`.
+    function: bool,
     /// Element of `X[]`, `Array<X>` and the other standard iterables.
     element: Option<Box<TypeInfo>>,
     /// Generic container name (`Array`, `Set`, ...) for shadowing checks.
@@ -1940,13 +1944,7 @@ impl<'a> Skim<'a> {
                             facts::CHAIN_QUALIFIER_PREFIX,
                             self.text(alias)
                         );
-                        self.type_callback_params(
-                            &chain,
-                            &[ArgInfo {
-                                shape,
-                                string: None,
-                            }],
-                        );
+                        self.type_callback_params(&chain, 0, &shape);
                     }
                     return self.end_statement(Ends::Expression);
                 }
@@ -2548,6 +2546,7 @@ impl<'a> Skim<'a> {
         value: Option<Shape>,
         (start, end): (usize, usize),
     ) -> SkimResult<()> {
+        let annotation = type_info.clone().filter(|_| value.is_some());
         // `const x = value as Name`: the cast at the end of the value declares x's type.
         let type_info = type_info.or_else(|| {
             if matches!(value.as_ref()?, Shape::Arrow { .. }) {
@@ -2635,6 +2634,7 @@ impl<'a> Skim<'a> {
             }
         }
         self.record_dynamic_names(pattern, value.as_ref())?;
+        self.type_annotated_value(annotation.as_ref(), value.as_ref());
         let Some(name) = pattern.name else {
             return Ok(());
         };
@@ -2965,6 +2965,20 @@ impl<'a> Skim<'a> {
         result
     }
 
+    /// Parameters of a function type or a call signature name nothing outside the type.
+    fn type_level<T>(&mut self, parse: impl FnOnce(&mut Self) -> SkimResult<T>) -> SkimResult<T> {
+        let recorded = (
+            self.locals.len(),
+            self.bindings.len(),
+            self.callback_candidates.len(),
+        );
+        let parsed = parse(self)?;
+        self.locals.truncate(recorded.0);
+        self.bindings.truncate(recorded.1);
+        self.callback_candidates.truncate(recorded.2);
+        Ok(parsed)
+    }
+
     fn parse_params_inner(&mut self) -> SkimResult<Vec<ParamInfo>> {
         let mut infos = Vec::new();
         while !self.at_punct(b')') {
@@ -3265,6 +3279,7 @@ impl<'a> Skim<'a> {
             single_ident: None,
             path_name: None,
             predefined: false,
+            function: false,
             element: None,
             container_name: None,
             form: TypeForm::Plain,
@@ -3345,7 +3360,10 @@ impl<'a> Skim<'a> {
                     if self.after_parenthesis() == AfterParenthesis::Arrow {
                         let snap = self.snapshot();
                         if self.parse_function_type().is_ok() {
-                            return Ok(self.plain_type(start));
+                            return Ok(TypeInfo {
+                                function: true,
+                                ..self.plain_type(start)
+                            });
                         }
                         self.restore(snap);
                     }
@@ -3359,7 +3377,10 @@ impl<'a> Skim<'a> {
                 }
                 b'<' => {
                     self.parse_function_type()?;
-                    Ok(self.plain_type(start))
+                    Ok(TypeInfo {
+                        function: true,
+                        ..self.plain_type(start)
+                    })
                 }
                 b'[' => {
                     self.parse_tuple_type()?;
@@ -3399,7 +3420,7 @@ impl<'a> Skim<'a> {
             self.parse_type_params()?;
         }
         self.expect_punct(b'(')?;
-        self.parse_params()?;
+        self.type_level(Self::parse_params)?;
         self.expect_punct(b')')?;
         if !self.eat_arrow_op() {
             return Err(());
@@ -4369,11 +4390,23 @@ impl<'a> Skim<'a> {
             binding.conditional |= binding.owner == owner;
         }
         self.cond_depth += 1;
-        self.nested(Self::parse_assignment_expr)?;
+        let consequence = self.nested(Self::parse_assignment_expr)?;
         self.expect_punct(b':')?;
-        self.nested(Self::parse_assignment_expr)?;
+        let alternative = self.nested(Self::parse_assignment_expr)?;
         self.cond_depth -= 1;
-        Ok(Shape::Other)
+        let functions = [consequence, alternative]
+            .iter()
+            .filter_map(|arm| match arm {
+                Shape::Arrow { start, .. }
+                | Shape::Function {
+                    start,
+                    node_kind: "function_expression",
+                    ..
+                } => Some(*start),
+                _ => None,
+            })
+            .collect();
+        Ok(Shape::Choice(functions))
     }
 
     fn parse_binary(&mut self) -> SkimResult<Shape> {
@@ -4842,12 +4875,15 @@ impl<'a> Skim<'a> {
     /// An untyped parameter of an arrow or function expression passed as argument `n`
     /// learns its type from the callee's declared callback signature: the binding links
     /// the callee chain with the argument and parameter indexes (`docs/tasks` 263).
-    fn type_callback_params(&mut self, chain: &str, arguments: &[ArgInfo]) {
-        for (argpos, argument) in arguments.iter().enumerate() {
-            let (Shape::Arrow { start, .. } | Shape::Function { start, .. }) = &argument.shape
-            else {
-                continue;
-            };
+    fn type_callback_params(&mut self, chain: &str, argpos: usize, argument: &Shape) {
+        let starts: smallvec::SmallVec<[usize; 2]> = match argument {
+            Shape::Arrow { start, .. } | Shape::Function { start, .. } => {
+                smallvec::smallvec![*start]
+            }
+            Shape::Choice(starts) => starts.clone(),
+            _ => return,
+        };
+        for start in &starts {
             let Some(arrow) = self
                 .arrow_params
                 .iter()
@@ -4879,6 +4915,23 @@ impl<'a> Skim<'a> {
         }
     }
 
+    /// `const run: Handler = (context) => ...`: the annotation types the parameters of the value.
+    fn type_annotated_value(&mut self, annotation: Option<&TypeInfo>, value: Option<&Shape>) {
+        let (Some(annotation), Some(value)) = (annotation, value) else {
+            return;
+        };
+        let chain = if annotation.function {
+            typescript::typed_chain(self.slice(annotation.start, annotation.end))
+        } else if let Some(name) = &annotation.single_ident {
+            format!("{}#return,{name}", facts::CHAIN_QUALIFIER_PREFIX)
+        } else {
+            return;
+        };
+        if callback(value).is_some() || matches!(value, Shape::Choice(_)) {
+            self.type_callback_params(&chain, 0, value);
+        }
+    }
+
     fn finish_call(
         &mut self,
         function: Shape,
@@ -4888,7 +4941,11 @@ impl<'a> Skim<'a> {
         let open = self.cursor().ok_or(())?;
         let arguments = self.parse_call_args()?;
         if let Some(chain) = self.callee_chain(&function, start, function_end) {
-            self.type_callback_params(&chain, &arguments);
+            for (argpos, argument) in arguments.iter().enumerate() {
+                if !matches!(argument.shape, Shape::Choice(_)) {
+                    self.type_callback_params(&chain, argpos, &argument.shape);
+                }
+            }
         }
         let argc = u8::try_from(arguments.len()).unwrap_or(254);
         // A comment is a child of the argument list, which the `require` rules count.
@@ -5712,6 +5769,10 @@ impl<'a> Skim<'a> {
         } else {
             None
         };
+        self.type_annotated_value(
+            type_info.as_ref(),
+            value.as_ref().filter(|value| callback(value).is_some()),
+        );
         // A property holding a function is callable: the same method symbol the engine
         // records for `this.name(...)` (TASK 263).
         let callable_value = matches!(
@@ -5860,7 +5921,7 @@ impl<'a> Skim<'a> {
                 self.parse_type_params()?;
             }
             self.expect_punct(b'(')?;
-            self.parse_params()?;
+            self.type_level(Self::parse_params)?;
             self.expect_punct(b')')?;
             if self.eat_punct(b':') {
                 self.parse_return_type()?;

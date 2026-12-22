@@ -240,7 +240,11 @@ for symbol, locations in definitions.items():
 
 def targets_of(path, name, line):
     candidates = {symbol for symbol, defined in by_location.get((path, name), ()) if defined == line}
-    return candidates if len(candidates) == 1 and all(len(definitions[symbol]) == 1 for symbol in candidates) else set()
+    # The overloads of a function are several definitions of one symbol in one file.
+    single = all(len(definitions[symbol]) == 1
+                 or symbol.endswith("().") and len({file for file, _ in definitions[symbol]}) == 1
+                 for symbol in candidates)
+    return candidates if len(candidates) == 1 and single else set()
 
 def points(raw, typed=None):
     # SCIP's Go JSON encoding uses typed ranges and omits zero-valued coordinates.
@@ -452,8 +456,11 @@ with open(verdicts_path, "w") as verdicts:
             verdict = "unknown"
         elif reexported:
             verdict = "unknown"
-        elif confidence == "inferred" and name in names:
-            # A matching method name alone does not prove a relationship to this candidate.
+        elif confidence == "inferred" and name in names and not all(
+                kinds.get(symbol[:symbol.rfind("#") + 1]) in (7, 49)
+                for symbol in oracle if descriptor_name(symbol) == name):
+            # A matching method name alone does not prove a relationship to this candidate. A
+            # method the compiler finds in a class or struct is no dispatch: another one is wrong.
             verdict = "unknown"
         elif (kind == "calls" and any(symbol.endswith("!") for symbol in expected)
               and expected & references.get((source, int(line)), set())):
@@ -630,7 +637,8 @@ if os.path.exists(resolved_path):
             repeated = min(count - found, repeats[site])
             totals[(group, "repeated")] += repeated
             if found + repeated < count and population != "member":
-                [(target, number)] = definitions[symbol]
+                # The last overload carries the body.
+                target, number = max(definitions[symbol])
                 missed.write(f"{group}\t{path}\t{line}\t{target}:{number}\t{symbol}\t{count - found - repeated}\n")
     for group in ("site-calls", "site-types", "variant-types", "import-calls", "import-types",
                   "member-calls", "member-types"):

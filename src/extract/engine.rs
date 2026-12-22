@@ -1054,6 +1054,8 @@ fn collect(
     let mut dynamic_names: Vec<super::lang::typescript::DynamicName> = Vec::new();
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     let mut read_names: Vec<(Node, Name)> = Vec::new();
+    #[cfg(feature = "lang-typescript")]
+    let mut type_parameters: Vec<std::ops::Range<usize>> = Vec::new();
     let mut python_list_values = HashSet::default();
     let mut python_list_local_captures = Vec::new();
     let mut python_list_lambda_captures = Vec::new();
@@ -1124,6 +1126,13 @@ fn collect(
                 bounds: None,
             });
         }
+        #[cfg(feature = "lang-typescript")]
+        type_parameters.extend(
+            captures
+                .iter()
+                .filter(|capture| names[capture.index as usize] == "type.parameters")
+                .map(|capture| capture.node.byte_range()),
+        );
         #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
         if captures
             .iter()
@@ -1944,6 +1953,20 @@ fn collect(
         }
     }
     drop(matches);
+    #[cfg(feature = "lang-typescript")]
+    if !type_parameters.is_empty() {
+        // Outermost ranges only: a function type can take another one.
+        type_parameters.sort_unstable_by_key(|range| (range.start, usize::MAX - range.end));
+        type_parameters.dedup_by(|inner, outer| inner.end <= outer.end);
+        let runtime = |position: usize| {
+            let next = type_parameters.partition_point(|range| range.end <= position);
+            type_parameters
+                .get(next)
+                .is_none_or(|range| !range.contains(&position))
+        };
+        locals.retain(|local| runtime(local.node.start_byte()));
+        bindings.retain(|_, raw| runtime(raw.position));
+    }
     // Few identifiers name a declaration or an import; the climb to the parent is only for them.
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     if !read_names.is_empty() {
@@ -4633,6 +4656,8 @@ fn typescript_callback_bindings(
                 format!("{}#return,{}", facts::CHAIN_QUALIFIER_PREFIX, text(callee)),
                 0,
             )
+        } else if callee.kind() == "function_type" {
+            (super::lang::typescript::typed_chain(text(callee)), 0)
         } else {
             let chain = match callee.kind() {
                 "identifier" => Some(format!("{}{}", facts::CHAIN_QUALIFIER_PREFIX, text(callee))),
