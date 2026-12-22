@@ -2326,6 +2326,12 @@ fn collect(
         python_list_locals,
         python_list_lambdas,
         python_list_globals,
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        guards: if super::bindings::javascript(path) {
+            super::narrowing::guards(root, source)
+        } else {
+            Vec::new()
+        },
         #[cfg(feature = "lang-go")]
         go_locals: if path.ends_with(".go") {
             super::lang::go::locals(root, source)
@@ -2909,6 +2915,8 @@ struct Assembly<'a, 'tree> {
     python_list_globals: Vec<(usize, String)>,
     #[cfg(feature = "lang-go")]
     go_locals: Vec<super::lang::go::Local>,
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    guards: Vec<super::narrowing::Guard>,
 }
 
 fn assemble(assembly: Assembly) -> Parsed {
@@ -2940,6 +2948,8 @@ fn assemble(assembly: Assembly) -> Parsed {
         python_list_globals,
         #[cfg(feature = "lang-go")]
         go_locals,
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        guards,
     } = assembly;
     let text = |node: Node| node.utf8_text(source).unwrap_or_default();
     let mut defs: Vec<RawDef> = defs
@@ -3824,6 +3834,11 @@ fn assemble(assembly: Assembly) -> Parsed {
         .collect();
     #[cfg(feature = "lang-go")]
     facts_bindings.extend(super::lang::go::bindings(go_locals, &refs, scope_of));
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    facts_bindings.extend(guards.into_iter().filter_map(|guard| {
+        let scope = scope_of(guard.position);
+        guard.binding(source, scope)
+    }));
     if !locals.is_empty() && matches!(path.rsplit('.').next(), Some("js" | "jsx" | "mjs" | "cjs")) {
         js_import_shadows(
             &facts_imports,

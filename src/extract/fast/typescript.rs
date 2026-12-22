@@ -20,6 +20,7 @@ use crate::domain::name::Name;
 use crate::domain::typescript_text;
 use crate::extract::engine::{self, Hooks, Parsed};
 use crate::extract::lang::typescript::{self, DynamicName};
+use crate::extract::narrowing::Guard;
 
 use super::lexer::{Lexer, Tok, Token};
 
@@ -130,6 +131,10 @@ pub fn extract(
         has_complex_export: false,
         default_object: None,
         member_values: engine::MemberValues::default(),
+        guards: Vec::new(),
+        binary_span: (0, 0),
+        grouped_end: 0,
+        last_statement: 0,
         in_for_init: false,
         nest_depth: 0,
         in_stmt_expr: false,
@@ -501,6 +506,42 @@ struct RawRef {
     identity: Option<String>,
 }
 
+/// What stands between two operands of an operator expression.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joint {
+    /// Nothing: the expression starts or ends here.
+    Start,
+    And,
+    Or,
+    /// `instanceof` behind the name at this byte.
+    Test(usize),
+    Other,
+}
+
+impl Joint {
+    /// Whether an operand beside it is one side of a condition, or all of it.
+    fn is_logical(self) -> bool {
+        matches!(self, Self::Start | Self::And | Self::Or)
+    }
+}
+
+fn plain_name(shape: &Shape) -> Option<usize> {
+    match shape {
+        Shape::Ident { start, .. } => Some(*start),
+        _ => None,
+    }
+}
+
+/// A type test whose guarded range still grows with the expression around it.
+struct OpenGuard {
+    guard: Guard,
+    /// The expression around it can still extend the range.
+    open: bool,
+    negated: bool,
+    /// The range ends with this frame.
+    frame: Option<usize>,
+}
+
 #[derive(Clone)]
 struct RawBind {
     name: String,
@@ -624,6 +665,14 @@ struct Skim<'a> {
     has_complex_export: bool,
     default_object: Option<(usize, engine::DefaultObject)>,
     member_values: engine::MemberValues,
+    /// `x instanceof T` of the expressions read so far, see [`OpenGuard`].
+    guards: Vec<OpenGuard>,
+    /// Start and end of the last operator expression.
+    binary_span: (usize, usize),
+    /// End of the last operand that is a parenthesis or its negation.
+    grouped_end: usize,
+    /// Start of the last statement of the block read last.
+    last_statement: usize,
     in_for_init: bool,
     /// Expression nesting within the current statement (setup directness).
     nest_depth: usize,
@@ -1015,6 +1064,7 @@ struct Snapshot {
     doc_kills: usize,
     decorators: usize,
     opaque: usize,
+    guards: usize,
     suites: usize,
     named_functions: usize,
     hook_calls: usize,
@@ -1579,14 +1629,17 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_statements_in_block(&mut self) -> SkimResult<()> {
+        let mut last = 0;
         while !self.at_eof() && !self.at_punct(b'}') {
             let before = self.pos;
+            last = self.peek_code().ok_or(())?.start as usize;
             self.direct = true;
             self.parse_stmt()?;
             if self.pos == before {
                 return Err(());
             }
         }
+        self.last_statement = last;
         Ok(())
     }
 
@@ -1920,7 +1973,7 @@ impl<'a> Skim<'a> {
             Some("export") if self.at_module() => self.parse_export_stmt(),
             Some("declare") if self.is_ts && self.peek2_is_word() => self.parse_declare_stmt(),
             Some(_) if self.declaration_ahead() => self.parse_declaration(false, direct),
-            Some("if") => self.parse_if_stmt(),
+            Some("if") => self.parse_if_stmt(direct),
             Some("for") => self.parse_for_stmt(),
             Some("while") => self.parse_while_stmt(),
             Some("do") => self.parse_do_stmt(),
@@ -2092,21 +2145,72 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
-    fn parse_if_stmt(&mut self) -> SkimResult<()> {
+    fn parse_if_stmt(&mut self, direct: bool) -> SkimResult<()> {
         self.next_code()?;
         self.cond_depth += 1;
+        let guards = self.guards.len();
         self.parse_condition()?;
+        let guarded = guards..self.guards.len();
+        let consequence = self.peek_code().ok_or(())?.start as usize;
         self.parse_stmt()?;
+        self.end_guards(guarded.clone());
+        let end = self.last_end;
         if self.eat_word("else") {
             self.parse_stmt()?;
+        } else if direct && self.leaves_block(consequence) {
+            let frame = self.current_frame();
+            for open in &mut self.guards[guarded] {
+                if open.negated && open.open {
+                    open.guard.start = end;
+                    open.frame = Some(frame);
+                }
+            }
         }
         self.cond_depth -= 1;
         Ok(())
     }
 
+    /// Whether the statement read last, which starts at `start`, leaves the block around it.
+    fn leaves_block(&self, start: usize) -> bool {
+        let last = if self.src.as_bytes()[start] == b'{' {
+            self.last_statement
+        } else {
+            start
+        };
+        self.token_index_at(last).is_some_and(|index| {
+            matches!(
+                self.text(&self.tokens[index]),
+                "return" | "throw" | "continue" | "break"
+            )
+        })
+    }
+
+    /// The branch read last is the one these guards protect.
+    fn end_guards(&mut self, guards: std::ops::Range<usize>) {
+        for open in &mut self.guards[guards] {
+            if open.open && !open.negated {
+                open.guard.end = self.last_end;
+                open.open = false;
+            }
+        }
+    }
+
+    /// Guards behind `first` whose expression starting at `start` is more than operators and
+    /// parentheses protect nothing outside it.
+    fn close_guards_unless_binary(&mut self, first: usize, start: usize) {
+        if self.binary_span != (start, self.last_end) {
+            for open in &mut self.guards[first..] {
+                open.open = false;
+            }
+        }
+    }
+
     fn parse_condition(&mut self) -> SkimResult<()> {
         self.expect_punct(b'(')?;
+        let guards = self.guards.len();
+        let start = self.peek_code().ok_or(())?.start as usize;
         self.bracketed(Self::parse_sequence)?;
+        self.close_guards_unless_binary(guards, start);
         self.expect_punct(b')')?;
         Ok(())
     }
@@ -2115,8 +2219,11 @@ impl<'a> Skim<'a> {
         self.next_code()?;
         self.cond_depth += 1;
         self.loop_depth += 1;
+        let guards = self.guards.len();
         self.parse_condition()?;
+        let guarded = guards..self.guards.len();
         self.parse_stmt()?;
+        self.end_guards(guarded);
         self.cond_depth -= 1;
         self.loop_depth -= 1;
         Ok(())
@@ -2214,7 +2321,16 @@ impl<'a> Skim<'a> {
     }
 
     fn line_at(&self, byte: usize) -> u32 {
-        match self.token_at(byte) {
+        // The name in `"~request"()` starts inside its token.
+        let after = self
+            .tokens
+            .partition_point(|token| (token.start as usize) < byte);
+        if let Some(around) = after.checked_sub(1).map(|index| &self.tokens[index])
+            && byte < around.end as usize
+        {
+            return around.line;
+        }
+        match self.tokens.get(after) {
             Some(token) => token.line,
             None => self.tokens.last().map_or(1, |token| token.line),
         }
@@ -3107,6 +3223,7 @@ impl<'a> Skim<'a> {
             doc_kills: self.doc_kills.len(),
             decorators: self.decorators.len(),
             opaque: self.opaque.len(),
+            guards: self.guards.len(),
             suites: self.suites.len(),
             named_functions: self.named_functions.len(),
             hook_calls: self.hook_calls.len(),
@@ -3151,6 +3268,7 @@ impl<'a> Skim<'a> {
         self.doc_kills.truncate(snap.doc_kills);
         self.decorators.truncate(snap.decorators);
         self.opaque.truncate(snap.opaque);
+        self.guards.truncate(snap.guards);
         self.suites.truncate(snap.suites);
         self.named_functions.truncate(snap.named_functions);
         self.hook_calls.truncate(snap.hook_calls);
@@ -4391,7 +4509,9 @@ impl<'a> Skim<'a> {
 
     fn parse_conditional(&mut self) -> SkimResult<Shape> {
         let first_binding = self.bindings.len();
+        let guards = self.guards.len();
         let condition = self.parse_binary()?;
+        let guarded = guards..self.guards.len();
         if !self.at_punct(b'?') || self.op_at(b"??") {
             return Ok(condition);
         }
@@ -4406,6 +4526,7 @@ impl<'a> Skim<'a> {
         }
         self.cond_depth += 1;
         let consequence = self.nested(Self::parse_assignment_expr)?;
+        self.end_guards(guarded);
         self.expect_punct(b':')?;
         let alternative = self.nested(Self::parse_assignment_expr)?;
         self.cond_depth -= 1;
@@ -4427,20 +4548,64 @@ impl<'a> Skim<'a> {
     fn parse_binary(&mut self) -> SkimResult<Shape> {
         // Start of the operands that bind at least as tightly as `<`.
         let mut group = self.peek_code().ok_or(())?.start as usize;
+        let start = group;
+        let guards = self.guards.len();
+        let mut operand_guards = guards;
+        // The operator before the current operand; `instanceof` with its left side.
+        let mut before = Joint::Start;
+        let mut alternatives = false;
+        let mut conjoined = false;
         let mut shape = self.parse_unary(None)?;
+        let mut name = plain_name(&shape);
         self.lifted = false;
         loop {
             if self.eat_type_assertion()? {
                 shape = Shape::Other;
+                name = None;
+                before = Joint::Other;
+                self.grouped_end = 0;
                 continue;
             }
             let (operator, length) = self.operator();
+            let after = if operator == Operator::Binary {
+                match &self.src.as_bytes()[self.peek_code().ok_or(())?.start as usize..] {
+                    [b'&', b'&', ..] => Joint::And,
+                    [b'|', b'|', ..] => Joint::Or,
+                    [b'?', b'?', ..] => Joint::Or,
+                    _ => Joint::Other,
+                }
+            } else if self.at_word("instanceof") {
+                name.filter(|_| before.is_logical())
+                    .map_or(Joint::Other, Joint::Test)
+            } else if self.at_word("in") {
+                Joint::Other
+            } else {
+                Joint::Start
+            };
+            let operand = guards..operand_guards;
+            self.join_guards(operand, conjoined, before, after, name);
+            match after {
+                Joint::And => conjoined = true,
+                Joint::Or => {
+                    conjoined = false;
+                    alternatives = true;
+                }
+                _ => {}
+            }
+            operand_guards = self.guards.len();
+            before = after;
             let word = self.at_word("instanceof") || self.at_word("in");
             let length = if word {
                 1
             } else if operator == Operator::Binary {
                 length
             } else {
+                if alternatives {
+                    for open in &mut self.guards[guards..] {
+                        open.open &= open.negated;
+                    }
+                }
+                self.binary_span = (start, self.last_end);
                 return Ok(shape);
             };
             let first = *self.peek_code().ok_or(())?;
@@ -4456,6 +4621,7 @@ impl<'a> Skim<'a> {
             self.nest_depth += 1;
             let operand = self.parse_unary(tight.then_some(group))?;
             self.nest_depth -= 1;
+            name = plain_name(&operand);
             let relational = matches!(text[0], b'<' | b'>');
             if self.lifted && relational {
                 return Err(());
@@ -4465,6 +4631,57 @@ impl<'a> Skim<'a> {
             } else {
                 Shape::Other
             };
+        }
+    }
+
+    /// Carries the guards of an operand on in the chain of operators it stands in. `earlier` are
+    /// the guards of the operands before it; `conjoined` if `&&` leads up to it.
+    fn join_guards(
+        &mut self,
+        earlier: std::ops::Range<usize>,
+        conjoined: bool,
+        before: Joint,
+        after: Joint,
+        name: Option<usize>,
+    ) {
+        let grouped = self.grouped_end == self.last_end;
+        for open in &mut self.guards[earlier.end..] {
+            open.open &= grouped
+                && before.is_logical()
+                && after.is_logical()
+                && (!open.negated || before != Joint::And && after != Joint::And);
+        }
+        for open in &mut self.guards[earlier.start..] {
+            if conjoined && open.open && !open.negated {
+                open.guard.end = self.last_end;
+            }
+        }
+        let word = |byte: usize| {
+            let index = self.token_index_at(byte)?;
+            Some(self.text(&self.tokens[index]).to_owned())
+        };
+        if let (Joint::Test(position), Some(type_name)) = (before, name)
+            && after.is_logical()
+            && let (Some(name), Some(type_name)) = (word(position), word(type_name))
+        {
+            self.guards.push(OpenGuard {
+                guard: Guard {
+                    name,
+                    type_name,
+                    position,
+                    line: self.line_at(position),
+                    start: self.last_end,
+                    end: self.last_end,
+                },
+                open: true,
+                negated: false,
+                frame: None,
+            });
+        }
+        if after == Joint::Or {
+            for open in &mut self.guards[earlier.start..] {
+                open.open &= open.negated;
+            }
         }
     }
 
@@ -4539,11 +4756,21 @@ impl<'a> Skim<'a> {
         if !prefix {
             return self.parse_postfix(true, group);
         }
+        let negation = self.at_punct(b'!');
+        let guards = self.guards.len();
         self.eat_op(if update { 2 } else { 1 });
         let operand = self.peek_code().ok_or(())?.start as usize;
         self.nest_depth += 1;
         let shape = self.parse_unary(inner_group)?;
         self.nest_depth -= 1;
+        if negation && matches!(shape, Shape::Parenthesized(_)) {
+            for open in &mut self.guards[guards..] {
+                open.open &= !open.negated;
+                open.negated = true;
+            }
+        } else {
+            self.grouped_end = 0;
+        }
         // The grammar binds `!` after a unary operand looser than the operator.
         if self.bang_chain == operand {
             return Err(());
@@ -4649,7 +4876,7 @@ impl<'a> Skim<'a> {
                 }
                 self.finish_call(shape, start, object_end)?
             } else if self.at_punct(b'[') {
-                self.finish_subscript(shape, start)?
+                self.finish_subscript(shape, start, object_end, allow_calls)?
             } else if optional {
                 self.finish_member(shape, start, object_end)?
             } else if self.at_punct(b'.') {
@@ -4857,19 +5084,46 @@ impl<'a> Skim<'a> {
         self.envs.len() - 1
     }
 
-    fn finish_subscript(&mut self, object: Shape, start: usize) -> SkimResult<Shape> {
+    fn finish_subscript(
+        &mut self,
+        object: Shape,
+        start: usize,
+        object_end: usize,
+        allow_calls: bool,
+    ) -> SkimResult<Shape> {
         self.expect_punct(b'[')?;
         let first = *self.peek_code().ok_or(())?;
         self.bracketed(Self::parse_sequence)?;
         let index_end = self.last_end;
         self.expect_punct(b']')?;
-        if self.is_process_env(&object)
-            && matches!(first.kind, Tok::Str | Tok::Rune)
-            && first.end as usize == index_end
-        {
+        let literal = matches!(first.kind, Tok::Str | Tok::Rune) && first.end as usize == index_end;
+        let called = allow_calls
+            && (self.at_punct(b'(')
+                || self
+                    .peek_code()
+                    .is_some_and(|next| next.kind == Tok::RawStr));
+        if literal && self.is_process_env(&object) {
+            // Both a variable and a method name for the grammar.
+            if called {
+                return Err(());
+            }
             let name = engine::unquote(self.text(&first));
             return Ok(Shape::EnvSubscript {
                 env: self.push_env(name, start),
+            });
+        }
+        if literal
+            && called
+            && let Some(name) = quoted_member(self.text(&first))
+        {
+            return Ok(Shape::Member {
+                start,
+                name: name.to_owned(),
+                name_byte: first.start as usize + 1,
+                qualifier: (start, object_end),
+                object_ident: None,
+                require_arg: None,
+                env: None,
             });
         }
         Ok(Shape::Target)
@@ -5329,8 +5583,12 @@ impl<'a> Skim<'a> {
             Tok::Punct => match self.src.as_bytes()[start] {
                 b'(' => {
                     self.next_code()?;
+                    let guards = self.guards.len();
+                    let start = self.peek_code().ok_or(())?.start as usize;
                     let inner = self.bracketed(Self::parse_sequence)?;
+                    self.close_guards_unless_binary(guards, start);
                     self.expect_punct(b')')?;
+                    self.grouped_end = self.last_end;
                     Ok(Shape::Parenthesized(Box::new(inner)))
                 }
                 b'[' => self.parse_array_literal(),
@@ -5395,6 +5653,14 @@ impl<'a> Skim<'a> {
             self.text(&name).to_owned()
         };
         Ok((byte, Some(name)))
+    }
+
+    /// Position and name of a method whose name `parse_member_name` found to be a string.
+    fn quoted_method(&self, literal: usize) -> Option<(usize, String)> {
+        let token = &self.tokens[self.token_index_at(literal)?];
+        let name = matches!(token.kind, Tok::Str | Tok::Rune)
+            .then(|| quoted_member(self.text(token)))??;
+        Some((literal + 1, name.to_owned()))
     }
 
     /// The word at the cursor modifies a following member name instead of being one.
@@ -5480,8 +5746,9 @@ impl<'a> Skim<'a> {
         let (byte, name) = self.parse_member_name()?;
         if self.at_punct(b'(') || self.at_punct(b'<') {
             let tail = self.parse_method_tail(start, true)?;
-            self.record_return(start, tail.return_type);
-            if let Some(name) = name {
+            let quoted = self.quoted_method(byte);
+            if let Some((byte, name)) = name.map(|name| (byte, name)).or(quoted) {
+                self.record_return(start, tail.return_type);
                 let def = RawDef {
                     body_start: tail.body_start,
                     ..self.raw_def(
@@ -5751,7 +6018,12 @@ impl<'a> Skim<'a> {
                 None if is_abstract => "abstract_method_signature",
                 None => "method_signature",
             };
-            if let Some(name) = name.filter(|_| tail.body_start.is_some() || !private) {
+            let quoted = self.quoted_method(name_byte);
+            if let Some((name_byte, name)) = name
+                .filter(|_| tail.body_start.is_some() || !private)
+                .map(|name| (name_byte, name))
+                .or(quoted)
+            {
                 self.record_return(start, tail.return_type);
                 let def = RawDef {
                     body_start: tail.body_start,
@@ -5996,11 +6268,12 @@ impl<'a> Skim<'a> {
             if tail.body_start.is_some() {
                 return Err(());
             }
-            if let Some(word) = &word {
+            let quoted = self.quoted_method(name_byte);
+            if let Some((name_byte, word)) = word.map(|word| (name_byte, word)).or(quoted) {
                 self.record_return(start, tail.return_type);
                 let def = self.raw_def(
                     SymKind::Method,
-                    word,
+                    &word,
                     (start, tail.end),
                     name_byte,
                     "method_signature",
@@ -8101,6 +8374,16 @@ impl<'a> Skim<'a> {
                 scope_of,
             );
         }
+        for open in &self.guards {
+            let mut guard = open.guard.clone();
+            if let Some(frame) = open.frame {
+                guard.end = self.frames[frame].end;
+            } else if open.negated {
+                continue;
+            }
+            let scope = scope_of(guard.position);
+            facts_bindings.extend(guard.binding(self.src.as_bytes(), scope));
+        }
         for (position, type_name) in &self.returns {
             if let Some(scope) = scope_of(*position) {
                 facts_bindings.push(Binding {
@@ -8516,6 +8799,13 @@ struct AssembledRef {
     reference: Ref,
     identity: Option<String>,
     position: usize,
+}
+
+/// The name in `"~request"(...)` and `this["~request"](...)`, for names that read like one.
+fn quoted_member(literal: &str) -> Option<&str> {
+    let name = literal.get(1..literal.len().checked_sub(1)?)?;
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_$~@-".contains(&byte);
+    (!name.is_empty() && name.bytes().all(plain)).then_some(name)
 }
 
 fn ref_priority(kind: RefKind) -> u8 {

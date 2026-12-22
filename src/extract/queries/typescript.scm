@@ -33,6 +33,14 @@
 ; ECMAScript private methods `#clone()` and their calls `this.#clone()`.
 (method_definition name: (private_property_identifier) @name) @definition.method
 (method_definition name: [(property_identifier) (private_property_identifier)] return_type: (type_annotation (_) @return.type)) @return
+; `"~request"(...)` and its calls `this["~request"](...)`.
+((method_definition name: (string . (string_fragment) @name .)) @definition.method (#match? @name "^[0-9A-Za-z_$~@-]+$"))
+((method_signature name: (string . (string_fragment) @name .)) @definition.method (#match? @name "^[0-9A-Za-z_$~@-]+$"))
+((abstract_method_signature name: (string . (string_fragment) @name .)) @definition.method (#match? @name "^[0-9A-Za-z_$~@-]+$"))
+((method_definition name: (string . (string_fragment) @name .) return_type: (type_annotation (_) @return.type)) @return (#match? @name "^[0-9A-Za-z_$~@-]+$"))
+((method_signature name: (string . (string_fragment) @name .) return_type: (type_annotation (_) @return.type)) @return (#match? @name "^[0-9A-Za-z_$~@-]+$"))
+((abstract_method_signature name: (string . (string_fragment) @name .) return_type: (type_annotation (_) @return.type)) @return (#match? @name "^[0-9A-Za-z_$~@-]+$"))
+((call_expression function: (subscript_expression object: (_) @qualifier index: (string . (string_fragment) @name .))) @reference.call (#match? @name "^[0-9A-Za-z_$~@-]+$"))
 (method_signature name: (property_identifier) @name) @definition.method
 (abstract_method_signature name: (property_identifier) @name) @definition.method
 (interface_declaration name: (type_identifier) @name) @definition.interface

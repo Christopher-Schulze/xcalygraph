@@ -32,6 +32,8 @@ pub mod lang;
 pub mod manifest;
 pub mod markdown;
 mod markup;
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+mod narrowing;
 mod prose;
 #[cfg(test)]
 mod query_cost;
@@ -53,7 +55,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 257;
+const EXTRACTION_VERSION: u32 = 258;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.

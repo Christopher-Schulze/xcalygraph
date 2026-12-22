@@ -50,6 +50,9 @@
   right: [(function_expression) (arrow_function)]) @definition.method) @_top
   (#eq? @_prototype "prototype") (#parent? @_top "program"))
 (method_definition name: (property_identifier) @name) @definition.method
+; `"~request"(...)` and its calls `this["~request"](...)`.
+((method_definition name: (string . (string_fragment) @name .)) @definition.method (#match? @name "^[0-9A-Za-z_$~@-]+$"))
+((call_expression function: (subscript_expression object: (_) @qualifier index: (string . (string_fragment) @name .))) @reference.call (#match? @name "^[0-9A-Za-z_$~@-]+$"))
 ; ECMAScript private methods `#clone()` and their calls `this.#clone()`.
 (method_definition name: (private_property_identifier) @name) @definition.method
 

@@ -710,3 +710,146 @@ fn an_ambient_block_leaves_the_types_of_its_file_alone() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// `x instanceof T` types `x` exactly where the test holds.
+#[test]
+fn a_type_test_types_the_name_it_guards() -> TestResult {
+    let root = support::exclusive_dir("receiver-instanceof")?;
+    let shapes =
+        "export class Disk { halt() {} spin() {} }\nexport class Lamp { halt() {} glow() {} }\n";
+    write(&root, &[("shapes.ts", shapes)])?;
+    let (disk, lamp) = ("halt shapes.ts:1", "halt shapes.ts:2");
+    for (name, body, wanted, unwanted) in [
+        (
+            "branch",
+            "if (x instanceof Lamp) { x.halt() }",
+            Some(lamp),
+            disk,
+        ),
+        (
+            "chain",
+            "return y && x instanceof Lamp && y && x.halt()",
+            Some(lamp),
+            disk,
+        ),
+        (
+            "ternary",
+            "return x instanceof Lamp ? x.halt() : y",
+            Some(lamp),
+            disk,
+        ),
+        (
+            "early",
+            "if (!(x instanceof Lamp) || y) { return }\n  x.halt()",
+            Some(lamp),
+            disk,
+        ),
+        (
+            "closure",
+            "if (x instanceof Lamp) { run(() => x.halt()) }",
+            Some(lamp),
+            disk,
+        ),
+        (
+            "behind",
+            "if (x instanceof Lamp) { run(y) }\n  x.halt()",
+            None,
+            lamp,
+        ),
+        (
+            "other",
+            "if (x instanceof Lamp) { run(y) } else { x.halt() }",
+            None,
+            lamp,
+        ),
+        (
+            "either",
+            "if (x instanceof Lamp || y) { x.halt() }",
+            None,
+            lamp,
+        ),
+        (
+            "stays",
+            "if (!(x instanceof Lamp)) { run(y) }\n  x.halt()",
+            None,
+            lamp,
+        ),
+        (
+            "written",
+            "if (x instanceof Lamp) { x = y; x.halt() }",
+            None,
+            lamp,
+        ),
+        (
+            "unpacked",
+            "if (x instanceof Lamp) { const { a, x } = y; x.halt() }",
+            None,
+            lamp,
+        ),
+        (
+            "listed",
+            "if (x instanceof Lamp) { [x] = y; x.halt() }",
+            None,
+            lamp,
+        ),
+        (
+            "caught",
+            "if (x instanceof Lamp) { try { run(y) } catch (x) { x.halt() } }",
+            None,
+            lamp,
+        ),
+        (
+            "looped",
+            "if (x instanceof Lamp) { for (x of y) { x.halt() } }",
+            None,
+            lamp,
+        ),
+        (
+            "passed",
+            "if (x instanceof Lamp) { run([y, x], { x }); x.halt() }",
+            Some(lamp),
+            disk,
+        ),
+        (
+            "inner",
+            "if (run(x instanceof Lamp)) { x.halt() }",
+            None,
+            lamp,
+        ),
+    ] {
+        for extension in ["ts", "jsx"] {
+            let parameters = if extension == "ts" {
+                "x: any, y: any"
+            } else {
+                "x, y"
+            };
+            let file = format!("{name}.{extension}");
+            let source = format!(
+                "import {{ Disk, Lamp }} from './shapes'\nexport function {name}({parameters}) {{\n  {body}\n}}\n"
+            );
+            write(&root, &[(&file, &source)])?;
+            let wanted: Vec<&str> = wanted.into_iter().collect();
+            assert_members(&root, name, &wanted, &[unwanted, disk])?;
+            fs::remove_file(root.join(&file))?;
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A method named by a string is a method, and `this["name"]()` calls it.
+#[test]
+fn a_method_named_by_a_string_has_callers() -> TestResult {
+    let root = support::exclusive_dir("receiver-quoted")?;
+    write(
+        &root,
+        &[(
+            "app.ts",
+            "export class App {\n  \"~find\"(path: string): string { return path }\n  main() { return this[\"~find\"](\"a\") }\n  other(key: string) { return this[key](\"a\") }\n}\nexport class Decoy { \"~find\"() {} }\n",
+        )],
+    )?;
+    assert_members(&root, "main", &["~find app.ts:2"], &["app.ts:6"])?;
+    assert_members(&root, "other", &[], &["~find"])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

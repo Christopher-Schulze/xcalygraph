@@ -747,6 +747,42 @@ mod tests {
         ),
         (
             "x.ts",
+            "function a(x) {\n  if (x instanceof T) { x.a() } else x.b();\n  if (y && x instanceof T && z == 1 && x.c()) x.d();\n  if (y || x instanceof T) x.e();\n  if ((x instanceof T || y) && z) x.f();\n  if ((x instanceof T && y) || z) x.g();\n  while (x instanceof T) { x.h(); x = x.next() }\n  return x instanceof T ? x.i() : x.j()\n}\n",
+        ),
+        (
+            "x.js",
+            "function a(x) {\n  if (x instanceof T) { x.a() } else x.b();\n  if (y && x instanceof T && z == 1 && x.c()) x.d();\n  if (y || x instanceof T) x.e();\n  if ((x instanceof T || y) && z) x.f();\n  if ((x instanceof T && y) || z) x.g();\n  while (x instanceof T) { x.h(); x = x.next() }\n  return x instanceof T ? x.i() : x.j()\n}\n",
+        ),
+        (
+            "x.ts",
+            "function a(x, y) {\n  if (!(x instanceof T)) return;\n  x.a();\n  if (!(y instanceof T) || z) { throw e; }\n  y.b();\n  if (!(z instanceof T) && y) return\n  z.c();\n  if (!(q instanceof T)) { q.d(); return } else q.e();\n  for (;;) { if (!(x instanceof U)) { log(x); continue /* c */ } x.f() }\n  if (!(x instanceof V)) { return;; }\n  x.g()\n}\nif (!(w instanceof T)) throw w // c\nw.h();\n",
+        ),
+        (
+            "x.js",
+            "function a(x, y) {\n  if (!(x instanceof T)) return;\n  x.a();\n  if (!(y instanceof T) || z) { throw e; }\n  y.b();\n  if (!(z instanceof T) && y) return\n  z.c();\n  if (!(q instanceof T)) { q.d(); return } else q.e();\n  for (;;) { if (!(x instanceof U)) { log(x); continue /* c */ } x.f() }\n  if (!(x instanceof V)) { return;; }\n  x.g()\n}\nif (!(w instanceof T)) throw w // c\nw.h();\n",
+        ),
+        (
+            "x.ts",
+            "const f = (x) => g(x instanceof T && x.a()) && x.b();\nif ((a, x instanceof T)) x.c();\nif (x instanceof T == y) x.d();\nif (-x instanceof T) x.e();\nif (a + x instanceof T) x.f();\nif (x.y instanceof T) x.g();\nif (x instanceof n.T) x.h();\nif (((x instanceof T))) x.i();\nif (!!(x instanceof T)) x.j();\nif (v = x instanceof T) x.k();\nif (xs.some((x) => x instanceof T)) x.l();\nif (x instanceof T ? a : b) x.m();\nif (!(x instanceof T && y)) { } else { x.n() }\nif ((x instanceof T).y) x.o();\nif (x instanceof T ?? y) x.p();\nif (a && (b || (x instanceof T && c))) x.q();\nif (a && (b && (x instanceof T)) && x.r()) x.s();\nlabel: if (!(x instanceof T)) break label;\nx.t();\nswitch (a) { case 1: if (!(x instanceof T)) break; x.u() }\n",
+        ),
+        (
+            "x.js",
+            "const f = (x) => g(x instanceof T && x.a()) && x.b();\nif ((a, x instanceof T)) x.c();\nif (x instanceof T == y) x.d();\nif (-x instanceof T) x.e();\nif (a + x instanceof T) x.f();\nif (x.y instanceof T) x.g();\nif (x instanceof n.T) x.h();\nif (((x instanceof T))) x.i();\nif (!!(x instanceof T)) x.j();\nif (v = x instanceof T) x.k();\nif (xs.some((x) => x instanceof T)) x.l();\nif (x instanceof T ? a : b) x.m();\nif (!(x instanceof T && y)) { } else { x.n() }\nif ((x instanceof T).y) x.o();\nif (x instanceof T ?? y) x.p();\nif (a && (b || (x instanceof T && c))) x.q();\nif (a && (b && (x instanceof T)) && x.r()) x.s();\nlabel: if (!(x instanceof T)) break label;\nx.t();\nswitch (a) { case 1: if (!(x instanceof T)) break; x.u() }\n",
+        ),
+        (
+            "x.ts",
+            "class A {\n  \"~find\"(e: E): R { return this[\"~find\"](e) }\n  'x-y'(): void {}\n  static async \"go\"() {}\n  \"a b\"(): R {}\n  \"a\\\"b\"() {}\n  \"\"() {}\n  \"field\": T = 1;\n  7() {}\n}\ninterface I { \"~find\"(e: E): R; 'n'?(): S; \"p q\"(): S; \"v\": T }\nabstract class B { abstract \"~x\"(): T }\n",
+        ),
+        (
+            "x.ts",
+            "const o = { \"m-n\"(): T { }, \"k\": () => 1 };\nsuper_[\"~x\"]();\na.b[\"c\"](1, 2);\na?.[\"c\"]();\na[\"c d\"]();\na[\"c\" + d]();\na[`c`]();\na[\"c\"].d();\nit[\"each\"]([1])(\"t\", () => {});\napp[\"get\"](\"/\", (c) => c.x());\nf()[\"g\"]();\n(a[\"c\"])();\na[\"c\"]`t`;\n",
+        ),
+        (
+            "x.js",
+            "class A {\n  \"~find\"(e) { return this[\"~find\"](e) }\n  'x-y'() {}\n  \"a b\"() {}\n}\nconst o = { \"m-n\"() { }, \"k\": () => 1 };\na.b[\"c\"](1, 2);\na[\"c\"].d();\nnew a[\"C\"]();\nit[\"each\"]([1])(\"t\", () => {});\napp[\"get\"](\"/\", (c) => c.x());\nrequire(\"x\")[\"y\"]();\n",
+        ),
+        (
+            "x.ts",
             "const x = a > b ? a : b;\nx ??= fallback;\nx ||= other;\ncount++;\n--count;\ndelete obj.prop;\nvoid call();\nconst t = typeof x;\nconst inst = y instanceof Thing;\nconst inn = \"k\" in obj;\n",
         ),
         (
@@ -925,6 +961,9 @@ mod tests {
         ("x.ts", "interface Box<in out T> { x: T }\n"),
         ("x.ts", "const q = sql.raw<Row>`select`;\n"),
         ("x.ts", "x as a.b.C;\n"),
+        ("x.ts", "new a[\"C\"]();\n"),
+        ("x.ts", "a[\"c\"]<T>();\n"),
+        ("x.js", "process.env[\"X\"]();\n"),
         ("x.ts", "const v = new\nThing();\n"),
         ("x.ts", "export\n{ a };\n"),
         ("x.ts", "export { a }\nfrom \"b\";\n"),
