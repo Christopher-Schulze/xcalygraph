@@ -98,15 +98,15 @@ impl<'s> Reader<'s> {
         };
         let mut open: Vec<usize> = Vec::new();
         for at in 0..reader.tokens.len() {
-            let text = reader.text(at);
-            if matches!(text, ")" | "]" | "}") {
+            let bracket = reader.bracket(at);
+            if matches!(bracket, b')' | b']' | b'}') {
                 let opener = open.pop()?;
                 reader.pair[opener] = at;
                 reader.pair[at] = opener;
             }
             reader.depth[at] = u32::try_from(open.len()).ok()?;
-            let template = reader.tokens[at].kind == Tok::RawStr && text.ends_with("${");
-            if matches!(text, "(" | "[" | "{") || template {
+            let template = reader.tokens[at].kind == Tok::RawStr && reader.text(at).ends_with("${");
+            if matches!(bracket, b'(' | b'[' | b'{') || template {
                 open.push(at);
             }
         }
@@ -116,7 +116,10 @@ impl<'s> Reader<'s> {
         let mut end = 0;
         let mut assigned = false;
         for at in 0..reader.tokens.len() {
-            if at >= end && reader.opens_binding(at) {
+            if at >= end
+                && matches!(reader.bracket(at), b'(' | b'[' | b'{')
+                && reader.opens_binding(at)
+            {
                 end = reader.pair[at];
                 assigned = reader.text(at) != "("
                     && !matches!(reader.before(at), "let" | "const" | "var" | ",");
@@ -125,6 +128,16 @@ impl<'s> Reader<'s> {
             reader.assigned[at] = at < end && assigned;
         }
         Some(reader)
+    }
+
+    /// The byte of a punctuation token, zero for any other.
+    fn bracket(&self, at: usize) -> u8 {
+        let token = &self.tokens[at];
+        let first = self.source.as_bytes().get(token.start as usize);
+        first
+            .copied()
+            .filter(|_| token.kind == Tok::Punct)
+            .unwrap_or_default()
     }
 
     fn text(&self, at: usize) -> &'s str {
@@ -228,8 +241,10 @@ impl<'s> Reader<'s> {
 
     /// `require("spec")` at `at` and the position behind it.
     fn required(&self, at: usize) -> Option<(&'s str, usize)> {
-        let call = self.text(at) == "require" && self.text(at + 1) == "(";
-        let spec = self.literal(at + 2).filter(|_| call)?;
+        if self.text(at) != "require" || self.text(at + 1) != "(" {
+            return None;
+        }
+        let spec = self.literal(at + 2)?;
         (self.text(at + 3) == ")").then_some((spec, at + 4))
     }
 
@@ -270,12 +285,15 @@ impl<'s> Reader<'s> {
         let mut found = Modules::default();
         let mut aliases: Vec<(&'s str, &'s str)> = Vec::new();
         for at in 0..self.tokens.len() {
-            if self.tokens[at].kind == Tok::Word {
+            let word = self.text(at);
+            if self.tokens[at].kind == Tok::Word
+                && matches!(word, "eval" | "with" | "import" | "export" | "require")
+            {
                 if !self.is_variable(at) {
                     continue;
                 }
                 let next = self.text(at + 1);
-                match self.text(at) {
+                match word {
                     "eval" => return None,
                     "with" if next == "(" => return None,
                     "import" if self.starts_statement(at) && !matches!(next, "(" | ".") => {
@@ -377,7 +395,8 @@ impl<'s> Reader<'s> {
             return aliases;
         }
         for at in 0..self.tokens.len() {
-            if let Some(count) = meanings.get_mut(self.text(at))
+            if self.tokens[at].kind == Tok::Word
+                && let Some(count) = meanings.get_mut(self.text(at))
                 && self.is_variable(at)
                 && self.is_bound(at)
             {
@@ -398,7 +417,7 @@ impl<'s> Reader<'s> {
         let mut value = None;
         let mut statement_end = 0;
         for at in 0..self.tokens.len() {
-            if !self.is_variable(at) || !matches!(self.text(at), "module" | "exports") {
+            if !matches!(self.text(at), "module" | "exports") || !self.is_variable(at) {
                 continue;
             }
             let whole = self.whole_target(at);

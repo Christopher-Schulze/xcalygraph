@@ -2687,51 +2687,61 @@ pub(super) fn js_hiding_locals<'a>(
             None => imported.extend(import.names.iter().map(|&name| (name, false))),
         }
     }
-    let mut outer: FastMap<Name, Vec<Option<std::ops::Range<u32>>>> = FastMap::default();
+    // Where an outer variable of the name is visible: disjoint ranges in order.
+    let mut outer: FastMap<Name, Vec<std::ops::Range<u32>>> = FastMap::default();
     for binding in bindings.iter().filter(|binding| {
         !binding.name.is_empty() && (binding.scope.is_none() || binding.visibility.is_some())
     }) {
         let visible = outer.entry(binding.name).or_default();
-        visible.push(binding.visibility.clone());
+        visible.push(binding.visibility.clone().unwrap_or(0..u32::MAX));
+    }
+    for visible in outer.values_mut() {
+        visible.sort_unstable_by_key(|range| range.start);
+        visible.dedup_by(|next, range| {
+            let joined = next.start <= range.end;
+            if joined {
+                range.end = range.end.max(next.end);
+            }
+            joined
+        });
     }
     if imported.is_empty() && outer.is_empty() {
         return;
     }
-    let receivers: HashSet<&str> = refs
-        .iter()
-        .filter_map(|reference| {
-            reference
-                .qualifier
-                .as_deref()?
-                .split(['.', '?', '!'])
-                .next()
-        })
-        .collect();
-    let taken: HashSet<(Name, u32)> = bindings
-        .iter()
-        .map(|binding| (binding.name, binding.value_byte))
-        .collect();
+    // Most files hide nothing, so both sets wait for the first candidate.
+    let receivers = std::cell::LazyCell::new(|| -> HashSet<&str> {
+        let heads = refs.iter().filter_map(|reference| {
+            let qualifier = reference.qualifier.as_deref()?;
+            qualifier.split(['.', '?', '!']).next()
+        });
+        heads.collect()
+    });
+    let mut taken: Option<HashSet<(Name, u32)>> = None;
     for (name, byte, line, bounds) in locals {
-        if !receivers.contains(name) {
+        let value_byte = byte as u32;
+        let renamed = imported.get(name).copied();
+        let hides = renamed.is_some()
+            || outer.get(name).is_some_and(|visible| {
+                let next = visible.partition_point(|range| range.end <= value_byte);
+                visible
+                    .get(next)
+                    .is_some_and(|range| range.start <= value_byte)
+            });
+        if !hides || !receivers.contains(name) {
             continue;
         }
-        let local = Name::from(name);
         let scope = scope_of(byte);
         if scope.is_none() && bounds.is_none() {
             continue;
         }
-        let value_byte = byte as u32;
-        let renamed = imported.get(&local).copied();
-        let covers = |visible: &Option<std::ops::Range<u32>>| {
-            visible
-                .as_ref()
-                .is_none_or(|range| range.contains(&value_byte))
-        };
-        let hides = renamed.is_some()
-            || outer
-                .get(&local)
-                .is_some_and(|visible| visible.iter().any(covers));
-        if !hides || taken.contains(&(local, value_byte)) {
+        let local = Name::from(name);
+        let taken = taken.get_or_insert_with(|| {
+            let known = bindings.iter();
+            known
+                .map(|binding| (binding.name, binding.value_byte))
+                .collect()
+        });
+        if taken.contains(&(local, value_byte)) {
             continue;
         }
         bindings.push(Binding {

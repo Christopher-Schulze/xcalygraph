@@ -59,8 +59,7 @@ struct Local {
 struct Alias<'s> {
     name: usize,
     value: &'s str,
-    /// The bracket it stands in and the byte behind that bracket's end.
-    open: Option<usize>,
+    /// The byte behind the bracket it stands in; zero outside of every bracket.
     end: u32,
 }
 
@@ -346,6 +345,8 @@ impl<'s> Reader<'s, '_> {
         let mut functions: Vec<Function<'s>> = Vec::new();
         let mut constants = Vec::new();
         let mut aliases: Vec<Alias<'s>> = Vec::new();
+        // The open bracket each of them stands in, innermost last.
+        let mut inside: Vec<(usize, usize)> = Vec::new();
         // Open brackets and the function whose body a brace opens.
         let mut open: Vec<(usize, Option<usize>)> = Vec::new();
         let mut names = Names::default();
@@ -357,19 +358,28 @@ impl<'s> Reader<'s, '_> {
             if self.tokens[at].bad {
                 return Default::default();
             }
-            let text = match self.tokens[at].kind {
+            let token = &self.tokens[at];
+            let first = self.source.as_bytes().get(token.start as usize);
+            let counts = match token.kind {
                 Tok::LineComment | Tok::BlockComment => continue,
-                Tok::Word
-                    if !matches!(
-                        self.source.as_bytes()[self.tokens[at].start as usize],
-                        b'r' | b'c' | b't' | b'l' | b'v' | b'f'
-                    ) =>
-                {
-                    parameters = parameters.filter(|_| annotated.is_some());
-                    continue;
+                Tok::Word => {
+                    token.end - token.start > 2
+                        && matches!(first, Some(b'r' | b'c' | b't' | b'l' | b'v' | b'f'))
                 }
-                _ => self.text(at),
+                Tok::Punct => matches!(
+                    first,
+                    Some(b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'=' | b'>')
+                ),
+                Tok::RawStr => true,
+                _ => false,
             };
+            if !counts {
+                if annotated.is_none() {
+                    parameters = None;
+                }
+                continue;
+            }
+            let text = self.text(at);
             let template = self.tokens[at].kind == Tok::RawStr && text.ends_with("${");
             match text {
                 _ if template => open.push((at, None)),
@@ -390,11 +400,9 @@ impl<'s> Reader<'s, '_> {
                     let Some((opener, body)) = open.pop() else {
                         return Default::default();
                     };
-                    let inner = aliases.iter_mut().rev();
-                    for alias in inner.take_while(|alias| alias.open >= Some(opener)) {
-                        if alias.open == Some(opener) {
-                            alias.end = self.tokens[at].end;
-                        }
+                    while let Some(&(_, alias)) = inside.last().filter(|last| last.0 == opener) {
+                        aliases[alias].end = self.tokens[at].end;
+                        inside.pop();
                     }
                     if let Some(body) = body {
                         functions[body].end = self.tokens[at].end as usize;
@@ -466,10 +474,10 @@ impl<'s> Reader<'s, '_> {
                     if text == "const"
                         && let Some((name, value)) = self.alias(at)
                     {
+                        inside.extend(open.last().map(|open| (open.0, aliases.len())));
                         aliases.push(Alias {
                             name,
                             value,
-                            open: open.last().map(|open| open.0),
                             end: 0,
                         });
                     }
@@ -1108,7 +1116,7 @@ impl<'s> Reader<'s, '_> {
     /// `Object.setPrototypeOf(Truck.prototype, Car.prototype)` and `util.inherits(Truck, Car)`.
     fn inherits(&self, symbols: &[Symbol], found: &mut Vec<Ref>) {
         for (at, token) in self.tokens.iter().enumerate() {
-            if token.kind != Tok::Word {
+            if token.kind != Tok::Word || !matches!(token.end - token.start, 8 | 9) {
                 continue;
             }
             let (class, base) = match self.text(at) {
