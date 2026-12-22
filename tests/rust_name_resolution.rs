@@ -972,3 +972,269 @@ mod opened {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn rust_macros_declare_the_methods_their_arguments_name() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-generated-methods",
+        &[
+            ("src/lib.rs", "pub mod object;\npub mod run;\n"),
+            (
+                "src/object.rs",
+                r#"pub enum Object { Map(Map), Name(Name) }
+pub struct Map;
+pub struct Name;
+impl Map { pub fn lookup(&self) {} }
+impl Name { pub fn lookup(&self) {} }
+macro_rules! getters {
+    ($( $get:ident / $get_mut:ident : $variant:ident => $ret:ty; )+) => {
+        $(
+            pub fn $get(&self) -> Result<&$ret, ()> { Err(()) }
+            pub fn $get_mut(&mut self) -> Result<&mut $ret, ()> { Err(()) }
+        )+
+    };
+}
+macro_rules! names {
+    ($($name:ident),*) => { [$(stringify!($name)),*] };
+}
+impl Object {
+    getters! {
+        as_map / as_map_mut: Map => Map;
+        as_name / as_name_mut: Name => Name;
+    }
+}
+pub const NAMES: [&str; 1] = names!(as_list);
+"#,
+            ),
+            (
+                "src/run.rs",
+                r#"use crate::object::Object;
+pub fn map(object: &Object) { object.as_map().unwrap().lookup(); }
+pub fn name(object: &mut Object) -> Result<(), ()> { object.as_name_mut()?.lookup(); Ok(()) }
+pub fn list(object: &Object) { object.as_list(); }
+"#,
+            ),
+        ],
+    )?;
+    assert_outgoing(
+        &root,
+        &[
+            ("map", &["Object::as_map", "Map::lookup"], &["Name::lookup"]),
+            (
+                "name",
+                &["Object::as_name_mut", "Name::lookup"],
+                &["Map::lookup", "Object::as_name"],
+            ),
+            ("list", &[], &["Object::as_list", "as_list"]),
+        ],
+    )?;
+    let card = shown(&root, "Object::as_map_mut")?;
+    assert!(
+        card.contains("src/object.rs:19-19")
+            && card.contains("pub fn as_map_mut(&mut self) -> Result<&mut Map, ()>"),
+        "{card}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_impls_of_one_type_are_told_apart_by_their_argument() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-impl-arguments",
+        &[(
+            "src/lib.rs",
+            r#"pub struct Empty;
+pub struct Full;
+pub struct Builder<T>(T);
+pub struct Left;
+pub struct Right;
+impl Builder<Empty> {
+    pub fn make(left: Left) -> Left { left }
+}
+impl Builder<Full> {
+    pub fn make(right: Right) -> Right { right }
+}
+pub fn empty() { Builder::<Empty>::make(Left); }
+pub fn full() { Builder::<Full>::make(Right); }
+pub fn other() { Builder::<Left>::make(Left); }
+pub struct Single<T>(T);
+impl<T> Single<T> { pub fn only() {} }
+pub fn single() { crate::Single::<Vec<Left>>::only(); }
+"#,
+        )],
+    )?;
+    let line = |name: &str| -> Result<String, Box<dyn Error>> { shown(&root, name) };
+    let (empty, full, other) = (line("empty")?, line("full")?, line("other")?);
+    let exact = |text: &str, at: &str| {
+        text.lines()
+            .any(|l| l.starts_with("> Builder::make") && l.contains(at) && !l.contains('?'))
+    };
+    assert!(exact(&empty, ":7") && !exact(&empty, ":10"), "{empty}");
+    assert!(exact(&full, ":10") && !exact(&full, ":7"), "{full}");
+    let single = line("single")?;
+    assert!(single.contains("> Single::only"), "{single}");
+    assert!(!exact(&other, ":7") && !exact(&other, ":10"), "{other}");
+    Ok(())
+}
+
+#[test]
+fn rust_impl_arguments_reach_callers_of_other_files_after_an_edit() -> Result<(), Box<dyn Error>> {
+    let header = |first: &str, second: &str| {
+        format!(
+            "pub struct Empty;\npub struct Full;\npub struct Builder<T>(T);
+impl Builder<{first}> {{\n    pub fn make() {{}}\n}}
+impl Builder<{second}> {{\n    pub fn make() {{}}\n}}\n"
+        )
+    };
+    let root = rust_root(
+        "rust-impl-arguments-edit",
+        &[
+            ("src/lib.rs", "pub mod build;\npub mod user;\n"),
+            ("src/build.rs", &header("Empty", "Full")),
+            (
+                "src/user.rs",
+                "use crate::build::{Builder, Empty};\npub fn empty() { Builder::<Empty>::make(); }\n",
+            ),
+        ],
+    )?;
+    let called = |shown: &str, line: &str| {
+        shown
+            .lines()
+            .any(|l| l == format!("> Builder::make src/build.rs:{line}"))
+    };
+    let before = shown(&root, "empty")?;
+    assert!(called(&before, "5"), "{before}");
+    std::fs::write(root.join("src/build.rs"), header("Full", "Empty"))?;
+    let after = shown(&root, "empty")?;
+    assert!(called(&after, "8"), "{after}");
+    Ok(())
+}
+
+#[test]
+fn rust_locks_and_weak_pointers_lead_to_the_value_inside() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-locks",
+        &[(
+            "src/lib.rs",
+            r#"use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+pub struct Pool;
+pub struct Entry;
+impl Pool { pub fn add(&self) {} pub fn read(&self) {} }
+impl Entry { pub fn add(&self) {} }
+pub struct Owner {
+    pool: Arc<Mutex<Pool>>,
+    weak: Weak<Mutex<Pool>>,
+    entries: RwLock<HashMap<String, Entry>>,
+}
+impl Owner {
+    pub fn standard(&self) { self.pool.lock().unwrap().add(); }
+    pub fn direct(&self) { self.pool.lock().add(); }
+    pub fn upgraded(&self) { let Some(arc) = self.weak.upgrade() else { return }; let pool = arc.lock().unwrap(); pool.add(); }
+    pub fn nested(&self) { self.entries.read().unwrap().get("a").unwrap().add(); }
+}
+"#,
+        )],
+    )?;
+    let pool: &[&str] = &["Pool::add"];
+    let entry: &[&str] = &["Entry::add"];
+    assert_outgoing(
+        &root,
+        &[
+            ("standard", pool, entry),
+            ("direct", pool, entry),
+            ("upgraded", pool, entry),
+            ("nested", entry, &["Pool::add", "Pool::read"]),
+        ],
+    )
+}
+
+#[test]
+fn rust_types_of_inline_modules_keep_their_members_behind_a_reexport() -> Result<(), Box<dyn Error>>
+{
+    let root = rust_root(
+        "rust-inline-reexport",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod write;\npub mod user;\npub use crate::write::Writer;\n",
+            ),
+            (
+                "src/write.rs",
+                "pub(crate) mod inner { pub struct Writer(u8); }
+pub use inner::Writer;
+impl Writer {
+    pub fn new() -> Writer { todo!() }
+    pub fn finish(self) {}
+}
+pub struct Reader;
+impl Reader { pub fn finish(self) {} }
+",
+            ),
+            (
+                "src/user.rs",
+                "pub fn root() { use crate::Writer; let writer = Writer::new(); writer.finish(); }
+pub fn direct() { let writer = crate::write::Writer::new(); writer.finish(); }
+",
+            ),
+        ],
+    )?;
+    let expected: &[&str] = &["Writer::new", "Writer::finish"];
+    let wrong: &[&str] = &["Reader::finish"];
+    assert_outgoing(
+        &root,
+        &[("root", expected, wrong), ("direct", expected, wrong)],
+    )
+}
+
+#[test]
+fn rust_receivers_follow_result_aliases_variants_and_unsafe_blocks() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-receivers",
+        &[(
+            "src/lib.rs",
+            "pub type Outcome<T> = Result<T, ()>;
+pub type Pair<T> = (T, Archive);
+pub enum Flag { Left }
+impl Flag { pub const FIRST: Self = Flag::Left; pub fn bits(&self) {} pub fn own() { Self::FIRST.bits(); } }
+pub enum Mode { Left }
+impl Mode { pub fn bits(&self) {} }
+pub struct Archive;
+impl Archive {
+    pub fn open() -> Outcome<Archive> { todo!() }
+    pub fn pair() -> Pair<Archive> { todo!() }
+    pub fn len(&self) {}
+}
+pub struct Other;
+impl Other { pub fn len(&self) {} }
+pub struct Settings { level: u8, name: u8 }
+impl Default for Settings { fn default() -> Self { todo!() } }
+impl Default for Other { fn default() -> Self { todo!() } }
+pub fn aliased() { let archive = Archive::open().unwrap(); archive.len(); }
+pub fn paired() { let archive = Archive::pair().unwrap(); archive.len(); }
+pub fn variant() { Flag::Left.bits(); }
+pub fn constant() { crate::Flag::FIRST.bits(); }
+pub fn guarded() { let archive = unsafe { Archive::open().unwrap() }; archive.len(); }
+pub fn updated() -> Settings { Settings { level: 3, ..Default::default() } }
+",
+        )],
+    )?;
+    let archive: &[&str] = &["Archive::len"];
+    let other: &[&str] = &["Other::len"];
+    assert_outgoing(
+        &root,
+        &[
+            ("aliased", archive, other),
+            (
+                "paired",
+                &["Archive::pair"],
+                &["Archive::len", "Other::len"],
+            ),
+            ("variant", &["Flag::bits"], &["Mode::bits"]),
+            ("constant", &["Flag::bits"], &["Mode::bits"]),
+            ("own", &["Flag::bits"], &["Mode::bits"]),
+            ("guarded", archive, other),
+            ("updated", &["Settings::default"], &["Other::default"]),
+        ],
+    )
+}

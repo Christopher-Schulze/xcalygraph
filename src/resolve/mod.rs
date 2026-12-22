@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 210;
+pub const RESOLVE_VERSION: u32 = 211;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -109,6 +109,8 @@ struct Index<'a> {
     types: HashMap<(u32, &'a str), Ids>,
     /// Rust function type parameters, keyed by file, function scope and parameter name.
     rust_generic_parameters: HashMap<(u32, u32), Vec<Box<str>>>,
+    /// Line, type and single type argument of the `impl` headers of a Rust file.
+    rust_impl_arguments: HashMap<u32, Vec<rust::ImplHeader>>,
     /// Source-backed trait bounds for Rust function type parameters.
     rust_generic_bounds: HashMap<(u32, u32), Vec<RustGenericBound>>,
     /// The `#[path]` reference of a Rust `mod` declaration, by file and symbol.
@@ -490,6 +492,7 @@ impl<'a> Index<'a> {
         let mut rust_generic_bounds: HashMap<(u32, u32), Vec<RustGenericBound>> =
             HashMap::default();
         let mut rust_path_refs: HashMap<(u32, u32), u32> = HashMap::default();
+        let mut rust_impl_arguments = HashMap::default();
         for (file, surface) in input.surfaces.iter().enumerate() {
             if input.files[file].file_type != Some(FileType::Rust) {
                 continue;
@@ -497,7 +500,9 @@ impl<'a> Index<'a> {
             if surface.is_none() {
                 continue;
             }
-            for (index, reference) in lock(&input.refs[file]).iter().enumerate() {
+            let references = lock(&input.refs[file]);
+            rust_impl_arguments.insert(file as u32, rust::impl_headers(&references));
+            for (index, reference) in references.iter().enumerate() {
                 let Some(scope) = reference.scope else {
                     continue;
                 };
@@ -764,6 +769,7 @@ impl<'a> Index<'a> {
             methods: HashMap::default(),
             types: HashMap::default(),
             rust_generic_parameters,
+            rust_impl_arguments,
             rust_generic_bounds,
             rust_path_refs,
             rust_suite_roots: HashMap::default(),
@@ -5134,10 +5140,21 @@ impl<'a> Index<'a> {
                 Receiver::Known(types, _)
                     if types.iter().any(|&owner| !self.members(owner, name).is_empty())
             );
+        let path = if rust {
+            rust::without_type_arguments(qualifier)
+        } else {
+            Cow::Borrowed(qualifier)
+        };
         if ((plain_head && !rust_receiver) || (rust && qualifier.contains("::")))
             && let Some(found) =
-                self.qualified_symbols(file, Some(imports), reference.scope, qualifier, name)
+                self.qualified_symbols(file, Some(imports), reference.scope, &path, name)
         {
+            let found = match found.len() {
+                2.. if rust => self
+                    .rust_impl_by_argument(qualifier, &found)
+                    .map_or(found, |method| smallvec::smallvec![method]),
+                _ => found,
+            };
             return pick_members(self, found, Confidence::Exact, reference.arity);
         }
         if plain_head
@@ -5235,7 +5252,7 @@ impl<'a> Index<'a> {
         if !go
             && let Some(steps) = chains::receiver_steps(qualifier)
             && (rust || steps.len() > 1)
-            && steps.iter().any(|step| step.call)
+            && (steps.iter().any(|step| step.call) || rust && steps[0].name.contains("::"))
         {
             match self.chain_type(file, imports, reference, &steps) {
                 Ok(types) => {

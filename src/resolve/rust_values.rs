@@ -47,6 +47,11 @@ enum Container {
     Map,
     Iterator,
     Tuple,
+    /// A lock: its value lies behind a guard.
+    Lock,
+    /// What `lock()` gives: a guard, inside a `Result` or not, depending on the crate.
+    Guard,
+    Weak,
 }
 
 /// Splits `text` at commas outside any bracket.
@@ -133,6 +138,9 @@ fn container(text: &str) -> Option<(Container, Vec<&str>)> {
             let (_, array) = container(parts.first()?)?;
             return Some((Container::Sequence, array));
         }
+        "Mutex" | "RwLock" => Container::Lock,
+        "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" => Container::Guard,
+        "Weak" => Container::Weak,
         "HashSet" | "BTreeSet" | "FxHashSet" => Container::Set,
         "HashMap" | "BTreeMap" | "FxHashMap" => Container::Map,
         "Iterator" | "IntoIterator" | "DoubleEndedIterator" | "ExactSizeIterator" => {
@@ -235,6 +243,22 @@ fn method_result(kind: Container, parts: &[&str], method: &str) -> Option<String
             "flatten" => iterator(&item(first)?),
             _ => None,
         },
+        Container::Lock => match method {
+            "lock" | "read" | "write" | "try_lock" | "try_read" | "try_write" | "get_mut"
+            | "into_inner" => Some(format!("MutexGuard<{first}>")),
+            "clone" => Some(format!("Mutex<{first}>")),
+            _ => None,
+        },
+        Container::Guard => match method {
+            "unwrap" | "expect" | "unwrap_or_else" => Some(first.to_owned()),
+            "ok" => option(first),
+            _ => None,
+        },
+        Container::Weak => match method {
+            "upgrade" => option(first),
+            "clone" => Some(format!("Weak<{first}>")),
+            _ => None,
+        },
         Container::Tuple => match method {
             "clone" | "to_owned" => Some(format!("({})", parts.join(", "))),
             _ => None,
@@ -247,7 +271,7 @@ fn item(text: &str) -> Option<String> {
     let (kind, parts) = container(text)?;
     match kind {
         Container::Map => Some(format!("({}, {})", parts.first()?, parts.get(1)?)),
-        Container::Tuple => None,
+        Container::Tuple | Container::Lock | Container::Weak => None,
         _ => Some((*parts.first()?).to_owned()),
     }
 }
@@ -394,7 +418,12 @@ impl Index<'_> {
         let named = if bare.starts_with(['(', '[']) {
             None
         } else {
-            let name = crate::extract::engine::type_name(text);
+            // `Mutex<Pool>` is the lock, `type_name` would name the value inside.
+            let head = bare.split('<').next().unwrap_or(bare);
+            let name = match head.rsplit("::").next() {
+                Some(lock @ ("Mutex" | "RwLock")) => lock.to_owned(),
+                _ => crate::extract::engine::type_name(text),
+            };
             if let Some(types) = self.rust_owner_bound(file, scope, &name) {
                 return if types.is_empty() {
                     Err(ChainFailure::External)
@@ -443,6 +472,16 @@ impl Index<'_> {
             }
         }
         if let Some((types, _)) = named {
+            if let &[symbol] = types.as_slice()
+                && let Some(text) = self.rust_standard_alias(symbol, bare)
+            {
+                return Ok(RustValue::Written {
+                    text,
+                    file,
+                    scope,
+                    this: this.cloned(),
+                });
+            }
             return Ok(RustValue::Project(types));
         }
         let mut project = bare
@@ -501,6 +540,18 @@ impl Index<'_> {
                         kind == Container::Wrapper && parts.first().copied() == parameter
                     })
                 })
+    }
+
+    /// `ZipResult<Archive>` under `type ZipResult<T> = Result<T, Error>` as `Result<Archive>`.
+    fn rust_standard_alias(&self, symbol: u32, written: &str) -> Option<String> {
+        if !self.rust_result_alias(symbol) {
+            return None;
+        }
+        let (_, target) = self.symbols[symbol as usize].signature.split_once('=')?;
+        let (head, _) = target.trim().split_once('<')?;
+        let (_, inner) = written.split_once('<')?;
+        let first = arguments(inner.strip_suffix('>')?).next()?;
+        Some(format!("{head}<{first}>"))
     }
 
     /// Trait bounds of a generic parameter declared by the item at `scope` or around it.
@@ -580,10 +631,23 @@ impl Index<'_> {
         self.rust_value(&text, *file, *scope, this.as_ref())
     }
 
+    /// The value behind a lock guard, which passes every other member on to it.
+    fn rust_guarded(&self, value: RustValue) -> Result<RustValue, ChainFailure> {
+        match &value {
+            RustValue::Written { text, .. }
+                if text.contains("Guard<")
+                    && container(text).is_some_and(|(kind, _)| kind == Container::Guard) =>
+            {
+                self.rust_unwrapped(&value)
+            }
+            _ => Ok(value),
+        }
+    }
+
     /// The value inside an `Option` or `Result`.
     fn rust_unwrapped(&self, value: &RustValue) -> Result<RustValue, ChainFailure> {
         self.rust_part(value, |kind, parts| {
-            (kind == Container::Wrapper)
+            matches!(kind, Container::Wrapper | Container::Guard)
                 .then(|| parts.first().map(|part| (*part).to_owned()))
                 .flatten()
         })
@@ -603,6 +667,14 @@ impl Index<'_> {
                 reached: true,
             });
         }
+        let value = if step.call
+            && matches!(step.name, "unwrap" | "expect" | "unwrap_or_else" | "ok")
+            || step.name == facts::STEP_INNER
+        {
+            value
+        } else {
+            self.rust_guarded(value)?
+        };
         let mut value = if let Some(position) = step.name.strip_prefix(facts::STEP_TUPLE_PART) {
             self.rust_tuple_part(&value, position)?
         } else if !step.call && step.name.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -615,7 +687,7 @@ impl Index<'_> {
                 RustValue::Project(types) => self.rust_item(types)?,
                 RustValue::Written { .. } => self.rust_part(&value, |kind, parts| match kind {
                     Container::Map => Some(format!("({}, {})", parts.first()?, parts.get(1)?)),
-                    Container::Tuple => None,
+                    Container::Tuple | Container::Lock | Container::Weak => None,
                     _ => parts.first().map(|part| (*part).to_owned()),
                 })?,
                 RustValue::Standard => return Err(ChainFailure::Unknown),
@@ -769,6 +841,8 @@ impl Index<'_> {
             self.rust_binding(file, imports, scope, binding)?
         } else if matches!(first.name, "self" | "Self") {
             RustValue::Project(self.owner_type(file, scope).ok_or(ChainFailure::Unknown)?)
+        } else if let Some(value) = self.rust_path_value(file, imports, scope, first.name) {
+            value?
         } else {
             match self.rust_constant(file, imports, first.name) {
                 Some(value) => value?,
@@ -780,6 +854,42 @@ impl Index<'_> {
         };
         // The marks behind the first step unwrap its value.
         (0..first.tries).try_fold(value, |value, _| self.rust_unwrapped(&value))
+    }
+
+    /// Value of a path: the enum of the variant `Flag::Left`, the type of the constant
+    /// `Self::MAGIC`.
+    fn rust_path_value(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        path: &str,
+    ) -> Option<Result<RustValue, ChainFailure>> {
+        let (qualifier, name) = path.rsplit_once("::")?;
+        let valued = |&&symbol: &&u32| {
+            matches!(
+                self.symbols[symbol as usize].kind,
+                SymKind::Const | SymKind::Var
+            )
+        };
+        self.by_name.get(name)?.iter().find(valued)?;
+        let found = if qualifier == "Self" {
+            let owners = self.owner_type(file, scope)?;
+            owners
+                .iter()
+                .flat_map(|&owner| self.members(owner, name))
+                .collect()
+        } else {
+            self.qualified_symbols(file, Some(imports), scope, qualifier, name)?
+        };
+        let &[symbol] = found.as_slice() else {
+            return None;
+        };
+        let owner = self.symbols[symbol as usize].parent;
+        if owner != NONE && self.symbols[owner as usize].kind == SymKind::Enum {
+            return Some(Ok(RustValue::Project(smallvec::smallvec![owner])));
+        }
+        self.rust_declared_constant(symbol)
     }
 
     /// Value of a variable, computed once per file and scope.
@@ -974,6 +1084,11 @@ impl Index<'_> {
                 .first()
                 .copied(),
         }?;
+        self.rust_declared_constant(symbol)
+    }
+
+    /// Declared type of the constant `symbol`, `Self` read as the type around it.
+    fn rust_declared_constant(&self, symbol: u32) -> Option<Result<RustValue, ChainFailure>> {
         let record = &self.symbols[symbol as usize];
         let local = symbol - self.base[record.file as usize];
         let signature = &self
@@ -986,7 +1101,8 @@ impl Index<'_> {
         }
         let (_, declared) = signature.split_once(':')?;
         let declared = declared.split('=').next()?.trim().trim_end_matches(';');
-        Some(self.rust_value(declared, record.file, None, None))
+        let this = self.rust_owner_of(symbol);
+        Some(self.rust_value(declared, record.file, None, this.as_ref()))
     }
 
     /// Project types of a finished value; a standard container has no project member.
@@ -994,7 +1110,7 @@ impl Index<'_> {
         &self,
         value: Result<RustValue, ChainFailure>,
     ) -> Result<Ids, ChainFailure> {
-        match value? {
+        match self.rust_guarded(value?)? {
             RustValue::Project(types) => Ok(types),
             RustValue::Written { .. } | RustValue::Standard | RustValue::Foreign { .. } => {
                 Err(ChainFailure::External)

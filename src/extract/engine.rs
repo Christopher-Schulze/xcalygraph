@@ -1015,6 +1015,12 @@ fn collect(
     let mut bindings: FastMap<usize, RawBinding> = FastMap::default();
     let mut returns: Vec<(usize, String)> = Vec::new();
     let mut macro_groups: Vec<usize> = Vec::new();
+    #[cfg(feature = "lang-rust")]
+    let mut item_macro_groups: Vec<usize> = Vec::new();
+    // Only a macro of the same file declares functions, and climbing the tree has its price.
+    #[cfg(feature = "lang-rust")]
+    let declares_macros =
+        path.ends_with(".rs") && memchr::memmem::find(source, b"macro_rules!").is_some();
     let mut fields: FastMap<usize, RawField> = FastMap::default();
     let mut variants: FastMap<usize, RawVariantField> = FastMap::default();
     let mut envs = FastMap::default();
@@ -1162,6 +1168,10 @@ fn collect(
         };
         if primary == "macro.tokens" {
             macro_groups.push(primary_node.start_byte());
+            #[cfg(feature = "lang-rust")]
+            if declares_macros && invoked_as_item(primary_node) {
+                item_macro_groups.push(primary_node.start_byte());
+            }
             continue;
         }
         let get = |wanted: &str| {
@@ -1385,6 +1395,12 @@ fn collect(
             };
             reference.line = row(name);
             if let Some(qualifier) = get("qualifier") {
+                #[cfg(feature = "lang-rust")]
+                let qualifier = if path.ends_with(".rs") {
+                    super::lang::rust::updated_struct(qualifier, source).unwrap_or(qualifier)
+                } else {
+                    qualifier
+                };
                 let linked = (path.ends_with(".rs")
                     && kind == Some(RefKind::Call)
                     && qualifier.end_byte() - qualifier.start_byte()
@@ -2165,6 +2181,14 @@ fn collect(
     if !macro_groups.is_empty() {
         collect_macro_tokens(source, hooks, &macro_groups, &mut refs, &mut bindings);
     }
+    #[cfg(feature = "lang-rust")]
+    let generated = generated_definitions(root, source, hooks, &item_macro_groups, &mut defs);
+    #[cfg(feature = "lang-rust")]
+    returns.extend(
+        generated
+            .values()
+            .filter_map(|function| Some((function.start as usize, function.result.clone()?))),
+    );
     let doc = file_doc(root, source);
     let mut parsed = assemble(Assembly {
         hooks,
@@ -2185,6 +2209,8 @@ fn collect(
         envs,
         scope_index,
         locals,
+        #[cfg(feature = "lang-rust")]
+        generated,
         python_list_locals,
         python_list_lambdas,
         python_list_globals,
@@ -2558,6 +2584,54 @@ fn js_setup_suite<'tree>(
     (!title.is_empty() && !title.contains('\\')).then(|| (suite, title.to_owned(), hook_callee))
 }
 
+/// Whether a token group belongs to a macro that stands among items: in a file, an inline module,
+/// an `impl` or a trait.
+#[cfg(feature = "lang-rust")]
+fn invoked_as_item(group: Node) -> bool {
+    let invocation = group
+        .parent()
+        .filter(|parent| parent.kind() == "macro_invocation");
+    let mut outer = invocation.and_then(|node| node.parent());
+    if let Some(statement) = outer.filter(|node| node.kind() == "expression_statement") {
+        outer = statement.parent();
+    }
+    outer.is_some_and(|node| matches!(node.kind(), "source_file" | "declaration_list"))
+}
+
+/// Adds the functions that Rust macros among the items declare, by the node of their name.
+#[cfg(feature = "lang-rust")]
+fn generated_definitions<'tree>(
+    root: Node<'tree>,
+    source: &[u8],
+    hooks: &Hooks,
+    groups: &[usize],
+    defs: &mut FastMap<usize, RawDef<'tree>>,
+) -> FastMap<usize, super::fast::rust::GeneratedFunction> {
+    let mut generated = FastMap::default();
+    if groups.is_empty() {
+        return generated;
+    }
+    for function in super::fast::rust::generated_functions(source, hooks, groups) {
+        let (start, end) = (function.start as usize, function.end as usize);
+        let Some(node) = root.descendant_for_byte_range(start, end) else {
+            continue;
+        };
+        defs.insert(
+            node.id(),
+            RawDef {
+                node: Some(node),
+                kind: Some(SymKind::Fn),
+                name: node.utf8_text(source).unwrap_or_default().into(),
+                source_identity: Some("rust:item".to_owned()),
+                name_node: node.id(),
+                ..RawDef::default()
+            },
+        );
+        generated.insert(node.id(), function);
+    }
+    generated
+}
+
 /// References and typed closure parameters inside macro arguments.
 #[cfg(feature = "lang-rust")]
 fn collect_macro_tokens(
@@ -2621,6 +2695,9 @@ struct Assembly<'a, 'tree> {
     envs: FastMap<usize, RawEnv<'tree>>,
     scope_index: ScopeIndex<'tree>,
     locals: Vec<LocalCapture<'tree>>,
+    /// Functions declared by Rust macros, by the node of their name.
+    #[cfg(feature = "lang-rust")]
+    generated: FastMap<usize, super::fast::rust::GeneratedFunction>,
     python_list_locals: Vec<(usize, String)>,
     python_list_lambdas: Vec<(usize, usize, String)>,
     python_list_globals: Vec<(usize, String)>,
@@ -2648,6 +2725,8 @@ fn assemble(assembly: Assembly) -> Parsed {
         envs,
         scope_index,
         locals,
+        #[cfg(feature = "lang-rust")]
+        generated,
         python_list_locals,
         python_list_lambdas,
         python_list_globals,
@@ -2757,8 +2836,18 @@ fn assemble(assembly: Assembly) -> Parsed {
         {
             kind = SymKind::Method;
         }
-        let decorations = decorations(node, source);
-        let node_text = text(node);
+        // Signature and attributes of a function that a Rust macro declares.
+        #[cfg(feature = "lang-rust")]
+        let declared = generated
+            .get(&node.id())
+            .map(|function| (function.signature.as_str(), function.attributes.as_str()));
+        #[cfg(not(feature = "lang-rust"))]
+        let declared: Option<(&str, &str)> = None;
+        let decorations = match declared {
+            Some((_, attributes)) => attributes.to_owned(),
+            None => decorations(node, source),
+        };
+        let node_text = declared.map_or_else(|| text(node), |(signature, _)| signature);
         let inherited = parent.map_or(0, |p| symbols[p].flags & facts::FLAG_TEST);
         let definition = Definition {
             node_kind: node.kind(),
@@ -2801,7 +2890,10 @@ fn assemble(assembly: Assembly) -> Parsed {
         let prefix = (hooks.signature_prefix)(kind, node_text);
         let signature = facts::clip(
             &compact_parameters(
-                &format!("{prefix}{}", signature(node, source, kind)),
+                &match declared {
+                    Some((signature, _)) => format!("{prefix}{signature}"),
+                    None => format!("{prefix}{}", signature(node, source, kind)),
+                },
                 &def.name,
                 160,
             ),
@@ -2827,7 +2919,10 @@ fn assemble(assembly: Assembly) -> Parsed {
             },
             end_line: def.last_clause.unwrap_or(node).end_position().row as u32 + 1,
             signature: signature.into(),
-            doc: doc_comment(node, source, path.ends_with(".py")).into(),
+            doc: match declared {
+                Some(_) => String::new().into(),
+                None => doc_comment(node, source, path.ends_with(".py")).into(),
+            },
             terms: String::new().into(),
             exported,
             flags,

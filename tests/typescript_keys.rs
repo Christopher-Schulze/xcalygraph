@@ -1591,6 +1591,9 @@ fn merged_interfaces_are_deterministic_across_worker_counts() -> Result<(), Box<
         root.join("augchild.ts"),
         include_bytes!("fixtures/typescript-cross-child-augmented.ts"),
     )?;
+    // A directory written less than two seconds ago is stored without a fingerprint; both runs
+    // have to stand on the same side of that window.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     let mut images = Vec::new();
     let mut answers = Vec::new();
     let mut escaped_answers = Vec::new();

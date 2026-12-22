@@ -34,6 +34,52 @@ fn inside_item(facts: &Facts, line: u32) -> bool {
     symbols.any(|symbol| symbol.line <= line && line <= symbol.end_line)
 }
 
+/// `Builder::<Full>` as the path `Builder`; any other expression stays as written.
+pub(super) fn without_type_arguments(qualifier: &str) -> Cow<'_, str> {
+    if !qualifier.contains("::<") || qualifier.contains(['(', '.']) {
+        return Cow::Borrowed(qualifier);
+    }
+    let mut path = String::with_capacity(qualifier.len());
+    let mut depth = 0usize;
+    let mut rest = qualifier;
+    while let Some(ch) = rest.chars().next() {
+        if depth == 0 && rest.starts_with("::<") {
+            depth = 1;
+            rest = &rest[3..];
+            continue;
+        }
+        match ch {
+            '<' if depth > 0 => depth += 1,
+            '>' if depth > 0 => depth -= 1,
+            _ if depth == 0 => path.push(ch),
+            _ => {}
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    Cow::Owned(path)
+}
+
+/// Line, type and single type argument of an `impl` header.
+pub(super) type ImplHeader = (u32, Name, Option<Name>);
+
+/// Types named outside every item: the headers of `impl` blocks. One with several names behind its
+/// type stays without an argument.
+pub(super) fn impl_headers(references: &[Ref]) -> Vec<ImplHeader> {
+    let types = |known: &&Ref| known.kind == RefKind::Type && known.scope.is_none();
+    references
+        .iter()
+        .enumerate()
+        .filter(|(_, owner)| types(owner))
+        .map(|(at, owner)| {
+            let mut rest = references[at + 1..]
+                .iter()
+                .take_while(|next| next.line == owner.line);
+            let argument = rest.next().filter(types).filter(|_| rest.next().is_none());
+            (owner.line, owner.name, argument.map(|known| known.name))
+        })
+        .collect()
+}
+
 impl<'a> Index<'a> {
     /// Rust impls can live outside the declaring module. Resolve the declared owner there
     /// before associating it with a same-name type from the crate-wide method table.
@@ -438,6 +484,29 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// The method of `impl Builder<WithBody>` for `Builder::<WithBody>::new(..)` when another
+    /// `impl` of the type has the same name for a different argument.
+    pub(super) fn rust_impl_by_argument(&self, qualifier: &str, methods: &[u32]) -> Option<u32> {
+        let (_, arguments) = qualifier.split_once("::<")?;
+        let wanted = crate::extract::engine::type_name(arguments.strip_suffix('>')?);
+        let mut matching = methods.iter().copied().filter(|&method| {
+            let symbol = &self.symbols[method as usize];
+            self.rust_impl_arguments
+                .get(&symbol.file)
+                .zip(self.rust_owner(method))
+                .and_then(|(headers, owner)| {
+                    let before = headers.partition_point(|(line, ..)| *line <= symbol.line);
+                    headers[..before]
+                        .iter()
+                        .rev()
+                        .find(|(_, known, _)| known.as_str() == owner)
+                })
+                .and_then(|(.., argument)| argument.as_ref())
+                .is_some_and(|argument| argument.as_str() == wanted)
+        });
+        matching.next().filter(|_| matching.next().is_none())
+    }
+
     /// Name of the type whose `impl` block holds a method.
     fn rust_owner(&self, member: u32) -> Option<&str> {
         let file = self.symbols[member as usize].file;
@@ -746,6 +815,25 @@ impl<'a> Index<'a> {
         direct.xor(nested).map(|child| self.module_of(*child))
     }
 
+    /// The module `name` written with its body at the top level of `file`.
+    fn rust_inline_item(&self, file: u32, name: &str) -> Option<u32> {
+        let symbols = &self.facts(file)?.symbols;
+        named_indices(
+            &self.named[file as usize].symbols,
+            symbols,
+            |item| &item.name,
+            name,
+        )
+        .find(|&index| {
+            let item = &symbols[index];
+            item.name.as_str() == name
+                && item.parent.is_none()
+                && item.kind() == SymKind::Mod
+                && item.flags & FLAG_DECLARATION == 0
+        })
+        .map(|index| self.base[file as usize] + index as u32)
+    }
+
     /// Resolves a Rust path prefix (`crate::a::b`, `super::x`, `other_crate::y`).
     pub(super) fn rust_path(&self, file: u32, segments: &[&str]) -> Option<Target> {
         if let [prefix @ ("crate" | "super" | "self"), rest @ ..] = segments
@@ -789,6 +877,14 @@ impl<'a> Index<'a> {
                     path.pop();
                     rest = &rest[1..];
                 }
+            }
+            // `pub use inner::Writer;` beside `mod inner { .. }` of the same file.
+            first if let Some(inline) = self.rust_inline_item(file, first) => {
+                let mut target = Target::Symbols(smallvec::smallvec![inline]);
+                for segment in &segments[1..] {
+                    target = self.rust_member(file, &target, segment)?;
+                }
+                return Some(target);
             }
             first => {
                 // `extern crate name as alias;` renames the crate within this file.
@@ -1182,7 +1278,7 @@ impl<'a> Index<'a> {
 
     /// Whether a qualified path leaves the root, respecting locally imported module aliases.
     pub(super) fn rust_external_path(&self, file: u32, imports: &Imports, path: &str) -> bool {
-        if !path.contains("::") {
+        if !path.contains("::") || path.starts_with("Self::") {
             return false;
         }
         let segments: Vec<&str> = path.split("::").collect();

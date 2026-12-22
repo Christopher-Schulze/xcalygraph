@@ -395,12 +395,46 @@ fn control_flow_value(value: Node) -> bool {
     }
 }
 
+/// `Options { level, ..Default::default() }` calls `Options::default`: the name of the struct
+/// behind the path `Default` of such a call.
+pub fn updated_struct<'t>(path: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    // Climbing a tree costs its depth: only this one word is worth it.
+    if path.utf8_text(source) != Ok("Default") {
+        return None;
+    }
+    let call = path.parent()?.parent()?;
+    let base = call.parent()?;
+    let written = call.utf8_text(source).ok()?;
+    if base.kind() != "base_field_initializer" || normalize_space(written) != "Default::default()" {
+        return None;
+    }
+    let owner = base.parent()?.parent()?.child_by_field_name("name")?;
+    (!owner.utf8_text(source).ok()?.starts_with("::")).then_some(owner)
+}
+
+/// The only expression of `unsafe { .. }`.
+fn unsafe_value(block: Node) -> Option<Node> {
+    let mut walker = block.walk();
+    let body = block
+        .named_children(&mut walker)
+        .find(|child| child.kind() == "block")?;
+    let mut walker = body.walk();
+    let mut inner = body
+        .named_children(&mut walker)
+        .filter(|child| !child.is_extra());
+    inner.next().filter(|_| inner.next().is_none())
+}
+
 /// Recorded chain of the value a `let` or `for` gives its plain variable.
 pub fn value_binding(statement: Node, value: Node, source: &[u8]) -> Option<String> {
     if statement.kind() != "for_expression" && control_flow_value(value) {
         // A control-flow value joins its arms: no single chain names its type,
         // but the value is not evidence of anything external either.
         return Some(PATTERN_BINDING.to_owned());
+    }
+    if value.kind() == "unsafe_block" {
+        return crate::extract::engine::rust_value_chain(unsafe_value(value)?, source)
+            .filter(|chain| chain.contains('('));
     }
     let chain = crate::extract::engine::rust_value_chain(value, source)?;
     if statement.kind() == "for_expression" {

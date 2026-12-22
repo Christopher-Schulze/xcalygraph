@@ -203,6 +203,13 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
             }
         }
     }
+    // `impl Builder<Full>` decides which `Builder::<Full>::new()` of another file it answers.
+    for (_, owner, argument) in super::rust::impl_headers(&facts.refs) {
+        if let Some(argument) = argument {
+            text(&mut hasher, owner.as_str());
+            text(&mut hasher, argument.as_str());
+        }
+    }
     hasher.finish()
 }
 
@@ -272,5 +279,22 @@ mod tests {
             arity: 0,
         });
         assert_ne!(surface_hash(&base()), surface_hash(&implemented));
+
+        let header = |argument: &str| {
+            let mut facts = base();
+            facts.refs = ["Builder", argument]
+                .map(|name| Ref {
+                    kind: RefKind::Type,
+                    scope: None,
+                    name: Name::new(name),
+                    qualifier: None,
+                    line: 9,
+                    byte: 0,
+                    arity: 0,
+                })
+                .to_vec();
+            surface_hash(&facts)
+        };
+        assert_ne!(header("Empty"), header("Full"));
     }
 }

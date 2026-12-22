@@ -141,7 +141,7 @@
   pattern: (identifier) @binding.name
   value: [(call_expression) (field_expression) (try_expression) (await_expression)
           (reference_expression) (index_expression) (identifier) (self)
-          (if_expression) (match_expression)] @binding.chain) @binding
+          (if_expression) (match_expression) (unsafe_block)] @binding.chain) @binding
 (for_expression pattern: (identifier) @binding.name value: (_) @binding.chain) @binding
 (for_expression pattern: (mut_pattern (identifier) @binding.name) value: (_) @binding.chain) @binding
 ; Names inside tuple, slice, field and reference patterns and untyped closure parameters: typed by the value the

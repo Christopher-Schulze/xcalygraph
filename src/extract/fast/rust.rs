@@ -14,6 +14,10 @@ use crate::extract::fast::lexer::{Lexer, Tok, Token};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+mod macros;
+
+pub use macros::GeneratedFunction;
+
 /// Work guard against pathological token streams (mirrors the Python skim).
 const MATCH_LIMIT: u32 = 4_000_000;
 /// Qualifier source-text budget; longer qualifiers use chain links in the
@@ -93,6 +97,8 @@ struct RawDef {
     owner: Option<String>,
     impl_id: Option<usize>,
     start_tok: usize,
+    /// Declaration by a macro whose argument is the name.
+    generated: Option<GeneratedFunction>,
     /// `impl` record index for owner resolution already captured in `owner`
     /// for associated types; methods resolve through `impl_id`.
     node_kind: &'static str,
@@ -306,6 +312,8 @@ struct Parser<'a> {
     envs: Vec<RawEnv>,
     impls: Vec<ImplRec>,
     impl_stack: Vec<usize>,
+    /// Argument group and `impl` of the macros invoked in item position.
+    item_macros: Vec<(usize, Option<usize>)>,
     returns: Vec<(u32, String)>,
     frames: Vec<Frame>,
     stack: Vec<usize>,
@@ -371,6 +379,7 @@ impl<'a> Parser<'a> {
             leaves: Vec::new(),
             closure_host: None,
             impl_stack: Vec::new(),
+            item_macros: Vec::new(),
         })
     }
 
@@ -2522,11 +2531,54 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// Whether every `$name:` of a matcher names a fragment of the language.
+    fn known_fragments(&self, first: usize, last_excl: usize) -> bool {
+        (first..last_excl).all(|name| {
+            if self.toks[name].kind != Tok::Word
+                || self
+                    .prev_code(name)
+                    .is_none_or(|before| !self.is_punct(before, b'$'))
+            {
+                return true;
+            }
+            let Some(colon) = self.next_code(name + 1).filter(|&next| {
+                self.is_punct(next, b':') && self.path_separator_at(next).is_none()
+            }) else {
+                return true;
+            };
+            self.next_code(colon + 1)
+                .filter(|&fragment| fragment < last_excl)
+                .is_some_and(|fragment| {
+                    matches!(
+                        self.tok_text(fragment),
+                        "block"
+                            | "expr"
+                            | "expr_2021"
+                            | "ident"
+                            | "item"
+                            | "lifetime"
+                            | "literal"
+                            | "meta"
+                            | "pat"
+                            | "pat_param"
+                            | "path"
+                            | "stmt"
+                            | "tt"
+                            | "ty"
+                            | "vis"
+                    )
+                })
+        })
+    }
+
     /// Facts of the rules of one `macro_rules!`: only the expansions, no matcher names anything.
     fn macro_rule_facts(&mut self, first: usize, last_excl: usize) -> Option<()> {
         let mut at = self.next_code(first).filter(|&at| at < last_excl);
         while let Some(matcher) = at {
             let close = self.group_close(matcher, last_excl)?;
+            if !self.known_fragments(matcher + 1, close) {
+                return None;
+            }
             let equals = self.next_code(close + 1)?;
             let arrow = self.next_code(equals + 1)?;
             if !self.is_punct(equals, b'=') || !self.is_punct(arrow, b'>') {
@@ -2911,6 +2963,30 @@ impl<'a> Parser<'a> {
             arity: u8::try_from(arity).unwrap_or(crate::domain::facts::NO_ARITY - 1),
             identity: Some("rust:item".to_owned()),
         });
+    }
+
+    /// `Options { level, ..Default::default() }` calls `Options::default`.
+    fn name_updated_struct(
+        &mut self,
+        known: usize,
+        (base, end): (usize, usize),
+        segs: &[Seg],
+        path_end: usize,
+    ) -> Option<()> {
+        let written = self.tok_range_text(base, end);
+        if normalize_space(&written) != "Default::default()"
+            || self.rooted_start(segs[0].tok).is_some()
+        {
+            return Some(());
+        }
+        let owner = self.qualifier_slice(segs[0].tok, path_end)?;
+        if let Some(call) = self.refs[known..]
+            .iter_mut()
+            .find(|call| call.kind == RefKind::Call)
+        {
+            call.qualifier = Some(owner);
+        }
+        Some(())
     }
 
     /// Direct single-identifier elements of the parenthesized group at `open` (a `(` token):
@@ -3762,7 +3838,9 @@ impl<'a> Parser<'a> {
                     }
                     self.bump()?;
                     self.bump()?;
-                    self.parse_expr(0, false)?;
+                    let known = self.refs.len();
+                    let (_, base, end) = self.parse_expr(0, false)?;
+                    self.name_updated_struct(known, (base, end), &segs, path_end)?;
                 } else if self
                     .peek()
                     .is_some_and(|at| self.toks[at].kind == Tok::Word)
@@ -4998,10 +5076,19 @@ impl<'a> Parser<'a> {
         if self.peek_is_punct(b'=') {
             self.bump()?;
             let (atom, value_start, value_end) = self.parse_expr(0, false)?;
+            let unsafe_block =
+                self.is_word(value_start, "unsafe") && matches!(atom, Atom::BlockLike);
             if typed.is_none() && (pattern.plain_ident.is_some() || self.leaves.len() > leaves) {
                 value_chain = self.value_chain(value_start, value_end);
             }
-            if pattern.plain_ident.is_none() {
+            if unsafe_block && pattern.plain_ident.is_some() && typed.is_none() {
+                let open = self.next_code(value_start + 1)?;
+                let first = self.next_code(open + 1)?;
+                value_chain = (first < value_end - 1)
+                    .then(|| self.value_chain(first, value_end - 1))
+                    .flatten()
+                    .filter(|chain| chain.contains('('));
+            } else if pattern.plain_ident.is_none() {
                 self.bind_leaves(leaves, value_chain.as_deref());
             } else {
                 // A call alone is recorded as a call result, a path names an item.
@@ -5249,11 +5336,16 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 // Item-position macro invocation (other paths are errors).
+                let group = (kw..self.toks.len())
+                    .find(|&at| self.is_punct(at, b'!'))
+                    .and_then(|bang| self.next_code(bang + 1));
                 let (atom, _, end) = self.parse_expr_path(false)?;
                 if !matches!(atom, Atom::Macro) {
                     return None;
                 }
                 let _ = end;
+                let impl_id = self.impl_stack.last().copied();
+                self.item_macros.extend(group.map(|open| (open, impl_id)));
                 if self.peek_is_punct(b';') {
                     self.bump()?;
                 }
@@ -5296,8 +5388,41 @@ impl<'a> Parser<'a> {
             owner,
             impl_id,
             start_tok,
+            generated: None,
             node_kind,
         });
+    }
+
+    /// Functions that the macros invoked among the items declare.
+    fn push_generated_functions(&mut self) {
+        let invocations = std::mem::take(&mut self.item_macros);
+        let opens: Vec<usize> = invocations.iter().map(|&(open, _)| open).collect();
+        for function in self.generated_functions(&opens) {
+            let name_tok = self
+                .toks
+                .partition_point(|token| token.start < function.start);
+            let impl_id = invocations
+                .iter()
+                .rev()
+                .find(|&&(open, _)| open < name_tok)
+                .and_then(|&(_, impl_id)| impl_id);
+            self.push_def(
+                self.tok_text(name_tok).to_owned(),
+                SymKind::Fn,
+                name_tok,
+                function.end,
+                name_tok,
+                None,
+                None,
+                impl_id,
+                "identifier",
+            );
+            self.returns
+                .extend(function.result.clone().map(|text| (function.start, text)));
+            if let Some(def) = self.defs.last_mut() {
+                def.generated = Some(function);
+            }
+        }
     }
 
     /// Whether the parameter segment at the cursor carries a top-level
@@ -6339,6 +6464,7 @@ pub fn extract(
     } else {
         Vec::new()
     };
+    parser.push_generated_functions();
     let mut parsed = parser.assemble(path)?;
     if capture_sql {
         crate::extract::sql::embedded_from_literals(text, &literals, &mut parsed.facts);
@@ -6370,6 +6496,27 @@ pub struct MacroParameter {
     pub byte: u32,
     pub line: u32,
     pub visibility: Range<u32>,
+}
+
+/// Functions declared by the macro invocations whose argument groups open at the given bytes.
+pub fn generated_functions(
+    source: &[u8],
+    hooks: &Hooks,
+    groups: &[usize],
+) -> Vec<GeneratedFunction> {
+    let Some(parser) = Parser::new(source, hooks) else {
+        return Vec::new();
+    };
+    let opens: Vec<usize> = groups
+        .iter()
+        .map(|&start| {
+            parser
+                .toks
+                .partition_point(|token| (token.start as usize) < start)
+        })
+        .filter(|&open| open < parser.toks.len())
+        .collect();
+    parser.generated_functions(&opens)
 }
 
 /// Facts of the token groups that open at the given bytes. A group stops at a shape the reader
@@ -6640,7 +6787,10 @@ impl<'a> Parser<'a> {
             } else {
                 Name::default()
             };
-            let decorations = self.decorations(def.start_tok);
+            let decorations = match &def.generated {
+                Some(function) => function.attributes.clone(),
+                None => self.decorations(def.start_tok),
+            };
             let parent_flag = parent.map(|p| (symbols[p].kind(), symbols[p].exported));
             let in_trait_impl =
                 enclosing_impl.is_some_and(|id| self.impls[id].trait_name.is_some());
@@ -6648,7 +6798,10 @@ impl<'a> Parser<'a> {
                 node_kind: def.node_kind,
                 kind,
                 name: &def.name,
-                text: self.text_of(def.start, def.end),
+                text: match &def.generated {
+                    Some(function) => &function.signature,
+                    None => self.text_of(def.start, def.end),
+                },
                 decorations: &decorations,
                 test_declaration: false,
                 inherited: parent.map_or(0, |p| symbols[p].flags & crate::domain::facts::FLAG_TEST),
@@ -6660,7 +6813,11 @@ impl<'a> Parser<'a> {
             let inherited = definition.inherited;
             let flags = (self.hooks.flags)(&definition, &context)
                 | inherited
-                | self.platform_cfg_flags(def.start_tok);
+                | if def.generated.is_some() {
+                    0
+                } else {
+                    self.platform_cfg_flags(def.start_tok)
+                };
             let signature = {
                 let prefix = (self.hooks.signature_prefix)(kind, definition.text);
                 let upto = match def.body_start {
@@ -6674,7 +6831,10 @@ impl<'a> Parser<'a> {
                         def.start + u32::try_from(cut).unwrap_or(0)
                     }
                 };
-                let raw = normalize_space(self.text_of(def.start, upto));
+                let raw = match &def.generated {
+                    Some(function) => function.signature.clone(),
+                    None => normalize_space(self.text_of(def.start, upto)),
+                };
                 let tidied = crate::extract::engine::tidy_brackets(&raw);
                 let mut signature = tidied
                     .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
@@ -6686,7 +6846,10 @@ impl<'a> Parser<'a> {
                     160,
                 )
             };
-            let doc = self.doc_comment(def.start_tok);
+            let doc = match def.generated {
+                Some(_) => String::new(),
+                None => self.doc_comment(def.start_tok),
+            };
             let end_byte = if def.end > def.start {
                 def.end - 1
             } else {

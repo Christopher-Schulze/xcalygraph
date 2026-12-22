@@ -313,7 +313,7 @@ pub const CHAIN_QUALIFIER_PREFIX: &str = "silphscope:chain:";
 #[cfg(feature = "lang-rust")]
 pub const VALUE_CHAIN_STEPS: usize = 16;
 /// Standard Rust types whose values are reached through their arguments.
-pub const RUST_CONTAINERS: [&str; 18] = [
+pub const RUST_CONTAINERS: [&str; 24] = [
     "Option",
     "Result",
     "Vec",
@@ -332,6 +332,12 @@ pub const RUST_CONTAINERS: [&str; 18] = [
     "DoubleEndedIterator",
     "ExactSizeIterator",
     "Peekable",
+    "Mutex",
+    "RwLock",
+    "MutexGuard",
+    "RwLockReadGuard",
+    "RwLockWriteGuard",
+    "Weak",
 ];
 /// Marks a declared Rust type kept with its arguments, because a standard container or tuple
 /// says nothing without them (`type:Option<Store>`).

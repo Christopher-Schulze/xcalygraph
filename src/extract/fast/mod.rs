@@ -2225,6 +2225,67 @@ mod tests_rust {
     const RS_FIXTURES_MORE: &[(&str, &str)] = &[
         (
             "x.rs",
+            "fn values() {
+    let one = unsafe { Clock::read() };
+    let chain = unsafe { source.open()?.read() };
+    let several = unsafe { prepare(); Clock::read() };
+    let ended = unsafe { Clock::read(); };
+    let commented = unsafe { /* safe */ Clock::read() };
+    let plain = unsafe { value };
+    let empty = unsafe {};
+    let typed: Clock = unsafe { Clock::read() };
+    let (left, right) = unsafe { pair() };
+    let after = unsafe { Clock::read() }.tick();
+    let a = Options { level: 3, ..Default::default() };
+    let b = crate::config::Options { ..Default::default() };
+    let c = Self { level: other(), .. Default :: default() };
+    let d = Options { ..Options::default() };
+    let e = Options { ..Default::default().quiet() };
+    let f = Options { ..make(Default::default()) };
+    let g = Outer { inner: Inner { ..Default::default() }, ..Default::default() };
+    let h = ::config::Options { ..Default::default() };
+}
+",
+        ),
+        (
+            "x.rs",
+            "macro_rules! getters {
+    ($( $(#[$meta:meta])* $get:ident / $get_mut:ident : $variant:ident => ($ret:ty, $mut_ty:ty) = $text:literal, ($($pat:tt)*); )+) => {
+        $(
+            $(#[$meta])*
+            pub fn $get(&self) -> Result<$ret, Error> { fail($text) }
+            pub(crate) fn $get_mut(&mut self) -> Result<$mut_ty, Error> { fail($text) }
+        )+
+    };
+}
+macro_rules! cases {
+    ($($name:ident: $value:expr,)*) => { $( #[test] fn $name() { check($value); } )* };
+}
+macro_rules! make {
+    ($vis:vis $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $out:ty $body:block) => {
+        $vis fn $name($($arg: $ty),*) -> $out $body
+    };
+    ($name:ident) => { fn $name() {} };
+}
+macro_rules! twice { ($n:ident) => { fn $n() {} }; }
+macro_rules! twice { ($n:ident, $m:ident) => { fn $m() {} }; }
+impl Object {
+    getters! {
+        #[inline] as_name / as_name_mut: Name => (&[u8], &mut Vec<u8>) = \"Name\", (value);
+        as_map / as_map_mut: Map => (&HashMap<K, V>, &mut HashMap<K, V>) = \"Map\", (value, _);
+    }
+}
+cases! { first: a == b, second: |x, y| x + y, third: f::<A, B>(1), }
+make!(pub(crate) sum(a: u8, b: Vec<u8>) -> u8 { a });
+make! { plain }
+make!(1 + 1);
+twice!(neither);
+mod inner { cases! { nested: 1, } }
+fn body() { make!(local); }
+",
+        ),
+        (
+            "x.rs",
             "use crate::error::Result;
 use crate::color::Color::*;
 impl<T: Sink + ?Sized> Sink for Box<T> { type Out = T; fn put(&self) { (**self).put() } }
