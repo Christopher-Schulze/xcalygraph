@@ -1001,6 +1001,121 @@ export class Hold {
     Ok(())
 }
 
+/// `const { disk, turn: go } = host` gives `disk` the type of `host.disk`, and `go()` calls
+/// `host.turn`; a name that something else may hold stays unknown.
+#[test]
+fn names_taken_out_of_an_object_are_its_members() -> TestResult {
+    let root = support::exclusive_dir("receiver-parts")?;
+    write(
+        &root,
+        &[
+            (
+                "lib.ts",
+                "export class Disk { spin() {} }
+export interface Host { disk: Disk; turn(): void }
+export function open(): Host { return null as any }
+export const tools = { hone() {} }
+export function each() {}
+",
+            ),
+            (
+                "use.ts",
+                "import * as lib from './lib'
+import { Disk, Host, open, tools } from './lib'
+class Decoy { spin() {} turn() {} hone() {} each() {} }
+const { each } = lib
+const { hone: sharpen } = tools
+class Own { disk = new Disk(); byThis() { const { disk } = this; disk.spin() } }
+function byValue(host: Host) { const { disk } = host; disk.spin() }
+function byAlias(host: Host) { const { disk: part } = host; part.spin() }
+function byCall() { const { disk } = open(); disk.spin() }
+function byParameter({ disk }: Host) { disk.spin() }
+function byObject({ disk }: { name: string, disk: Disk }) { disk.spin() }
+function callModule() { each() }
+function callObject() { sharpen() }
+function callMember(host: Host) { const { turn } = host; turn() }
+function callParameter({ turn: go }: Host) { go() }
+function hidden(host: Host) { const { turn } = host; return [1].map((turn: any) => turn()) }
+function rewritten(host: Host) { let { turn } = host; turn = () => {}; turn() }
+function defaulted(host: Host) { const { turn = () => {} } = host; turn() }
+function foreign() { const { spin, turn } = missing(); spin(); turn() }
+function inner(host: Host) { { const { disk } = host } const disk = new Decoy(); disk.spin() }
+",
+            ),
+            (
+                "use.js",
+                "import { tools } from './lib'
+const { hone } = tools
+export function plain() { hone() }
+",
+            ),
+        ],
+    )?;
+    let disk = &["spin lib.ts:1"][..];
+    let decoy = &["spin use.ts:3", "spin :3", "turn use.ts:3", "turn :3"][..];
+    for caller in [
+        "byThis",
+        "byValue",
+        "byAlias",
+        "byCall",
+        "byParameter",
+        "byObject",
+    ] {
+        assert_members(&root, caller, disk, decoy)?;
+    }
+    assert_members(&root, "callModule", &["each lib.ts:5"], &["each use.ts:3"])?;
+    for caller in ["callObject", "plain"] {
+        assert_members(&root, caller, &["hone lib.ts:4"], &["hone use.ts:3"])?;
+    }
+    let turn = &["turn lib.ts:2"][..];
+    for caller in ["callMember", "callParameter"] {
+        assert_members(&root, caller, turn, decoy)?;
+    }
+    for caller in ["hidden", "rewritten", "defaulted", "foreign"] {
+        assert_members(&root, caller, &[], turn)?;
+        assert_members(&root, caller, &[], &["turn :2", "spin lib.ts:1"])?;
+        assert_members(&root, caller, &[], decoy)?;
+    }
+    assert_members(&root, "inner", &["spin use.ts:3"], disk)?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Svelte runes leave no reference; what is known about the references behind them stays theirs.
+#[test]
+fn runes_leave_the_references_behind_them_alone() -> TestResult {
+    let root = support::exclusive_dir("receiver-runes")?;
+    write(
+        &root,
+        &[
+            ("store.js", "export class Store { open() {} }\n"),
+            ("Nav.svelte", "<nav></nav>\n"),
+            (
+                "Page.svelte",
+                "<script>
+  import { Store } from './store.js'
+  import Nav from './Nav.svelte'
+  const { children } = $props()
+  function start() { return new Store() }
+  function first() { return [1].map(() => { function step() {} step() }) }
+  function second() { return [1].map(() => { function step() {} step() }) }
+  function draw() { children() }
+</script>
+<Nav />
+",
+            ),
+        ],
+    )?;
+    assert_members(&root, "start", &["Store store.js:1"], &["Nav"])?;
+    assert_members(&root, "draw", &[], &["Store", "Nav"])?;
+    let (one, two) = ("step Page.svelte:6", "step Page.svelte:7");
+    assert_members(&root, "first", &[one], &[two, "step :7"])?;
+    assert_members(&root, "second", &[two], &[one, "step :6"])?;
+    assert_members(&root, "Page", &["Nav Nav.svelte:1"], &[])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// A function with a prototype is a class: its instances, its supertypes and its own members.
 #[test]
 fn constructor_functions_are_classes() -> TestResult {

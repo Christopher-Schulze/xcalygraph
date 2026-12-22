@@ -19,6 +19,7 @@ use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::name::Name;
 use crate::domain::typescript_text;
 use crate::extract::engine::{self, Hooks, Parsed};
+use crate::extract::js_parts::{self, Owner, Part};
 use crate::extract::lang::typescript::{self, DynamicName};
 use crate::extract::narrowing::Guard;
 use crate::extract::require::{self, Modules};
@@ -111,6 +112,7 @@ pub fn extract(
         imports: Vec::new(),
         envs: Vec::new(),
         locals: Vec::new(),
+        parts: Vec::new(),
         literal_impls: Vec::new(),
         returns: Vec::new(),
         matches: 0,
@@ -600,6 +602,17 @@ struct Local {
     forin_left_of: Option<usize>,
 }
 
+/// Names of one object pattern and what it reads from.
+struct RawPart {
+    /// Key and bound name.
+    names: Vec<(Token, Token)>,
+    owner: Owner,
+    vis: Vis,
+    local: bool,
+    function_scoped: bool,
+    fixed: bool,
+}
+
 struct LiteralImpl {
     method_start: usize,
     decl_start: usize,
@@ -644,6 +657,7 @@ struct Skim<'a> {
     dynamic_names: Vec<DynamicName>,
     envs: Vec<RawEnv>,
     locals: Vec<Local>,
+    parts: Vec<RawPart>,
     literal_impls: Vec<LiteralImpl>,
     returns: Vec<(usize, String)>,
     matches: usize,
@@ -900,6 +914,7 @@ struct Snapshot {
     dynamic_names: usize,
     envs: usize,
     locals: usize,
+    parts: usize,
     literal_impls: usize,
     returns: usize,
     frames: usize,
@@ -962,6 +977,7 @@ struct ParamInfo {
 /// Where a variable declaration stands.
 #[derive(Clone, Copy)]
 struct VarScope {
+    fixed: bool,
     var: bool,
     /// Directly in the program, exported or not.
     top: bool,
@@ -2210,6 +2226,33 @@ impl<'a> Skim<'a> {
         }
     }
 
+    /// Names of an object pattern as members of its type or value; a parameter has no `scope`.
+    fn record_parts(
+        &mut self,
+        pattern: &PatternOut,
+        annotation: Option<&TypeInfo>,
+        value: Option<(usize, usize)>,
+        vis: Vis,
+        scope: Option<VarScope>,
+    ) {
+        let annotation = annotation.map(|info| self.slice(info.start, info.end));
+        let value = value.map(|(start, end)| self.slice(start, end));
+        if let Some(owner) = js_parts::owner(self.path, annotation, value) {
+            self.parts.push(RawPart {
+                names: pattern
+                    .members
+                    .iter()
+                    .map(|(key, name)| (*key, name.unwrap_or(*key)))
+                    .collect(),
+                owner,
+                vis,
+                local: scope.is_some(),
+                function_scoped: scope.is_some_and(|scope| scope.var),
+                fixed: scope.is_none_or(|scope| scope.fixed),
+            });
+        }
+    }
+
     fn parse_pattern(&mut self) -> SkimResult<PatternOut> {
         self.parse_pattern_inner(0, false)
     }
@@ -2354,6 +2397,7 @@ impl<'a> Skim<'a> {
         let keyword = self.next_code()?;
         let start = keyword.start as usize;
         let scope = VarScope {
+            fixed: self.text(&keyword) == "const",
             var: self.text(&keyword) == "var",
             top: direct && !ambient && self.at_program(),
             local: direct
@@ -2429,8 +2473,15 @@ impl<'a> Skim<'a> {
             None
         };
         let value = if self.eat_punct(b'=') {
-            self.declarator_value = self.peek_code().ok_or(())?.start as usize;
-            Some(self.nested(Self::parse_assignment_expr)?)
+            let value_start = self.peek_code().ok_or(())?.start as usize;
+            self.declarator_value = value_start;
+            let value = self.nested(Self::parse_assignment_expr)?;
+            if !pattern.members.is_empty() {
+                let vis = Vis::Ancestor(self.last_end, self.current_frame());
+                let value = Some((value_start, self.last_end));
+                self.record_parts(&pattern, type_info.as_ref(), value, vis, Some(scope));
+            }
+            Some(value)
         } else {
             None
         };
@@ -2816,12 +2867,14 @@ impl<'a> Skim<'a> {
         let recorded = (
             self.locals.len(),
             self.bindings.len(),
+            self.parts.len(),
             self.callback_candidates.len(),
         );
         let parsed = parse(self)?;
         self.locals.truncate(recorded.0);
         self.bindings.truncate(recorded.1);
-        self.callback_candidates.truncate(recorded.2);
+        self.parts.truncate(recorded.2);
+        self.callback_candidates.truncate(recorded.3);
         Ok(parsed)
     }
 
@@ -2868,6 +2921,10 @@ impl<'a> Skim<'a> {
             self.nested(Self::parse_assignment_expr)?;
         }
         self.record_pattern_locals(&pattern, !rest, None, None);
+        if !rest && !pattern.members.is_empty() && type_info.is_some() {
+            let vis = Vis::Ancestor(self.last_end, self.current_frame());
+            self.record_parts(&pattern, type_info.as_ref(), None, vis, None);
+        }
         let name = pattern.name.filter(|_| !rest);
         if let Some(name) = name {
             // Untyped parameters are candidates for the callback rule of `finish_call`:
@@ -2924,6 +2981,7 @@ impl<'a> Skim<'a> {
             dynamic_names: self.dynamic_names.len(),
             envs: self.envs.len(),
             locals: self.locals.len(),
+            parts: self.parts.len(),
             literal_impls: self.literal_impls.len(),
             returns: self.returns.len(),
             frames: self.frames.len(),
@@ -2968,6 +3026,7 @@ impl<'a> Skim<'a> {
         self.dynamic_names.truncate(snap.dynamic_names);
         self.envs.truncate(snap.envs);
         self.locals.truncate(snap.locals);
+        self.parts.truncate(snap.parts);
         self.literal_impls.truncate(snap.literal_impls);
         self.returns.truncate(snap.returns);
         self.frames.truncate(snap.frames);
@@ -6463,6 +6522,7 @@ impl<'a> Skim<'a> {
         }
         let keyword = self.next_code()?;
         let var = self.text(&keyword) == "var";
+        let fixed = self.text(&keyword) == "const";
         let start = self.peek_code().ok_or(())?.start as usize;
         let pattern = self.parse_pattern();
         let pattern = pattern?;
@@ -6475,6 +6535,7 @@ impl<'a> Skim<'a> {
         }
         self.push_frame(FrameKind::For, keyword.start as usize);
         let scope = VarScope {
+            fixed,
             var,
             top: false,
             local: false,
@@ -7241,7 +7302,8 @@ impl<'a> Skim<'a> {
             self.bindings.retain(|raw| free(raw.position));
         }
         // References: priority merge per name node, builtins, locals.
-        let refs = self.assemble_refs(&defs, &symbols, &scope_of, hooks);
+        let parts = self.bind_parts();
+        let refs = self.assemble_refs(&defs, &symbols, &scope_of, hooks, &parts);
         // Literal implementations become ImplementLiteral references.
         let mut refs = refs;
         for literal in &self.literal_impls {
@@ -7518,6 +7580,7 @@ impl<'a> Skim<'a> {
         symbols: &[crate::domain::facts::Symbol],
         scope_of: &dyn Fn(usize) -> Option<u32>,
         hooks: &Hooks,
+        parts: &[Part],
     ) -> Vec<AssembledRef> {
         // Priority merge per name-node byte (engine keys refs by node id).
         let mut merged: HashMap<usize, RawRef> = HashMap::default();
@@ -7597,7 +7660,7 @@ impl<'a> Skim<'a> {
             .iter()
             .map(|entry| (entry.position, merged[&entry.position].frame))
             .collect();
-        self.filter_shadowed_refs(&mut assembled, &frames, defs, scope_of);
+        self.filter_shadowed_refs(&mut assembled, &frames, defs, scope_of, parts);
         assembled
     }
 
@@ -7607,10 +7670,21 @@ impl<'a> Skim<'a> {
         frames: &HashMap<usize, usize>,
         defs: &[RawDef],
         scope_of: &dyn Fn(usize) -> Option<u32>,
+        parts: &[Part],
     ) {
         if self.locals.is_empty() {
             return;
         }
+        let bound = |name, position, symbol| js_parts::Bound {
+            name,
+            position,
+            symbol,
+        };
+        let locals = self.locals.iter().map(|l| bound(&l.name, l.byte, false));
+        let symbols = defs.iter().map(|def| bound(&def.name, def.start, true));
+        let writes = self.bindings.iter().filter(|raw| raw.reassignment);
+        let writes = writes.map(|raw| bound(&raw.name, raw.position, false));
+        let calls = js_parts::Calls::new(parts, locals.chain(symbols).chain(writes));
         let bounds: Vec<Option<(usize, usize, usize)>> = self
             .locals
             .iter()
@@ -7685,6 +7759,11 @@ impl<'a> Skim<'a> {
             }
         }
         refs.retain_mut(|entry| {
+            if calls.qualify(&mut entry.reference, entry.position) {
+                let identity = || facts::JS_PART_IDENTITY.to_owned();
+                entry.identity.get_or_insert_with(identity);
+                return true;
+            }
             let reference = &entry.reference;
             let shadowable = matches!(reference.kind, RefKind::Value | RefKind::Call);
             if !shadowable || reference.qualifier.is_some() {
@@ -7718,6 +7797,87 @@ impl<'a> Skim<'a> {
             }
             false
         });
+    }
+
+    /// The names of all object patterns, each also as a binding.
+    fn bind_parts(&mut self) -> Vec<Part> {
+        let mut parts = Vec::new();
+        for raw in std::mem::take(&mut self.parts) {
+            let visible = self.visible(raw.vis, raw.local, raw.function_scoped);
+            for (key, name) in raw.names {
+                let part = Part {
+                    name: self.text(&name).to_owned(),
+                    key: self.text(&key).to_owned(),
+                    position: name.start as usize,
+                    visible: visible.clone(),
+                    owner: raw.owner.clone(),
+                    fixed: raw.fixed,
+                };
+                if let Some(type_name) = part.type_name(self.path) {
+                    self.bindings.push(RawBind {
+                        name: part.name.clone(),
+                        type_name: Some(type_name),
+                        type_info: None,
+                        call: false,
+                        try_result: false,
+                        declared: true,
+                        reassignment: false,
+                        position: part.position,
+                        line: self.line_at(part.position),
+                        vis: Some(raw.vis),
+                        vis_local: raw.local,
+                        vis_function_scoped: raw.function_scoped,
+                        owner: self.owner_key(),
+                        conditional: false,
+                        in_loop: false,
+                    });
+                }
+                parts.push(part);
+            }
+        }
+        parts
+    }
+
+    fn visible(
+        &self,
+        vis: Vis,
+        local: bool,
+        function_scoped: bool,
+    ) -> Option<std::ops::Range<u32>> {
+        let (start, end) = match vis {
+            Vis::ForIn(start, end) => (start, end),
+            Vis::Ancestor(start, frame) => {
+                let mut idx = frame;
+                let end = loop {
+                    let frame = &self.frames[idx];
+                    let function = !frame.signature
+                        && matches!(
+                            frame.kind,
+                            FrameKind::FunctionDecl
+                                | FrameKind::GeneratorFn
+                                | FrameKind::GeneratorDecl
+                                | FrameKind::FunctionExpr
+                                | FrameKind::Arrow
+                                | FrameKind::Method
+                        );
+                    let block = local
+                        && !function_scoped
+                        && matches!(
+                            frame.kind,
+                            FrameKind::StatementBlock | FrameKind::For | FrameKind::ForIn
+                        );
+                    if function || block || frame.kind == FrameKind::Program {
+                        break frame.end;
+                    }
+                    match frame.parent {
+                        Some(parent) => idx = parent,
+                        None => break frame.end,
+                    }
+                };
+                (start, end)
+            }
+        };
+        (start < end && u32::try_from(end).is_ok()).then_some(start as u32..end as u32)
     }
 
     fn assemble_bindings(
@@ -7777,44 +7937,9 @@ impl<'a> Skim<'a> {
                 None if unknown_writes.contains(&index) => String::new(),
                 None => continue,
             };
-            let visibility = match raw.vis {
-                Some(Vis::Ancestor(start, frame)) => {
-                    let mut idx = frame;
-                    let end = loop {
-                        let frame = &self.frames[idx];
-                        let function = !frame.signature
-                            && matches!(
-                                frame.kind,
-                                FrameKind::FunctionDecl
-                                    | FrameKind::GeneratorFn
-                                    | FrameKind::GeneratorDecl
-                                    | FrameKind::FunctionExpr
-                                    | FrameKind::Arrow
-                                    | FrameKind::Method
-                            );
-                        let block = raw.vis_local
-                            && !raw.vis_function_scoped
-                            && matches!(
-                                frame.kind,
-                                FrameKind::StatementBlock | FrameKind::For | FrameKind::ForIn
-                            );
-                        if function || block || frame.kind == FrameKind::Program {
-                            break frame.end;
-                        }
-                        match frame.parent {
-                            Some(parent) => idx = parent,
-                            None => break frame.end,
-                        }
-                    };
-                    (start < end)
-                        .then_some(start as u32..end as u32)
-                        .filter(|_| u32::try_from(end).is_ok())
-                }
-                Some(Vis::ForIn(body_start, end)) => {
-                    (body_start < end).then_some(body_start as u32..end as u32)
-                }
-                None => None,
-            };
+            let visibility = raw
+                .vis
+                .and_then(|vis| self.visible(vis, raw.vis_local, raw.vis_function_scoped));
             facts_bindings.push(Binding {
                 scope: scope_of(raw.position),
                 name: raw.name.clone().into(),

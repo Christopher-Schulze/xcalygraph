@@ -8,7 +8,7 @@
 
 use super::lang;
 use crate::domain::corpus::FileRecord;
-use crate::domain::facts::{Coverage, Facts, Ref, RefKind, SymKind, Symbol};
+use crate::domain::facts::{Coverage, Facts, Ref, RefKind, SourceIdentityKind, SymKind, Symbol};
 use crate::domain::filetype::FileType;
 use crate::extract::engine;
 
@@ -127,12 +127,7 @@ pub fn extract(record: &FileRecord, content: &[u8], capture_identities: bool) ->
                 byte: crate::domain::facts::NO_BYTE,
             });
         }
-        facts.refs.retain(|reference| {
-            !reference
-                .name
-                .strip_prefix('$')
-                .is_some_and(|rune| RUNES.contains(&rune))
-        });
+        drop_runes(&mut facts);
         // Top-level script code and markup run per component instance.
         for reference in &mut facts.refs {
             reference.scope.get_or_insert(component);
@@ -153,6 +148,42 @@ pub fn extract(record: &FileRecord, content: &[u8], capture_identities: bool) ->
         identities,
         incomplete,
     }
+}
+
+/// Remove the references to runes; what the file states about a reference follows it.
+fn drop_runes(facts: &mut Facts) {
+    let mut position = 0u32;
+    let mut dropped: Vec<u32> = Vec::new();
+    facts.refs.retain(|reference| {
+        let rune = reference
+            .name
+            .strip_prefix('$')
+            .is_some_and(|rune| RUNES.contains(&rune));
+        if rune {
+            dropped.push(position);
+        }
+        position += 1;
+        !rune
+    });
+    if dropped.is_empty() {
+        return;
+    }
+    let Some(identities) = facts.source_identities.take() else {
+        return;
+    };
+    let mut identities = identities.into_vec();
+    identities.retain_mut(|identity| {
+        if identity.kind != SourceIdentityKind::Reference {
+            return true;
+        }
+        let before = dropped.partition_point(|&index| index < identity.index);
+        if dropped.get(before) == Some(&identity.index) {
+            return false;
+        }
+        identity.index -= before as u32;
+        true
+    });
+    facts.source_identities = (!identities.is_empty()).then(|| identities.into_boxed_slice());
 }
 
 /// Svelte 5 runes: compiler keywords, no stores.

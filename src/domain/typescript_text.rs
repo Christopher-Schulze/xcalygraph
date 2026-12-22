@@ -63,6 +63,31 @@ pub fn called(function: &str) -> String {
     }
 }
 
+/// Declared type of the member `key` in the object type `{ key: Type; .. }`.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub fn member_type<'a>(object: &'a str, key: &str) -> Option<&'a str> {
+    let body = object.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut ends: Vec<usize> = (*b";,\n")
+        .into_iter()
+        .flat_map(|separator| top_level(body, separator))
+        .collect();
+    ends.sort_unstable();
+    let mut start = 0;
+    for end in ends.into_iter().chain(std::iter::once(body.len())) {
+        let member = body[start..end].trim();
+        start = (end + 1).min(body.len());
+        let member = member.strip_prefix("readonly ").unwrap_or(member);
+        let Some(rest) = member.strip_prefix(key) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if let Some(declared) = rest.strip_prefix('?').unwrap_or(rest).strip_prefix(':') {
+            return Some(declared.trim());
+        }
+    }
+    None
+}
+
 /// Positions of `wanted` outside brackets and string literals; `=>` is no `=`.
 fn top_level(text: &str, wanted: u8) -> impl Iterator<Item = usize> + '_ {
     let bytes = text.as_bytes();

@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 223;
+pub const RESOLVE_VERSION: u32 = 224;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4407,6 +4407,38 @@ impl<'a> Index<'a> {
                 Some(qualifier) => self.resolve_qualified(file, imports, reference, qualifier),
             };
         }
+        if identity == facts::JS_PART_IDENTITY {
+            let Some(owner) = reference.qualifier.as_deref() else {
+                return Outcome::Unresolved;
+            };
+            let outcome = self.resolve_qualified(file, imports, reference, owner);
+            // The name is a local variable: only its owner leads to a function, never the
+            // spelling alone.
+            let owned = || {
+                chains::receiver_steps(owner)
+                    .is_some_and(|steps| self.chain_type(file, imports, reference, &steps).is_ok())
+            };
+            return match outcome {
+                Outcome::Targets(_, Confidence::Exact) => outcome,
+                Outcome::Targets(..) if owned() => outcome,
+                _ => {
+                    // `({ turn }: Host)`: the owner is the type of the parameter.
+                    let Some((types, confidence)) =
+                        self.resolve_type(file, Some(imports), reference.scope, owner)
+                    else {
+                        return Outcome::Unresolved;
+                    };
+                    let members = types.iter().find_map(|&owner| {
+                        let members = self.members(owner, &reference.name);
+                        (!members.is_empty()).then_some(members)
+                    });
+                    members.map_or(Outcome::Unresolved, |members| {
+                        let targets = members.iter().map(|&id| (id, confidence)).collect();
+                        Outcome::Targets(targets, confidence)
+                    })
+                }
+            };
+        }
         if let Some(value) = identity.strip_prefix("js-local:") {
             let Ok(index) = value.parse::<u32>() else {
                 return Outcome::Unresolved;
@@ -6110,7 +6142,8 @@ impl<'a> Index<'a> {
                     return Receiver::External;
                 }
                 None if chains::call_binding(&binding.type_name).is_some()
-                    || binding.type_name.starts_with(facts::PATTERN_BINDING) =>
+                    || binding.type_name.starts_with(facts::PATTERN_BINDING)
+                    || !objc && binding.type_name.starts_with(facts::TYPEOF_PREFIX) =>
                 {
                     return Receiver::Unknown;
                 }
@@ -6439,9 +6472,6 @@ impl<'a> Index<'a> {
             // expression, resolved through the same receiver chain as a member access.
             let chain: smallvec::SmallVec<[&str; 4]> =
                 expression.split('.').map(str::trim).collect();
-            if chain.is_empty() || chain.iter().any(|step| !is_identifier(step)) {
-                return None;
-            }
             let reference = Ref {
                 kind: RefKind::Value,
                 name: Name::new(chain[0]),
@@ -6451,6 +6481,14 @@ impl<'a> Index<'a> {
                 byte: binding.value_byte,
                 arity: facts::NO_ARITY,
             };
+            if chain.iter().any(|step| !is_identifier(step)) {
+                // `const { disk } = open()`: a member of a call result.
+                let steps = chains::receiver_steps(expression)?;
+                return self
+                    .chain_type(file, imports, &reference, &steps)
+                    .ok()
+                    .map(|types| (types, Confidence::Inferred));
+            }
             return match self.receiver_type(file, imports, &reference, &chain) {
                 Receiver::Known(types, type_confidence) => {
                     Some((types, confidence.max(type_confidence)))

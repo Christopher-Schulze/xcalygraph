@@ -3314,6 +3314,33 @@ fn assemble(assembly: Assembly) -> Parsed {
         locals.retain(|local| free(local.node.start_byte()));
         bindings.retain(|_, raw| free(raw.position));
     }
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let parts: Vec<super::js_parts::Part> = if super::bindings::javascript(path) {
+        let mut parts = Vec::new();
+        for local in &locals {
+            let Some(part) = super::js_parts::part(path, local.node, source) else {
+                continue;
+            };
+            if let Some(type_name) = part.type_name(path) {
+                bindings.insert(
+                    local.node.id(),
+                    RawBinding {
+                        name: Some(part.name.as_str().into()),
+                        type_name: Some(type_name.into()),
+                        declared: true,
+                        position: part.position,
+                        line: row(local.node),
+                        visibility: part.visible.clone(),
+                        ..RawBinding::default()
+                    },
+                );
+            }
+            parts.push(part);
+        }
+        parts
+    } else {
+        Vec::new()
+    };
     facts_imports.sort_by(|a, b| {
         (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
             b.line,
@@ -3590,7 +3617,31 @@ fn assemble(assembly: Assembly) -> Parsed {
         // A local shadows every unqualified use of its name (`count := rc.Len; count()`); in
         // Ruby only bare names, since `foo(1)` calls the method even when a local `foo` exists.
         let ruby = path.ends_with(".rb");
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        let calls = {
+            let bound = |name, position, symbol| super::js_parts::Bound {
+                name,
+                position,
+                symbol,
+            };
+            let names = locals.iter();
+            let names = names.map(|l| bound(l.name.as_str(), l.node.start_byte(), false));
+            let symbols = defs.iter().filter_map(|def| {
+                let start = def.node?.start_byte();
+                Some(bound(def.name.as_str(), start, true))
+            });
+            let writes = bindings.values().filter(|raw| raw.reassignment);
+            let writes =
+                writes.filter_map(|raw| Some(bound(raw.name.as_deref()?, raw.position, false)));
+            super::js_parts::Calls::new(&parts, names.chain(symbols).chain(writes))
+        };
         facts_refs.retain_mut(|entry| {
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            if calls.qualify(&mut entry.reference, entry.position) {
+                let identity = || facts::JS_PART_IDENTITY.to_owned();
+                entry.identity.get_or_insert_with(identity);
+                return true;
+            }
             let reference = &entry.reference;
             let shadowable = match reference.kind {
                 RefKind::Value => true,

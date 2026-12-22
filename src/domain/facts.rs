@@ -351,7 +351,10 @@ pub const GO_RESULT_PREFIX: &str = "go-result:";
 pub const GO_RANGE_PREFIX: &str = "range:";
 /// Only variable of a Go range loop: a value of a channel or one-value iterator.
 pub const GO_RANGE_FIRST_PREFIX: &str = "range-first:";
-/// A binding takes the type of an expression (Objective-C `__typeof__`, Go field selection).
+/// Identity of a call `spin()` that `const { spin } = host` turned into `host.spin()`.
+pub const JS_PART_IDENTITY: &str = "js:part";
+/// A binding takes the type of an expression (Objective-C `__typeof__`, Go field selection,
+/// name taken out of a JavaScript object).
 pub const TYPEOF_PREFIX: &str = "typeof:";
 /// A type named in a JSDoc comment, which needs no import to name a class of the project.
 pub const JSDOC_TYPE_PREFIX: &str = "jsdoc:";
