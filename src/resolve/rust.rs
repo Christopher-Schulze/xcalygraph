@@ -22,6 +22,72 @@ struct VariantPattern<'a> {
     scrutinee: Option<&'a str>,
 }
 
+/// A module, and whether its re-exports or its plain `use` lines are asked for a name.
+type UseLines = (u32, bool);
+
+#[derive(Default)]
+struct UsedNames {
+    known: HashMap<UseLines, HashMap<Box<str>, Option<Target>>>,
+    /// The questions in work, outermost first.
+    open: Vec<(UseLines, Box<str>)>,
+    /// The outermost question that a circle led back to since the innermost one started.
+    circle: Option<usize>,
+}
+
+thread_local! {
+    /// Where the `use` lines of modules lead, for the file in work.
+    static USED_NAMES: std::cell::RefCell<UsedNames> = std::cell::RefCell::default();
+}
+
+/// Forgets what the previous file asked.
+pub(super) fn start_file() {
+    USED_NAMES.with_borrow_mut(|names| names.known.clear());
+}
+
+/// Follows the `use` lines of a module to `name` once. Modules can re-export each other: a way
+/// back to a question in work leads nowhere, and what it answers holds only inside that question.
+fn remembered(
+    lines: UseLines,
+    name: &str,
+    follow: impl FnOnce() -> Option<Target>,
+) -> Option<Target> {
+    let ready = USED_NAMES.with_borrow_mut(|names| {
+        if let Some(target) = names.known.get(&lines).and_then(|known| known.get(name)) {
+            return Err(target.clone());
+        }
+        let open =
+            |(asked, asked_name): &(UseLines, Box<str>)| *asked == lines && **asked_name == *name;
+        if let Some(at) = names.open.iter().position(open) {
+            names.circle = Some(names.circle.map_or(at, |outer| outer.min(at)));
+            return Err(None);
+        }
+        names.open.push((lines, name.into()));
+        Ok((names.open.len() - 1, names.circle.take()))
+    });
+    let (at, outer) = match ready {
+        Ok(ready) => ready,
+        Err(target) => return target,
+    };
+    let hits = TYPING_LIMIT_HITS.get();
+    let target = DepthGuard::enter().and_then(|_guard| follow());
+    USED_NAMES.with_borrow_mut(|names| {
+        names.open.pop();
+        let inner = names.circle.filter(|&circle| circle < at);
+        if inner.is_none() && hits == TYPING_LIMIT_HITS.get() {
+            names
+                .known
+                .entry(lines)
+                .or_default()
+                .insert(name.into(), target.clone());
+        }
+        names.circle = match (inner, outer) {
+            (Some(inner), Some(outer)) => Some(inner.min(outer)),
+            (inner, outer) => inner.or(outer),
+        };
+    });
+    target
+}
+
 /// Whether the module `key` lies in the module `outer`.
 fn rust_encloses(outer: &str, key: &str) -> bool {
     key.strip_prefix(outer)
@@ -100,6 +166,21 @@ impl<'a> Index<'a> {
         {
             return true;
         }
+        // Nothing outside a function names a type declared in its body.
+        let body = target.parent;
+        if self
+            .symbols
+            .get(body as usize)
+            .is_some_and(|symbol| symbol.kind.is_callable())
+            && !std::iter::successors(Some(candidate.parent), |&parent| {
+                self.symbols
+                    .get(parent as usize)
+                    .map(|symbol| symbol.parent)
+            })
+            .any(|parent| parent == body)
+        {
+            return false;
+        }
         let Some(_guard) = DepthGuard::enter() else {
             return false;
         };
@@ -108,6 +189,7 @@ impl<'a> Index<'a> {
     }
 
     pub(super) fn rust_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
+        start_file();
         for import in &facts.imports {
             let segments: Vec<&str> = import.spec.split("::").filter(|s| !s.is_empty()).collect();
             let Some(name) = import.names.first() else {
@@ -245,11 +327,10 @@ impl<'a> Index<'a> {
                     .names
                     .entry(symbol.name.to_string())
                     .or_insert(Target::Module(child));
-                for (other, &other_module) in self.modules.file_module.iter().enumerate() {
-                    if other_module == child {
-                        imports.files.push((file, other as u32));
-                    }
-                }
+                let children = self.modules.files_of(child);
+                imports
+                    .files
+                    .extend(children.iter().map(|&other| (file, other)));
             }
         }
         self.rust_glob_names(file, &key, imports);
@@ -1010,8 +1091,13 @@ impl<'a> Index<'a> {
     /// What a plain `use` line of `module` names `name`: visible in the module and below it.
     fn rust_private_use(&self, file: u32, module: u32, name: &str) -> Option<Target> {
         let own = &self.modules.modules[self.module_of(file) as usize].key;
-        let _guard = (rust_encloses(&self.modules.modules[module as usize].key, own))
-            .then(DepthGuard::enter)??;
+        if !rust_encloses(&self.modules.modules[module as usize].key, own) {
+            return None;
+        }
+        remembered((module, false), name, || self.rust_use_of(module, name))
+    }
+
+    fn rust_use_of(&self, module: u32, name: &str) -> Option<Target> {
         self.modules
             .files_of(module)
             .iter()
@@ -1041,8 +1127,11 @@ impl<'a> Index<'a> {
 
     /// What a module re-exports as `name`: `pub use` items and globs, `pub extern crate`.
     fn rust_reexport(&self, module: u32, name: &str) -> Option<Target> {
-        let _guard = DepthGuard::enter()?;
         let files = self.rust_reexporting.get(&module)?;
+        remembered((module, true), name, || self.rust_reexport_in(files, name))
+    }
+
+    fn rust_reexport_in(&self, files: &[u32], name: &str) -> Option<Target> {
         // An explicit item shadows every glob, whatever the order of the `use` lines.
         for globs in [false, true] {
             for &file in files {

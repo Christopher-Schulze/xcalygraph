@@ -216,21 +216,17 @@ mod section {
     pub const AMBIGUOUS: usize = 19;
     pub const INTERFACE_GROUPS: usize = 20;
     pub const SITES: usize = 21;
-    /// Per-file surface hashes in permuted file order (TASK 217 tier 1 gate).
+    /// Per-file surface hashes in permuted file order (TASK 217).
     pub const SURFACE_HASHES: usize = 22;
     /// (permuted file, name string id) pairs, before the global sort and dedup.
     pub const AMBIGUOUS_BY_FILE: usize = 23;
-    /// Sorted name-mention hash58 keys (TASK 217 tier-2 closure index).
-    pub const NAME_HASHES: usize = 24;
-    /// Records-order file index per `NAME_HASHES` entry.
-    pub const NAME_FILES: usize = 25;
     /// Per-directory bulk-listing fingerprints, sorted by path (TASK 232).
-    pub const DIR_FINGERPRINTS: usize = 26;
+    pub const DIR_FINGERPRINTS: usize = 24;
     /// Consulted rule files, sorted by path (TASK 232).
-    pub const RULE_INPUTS: usize = 27;
-    pub const OCCURRENCE_GROUPS: usize = 28;
-    pub const OCCURRENCES: usize = 29;
-    pub const COUNT: usize = 30;
+    pub const RULE_INPUTS: usize = 25;
+    pub const OCCURRENCE_GROUPS: usize = 26;
+    pub const OCCURRENCES: usize = 27;
+    pub const COUNT: usize = 28;
     /// Per-segment sections of the image format, after the global slots. The global
     /// SYMBOLS/FORWARD/REVERSE slots stay empty in an image.
     pub const SEG_KINDS: usize = 7;
@@ -705,7 +701,6 @@ fn permute(mut graph: Graph) -> (Graph, SegmentRanges, Vec<u32>) {
 pub fn build_image<R>(
     graph: Graph,
     surface_hashes: &[u64],
-    name_mentions: &[(u64, u32)],
     dir_fingerprints: &[DirFingerprint],
     rule_inputs: &[RuleInput],
     sink: impl FnOnce(&[&[u8]]) -> R,
@@ -743,10 +738,6 @@ pub fn build_image<R>(
     sections[section::AMBIGUOUS] = bytemuck::cast_slice(&built.ambiguous);
     sections[section::SURFACE_HASHES] = bytemuck::cast_slice(&hashes);
     sections[section::AMBIGUOUS_BY_FILE] = bytemuck::cast_slice(&built.ambiguous_by_file);
-    let mention_hashes: Vec<u64> = name_mentions.iter().map(|&(hash, _)| hash).collect();
-    let mention_files: Vec<u32> = name_mentions.iter().map(|&(_, file)| file).collect();
-    sections[section::NAME_HASHES] = bytemuck::cast_slice(&mention_hashes);
-    sections[section::NAME_FILES] = bytemuck::cast_slice(&mention_files);
     sections[section::DIR_FINGERPRINTS] = bytemuck::cast_slice(&built.dir_fingerprints);
     sections[section::RULE_INPUTS] = bytemuck::cast_slice(&built.rule_inputs);
     sections[section::INTERFACE_GROUPS] = bytemuck::cast_slice(&built.interface_groups);
@@ -1489,7 +1480,7 @@ impl Derived {
         self.slice(section::FILES)
     }
 
-    /// Per-file surface hashes in permuted file order (TASK 217 tier 1 gate).
+    /// Per-file surface hashes in permuted file order (TASK 217).
     pub fn surface_hashes(&self) -> &[u64] {
         self.slice(section::SURFACE_HASHES)
     }
@@ -1497,16 +1488,6 @@ impl Derived {
     /// (permuted file, name string id) pairs, before the global sort and dedup.
     pub fn ambiguous_by_file(&self) -> &[[u32; 2]] {
         self.slice(section::AMBIGUOUS_BY_FILE)
-    }
-
-    /// Sorted name-mention hash58 keys (TASK 217 tier-2 closure index).
-    pub fn name_hashes(&self) -> &[u64] {
-        self.slice(section::NAME_HASHES)
-    }
-
-    /// Records-order file index per [`Derived::name_hashes`] entry.
-    pub fn name_files(&self) -> &[u32] {
-        self.slice(section::NAME_FILES)
     }
 
     /// Per-directory bulk-listing fingerprints, sorted by path (TASK 232).
@@ -1519,7 +1500,7 @@ impl Derived {
         self.slice(section::RULE_INPUTS)
     }
 
-    /// Block-verifies every section a tier-1 reconstruction reads for `segments`
+    /// Block-verifies every section a reconstruction reads for `segments`
     /// (plus the global file/site/stale/name tables); any mismatch sends the
     /// refresh down the full path instead of trusting degraded accessor results.
     pub fn verify_reconstruction_sections(&self, segments: &[usize]) -> bool {
@@ -1531,8 +1512,6 @@ impl Derived {
             section::OCCURRENCES,
             section::SITES,
             section::STALE,
-            section::NAME_HASHES,
-            section::NAME_FILES,
         ];
         for &segment in segments {
             sections.extend([
@@ -2203,7 +2182,7 @@ mod tests {
         };
         let root = crate::infra::testdir::TestDir::new("derived-image-roundtrip")?;
         let path = root.path().join("derived");
-        let bytes = build_image(graph, &[], &[], &[], &[], |sections| {
+        let bytes = build_image(graph, &[], &[], &[], |sections| {
             crate::infra::store::container::build(Kind::Image, sections)
         });
         fs::write(&path, &bytes)?;

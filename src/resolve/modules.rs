@@ -28,11 +28,13 @@ pub struct ModuleMap {
     /// Files of each module in ascending file order; the inverse of `file_module`.
     module_files: Vec<Vec<u32>>,
     pub by_key: HashMap<String, u32>,
-    /// Go module paths (from `go.mod`) with their directory, longest first.
-    pub go_modules: Vec<(String, String)>,
-    /// Rust crates: directory and crate name.
-    pub crates: Vec<(String, String)>,
+    /// Go module path of each directory with a `go.mod`.
+    go_modules: HashMap<String, String>,
+    /// Name of the Rust crate in each crate directory.
+    crates: HashMap<String, String>,
     rust_target_roots: HashMap<String, CargoRootKind>,
+    /// Explicit Cargo target root of each directory that holds one, conventional `src/` excluded.
+    rust_target_dirs: HashMap<String, String>,
     /// Exact file target for each Rust `#[path] mod` reference, keyed by (source file, ref index).
     pub rust_path_targets: HashMap<(u32, u32), u32>,
     /// Module target for each unambiguous Rust `#[path] mod` declaration.
@@ -68,14 +70,8 @@ impl ModuleMap {
 
     /// The explicit Cargo target root outside `src/` whose directory holds `path`.
     pub fn rust_target_root_of(&self, path: &str) -> Option<&str> {
-        self.rust_target_roots
-            .keys()
-            .filter(|root| {
-                let directory = parent_dir(root);
-                !rust_conventional_source_dir(self, directory)
-                    && path.starts_with(&format!("{directory}/"))
-            })
-            .max_by_key(|root| root.len())
+        ancestors(path)
+            .find_map(|directory| self.rust_target_dirs.get(directory))
             .map(String::as_str)
     }
 
@@ -89,8 +85,8 @@ impl ModuleMap {
 }
 
 pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
-    let mut go_modules: Vec<(String, String)> = Vec::new();
-    let mut crates: Vec<(String, String)> = Vec::new();
+    let mut go_modules: HashMap<String, String> = HashMap::default();
+    let mut crates: HashMap<String, String> = HashMap::default();
     let mut rust_target_roots = HashMap::default();
     for (record, facts) in files.iter().zip(facts) {
         let Some(manifest) = facts.as_ref().and_then(|facts| facts.manifest.as_ref()) else {
@@ -100,12 +96,12 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
         match role::file_name(&record.path) {
             "go.mod" => {
                 if let Some(module) = &manifest.module {
-                    go_modules.push((module.clone(), dir));
+                    go_modules.insert(dir, module.clone());
                 }
             }
             "Cargo.toml" => {
                 if let Some(name) = &manifest.module {
-                    crates.push((dir, name.replace('-', "_")));
+                    crates.insert(dir, name.replace('-', "_"));
                 }
                 for root in &manifest.rust_target_roots {
                     let Some(path) = append_root_relative(parent_dir(&record.path), &root.path)
@@ -125,8 +121,6 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
             _ => {}
         }
     }
-    go_modules.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.cmp(b)));
-    crates.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.cmp(b)));
     let mut map = ModuleMap {
         modules: Vec::new(),
         file_module: Vec::with_capacity(files.len()),
@@ -135,9 +129,11 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
         go_modules,
         crates,
         rust_target_roots,
+        rust_target_dirs: HashMap::default(),
         rust_path_targets: HashMap::default(),
         rust_path_modules: HashMap::default(),
     };
+    map.rust_target_dirs = rust_target_dirs(&map);
     let rust_path_refs = rust_module_path_refs(facts);
     let (root_scopes, target_scopes) = rust_target_method_scopes(files, &map);
     let base_infos: Vec<ModuleInfo> = files
@@ -224,7 +220,7 @@ fn rust_target_method_scopes(
             continue;
         }
         let (crate_dir, _) = rust_crate(map, &record.path);
-        if !map.crates.iter().any(|(dir, _)| dir == &crate_dir) {
+        if !map.crates.contains_key(&crate_dir) {
             continue;
         }
         let relative = record
@@ -246,7 +242,7 @@ fn record_rust_target_scope(
     targets: &mut HashMap<String, Option<String>>,
 ) {
     let (crate_dir, crate_name) = rust_crate(map, path);
-    if !map.crates.iter().any(|(dir, _)| dir == &crate_dir) {
+    if !map.crates.contains_key(&crate_dir) {
         return;
     }
     let relative = path
@@ -291,7 +287,7 @@ fn apply_rust_target_method_scope(
         None => {}
     }
     let (crate_dir, _) = rust_crate(map, &record.path);
-    if !map.crates.iter().any(|(dir, _)| dir == &crate_dir) {
+    if !map.crates.contains_key(&crate_dir) {
         return;
     }
     let relative = record
@@ -1105,18 +1101,9 @@ fn module_of(map: &ModuleMap, record: &FileRecord, facts: Option<&Facts>) -> Mod
 
 /// Go import path of a package directory, from the nearest `go.mod`.
 pub fn go_import_path(map: &ModuleMap, dir: &str) -> String {
-    for (module, module_dir) in &map.go_modules {
-        if module_dir.is_empty() {
-            return join_path(module, dir);
-        }
-        if dir == module_dir {
-            return module.clone();
-        }
-        if let Some(rest) = dir
-            .strip_prefix(module_dir.as_str())
-            .and_then(|rest| rest.strip_prefix('/'))
-        {
-            return join_path(module, rest);
+    for module_dir in std::iter::once(dir).chain(ancestors(dir)) {
+        if let Some(module) = map.go_modules.get(module_dir) {
+            return join_path(module, dir[module_dir.len()..].trim_start_matches('/'));
         }
     }
     format!("dir:{dir}")
@@ -1130,29 +1117,42 @@ fn join_path(base: &str, rest: &str) -> String {
     }
 }
 
+/// The directories that hold `path`, innermost first, the root (empty) last.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(parent_dir(path)), |directory| {
+        (!directory.is_empty()).then(|| parent_dir(directory))
+    })
+}
+
+/// [`ModuleMap::rust_target_dirs`]; of several roots in one directory the longest path decides.
+fn rust_target_dirs(map: &ModuleMap) -> HashMap<String, String> {
+    let mut roots: Vec<&String> = map.rust_target_roots.keys().collect();
+    roots.sort_unstable_by_key(|root| (root.len(), std::cmp::Reverse(root.as_str())));
+    roots
+        .into_iter()
+        .map(|root| (parent_dir(root), root))
+        .filter(|(directory, _)| {
+            !directory.is_empty() && !rust_conventional_source_dir(map, directory)
+        })
+        .map(|(directory, root)| (directory.to_owned(), root.clone()))
+        .collect()
+}
+
 /// Crate directory and name of a Rust file; without a `Cargo.toml` the crate is `crate`.
 pub fn rust_crate(map: &ModuleMap, path: &str) -> (String, String) {
-    for (dir, name) in &map.crates {
-        if dir.is_empty() || path.starts_with(&format!("{dir}/")) {
-            return (dir.clone(), name.clone());
-        }
-    }
-    (String::new(), "crate".to_owned())
+    ancestors(path)
+        .find_map(|directory| map.crates.get_key_value(directory))
+        .map_or_else(
+            || (String::new(), "crate".to_owned()),
+            |(directory, name)| (directory.clone(), name.clone()),
+        )
 }
 
 /// Module path of a Rust file: below an explicit Cargo target root outside `src/`
 /// (`[[bin]] path = "crates/core/main.rs"`) the root's directory is the module root.
 fn rust_module_path_in(map: &ModuleMap, path: &str, relative: &str) -> String {
-    let root_directory = map
-        .rust_target_roots
-        .keys()
-        .map(|root| parent_dir(root))
-        .filter(|directory| {
-            !directory.is_empty()
-                && !rust_conventional_source_dir(map, directory)
-                && path.starts_with(&format!("{directory}/"))
-        })
-        .max_by_key(|directory| directory.len());
+    let root_directory =
+        ancestors(path).find(|directory| map.rust_target_dirs.contains_key(*directory));
     match root_directory {
         Some(directory) => {
             let inner = path[directory.len() + 1..].trim_end_matches(".rs");
@@ -1164,17 +1164,9 @@ fn rust_module_path_in(map: &ModuleMap, path: &str, relative: &str) -> String {
 }
 
 fn rust_conventional_source_dir(map: &ModuleMap, directory: &str) -> bool {
-    let crate_dir = map
-        .crates
-        .iter()
-        .map(|(dir, _)| dir.as_str())
-        .find(|dir| {
-            dir.is_empty()
-                || directory == *dir
-                || directory
-                    .strip_prefix(*dir)
-                    .is_some_and(|suffix| suffix.starts_with('/'))
-        })
+    let crate_dir = std::iter::once(directory)
+        .chain(ancestors(directory))
+        .find(|directory| map.crates.contains_key(*directory))
         .unwrap_or("");
     directory
         .strip_prefix(crate_dir)

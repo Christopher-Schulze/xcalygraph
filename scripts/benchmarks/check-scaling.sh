@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Fail when extraction cost grows faster than linearly with file size; the gate runs this so a
-# per-reference or per-import rescan cannot pass unnoticed (the instruction guard sees only its
-# blessed corpus). Per language one generated file at size N and 4N: linear work retires about
+# Fail when extraction or resolution cost grows faster than linearly with the input; the gate runs
+# this so a rescan per reference, import or file cannot pass unnoticed (the instruction guard sees
+# only its blessed corpus). Per case one generated tree at size N and 4N: linear work retires about
 # 4x the instructions, a quadratic pass about 16x; above MAX_RATIO the check fails.
 # Usage: scripts/benchmarks/check-scaling.sh BINARY
 # Where /usr/bin/time reports no retired instructions (Linux), it says so and passes.
@@ -70,9 +70,28 @@ def rust_chains(links):
         lines.append("    let y%d = B::new()%s.done();" % (c, ".s(x)" * links))
     return "\n".join(lines + ["    y0", "}"])
 
+def rust_local_types(n):
+    lines = ["pub trait Show { fn show(&self) -> u32; }"]
+    lines += [f"pub fn f{i}(x: u32) -> u32 {{ struct Local(u32); impl Show for Local {{ fn show(&self) -> u32 {{ let inner: &Local = self; inner.0 }} }} Local(x).show() }}" for i in range(n)]
+    return "\n".join(lines)
+
+def rust_crates(root, n):
+    for i in range(n):
+        crate = root / f"crate{i}"
+        (crate / "tool").mkdir(parents=True)
+        (crate / "src").mkdir()
+        (crate / "Cargo.toml").write_text(f'[package]\nname = "crate{i}"\nversion = "0.1.0"\n[[bin]]\nname = "tool{i}"\npath = "tool/entry.rs"\n')
+        (crate / "src/lib.rs").write_text("mod part;\npub use part::run;\n")
+        (crate / "src/part.rs").write_text("pub fn run() {}\n")
+        (crate / "tool/entry.rs").write_text(f"mod step;\nfn main() {{ step::go(); crate{i}::run(); }}\n")
+        (crate / "tool/step.rs").write_text("pub fn go() {}\n")
+
+for scale, size in (("small", 100), ("large", 400)):
+    rust_crates(work / f"rust-crates-{scale}", size)
 for name, extension, generate in [
     ("javascript", "js", javascript), ("typescript", "ts", typescript), ("python", "py", python),
     ("rust", "rs", rust), ("go", "go", go), ("lua", "lua", lua),
+    ("rust-local-types", "rs", rust_local_types),
 ]:
     for scale, size in (("small", 50), ("large", 200)):
         root = work / f"{name}-{scale}"
@@ -102,7 +121,7 @@ measure() {
 }
 
 failed=0
-for language in javascript typescript python rust go lua rust-chains; do
+for language in javascript typescript python rust go lua rust-chains rust-local-types rust-crates; do
   small="$(measure "${work}/${language}-small")"
   large="$(measure "${work}/${language}-large")"
   if [[ -z "${small}" || -z "${large}" ]]; then
@@ -115,7 +134,7 @@ for language in javascript typescript python rust go lua rust-chains; do
     large="$(measure "${work}/${language}-large")"
   fi
   if (( large > small * MAX_RATIO )); then
-    echo "check-scaling.sh: ${language} extraction grows superlinearly: 4x input retires $(( large * 10 / small / 10 )).$(( large * 10 / small % 10 ))x instructions (limit ${MAX_RATIO}x)" >&2
+    echo "check-scaling.sh: ${language} grows superlinearly: 4x input retires $(( large * 10 / small / 10 )).$(( large * 10 / small % 10 ))x instructions (limit ${MAX_RATIO}x)" >&2
     failed=1
   fi
 done

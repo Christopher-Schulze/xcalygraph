@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 217;
+pub const RESOLVE_VERSION: u32 = 218;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -280,21 +280,19 @@ pub fn build(files: &[FileRecord], mut facts: Vec<Option<Box<Facts>>>) -> Graph 
         },
         modules,
         None,
-        false,
     );
     finish(graph, &mut facts)
 }
 
 /// Rebuilds the graph resolving only `dirty` files; every other file's outcome is
-/// reconstructed from the previous image through `clean` (TASK 217 tier 1). The
-/// caller guarantees the tier conditions (same file set, unchanged surfaces), under
+/// reconstructed from the previous image through `clean` (TASK 217). The
+/// caller guarantees the conditions (same file set, unchanged surfaces), under
 /// which clean outcomes are identical to a full resolution.
 pub fn build_with_clean(
     files: &[FileRecord],
     mut facts: Vec<Option<Box<Facts>>>,
     dirty: &BTreeSet<u32>,
     clean: &dyn CleanResolution,
-    expand_closure: bool,
 ) -> Graph {
     let (refs, modules) = input_parts(files, &mut facts);
     let surfaces: Vec<Option<Surface<'_>>> = facts
@@ -310,7 +308,6 @@ pub fn build_with_clean(
         },
         modules,
         Some((dirty, clean)),
-        expand_closure,
     );
     finish(graph, &mut facts)
 }
@@ -345,8 +342,8 @@ fn finish(mut graph: Graph, facts: &mut Vec<Option<Box<Facts>>>) -> Graph {
 }
 
 /// Clean files' resolution outcomes, reconstructed from the previous image by the
-/// caller (TASK 217 tier 1). `imported_modules` and `externals` are not part of the
-/// reconstruction: they come from the file's import environment, which the tier-1
+/// caller (TASK 217). `imported_modules` and `externals` are not part of the
+/// reconstruction: they come from the file's import environment, which this
 /// path rebuilds exactly like the full path.
 pub trait CleanResolution: Send + Sync {
     fn edges(&self, file: u32) -> Vec<Edge>;
@@ -395,7 +392,6 @@ fn resolve(
     input: &Input,
     modules: modules::ModuleMap,
     clean: Option<(&BTreeSet<u32>, &dyn CleanResolution)>,
-    expand_closure: bool,
 ) -> Graph {
     let mut index = Index::new(input, modules);
     crate::infra::alloc_stats::stage("resolve-index");
@@ -420,39 +416,12 @@ fn resolve(
     }
     index.link_implementations();
     crate::infra::alloc_stats::stage("resolve-link");
-    // Tier-2 closure (TASK 217): one expansion level over the seed set — module
-    // mates and importers of seed files also re-resolve, because module tables and
-    // cross-module lookups for unchanged names can route through a seed file.
-    let effective_dirty: BTreeSet<u32> = match clean {
-        Some((seed, _)) if expand_closure => {
-            let mut set = seed.clone();
-            let seed_modules: BTreeSet<u32> =
-                seed.iter().map(|&file| index.module_of(file)).collect();
-            for &file in seed.iter() {
-                for &mate in index.modules.files_of(index.module_of(file)) {
-                    set.insert(mate);
-                }
-            }
-            for (file, env) in index.file_imports.iter().enumerate() {
-                if env
-                    .modules
-                    .iter()
-                    .any(|module| seed_modules.contains(module))
-                {
-                    set.insert(file as u32);
-                }
-            }
-            set
-        }
-        Some((seed, _)) => seed.clone(),
-        None => BTreeSet::new(),
-    };
     let resolved: Vec<Resolved> = (0..input.files.len())
         .into_par_iter()
         .map(|file| {
             let file = file as u32;
             match clean {
-                Some((_, source)) if !effective_dirty.contains(&file) => {
+                Some((dirty, source)) if !dirty.contains(&file) => {
                     clean_resolved(file, &index.file_imports[file as usize], source)
                 }
                 _ => index.resolve_file(file, &index.file_imports[file as usize]),
@@ -1787,6 +1756,21 @@ impl<'a> Index<'a> {
         ancestors.into()
     }
 
+    /// Whether [`Self::members_direct`] of the type has `method`.
+    fn is_member_direct(&self, type_symbol: u32, method: u32) -> bool {
+        let owner = &self.symbols[type_symbol as usize];
+        let name = self.symbols[method as usize].name.as_str();
+        if self.file_type(owner.file) != Some(FileType::Rust) || owner.kind == SymKind::Mod {
+            return self.members_direct(type_symbol, name).contains(&method);
+        }
+        // Many types of one name (`struct Print` in every function) need one owner checked.
+        let scope = self.scope_ids[self.module_of(owner.file) as usize];
+        self.methods
+            .get(&(scope, owner.name.as_str(), name))
+            .is_some_and(|methods| methods.contains(&method))
+            && self.rust_impl_owner_matches(type_symbol, method)
+    }
+
     fn members_direct(&self, type_symbol: u32, name: &str) -> Ids {
         let symbol = &self.symbols[type_symbol as usize];
         if symbol.kind == SymKind::Mod {
@@ -2776,6 +2760,7 @@ impl<'a> Index<'a> {
         let file_type = self.input.files[file as usize].file_type;
         if file_type == Some(FileType::Rust) {
             rust_values::start_file();
+            rust::start_file();
         }
         if !is_document {
             for key in &facts.config_keys {
@@ -4131,7 +4116,7 @@ impl<'a> Index<'a> {
         method.parent == target
             || method.kind == SymKind::Method
                 && self.symbols[target as usize].kind.is_type()
-                && self.members_direct(target, &method.name).contains(&source)
+                && self.is_member_direct(target, source)
     }
 
     fn resolve_supertype(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
@@ -6869,6 +6854,7 @@ impl<'a> Index<'a> {
     /// Explicit `implements` (Rust `impl Trait for Type`), declared supertypes, and Go method
     /// sets satisfying interfaces (inferred).
     fn link_implementations(&mut self) {
+        rust::start_file();
         let (pairs, inherited) = self.implementation_candidates();
         self.store_implementations(pairs, inherited);
         // Structural pairs run after the declared supertypes are stored: Go interface

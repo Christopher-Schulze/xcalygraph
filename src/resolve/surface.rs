@@ -4,7 +4,8 @@
 //! returns, search text, envs, texts) cannot leak across files.
 
 use crate::domain::facts::{
-    Coverage, Fields, Import, Manifest, SourceIdentity, SourceIdentityKind, SymKind, Symbol,
+    Coverage, Fields, Import, Manifest, RefKind, SourceIdentity, SourceIdentityKind, SymKind,
+    Symbol, rust_module_path_ref_context,
 };
 use crate::domain::name::Name;
 
@@ -100,11 +101,12 @@ impl<'a> Surface<'a> {
 }
 
 /// Content hash of everything resolution may learn about a file from another file
-/// (TASK 217 tier 1): surface symbols, imports, package, manifest strings, source
-/// identities, fields, declared returns, coverage and the implement/contract
-/// references that feed implementation pairing. Symbol lines are excluded: they do
-/// not change resolution identity, and the edited file itself is re-resolved.
-/// Body text, search terms and local bindings are excluded by construction.
+/// (TASK 217): surface symbols, imports, package, manifest strings, source identities,
+/// fields, enum payloads, declared returns, declared and module-level bindings, coverage,
+/// and the references other files read: supertypes, implementations, contracts, `#[path]`
+/// modules and the calls in a macro body. Symbol lines are excluded: they do not change
+/// resolution identity, and the edited file itself is re-resolved. Body text, search terms
+/// and inferred local bindings are excluded by construction.
 pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
     use std::hash::Hasher;
 
@@ -187,15 +189,40 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
         hasher.write_u32(*scope);
         text(&mut hasher, type_name);
     }
+    for field in &facts.variant_fields {
+        hasher.write_u32(field.owner);
+        text(&mut hasher, field.variant.as_str());
+        hasher.write_u32(field.index);
+        text(&mut hasher, &field.type_name);
+    }
+    for binding in &facts.bindings {
+        if binding.declared || binding.scope.is_none() {
+            hasher.write_u32(binding.scope.map_or(0, |scope| scope + 1));
+            text(&mut hasher, binding.name.as_str());
+            text(&mut hasher, binding.type_name.as_str());
+        }
+    }
     for reference in &facts.refs {
-        if matches!(
-            reference.kind,
-            crate::domain::facts::RefKind::Implement
-                | crate::domain::facts::RefKind::ImplementLiteral
-                | crate::domain::facts::RefKind::Contract
-        ) {
+        let visible = match reference.kind {
+            RefKind::Inherit
+            | RefKind::Implement
+            | RefKind::ImplementLiteral
+            | RefKind::Contract => true,
+            RefKind::Path => reference
+                .qualifier
+                .as_deref()
+                .and_then(rust_module_path_ref_context)
+                .is_some(),
+            RefKind::Call => reference
+                .scope
+                .and_then(|scope| facts.symbols.get(scope as usize))
+                .is_some_and(|symbol| symbol.kind() == SymKind::Macro),
+            _ => false,
+        };
+        if visible {
             hasher.write_u8(reference.kind as u8);
             hasher.write_u32(reference.scope.map_or(0, |scope| scope + 1));
+            hasher.write_u8(reference.arity);
             text(&mut hasher, reference.name.as_str());
             match reference.qualifier {
                 Some(qualifier) => text(&mut hasher, qualifier.as_str()),
@@ -216,7 +243,7 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::facts::{Facts, Ref, RefKind, Symbol};
+    use crate::domain::facts::{Facts, Ref, Symbol};
 
     fn symbol(name: &str, signature: &str, line: u32) -> Symbol {
         Symbol {
