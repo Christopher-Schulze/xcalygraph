@@ -734,3 +734,241 @@ pub fn nested(config: &Config) -> Mode { Mode::Slow }
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Callees and used names (`> ` lines) that each function shows, and names it must not show.
+type Expected<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+
+fn assert_outgoing(root: &std::path::Path, cases: &[Expected]) -> Result<(), Box<dyn Error>> {
+    for (name, wanted, absent) in cases {
+        let text = shown(root, name)?;
+        let edges: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("> ") || line.starts_with(">? "))
+            .collect();
+        let has = |target: &str| {
+            edges
+                .iter()
+                .any(|edge| edge.split(' ').nth(1) == Some(target))
+        };
+        for target in *wanted {
+            assert!(has(target), "{name} misses {target}: {text}");
+        }
+        for target in *absent {
+            assert!(!has(target), "{name} must not reach {target}: {text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rust_traits_add_methods_to_types_of_other_crates() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-extension-traits",
+        &[
+            ("src/lib.rs", "pub mod ext;\npub mod run;\npub mod blind;\n"),
+            (
+                "src/ext.rs",
+                r#"use http::{Request, Response, Uri};
+pub struct Agent;
+impl Agent { pub fn launch(&self) {} }
+pub struct Body;
+impl Body { pub fn read_all(&mut self) {} }
+pub trait UriExt { fn ensure_valid(&self); fn len(&self) -> usize; }
+impl UriExt for Uri { fn ensure_valid(&self) {} fn len(&self) -> usize { 0 } }
+pub trait RequestExt<S> {
+    fn with_default_agent(self) -> Agent where Self: Sized { self.with_agent() }
+    fn with_agent(self) -> Agent;
+}
+impl<S> RequestExt<S> for Request<S> { fn with_agent(self) -> Agent { Agent } }
+pub trait Matcher { fn find_at(&self); }
+impl<M: Matcher> Matcher for &M { fn find_at(&self) { (*self).find_at() } }
+pub fn call() -> Result<Response<Body>, ()> { Err(()) }
+"#,
+            ),
+            (
+                "src/run.rs",
+                r#"use crate::ext::{call, RequestExt, UriExt};
+use http::{Request, Uri};
+pub fn declared(uri: &Uri) { uri.ensure_valid(); }
+pub fn chained(url: &str) { Request::builder().uri(url).body(()).unwrap().with_agent().launch(); }
+pub fn defaulted(url: &str) { Request::builder().uri(url).body(()).unwrap().with_default_agent().launch(); }
+pub fn standard(names: Vec<String>) -> usize { names.len() }
+pub fn body() { call().unwrap().body_mut().read_all(); }
+pub fn direct() { call().unwrap().read_all(); }
+pub fn bounded(regex: &pcre2::Regex) { use crate::ext::Matcher; regex.find_at(); }
+"#,
+            ),
+            (
+                "src/blind.rs",
+                "use http::Uri;\npub fn unseen(uri: &Uri) { uri.ensure_valid(); }\n",
+            ),
+        ],
+    )?;
+    assert_outgoing(
+        &root,
+        &[
+            ("declared", &["Uri::ensure_valid"], &[]),
+            ("chained", &["Request::with_agent", "Agent::launch"], &[]),
+            (
+                "defaulted",
+                &["RequestExt::with_default_agent", "Agent::launch"],
+                &[],
+            ),
+            ("standard", &[], &["Uri::len", "UriExt::len"]),
+            // The only project type behind a call on `Response<Body>`, never on the value itself.
+            ("body", &["call", "Body::read_all"], &[]),
+            ("direct", &["call"], &["Body::read_all"]),
+            ("unseen", &[], &["Uri::ensure_valid"]),
+            ("bounded", &[], &["M::find_at", "Matcher::find_at"]),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn rust_impls_for_owning_pointers_answer_before_the_pointee() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-pointer-impls",
+        &[(
+            "src/lib.rs",
+            r#"pub trait Transport { fn is_open(&mut self) -> bool; }
+impl<T: Transport + ?Sized> Transport for Box<T> {
+    fn is_open(&mut self) -> bool { (**self).is_open() }
+}
+pub struct Pool { transport: Box<dyn Transport> }
+impl Pool { pub fn boxed(&mut self) -> bool { self.transport.is_open() } }
+pub fn borrowed(transport: &mut dyn Transport) -> bool { transport.is_open() }
+pub enum Either<A, B> { Left(A), Right(B) }
+impl<A: Transport, B: Transport> Transport for Either<A, B> {
+    fn is_open(&mut self) -> bool { match self { Either::Left(a) => a.is_open(), Either::Right(b) => b.is_open() } }
+}
+"#,
+        )],
+    )?;
+    assert_outgoing(
+        &root,
+        &[
+            ("boxed", &["Box::is_open"], &["Transport::is_open"]),
+            ("borrowed", &["Transport::is_open"], &[]),
+            ("Box::is_open", &["Transport::is_open"], &[]),
+            ("Either::is_open", &["Transport::is_open"], &[]),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn rust_constants_variants_and_functions_are_used_wherever_an_expression_names_them()
+-> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-value-positions",
+        &[
+            ("src/lib.rs", "pub mod model;\npub mod run;\n"),
+            (
+                "src/model.rs",
+                "pub const LIMIT: usize = 3;\npub enum Color { Red, Green(u8), Blue }\npub fn digit() {}\npub fn space() {}\n",
+            ),
+            (
+                "src/run.rs",
+                r#"use crate::model::{digit, space, Color, LIMIT};
+pub fn compared(n: usize) -> bool { n > LIMIT }
+pub fn paired() -> (fn(), fn()) { (space, digit) }
+pub fn listed() -> [fn(); 2] { [space, digit] }
+pub fn shadowed(digit: u8) -> (u8, u8) { (digit, digit) }
+pub fn globbed(color: Color) -> u8 {
+    use Color::*;
+    match color { Red => 0, Green(n) => n, Blue => 1 }
+}
+pub fn outside(limit: usize) -> Option<usize> { if limit > 1 { None } else { Some(limit) } }
+"#,
+            ),
+        ],
+    )?;
+    assert_outgoing(
+        &root,
+        &[
+            ("compared", &["LIMIT"], &[]),
+            ("paired", &["space", "digit"], &[]),
+            ("listed", &["space", "digit"], &[]),
+            ("shadowed", &[], &["digit"]),
+            (
+                "globbed",
+                &["Color", "Color::Red", "Color::Green", "Color::Blue"],
+                &[],
+            ),
+            ("outside", &[], &["LIMIT", "Color"]),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn rust_names_follow_private_imports_aliases_and_closed_modules() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-module-names",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod error;\npub mod date;\nmod deep;\nuse deep::transport;\npub mod user;\npub mod load;\n",
+            ),
+            ("src/deep.rs", "pub mod transport;\n"),
+            ("src/deep/transport.rs", "pub fn connect() {}\n"),
+            (
+                "src/error.rs",
+                "pub struct Error;\npub type Result<T> = std::result::Result<T, Error>;\n",
+            ),
+            (
+                "src/user.rs",
+                "pub fn below() { crate::transport::connect(); }\n",
+            ),
+            (
+                "src/load.rs",
+                r#"use crate::error::Result;
+pub struct Document;
+impl Document {
+    pub fn load() -> Result<Document> { Ok(Document) }
+    pub fn pages(&self) -> usize { 0 }
+}
+pub fn spelled() -> std::result::Result<u8, ()> { Ok(1) }
+pub fn aliased() -> Result<usize> { let doc = Document::load()?; Ok(doc.pages()) }
+pub trait Render { fn render(&self) -> String; }
+impl Render for str { fn render(&self) -> String { String::new() } }
+"#,
+            ),
+            (
+                "src/date.rs",
+                r#"pub struct DateTime;
+mod closed {
+    use chrono::prelude::*;
+    pub fn external(at: DateTime<Local>) {}
+}
+mod opened {
+    use super::*;
+    pub fn internal(at: DateTime) {}
+}
+"#,
+            ),
+        ],
+    )?;
+    assert_outgoing(
+        &root,
+        &[
+            ("below", &["connect"], &[]),
+            ("aliased", &["Document::load", "Document::pages"], &[]),
+            ("external", &[], &["DateTime"]),
+            ("internal", &["DateTime"], &[]),
+        ],
+    )?;
+    assert_eq!(
+        users(&root, "error::Result")?,
+        // The alias uses `Error` on its own line; `std::result::Result` is no use of the alias.
+        ["src/error.rs:2", "src/load.rs:4", "src/load.rs:8"]
+    );
+    assert!(!outgoing(&root, "spelled")?.contains("Result src/error.rs"));
+    assert_eq!(users(&root, "Render")?, ["src/load.rs:10"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

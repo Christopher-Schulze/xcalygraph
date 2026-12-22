@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 209;
+pub const RESOLVE_VERSION: u32 = 210;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -239,6 +239,9 @@ struct Imports {
     python_names: Option<Box<HashMap<String, Vec<python::PythonImport>>>>,
     /// Rust names that several `use` lines of one file bind to different targets, by line.
     rust_names: Option<Box<HashMap<String, Vec<RustUseLine>>>>,
+    /// Rust enums whose variants a glob opens (`use Color::*`), by line; 0 for a glob that
+    /// another module passes on.
+    rust_variants: Vec<RustUseLine>,
     bash: Option<Box<bash::Sources>>,
 }
 
@@ -1821,7 +1824,11 @@ impl<'a> Index<'a> {
             (Vec::new(), None)
         };
         let rust = self.file_type(file) == Some(FileType::Rust);
+        let closed = rust.then(|| self.rust_closed_module(file, scope)).flatten();
         let nested_visible = |symbol: u32| {
+            if closed.is_some_and(|module| !self.declared_inside(symbol, module)) {
+                return false;
+            }
             // A bare name never reaches an associated type (`Self::Error`): `I` is a generic
             // parameter, `Error` the type in scope.
             if rust && self.rust_associated_type(symbol) {
@@ -2583,6 +2590,9 @@ impl<'a> Index<'a> {
         // Loop-invariant: loading it per reference repeated the bounds check and indexed
         // load for every ref of this file (TASK 223 profile).
         let file_type = self.input.files[file as usize].file_type;
+        if file_type == Some(FileType::Rust) {
+            rust_values::start_file();
+        }
         if !is_document {
             for key in &facts.config_keys {
                 resolved.evidence.push((
@@ -2764,11 +2774,16 @@ impl<'a> Index<'a> {
                     }
                     RefKind::Inherit => self.resolve_supertype(file, imports, reference),
                     // `T: Bound` of a Rust function or `impl`: a use of the trait. An `impl Trait
-                    // for Type` line has no scope and becomes an implements relation.
+                    // for Type` line has no scope: an implements relation when the type is
+                    // declared here, a use otherwise (`impl Trait for &str`).
                     RefKind::Implement
                         if file_type == Some(FileType::Rust)
-                            && reference.scope.is_some()
-                            && reference.qualifier.is_some() =>
+                            && reference.qualifier.as_deref().is_some_and(|target| {
+                                reference.scope.is_some()
+                                    || self
+                                        .resolve_type(file, Some(imports), None, target)
+                                        .is_none()
+                            }) =>
                     {
                         self.resolve_type(file, Some(imports), reference.scope, &reference.name)
                             .map_or(Outcome::Unresolved, |(targets, confidence)| {
@@ -3916,8 +3931,12 @@ impl<'a> Index<'a> {
                 && self
                     .source_identity_of_symbol(target)
                     .is_some_and(|identity| identity.starts_with("ts-local:"));
+            // `impl Render for str {}`: no symbol of the root stands for the implementing type.
+            let foreign_impl = reference_kind == RefKind::Implement
+                && self.file_type(source - symbols) == Some(FileType::Rust);
             return !value_use
                 && !local_type
+                && !foreign_impl
                 && !matches!(kind, EdgeKind::Calls | EdgeKind::Tests)
                 && target < symbols
                 && self.symbols[target as usize].file == source - symbols;
@@ -4607,6 +4626,9 @@ impl<'a> Index<'a> {
             }
         }
         // 1. Lexical scope: definitions of the file visible from the reference.
+        let closed = (!wants_macro && self.file_type(file) == Some(FileType::Rust))
+            .then(|| self.rust_closed_module(file, reference.scope))
+            .flatten();
         if let Some(facts) = self.facts(file) {
             let base = self.base[file as usize];
             let chain: smallvec::SmallVec<[u32; 8]> = scope_chain(facts, reference.scope).collect();
@@ -4635,6 +4657,7 @@ impl<'a> Index<'a> {
                 if *symbol.name != *name
                     || !kind_ok(id)
                     || (symbol.kind() == SymKind::Method && !property_getter)
+                    || closed.is_some_and(|module| !self.declared_inside(id, module))
                 {
                     continue;
                 }
@@ -4690,7 +4713,14 @@ impl<'a> Index<'a> {
             }
             if let Some((best_depth, id)) = best {
                 if count == 1 {
-                    return exact(id);
+                    let hidden = wants_type
+                        && self.file_type(file) == Some(FileType::Rust)
+                        && self.rust_glob_may_hide(file, reference.scope, chain.len() - best_depth);
+                    return if hidden {
+                        pick(&[id], Confidence::Inferred)
+                    } else {
+                        exact(id)
+                    };
                 }
                 // A local Python definition shadows module globals, including redefinitions.
                 if self.file_type(file) == Some(FileType::Python) && best_depth > 0 {
@@ -4730,6 +4760,14 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        if !wants_type
+            && !wants_macro
+            && !imports.rust_variants.is_empty()
+            && !imports.names.contains_key(name)
+            && let Some(variant) = self.rust_glob_variant(file, imports, name, reference.line)
+        {
+            return exact(variant);
+        }
         // 2. Names bound by imports.
         if let Some(target) = imports.names.get(name) {
             return match target {
@@ -4755,6 +4793,9 @@ impl<'a> Index<'a> {
                 }
                 Target::Module(_) | Target::External(_) => Outcome::External,
             };
+        }
+        if closed.is_some() {
+            return Outcome::External;
         }
         // 4. Same module unit; Go build-tag variants (`x_darwin.go`, `x_other.go`) define the
         // same name in several files and are all targets.
@@ -4989,6 +5030,12 @@ impl<'a> Index<'a> {
                 None => Outcome::Unresolved,
             };
         }
+        if rust
+            && qualifier == "(**self)"
+            && let Some(found) = self.rust_wrapped_self(file, imports, reference.scope, name)
+        {
+            return pick(&found, Confidence::Exact);
+        }
         // `(*self).f()` calls the method of `self`.
         let indexed_qualifier;
         let qualifier = if rust {
@@ -5196,9 +5243,25 @@ impl<'a> Index<'a> {
                         return outcome;
                     }
                 }
-                Err(chains::ChainFailure::External) => return Outcome::External,
+                Err(chains::ChainFailure::External) => {
+                    return rust
+                        .then(|| {
+                            self.rust_foreign_member(file, imports, reference, &steps)
+                                .or_else(|| {
+                                    self.extension(file, imports, reference.scope, name, None)
+                                })
+                        })
+                        .flatten()
+                        .unwrap_or(Outcome::External);
+                }
                 Err(chains::ChainFailure::Unknown) => {}
             }
+        }
+        if rust
+            && let Some((method, confidence)) =
+                self.rust_pointer_method(file, imports, reference, &chain, name)
+        {
+            return pick(&[method], confidence);
         }
         // 5. Member call: receiver type from self, bindings or fields.
         // `self.0` reads a field of a Rust tuple struct.
@@ -5240,6 +5303,12 @@ impl<'a> Index<'a> {
                 .filter(|binding| binding.declared)
                 .map(|binding| binding.type_name.as_ref());
             if let Receiver::External = receiver {
+                if rust
+                    && let Some(steps) = chains::receiver_steps(qualifier)
+                    && let Some(member) = self.rust_foreign_member(file, imports, reference, &steps)
+                {
+                    return member;
+                }
                 return self
                     .extension(file, imports, reference.scope, name, receiver_name)
                     .unwrap_or(Outcome::External);
@@ -6920,12 +6989,15 @@ const MAX_TYPING_DEPTH: u32 = 8;
 
 thread_local! {
     static TYPING_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How often the limit ended a chain: a result without a new hit holds at any depth.
+    static TYPING_LIMIT_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 impl DepthGuard {
     fn enter() -> Option<Self> {
         TYPING_DEPTH.with(|depth| {
             if depth.get() >= MAX_TYPING_DEPTH {
+                TYPING_LIMIT_HITS.set(TYPING_LIMIT_HITS.get().wrapping_add(1));
                 None
             } else {
                 depth.set(depth.get() + 1);

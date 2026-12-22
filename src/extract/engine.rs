@@ -1296,6 +1296,17 @@ fn collect(
             } else {
                 kind
             };
+            #[cfg(feature = "lang-rust")]
+            if kind == Some(RefKind::Value)
+                && path.ends_with(".rs")
+                && primary_node.kind() == "identifier"
+                && (refs
+                    .get(&reference_key)
+                    .is_some_and(|known| known.kind.is_some())
+                    || !super::lang::rust::names_value(primary_node))
+            {
+                continue;
+            }
             let reference = refs.entry(reference_key).or_default();
             if priority(kind) < priority(reference.kind) {
                 continue;
@@ -1452,7 +1463,12 @@ fn collect(
                     if let Some(target) = get("impl.type") {
                         let tr = get("impl.trait").map(|node| type_name(text(node)));
                         if !impls.iter().any(|(node, _, _)| node.id() == key) {
-                            impls.push((primary_node, type_name(text(target)), tr));
+                            let owner = if path.ends_with(".rs") {
+                                impl_owner(text(target))
+                            } else {
+                                type_name(text(target))
+                            };
+                            impls.push((primary_node, owner, tr));
                         } else if let Some(entry) =
                             impls.iter_mut().find(|(node, _, _)| node.id() == key)
                             && entry.2.is_none()
@@ -2903,6 +2919,23 @@ fn assemble(assembly: Assembly) -> Parsed {
             )
         })
         .collect();
+    // `use crate::Result` and `type Result<T> = ..` rebind a prelude type for the file.
+    #[cfg(feature = "lang-rust")]
+    let rebound_types: std::collections::HashSet<String> = if path.ends_with(".rs") {
+        let declared = symbols
+            .iter()
+            .filter(|symbol| symbol.kind.is_some_and(SymKind::is_type) && symbol.owner.is_empty())
+            .map(|symbol| symbol.name.to_string());
+        imports
+            .values()
+            .filter_map(|raw| raw.tree)
+            .flat_map(|tree| super::lang::rust::rebound_builtins(text(tree)))
+            .map(str::to_owned)
+            .chain(declared)
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut facts_refs: Vec<AssembledRef> = refs
         .into_iter()
         .filter(|(name_node, _)| !def_name_nodes.contains(name_node))
@@ -2915,7 +2948,11 @@ fn assemble(assembly: Assembly) -> Parsed {
             ));
             let julia_builtin =
                 path.ends_with(".jl") && builtin && !local_function && kind == RefKind::Call;
-            if builtin && !local_function && !julia_builtin {
+            #[cfg(feature = "lang-rust")]
+            let rebound = kind == RefKind::Type && rebound_types.contains(raw.name.as_str());
+            #[cfg(not(feature = "lang-rust"))]
+            let rebound = false;
+            if builtin && !local_function && !julia_builtin && !rebound {
                 return None;
             }
             let arguments = if julia_builtin {
@@ -4750,13 +4787,11 @@ pub fn type_name(text: &str) -> String {
             break;
         }
     }
-    for wrapper in [
-        "Box<", "Arc<", "Rc<", "RefCell<", "Mutex<", "RwLock<", "Pin<", "Cow<",
-    ] {
-        if let Some(inner) = rest.strip_prefix(wrapper) {
-            let inner = inner.trim_start_matches("'_, ").trim_start_matches("'a, ");
-            return type_name(inner);
-        }
+    if let Some((head, inner)) = rest.split_once('<')
+        && RUST_WRAPPERS.contains(&head)
+    {
+        let inner = inner.trim_start_matches("'_, ").trim_start_matches("'a, ");
+        return type_name(inner);
     }
     let end = rest
         .find(|ch: char| {
@@ -4769,6 +4804,19 @@ pub fn type_name(text: &str) -> String {
     rest[..end].trim_end_matches(['?', '!']).to_owned()
 }
 
+/// Owning wrappers of the Rust standard library, transparent in the types of values.
+pub const RUST_WRAPPERS: [&str; 8] = [
+    "Box", "Arc", "Rc", "RefCell", "Mutex", "RwLock", "Pin", "Cow",
+];
+
+/// Name of the type a Rust `impl` block extends: `impl Trait for Box<T>` extends the wrapper.
+pub fn impl_owner(text: &str) -> String {
+    text.split_once('<')
+        .and_then(|(head, _)| head.trim().rsplit("::").next())
+        .filter(|head| RUST_WRAPPERS.contains(head))
+        .map_or_else(|| type_name(text), str::to_owned)
+}
+
 /// The impl type or trait around a Rust `type` item: such a type is reachable through its owner only.
 fn rust_associated_type_owner(node: Node, path: &str, source: &[u8]) -> Option<String> {
     if !path.ends_with(".rs") || node.kind() != "type_item" {
@@ -4779,7 +4827,7 @@ fn rust_associated_type_owner(node: Node, path: &str, source: &[u8]) -> Option<S
     match container.kind() {
         "impl_item" => {
             let target = container.child_by_field_name("type")?;
-            let name = type_name(node_text(target));
+            let name = impl_owner(node_text(target));
             if !name.is_empty() {
                 return Some(name);
             }
@@ -4881,10 +4929,16 @@ fn composite_type_identity(_: &str, _: &str) -> Option<String> {
     None
 }
 
-/// Whether a Rust type keeps its arguments: a tuple, slice, array or standard container.
+/// Whether a Rust type keeps its arguments: a tuple, slice, array, standard container or owned
+/// trait object (`Box<dyn Transport>`, which an `impl Transport for Box<T>` answers for).
 fn full_rust_type(text: &str) -> bool {
     if text.len() > facts::QUALIFIER_TEXT_BUDGET * 2 {
         return false;
+    }
+    if text.split_once('<').is_some_and(|(head, inner)| {
+        matches!(head.rsplit("::").next(), Some("Box" | "Arc" | "Rc")) && inner.starts_with("dyn ")
+    }) {
+        return true;
     }
     let mut rest = text;
     loop {

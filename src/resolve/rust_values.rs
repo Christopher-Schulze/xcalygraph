@@ -20,6 +20,23 @@ pub(super) enum RustValue {
     },
     /// A standard value whose arguments no source states, such as the result of `map`.
     Standard,
+    /// A value of a generic type of another crate (`Response<Body>`) and its only project
+    /// argument; `reached` behind a call or field, which can only lead there or out of the root.
+    Foreign { argument: Ids, reached: bool },
+}
+
+/// Binding of a file by index, and the scope that reads it.
+type BindingUse = (u32, usize, Option<u32>);
+
+thread_local! {
+    /// Values of the variables of the file in work: every use of a variable needs the same one.
+    static KNOWN_VALUES: std::cell::RefCell<HashMap<BindingUse, Result<RustValue, ChainFailure>>> =
+        std::cell::RefCell::new(HashMap::default());
+}
+
+/// Forgets the values of the previous file.
+pub(super) fn start_file() {
+    KNOWN_VALUES.with_borrow_mut(HashMap::clear);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,7 +68,7 @@ fn arguments(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The type behind references, lifetimes, `dyn`, `impl` and owning pointers.
-fn pointee(text: &str) -> &str {
+pub(super) fn pointee(text: &str) -> &str {
     let mut rest = text.trim();
     loop {
         let before = rest;
@@ -127,6 +144,13 @@ fn container(text: &str) -> Option<(Container, Vec<&str>)> {
         _ => return None,
     };
     (!parts.is_empty()).then_some((kind, parts))
+}
+
+/// The value type of a written `Result<T, E>` or `Option<T>`.
+pub(super) fn wrapped(text: &str) -> Option<&str> {
+    container(text)
+        .filter(|(kind, _)| *kind == Container::Wrapper)
+        .map(|(_, parts)| parts[0])
 }
 
 /// Whether a receiver is written as a tuple.
@@ -418,9 +442,47 @@ impl Index<'_> {
                 });
             }
         }
-        named
-            .map(|(types, _)| RustValue::Project(types))
-            .ok_or(ChainFailure::External)
+        if let Some((types, _)) = named {
+            return Ok(RustValue::Project(types));
+        }
+        let mut project = bare
+            .split_once('<')
+            .and_then(|(_, inner)| inner.strip_suffix('>'))
+            .into_iter()
+            .flat_map(arguments)
+            .filter_map(|argument| {
+                let name = crate::extract::engine::type_name(argument);
+                self.resolve_type(file, None, scope, &name)
+            });
+        match (project.next(), project.next()) {
+            (Some((argument, Confidence::Exact)), None) => Ok(RustValue::Foreign {
+                argument,
+                reached: false,
+            }),
+            _ => Err(ChainFailure::External),
+        }
+    }
+
+    /// Member `name` of the project type inside a generic value of another crate:
+    /// `response.body_mut().read_to_string()` on a `Response<Body>`.
+    pub(super) fn rust_foreign_member(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        steps: &[Step<'_>],
+    ) -> Option<Outcome> {
+        let name = reference.name.as_str();
+        if is_common_member(name) || !self.by_name.contains_key(name) {
+            return None;
+        }
+        match self.rust_chain(file, imports, reference, steps) {
+            Ok(RustValue::Foreign {
+                argument,
+                reached: true,
+            }) => self.chain_targets(&argument, name),
+            _ => None,
+        }
     }
 
     /// `type Result<T> = std::result::Result<T, Error>` stays a standard result.
@@ -500,14 +562,15 @@ impl Index<'_> {
         value: &RustValue,
         part: impl Fn(Container, &[&str]) -> Option<String>,
     ) -> Result<RustValue, ChainFailure> {
-        let RustValue::Written {
-            text,
-            file,
-            scope,
-            this,
-        } = value
-        else {
-            return Err(ChainFailure::Unknown);
+        let (text, file, scope, this) = match value {
+            RustValue::Written {
+                text,
+                file,
+                scope,
+                this,
+            } => (text, file, scope, this),
+            RustValue::Foreign { .. } => return Err(ChainFailure::External),
+            RustValue::Project(_) | RustValue::Standard => return Err(ChainFailure::Unknown),
         };
         let (kind, parts) = container(text).ok_or(ChainFailure::Unknown)?;
         let text = part(kind, &parts).ok_or(ChainFailure::Unknown)?;
@@ -517,12 +580,29 @@ impl Index<'_> {
         self.rust_value(&text, *file, *scope, this.as_ref())
     }
 
+    /// The value inside an `Option` or `Result`.
+    fn rust_unwrapped(&self, value: &RustValue) -> Result<RustValue, ChainFailure> {
+        self.rust_part(value, |kind, parts| {
+            (kind == Container::Wrapper)
+                .then(|| parts.first().map(|part| (*part).to_owned()))
+                .flatten()
+        })
+    }
+
     pub(super) fn rust_step(
         &self,
         value: RustValue,
         step: Step<'_>,
         site: (u32, Option<u32>),
     ) -> Result<RustValue, ChainFailure> {
+        if let RustValue::Foreign { argument, .. } = &value
+            && !step.name.starts_with('#')
+        {
+            return Ok(RustValue::Foreign {
+                argument: argument.clone(),
+                reached: true,
+            });
+        }
         let mut value = if let Some(position) = step.name.strip_prefix(facts::STEP_TUPLE_PART) {
             self.rust_tuple_part(&value, position)?
         } else if !step.call && step.name.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -539,6 +619,7 @@ impl Index<'_> {
                     _ => parts.first().map(|part| (*part).to_owned()),
                 })?,
                 RustValue::Standard => return Err(ChainFailure::Unknown),
+                RustValue::Foreign { .. } => return Err(ChainFailure::External),
             }
         } else if step.name == facts::STEP_INDEX {
             self.rust_part(&value, |kind, parts| match kind {
@@ -547,16 +628,13 @@ impl Index<'_> {
                 _ => None,
             })?
         } else if step.name == facts::STEP_INNER {
-            self.rust_part(&value, |kind, parts| {
-                (kind == Container::Wrapper)
-                    .then(|| parts.first().map(|part| (*part).to_owned()))
-                    .flatten()
-            })?
+            self.rust_unwrapped(&value)?
         } else {
             match &value {
                 RustValue::Project(types) if step.call => self.rust_method(types, step.name)?,
                 RustValue::Project(types) => self.rust_field(types, step.name, site)?,
                 RustValue::Standard => return Err(ChainFailure::Unknown),
+                RustValue::Foreign { .. } => return Err(ChainFailure::External),
                 RustValue::Written { .. } if !step.call => return Err(ChainFailure::External),
                 RustValue::Written {
                     text,
@@ -573,11 +651,7 @@ impl Index<'_> {
             }
         };
         for _ in 0..step.tries {
-            value = self.rust_part(&value, |kind, parts| {
-                (kind == Container::Wrapper)
-                    .then(|| parts.first().map(|part| (*part).to_owned()))
-                    .flatten()
-            })?;
+            value = self.rust_unwrapped(&value)?;
         }
         Ok(value)
     }
@@ -705,17 +779,40 @@ impl Index<'_> {
             }
         };
         // The marks behind the first step unwrap its value.
-        (0..first.tries).try_fold(value, |value, _| {
-            self.rust_part(&value, |kind, parts| {
-                (kind == Container::Wrapper)
-                    .then(|| parts.first().map(|part| (*part).to_owned()))
-                    .flatten()
-            })
-        })
+        (0..first.tries).try_fold(value, |value, _| self.rust_unwrapped(&value))
+    }
+
+    /// Value of a variable, computed once per file and scope.
+    pub(super) fn rust_binding(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+    ) -> Result<RustValue, ChainFailure> {
+        // Names that several `use` lines bind read their imports by line.
+        let index = self
+            .facts(file)
+            .filter(|_| imports.rust_names.is_none())
+            .and_then(|facts| facts.bindings.element_offset(binding));
+        let Some(index) = index else {
+            return self.rust_binding_value(file, imports, scope, binding);
+        };
+        let key = (file, index, scope);
+        if let Some(known) = KNOWN_VALUES.with_borrow(|values| values.get(&key).cloned()) {
+            return known;
+        }
+        let hits = TYPING_LIMIT_HITS.get();
+        let value = self.rust_binding_value(file, imports, scope, binding);
+        // A use that met the depth limit says nothing about the next one.
+        if hits == TYPING_LIMIT_HITS.get() {
+            KNOWN_VALUES.with_borrow_mut(|values| values.insert(key, value.clone()));
+        }
+        value
     }
 
     /// Value of a variable from what its declaration records.
-    pub(super) fn rust_binding(
+    fn rust_binding_value(
         &self,
         file: u32,
         imports: &Imports,
@@ -786,8 +883,28 @@ impl Index<'_> {
         steps: &[Step<'_>],
     ) -> Result<RustValue, ChainFailure> {
         let (first, rest) = steps.split_first().ok_or(ChainFailure::Unknown)?;
-        let head = self.rust_head(file, imports, reference, *first)?;
-        self.rust_steps(head, rest, (file, reference.scope))
+        let site = (file, reference.scope);
+        let direct = self
+            .rust_head(file, imports, reference, *first)
+            .and_then(|head| self.rust_steps(head, rest, site));
+        if direct.is_ok() {
+            return direct;
+        }
+        // `Request::get(url).body(())?.with_agent(&agent)`: behind values of other crates, an
+        // extension method of the project returns to a known type.
+        rest.iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, step)| step.call)
+            .find_map(|(at, step)| {
+                let method = self.rust_extension(file, imports, step.name, None)?;
+                let mut value = self.rust_declared_result(method, None).ok()?;
+                for _ in 0..step.tries {
+                    value = self.rust_unwrapped(&value).ok()?;
+                }
+                self.rust_steps(value, &rest[at + 1..], site).ok()
+            })
+            .map_or(direct, Ok)
     }
 
     /// Result of `callee()`: the declared result, the type of a constructor call.
@@ -879,7 +996,9 @@ impl Index<'_> {
     ) -> Result<Ids, ChainFailure> {
         match value? {
             RustValue::Project(types) => Ok(types),
-            RustValue::Written { .. } | RustValue::Standard => Err(ChainFailure::External),
+            RustValue::Written { .. } | RustValue::Standard | RustValue::Foreign { .. } => {
+                Err(ChainFailure::External)
+            }
         }
     }
 }

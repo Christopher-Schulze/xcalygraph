@@ -26,6 +26,22 @@ pub static PACK: Pack = Pack {
     },
 };
 
+/// Prelude names a `use` tree of the project binds to something else (`use crate::{Error, Result}`).
+pub fn rebound_builtins(tree: &str) -> impl Iterator<Item = &str> {
+    let tree = tree.trim_start_matches("::");
+    let standard = ["std::", "core::", "alloc::"]
+        .iter()
+        .any(|root| tree.starts_with(root));
+    let words = tree
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .filter(|word| !word.is_empty());
+    words.filter(move |word| {
+        let end = word.as_ptr() as usize - tree.as_ptr() as usize + word.len();
+        let rest = tree[end..].trim_start();
+        !standard && builtin(word) && !rest.starts_with("::") && !rest.starts_with("as ")
+    })
+}
+
 /// Primitive types, prelude items and standard macros.
 fn builtin(name: &str) -> bool {
     matches!(
@@ -643,6 +659,39 @@ pub const MACRO_PARAMETER_TOKENS: usize = 64;
 /// Whether an identifier in macro tokens names a type by the naming convention.
 pub fn names_type(text: &str) -> bool {
     text != "Self" && text.starts_with(|ch: char| ch.is_ascii_uppercase())
+}
+
+/// Whether an identifier of the syntax tree stands for a value: no declared or bound name, no
+/// called function, no part of a path, `use` line, macro or attribute.
+pub fn names_value(node: Node) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let field = |name: &str| parent.child_by_field_name(name).map(|child| child.id());
+    match parent.kind() {
+        "scoped_identifier"
+        | "scoped_type_identifier"
+        | "scoped_use_list"
+        | "use_list"
+        | "use_as_clause"
+        | "use_wildcard"
+        | "use_declaration"
+        | "extern_crate_declaration"
+        | "macro_invocation"
+        | "attribute"
+        | "token_tree"
+        | "token_tree_pattern"
+        | "token_repetition"
+        | "token_repetition_pattern"
+        | "token_binding_pattern"
+        | "lifetime"
+        | "label"
+        | "mut_pattern"
+        | "ref_pattern" => false,
+        "call_expression" | "generic_function" => field("function") != Some(node.id()),
+        "captured_pattern" => parent.named_child(0).map(|child| child.id()) != Some(node.id()),
+        _ => field("name") != Some(node.id()),
+    }
 }
 
 /// Keywords whose following name and `{` declare an item instead of using a type.

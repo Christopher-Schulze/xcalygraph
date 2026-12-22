@@ -2,6 +2,7 @@
 
 use super::Ids;
 use super::*;
+use crate::extract::engine::RUST_WRAPPERS;
 
 /// The variable or path behind `(*x)` and `(&x)`; any other receiver stays as written.
 pub(super) fn borrowed_place(receiver: &str) -> &str {
@@ -19,6 +20,18 @@ struct VariantPattern<'a> {
     variant: &'a str,
     index: i64,
     scrutinee: Option<&'a str>,
+}
+
+/// Whether the module `key` lies in the module `outer`.
+fn rust_encloses(outer: &str, key: &str) -> bool {
+    key.strip_prefix(outer)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || outer.ends_with("::"))
+}
+
+/// Whether a line lies in an item of the file: a function or an inline module.
+fn inside_item(facts: &Facts, line: u32) -> bool {
+    let mut symbols = facts.symbols.iter();
+    symbols.any(|symbol| symbol.line <= line && line <= symbol.end_line)
 }
 
 impl<'a> Index<'a> {
@@ -89,9 +102,13 @@ impl<'a> Index<'a> {
             let target = if is_leaf {
                 Some(base)
             } else if name == "*" {
-                if let Target::Module(module) = base {
-                    imports.globs.push(module);
-                    imports.modules.push(module);
+                match base {
+                    Target::Module(module) => {
+                        imports.globs.push(module);
+                        imports.modules.push(module);
+                    }
+                    Target::Symbols(_) => imports.rust_variants.push((import.line, base)),
+                    Target::External(_) => {}
                 }
                 None
             } else {
@@ -199,18 +216,13 @@ impl<'a> Index<'a> {
         while let Some(&module) = imports.globs.get(at) {
             at += 1;
             let glob_key = self.modules.modules[module as usize].key.as_str();
-            let encloses = key.strip_prefix(glob_key).is_some_and(|rest| {
-                rest.is_empty() || rest.starts_with("::") || glob_key.ends_with("::")
-            });
+            let encloses = rust_encloses(glob_key, key);
             for &source in self.modules.files_of(module) {
                 let Some(facts) = self.facts(source).filter(|_| source != file) else {
                     continue;
                 };
                 for import in facts.imports.iter().filter(|import| {
-                    (encloses || import.reexport)
-                        && !facts.symbols.iter().any(|symbol| {
-                            symbol.line <= import.line && import.line <= symbol.end_line
-                        })
+                    (encloses || import.reexport) && !inside_item(facts, import.line)
                 }) {
                     let segments: Vec<&str> =
                         import.spec.split("::").filter(|s| !s.is_empty()).collect();
@@ -229,6 +241,13 @@ impl<'a> Index<'a> {
                                 (Target::Module(module), "*") => {
                                     if !imports.globs.contains(module) {
                                         imports.globs.push(*module);
+                                    }
+                                    None
+                                }
+                                (Target::Symbols(_), "*") => {
+                                    let variants = (0, base);
+                                    if !imports.rust_variants.contains(&variants) {
+                                        imports.rust_variants.push(variants);
                                     }
                                     None
                                 }
@@ -311,6 +330,294 @@ impl<'a> Index<'a> {
             .filter(|((start, end), _)| (*start..=*end).contains(&line))
             .max_by_key(|(range, _)| *range)
             .map(|(_, target)| target)
+    }
+
+    /// Variant `name` of an enum that a glob opens around `line`.
+    pub(super) fn rust_glob_variant(
+        &self,
+        file: u32,
+        imports: &Imports,
+        name: &str,
+        line: u32,
+    ) -> Option<u32> {
+        imports.rust_variants.iter().find_map(|glob| {
+            let Some(Target::Symbols(owners)) =
+                self.rust_use_at(file, std::slice::from_ref(glob), line)
+            else {
+                return None;
+            };
+            self.by_name.get(name)?.iter().copied().find(|&variant| {
+                let symbol = &self.symbols[variant as usize];
+                symbol.kind == SymKind::Const && owners.contains(&symbol.parent)
+            })
+        })
+    }
+
+    /// Method `name` that a trait of the project adds to a type of another crate. Only a trait in
+    /// scope can add one; `receiver` is the written type of the value, when known.
+    pub(super) fn rust_extension(
+        &self,
+        file: u32,
+        imports: &Imports,
+        name: &str,
+        receiver: Option<&str>,
+    ) -> Option<u32> {
+        let written = receiver.map(|text| {
+            let text = text.strip_prefix(facts::FULL_TYPE_PREFIX).unwrap_or(text);
+            crate::extract::engine::type_name(super::rust_values::pointee(text))
+        });
+        // The name alone decides only where no standard type is likely to have it.
+        let by_name = !super::is_common_member(name);
+        if !by_name && written.is_none() {
+            return None;
+        }
+        let known = self.by_name.get(name)?;
+        let declared: Ids = known
+            .iter()
+            .copied()
+            .filter(|&member| {
+                let parent = self.symbols[member as usize].parent;
+                parent != NONE
+                    && self.symbols[parent as usize].kind == SymKind::Trait
+                    && self.rust_trait_in_scope(file, imports, parent)
+            })
+            .collect();
+        if declared.is_empty() {
+            return None;
+        }
+        let on_foreign_type = |&member: &u32| {
+            let symbol = &self.symbols[member as usize];
+            symbol.kind == SymKind::Method
+                && self.file_type(symbol.file) == Some(FileType::Rust)
+                && (symbol.parent == NONE || !self.symbols[symbol.parent as usize].kind.is_type())
+                && self.rust_owner(member).is_some_and(|owner| {
+                    let scope = (symbol.file, member - self.base[symbol.file as usize]);
+                    // `impl<M: Matcher> Matcher for &M` covers what satisfies the bound only.
+                    let parameter = self
+                        .rust_generic_parameters
+                        .get(&scope)
+                        .is_some_and(|names| names.iter().any(|name| **name == *owner));
+                    let declared = self.by_name.get(owner).is_some_and(|named| {
+                        named
+                            .iter()
+                            .any(|&known| self.symbols[known as usize].kind.is_type())
+                    });
+                    !parameter && !declared
+                })
+        };
+        let mut foreign: Ids = known.iter().copied().filter(on_foreign_type).collect();
+        if foreign.is_empty()
+            && let &[method] = declared.as_slice()
+        {
+            // Without an `impl` of its own the method is a default one: another method of the trait
+            // shows that a foreign type has it.
+            let owner = self.symbols[method as usize].parent;
+            let extends = (owner + 1..self.symbols.len() as u32)
+                .take_while(|&member| self.symbols[member as usize].parent == owner)
+                .filter_map(|member| {
+                    self.by_name
+                        .get(self.symbols[member as usize].name.as_str())
+                })
+                .flatten()
+                .any(on_foreign_type);
+            if extends {
+                foreign.push(method);
+            }
+        }
+        let mut matching = foreign
+            .iter()
+            .copied()
+            .filter(|&member| written.is_some() && self.rust_owner(member) == written.as_deref());
+        match (matching.next(), matching.next()) {
+            (Some(only), None) => Some(only),
+            (None, _) if by_name => match foreign.as_slice() {
+                &[only] => Some(only),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Name of the type whose `impl` block holds a method.
+    fn rust_owner(&self, member: u32) -> Option<&str> {
+        let file = self.symbols[member as usize].file;
+        let symbol = &self.facts(file)?.symbols[(member - self.base[file as usize]) as usize];
+        Some(symbol.owner.as_str())
+    }
+
+    fn rust_trait_in_scope(&self, file: u32, imports: &Imports, symbol: u32) -> bool {
+        let module = self.module_of(self.symbols[symbol as usize].file);
+        let named = |target: &Target| matches!(target, Target::Symbols(s) if s.contains(&symbol));
+        module == self.module_of(file)
+            || imports.globs.contains(&module)
+            || imports.names.values().any(named)
+            || imports
+                .rust_names
+                .iter()
+                .any(|names| names.values().flatten().any(|(_, target)| named(target)))
+    }
+
+    /// `impl Transport for Box<dyn Transport>` answers a call on a written `Box<dyn Transport>`
+    /// before the trait object inside does.
+    pub(super) fn rust_pointer_method(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        chain: &[&str],
+        name: &str,
+    ) -> Option<(u32, Confidence)> {
+        let scope = self.scope_ids[self.module_of(file) as usize];
+        let methods = |pointer: &str| {
+            let pointer = RUST_WRAPPERS.iter().find(|known| **known == pointer)?;
+            self.methods.get(&(scope, *pointer, name))
+        };
+        if RUST_WRAPPERS
+            .iter()
+            .all(|pointer| methods(pointer).is_none())
+        {
+            return None;
+        }
+        let (last, owners) = chain.split_last()?;
+        let (text, site, inner) = if owners.is_empty() {
+            let binding =
+                self.binding(file, reference.scope, last, reference.line, reference.byte)?;
+            (binding.type_name.as_str(), file, reference.scope)
+        } else {
+            let Receiver::Known(types, _) = self.receiver_type(file, imports, reference, owners)
+            else {
+                return None;
+            };
+            let (owner, text) = types
+                .iter()
+                .find_map(|&owner| Some((owner, *self.field_types.get(&(owner, *last))?)))?;
+            let site = self.symbols[owner as usize].file;
+            (text, site, Some(owner - self.base[site as usize]))
+        };
+        let text = text.strip_prefix(facts::FULL_TYPE_PREFIX).unwrap_or(text);
+        let (pointer, _) = text.split_once('<')?;
+        let &[method] = methods(pointer.rsplit("::").next()?)?.as_slice() else {
+            return None;
+        };
+        let (types, _) = self.resolve_type(
+            site,
+            None,
+            inner,
+            &crate::extract::engine::type_name(super::rust_values::pointee(text)),
+        )?;
+        let declaring = |&&member: &&u32| {
+            let parent = self.symbols[member as usize].parent;
+            parent != NONE && self.symbols[parent as usize].kind == SymKind::Trait
+        };
+        let mut declarations = self.by_name.get(name)?.iter().filter(declaring);
+        let declared = types
+            .iter()
+            .any(|&object| !self.members_direct(object, name).is_empty())
+            && types
+                .iter()
+                .all(|&object| self.symbols[object as usize].kind == SymKind::Trait);
+        declared.then(|| {
+            let only = declarations.next().is_some() && declarations.next().is_none();
+            let confidence = if only {
+                Confidence::Exact
+            } else {
+                Confidence::Inferred
+            };
+            (method, confidence)
+        })
+    }
+
+    /// `(**self).name()` in `impl<T: Trait> Trait for Box<T>`: the method of the bound.
+    pub(super) fn rust_wrapped_self(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        name: &str,
+    ) -> Option<Ids> {
+        let index = self.base[file as usize] + scope?;
+        if !self
+            .rust_owner(index)
+            .is_some_and(|owner| RUST_WRAPPERS.contains(&owner))
+        {
+            return None;
+        }
+        let mut found: Ids = self
+            .rust_generic_parameters
+            .get(&(file, scope?))?
+            .iter()
+            .filter_map(|parameter| self.rust_generic_bound_types(file, imports, scope, parameter))
+            .flatten()
+            .flat_map(|bound| self.members_direct(bound, name))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        (found.len() == 1).then_some(found)
+    }
+
+    /// The inline module around `scope` when no glob opens it to the items around it: a bare name
+    /// there is its own item, an import or no item of the root.
+    pub(super) fn rust_closed_module(&self, file: u32, scope: Option<u32>) -> Option<u32> {
+        let facts = self.facts(file)?;
+        let local = scope_chain(facts, scope)
+            .find(|&local| facts.symbols[local as usize].kind() == SymKind::Mod)?;
+        let module = &facts.symbols[local as usize];
+        let open = facts.imports.iter().any(|import| {
+            (module.line..=module.end_line).contains(&import.line)
+                && self.rust_glob_is_external(file, import) == Some(false)
+        });
+        (!open).then(|| self.base[file as usize] + local)
+    }
+
+    /// Whether a glob import leaves the root; `None` for any other import.
+    fn rust_glob_is_external(&self, file: u32, import: &facts::Import) -> Option<bool> {
+        if import.names.first()? != "*" {
+            return None;
+        }
+        let segments: smallvec::SmallVec<[&str; 8]> =
+            import.spec.split("::").filter(|s| !s.is_empty()).collect();
+        Some(
+            !matches!(segments.first(), Some(&("crate" | "self" | "super")))
+                && matches!(self.rust_path(file, &segments), Some(Target::External(_))),
+        )
+    }
+
+    /// Whether a function around `scope`, at most `levels` symbols up, imports an external glob:
+    /// its names win over those of the items around the function.
+    pub(super) fn rust_glob_may_hide(&self, file: u32, scope: Option<u32>, levels: usize) -> bool {
+        let Some(facts) = self.facts(file) else {
+            return false;
+        };
+        scope_chain(facts, scope).take(levels).any(|local| {
+            let symbol = &facts.symbols[local as usize];
+            symbol.kind().is_callable()
+                && facts.imports.iter().any(|import| {
+                    (symbol.line..=symbol.end_line).contains(&import.line)
+                        && self.rust_glob_is_external(file, import) == Some(true)
+                })
+        })
+    }
+
+    /// Whether `symbol` is declared below `outer`.
+    pub(super) fn declared_inside(&self, symbol: u32, outer: u32) -> bool {
+        std::iter::successors(Some(symbol), |&current| {
+            Some(self.symbols[current as usize].parent).filter(|&parent| parent != NONE)
+        })
+        .any(|current| current == outer)
+    }
+
+    /// Whether a type is an alias for a standard result of its first parameter
+    /// (`type Result<T> = std::result::Result<T, Error>`).
+    fn rust_wraps_parameter(&self, symbol: u32) -> bool {
+        let symbol = &self.symbols[symbol as usize];
+        let written = symbol.signature.as_str();
+        symbol.kind == SymKind::Alias
+            && written.split_once(" = ").is_some_and(|(declared, target)| {
+                let parameter = declared
+                    .split_once('<')
+                    .and_then(|(_, rest)| rest.split([',', '>', ':', ' ']).next());
+                parameter.is_some() && rust_values::wrapped(target) == parameter
+            })
     }
 
     /// Inline modules of `file` around the symbol `scope`.
@@ -608,7 +915,9 @@ impl<'a> Index<'a> {
                     })
                     .collect();
                 if found.is_empty() {
-                    return self.rust_reexport(*module, name);
+                    return self
+                        .rust_reexport(*module, name)
+                        .or_else(|| self.rust_private_use(file, *module, name));
                 }
                 Some(Target::Symbols(found))
             }
@@ -624,6 +933,38 @@ impl<'a> Index<'a> {
                 Some(Target::External(external.clone()))
             }
         }
+    }
+
+    /// What a plain `use` line of `module` names `name`: visible in the module and below it.
+    fn rust_private_use(&self, file: u32, module: u32, name: &str) -> Option<Target> {
+        let own = &self.modules.modules[self.module_of(file) as usize].key;
+        let _guard = (rust_encloses(&self.modules.modules[module as usize].key, own))
+            .then(DepthGuard::enter)??;
+        self.modules
+            .files_of(module)
+            .iter()
+            .copied()
+            .find_map(|source| {
+                let facts = self.facts(source)?;
+                let import = facts.imports.iter().find(|import| {
+                    !import.reexport
+                        && import
+                            .alias
+                            .as_ref()
+                            .or(import.names.first())
+                            .map(Name::as_str)
+                            == Some(name)
+                        && !inside_item(facts, import.line)
+                })?;
+                let imported = import.names.first()?;
+                let segments: Vec<&str> =
+                    import.spec.split("::").filter(|s| !s.is_empty()).collect();
+                if segments.is_empty() {
+                    return self.rust_root_segment(source, imported);
+                }
+                let base = self.rust_path(source, &segments)?;
+                self.rust_member(source, &base, imported)
+            })
     }
 
     /// What a module re-exports as `name`: `pub use` items and globs, `pub extern crate`.
@@ -869,20 +1210,24 @@ impl<'a> Index<'a> {
             let Some((outer, inner)) = result.trim_start().split_once('<') else {
                 return (result, layers);
             };
-            if !matches!(
-                outer.trim(),
-                "Result"
-                    | "Option"
-                    | "io::Result"
-                    | "anyhow::Result"
-                    | "std::result::Result"
-                    | "core::result::Result"
-                    | "std::option::Option"
-                    | "core::option::Option"
-            ) || matches!(
-                self.resolve_type(file, None, scope, outer.trim()),
-                Some((_, Confidence::Exact))
-            ) {
+            let outer = outer.trim();
+            let declared = self.resolve_type(file, None, scope, outer);
+            let unwraps = match &declared {
+                Some((types, _)) if types.iter().all(|&id| self.rust_wraps_parameter(id)) => true,
+                Some((_, Confidence::Exact)) => false,
+                _ => matches!(
+                    outer,
+                    "Result"
+                        | "Option"
+                        | "io::Result"
+                        | "anyhow::Result"
+                        | "std::result::Result"
+                        | "core::result::Result"
+                        | "std::option::Option"
+                        | "core::option::Option"
+                ),
+            };
+            if !unwraps {
                 return (result, layers);
             }
             layers += 1;
@@ -955,8 +1300,18 @@ impl<'a> Index<'a> {
         let field = &fields[fields
             .binary_search_by_key(&index, |field| field.index)
             .ok()?];
-        self.resolve_type(owner_file, None, Some(local), field.type_name.as_str())
-            .map(|(types, field_confidence)| (types, confidence.max(field_confidence)))
+        let declared = field.type_name.as_str();
+        if let Some((types, field_confidence)) =
+            self.resolve_type(owner_file, None, Some(local), declared)
+        {
+            return Some((types, confidence.max(field_confidence)));
+        }
+        // `Either::A(a)` in `impl<A: Transport> Transport for Either<A, B>`: the bound of `A`.
+        self.owner_type(file, scope)
+            .filter(|types| types.contains(&owner))
+            .and_then(|_| self.rust_generic_bound_types(file, imports, scope, declared))
+            .filter(|bounds| !bounds.is_empty())
+            .map(|bounds| (bounds, Confidence::Inferred))
     }
 
     /// Types of a match scrutinee: a call result like a call binding, else a receiver chain.

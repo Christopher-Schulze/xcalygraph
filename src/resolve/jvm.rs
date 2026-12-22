@@ -348,6 +348,14 @@ impl Index<'_> {
         if self.file_type(file) == Some(FileType::CSharp) {
             return self.csharp_extension(file, imports, name, receiver);
         }
+        if self.file_type(file) == Some(FileType::Rust) {
+            let method = self.rust_extension(file, imports, name, receiver)?;
+            let confidence = crate::domain::graph::Confidence::Inferred;
+            return Some(super::Outcome::Targets(
+                smallvec::smallvec![(method, confidence)],
+                confidence,
+            ));
+        }
         if self.file_type(file) != Some(FileType::Kotlin) {
             return None;
         }

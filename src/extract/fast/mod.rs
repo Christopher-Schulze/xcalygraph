@@ -2225,6 +2225,31 @@ mod tests_rust {
     const RS_FIXTURES_MORE: &[(&str, &str)] = &[
         (
             "x.rs",
+            "use crate::error::Result;
+use crate::color::Color::*;
+impl<T: Sink + ?Sized> Sink for Box<T> { type Out = T; fn put(&self) { (**self).put() } }
+impl Sink for std::sync::Arc<Plain> { fn put(&self) {} }
+pub struct Holder { sink: Box<dyn Sink>, plain: Box<Plain> }
+pub fn load() -> Result<u8> { Ok(LIMIT) }
+pub fn std() -> std::result::Result<u8, ()> { Ok(-LIMIT + STEP * 2) }
+pub fn pairs(n: usize) -> bool {
+    let values = (space, digit, Unit);
+    let list = [first, second, LAST];
+    let same = [LAST; COUNT];
+    let (LOW, ref High, mut Wide) = values;
+    match n { MIN..=MAX => LIMIT, LOW => n, x @ TOP => x, Some(NONE) | Pair(A, B) => n, _ => n };
+    if let Red | Green(Inner) = color {}
+    for Item in LIST {}
+    let f = |Arg: u8| Arg > LIMIT;
+    Color::make::<Kind>(LIMIT)(MORE).field[INDEX] == (LIMIT) && !FLAG
+}
+macro_rules! each {
+    ($($T:ident),*) => { $(impl Sink for $T {} const X: u8 = LIMIT;)* };
+}
+",
+        ),
+        (
+            "x.rs",
             "pub fn pick(flag: bool, items: &[i32]) -> i32 {
     let chosen = if flag { 1 } else { 2 };
     let total = match items.len() {

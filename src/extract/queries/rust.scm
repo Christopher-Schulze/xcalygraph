@@ -195,6 +195,11 @@
 (let_declaration value: (identifier) @name @reference.value)
 (return_expression (identifier) @name @reference.value)
 (reference_expression value: (identifier) @name @reference.value)
+(tuple_expression (identifier) @name @reference.value)
+(array_expression (identifier) @name @reference.value)
+; A constant, unit struct or variant counts wherever an expression or pattern names it
+; (`names_value` in `src/extract/lang/rust.rs`).
+((identifier) @name @reference.value (#match? @name "^[A-Z]"))
 
 ; Macro and attribute arguments (`vec![f(x)]`, `assert_eq!(parse(x), Store::open(p))`) are
 ; unparsed token trees: `macro_facts` (`src/extract/fast/rust.rs`) reads their calls, paths and
