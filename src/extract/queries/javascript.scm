@@ -160,6 +160,27 @@
 ; Functions in an object literal bound at module level (`export const actions = { save: async () => ... }`).
 ((pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.method (#parent? @definition.method "object" "variable_declarator" "lexical_declaration" "program"))
 ((pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.method (#parent? @definition.method "object" "variable_declarator" "lexical_declaration" "export_statement"))
+((pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.method (#parent? @definition.method "object" "variable_declarator" "variable_declaration" "program"))
+((pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.method (#parent? @definition.method "object" "export_statement"))
+; `module.exports = { run: function () {} }`.
+(assignment_expression
+  left: (member_expression object: (identifier) @_module property: (property_identifier) @_exports)
+  right: (object (pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.method)
+  (#eq? @_module "module") (#eq? @_exports "exports"))
+; `Type.prototype = { run() {} }`, `Object.assign(Type.prototype, { run() {} })`.
+(assignment_expression
+  left: (member_expression object: (identifier) @owner property: (property_identifier) @_prototype)
+  right: (object [
+    (pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.method
+    (method_definition name: (property_identifier) @name) @definition.method])
+  (#eq? @_prototype "prototype"))
+(call_expression
+  arguments: (arguments
+    (member_expression object: (identifier) @owner property: (property_identifier) @_prototype)
+    (object [
+      (pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.method
+      (method_definition name: (property_identifier) @name) @definition.method]))
+  (#eq? @_prototype "prototype"))
 
 ; Untyped parameters of callbacks passed to a call: linked to the callee's declared
 ; callback signature by argument and parameter index in the engine post-pass (TASK 263).

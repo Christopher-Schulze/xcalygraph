@@ -1001,6 +1001,74 @@ export class Hold {
     Ok(())
 }
 
+/// A function with a prototype is a class: its instances, its supertypes and its own members.
+#[test]
+fn constructor_functions_are_classes() -> TestResult {
+    let root = support::exclusive_dir("receiver-prototype")?;
+    write(
+        &root,
+        &[
+            (
+                "car.js",
+                "function Car() { this.disk = new Disk() }
+Car.prototype.drive = function () { this.disk.spin(); this.stop() }
+Car.prototype.stop = function () {}
+Car.stop = function () {}
+function Bike() {}
+Bike.prototype = {
+  ride: function () { this.ring() },
+  ring() {},
+}
+Object.assign(Bike.prototype, { lock() {} })
+function Truck() {}
+Truck.prototype = Object.create(Car.prototype)
+function Bus() {}
+util.inherits(Bus, Car)
+function Made() { return new Bike() }
+Made.prototype.lose = function () {}
+class Disk { spin() {} }
+module.exports = { Car, Bike, Truck, Bus, Made }
+",
+            ),
+            (
+                "use.js",
+                "const { Car, Bike, Truck, Bus, Made } = require('./car')
+class Decoy { drive() {} stop() {} ride() {} ring() {} lock() {} lose() {} }
+function byVariable() { const car = new Car(); car.drive() }
+function byExpression() { new Bike().ride() }
+function byMixin() { const bike = new Bike(); bike.lock() }
+function byCreate() { const truck = new Truck(); truck.drive() }
+function byInherits() { const bus = new Bus(); bus.stop() }
+function byItself() { Car.stop() }
+function byReturn() { const made = new Made(); made.lose() }
+function byAbsent() { new Truck().ride() }
+",
+            ),
+        ],
+    )?;
+    for (caller, expected, absent) in [
+        ("byVariable", &["drive car.js:2"][..], &[][..]),
+        ("byExpression", &["ride car.js:7"], &[]),
+        ("byMixin", &["lock car.js:10"], &[]),
+        ("byCreate", &["drive car.js:2"], &[]),
+        ("byInherits", &["stop car.js:3"], &["stop car.js:4"]),
+        ("byItself", &["stop car.js:4"], &["stop car.js:3"]),
+        ("byReturn", &[], &["lose car.js"]),
+        ("byAbsent", &[], &["ride car.js"]),
+        (
+            "Car.drive",
+            &["spin car.js:17", "stop car.js:3"],
+            &["stop car.js:4"],
+        ),
+        ("Bike.ride", &["ring car.js:8"], &[]),
+    ] {
+        assert_members(&root, caller, expected, absent)?;
+        assert_members(&root, caller, &[], &["use.js:2"])?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// `new T().m()` is as certain as `T t = new T(); t.m()`, and the argument count selects.
 #[test]
 fn a_constructed_receiver_names_its_type() -> TestResult {

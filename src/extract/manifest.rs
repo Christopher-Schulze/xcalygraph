@@ -299,7 +299,26 @@ fn optional_option_string(options: &Value, key: &str) -> Result<Option<String>, 
     }
 }
 
-/// `name`, dependency keys, `workspaces`, `bin` entrypoints and `main`/`module` as source root.
+/// The files behind one key of `exports` or `imports`, each as `key|condition=path`. Of the
+/// conditions only `import`, `require` and `types` decide who sees a file.
+fn export_targets(key: &str, condition: &str, value: &Value, targets: &mut Vec<String>) {
+    if let Some(path) = value.as_str() {
+        targets.push(format!("{key}|{condition}={path}"));
+    }
+    for path in value.strings() {
+        targets.push(format!("{key}|{condition}={path}"));
+    }
+    for (name, _, inner) in value.entries() {
+        let condition = match name.as_str() {
+            "import" | "require" | "types" if condition != "types" => name,
+            _ => condition,
+        };
+        export_targets(key, condition, inner, targets);
+    }
+}
+
+/// `name`, dependency keys, `workspaces`, `bin` entrypoints, `main`/`module` as source root and
+/// the files of `exports` and `imports` as include entries.
 fn package_json(value: &Value) -> Manifest {
     let mut manifest = Manifest {
         module: value.get("name").and_then(Value::as_str).map(str::to_owned),
@@ -340,6 +359,23 @@ fn package_json(value: &Value) -> Manifest {
             manifest.source_roots.push(main.to_owned());
             break;
         }
+    }
+    let files = &mut manifest.include_dirs;
+    if let Some(exports) = value.get("exports") {
+        if exports
+            .entries()
+            .iter()
+            .any(|(key, _, _)| key.starts_with('.'))
+        {
+            for (key, _, target) in exports.entries() {
+                export_targets(key, "", target, files);
+            }
+        } else {
+            export_targets(".", "", exports, files);
+        }
+    }
+    for (key, _, target) in value.get("imports").map(Value::entries).unwrap_or_default() {
+        export_targets(key, "", target, files);
     }
     manifest
 }

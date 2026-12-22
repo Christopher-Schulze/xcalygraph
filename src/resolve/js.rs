@@ -56,6 +56,8 @@ pub struct JsTables {
     svelte_dirs: HashSet<String>,
     /// (package name, root-relative entry as declared, package directory).
     packages: Vec<(String, String, String)>,
+    /// Files of `exports` by package name and of `imports` by `#` and package directory.
+    exports: HashMap<String, Vec<JsExport>>,
     /// Potential remappings of a Deno invocation from each ancestor directory.
     deno_maps: HashMap<String, DenoMap>,
     /// `owner.key` -> assigned local name, by file; empty after two different assignments.
@@ -98,6 +100,111 @@ impl JsAlias {
         }
         spec.strip_prefix(self.prefix.as_str())?
             .strip_suffix(self.suffix.as_str())
+    }
+}
+
+/// One file behind an `exports` or `imports` key of a package.
+#[derive(Debug)]
+struct JsExport {
+    alias: JsAlias,
+    /// `import`, `require`, `types` or empty.
+    condition: String,
+}
+
+/// The source of a build output that the tree does not hold: `dist/esm/node.js` is built from
+/// `src/node.ts`.
+fn source_of_output(package_dir: &str, target: &str) -> Option<String> {
+    let rest = target.strip_prefix("./")?;
+    let (output, rest) = rest.split_once('/')?;
+    if !matches!(output, "dist" | "build" | "lib" | "out") {
+        return None;
+    }
+    let rest = ["esm/", "cjs/", "types/"]
+        .iter()
+        .find_map(|format| rest.strip_prefix(format))
+        .unwrap_or(rest);
+    let stem = [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .find_map(|extension| rest.strip_suffix(extension))
+        .unwrap_or_else(|| strip_extension(rest));
+    normalize_in_root(package_dir, &format!("src/{stem}"))
+}
+
+impl JsTables {
+    fn add_exports(&mut self, package: &str, dir: &str, entries: &[String]) {
+        for entry in entries {
+            let Some((key, condition, target)) = entry
+                .split_once('|')
+                .and_then(|(key, rest)| rest.split_once('=').map(|(on, path)| (key, on, path)))
+                .filter(|(_, _, target)| target.starts_with("./"))
+            else {
+                continue;
+            };
+            let (owner, spec) = match key.strip_prefix('.') {
+                Some(subpath) => (package.to_owned(), format!("{package}{subpath}")),
+                None => (format!("#{dir}"), key.to_owned()),
+            };
+            let (prefix, suffix, wildcard) = match spec.split_once('*') {
+                Some((prefix, suffix)) => (prefix.to_owned(), suffix.to_owned(), true),
+                None => (spec, String::new(), false),
+            };
+            let targets = normalize_in_root(dir, target)
+                .into_iter()
+                .chain(source_of_output(dir, target))
+                .collect();
+            self.exports.entry(owner).or_default().push(JsExport {
+                alias: JsAlias {
+                    prefix,
+                    suffix,
+                    wildcard,
+                    targets,
+                    unproven_target: false,
+                },
+                condition: condition.to_owned(),
+            });
+        }
+    }
+
+    /// The files `spec` means by the `exports` of its package or the `imports` of the package
+    /// around `path`: the exact key, else the longest pattern.
+    fn export_bases(&self, path: &str, spec: &str, require: bool, bases: &mut Vec<String>) {
+        let exports = if spec.starts_with('#') {
+            let mut dir = parent_dir(path);
+            loop {
+                match self.exports.get(&format!("#{dir}")) {
+                    None if !dir.is_empty() => dir = parent_dir(dir),
+                    found => break found,
+                }
+            }
+        } else {
+            self.exports.get(&package_name(spec))
+        };
+        let matching = exports
+            .into_iter()
+            .flatten()
+            .filter_map(|export| Some((export, export.alias.matched(spec)?)));
+        let rank = |alias: &JsAlias| (!alias.wildcard, alias.prefix.len());
+        let Some(best) = matching
+            .clone()
+            .map(|(export, _)| rank(&export.alias))
+            .max()
+        else {
+            return;
+        };
+        let hidden = if require { "import" } else { "require" };
+        let mut found: Vec<(bool, usize, String)> = Vec::new();
+        for (export, star) in matching {
+            if rank(&export.alias) == best && export.condition != hidden {
+                let targets = export.alias.targets.iter().enumerate();
+                found.extend(targets.map(|(built, target)| {
+                    let types = export.condition == "types";
+                    (types, built, target.replacen('*', star, 1))
+                }));
+            }
+        }
+        // A present file wins over the source of a missing one, code over its declarations.
+        found.sort_by_key(|(types, built, _)| (*built, *types));
+        bases.extend(found.into_iter().map(|(_, _, target)| target));
     }
 }
 
@@ -428,6 +535,10 @@ pub fn tables(
                 .packages
                 .push((package.clone(), entry, dir.to_owned()));
         }
+        if name == "package.json" {
+            let package = manifest.module.as_deref().unwrap_or_default();
+            tables.add_exports(package, dir, &manifest.include_dirs);
+        }
     }
     let mut pending: Vec<String> = raw
         .keys()
@@ -690,6 +801,64 @@ impl Index<'_> {
         Some((self.module_symbol(module, local, None), confidence))
     }
 
+    /// `function Store() {}` as the class of `new Store()` and of `Store.prototype.open`.
+    pub(super) fn js_constructor(
+        &self,
+        file: u32,
+        imported: Option<&Target>,
+        name: &str,
+    ) -> Option<u32> {
+        let named: Ids = match imported {
+            Some(Target::Symbols(symbols)) => symbols.clone(),
+            Some(_) => return None,
+            None => self
+                .named_symbols(file, self.facts(file)?, name)
+                .filter(|(_, symbol)| *symbol.name == *name && symbol.parent.is_none())
+                .map(|(local, _)| self.base[file as usize] + local as u32)
+                .collect(),
+        };
+        let &[function] = named.as_slice() else {
+            return None;
+        };
+        let symbol = &self.symbols[function as usize];
+        // A function that returns another object constructs that one.
+        let own = self
+            .returns
+            .get(&function)
+            .is_none_or(|result| *result == symbol.name.as_str());
+        (symbol.kind == SymKind::Fn
+            && own
+            && self.file_type(symbol.file) == Some(FileType::JavaScript))
+        .then_some(function)
+    }
+
+    /// `Store.open = function () {}`, a member of the function itself and not of its instances.
+    pub(super) fn js_assigned_static(&self, member: u32) -> bool {
+        let symbol = &self.symbols[member as usize];
+        self.file_type(symbol.file) == Some(FileType::JavaScript)
+            && symbol
+                .signature
+                .split_once(symbol.name.as_str())
+                .is_some_and(|(owner, _)| owner.ends_with('.') && !owner.ends_with(".prototype."))
+    }
+
+    /// Whether the receiver is an object that a function constructs: `this`, except in
+    /// `Store.open = function () {}`.
+    pub(super) fn js_instance(&self, file: u32, scope: Option<u32>, receiver: &str) -> bool {
+        receiver == "this"
+            && !scope.is_some_and(|local| self.js_assigned_static(self.base[file as usize] + local))
+    }
+
+    /// Members of a constructor function: of its instances or of the function itself.
+    pub(super) fn js_function_members(&self, function: u32, name: &str, instance: bool) -> Ids {
+        let mut members = self.members(function, name);
+        if self.file_type(self.symbols[function as usize].file) != Some(FileType::JavaScript) {
+            return members;
+        }
+        members.retain(|member| self.js_assigned_static(*member) != instance);
+        members
+    }
+
     /// A type named in a comment: as the file sees the name, else the only class of that name.
     pub(super) fn documented_type(
         &self,
@@ -824,6 +993,19 @@ impl Index<'_> {
     fn required_module(&self, file: u32, spec: &str) -> Option<u32> {
         self.js_import_target(file, spec, true)
             .map(|target| self.module_of(target.value_file))
+    }
+
+    /// Whether the file loads modules by `const store = require("./store")`.
+    fn requires_modules(&self, file: u32) -> bool {
+        self.surface(file).is_some_and(|surface| {
+            surface.imports.iter().enumerate().any(|(index, _)| {
+                u32::try_from(index).ok().is_some_and(|index| {
+                    surface
+                        .source_identity(SourceIdentityKind::CommonJsRequire, index)
+                        .is_some()
+                })
+            })
+        })
     }
 
     pub(super) fn commonjs_context(&self, file: u32) -> bool {
@@ -1136,6 +1318,10 @@ impl Index<'_> {
         } else {
             let unproven =
                 tables.alias_bases(&self.input.files[file as usize].path, spec, &mut bases);
+            if !unproven && !tables.exports.is_empty() {
+                let require = require || path.ends_with(".cjs") || self.requires_modules(file);
+                tables.export_bases(path, spec, require, &mut bases);
+            }
             for (name, entry, package_root) in tables.packages.iter().filter(|_| !unproven) {
                 if spec == name {
                     bases.push(entry.clone());
@@ -1311,6 +1497,27 @@ impl Index<'_> {
                 // Declaration context is not another re-export hop.
                 self.exported_at(declaration, name, depth, false)
             })
+    }
+
+    /// `open` of `const store = { open() {} }` and of `store.open = open` in its file.
+    pub(super) fn js_object_members(&self, objects: &[u32], name: &str) -> Ids {
+        let mut found = Ids::new();
+        for &object in objects {
+            if matches!(
+                self.symbols[object as usize].kind,
+                SymKind::Const | SymKind::Var
+            ) {
+                let members = self.by_name.get(name).into_iter().flatten().copied();
+                found.extend(members.filter(|&member| {
+                    let member = &self.symbols[member as usize];
+                    member.parent == object && member.kind.is_callable()
+                }));
+            }
+            found.extend(self.js_member_value(object, name));
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 
     /// `isCancel` of the value `axios` after `axios.isCancel = isCancel` in its file.

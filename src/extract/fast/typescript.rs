@@ -2470,20 +2470,11 @@ impl<'a> Skim<'a> {
             self.emit_value(value)?;
         }
         let function = value.as_ref().and_then(callback).is_some();
-        if scope.top && !scope.var {
+        if scope.top && (!scope.var || !self.is_ts && self.wrappers.is_empty()) {
             if let Some(Shape::Object { pair_methods }) = &value {
-                for method in pair_methods.iter().filter(|method| method.pair) {
-                    let def = self.raw_def(
-                        SymKind::Method,
-                        &method.name,
-                        (method.start, method.end),
-                        method.start,
-                        "pair",
-                    );
-                    self.defs.push(def);
-                }
+                self.record_pairs(pair_methods);
             }
-            if !self.wrappers.is_empty() {
+            if !scope.var && !self.wrappers.is_empty() {
                 for name in &pattern.shorthands {
                     let byte = name.start as usize;
                     let def = RawDef {
@@ -3869,6 +3860,33 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
+    /// `name: function` members of an object literal as methods.
+    fn record_pairs(&mut self, methods: &[PairMethod]) {
+        for method in methods.iter().filter(|method| method.pair) {
+            let def = self.raw_def(
+                SymKind::Method,
+                &method.name,
+                (method.start, method.end),
+                method.start,
+                "pair",
+            );
+            self.defs.push(def);
+        }
+    }
+
+    /// The members of `Type.prototype = { .. }` are methods of `Type`.
+    fn record_prototype(&mut self, owner: &str, methods: &[PairMethod]) {
+        self.record_pairs(methods);
+        for method in methods {
+            let known = self.defs.iter_mut().rev();
+            for def in known.take_while(|def| def.start >= methods[0].start) {
+                if def.start == method.start && def.end == method.end {
+                    def.owner = Some(engine::type_name(owner));
+                }
+            }
+        }
+    }
+
     /// JavaScript assignment definitions (`module.exports = function name`,
     /// `exports.f = ...`, `app.m = ...`, `Type.prototype.m = ...`); all
     /// require a plain assignment as a direct top-level statement.
@@ -3884,7 +3902,21 @@ impl<'a> Skim<'a> {
         else {
             return;
         };
-        if self.is_ts || !self.at_program() || !self.whole_statement() {
+        if self.is_ts {
+            return;
+        }
+        if let Shape::Object { pair_methods } = rhs {
+            match object_ident {
+                Some((_, object)) if object == "module" && name == "exports" => {
+                    self.record_pairs(pair_methods);
+                }
+                Some((_, owner)) if name == "prototype" => {
+                    self.record_prototype(owner, pair_methods);
+                }
+                _ => {}
+            }
+        }
+        if !self.at_program() || !self.whole_statement() {
             return;
         }
         let Some((start, end, node_kind, body_start)) = callback(rhs) else {
@@ -4863,6 +4895,9 @@ impl<'a> Skim<'a> {
                 }
             }
         }
+        if !self.is_ts {
+            self.record_mixin(&arguments)?;
+        }
         self.emit_named(RefKind::Call, &function, argc)?;
         self.emit_arg_value_refs(&arguments)?;
         self.register_call_roles(&function, &arguments);
@@ -4878,6 +4913,31 @@ impl<'a> Skim<'a> {
                 ..
             } if name == "each" && object == "it"),
         })
+    }
+
+    /// `Object.assign(Type.prototype, { run() {} })`.
+    fn record_mixin(&mut self, arguments: &[ArgInfo]) -> SkimResult<()> {
+        let mut owner = None;
+        for argument in arguments {
+            match &argument.shape {
+                Shape::Member {
+                    name,
+                    object_ident: Some((_, object)),
+                    ..
+                } if name == "prototype" => {
+                    if owner.replace(object).is_some() {
+                        return Err(());
+                    }
+                }
+                Shape::Object { pair_methods } => {
+                    if let Some(owner) = owner {
+                        self.record_prototype(owner, pair_methods);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn parse_call_args(&mut self) -> SkimResult<Vec<ArgInfo>> {
@@ -6287,7 +6347,8 @@ impl<'a> Skim<'a> {
         // `export default { m() {} }`: the object's methods sit inside the export statement,
         // but not through a `satisfies`/`as` assertion or another wrapping expression.
         if let Shape::Object { pair_methods } = &value {
-            for method in pair_methods.iter().filter(|method| !method.pair) {
+            self.record_pairs(pair_methods);
+            for method in pair_methods.iter() {
                 if let Some(def) = self
                     .defs
                     .iter_mut()
@@ -7318,6 +7379,7 @@ impl<'a> Skim<'a> {
             &final_refs,
             stated.bindings,
         );
+        final_refs.extend(stated.inherits);
         if let Some((_, object)) = self.default_object.take()
             && let Some(identity) = object.identity()
         {
@@ -7863,7 +7925,11 @@ impl<'a> Skim<'a> {
                 }
             }
             if !symbols[owner as usize].kind().is_type() {
-                continue;
+                let function = (!self.is_ts)
+                    .then(|| super::super::js_types::constructor(symbols, owner))
+                    .flatten();
+                let Some(function) = function else { continue };
+                owner = function;
             }
             match grouped.iter_mut().find(|group| group.owner == owner) {
                 Some(group) => {

@@ -198,6 +198,7 @@
 ; Functions in an object literal bound at module level (`export const actions = { save: async () => ... }`).
 ((pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.method (#parent? @definition.method "object" "variable_declarator" "lexical_declaration" "program"))
 ((pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.method (#parent? @definition.method "object" "variable_declarator" "lexical_declaration" "export_statement"))
+((pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.method (#parent? @definition.method "object" "export_statement"))
 
 ; Untyped parameters of callbacks passed to a call: linked to the callee's declared
 ; callback signature by argument and parameter index in the engine post-pass (TASK 263).

@@ -3,7 +3,7 @@
 //! the tokens, once for both extraction paths.
 
 use super::fast::lexer::{Lexer, Tok, Token};
-use crate::domain::facts::{self, Binding, Import, Symbol};
+use crate::domain::facts::{self, Binding, Import, Ref, RefKind, SymKind, Symbol};
 use crate::domain::name::Name;
 
 /// The words before `(` that open no parameter list.
@@ -37,8 +37,12 @@ struct Function<'s> {
 }
 
 /// Whether the file may hold what this module reads.
-fn applies(path: &str, source: &[u8], words: &[&str]) -> bool {
+pub(super) fn is_javascript(path: &str) -> bool {
     matches!(path.rsplit('.').next(), Some("js" | "jsx" | "mjs" | "cjs"))
+}
+
+fn applies(path: &str, source: &[u8], words: &[&str]) -> bool {
+    is_javascript(path)
         && words
             .iter()
             .any(|word| memchr::memmem::find(source, word.as_bytes()).is_some())
@@ -93,6 +97,33 @@ pub(super) struct Stated {
     pub bindings: Vec<Binding>,
     /// Position, name and type of a field of the enclosing class.
     pub fields: Vec<(usize, String, String)>,
+    /// `util.inherits(Truck, Car)` and assignments of a prototype.
+    pub inherits: Vec<Ref>,
+}
+
+/// The function that `this` of a field outside a class belongs to: `function Store() {}` for its
+/// body and for `Store.prototype.open`.
+pub(super) fn constructor(symbols: &[Symbol], mut scope: u32) -> Option<u32> {
+    while let Some(parent) = symbols[scope as usize].parent {
+        scope = parent;
+    }
+    let symbol = &symbols[scope as usize];
+    if symbol.owner.is_empty() {
+        return (symbol.kind() == SymKind::Fn).then_some(scope);
+    }
+    top_level(symbols, &symbol.owner).filter(|&id| symbols[id as usize].kind() == SymKind::Fn)
+}
+
+/// The function or class `name` of the file.
+fn top_level(symbols: &[Symbol], name: &str) -> Option<u32> {
+    symbols
+        .iter()
+        .position(|symbol| {
+            symbol.parent.is_none()
+                && *symbol.name == *name
+                && matches!(symbol.kind(), SymKind::Fn | SymKind::Class)
+        })
+        .and_then(|index| u32::try_from(index).ok())
 }
 
 /// Reads the types that `path` states in comments and bodies.
@@ -114,6 +145,8 @@ pub(super) fn read(
             "@param",
             "@return",
             "@type",
+            "prototype",
+            "inherits",
         ],
     ) {
         return stated;
@@ -133,10 +166,11 @@ pub(super) fn read(
         source: text,
         tokens,
     };
-    for function in reader.functions() {
-        reader.state(&function, symbols, scope_of, &mut stated);
+    for function in &reader.functions() {
+        reader.state(function, symbols, scope_of, &mut stated);
     }
     reader.documented_fields(&mut stated.fields);
+    reader.inherits(symbols, &mut stated.inherits);
     stated
 }
 
@@ -174,7 +208,7 @@ impl<'s> Reader<'s, '_> {
     }
 
     /// The functions of the file, or none where its tokens do not pair up.
-    fn functions(self) -> Vec<Function<'s>> {
+    fn functions(&self) -> Vec<Function<'s>> {
         let mut functions: Vec<Function<'s>> = Vec::new();
         // Open brackets and the function whose body a brace opens.
         let mut open: Vec<(usize, Option<usize>)> = Vec::new();
@@ -460,7 +494,7 @@ impl<'s> Reader<'s, '_> {
         });
         if let Some(result) = returned.filter(|_| !function.generator)
             && let Some((scope, symbol)) = declared
-            && (result.as_str() != "this" || symbol.kind() == facts::SymKind::Method)
+            && (result.as_str() != "this" || symbol.kind() == SymKind::Method)
         {
             stated.bindings.push(Binding {
                 scope: Some(scope),
@@ -509,6 +543,68 @@ impl<'s> Reader<'s, '_> {
                 visibility: u32::try_from(function.end).ok().map(|end| token.start..end),
                 value_byte: token.start,
                 declared: false,
+            });
+        }
+    }
+
+    /// `Truck.prototype = Object.create(Car.prototype)`, `Truck.prototype = new Car()`,
+    /// `Object.setPrototypeOf(Truck.prototype, Car.prototype)` and `util.inherits(Truck, Car)`.
+    fn inherits(&self, symbols: &[Symbol], found: &mut Vec<Ref>) {
+        for (at, token) in self.tokens.iter().enumerate() {
+            if token.kind != Tok::Word {
+                continue;
+            }
+            let (class, base) = match self.text(at) {
+                "inherits" if self.text(at + 1) == "(" && self.text(at + 3) == "," => {
+                    (at + 2, at + 4)
+                }
+                "prototype" if at >= 2 && self.text(at - 1) == "." => {
+                    let next = |offset: usize| self.text(at + offset);
+                    let base = match (next(1), next(2)) {
+                        ("=", "new") => at + 3,
+                        ("=", "Object")
+                            if next(3) == "." && next(4) == "create" && next(5) == "(" =>
+                        {
+                            at + 6
+                        }
+                        (",", _) if at >= 4 && self.text(at - 4) == "setPrototypeOf" => at + 2,
+                        (".", "__proto__") if next(3) == "=" => at + 4,
+                        _ => continue,
+                    };
+                    (at - 2, base)
+                }
+                _ => continue,
+            };
+            let mut last = base;
+            while self.text(last + 1) == "." && self.text(last + 2) != "prototype" {
+                last += 2;
+            }
+            let instance = matches!(self.text(base - 1), "new") || self.text(at) == "inherits";
+            let (Some(first), Some(end)) = (self.tokens.get(base), self.tokens.get(last)) else {
+                continue;
+            };
+            let path = &self.source[first.start as usize..end.end as usize];
+            if first.kind != Tok::Word
+                || !is_path(path)
+                || !instance && self.text(last + 2) != "prototype"
+            {
+                continue;
+            }
+            let Some(scope) = top_level(symbols, self.text(class)) else {
+                continue;
+            };
+            let (qualifier, name) = match path.rsplit_once('.') {
+                Some((qualifier, name)) => (Some(qualifier.into()), name),
+                None => (None, path),
+            };
+            found.push(Ref {
+                kind: RefKind::Inherit,
+                name: name.into(),
+                qualifier,
+                scope: Some(scope),
+                line: end.line,
+                byte: end.start,
+                arity: facts::NO_ARITY,
             });
         }
     }

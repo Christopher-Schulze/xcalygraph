@@ -408,3 +408,110 @@ fn a_required_module_leads_to_what_it_exports() -> TestResult {
     }
     Ok(())
 }
+
+/// Functions in an object literal are reached through the module that exports the object.
+#[test]
+fn an_exported_object_leads_to_its_functions() -> TestResult {
+    let object = "export const api = { get: () => 1, put() {} }\nexport const idle = { get() {} }\nexport default { load: () => 2, stop() {} }\n";
+    for (case, main, expected) in [
+        (
+            "object-pair",
+            "import { api } from './api'\nfunction main() { return api.get() }\n",
+            "> api.get api.ts:1\n> api :1 uses",
+        ),
+        (
+            "object-method",
+            "import { api } from './api'\nfunction main() { return api.put() }\n",
+            "> api.put api.ts:1\n> api :1 uses",
+        ),
+        (
+            "object-namespace",
+            "import * as all from './api'\nfunction main() { return all.api.put() }\n",
+            "> api.put api.ts:1",
+        ),
+        (
+            "object-default",
+            "import tools from './api'\nfunction main() { return tools.load() }\n",
+            "> load api.ts:3",
+        ),
+        (
+            "object-shadowed",
+            "import { api } from './api'\nfunction main(api: Other) { return api.get() }\n",
+            "",
+        ),
+    ] {
+        let files = [("api.ts", object), ("main.ts", main)];
+        assert_eq!(reached(case, &files)?, expected, "{case}");
+    }
+    let required =
+        "module.exports = { run: function () {}, walk: () => 1 }\nconst other = { run() {} }\n";
+    let main = "const { run } = require('./tools')\nconst all = require('./tools')\nfunction main() { run(); all.walk() }\n";
+    let files = [("tools.js", required), ("main.js", main)];
+    assert_eq!(
+        reached("object-required", &files)?,
+        "> run tools.js:1\n> walk :1"
+    );
+    Ok(())
+}
+
+/// `exports` and `imports` of a package name the file, by condition and pattern.
+#[test]
+fn a_package_names_the_file_behind_a_subpath() -> TestResult {
+    let package = r##"{ "name": "kit", "main": "./old.js", "imports": { "#own/*": "./parts/*.js" },
+  "exports": { ".": { "import": "./new.mjs", "require": "./new.cjs" }, "./deep": "./parts/a.js",
+    "./view/*": { "types": "./dist/types/view/*.d.ts", "default": "./dist/esm/view/*.js" } } }"##;
+    for (case, path, main, expected) in [
+        (
+            "exports-import",
+            "main.mjs",
+            "import { start } from 'kit'\nfunction main() { start() }\n",
+            "> start kit/new.mjs:1",
+        ),
+        (
+            "exports-require",
+            "main.cjs",
+            "const { start } = require('kit')\nfunction main() { start() }\n",
+            "> start kit/new.cjs:1",
+        ),
+        (
+            "exports-subpath",
+            "main.ts",
+            "import { part } from 'kit/deep'\nfunction main() { part() }\n",
+            "> part kit/parts/a.js:1",
+        ),
+        (
+            "exports-source",
+            "main.ts",
+            "import { pane } from 'kit/view/pane'\nfunction main() { pane() }\n",
+            "> pane kit/src/view/pane.ts:1",
+        ),
+        (
+            "imports-own",
+            "kit/main.js",
+            "import { part } from '#own/a'\nfunction main() { part() }\n",
+            "> part kit/parts/a.js:1",
+        ),
+        (
+            "imports-foreign",
+            "main.mjs",
+            "import { part } from '#own/a'\nfunction main() { part() }\n",
+            "",
+        ),
+    ] {
+        let files = [
+            ("kit/package.json", package),
+            ("kit/old.js", "export function start() {}\n"),
+            ("kit/new.mjs", "export function start() {}\n"),
+            (
+                "kit/new.cjs",
+                "exports.start = start\nfunction start() {}\n",
+            ),
+            ("kit/parts/a.js", "export function part() {}\n"),
+            ("kit/src/view/pane.ts", "export function pane() {}\n"),
+            (path, main),
+        ];
+        let expected = expected.replace("new.cjs:1", "new.cjs:2");
+        assert_eq!(reached(case, &files)?, expected, "{case}");
+    }
+    Ok(())
+}

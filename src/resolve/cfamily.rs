@@ -47,6 +47,10 @@ pub(super) fn include_dirs(
         else {
             continue;
         };
+        // A package manifest holds its `exports` there.
+        if crate::domain::role::file_name(&file.path) == "package.json" {
+            continue;
+        }
         let base = modules::parent_dir(&file.path);
         for dir in &manifest.include_dirs {
             let relative = if dir.starts_with('/') {

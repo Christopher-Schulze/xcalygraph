@@ -3887,6 +3887,8 @@ fn assemble(assembly: Assembly) -> Parsed {
     let stated = super::js_types::read(path, source, None, &symbols, &scope_of);
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     facts_bindings.extend(stated.bindings);
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    refs.extend(stated.inherits);
     for (position, type_name) in returns {
         if let Some(scope) = scope_of(position) {
             facts_bindings.push(Binding {
@@ -3948,7 +3950,16 @@ fn assemble(assembly: Assembly) -> Parsed {
             }
         }
         if !symbols[owner as usize].kind().is_type() {
-            continue;
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            let constructor = super::js_types::is_javascript(path)
+                .then(|| super::js_types::constructor(&symbols, owner))
+                .flatten();
+            #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+            let constructor: Option<u32> = None;
+            let Some(constructor) = constructor else {
+                continue;
+            };
+            owner = constructor;
         }
         match grouped.iter_mut().find(|group| group.owner == owner) {
             Some(group) => {

@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 222;
+pub const RESOLVE_VERSION: u32 = 223;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2139,6 +2139,11 @@ impl<'a> Index<'a> {
         {
             return None;
         }
+        if self.file_type(file) == Some(FileType::JavaScript)
+            && let Some(function) = self.js_constructor(file, imported, name)
+        {
+            return Some((smallvec::smallvec![function], Confidence::Exact));
+        }
         if let Some(types) = self.types.get(&(module, name)) {
             let visible: Vec<_> = types
                 .iter()
@@ -2332,7 +2337,7 @@ impl<'a> Index<'a> {
             qualifier
         };
 
-        let found: Ids = self
+        let mut found: Ids = self
             .named_symbols(file, facts, &reference.name)
             .filter(|(_, symbol)| {
                 *symbol.name == *reference.name
@@ -2341,6 +2346,16 @@ impl<'a> Index<'a> {
             })
             .map(|(local, _)| base + local as u32)
             .collect();
+        // `Store.open = function` beside `Store.prototype.open = function`.
+        if found.len() > 1 && self.file_type(file) == Some(FileType::JavaScript) {
+            let instance = self.js_instance(file, reference.scope, qualifier);
+            if found
+                .iter()
+                .any(|&id| self.js_assigned_static(id) != instance)
+            {
+                found.retain(|id| self.js_assigned_static(*id) != instance);
+            }
+        }
         (!found.is_empty()).then(|| pick_members(self, found, Confidence::Exact, reference.arity))
     }
 
@@ -2689,11 +2704,13 @@ impl<'a> Index<'a> {
                 Target::Symbols(symbols) => {
                     let mut found: Ids = symbols
                         .iter()
-                        .flat_map(|&s| self.members(s, name))
+                        .flat_map(|&s| match self.symbols[s as usize].kind {
+                            SymKind::Fn => self.js_function_members(s, name, false),
+                            _ => self.members(s, name),
+                        })
                         .collect();
                     if found.is_empty() {
-                        let values = symbols.iter().map(|&s| self.js_member_value(s, name));
-                        found = values.flatten().collect();
+                        found = self.js_object_members(symbols, name);
                     }
                     if found.is_empty() {
                         found = self.commonjs_member(file, qualifier, name);
@@ -2704,6 +2721,13 @@ impl<'a> Index<'a> {
             };
         }
         let (types, _) = self.resolve_type(file, imports, None, qualifier)?;
+        if let [function] = types.as_slice()
+            && self.symbols[*function as usize].kind == SymKind::Fn
+        {
+            let instance = self.js_instance(file, scope, qualifier);
+            let found = self.js_function_members(*function, name, instance);
+            return (!found.is_empty()).then_some(found);
+        }
         let found: Ids = types.iter().flat_map(|&s| self.members(s, name)).collect();
         (!found.is_empty()).then_some(found)
     }
@@ -5259,7 +5283,9 @@ impl<'a> Index<'a> {
         let go = self.file_type(file) == Some(FileType::Go);
         let is_static_method = |member: u32| {
             let symbol = &self.symbols[member as usize];
-            symbol.kind == SymKind::Method && static_modifier(&symbol.signature, &symbol.name)
+            symbol.kind == SymKind::Method
+                && (static_modifier(&symbol.signature, &symbol.name)
+                    || self.js_assigned_static(member))
         };
         if reference.kind == RefKind::Type && jvm::is_class_based(self.file_type(file)) {
             // `Outer.Inner`, `pkg.Type`, `Map.Entry`: a type or nothing, never a member.
@@ -5365,6 +5391,9 @@ impl<'a> Index<'a> {
             )
             && let Some((types, confidence)) =
                 self.resolve_type(file, Some(imports), reference.scope, head)
+            && types
+                .iter()
+                .all(|&id| self.symbols[id as usize].kind != SymKind::Fn)
         {
             let mut static_methods: Ids = types
                 .iter()
@@ -5418,6 +5447,24 @@ impl<'a> Index<'a> {
             && let Some(Target::External(_) | Target::Module(_)) = imports.names.get(head)
         {
             return Outcome::External;
+        }
+        // `api.store.open()` with `api` a namespace or required module and `store` its object.
+        if let [_, object] = chain.as_slice()
+            && !shadowed
+            && is_identifier(head)
+            && is_identifier(object)
+            && matches!(
+                self.file_type(file),
+                Some(FileType::JavaScript | FileType::TypeScript)
+            )
+            && imports.names.contains_key(head)
+            && let Some(objects) =
+                self.qualified_symbols(file, Some(imports), reference.scope, head, object)
+        {
+            let found = self.js_object_members(&objects, name);
+            if !found.is_empty() {
+                return pick_members(self, found, Confidence::Exact, reference.arity);
+            }
         }
         // `(left, right).cmp(&other)`: a tuple has only standard members.
         if rust && rust_values::is_tuple(qualifier) {
@@ -5481,6 +5528,21 @@ impl<'a> Index<'a> {
                     .extension(file, imports, reference.scope, name, None)
                     .unwrap_or(Outcome::External);
             }
+            // `new Store().open()`: the expression names the type itself.
+            let constructed = qualifier
+                .trim_start()
+                .trim_start_matches('(')
+                .starts_with("new ");
+            if constructed
+                && self.file_type(file) == Some(FileType::JavaScript)
+                && let Some((types, confidence)) =
+                    self.resolve_type(file, Some(imports), reference.scope, callee)
+                && let [function] = types.as_slice()
+                && self.symbols[*function as usize].kind == SymKind::Fn
+            {
+                let members = self.js_function_members(*function, name, true);
+                return pick_members(self, members, confidence, reference.arity);
+            }
             let binding = Binding {
                 scope: reference.scope,
                 name: String::new().into(),
@@ -5491,11 +5553,6 @@ impl<'a> Index<'a> {
                 declared: false,
             };
             if let Some((types, _)) = self.binding_type(file, imports, reference.scope, &binding) {
-                // `new Store().open()`: the expression names the type itself.
-                let constructed = qualifier
-                    .trim_start()
-                    .trim_start_matches('(')
-                    .starts_with("new ");
                 if constructed
                     && types
                         .iter()
