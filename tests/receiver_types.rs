@@ -853,3 +853,115 @@ fn a_method_named_by_a_string_has_callers() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// JavaScript without type syntax: comments and bodies say what a parameter or a result is. Both
+/// classes have the same methods, so a bare name decides nothing.
+#[test]
+fn comments_and_bodies_type_javascript() -> TestResult {
+    let root = support::exclusive_dir("receiver-jsdoc")?;
+    write(
+        &root,
+        &[
+            (
+                "disk.js",
+                "export class Disk {
+  open() { return this }
+  close() { if (this.shut) { return this } this.parts.map((p) => { return p }); return this }
+  mixed(value) { if (value) return this.value; return this }
+  copy() { return new Lamp(1) }
+  child() { return new Lamp().inner }
+  /**
+   * @return {(Lamp | object)} chain
+   */
+  light() { return pick() }
+  /** @returns {Lamp[]} */
+  all() { return pick() }
+}
+export class Lamp { open() {} close() {} }
+export function make() { const disk = new Disk(); disk.setup = 1; return disk }
+export function perhaps() { if (dark) return null; return new Lamp() }
+export function either() { if (dark) return new Lamp(); return new Disk() }
+export function inner() { { const disk = new Disk() } return disk }
+",
+            ),
+            (
+                "use.js",
+                "/** @typedef {import('./disk.js').Disk} Drive */
+import { Disk, make, either, inner } from './disk.js'
+class Decoy { open() {} close() {} }
+function chained() { const d = new Disk(); d.open().close().open() }
+function halved() { new Disk().mixed().open() }
+function copied() { new Disk().copy().open() }
+function nested() { new Disk().child().open() }
+function lit() { new Disk().light().open() }
+function listed() { new Disk().all().open() }
+function made() { make().open() }
+function guarded() { perhaps().open() }
+function unsure() { either().open() }
+function hidden() { inner().open() }
+/** @param {Disk} d */
+function named(d) { d.close() }
+/** @param {?Drive} [d=null] - the drive */
+const aliased = (d) => { d.close() }
+/** @param {Lamp} d */
+function unimported(d) { d.close() }
+/** @param {Disk} d */
+function other(e) { e.close() }
+/** @param {Disk} d */
+function shadowed(d) { list.map((d) => { d.close() }) }
+/** @param {Map<string, Disk>} d */
+function container(d) { d.close() }
+",
+            ),
+        ],
+    )?;
+    let disk_open = "open disk.js:2";
+    let disk_close = "close disk.js:3";
+    let lamp_open = "open disk.js:14";
+    let lamp_close = "close disk.js:14";
+    for (caller, expected, absent) in [
+        ("chained", &[disk_open, disk_close][..], &[lamp_open][..]),
+        ("halved", &[], &[disk_open, lamp_open]),
+        ("copied", &[lamp_open], &[disk_open]),
+        ("nested", &[], &[disk_open, lamp_open]),
+        ("lit", &[lamp_open], &[disk_open]),
+        ("listed", &[], &[disk_open, lamp_open]),
+        ("made", &[disk_open], &[lamp_open]),
+        ("guarded", &[lamp_open], &[disk_open]),
+        ("unsure", &[], &[disk_open, lamp_open]),
+        ("hidden", &[], &[disk_open, lamp_open]),
+        ("named", &[disk_close], &[lamp_close]),
+        ("aliased", &[disk_close], &[lamp_close]),
+        ("unimported", &[lamp_close], &[disk_close]),
+        ("other", &[], &[disk_close, lamp_close]),
+        ("shadowed", &[], &[disk_close, lamp_close]),
+        ("container", &[], &[disk_close, lamp_close]),
+    ] {
+        assert_members(&root, caller, expected, absent)?;
+        assert_members(&root, caller, &[], &["open use.js:3", "close use.js:3"])?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// `new T().m()` is as certain as `T t = new T(); t.m()`, and the argument count selects.
+#[test]
+fn a_constructed_receiver_names_its_type() -> TestResult {
+    let root = support::exclusive_dir("receiver-constructed")?;
+    write(
+        &root,
+        &[(
+            "App.java",
+            "class Store {\n  void put(int a) {}\n  void put(int a, int b) {}\n}\nclass App {\n  void main() { new Store().put(1); }\n}\n",
+        )],
+    )?;
+    let output = support::command(BINARY, &root)
+        .args(["show", "main", "-C"])
+        .arg(&root)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(text.contains("> Store.put :2\n"), "{text}");
+    assert!(!text.contains(":3"), "{text}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

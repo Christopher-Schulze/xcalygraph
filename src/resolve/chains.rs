@@ -233,6 +233,15 @@ pub(super) fn closing(bytes: &[u8], open: usize, left: u8, right: u8) -> Option<
 }
 
 impl Index<'_> {
+    /// `mount(): this` of a TypeScript or JavaScript file gives back its receiver.
+    pub(super) fn returns_receiver(&self, file: u32, result: &str) -> bool {
+        result == "this"
+            && matches!(
+                self.file_type(file),
+                Some(FileType::TypeScript | FileType::JavaScript)
+            )
+    }
+
     /// Resolve the normalized result while keeping full Rust return syntax in cached facts.
     pub(super) fn resolve_result_type(
         &self,
@@ -240,7 +249,9 @@ impl Index<'_> {
         scope: Option<u32>,
         result: &str,
     ) -> Option<(Ids, Confidence)> {
-        if self.file_type(file) == Some(FileType::Rust) {
+        if let Some(name) = result.strip_prefix(facts::JSDOC_TYPE_PREFIX) {
+            self.documented_type(file, self.file_imports.get(file as usize), scope, name)
+        } else if self.file_type(file) == Some(FileType::Rust) {
             let (result, _) = self.rust_result(file, scope, result);
             let result = crate::extract::engine::type_name(result);
             self.resolve_type(file, None, scope, &result)
@@ -260,7 +271,7 @@ impl Index<'_> {
             let member = *self.members(type_symbol, name).first()?;
             let result = *self.returns.get(&member)?;
             let file = self.symbols[member as usize].file;
-            if result == "this" && self.file_type(file) == Some(FileType::TypeScript) {
+            if self.returns_receiver(file, result) {
                 return Some(smallvec::smallvec![type_symbol]);
             }
             let scope = Some(member - self.base[file as usize]);

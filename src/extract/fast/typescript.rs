@@ -7307,6 +7307,7 @@ impl<'a> Skim<'a> {
         source_identities.extend(std::mem::take(&mut self.member_values).identity());
         let facts_fields = self.assemble_fields(&symbols, &scope_of);
         let facts_envs = self.assemble_envs(&scope_of);
+        super::super::js_types::add_imports(self.path, self.src.as_bytes(), &mut facts_imports);
         std::mem::take(&mut self.modules).finish(
             &mut symbols,
             &mut facts_imports,
@@ -7777,6 +7778,14 @@ impl<'a> Skim<'a> {
             let scope = scope_of(guard.position);
             facts_bindings.extend(guard.binding(self.src.as_bytes(), scope));
         }
+        super::super::js_types::bind(
+            self.path,
+            self.src.as_bytes(),
+            Some(&self.tokens),
+            symbols,
+            scope_of,
+            &mut facts_bindings,
+        );
         for (position, type_name) in &self.returns {
             if let Some(scope) = scope_of(*position) {
                 facts_bindings.push(Binding {

@@ -690,6 +690,36 @@ impl Index<'_> {
         Some((self.module_symbol(module, local, None), confidence))
     }
 
+    /// A type named in a comment: as the file sees the name, else the only class of that name.
+    pub(super) fn documented_type(
+        &self,
+        file: u32,
+        imports: Option<&Imports>,
+        scope: Option<u32>,
+        name: &str,
+    ) -> Option<(Ids, super::Confidence)> {
+        if let Some((types, _)) = self.resolve_type(file, imports, scope, name) {
+            return Some((types, super::Confidence::Inferred));
+        }
+        if imports.is_some_and(|imports| imports.names.contains_key(name)) {
+            return None;
+        }
+        let mut classes = self.by_name.get(name)?.iter().copied().filter(|&id| {
+            let symbol = &self.symbols[id as usize];
+            symbol.kind == SymKind::Class
+                && !self.is_test(id)
+                && matches!(
+                    self.file_type(symbol.file),
+                    Some(FileType::JavaScript | FileType::TypeScript)
+                )
+        });
+        let class = classes.next()?;
+        classes
+            .next()
+            .is_none()
+            .then(|| (smallvec::smallvec![class], super::Confidence::Inferred))
+    }
+
     /// `exports.name` of a required module whose exported value is `alias`.
     pub(super) fn commonjs_member(&self, file: u32, alias: &str, name: &str) -> Ids {
         let Some(module) = self

@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 220;
+pub const RESOLVE_VERSION: u32 = 221;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -5447,7 +5447,7 @@ impl<'a> Index<'a> {
             };
         }
         // 5a. Receiver that is itself a call (`Service().run()`, `open(x).read()`): the result
-        // type of the call, inferred.
+        // type of the call, inferred unless `new` names it.
         if !rust
             && !go
             && let Some(callee) = call_receiver(qualifier)
@@ -5474,6 +5474,24 @@ impl<'a> Index<'a> {
                 declared: false,
             };
             if let Some((types, _)) = self.binding_type(file, imports, reference.scope, &binding) {
+                // `new Store().open()`: the expression names the type itself.
+                let constructed = qualifier
+                    .trim_start()
+                    .trim_start_matches('(')
+                    .starts_with("new ");
+                if constructed
+                    && types
+                        .iter()
+                        .all(|&id| self.symbols[id as usize].kind.is_type())
+                {
+                    let members: Ids = types
+                        .iter()
+                        .flat_map(|&type_symbol| self.members(type_symbol, name))
+                        .collect();
+                    if !members.is_empty() {
+                        return pick_members(self, members, Confidence::Exact, reference.arity);
+                    }
+                }
                 let targets: Vec<(u32, Confidence)> = types
                     .iter()
                     .flat_map(|&type_symbol| self.members(type_symbol, name))
@@ -5889,8 +5907,10 @@ impl<'a> Index<'a> {
                     // Unsupported protocol annotations do not prove an external value.
                     return false;
                 }
-                self.resolve_result_type(callee_file, callee_scope, result)
-                    .is_none()
+                !self.returns_receiver(callee_file, result)
+                    && self
+                        .resolve_result_type(callee_file, callee_scope, result)
+                        .is_none()
             }),
             _ => false,
         }
@@ -6340,6 +6360,9 @@ impl<'a> Index<'a> {
         } else {
             Confidence::Inferred
         };
+        if let Some(name) = binding.type_name.strip_prefix(facts::JSDOC_TYPE_PREFIX) {
+            return self.documented_type(file, Some(imports), scope, name);
+        }
         if let Some(expression) = binding.type_name.strip_prefix(facts::TYPEOF_PREFIX) {
             // Objective-C `__typeof__(self) weakSelf`: the binding takes the type of the
             // expression, resolved through the same receiver chain as a member access.
@@ -6522,8 +6545,7 @@ impl<'a> Index<'a> {
                 }
             }
             // `mount(): this` returns the receiver, whichever type declares it.
-            if result == "this"
-                && self.file_type(callee_file) == Some(FileType::TypeScript)
+            if self.returns_receiver(callee_file, result)
                 && let Some(steps) = reference
                     .qualifier
                     .as_deref()

@@ -2361,6 +2361,7 @@ fn collect(
             .source_identities
             .take()
             .map_or_else(Vec::new, |items| items.into_vec());
+        super::js_types::add_imports(path, source, &mut parsed.facts.imports);
         modules.finish(
             &mut parsed.facts.symbols,
             &mut parsed.facts.imports,
@@ -3882,6 +3883,8 @@ fn assemble(assembly: Assembly) -> Parsed {
             &scope_of,
         );
     }
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    super::js_types::bind(path, source, None, &symbols, &scope_of, &mut facts_bindings);
     for (position, type_name) in returns {
         if let Some(scope) = scope_of(position) {
             facts_bindings.push(Binding {

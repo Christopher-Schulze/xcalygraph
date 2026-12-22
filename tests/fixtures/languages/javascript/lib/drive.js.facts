@@ -1,0 +1,15 @@
+doc "@typedef {import(\"./disk\").Disk} Disk Reads a disk. @param {Disk} disk @param {(string|Label)} [label]"
+sym 8-10 fn read parent=- owner= pub flags=0 sig="function read(disk, label = \"\")" doc="Reads a disk."
+sym 12-26 class Drive parent=- owner= pub flags=0 sig="class Drive" doc=""
+sym 13-15 method mount parent=Drive owner=Drive pub flags=0 sig="mount()" doc=""
+sym 18-20 method current parent=Drive owner=Drive pub flags=0 sig="current()" doc="@returns {Disk}"
+sym 22-25 method spare parent=Drive owner=Drive pub flags=0 sig="spare()" doc=""
+import 1 "./disk" names=Disk alias=- reexport=false
+ref 9 Call open qualifier=disk scope=read args=1
+ref 23 Call Drive qualifier=- scope=spare args=0
+bind 8 "disk": jsdoc:Disk inferred scope=read
+bind 8 "label": jsdoc:Label inferred scope=read
+bind 13 "": this declared scope=mount
+bind 18 "": jsdoc:Disk declared scope=current
+bind 22 "": Drive declared scope=spare
+bind 23 "drive": Drive declared scope=spare

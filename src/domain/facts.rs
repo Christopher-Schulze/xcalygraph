@@ -353,6 +353,8 @@ pub const GO_RANGE_PREFIX: &str = "range:";
 pub const GO_RANGE_FIRST_PREFIX: &str = "range-first:";
 /// A binding takes the type of an expression (Objective-C `__typeof__`, Go field selection).
 pub const TYPEOF_PREFIX: &str = "typeof:";
+/// A type named in a JSDoc comment, which needs no import to name a class of the project.
+pub const JSDOC_TYPE_PREFIX: &str = "jsdoc:";
 /// Chain steps that are no member access: an item of a loop, an indexed element, the value inside
 /// `Some` or `Ok`, the parameter N of a closure passed to the call before it, the tuple part N.
 pub const STEP_ITEM: &str = "#item";
