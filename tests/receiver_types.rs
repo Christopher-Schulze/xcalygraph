@@ -610,3 +610,103 @@ fn aliases_that_name_each_other_end() -> TestResult {
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+const ROUTER: [(&str, &str); 4] = [
+    (
+        "request.ts",
+        "export class Request {\n  param(name: string) { return name }\n}\n",
+    ),
+    (
+        "context.ts",
+        "import type { Request } from './request'\nexport class Context {\n  get req(): Request { return null as any }\n}\n",
+    ),
+    (
+        "types.ts",
+        "import type { Context } from './context'\nexport type Handler = ((c: Context) => string) | ((c: Context, next: () => void) => void)\nexport interface Route { (path: string, handler: Handler): unknown }\n",
+    ),
+    (
+        "router.ts",
+        "import { Context } from './context'\nimport type { Route } from './types'\nexport class Router {\n  get!: Route\n  each!: Route\n}\nexport class Queue {\n  each!: (job: (c: { req: string }) => void) => void\n}\n",
+    ),
+];
+
+/// `c` is untyped at the call and `Context` is not imported: the module that declares `get` knows
+/// its type. A receiver without `get` proves nothing.
+#[test]
+fn a_callback_parameter_is_typed_where_its_caller_is_declared() -> TestResult {
+    let root = support::exclusive_dir("receiver-callback-owner")?;
+    write(&root, &ROUTER)?;
+    write(
+        &root,
+        &[(
+            "app.ts",
+            "import { Router } from './router'\n\
+             export function single() { const app = new Router(); app.get('/', (c) => c.req.param('id')) }\n\
+             export function fluent() { const app = new Router(); app.get('/', (c) => 1).each('/', (c) => c.req.param('id')) }\n\
+             export function foreign(rows: string[]) { rows.map((c) => c.req.param('id')) }\n\
+             export function missing() { const app = new Router(); app.walk((c) => c.req.param('id')) }\n",
+        )],
+    )?;
+    for caller in ["single", "fluent"] {
+        assert_members(&root, caller, &["param request.ts:2"], &[])?;
+    }
+    for caller in ["foreign", "missing"] {
+        assert_members(&root, caller, &[], &["param"])?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// An ambient block hides its own names from the file around it and nothing else.
+#[test]
+fn an_ambient_block_leaves_the_types_of_its_file_alone() -> TestResult {
+    let root = support::exclusive_dir("receiver-ambient-block")?;
+    write(&root, &ROUTER)?;
+    let body = "export function direct(c: Context) { return c.req.param('id') }\n";
+    for (name, block) in [
+        (
+            "calls",
+            "declare module './router' { interface Extra { (text: string): void } }",
+        ),
+        (
+            "alias",
+            "declare module './router' { type Context = string }",
+        ),
+        (
+            "other",
+            "declare module 'other' { interface Context { x: string } }",
+        ),
+        (
+            "global",
+            "declare global { interface Context { x: string } }",
+        ),
+    ] {
+        write(
+            &root,
+            &[(
+                &format!("{name}.ts"),
+                &format!(
+                    "import {{ Context }} from './context'\n{block}\n{}",
+                    body.replace("direct", name)
+                ),
+            )],
+        )?;
+        assert_members(
+            &root,
+            name,
+            &["param request.ts:2", "Context context.ts:2"],
+            &[&format!("Context {name}.ts")],
+        )?;
+    }
+    // The package itself has no source here: what the file adds to it is the declaration.
+    write(
+        &root,
+        &[(
+            "package.ts",
+            "import type { Options } from 'http-kit'\ndeclare module 'http-kit' { interface Options { extra: string } }\nexport function own(options: Options) { return options }\n",
+        )],
+    )?;
+    assert_members(&root, "own", &["Options package.ts:2"], &[])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

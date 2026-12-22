@@ -77,10 +77,26 @@ pub(in crate::extract) fn module_type_argument(text: &[u8]) -> Option<usize> {
         .then(|| text.len() - rest.len() + close + 2)
 }
 
-/// The grammar reads `load<typeof import("./page")>()` as comparisons and loses the declarations
-/// around it. `any` in its place parses alike; facts still read the original text.
+/// Position of `type` when `text` starts with `export type *`.
+fn type_glob(text: &[u8]) -> Option<usize> {
+    let gap = |from: usize| {
+        from + text[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count()
+    };
+    let export = b"export".len();
+    let keyword = gap(export);
+    let star = gap(keyword + text[keyword..].strip_prefix(b"type").map(|_| 4)?);
+    (text.starts_with(b"export") && keyword > export && text.get(star) == Some(&b'*'))
+        .then_some(keyword)
+}
+
+/// Source with the forms the grammar does not know replaced by ones that parse alike; facts still
+/// read the original text. It reads `load<typeof import("./page")>()` as comparisons and stops at
+/// `export type * from "./types"`, and either loses the declarations around it.
 #[cfg(feature = "lang-typescript")]
-pub(in crate::extract) fn plain_module_arguments(source: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+pub(in crate::extract) fn known_syntax(source: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let mut plain = std::borrow::Cow::Borrowed(source);
     for position in memchr::memmem::find_iter(source, b"<typeof import(") {
         let start = position + 1;
@@ -90,13 +106,19 @@ pub(in crate::extract) fn plain_module_arguments(source: &[u8]) -> std::borrow::
             argument[..3].copy_from_slice(b"any");
         }
     }
+    for start in memchr::memmem::find_iter(source, b"export") {
+        if let Some(keyword) = type_glob(&source[start..]) {
+            plain.to_mut()[start + keyword..start + keyword + 4].fill(b' ');
+        }
+    }
     plain
 }
 
 /// The grammar refuses automatic semicolons before '<', even between generic
 /// call signatures. Retry only failed parses, borrowing all source text from
 /// the original buffer. A space before '<' can carry the separator without
-/// shifting any line, column or byte. Reject edits outside interface members.
+/// shifting any line, column or byte. Reject edits outside the members
+/// of interfaces and object types.
 #[cfg(feature = "lang-typescript")]
 pub(in crate::extract) fn recover_overloads(
     parser: &mut tree_sitter::Parser,
@@ -129,7 +151,7 @@ pub(in crate::extract) fn recover_overloads(
     for offset in positions {
         let separator = root.descendant_for_byte_range(offset, offset + 1)?;
         if separator.kind() != ";"
-            || separator.parent()?.kind() != "interface_body"
+            || !matches!(separator.parent()?.kind(), "interface_body" | "object_type")
             || separator.next_sibling()?.kind() != "call_signature"
         {
             return None;
@@ -176,28 +198,68 @@ pub(in crate::extract) fn file_scope(
     {
         return "clear";
     }
+    if ambient_blocks(root).is_empty() {
+        "clear"
+    } else {
+        "augmentation"
+    }
+}
+
+/// The outermost `module "x"` and `declare global` declarations.
+#[cfg(feature = "lang-typescript")]
+fn ambient_blocks(root: tree_sitter::Node) -> Vec<tree_sitter::Node> {
+    let mut blocks = Vec::new();
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
-        if node.kind() == "module"
-            && node
-                .child_by_field_name("name")
-                .is_some_and(|name| name.kind() == "string")
-        {
-            return "augmentation";
-        }
-        if node.kind() == "ambient_declaration" {
-            let mut walker = node.walk();
-            if node
-                .children(&mut walker)
-                .any(|child| child.kind() == "global")
-            {
-                return "augmentation";
-            }
-        }
         let mut walker = node.walk();
-        pending.extend(node.named_children(&mut walker));
+        let ambient = match node.kind() {
+            "module" => node
+                .child_by_field_name("name")
+                .is_some_and(|name| name.kind() == "string"),
+            "ambient_declaration" => node
+                .children(&mut walker)
+                .any(|child| child.kind() == "global"),
+            _ => false,
+        };
+        if ambient {
+            blocks.push(node);
+        } else {
+            pending.extend(node.named_children(&mut walker));
+        }
     }
-    "clear"
+    blocks
+}
+
+/// Every declaration of an ambient block, with `global` or `module:` and its name.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn ambient_declarations(
+    root: tree_sitter::Node,
+    source: &[u8],
+    parsed: &crate::extract::engine::Parsed,
+) -> Vec<crate::domain::facts::SourceIdentity> {
+    let blocks = ambient_blocks(root);
+    let spans = parsed.spans.iter().zip(&parsed.facts.symbols);
+    (0u32..)
+        .zip(spans)
+        .filter(|(_, (_, symbol))| symbol.parent.is_none())
+        .filter_map(|(index, (span, _))| {
+            let block = blocks
+                .iter()
+                .find(|block| block.start_byte() <= span.0 && span.1 <= block.end_byte())?;
+            let block = block
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(source).ok())
+                .map_or_else(
+                    || "global".to_owned(),
+                    |name| format!("module:{}", name.trim_matches(['"', '\''])),
+                );
+            Some(crate::domain::facts::SourceIdentity {
+                kind: crate::domain::facts::SourceIdentityKind::TypeScriptAmbient,
+                index,
+                identity: block,
+            })
+        })
+        .collect()
 }
 
 /// Source-level TypeScript module indicator status, independent of project compiler options.
@@ -1883,6 +1945,43 @@ fn signature_prefix(kind: SymKind, text: &str) -> &'static str {
     }
 }
 
+/// `export default local` and `export default class Local`, like `export { local as default }`.
+/// The import names `default` itself for a value without a name. Decorators before `export` are
+/// not its line.
+fn default_export(statement: tree_sitter::Node, source: &[u8]) -> Option<Import> {
+    let mut walker = statement.walk();
+    let export = statement
+        .children(&mut walker)
+        .find(|child| child.kind() == "export")?;
+    let line = export.start_position().row as u32 + 1;
+    let name = if let Some(declaration) = statement.child_by_field_name("declaration") {
+        declaration.child_by_field_name("name")
+    } else {
+        let value = statement.child_by_field_name("value")?;
+        match value.kind() {
+            "identifier" => Some(value),
+            "arrow_function"
+            | "function_expression"
+            | "generator_function"
+            | "class"
+            | "object" => None,
+            _ => return None,
+        }
+    };
+    let name = name.and_then(|name| name.utf8_text(source).ok());
+    Some(default_import(name, line))
+}
+
+pub(in crate::extract) fn default_import(name: Option<&str>, line: u32) -> Import {
+    Import {
+        names: vec![name.unwrap_or("default").into()],
+        alias: name.map(|_| "default".into()),
+        line,
+        reexport: true,
+        ..Import::default()
+    }
+}
+
 /// `export { local }` and `export { local as Name }`: an empty spec means this file's declaration.
 fn local_export_aliases(statement: tree_sitter::Node, source: &[u8], line: u32) -> Vec<Import> {
     let mut imports = Vec::new();
@@ -1930,13 +2029,17 @@ fn expand_import(
     let reexport = statement.kind() == "export_statement";
     let Some(spec) = statement.child_by_field_name("source") else {
         return if reexport {
-            local_export_aliases(statement, source, line)
+            default_export(statement, source).map_or_else(
+                || local_export_aliases(statement, source, line),
+                |import| vec![import],
+            )
         } else {
             Vec::new()
         };
     };
     let spec = unquote(text(spec)).to_owned();
-    let statement_type_only = type_only_import(statement);
+    let statement_type_only =
+        type_only_import(statement) || type_glob(&source[statement.start_byte()..]).is_some();
     let import = |name: &str, alias: Option<&str>, type_only: bool| Import {
         spec: spec.clone().into(),
         alias: alias.map(Name::from),

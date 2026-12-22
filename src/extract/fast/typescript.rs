@@ -129,6 +129,7 @@ pub fn extract(
         has_module_syntax: false,
         has_complex_export: false,
         default_object: None,
+        member_values: engine::MemberValues::default(),
         in_for_init: false,
         nest_depth: 0,
         in_stmt_expr: false,
@@ -622,6 +623,7 @@ struct Skim<'a> {
     has_module_syntax: bool,
     has_complex_export: bool,
     default_object: Option<(usize, engine::DefaultObject)>,
+    member_values: engine::MemberValues,
     in_for_init: bool,
     /// Expression nesting within the current statement (setup directness).
     nest_depth: usize,
@@ -3966,6 +3968,19 @@ impl<'a> Skim<'a> {
     }
 
     fn record_assignment(&mut self, lhs: &Shape, rhs: &Shape, compound: bool) -> SkimResult<()> {
+        if let Shape::Member {
+            name,
+            object_ident: Some((_, owner)),
+            ..
+        } = lhs
+            && let Shape::Ident { name: value, .. } = rhs
+            && !compound
+            && !name.starts_with('#')
+            && self.at_program()
+            && self.whole_statement()
+        {
+            self.member_values.assign(owner, name, value);
+        }
         if let Shape::Ident { start, .. } = lhs
             && let Some(cjs) = &mut self.cjs
             && let Ok(byte) = u32::try_from(*start)
@@ -6342,18 +6357,14 @@ impl<'a> Skim<'a> {
         }
         self.has_module_syntax = true;
         if self.eat_word("default") {
-            return self.parse_export_default(start);
+            return self.parse_export_default(start, keyword.line);
         }
         self.has_complex_export = true;
         let type_only = self.is_ts && self.eat_word("type");
-        // `export type *` is no syntax of the grammar.
-        if type_only && self.at_punct(b'*') {
-            return Err(());
-        }
         self.parse_export_clause_or_star(keyword.line, type_only)
     }
 
-    fn parse_export_default(&mut self, start: usize) -> SkimResult<()> {
+    fn parse_export_default(&mut self, start: usize, line: u32) -> SkimResult<()> {
         let mut next = self.cursor().ok_or(())?;
         if self.at_word("async") {
             next = self.code_after(next).ok_or(())?;
@@ -6369,6 +6380,13 @@ impl<'a> Skim<'a> {
             self.tokens[name].kind == Tok::Word && !is_heritage(self.text(&self.tokens[name]))
         });
         if named && matches!(keyword, "function" | "class" | "abstract" | "interface") {
+            let name = if keyword == "abstract" {
+                name.and_then(|class| self.code_after(class))
+            } else {
+                name
+            };
+            let name = name.map(|name| self.text(&self.tokens[name]));
+            self.imports.push(typescript::default_import(name, line));
             self.wrappers.push(start);
             self.parse_declaration(false, true)?;
             self.wrappers.pop();
@@ -6385,9 +6403,21 @@ impl<'a> Skim<'a> {
                 engine::DefaultObject::default(),
             ));
         }
+        let class = keyword == "class";
         let value = self.nested(Self::parse_assignment_expr)?;
         if object && !matches!(value, Shape::Object { .. }) {
             self.default_object = None;
+        }
+        match &value {
+            Shape::Ident { name, .. } => {
+                self.imports
+                    .push(typescript::default_import(Some(name), line));
+            }
+            Shape::Arrow { .. } | Shape::Function { .. } | Shape::Object { .. } => {
+                self.imports.push(typescript::default_import(None, line));
+            }
+            Shape::Other if class => self.imports.push(typescript::default_import(None, line)),
+            _ => {}
         }
         self.emit_value(&value)?;
         // `export default { m() {} }`: the object's methods sit inside the export statement,
@@ -7440,6 +7470,7 @@ impl<'a> Skim<'a> {
         {
             source_identities.push(identity);
         }
+        source_identities.extend(std::mem::take(&mut self.member_values).identity());
         let facts_fields = self.assemble_fields(&symbols, &scope_of);
         let facts_envs = self.assemble_envs(&scope_of);
         self.cjs_post_parse(&mut symbols, &mut facts_imports, &mut source_identities);

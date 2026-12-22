@@ -130,3 +130,41 @@ fn a_macro_body_moves_the_calls_of_its_users() -> TestResult {
         "other_step",
     )
 }
+
+/// The callback parameter gets its type from an alias two files away, beside a mock and a
+/// declaration file with the same names.
+#[test]
+fn a_swapped_callback_type_moves_the_calls_of_the_handlers() -> TestResult {
+    assert_follows(
+        "update-callback-type",
+        &[
+            (
+                "left.ts",
+                "export class Left { read() { return 'left' } }\nexport class Right { read() { return 'right' } }\n",
+            ),
+            (
+                "mock.test.ts",
+                "class Left { read() {} }\nclass Right { read() {} }\n",
+            ),
+            (
+                "other.d.ts",
+                "export declare class Left { read(): string }\nexport declare class Right { read(): string }\n",
+            ),
+            (
+                "handler.ts",
+                "import type { Left, Right } from './left'\nexport type Handler = (value: Left) => string\n",
+            ),
+            (
+                "app.ts",
+                "import type { Handler } from './handler'\nexport const handle: Handler = (value) => value.read()\n",
+            ),
+        ],
+        (
+            "handler.ts",
+            "import type { Left, Right } from './left'\nexport type Handler = (value: Right) => string\n",
+        ),
+        "handle",
+        "Left.read left.ts",
+        "Right.read left.ts",
+    )
+}

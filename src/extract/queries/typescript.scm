@@ -66,6 +66,7 @@
 (export_statement source: (string)) @import.tree @import
 ; `export { local as Name }` renames a declaration of this file.
 (export_statement !source (export_clause)) @import.tree @import
+(export_statement "default") @import.tree @import
 (variable_declarator
   name: (identifier) @import.alias
   value: (call_expression function: (identifier) @_require arguments: (arguments . (string) @import.path))

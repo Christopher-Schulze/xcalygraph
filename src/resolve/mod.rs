@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 218;
+pub const RESOLVE_VERSION: u32 = 219;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2007,17 +2007,38 @@ impl<'a> Index<'a> {
                 // Nested type `Outer.Inner`.
                 types = self.nested_types(file, imports, scope, qualifier, last);
             }
+            if types.is_empty()
+                && let Some(mut found) =
+                    self.typescript_global_member(file, imports, qualifier, last)
+            {
+                found.retain(|symbol| self.symbols[*symbol as usize].kind.is_type());
+                return (!found.is_empty()).then_some((found, Confidence::Inferred));
+            }
             return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
         if let Some(facts) = self.facts(file) {
             if self.file_type(file) == Some(FileType::TypeScript) {
                 if !matches!(
                     facts.source_identity(SourceIdentityKind::TypeScriptScope, 0),
-                    Some("clear" | "augmentations")
+                    Some("clear" | "augmentation" | "augmentations")
                 ) {
                     return None;
                 }
                 let chain: smallvec::SmallVec<[u32; 8]> = scope_chain(facts, scope).collect();
+                // Inside an ambient block its own declarations hide those of the file.
+                let in_ambient = chain
+                    .last()
+                    .is_some_and(|&outer| typescript_ambient(facts, outer).is_some());
+                if in_ambient
+                    && self
+                        .named_symbols(file, facts, name)
+                        .any(|(local, symbol)| {
+                            *symbol.name == *name
+                                && typescript_ambient(facts, local as u32).is_some()
+                        })
+                {
+                    return None;
+                }
                 if chain.iter().any(|&scope| {
                     facts
                         .symbols
@@ -2029,11 +2050,11 @@ impl<'a> Index<'a> {
                 for parent in chain.iter().copied().map(Some).chain(std::iter::once(None)) {
                     let mut local: Ids = self
                         .named_symbols(file, facts, name)
-                        .filter(|(_, symbol)| {
+                        .filter(|(local, symbol)| {
                             symbol.parent == parent
                                 && *symbol.name == *name
                                 && symbol.kind().is_type()
-                                && symbol.flags & facts::FLAG_TYPESCRIPT_AUGMENTATION == 0
+                                && !typescript_hidden(facts, *local as u32, name, imports)
                         })
                         .map(|(local, _)| {
                             self.canonical_interface(self.base[file as usize] + local as u32)
@@ -2085,8 +2106,7 @@ impl<'a> Index<'a> {
                     let symbol = &self.symbols[s as usize];
                     symbol.kind.is_type()
                         && (self.file_type(file) != Some(FileType::TypeScript)
-                            || (symbol.exported
-                                && symbol.flags & facts::FLAG_TYPESCRIPT_AUGMENTATION == 0))
+                            || (symbol.exported && !self.ambient_declaration(s)))
                 })
                 .collect();
             if !types.is_empty() {
@@ -2111,15 +2131,15 @@ impl<'a> Index<'a> {
                 .filter(|&symbol| {
                     self.file_type(file) != Some(FileType::TypeScript)
                         || (self.symbols[symbol as usize].parent == NONE
-                            && self.symbols[symbol as usize].flags
-                                & facts::FLAG_TYPESCRIPT_AUGMENTATION
-                                == 0
+                            && !self.ambient_declaration(symbol)
                             && self
                                 .facts(self.symbols[symbol as usize].file)
                                 .and_then(|facts| {
                                     facts.source_identity(SourceIdentityKind::TypeScriptScope, 0)
                                 })
-                                .is_some_and(|scope| matches!(scope, "clear" | "augmentations")))
+                                .is_some_and(|scope| {
+                                    matches!(scope, "clear" | "augmentation" | "augmentations")
+                                }))
                 })
                 .collect();
             if !visible.is_empty() {
@@ -2138,9 +2158,7 @@ impl<'a> Index<'a> {
                             self.file_type(file) != Some(FileType::TypeScript)
                                 || (self.symbols[symbol as usize].parent == NONE
                                     && self.symbols[symbol as usize].exported
-                                    && self.symbols[symbol as usize].flags
-                                        & facts::FLAG_TYPESCRIPT_AUGMENTATION
-                                        == 0)
+                                    && !self.ambient_declaration(symbol))
                         })
                         .collect();
                     if !visible.is_empty() {
@@ -2652,10 +2670,14 @@ impl<'a> Index<'a> {
                     (!found.is_empty()).then_some(found)
                 }
                 Target::Symbols(symbols) => {
-                    let found: Ids = symbols
+                    let mut found: Ids = symbols
                         .iter()
                         .flat_map(|&s| self.members(s, name))
                         .collect();
+                    if found.is_empty() {
+                        let values = symbols.iter().map(|&s| self.js_member_value(s, name));
+                        found = values.flatten().collect();
+                    }
                     (!found.is_empty()).then_some(found)
                 }
                 Target::External(_) => None,
@@ -4438,6 +4460,18 @@ impl<'a> Index<'a> {
         Outcome::Targets(smallvec::SmallVec::from_vec(matching), confidence)
     }
 
+    /// Whether a TypeScript symbol belongs to an ambient block instead of its file.
+    fn ambient_declaration(&self, symbol: u32) -> bool {
+        let record = &self.symbols[symbol as usize];
+        record.flags & facts::FLAG_TYPESCRIPT_AUGMENTATION != 0
+            || self.surface(record.file).is_some_and(|surface| {
+                let local = symbol - self.base[record.file as usize];
+                surface
+                    .source_identity(SourceIdentityKind::TypeScriptAmbient, local)
+                    .is_some()
+            })
+    }
+
     fn source_identity_of_symbol(&self, symbol: u32) -> Option<&str> {
         let graph_symbol = self.symbols.get(symbol as usize)?;
         let base = *self.base.get(graph_symbol.file as usize)?;
@@ -4802,7 +4836,18 @@ impl<'a> Index<'a> {
             let chain: smallvec::SmallVec<[u32; 8]> = scope_chain(facts, reference.scope).collect();
             let mut best: Option<(usize, u32)> = None;
             let mut found: Vec<(usize, u32)> = Vec::new();
+            let typescript = self.file_type(file) == Some(FileType::TypeScript);
+            let in_ambient = typescript
+                && chain
+                    .last()
+                    .is_some_and(|&outer| typescript_ambient(facts, outer).is_some());
             for (local, symbol) in self.named_symbols(file, facts, name) {
+                if typescript
+                    && !in_ambient
+                    && typescript_hidden(facts, local as u32, name, Some(imports))
+                {
+                    continue;
+                }
                 let id = base + local as u32;
                 // Methods are not unqualified values; a Python property getter still is
                 // in the class body (`@name.setter` reads the getter): the reference scope
@@ -5344,6 +5389,12 @@ impl<'a> Index<'a> {
                 _ => found,
             };
             return pick_members(self, found, Confidence::Exact, reference.arity);
+        }
+        if plain_head
+            && !shadowed
+            && let Some(found) = self.typescript_global_member(file, Some(imports), head, name)
+        {
+            return pick_members(self, found, Confidence::Inferred, reference.arity);
         }
         if plain_head
             && !rust_local
@@ -5969,6 +6020,12 @@ impl<'a> Index<'a> {
                 {
                     return Receiver::Unknown;
                 }
+                None if let Some(owner) = chain.get(1).and_then(|field| {
+                    self.callback_owner(file, imports, scope, binding, field)
+                }) =>
+                {
+                    Some((smallvec::smallvec![owner], Confidence::Inferred))
+                }
                 None if binding.type_name.starts_with(facts::CHAIN_QUALIFIER_PREFIX) => {
                     // Only a chain whose resolution fails inside the project keeps the
                     // unique-name fallback: `ChainFailure::Unknown` means a step the index
@@ -6108,7 +6165,10 @@ impl<'a> Index<'a> {
                                             0,
                                         )
                                         .is_some()
-                                        || surface.imports.iter().any(|import| import.reexport)
+                                        || surface.imports.iter().any(|import| {
+                                            import.reexport
+                                                && import.alias.as_deref() != Some("default")
+                                        })
                                 })
                         })
                     {
@@ -6656,6 +6716,48 @@ impl<'a> Index<'a> {
             Err(chains::ChainFailure::External) => Receiver::External,
             Err(chains::ChainFailure::Unknown) => Receiver::Unknown,
         }
+    }
+
+    /// The type of `c` in `app.get("/", (c) => c.req.json())`: whoever declares `get` hands `c`
+    /// over, so its type is visible there, and one type there has the field `req`.
+    fn callback_owner(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+        field: &str,
+    ) -> Option<u32> {
+        let (callee, _) = binding
+            .type_name
+            .strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)?
+            .rsplit_once(",#arg")?;
+        let _guard = DepthGuard::enter()?;
+        let (receiver, name) = callee.rsplit_once(',').unwrap_or(("", callee));
+        let reference = receiver_call(name, scope, binding.line, binding.value_byte);
+        let declaring = if receiver.is_empty() {
+            let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &reference) else {
+                return None;
+            };
+            callees.first()?.0
+        } else {
+            // `app.get(..).post(..)`: a fluent call whose result is unknown stays on its receiver.
+            let steps = chains::tagged_steps(receiver)?;
+            (1..=steps.len()).rev().find_map(|length| {
+                let types = self
+                    .chain_type(file, imports, &reference, &steps[..length])
+                    .ok()?;
+                let &[receiver] = types.as_slice() else {
+                    return None;
+                };
+                self.declaring_types(receiver).into_iter().find(|&part| {
+                    self.field_types.contains_key(&(part, name))
+                        || !self.members_direct(part, name).is_empty()
+                })
+            })?
+        };
+        let home = self.symbols[declaring as usize].file;
+        self.field_owner(home, self.file_imports.get(home as usize)?, scope, field)
     }
 
     /// The one type among the visible modules with a field or getter `name`: `c.req.json()` on an
@@ -7565,6 +7667,27 @@ fn typescript_function_parameter(text: &str, index: usize) -> Option<String> {
         }
     }
     None
+}
+
+/// The block a top-level TypeScript declaration stands in: `global` or `module:` and its name.
+fn typescript_ambient(facts: &Facts, local: u32) -> Option<&str> {
+    facts
+        .source_identity(SourceIdentityKind::TypeScriptAmbient, local)
+        .or_else(|| facts.source_identity(SourceIdentityKind::TypeScriptAugmentation, local))
+}
+
+/// Whether the file around an ambient block means something else by `name`. A global gives way to
+/// an import. What `module "x"` declares is only reached by importing the package `x`.
+fn typescript_hidden(facts: &Facts, local: u32, name: &str, imports: Option<&Imports>) -> bool {
+    let Some(block) = typescript_ambient(facts, local) else {
+        return false;
+    };
+    let imported = imports.and_then(|imports| imports.names.get(name));
+    match (block.strip_prefix("module:"), imported) {
+        (Some(module), Some(Target::External(package))) => js::package_name(module) != *package,
+        (None, None) => block != "global",
+        _ => true,
+    }
 }
 
 fn receiver_call(callee: &str, scope: Option<u32>, line: u32, byte: u32) -> Ref {

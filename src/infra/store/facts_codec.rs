@@ -615,6 +615,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::TypeScriptGlobalAugmentationScope
             | SourceIdentityKind::TypeScriptPackageType
             | SourceIdentityKind::JavaScriptDefaultObject
+            | SourceIdentityKind::JavaScriptMemberValues
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire
             | SourceIdentityKind::PythonDirectImport
@@ -623,7 +624,8 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::PythonImportAfterTry
             | SourceIdentityKind::PythonImportOptionalTry
             | SourceIdentityKind::PythonImportNoModuleWrite => facts.imports.len(),
-            SourceIdentityKind::TypeScriptGlobalAugmentation => facts.symbols.len(),
+            SourceIdentityKind::TypeScriptGlobalAugmentation
+            | SourceIdentityKind::TypeScriptAmbient => facts.symbols.len(),
         };
         if usize::try_from(index).map_or(true, |index| index >= limit)
             || previous.is_some_and(|previous| previous >= key)
@@ -756,6 +758,12 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             && !matches!(identity.as_str(), "complete" | "unproven")
         {
             return Err(DecodeError("TypeScript global augmentation scope"));
+        }
+        if kind == SourceIdentityKind::TypeScriptAmbient
+            && identity != "global"
+            && !identity.starts_with("module:")
+        {
+            return Err(DecodeError("TypeScript ambient block"));
         }
         if kind == SourceIdentityKind::TypeScriptGlobalAugmentation && identity != "global" {
             return Err(DecodeError("TypeScript global augmentation"));

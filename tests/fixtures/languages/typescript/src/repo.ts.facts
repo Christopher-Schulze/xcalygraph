@@ -5,6 +5,7 @@ sym 6-6 alias Row parent=- owner= pub flags=0 sig="type Row" doc=""
 sym 9-15 class MemoryRepo parent=- owner= pub flags=0 sig="class MemoryRepo implements Repo" doc="Keeps rows in memory."
 sym 12-14 method get parent=MemoryRepo owner=MemoryRepo pub flags=0 sig="get(id: string): Row | undefined" doc=""
 sym 17-19 fn openRepo parent=- owner= pub flags=0 sig="function openRepo(): Repo" doc=""
+import 17 "" names=openRepo alias=default reexport=true
 ref 3 Type Row qualifier=- scope=get
 ref 9 Implement Repo qualifier=- scope=MemoryRepo args=0
 ref 10 Type Row qualifier=- scope=MemoryRepo

@@ -109,11 +109,8 @@ impl<'a> Index<'a> {
                 }
                 let module = self.js_module(file as u32, &identity.identity)?;
                 let mut candidates = Vec::new();
-                for (other, &other_module) in self.modules.file_module.iter().enumerate() {
-                    if other_module != module {
-                        continue;
-                    }
-                    let other_surface = self.surface(other as u32)?;
+                for &other in self.modules.files_of(module) {
+                    let other_surface = self.surface(other)?;
                     for (local, symbol) in other_surface.symbols.iter().enumerate() {
                         if symbol.parent.is_none()
                             && crate::extract::lang::typescript::declaration_name_may_match(
@@ -121,7 +118,7 @@ impl<'a> Index<'a> {
                                 &augmentation.name,
                             )
                         {
-                            candidates.push(self.base[other] + u32::try_from(local).ok()?);
+                            candidates.push(self.base[other as usize] + u32::try_from(local).ok()?);
                         }
                     }
                 }

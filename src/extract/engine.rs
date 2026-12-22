@@ -514,7 +514,7 @@ pub fn extract_with_post_parse(
         };
         #[cfg(feature = "lang-typescript")]
         let plain = if super::lang::typescript::is_typescript_path(path) {
-            super::lang::typescript::plain_module_arguments(parse_source)
+            super::lang::typescript::known_syntax(parse_source)
         } else {
             std::borrow::Cow::Borrowed(parse_source)
         };
@@ -2385,6 +2385,22 @@ fn collect(
             }
         }
     }
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    if coverage == Coverage::Complete
+        && matches!(
+            path.rsplit('.').next(),
+            Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "ets")
+        )
+        && let Some(values) = member_values(root, source)
+    {
+        let mut identities = parsed
+            .facts
+            .source_identities
+            .take()
+            .map_or_else(Vec::new, |items| items.into_vec());
+        identities.push(values);
+        parsed.facts.source_identities = Some(identities.into_boxed_slice());
+    }
     #[cfg(feature = "lang-typescript")]
     if super::lang::typescript::is_typescript_path(path) {
         let module_syntax = super::lang::typescript::module_syntax(
@@ -2410,6 +2426,11 @@ fn collect(
         if augmentations.is_some() {
             scope = "augmentations";
         }
+        let ambient = if scope == "augmentation" {
+            super::lang::typescript::ambient_declarations(root, source, &parsed)
+        } else {
+            Vec::new()
+        };
         if let Some(entries) = &augmentations {
             for entry in entries {
                 if entry.kind == SourceIdentityKind::TypeScriptAugmentation {
@@ -2424,6 +2445,7 @@ fn collect(
             .take()
             .map_or_else(Vec::new, |items| items.into_vec());
         identities.extend(augmentations.into_iter().flatten());
+        identities.extend(ambient);
         let global_scope = match global_augmentations {
             super::lang::typescript::GlobalAugmentationEvidence::Absent => None,
             super::lang::typescript::GlobalAugmentationEvidence::Complete(entries) => {
@@ -2542,6 +2564,71 @@ impl DefaultObject {
             },
         })
     }
+}
+
+/// `axios.isCancel = isCancel` at the top level: what a member of a value leads to.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+#[derive(Default)]
+pub(super) struct MemberValues(String);
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+impl MemberValues {
+    pub(super) fn assign(&mut self, owner: &str, key: &str, value: &str) {
+        if matches!(owner, "module" | "exports" | "this" | "super")
+            || matches!(
+                value,
+                "true" | "false" | "null" | "undefined" | "this" | "super"
+            )
+            || [owner, key, value].iter().any(|name| name.contains('\\'))
+        {
+            return;
+        }
+        for part in [owner, ".", key, ":", value, ","] {
+            self.0.push_str(part);
+        }
+    }
+
+    pub(super) fn identity(self) -> Option<SourceIdentity> {
+        (!self.0.is_empty()).then_some(SourceIdentity {
+            kind: SourceIdentityKind::JavaScriptMemberValues,
+            index: 0,
+            identity: self.0,
+        })
+    }
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+fn member_values(root: tree_sitter::Node, source: &[u8]) -> Option<SourceIdentity> {
+    let text = |node: tree_sitter::Node| node.utf8_text(source).unwrap_or_default();
+    let mut values = MemberValues::default();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        if statement.kind() != "expression_statement" {
+            continue;
+        }
+        let assigned = || {
+            let assignment = statement
+                .named_child(0)
+                .filter(|node| node.kind() == "assignment_expression")?;
+            let value = assignment
+                .child_by_field_name("right")
+                .filter(|node| node.kind() == "identifier")?;
+            let target = assignment
+                .child_by_field_name("left")
+                .filter(|node| node.kind() == "member_expression")?;
+            let owner = target
+                .child_by_field_name("object")
+                .filter(|node| node.kind() == "identifier")?;
+            let key = target
+                .child_by_field_name("property")
+                .filter(|node| node.kind() == "property_identifier")?;
+            Some((text(owner), text(key), text(value)))
+        };
+        if let Some((owner, key, value)) = assigned() {
+            values.assign(owner, key, value);
+        }
+    }
+    values.identity()
 }
 
 /// Keep only collisions with actual imports. An untyped local must still

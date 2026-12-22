@@ -464,6 +464,11 @@ pub enum SourceIdentityKind {
     BashDefinitionSite,
     /// File-level ordered key-to-binding pairs for a JavaScript default object.
     JavaScriptDefaultObject,
+    /// Declaration inside `module "x"` (`module:x`) or `declare global` (`global`): the file around
+    /// it does not see the first and prefers its imports to the second.
+    TypeScriptAmbient,
+    /// File-level `owner.key:value,` list of the top-level assignments `owner.key = value`.
+    JavaScriptMemberValues,
 }
 
 impl SourceIdentityKind {
@@ -521,6 +526,10 @@ impl SourceIdentityKind {
             }
             value if value == Self::BashImportSite as u8 => Some(Self::BashImportSite),
             value if value == Self::BashDefinitionSite as u8 => Some(Self::BashDefinitionSite),
+            value if value == Self::TypeScriptAmbient as u8 => Some(Self::TypeScriptAmbient),
+            value if value == Self::JavaScriptMemberValues as u8 => {
+                Some(Self::JavaScriptMemberValues)
+            }
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }

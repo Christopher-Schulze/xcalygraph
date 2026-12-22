@@ -37,7 +37,7 @@ fn linked_qualifier(qualifier: &str) -> Option<(u32, usize, &str)> {
 
 /// Steps of a tagged chain qualifier payload: head-first `name`, `name()` and trailing `?`
 /// markers joined by `,`; `None` for a malformed payload.
-fn tagged_steps(payload: &str) -> Option<smallvec::SmallVec<[Step<'_>; 4]>> {
+pub(super) fn tagged_steps(payload: &str) -> Option<smallvec::SmallVec<[Step<'_>; 4]>> {
     let mut steps = smallvec::SmallVec::new();
     for part in payload.split(',') {
         let name = part.trim_end_matches('?');

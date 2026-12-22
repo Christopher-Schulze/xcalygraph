@@ -9,7 +9,7 @@ use crate::domain::name::Name;
 
 use super::modules::parent_dir;
 use super::{Imports, Index, Target};
-use crate::domain::facts::{Facts, Manifest, SymKind, TypeScriptProjectConfig};
+use crate::domain::facts::{Facts, Manifest, SourceIdentityKind, SymKind, TypeScriptProjectConfig};
 use crate::domain::filetype::FileType;
 use crate::domain::role;
 use crate::extract::manifest::{is_deno_config, is_project_config};
@@ -56,6 +56,10 @@ pub struct JsTables {
     packages: Vec<(String, String, String)>,
     /// Potential remappings of a Deno invocation from each ancestor directory.
     deno_maps: HashMap<String, DenoMap>,
+    /// `owner.key` -> assigned local name, by file; empty after two different assignments.
+    member_values: HashMap<u32, HashMap<String, Name>>,
+    /// Namespaces every file sees without an import, as (file, symbol of the file) by name.
+    global_namespaces: HashMap<Name, Vec<(u32, u32)>>,
 }
 
 #[derive(Debug, Default)]
@@ -282,6 +286,36 @@ struct JsImportTarget {
     type_file: u32,
 }
 
+/// Namespaces of a `declare global` block, and those of a declaration file without imports and
+/// exports.
+fn global_namespaces(surface: &super::surface::Surface<'_>) -> Vec<(u32, Name)> {
+    let namespaces = (0u32..)
+        .zip(&surface.symbols)
+        .filter(|(_, symbol)| symbol.kind() == SymKind::Mod && symbol.parent.is_none());
+    let mut found: Vec<(u32, bool, Name)> = namespaces
+        .map(|(local, symbol)| {
+            let ambient = surface.source_identity(SourceIdentityKind::TypeScriptAmbient, local);
+            (local, ambient == Some("global"), symbol.name)
+        })
+        .collect();
+    let script = !found.is_empty()
+        && surface.source_identity(SourceIdentityKind::TypeScriptModuleSyntax, 0)
+            == Some("declaration")
+        && surface
+            .source_identity(SourceIdentityKind::TypeScriptComplexExports, 0)
+            .is_none()
+        && surface.imports.is_empty()
+        && !surface
+            .symbols
+            .iter()
+            .any(|symbol| symbol.parent.is_none() && symbol.exported);
+    found.retain(|(_, global, _)| script || *global);
+    found
+        .into_iter()
+        .map(|(local, _, name)| (local, name))
+        .collect()
+}
+
 pub fn tables(
     files: &[crate::domain::corpus::FileRecord],
     surfaces: &[Option<super::surface::Surface<'_>>],
@@ -290,18 +324,43 @@ pub fn tables(
     let mut raw = HashMap::default();
     for (file, (record, surface)) in files.iter().zip(surfaces).enumerate() {
         if record.file_type == Some(FileType::JavaScript)
-            && let Some(entries) = surface.as_ref().and_then(|s| {
-                s.source_identity(
-                    crate::domain::facts::SourceIdentityKind::JavaScriptDefaultObject,
-                    0,
-                )
-            })
+            && let Some(entries) = surface
+                .as_ref()
+                .and_then(|s| s.source_identity(SourceIdentityKind::JavaScriptDefaultObject, 0))
         {
             let properties = tables.default_objects.entry(file as u32).or_default();
             for entry in entries.split_terminator(',') {
                 if let Some((key, value)) = entry.split_once(':') {
                     properties.insert(Name::new(key), Name::new(value));
                 }
+            }
+        }
+        if let Some(entries) = surface
+            .as_ref()
+            .and_then(|s| s.source_identity(SourceIdentityKind::JavaScriptMemberValues, 0))
+        {
+            let values = tables.member_values.entry(file as u32).or_default();
+            for (member, value) in entries
+                .split_terminator(',')
+                .filter_map(|entry| entry.split_once(':'))
+            {
+                let value = Name::new(value);
+                values
+                    .entry(member.to_owned())
+                    .and_modify(|known| {
+                        if *known != value {
+                            *known = Name::default();
+                        }
+                    })
+                    .or_insert(value);
+            }
+        }
+        if record.file_type == Some(FileType::TypeScript)
+            && let Some(surface) = surface
+        {
+            for (local, name) in global_namespaces(surface) {
+                let declared = tables.global_namespaces.entry(name).or_default();
+                declared.push((file as u32, local));
             }
         }
         // SvelteKit's default `$lib` alias; the generated tsconfig declaring it is not checked in.
@@ -636,10 +695,8 @@ impl Index<'_> {
                     import.alias.as_deref() == Some(name)
                         && import.names.is_empty()
                         && u32::try_from(index).ok().is_some_and(|index| {
-                            facts.source_identity(
-                                crate::domain::facts::SourceIdentityKind::CommonJsRequire,
-                                index,
-                            ) == Some("unshadowed")
+                            facts.source_identity(SourceIdentityKind::CommonJsRequire, index)
+                                == Some("unshadowed")
                         })
                 })
             })
@@ -662,9 +719,10 @@ impl Index<'_> {
         if !self.commonjs_context(file) {
             return Ids::new();
         }
-        if let Some(identity) = self.facts(file).and_then(|facts| {
-            facts.source_identity(crate::domain::facts::SourceIdentityKind::CommonJsExport, 0)
-        }) {
+        if let Some(identity) = self
+            .facts(file)
+            .and_then(|facts| facts.source_identity(SourceIdentityKind::CommonJsExport, 0))
+        {
             if let Some(index) = identity
                 .strip_prefix("expression:")
                 .and_then(|value| value.parse::<u32>().ok())
@@ -674,12 +732,7 @@ impl Index<'_> {
                 && symbol.kind() == SymKind::Fn
                 && self
                     .facts(file)
-                    .and_then(|facts| {
-                        facts.source_identity(
-                            crate::domain::facts::SourceIdentityKind::Symbol,
-                            index,
-                        )
-                    })
+                    .and_then(|facts| facts.source_identity(SourceIdentityKind::Symbol, index))
                     .is_some_and(|identity| identity.starts_with("js-expression:"))
             {
                 return smallvec::smallvec![self.base[file as usize] + index];
@@ -728,10 +781,7 @@ impl Index<'_> {
             {
                 return self.facts(package).is_some_and(|facts| {
                     facts
-                        .source_identity(
-                            crate::domain::facts::SourceIdentityKind::TypeScriptPackageType,
-                            0,
-                        )
+                        .source_identity(SourceIdentityKind::TypeScriptPackageType, 0)
                         .is_some_and(|identity| {
                             !matches!(identity, "unproven" | "typescript_package:v1:module")
                         })
@@ -764,10 +814,8 @@ impl Index<'_> {
             .filter(|(_, import)| !import.spec.is_empty())
         {
             let require = u32::try_from(position).ok().is_some_and(|index| {
-                facts.source_identity(
-                    crate::domain::facts::SourceIdentityKind::CommonJsRequire,
-                    index,
-                ) == Some("unshadowed")
+                facts.source_identity(SourceIdentityKind::CommonJsRequire, index)
+                    == Some("unshadowed")
             });
             let Some(selected) = self.js_import_target(file, &import.spec, require) else {
                 if self
@@ -858,7 +906,7 @@ impl Index<'_> {
                         );
                     }
                     "default" => {
-                        let found = self.default_export(target, &local);
+                        let found = self.default_export(target, &local, 0);
                         imported_type_only =
                             found.as_ref().is_some_and(|symbols| only_types(symbols));
                         let bound = found.map_or(Target::Module(target), Target::Symbols);
@@ -1000,7 +1048,12 @@ impl Index<'_> {
                     bases.push(base);
                 }
             } else {
-                bases.push(normalize(&join(dir, spec)));
+                let base = normalize(&join(dir, spec));
+                // `.`, `..` and `./dir/` name a directory, never the file beside it.
+                bases.push(match spec.rsplit('/').next() {
+                    Some("" | "." | "..") => join(&base, "index"),
+                    _ => base,
+                });
             }
         } else {
             let unproven =
@@ -1136,25 +1189,35 @@ impl Index<'_> {
             for import in surface.imports.iter().filter(|import| import.reexport) {
                 let forwards = import.names.iter().any(|imported| {
                     let exposed = import.alias.as_deref().unwrap_or(imported);
-                    exposed == name || (imported == "*" && import.alias.is_none())
+                    exposed == name
+                        || (imported == "*" && import.alias.is_none() && name != "default")
                 });
                 if !forwards {
                     continue;
                 }
-                let target = if import.spec.is_empty() {
-                    Some(module)
-                } else {
-                    self.js_module(file as u32, &import.spec)
-                };
-                let Some(target) = target else {
-                    continue;
-                };
                 let original = import
                     .names
                     .iter()
                     .find(|imported| import.alias.as_deref().unwrap_or(imported) == name)
                     .map_or(name, |imported| imported.as_str());
-                let found = self.exported_at(target, original, depth + 1, declarations);
+                let found = if import.spec.is_empty() {
+                    // `export { a as b }`: a declaration of this file or a name it imports.
+                    let own = self.module_symbol(module, original, None);
+                    if own.is_empty() {
+                        self.imported_as(file as u32, original, depth, declarations)
+                    } else {
+                        own
+                    }
+                } else if let Some(target) = self.js_module(file as u32, &import.spec) {
+                    if original == "default" {
+                        self.default_export(target, name, depth + 1)
+                            .unwrap_or_default()
+                    } else {
+                        self.exported_at(target, original, depth + 1, declarations)
+                    }
+                } else {
+                    continue;
+                };
                 if !found.is_empty() {
                     return found;
                 }
@@ -1167,6 +1230,49 @@ impl Index<'_> {
                 // Declaration context is not another re-export hop.
                 self.exported_at(declaration, name, depth, false)
             })
+    }
+
+    /// `isCancel` of the value `axios` after `axios.isCancel = isCancel` in its file.
+    pub(super) fn js_member_value(&self, owner: u32, name: &str) -> Ids {
+        let owner = &self.symbols[owner as usize];
+        let Some(value) = self
+            .js_tables
+            .member_values
+            .get(&owner.file)
+            .filter(|_| owner.parent == u32::MAX)
+            .and_then(|values| values.get(&format!("{}.{name}", owner.name)))
+            .filter(|value| !value.is_empty())
+        else {
+            return Ids::new();
+        };
+        let own = self.module_symbol(self.module_of(owner.file), value, None);
+        if own.is_empty() {
+            self.imported_as(owner.file, value, 0, false)
+        } else {
+            own
+        }
+    }
+
+    /// What the import lines of a file bind to the local name.
+    fn imported_as(&self, file: u32, local: &str, depth: usize, declarations: bool) -> Ids {
+        let imports = self
+            .surface(file)
+            .map_or(&[][..], |surface| surface.imports);
+        imports
+            .iter()
+            .filter(|import| !import.reexport && !import.spec.is_empty())
+            .find_map(|import| {
+                let name = import.names.iter().find(|name| {
+                    **name != "*" && import.alias.as_deref().unwrap_or(name) == local
+                })?;
+                let target = self.js_module(file, &import.spec)?;
+                if *name == "default" {
+                    self.default_export(target, local, depth + 1)
+                } else {
+                    Some(self.exported_at(target, name, depth + 1, declarations))
+                }
+            })
+            .unwrap_or_default()
     }
 
     /// Declaration context for a concrete runtime file, never another runtime sibling.
@@ -1193,36 +1299,87 @@ impl Index<'_> {
             .then(|| self.module_of(file))
     }
 
-    /// Prefer a concrete default candidate before consulting its declaration context.
-    fn default_export(&self, module: u32, local: &str) -> Option<Ids> {
-        let named = self.exported_at(module, local, 0, false);
+    /// `Deno.open` without an import: the member of a namespace every file sees. Packages of one
+    /// repository can each declare it: the closest one is meant.
+    pub(super) fn typescript_global_member(
+        &self,
+        file: u32,
+        imports: Option<&Imports>,
+        namespace: &str,
+        name: &str,
+    ) -> Option<Ids> {
+        if !matches!(
+            self.file_type(file),
+            Some(FileType::TypeScript | FileType::JavaScript)
+        ) {
+            return None;
+        }
+        let declared = self.js_tables.global_namespaces.get(namespace)?;
+        if imports.is_some_and(|imports| imports.names.contains_key(namespace)) {
+            return None;
+        }
+        let path = |file: u32| self.input.files[file as usize].path.split('/');
+        let shared = |declaring: u32| {
+            let segments = path(declaring).zip(path(file));
+            segments.take_while(|(a, b)| a == b).count()
+        };
+        let closest = declared.iter().map(|&(file, _)| shared(file)).max()?;
+        let found: Ids = declared
+            .iter()
+            .filter(|(file, _)| shared(*file) == closest)
+            .flat_map(|&(file, local)| self.members_direct(self.base[file as usize] + local, name))
+            .collect();
+        (!found.is_empty()).then_some(found)
+    }
+
+    /// The declaration a module exports as default. Where the source names none, a declaration
+    /// called like the import, then the only exported class or function, stands for it.
+    fn default_export(&self, module: u32, local: &str, depth: usize) -> Option<Ids> {
+        let files = self.modules.files_of(module);
+        let exports = files.iter().filter_map(|&file| self.surface(file));
+        let written = exports
+            .flat_map(|surface| surface.imports)
+            .filter(|import| import.reexport)
+            .any(|import| {
+                let mut names = import.names.iter();
+                names.any(|name| import.alias.as_deref().unwrap_or(name) == "default")
+            });
+        if written {
+            let found = self.exported_at(module, "default", depth + 1, false);
+            return (!found.is_empty()).then_some(found);
+        }
+        let named = self.exported_at(module, local, depth + 1, false);
         if !named.is_empty() {
             return Some(named);
         }
-        let candidates: Ids = self
-            .symbols
+        let candidates: Ids = files
             .iter()
-            .enumerate()
-            .filter(|(_, symbol)| {
+            .flat_map(|&file| {
+                let symbols = self
+                    .surface(file)
+                    .map_or(0, |surface| surface.symbols.len());
+                let base = self.base[file as usize];
+                base..base + symbols as u32
+            })
+            .filter(|&id| {
+                let symbol = &self.symbols[id as usize];
                 symbol.parent == u32::MAX
                     && symbol.exported
                     && matches!(symbol.kind, SymKind::Class | SymKind::Fn)
-                    && self.module_of(symbol.file) == module
             })
-            .map(|(id, _)| id as u32)
             .collect();
         match candidates.len() {
             1 => Some(candidates),
             0 => self
                 .js_declaration_module(module)
-                .and_then(|declaration| self.default_export(declaration, local)),
+                .and_then(|declaration| self.default_export(declaration, local, depth)),
             _ => None,
         }
     }
 }
 
 /// External package of a bare specifier: `@scope/name` or the first segment.
-fn package_name(spec: &str) -> String {
+pub(super) fn package_name(spec: &str) -> String {
     if spec.starts_with('.') || spec.starts_with('/') {
         return String::new();
     }
@@ -1714,7 +1871,8 @@ outside();"#,
             })
             .collect();
         assert!(imports.contains(&("test/application.js", "index.js")));
-        assert!(!imports.contains(&("test/static.js", "index.js")));
+        // A bundler reads `..` like `../nested`: both name the index of a directory.
+        assert!(imports.contains(&("test/static.js", "index.js")));
         assert!(!imports.contains(&("client.cjs", "helper/index.cjs")));
         let tests: Vec<_> = graph
             .edges
