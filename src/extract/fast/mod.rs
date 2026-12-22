@@ -589,6 +589,10 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
         (
+            "awaited_type_arguments.ts",
+            "import { api, load } from './api';\nexport class Client {\n  async get<T>(path: string): Promise<T> { return null as T }\n  #raw<T>(): T { return null as T }\n  async run(other: Client) {\n    const user = await this.get<User>('/u');\n    let page = await api.pages.first<Page>();\n    page = await other.get<Page>('/p', 1);\n    if (!other.get<Page>('/q') || !api.ready<A>()) return await load<Page>();\n    const both = user ?? (await api.get<B>(1, 2));\n    const sum = page + api.count<number>();\n    await this.#raw<string>();\n    return typeof load<D>('x');\n  }\n}\n",
+        ),
+        (
             "client.mjs",
             "export default { send, deliver: /* local */ send };",
         ),

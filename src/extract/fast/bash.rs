@@ -5,7 +5,7 @@
 //! commands, command substitutions inside `${...}`, backtick or quote regions the
 //! lexer cannot close, and any construct the parser cannot mirror.
 
-use std::collections::HashSet;
+use crate::domain::hash::FastSet as HashSet;
 
 use crate::domain::facts::{
     self, Coverage, EnvAccess, EnvRead, Facts, Ref, RefKind, SymKind, Symbol,

@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 215;
+pub const RESOLVE_VERSION: u32 = 216;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -118,6 +118,8 @@ struct Index<'a> {
     rust_suite_roots: HashMap<u32, Option<u32>>,
     /// Every symbol per name, for the unique-name fallback.
     by_name: HashMap<&'a str, Ids>,
+    /// The types among them.
+    types_by_name: HashMap<&'a str, Ids>,
     /// Declared result type of callables (bindings named "").
     returns: HashMap<u32, &'a str>,
     /// Field types per (type symbol, field name).
@@ -469,6 +471,7 @@ impl<'a> Index<'a> {
         self.methods.clear();
         self.types.clear();
         self.by_name.clear();
+        self.types_by_name.clear();
         self.returns.clear();
         self.field_types.clear();
         self.augmentation_field_files.clear();
@@ -782,6 +785,7 @@ impl<'a> Index<'a> {
             rust_path_refs,
             rust_suite_roots: HashMap::default(),
             by_name: HashMap::default(),
+            types_by_name: HashMap::default(),
             returns: HashMap::default(),
             field_types: HashMap::default(),
             augmentation_field_files: HashMap::default(),
@@ -870,6 +874,9 @@ impl<'a> Index<'a> {
                 let kind = symbol.kind();
                 let name = symbol.name.as_ref();
                 self.by_name.entry(name).or_default().push(id);
+                if kind.is_type() {
+                    self.types_by_name.entry(name).or_default().push(id);
+                }
                 if matches!(kind, SymKind::Table | SymKind::View) {
                     self.tables
                         .entry(name.to_ascii_lowercase())
@@ -2134,12 +2141,11 @@ impl<'a> Index<'a> {
             return None;
         }
         let candidates: Ids = self
-            .by_name
+            .types_by_name
             .get(name)
             .into_iter()
             .flatten()
             .copied()
-            .filter(|&s| self.symbols[s as usize].kind.is_type())
             .filter(|&s| nested_visible(s))
             .filter(|&s| {
                 self.file_type(file) != Some(FileType::Rust)
@@ -6610,73 +6616,118 @@ impl<'a> Index<'a> {
         };
         // Test symbols are targets only for test code; definitions nested in a function are
         // invisible outside it.
-        let candidates: Ids = self
-            .by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&s| speaks(s) && accept(s))
-            .filter(|&s| caller_is_test || !self.is_test(s))
-            .filter(|&s| {
-                let parent = self.symbols[s as usize].parent;
+        let eligible = |&symbol: &u32| {
+            accept(symbol) && speaks(symbol) && (caller_is_test || !self.is_test(symbol)) && {
+                let parent = self.symbols[symbol as usize].parent;
                 parent == NONE || self.symbols[parent as usize].kind.is_type()
-            })
-            .collect();
-        if candidates.is_empty() {
-            return Outcome::Unresolved;
-        }
-        // Ruby reopens classes and modules in several files: the parts are one constant.
-        let candidates = if candidates.len() > 1 && {
-            let first = &self.symbols[candidates[0] as usize];
-            self.file_type(first.file) == Some(FileType::Ruby)
-                && first.kind.is_type()
-                && candidates.iter().all(|&s| {
-                    let symbol = &self.symbols[s as usize];
-                    symbol.kind.is_type() && symbol.qualified == first.qualified
-                })
-        } {
-            candidates[..1].to_vec()
-        } else {
-            candidates.into_vec()
+            }
         };
-        let imported: Ids = candidates
+        let named = self.by_name.get(name).map_or(&[][..], |ids| ids.as_slice());
+        let own = match reach {
+            Reach::Imported(module) => Some(module),
+            Reach::Root => None,
+        };
+        let mut visible: Ids = imports.modules.iter().copied().chain(own).collect();
+        // A runtime module's declarations constrain uncertain API lookup; they are context, not
+        // another structural import in the module graph.
+        let context: Ids = visible
             .iter()
-            .copied()
-            .filter(|&s| {
-                let module = self.module_of(self.symbols[s as usize].file);
-                imports.modules.contains(&module)
-                    || reach == Reach::Imported(module)
-                    // A runtime module's declarations constrain uncertain API lookup; they
-                    // are context, not another structural import in the module graph.
-                    || (self.file_type(self.symbols[s as usize].file)
-                        == Some(FileType::TypeScript)
-                        && (imports.modules.iter().any(|&visible| {
-                            self.js_declaration_module(visible) == Some(module)
-                        }) || matches!(reach, Reach::Imported(visible)
-                            if self.js_declaration_module(visible) == Some(module))))
+            .filter_map(|&module| self.js_declaration_module(module))
+            .filter(|module| !visible.contains(module))
+            .collect();
+        visible.extend(context.iter().copied());
+        let imported: Ids = self
+            .in_modules(named, &visible)
+            .into_iter()
+            .filter(eligible)
+            .filter(|&symbol| {
+                let file = self.symbols[symbol as usize].file;
+                self.file_type(file) == Some(FileType::TypeScript)
+                    || !context.contains(&self.module_of(file))
             })
             .collect();
-        if let Some(symbol) = unique(&imported, |s| self.is_test(s)) {
-            return Outcome::Targets(
+        let found = |symbol: u32| {
+            Outcome::Targets(
                 smallvec::smallvec![(symbol, Confidence::Inferred)],
                 Confidence::Inferred,
-            );
+            )
+        };
+        // Ruby reopens classes and modules in several files: the parts are one constant.
+        if matches!(family, None | Some(FileType::Ruby)) {
+            let parts: Ids = named.iter().copied().filter(eligible).collect();
+            if let [first, _, ..] = parts[..]
+                && self.file_type(self.symbols[first as usize].file) == Some(FileType::Ruby)
+                && parts.iter().all(|&symbol| {
+                    let symbol = &self.symbols[symbol as usize];
+                    symbol.kind.is_type()
+                        && symbol.qualified == self.symbols[first as usize].qualified
+                })
+            {
+                return if own.is_none() || imported.contains(&first) {
+                    found(first)
+                } else {
+                    Outcome::Unresolved
+                };
+            }
         }
-        if let Reach::Imported(_) = reach {
+        if let Some(symbol) = unique(&imported, |symbol| self.is_test(symbol)) {
+            return found(symbol);
+        }
+        if own.is_some() {
             return if imported.is_empty() {
                 Outcome::Unresolved
             } else {
                 Outcome::Ambiguous
             };
         }
-        match unique(&candidates, |s| self.is_test(s)) {
-            Some(symbol) => Outcome::Targets(
-                smallvec::smallvec![(symbol, Confidence::Inferred)],
-                Confidence::Inferred,
-            ),
+        let mut candidates = Ids::new();
+        let mut proven = 0;
+        for symbol in named.iter().copied().filter(eligible) {
+            candidates.push(symbol);
+            proven += usize::from(!self.is_test(symbol));
+            if proven > 1 {
+                return Outcome::Ambiguous;
+            }
+        }
+        match unique(&candidates, |symbol| self.is_test(symbol)) {
+            Some(symbol) => found(symbol),
+            None if candidates.is_empty() => Outcome::Unresolved,
             None => Outcome::Ambiguous,
         }
+    }
+
+    /// The symbols among `named`, one name's symbols in ascending order, that belong to
+    /// `modules`. A common name has thousands of declarations and a file few modules.
+    fn in_modules(&self, named: &[u32], modules: &[u32]) -> Ids {
+        let files: usize = modules
+            .iter()
+            .map(|&module| self.modules.files_of(module).len())
+            .sum();
+        if named.len() <= SCANNED_RECORDS || files * SCANNED_RECORDS / 4 > named.len() {
+            return named
+                .iter()
+                .copied()
+                .filter(|&symbol| {
+                    modules.contains(&self.module_of(self.symbols[symbol as usize].file))
+                })
+                .collect();
+        }
+        let mut found = Ids::new();
+        for &module in modules {
+            for &file in self.modules.files_of(module) {
+                let start = self.base[file as usize];
+                let first = named.partition_point(|&symbol| symbol < start);
+                found.extend(
+                    named[first..]
+                        .iter()
+                        .copied()
+                        .take_while(|&symbol| self.symbols[symbol as usize].file == file),
+                );
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 
     // ---------------------------------------------------------------- implementations
@@ -6860,6 +6911,7 @@ impl<'a> Index<'a> {
         let members = self.member_pairs();
         // The peak of a large tree comes next: the lookup tables have served their purpose.
         self.by_name = HashMap::default();
+        self.types_by_name = HashMap::default();
         self.by_module = HashMap::default();
         self.types = HashMap::default();
         self.file_imports = Vec::new();

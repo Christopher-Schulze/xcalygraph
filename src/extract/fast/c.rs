@@ -6317,7 +6317,7 @@ impl<'a> Skim<'a> {
                 _ => folded.push(raw),
             }
         }
-        let local_functions: std::collections::HashSet<&str> = symbols
+        let local_functions: crate::domain::hash::FastSet<&str> = symbols
             .iter()
             .filter(|symbol| symbol.kind == Some(SymKind::Fn))
             .map(|symbol| symbol.name.as_ref())
@@ -6365,8 +6365,8 @@ impl<'a> Skim<'a> {
                     b.1,
                 ))
         });
-        let mut seen_values: std::collections::HashSet<(&str, Option<&str>, Option<u32>)> =
-            std::collections::HashSet::new();
+        let mut seen_values: crate::domain::hash::FastSet<(&str, Option<&str>, Option<u32>)> =
+            crate::domain::hash::FastSet::default();
         let mut keep: Vec<bool> = vec![true; rows.len()];
         for (index, (reference, _)) in rows.iter().enumerate() {
             if reference.kind == RefKind::Value

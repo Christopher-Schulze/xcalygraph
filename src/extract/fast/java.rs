@@ -9,8 +9,8 @@ use crate::domain::facts::{
     Binding, Coverage, EnvAccess, EnvRead, Facts, FieldName, Fields, Import, NO_ARITY, NO_BYTE,
     Ref, RefKind, SymKind, Symbol,
 };
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion, Parsed};
-use std::collections::{HashMap, HashSet};
 
 /// The skim refuses files whose engine match count could approach the cursor limit.
 const MAX_MATCHES: usize = 3072;
@@ -208,12 +208,12 @@ pub fn extract(
         ranges: Vec::new(),
         type_ranges: Vec::new(),
         init_ranges: Vec::new(),
-        decl_names: HashSet::new(),
-        decl_braces: HashSet::new(),
-        decl_class_closes: HashSet::new(),
-        cast_closes: HashSet::new(),
+        decl_names: HashSet::default(),
+        decl_braces: HashSet::default(),
+        decl_class_closes: HashSet::default(),
+        cast_closes: HashSet::default(),
         init_depth: 0,
-        body_frames: HashMap::new(),
+        body_frames: HashMap::default(),
     };
     skim.scan().ok()?;
     if skim.defs.len()
@@ -2745,9 +2745,9 @@ impl Skim<'_> {
         let mut bracket_depth = 0usize;
         // Closing braces of type bodies (anonymous classes, enum constants):
         // a statement ending there still needs its `;`.
-        let mut type_closes: HashSet<usize> = HashSet::new();
+        let mut type_closes: HashSet<usize> = HashSet::default();
         // Closing braces of array initializers: a `,`/`:` may follow them.
-        let mut init_closes: HashSet<usize> = HashSet::new();
+        let mut init_closes: HashSet<usize> = HashSet::default();
         let mut i = 0usize;
         while i < self.sig.len() {
             let token = self.tok(i);
@@ -4216,7 +4216,7 @@ impl Skim<'_> {
                 _ => folded.push(raw),
             }
         }
-        let local_functions: std::collections::HashSet<&str> = symbols
+        let local_functions: crate::domain::hash::FastSet<&str> = symbols
             .iter()
             .filter(|symbol| symbol.kind == Some(SymKind::Fn))
             .map(|symbol| symbol.name.as_ref())
@@ -4264,8 +4264,8 @@ impl Skim<'_> {
                     b.1,
                 ))
         });
-        let mut seen_values: std::collections::HashSet<(&str, Option<&str>, Option<u32>)> =
-            std::collections::HashSet::new();
+        let mut seen_values: crate::domain::hash::FastSet<(&str, Option<&str>, Option<u32>)> =
+            crate::domain::hash::FastSet::default();
         let mut keep: Vec<bool> = vec![true; rows.len()];
         for (index, (reference, _)) in rows.iter().enumerate() {
             if reference.kind == RefKind::Value

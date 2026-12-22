@@ -15,10 +15,11 @@ use crate::domain::facts::{
     Binding, EnvAccess, EnvRead, Facts, FieldName, Fields, Import, NO_ARITY, Ref, RefKind,
     SourceIdentity, SourceIdentityKind, SymKind,
 };
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::name::Name;
+use crate::domain::typescript_text;
 use crate::extract::engine::{self, Hooks, Parsed};
 use crate::extract::lang::typescript::{self, DynamicName};
-use std::collections::{HashMap, HashSet};
 
 use super::lexer::{Lexer, Tok, Token};
 
@@ -2698,7 +2699,7 @@ impl<'a> Skim<'a> {
             ) => {
                 let callee = self.slice(*func_start, *func_end);
                 let import = callee == "require" && !matches!(value, Some(Shape::Await(_)));
-                (!import).then(|| (facts::normalize_space(callee), true))
+                (!import).then(|| (typescript_text::called(callee), true))
             }
             _ => None,
         };
@@ -4014,7 +4015,7 @@ impl<'a> Skim<'a> {
                         ..
                     } => {
                         let callee = self.slice(*func_start, *func_end);
-                        (callee != "require").then(|| (Some(facts::normalize_space(callee)), true))
+                        (callee != "require").then(|| (Some(typescript_text::called(callee)), true))
                     }
                     Shape::Ident { .. } => Some((None, false)),
                     _ => None,
@@ -4659,6 +4660,7 @@ impl<'a> Skim<'a> {
                     self.restore(snap);
                     break;
                 }
+                let mut operand = None;
                 if let Some(group) = group.take() {
                     // With a comma, `f(await g<A, B>(x))` is two comparisons for the grammar.
                     if group != self.declarator_value
@@ -4668,10 +4670,14 @@ impl<'a> Skim<'a> {
                         return Err(());
                     }
                     start = group;
-                    shape = Shape::Other;
+                    operand = Some(std::mem::replace(&mut shape, Shape::Other));
                     lifted = true;
                 }
-                self.finish_call(shape, start, object_end)?
+                let call = self.finish_call(shape, start, object_end)?;
+                if let (Some(callee), Shape::Call { argc, .. }) = (operand, &call) {
+                    self.emit_named(RefKind::Call, &callee, *argc)?;
+                }
+                call
             } else {
                 break;
             };
@@ -4845,6 +4851,8 @@ impl<'a> Skim<'a> {
             let Some(arrow) = self
                 .arrow_params
                 .iter()
+                .rev()
+                .take_while(|arrow| arrow.start >= *start)
                 .find(|arrow| arrow.start == *start)
                 .cloned()
             else {
@@ -4861,6 +4869,8 @@ impl<'a> Skim<'a> {
                 if let Some(binding) = self
                     .callback_candidates
                     .iter_mut()
+                    .rev()
+                    .take_while(|binding| binding.position >= *start)
                     .find(|binding| binding.position == *position)
                 {
                     binding.type_name = Some(format!("{chain},#arg{argpos}x{index}"));
@@ -6890,7 +6900,7 @@ impl<'a> Skim<'a> {
             .iter()
             .filter_map(|def| def.suite_span.map(|span| span.0))
             .collect();
-        let mut setup_suites: HashMap<usize, String> = HashMap::new();
+        let mut setup_suites: HashMap<usize, String> = HashMap::default();
         let mut setup_envs: Vec<usize> = Vec::new();
         let mut setup_titles: Vec<(usize, String)> = Vec::new();
         for (env_index, env) in self.envs.iter().enumerate() {
@@ -6964,7 +6974,7 @@ impl<'a> Skim<'a> {
         self.defs.append(&mut suites);
         // Repeated interfaces need group identities the skim does not prove.
         {
-            let mut counts: HashMap<(Vec<String>, String), usize> = HashMap::new();
+            let mut counts: HashMap<(Vec<String>, String), usize> = HashMap::default();
             for def in &self.defs {
                 if def.kind == SymKind::Iface
                     && def.node_kind == "interface_declaration"
@@ -6982,7 +6992,7 @@ impl<'a> Skim<'a> {
     }
 
     fn unprove_rebound_bindings(&mut self) {
-        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::default();
         for (index, binding) in self.bindings.iter().enumerate() {
             by_name
                 .entry(binding.name.as_str())
@@ -7030,7 +7040,7 @@ impl<'a> Skim<'a> {
         defs.sort_by_key(|def| (def.start, usize::MAX - def.end));
         let ranges: Vec<(usize, usize)> = defs.iter().map(|def| (def.start, def.end)).collect();
         // Repeated interface counts for header/member identities.
-        let mut iface_counts: HashMap<(Vec<String>, String), usize> = HashMap::new();
+        let mut iface_counts: HashMap<(Vec<String>, String), usize> = HashMap::default();
         if self.is_ts {
             for def in &defs {
                 if def.kind == SymKind::Iface
@@ -7298,7 +7308,7 @@ impl<'a> Skim<'a> {
                 ))
         });
         // First Value reference per (name, qualifier, scope, identity) wins.
-        let mut seen_values = HashSet::new();
+        let mut seen_values = HashSet::default();
         let mut first_flags: Vec<bool> = Vec::with_capacity(refs.len());
         for entry in &refs {
             let reference = &entry.reference;
@@ -7670,7 +7680,7 @@ impl<'a> Skim<'a> {
         hooks: &Hooks,
     ) -> Vec<AssembledRef> {
         // Priority merge per name-node byte (engine keys refs by node id).
-        let mut merged: HashMap<usize, RawRef> = HashMap::new();
+        let mut merged: HashMap<usize, RawRef> = HashMap::default();
         let mut order: Vec<usize> = Vec::new();
         for raw in &self.refs {
             use std::collections::hash_map::Entry;
@@ -7773,8 +7783,8 @@ impl<'a> Skim<'a> {
             .filter(|(_, bounds)| bounds.is_none())
             .map(|(local, _)| (scope_of(local.byte), local.name.as_str()))
             .collect();
-        let mut anonymous: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
-        let mut scoped_locals: HashSet<(usize, &str)> = HashSet::new();
+        let mut anonymous: HashMap<&str, Vec<(usize, usize)>> = HashMap::default();
+        let mut scoped_locals: HashSet<(usize, &str)> = HashSet::default();
         for (local, bounds) in self.locals.iter().zip(&bounds) {
             if let Some((start, end, scope)) = bounds {
                 anonymous
@@ -7793,8 +7803,8 @@ impl<'a> Skim<'a> {
             }
         }
         // Function declarations by (block frame, name).
-        let mut definitions: HashMap<(usize, &str), Option<usize>> = HashMap::new();
-        let mut fn_counts: HashMap<&str, usize> = HashMap::new();
+        let mut definitions: HashMap<(usize, &str), Option<usize>> = HashMap::default();
+        let mut fn_counts: HashMap<&str, usize> = HashMap::default();
         for def in defs {
             if def.node_kind == "function_declaration" {
                 *fn_counts.entry(def.name.as_str()).or_default() += 1;
@@ -7810,7 +7820,7 @@ impl<'a> Skim<'a> {
                 .and_modify(|entry| *entry = None)
                 .or_insert(Some(index));
         }
-        let mut lexical_names: HashSet<&str> = HashSet::new();
+        let mut lexical_names: HashSet<&str> = HashSet::default();
         for (index, def) in defs.iter().enumerate() {
             let _ = index;
             if def.node_kind != "function_declaration"

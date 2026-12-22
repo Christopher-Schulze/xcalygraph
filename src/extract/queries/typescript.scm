@@ -76,6 +76,9 @@
 (call_expression function: (identifier) @name) @reference.call
 (call_expression function: (member_expression object: (_) @qualifier property: (property_identifier) @name)) @reference.call
 (call_expression function: (member_expression object: (_) @qualifier property: (private_property_identifier) @name)) @reference.call
+; The grammar reads `await api.get<User>()` as `(await api.get)<User>()`, likewise behind `!` and
+; binary operators; the engine takes the last operand (`last_operand`).
+(call_expression function: [(await_expression) (unary_expression) (binary_expression)] @name type_arguments: (_)) @reference.call
 (new_expression constructor: (identifier) @name) @reference.call
 (new_expression constructor: (member_expression object: (_) @qualifier property: (property_identifier) @name)) @reference.call
 (type_identifier) @name @reference.type

@@ -1,6 +1,6 @@
 //! Module units per language (`docs/documentation.md`, Languages, module unit column).
 
-use std::collections::{HashMap, HashSet};
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 
 use crate::domain::corpus::FileRecord;
 use crate::domain::facts::{self, Facts};
@@ -91,7 +91,7 @@ impl ModuleMap {
 pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
     let mut go_modules: Vec<(String, String)> = Vec::new();
     let mut crates: Vec<(String, String)> = Vec::new();
-    let mut rust_target_roots = HashMap::new();
+    let mut rust_target_roots = HashMap::default();
     for (record, facts) in files.iter().zip(facts) {
         let Some(manifest) = facts.as_ref().and_then(|facts| facts.manifest.as_ref()) else {
             continue;
@@ -131,12 +131,12 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
         modules: Vec::new(),
         file_module: Vec::with_capacity(files.len()),
         module_files: Vec::new(),
-        by_key: HashMap::new(),
+        by_key: HashMap::default(),
         go_modules,
         crates,
         rust_target_roots,
-        rust_path_targets: HashMap::new(),
-        rust_path_modules: HashMap::new(),
+        rust_path_targets: HashMap::default(),
+        rust_path_modules: HashMap::default(),
     };
     let rust_path_refs = rust_module_path_refs(facts);
     let (root_scopes, target_scopes) = rust_target_method_scopes(files, &map);
@@ -210,8 +210,8 @@ fn rust_target_method_scopes(
     HashMap<String, Option<String>>,
     HashMap<String, Option<String>>,
 ) {
-    let mut roots = HashMap::new();
-    let mut targets = HashMap::new();
+    let mut roots = HashMap::default();
+    let mut targets = HashMap::default();
     for (path, kind) in &map.rust_target_roots {
         if *kind == CargoRootKind::Target {
             record_rust_target_scope(map, path, &mut roots, &mut targets);
@@ -388,7 +388,7 @@ fn resolve_rust_path_targets(
     references: &[RustModulePathRef<'_>],
 ) -> HashMap<(u32, u32), u32> {
     if references.is_empty() {
-        return HashMap::new();
+        return HashMap::default();
     }
     let path_index: HashMap<&str, usize> = files
         .iter()
@@ -396,7 +396,7 @@ fn resolve_rust_path_targets(
         .map(|(index, record)| (record.path.as_str(), index))
         .collect();
     let mut path_loaded = vec![false; files.len()];
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     seen.insert(Vec::<usize>::new());
 
     for _ in 0..=references.len() {
@@ -436,7 +436,7 @@ fn resolve_rust_path_targets_once(
     path_index: &HashMap<&str, usize>,
     path_loaded: &[bool],
 ) -> HashMap<(u32, u32), u32> {
-    let mut targets = HashMap::new();
+    let mut targets = HashMap::default();
     for reference in references {
         let Some(source) = files.get(reference.source) else {
             continue;
@@ -479,7 +479,7 @@ fn resolve_rust_path_targets_direct(
     references: &[RustModulePathRef<'_>],
     path_index: &HashMap<&str, usize>,
 ) -> HashMap<(u32, u32), u32> {
-    let mut targets = HashMap::new();
+    let mut targets = HashMap::default();
     for reference in references
         .iter()
         .filter(|reference| !reference.module_suffix.contains("::"))
@@ -673,8 +673,8 @@ fn rust_module_overrides(
         (infos, logical_paths, resolver.valid)
     };
 
-    let mut path_target_files = HashSet::new();
-    let mut path_claims = HashMap::<String, HashSet<usize>>::new();
+    let mut path_target_files = HashSet::default();
+    let mut path_claims = HashMap::<String, HashSet<usize>>::default();
     for reference in references {
         let (Ok(source), Ok(reference_index)) = (
             u32::try_from(reference.source),

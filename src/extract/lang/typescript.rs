@@ -808,7 +808,7 @@ pub(in crate::extract) fn interface_groups(
     source: &[u8],
 ) -> Vec<crate::domain::facts::SourceIdentity> {
     use crate::domain::facts::{SourceIdentity, SourceIdentityKind};
-    use std::collections::{HashMap, HashSet};
+    use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 
     let candidate_names: HashSet<_> = identities
         .iter()
@@ -817,7 +817,7 @@ pub(in crate::extract) fn interface_groups(
         .map(|symbol| symbol.name.as_ref())
         .collect();
 
-    let mut namespaces: HashMap<Vec<String>, HashMap<&str, Vec<u32>>> = HashMap::new();
+    let mut namespaces: HashMap<Vec<String>, HashMap<&str, Vec<u32>>> = HashMap::default();
     for (index, symbol) in symbols.iter().enumerate() {
         let mut parent = symbol.parent;
         let mut namespace_level = true;
@@ -993,12 +993,12 @@ fn compatible_local_bases(
     parts: &[u32],
     members: &[&str],
     symbols: &[crate::domain::facts::Symbol],
-    names: &std::collections::HashMap<&str, Vec<u32>>,
+    names: &crate::domain::hash::FastMap<&str, Vec<u32>>,
     escaped_names: &[Option<String>],
     nodes: &[Option<tree_sitter::Node<'_>>],
     source: &[u8],
 ) -> bool {
-    use std::collections::HashSet;
+    use crate::domain::hash::FastSet as HashSet;
 
     let Some(interface) = nodes.get(parts[0] as usize).copied().flatten() else {
         return false;
@@ -1024,8 +1024,8 @@ fn compatible_local_bases(
         return false;
     }
     let mut pending: Vec<_> = parts.iter().map(|&part| (part, false)).collect();
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
+    let mut visiting = HashSet::default();
+    let mut visited = HashSet::default();
     let mut inherited = Vec::new();
     while let Some((index, exiting)) = pending.pop() {
         if exiting {
@@ -1078,7 +1078,7 @@ fn compatible_local_bases(
             }
         }
     }
-    let mut inherited_methods = std::collections::HashMap::new();
+    let mut inherited_methods = crate::domain::hash::FastMap::default();
     for identity in &inherited {
         let Some(methods) = interface_method_signatures(identity) else {
             return false;
@@ -1093,7 +1093,7 @@ fn compatible_local_bases(
             }
         }
     }
-    let mut local_methods = std::collections::HashMap::new();
+    let mut local_methods = crate::domain::hash::FastMap::default();
     for identity in members {
         let Some(methods) = interface_method_signatures(identity) else {
             return false;
@@ -1101,7 +1101,7 @@ fn compatible_local_bases(
         for (name, signatures) in methods {
             local_methods
                 .entry(name)
-                .or_insert_with(HashSet::new)
+                .or_insert_with(HashSet::default)
                 .extend(signatures);
         }
     }
@@ -1156,7 +1156,7 @@ fn compatible_generic_base(
     parts: &[u32],
     members: &[&str],
     symbols: &[crate::domain::facts::Symbol],
-    names: &std::collections::HashMap<&str, Vec<u32>>,
+    names: &crate::domain::hash::FastMap<&str, Vec<u32>>,
     escaped_names: &[Option<String>],
     nodes: &[Option<tree_sitter::Node<'_>>],
     source: &[u8],
@@ -1192,7 +1192,7 @@ fn compatible_generic_base(
     }
     let mut inherited = Vec::new();
     let mut inherited_fields = Vec::new();
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = crate::domain::hash::FastSet::default();
     while let Some((application, outer_bindings, mut path)) = pending.pop() {
         let base_name = match application.kind() {
             "generic_type" => application.child_by_field_name("name")?,
@@ -1379,7 +1379,7 @@ fn instantiated_generic_properties(
     use std::fmt::Write as _;
     let body = base.child_by_field_name("body")?;
     let mut cursor = body.walk();
-    let mut replacements = std::collections::HashMap::new();
+    let mut replacements = crate::domain::hash::FastMap::default();
     let mut fields = Vec::new();
     for member in body.named_children(&mut cursor) {
         if member.kind().contains("comment") {
@@ -1504,9 +1504,9 @@ fn substitute_signature_token(signature: &str, parameter: &str, actual: &str) ->
 #[cfg(feature = "lang-typescript")]
 fn interface_method_signatures(
     identity: &str,
-) -> Option<std::collections::HashMap<&str, std::collections::HashSet<(u8, &str)>>> {
+) -> Option<crate::domain::hash::FastMap<&str, crate::domain::hash::FastSet<(u8, &str)>>> {
     let mut rest = identity.strip_prefix("interface_members:")?;
-    let mut methods = std::collections::HashMap::new();
+    let mut methods = crate::domain::hash::FastMap::default();
     while !rest.is_empty() {
         let (&tag, tail) = rest.as_bytes().split_first()?;
         if !matches!(tag, b'p' | b'm' | b'o' | b'v' | b'i') {
@@ -1518,7 +1518,7 @@ fn interface_method_signatures(
         if matches!(tag, b'm' | b'o') {
             methods
                 .entry(name)
-                .or_insert_with(std::collections::HashSet::new)
+                .or_insert_with(crate::domain::hash::FastSet::default)
                 .insert((tag, signature));
         }
         rest = tail;
@@ -1529,7 +1529,7 @@ fn interface_method_signatures(
 /// Cross-file type spellings can resolve differently, so only disjoint member names prove safety.
 #[cfg(feature = "lang-typescript")]
 pub(crate) fn imported_base_members_are_disjoint(base: &str, parts: &[&str]) -> bool {
-    use std::collections::HashSet;
+    use crate::domain::hash::FastSet as HashSet;
     if !compatible_interface_members(&[base])
         || !compatible_interface_members(parts)
         || interface_has_index_signature(base) != Some(false)
@@ -1541,7 +1541,7 @@ pub(crate) fn imported_base_members_are_disjoint(base: &str, parts: &[&str]) -> 
     }
     fn names(identity: &str) -> Option<HashSet<&str>> {
         let mut rest = identity.strip_prefix("interface_members:")?;
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         while !rest.is_empty() {
             let (&tag, tail) = rest.as_bytes().split_first()?;
             if !matches!(tag, b'p' | b'm' | b'o' | b'v' | b'i') {
@@ -1577,17 +1577,17 @@ pub(crate) fn compatible_global_interface_declarations(headers: &[&str], members
 
 #[cfg(feature = "lang-typescript")]
 fn compatible_interface_members(parts: &[&str]) -> bool {
-    use std::collections::{HashMap, HashSet};
+    use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 
-    let mut seen: HashMap<&str, (u8, &str)> = HashMap::new();
-    let mut index_values = HashMap::new();
+    let mut seen: HashMap<&str, (u8, &str)> = HashMap::default();
+    let mut index_values = HashMap::default();
     let mut member_values = Vec::new();
     let mut complete_member_values = true;
     for part in parts {
         let Some(mut rest) = part.strip_prefix("interface_members:") else {
             return false;
         };
-        let mut own_properties = HashSet::new();
+        let mut own_properties = HashSet::default();
         let mut member_count = 0usize;
         let mut value_count = 0usize;
         while !rest.is_empty() {
@@ -2077,7 +2077,7 @@ pub(in crate::extract) struct DynamicName {
 }
 
 impl DynamicName {
-    fn local(&self) -> &Name {
+    pub(in crate::extract) fn local(&self) -> &Name {
         self.alias.as_ref().unwrap_or(&self.name)
     }
 }
@@ -2191,6 +2191,36 @@ pub(in crate::extract) fn dynamic_names(
             _ => None,
         })
         .collect()
+}
+
+/// Callee and receiver at the end of `await api.get`, `!isReady` or `a ?? b.load`, where the
+/// grammar takes the whole expression for the function of a call with type arguments.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn last_operand(
+    expression: tree_sitter::Node,
+) -> Option<(tree_sitter::Node, Option<tree_sitter::Node>)> {
+    let mut node = expression;
+    loop {
+        node = match node.kind() {
+            "await_expression" => node
+                .named_child(
+                    u32::try_from(node.named_child_count())
+                        .ok()?
+                        .checked_sub(1)?,
+                )
+                .filter(|child| child.kind() != "comment")?,
+            "unary_expression" => node.child_by_field_name("argument")?,
+            "binary_expression" => node.child_by_field_name("right")?,
+            "identifier" => return Some((node, None)),
+            "member_expression" => {
+                return Some((
+                    node.child_by_field_name("property")?,
+                    node.child_by_field_name("object"),
+                ));
+            }
+            _ => return None,
+        };
+    }
 }
 
 /// Names that stand for an import or a declaration of the file in an expression.

@@ -20,9 +20,9 @@
 //! - `@env` with `@env.name`; `@package` for the declared package or namespace.
 //! - Captures starting with `_` serve predicates only.
 
+use crate::domain::hash::FastSet as HashSet;
 use crate::domain::name::Name;
 use std::cell::RefCell;
-use std::collections::HashSet;
 
 use tree_sitter::{
     Language, Node, Parser, Query, QueryCapture, QueryCursor, QueryPredicateArg, StreamingIterator,
@@ -1052,7 +1052,9 @@ fn collect(
     let mut locals: Vec<LocalCapture<'_>> = Vec::new();
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     let mut dynamic_names: Vec<super::lang::typescript::DynamicName> = Vec::new();
-    let mut python_list_values = HashSet::new();
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let mut read_names: Vec<(Node, Name)> = Vec::new();
+    let mut python_list_values = HashSet::default();
     let mut python_list_local_captures = Vec::new();
     let mut python_list_lambda_captures = Vec::new();
     let mut python_list_locals: Vec<(usize, String)> = Vec::new();
@@ -1247,6 +1249,20 @@ fn collect(
             }
         } else if let Some(kind) = primary.strip_prefix("reference.") {
             let Some(name) = get("name") else { continue };
+            #[cfg(feature = "lang-typescript")]
+            let (name, operand_qualifier) = match name.kind() {
+                "await_expression" | "unary_expression" | "binary_expression"
+                    if super::lang::typescript::is_typescript_path(path) =>
+                {
+                    let Some(operand) = super::lang::typescript::last_operand(name) else {
+                        continue;
+                    };
+                    operand
+                }
+                _ => (name, None),
+            };
+            #[cfg(not(feature = "lang-typescript"))]
+            let operand_qualifier = None;
             let Some(name_text) = normalize_captured_name(path, name, text(name)) else {
                 continue;
             };
@@ -1295,17 +1311,7 @@ fn collect(
             }
             #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
             if kind == "name" {
-                if super::lang::typescript::names_value(primary_node) {
-                    refs.entry(reference_key).or_insert_with(|| RawRef {
-                        kind: Some(RefKind::Value),
-                        name: name_text,
-                        position: name.start_byte(),
-                        line,
-                        arity: facts::NO_ARITY,
-                        named: true,
-                        ..RawRef::default()
-                    });
-                }
+                read_names.push((primary_node, name_text));
                 continue;
             }
             let kind = ref_kind(kind);
@@ -1423,7 +1429,7 @@ fn collect(
                 name.start_byte()
             };
             reference.line = row(name);
-            if let Some(qualifier) = get("qualifier") {
+            if let Some(qualifier) = operand_qualifier.or_else(|| get("qualifier")) {
                 #[cfg(feature = "lang-rust")]
                 let qualifier = if path.ends_with(".rs") {
                     super::lang::rust::updated_struct(qualifier, source).unwrap_or(qualifier)
@@ -1713,7 +1719,7 @@ fn collect(
                             (true, "assignment") if awaited_call(source, node.start_byte()) => {
                                 Some(format!("await:{}", facts::normalize_space(text(node))).into())
                             }
-                            _ => Some(facts::normalize_space(text(node)).into()),
+                            _ => Some(crate::domain::typescript_text::called(text(node)).into()),
                         };
                         entry.call = true;
                         entry.try_result = path.ends_with(".rs")
@@ -1938,6 +1944,37 @@ fn collect(
         }
     }
     drop(matches);
+    // Few identifiers name a declaration or an import; the climb to the parent is only for them.
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    if !read_names.is_empty() {
+        let mut known: HashSet<&str> = defs.values().map(|def| def.name.as_str()).collect();
+        known.extend(dynamic_names.iter().map(|entry| entry.local().as_str()));
+        let mut escaped = false;
+        for raw in imports.values() {
+            known.extend(raw.alias.iter().chain(&raw.names).map(String::as_str));
+            let written = raw.tree.map_or("", text);
+            escaped |= written.contains('\\');
+            known.extend(
+                written.split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$')),
+            );
+        }
+        for (node, name) in read_names {
+            if (escaped || known.contains(name.as_str()))
+                && let std::collections::hash_map::Entry::Vacant(entry) = refs.entry(node.id())
+                && super::lang::typescript::names_value(node)
+            {
+                entry.insert(RawRef {
+                    kind: Some(RefKind::Value),
+                    name,
+                    position: node.start_byte(),
+                    line: row(node),
+                    arity: facts::NO_ARITY,
+                    named: true,
+                    ..RawRef::default()
+                });
+            }
+        }
+    }
     #[cfg(feature = "lang-typescript")]
     if !alias_parameters.is_empty() {
         // Alias declarations cannot nest in a type expression.
@@ -1979,7 +2016,7 @@ fn collect(
         python_list_lambda_captures.clear();
     }
     let javascript_local_context = javascript_path && !locals.is_empty();
-    let mut scope_targets = HashSet::new();
+    let mut scope_targets = HashSet::default();
     let local_scope_names: HashSet<&str> = if javascript_local_context {
         locals
             .iter()
@@ -1992,7 +2029,7 @@ fn collect(
             }))
             .collect()
     } else {
-        HashSet::new()
+        HashSet::default()
     };
     if python_list_context || javascript_local_context {
         for (&id, reference) in &refs {
@@ -2022,7 +2059,7 @@ fn collect(
             )
             .collect()
     } else {
-        HashSet::new()
+        HashSet::default()
     };
     if javascript_local_context {
         scope_targets.extend(
@@ -2805,7 +2842,7 @@ fn assemble(assembly: Assembly) -> Parsed {
             (node.start_byte(), usize::MAX - node.end_byte())
         })
     });
-    let def_name_nodes: Vec<usize> = defs.iter().map(|def| def.name_node).collect();
+    let def_name_nodes: HashSet<usize> = defs.iter().map(|def| def.name_node).collect();
     let defs = merge_clauses(defs);
     #[cfg(feature = "lang-typescript")]
     let repeated_interfaces = {
@@ -3058,7 +3095,7 @@ fn assemble(assembly: Assembly) -> Parsed {
     // A builtin name the file defines as a function names that definition: a Python module
     // shadowing `open`, Julia `Base.length(q::Queue)` extending `length` for its type.
     let elixir = path.ends_with(".ex") || path.ends_with(".exs");
-    let local_functions: std::collections::HashSet<(&str, bool)> = symbols
+    let local_functions: crate::domain::hash::FastSet<(&str, bool)> = symbols
         .iter()
         .filter(|symbol| {
             // Functions, and functions of a module (Julia and OCaml module blocks, Elixir
@@ -3082,7 +3119,7 @@ fn assemble(assembly: Assembly) -> Parsed {
         .collect();
     // `use crate::Result` and `type Result<T> = ..` rebind a prelude type for the file.
     #[cfg(feature = "lang-rust")]
-    let rebound_types: std::collections::HashSet<String> = if path.ends_with(".rs") {
+    let rebound_types: crate::domain::hash::FastSet<String> = if path.ends_with(".rs") {
         let declared = symbols
             .iter()
             .filter(|symbol| symbol.kind.is_some_and(SymKind::is_type) && symbol.owner.is_empty())
@@ -3095,7 +3132,7 @@ fn assemble(assembly: Assembly) -> Parsed {
             .chain(declared)
             .collect()
     } else {
-        std::collections::HashSet::new()
+        crate::domain::hash::FastSet::default()
     };
     let mut facts_imports: Vec<Import> = imports
         .into_values()
@@ -3321,13 +3358,13 @@ fn assemble(assembly: Assembly) -> Parsed {
         });
     }
     if !locals.is_empty() {
-        let local_names: std::collections::HashSet<(Option<u32>, &str)> = locals
+        let local_names: crate::domain::hash::FastSet<(Option<u32>, &str)> = locals
             .iter()
             .filter(|capture| capture.bounds.is_none())
             .map(|capture| (scope_of(capture.node.start_byte()), capture.name.as_str()))
             .collect();
         let mut anonymous: LocalSpanIndex<'_> = FastMap::default();
-        let mut scoped_locals = HashSet::new();
+        let mut scoped_locals = HashSet::default();
         for capture in &locals {
             if let Some((start, end, scope)) = capture.bounds {
                 anonymous
@@ -3346,7 +3383,7 @@ fn assemble(assembly: Assembly) -> Parsed {
             }
         }
         let mut definitions: LocalDefinitions<'_> = FastMap::default();
-        let mut lexical_names = HashSet::new();
+        let mut lexical_names = HashSet::default();
         if !anonymous.is_empty() {
             let mut counts = FastMap::default();
             for def in &defs {
@@ -3533,7 +3570,7 @@ fn assemble(assembly: Assembly) -> Parsed {
     // Rust and Lua bindings can expire before a later use in the same symbol.
     if !lua && !path.ends_with(".rs") {
         let python = path.ends_with(".py") || path.ends_with(".pyi");
-        let mut seen_values = HashSet::new();
+        let mut seen_values = HashSet::default();
         let first: Vec<bool> = facts_refs
             .iter()
             .map(|entry| {
@@ -3647,7 +3684,7 @@ fn assemble(assembly: Assembly) -> Parsed {
             })
             .collect()
     } else {
-        HashSet::new()
+        HashSet::default()
     };
     let mut facts_bindings: Vec<Binding> = bindings
         .into_iter()

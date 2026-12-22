@@ -1,7 +1,7 @@
 //! Functions that a `macro_rules!` of the same file declares: `getters! { as_name: Name; }` inside
 //! an `impl` declares the method `as_name` when the matching rule holds `pub fn $get(&self)`.
 
-use std::collections::HashMap;
+use crate::domain::hash::FastMap as HashMap;
 
 use super::{Parser, Tok, normalize_space};
 
@@ -102,7 +102,7 @@ impl Parser<'_> {
     /// Rules of every macro of the file that declares functions named by an argument. A name with
     /// several definitions, such as `cfg` siblings, proves none of them.
     fn function_macros(&self) -> HashMap<&str, Option<Vec<Rule>>> {
-        let mut macros = HashMap::new();
+        let mut macros = HashMap::default();
         for at in 0..self.toks.len() {
             if !self.is_word(at, "macro_rules") {
                 continue;

@@ -414,3 +414,42 @@ fn nested_supertypes_are_the_nested_type_not_its_holder() -> TestResult {
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+#[test]
+fn awaited_calls_with_type_arguments_keep_their_target() -> TestResult {
+    let root = support::exclusive_dir("receiver-awaited-type-arguments")?;
+    let calls = "import { Api, load } from './api'\n\nexport async function viaMember(api: Api) {\n  return await api.get<User>('/u')\n}\n\nexport async function viaName() {\n  const user = await load<User>('/u')\n}\n\nexport function negated(api: Api) {\n  return !api.ready<User>()\n}\n\nexport async function bound() {\n  const api = await open<Api>()\n  api.get('/v')\n}\n\nfunction open<T>(): Promise<Api> {\n  return null as never\n}\n";
+    write(
+        &root,
+        &[
+            (
+                "api.ts",
+                "export class Api {\n  async get<T>(path: string): Promise<T> { return null as T }\n  ready<T>(): boolean { return true }\n}\n\nexport class Decoy {\n  async get<T>(path: string): Promise<T> { return null as T }\n  ready<T>(): boolean { return true }\n}\n\nexport async function load<T>(path: string): Promise<T> { return null as T }\n",
+            ),
+            ("skim.ts", calls),
+            ("tree.tsx", calls),
+        ],
+    )?;
+    for file in ["skim.ts", "tree.tsx"] {
+        let caller = |name: &str| format!("{file}::{name}");
+        for (name, target, decoy) in [
+            ("viaMember", "get api.ts:2", "get api.ts:7"),
+            ("negated", "ready api.ts:3", "ready api.ts:8"),
+            ("bound", "get api.ts:2", "get api.ts:7"),
+        ] {
+            assert_members(&root, &caller(name), &[target], &[decoy])?;
+        }
+        let output = support::command(BINARY, &root)
+            .args(["show", &caller("viaName"), "-C"])
+            .arg(&root)
+            .output()?;
+        let card = String::from_utf8(output.stdout)?;
+        // A call, not only a use of the function as a value.
+        assert!(
+            card.lines().any(|line| line.trim() == "> load api.ts:11"),
+            "{card}"
+        );
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

@@ -7,9 +7,9 @@ use crate::domain::facts::{
     Binding, Coverage, EnvAccess, EnvRead, Facts, Import, JuliaCallArgument, NO_ARITY, NO_BYTE,
     Ref, RefKind, SymKind, Symbol,
 };
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::name::Name;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, Parsed};
-use std::collections::{HashMap, HashSet};
 
 const MAX_MATCHES: usize = 4096;
 type Bail<T> = Result<T, ()>;
@@ -660,7 +660,7 @@ pub fn extract(
         pos: 0,
         line_starts,
         defs: Vec::new(),
-        refs: HashMap::new(),
+        refs: HashMap::default(),
         bindings: Vec::new(),
         imports: Vec::new(),
         envs: Vec::new(),
@@ -2053,7 +2053,7 @@ impl<'a> JSkim<'a> {
                         pos: 0,
                         line_starts: self.line_starts.clone(),
                         defs: Vec::new(),
-                        refs: HashMap::new(),
+                        refs: HashMap::default(),
                         bindings: Vec::new(),
                         imports: Vec::new(),
                         envs: Vec::new(),

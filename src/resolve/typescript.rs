@@ -1,6 +1,7 @@
 //! Source-proven TypeScript global interface groups.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::domain::facts::{self, SourceIdentityKind, SymKind, TypeScriptProjectConfig};
 use crate::domain::filetype::FileType;

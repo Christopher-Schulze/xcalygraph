@@ -8,10 +8,10 @@ use crate::domain::facts::{
     Binding, EnvAccess, EnvRead, FieldName, Fields, Import, PATTERN_BINDING, Ref, RefKind,
     SourceIdentity, SourceIdentityKind, SymKind, VariantField, clip, clip_space, normalize_space,
 };
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::name::Name;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion, Parsed};
 use crate::extract::fast::lexer::{Lexer, Tok, Token};
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 mod macros;
@@ -6735,7 +6735,7 @@ impl<'a> Parser<'a> {
     fn assemble(&mut self, path: &str) -> Option<Parsed> {
         use crate::domain::facts::Symbol;
         // Fold reference observations by name-node key with priority.
-        let mut folded: HashMap<(u32, u32), RawRef> = HashMap::new();
+        let mut folded: HashMap<(u32, u32), RawRef> = HashMap::default();
         for obs in std::mem::take(&mut self.refs) {
             let entry = folded.entry(obs.key).or_insert_with(|| RawRef {
                 kind: None,
@@ -7201,7 +7201,7 @@ impl<'a> Parser<'a> {
         }
         variant_fields.sort_by_key(|field| (field.owner, field.variant, field.index));
         // Environment reads deduped by call site.
-        let mut env_by_position: HashMap<u32, RawEnv> = HashMap::new();
+        let mut env_by_position: HashMap<u32, RawEnv> = HashMap::default();
         for env in std::mem::take(&mut self.envs) {
             env_by_position.entry(env.position).or_insert(env);
         }

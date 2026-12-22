@@ -2,7 +2,7 @@
 //! heading, so a hit names the section and its line. A long section or text without headings is
 //! split into further sections named by their first line or first word within a long line.
 
-use std::collections::HashSet;
+use crate::domain::hash::FastSet as HashSet;
 
 use xxhash_rust::xxh3::xxh3_64;
 

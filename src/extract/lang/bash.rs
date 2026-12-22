@@ -1,7 +1,7 @@
 //! Bash: functions, commands as calls, `source` and `.` imports with literal paths, reads of
 //! variables the file never assigns as environment reads.
 
-use std::collections::{HashMap, HashSet};
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 
 use tree_sitter::Node;
 
@@ -336,7 +336,7 @@ fn case_handlers(
             continue;
         }
         let line = source_line(item);
-        let mut explicit = HashSet::new();
+        let mut explicit = HashSet::default();
         let mut fallback = false;
         let mut unsupported = false;
         for value in field_nodes(item, "value") {
@@ -459,7 +459,7 @@ fn parse_option_spec(specification: &str) -> Option<Vec<OptionSpec>> {
     if characters.peek() == Some(&':') {
         characters.next();
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut options = Vec::new();
     while let Some(character) = characters.next() {
         if !character.is_ascii_graphic()

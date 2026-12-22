@@ -9,8 +9,8 @@ use crate::domain::facts::{
     Binding, Coverage, EnvAccess, EnvRead, Facts, FieldName, Fields, Import, NO_ARITY, NO_BYTE,
     Ref, RefKind, SymKind, Symbol,
 };
+use crate::domain::hash::FastMap as HashMap;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion, Parsed};
-use std::collections::HashMap;
 
 /// The skim refuses files whose engine match count could approach the cursor limit.
 const MAX_MATCHES: usize = 3072;
@@ -276,8 +276,8 @@ pub fn extract(
         package: None,
         param_ranges: Vec::new(),
         no_bind_ranges: Vec::new(),
-        decl_braces: std::collections::HashSet::new(),
-        body_frames: HashMap::new(),
+        decl_braces: crate::domain::hash::FastSet::default(),
+        body_frames: HashMap::default(),
         alt_stack: Vec::new(),
     };
     skim.scan().ok()?;
@@ -357,7 +357,7 @@ struct Skim<'a> {
     /// Sig ranges of property default values: an `=` there is a default, not a binding.
     no_bind_ranges: Vec<(usize, usize)>,
     /// Body braces of named function/method declarations (closures need a `;` after).
-    decl_braces: std::collections::HashSet<usize>,
+    decl_braces: crate::domain::hash::FastSet<usize>,
     /// Body-brace sig index to the frame kind its declaration opens.
     body_frames: HashMap<usize, FrameKind>,
     /// Expected alternative-syntax terminators (`endif` etc.), innermost last.
@@ -2785,7 +2785,8 @@ impl<'a> Skim<'a> {
         // Bracket-stack depths at pending `match` keywords, innermost last.
         let mut match_pending: Vec<usize> = Vec::new();
         // `${...}` braces: no missing-semicolon check at their close.
-        let mut var_curly: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut var_curly: crate::domain::hash::FastSet<usize> =
+            crate::domain::hash::FastSet::default();
         let note = |stack: &mut Vec<ScanFrame>, index: usize| {
             if let Some(ScanFrame::Paren(frame)) = stack.last_mut() {
                 frame.count += 1;
@@ -3681,7 +3682,7 @@ impl<'a> Skim<'a> {
                 _ => folded.push(raw),
             }
         }
-        let local_functions: std::collections::HashSet<&str> = symbols
+        let local_functions: crate::domain::hash::FastSet<&str> = symbols
             .iter()
             .filter(|symbol| symbol.kind == Some(SymKind::Fn))
             .map(|symbol| symbol.name.as_ref())
@@ -3729,8 +3730,8 @@ impl<'a> Skim<'a> {
                     b.1,
                 ))
         });
-        let mut seen_values: std::collections::HashSet<(&str, Option<&str>, Option<u32>)> =
-            std::collections::HashSet::new();
+        let mut seen_values: crate::domain::hash::FastSet<(&str, Option<&str>, Option<u32>)> =
+            crate::domain::hash::FastSet::default();
         let mut keep: Vec<bool> = vec![true; rows.len()];
         for (index, (reference, _)) in rows.iter().enumerate() {
             if reference.kind == RefKind::Value

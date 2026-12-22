@@ -12,7 +12,7 @@
 //! calls, instantiations are type references, and builtin names drop out at assembly. The rules
 //! for locals and receivers are shared with the engine (`lang::go`, `domain::go_text`).
 
-use std::collections::HashSet;
+use crate::domain::hash::FastSet as HashSet;
 
 use super::lexer::{Lexer, Tok, Token};
 use super::strip_comment;
@@ -3231,7 +3231,7 @@ impl<'a> Skim<'a> {
         });
         // Dedup value references by (name, qualifier, scope), borrowing the
         // sorted rows instead of cloning each key string.
-        let mut seen_values: HashSet<(&str, Option<&str>, Option<u32>)> = HashSet::new();
+        let mut seen_values: HashSet<(&str, Option<&str>, Option<u32>)> = HashSet::default();
         let mut keep: Vec<bool> = vec![true; rows.len()];
         for (index, (reference, _)) in rows.iter().enumerate() {
             if reference.kind == RefKind::Value

@@ -387,7 +387,7 @@ fn record_sites(
     loads.sort_by_key(|(_, site)| site.byte);
     // Only an unambiguous file-level function can install helpers on return.
     // Index invocations once, even if an initializer loads many files.
-    let mut activations = std::collections::HashMap::new();
+    let mut activations = crate::domain::hash::FastMap::default();
     if loads.iter().any(|(_, site)| site.owner.is_some()) {
         for (index, symbol) in facts.symbols.iter().enumerate() {
             if symbol.parent.is_none() && symbol.kind() == SymKind::Fn {
@@ -883,7 +883,7 @@ fn mark_wrappers(source: &str, facts: &mut Facts) {
     }
     // Require a parser-proven dynamic command in the same function. The
     // spelling alone also occurs in comments, arguments and here documents.
-    let mut commands = std::collections::HashMap::new();
+    let mut commands = crate::domain::hash::FastMap::default();
     for reference in &facts.refs {
         let Some(scope) = reference.scope else {
             continue;

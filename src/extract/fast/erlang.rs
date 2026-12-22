@@ -7,8 +7,8 @@ use super::lexer::{Lexer, Tok, Token};
 use crate::domain::facts::{
     self, Coverage, EnvAccess, EnvRead, Facts, Import, NO_BYTE, Ref, RefKind, SymKind, Symbol,
 };
+use crate::domain::hash::FastSet as HashSet;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, Parsed};
-use std::collections::HashSet;
 
 /// The skim refuses files whose engine match count could approach the cursor limit.
 const MAX_MATCHES: usize = 3072;
@@ -122,7 +122,7 @@ pub fn extract(
         imports: Vec::new(),
         envs: Vec::new(),
         package: None,
-        suppress: HashSet::new(),
+        suppress: HashSet::default(),
     };
     skim.scan().ok()?;
     if skim.defs.len() + skim.refs.len() + skim.imports.len() + skim.envs.len() > MAX_MATCHES {

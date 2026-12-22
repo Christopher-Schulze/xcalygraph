@@ -8,9 +8,9 @@ use crate::domain::facts::{
     self, Binding, Coverage, EnvAccess, EnvRead, Facts, Import, NO_ARITY, NO_BYTE, Ref, RefKind,
     SourceIdentity, SymKind, Symbol,
 };
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::name::Name;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, Parsed};
-use std::collections::{HashMap, HashSet};
 
 const MAX_MATCHES: usize = 3072;
 
@@ -61,7 +61,7 @@ pub fn extract(
         pos: 0,
         line_starts,
         defs: Vec::new(),
-        refs: std::collections::HashMap::new(),
+        refs: crate::domain::hash::FastMap::default(),
         bindings: Vec::new(),
         envs: Vec::new(),
         imports: Vec::new(),
@@ -3336,7 +3336,7 @@ impl<'a> Skim<'a> {
                 b.byte,
             ))
         });
-        let mut seen_values: HashSet<(String, Option<String>, Option<u32>)> = HashSet::new();
+        let mut seen_values: HashSet<(String, Option<String>, Option<u32>)> = HashSet::default();
         refs.retain(|reference| {
             reference.kind != RefKind::Value
                 || seen_values.insert((

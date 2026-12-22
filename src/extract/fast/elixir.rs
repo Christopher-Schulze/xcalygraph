@@ -7,9 +7,9 @@ use super::lexer::{Lexer, Tok, Token};
 use crate::domain::facts::{
     Coverage, EnvAccess, EnvRead, Facts, Import, NO_ARITY, NO_BYTE, Ref, RefKind, SymKind, Symbol,
 };
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::name::Name;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, Parsed};
-use std::collections::{HashMap, HashSet};
 
 const MAX_MATCHES: usize = 3072;
 type Bail<T> = Result<T, ()>;
@@ -58,14 +58,14 @@ pub fn extract(
         pos: 0,
         line_starts,
         defs: Vec::new(),
-        refs: HashMap::new(),
+        refs: HashMap::default(),
         imports: Vec::new(),
         envs: Vec::new(),
         suppress_do: false,
         in_bitstring: false,
         attr_hops: 0,
         stop_bar: false,
-        def_clause_bytes: std::collections::HashSet::new(),
+        def_clause_bytes: crate::domain::hash::FastSet::default(),
     };
     if skim.parse_program().is_err() {
         return None;
@@ -216,7 +216,7 @@ struct Skim<'a> {
     in_bitstring: bool,
     attr_hops: u8,
     stop_bar: bool,
-    def_clause_bytes: std::collections::HashSet<usize>,
+    def_clause_bytes: crate::domain::hash::FastSet<usize>,
 }
 
 fn is_word_part(byte: u8) -> bool {
@@ -1295,14 +1295,14 @@ impl<'a> Skim<'a> {
                     pos: 0,
                     line_starts: self.line_starts.clone(),
                     defs: Vec::new(),
-                    refs: HashMap::new(),
+                    refs: HashMap::default(),
                     imports: Vec::new(),
                     envs: Vec::new(),
                     suppress_do: false,
                     in_bitstring: false,
                     attr_hops: self.attr_hops,
                     stop_bar: false,
-                    def_clause_bytes: std::collections::HashSet::new(),
+                    def_clause_bytes: crate::domain::hash::FastSet::default(),
                 };
                 sub.parse_expression()?;
                 if !sub.at_end() {
@@ -2457,7 +2457,7 @@ impl<'a> Skim<'a> {
                 b.byte,
             ))
         });
-        let mut seen_values: HashSet<(String, Option<String>, Option<u32>)> = HashSet::new();
+        let mut seen_values: HashSet<(String, Option<String>, Option<u32>)> = HashSet::default();
         refs.retain(|r| {
             r.kind != RefKind::Value
                 || seen_values.insert((

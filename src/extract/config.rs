@@ -3,7 +3,7 @@
 //! `.env.example`, Dockerfiles, compose files, GitHub Actions workflows and Kubernetes manifests.
 //! Values are never stored.
 
-use std::collections::HashSet;
+use crate::domain::hash::FastSet as HashSet;
 
 use super::json::{self, KeyVisitor, Kind};
 use crate::domain::facts::{
@@ -33,7 +33,7 @@ pub fn extract(path: &str, file_type: FileType, text: &str, facts: &mut Facts) -
         }
         None
     };
-    let mut seen = HashSet::with_capacity(facts.config_keys.len());
+    let mut seen = HashSet::with_capacity_and_hasher(facts.config_keys.len(), Default::default());
     let first: Vec<bool> = facts
         .config_keys
         .iter()
@@ -113,7 +113,7 @@ fn path_literal(facts: &mut Facts, value: &str, line: u32) {
 /// Config paths cannot escape the indexed root, even if a root-relative fallback exists.
 pub(super) fn retain_in_root_paths(path: &str, file_type: FileType, facts: &mut Facts) {
     // Each literal once, at its first line; one set instead of a scan per value.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::domain::hash::FastSet::default();
     let mut refs = std::mem::take(&mut facts.refs);
     refs.retain(|reference| {
         reference.kind != RefKind::Path || reference.scope.is_some() || seen.insert(reference.name)
@@ -346,7 +346,7 @@ fn json_keys(text: &str, facts: &mut Facts) -> Option<bool> {
     let mut walk = JsonWalk {
         path: String::new(),
         lengths: Vec::new(),
-        seen: HashSet::new(),
+        seen: HashSet::default(),
         facts,
         project_candidate: false,
     };

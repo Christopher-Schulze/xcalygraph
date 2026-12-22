@@ -53,6 +53,16 @@ fn named(text: &str) -> Option<&str> {
     }
 }
 
+/// Source text of the function a variable takes its value from. The grammars count the `await` of
+/// `await api.get<User>()` and `await (x).load()` as part of the function.
+pub fn called(function: &str) -> String {
+    let text = crate::domain::facts::normalize_space(function);
+    match text.strip_prefix("await ") {
+        Some(callee) => callee.to_owned(),
+        None => text,
+    }
+}
+
 /// Positions of `wanted` outside brackets and string literals; `=>` is no `=`.
 fn top_level(text: &str, wanted: u8) -> impl Iterator<Item = usize> + '_ {
     let bytes = text.as_bytes();

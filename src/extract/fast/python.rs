@@ -202,8 +202,8 @@ type StmtBlock = (Vec<StmtSig>, Vec<&'static str>, u32, Option<String>);
 
 /// Write maps shared by the post-parse identity passes.
 struct CmMaps<'a> {
-    writes: &'a std::collections::HashMap<Option<u32>, FastSet<String>>,
-    context_names: &'a std::collections::HashMap<Option<u32>, FastSet<String>>,
+    writes: &'a crate::domain::hash::FastMap<Option<u32>, FastSet<String>>,
+    context_names: &'a crate::domain::hash::FastMap<Option<u32>, FastSet<String>>,
     attribute_writes: &'a [(Option<u32>, String, String)],
     external_writes: &'a FastSet<String>,
 }
@@ -5953,8 +5953,8 @@ impl<'a> Parser<'a> {
             }
             self.identifiers_in(capture.start, capture.end, &mut locals);
         }
-        let mut lambda_spans: std::collections::HashMap<String, Vec<(u32, u32)>> =
-            std::collections::HashMap::new();
+        let mut lambda_spans: crate::domain::hash::FastMap<String, Vec<(u32, u32)>> =
+            crate::domain::hash::FastMap::default();
         for &(cap_start, cap_end, params_start) in &self.lambda_captures {
             if !binds_list(self.text_of(cap_start, cap_end), &list_value_names) {
                 continue;
@@ -5991,8 +5991,8 @@ impl<'a> Parser<'a> {
             .iter()
             .map(|&(pos, ref name)| (scope_of(&ranges, &parents, pos), name.clone()))
             .collect();
-        let mut definitions: std::collections::HashMap<(Option<u32>, String), u32> =
-            std::collections::HashMap::new();
+        let mut definitions: crate::domain::hash::FastMap<(Option<u32>, String), u32> =
+            crate::domain::hash::FastMap::default();
         for symbol in &symbols {
             if symbol.kind == Some(SymKind::Fn) {
                 definitions
@@ -6336,8 +6336,8 @@ impl<'a> Parser<'a> {
     }
 
     fn unprove_rebound(&self, bindings: &mut [RawBinding]) {
-        use std::collections::HashMap;
-        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        use crate::domain::hash::FastMap as HashMap;
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::default();
         for (index, raw) in bindings.iter().enumerate() {
             by_name.entry(raw.name.clone()).or_default().push(index);
         }
@@ -6472,8 +6472,8 @@ impl<'a> Parser<'a> {
         }
         let symbols = &parsed.facts.symbols;
         // Duplicate top-level function names.
-        let mut name_counts: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
+        let mut name_counts: crate::domain::hash::FastMap<String, usize> =
+            crate::domain::hash::FastMap::default();
         for symbol in symbols {
             if symbol.kind == Some(SymKind::Fn) && symbol.parent.is_none() {
                 *name_counts.entry(symbol.name.to_string()).or_default() += 1;
@@ -6540,18 +6540,18 @@ impl<'a> Parser<'a> {
             }
         }
         // Write evidence.
-        let mut writes: std::collections::HashMap<Option<u32>, FastSet<String>> =
-            std::collections::HashMap::new();
+        let mut writes: crate::domain::hash::FastMap<Option<u32>, FastSet<String>> =
+            crate::domain::hash::FastMap::default();
         let mut context_writes: Vec<(Option<u32>, String, String)> = Vec::new();
-        let mut context_names: std::collections::HashMap<Option<u32>, FastSet<String>> =
-            std::collections::HashMap::new();
+        let mut context_names: crate::domain::hash::FastMap<Option<u32>, FastSet<String>> =
+            crate::domain::hash::FastMap::default();
         let mut external_writes: FastSet<String> = FastSet::default();
-        let mut module_write_counts: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        let mut module_definition_counts: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        let mut expression_writes: std::collections::HashMap<String, Vec<std::ops::Range<u32>>> =
-            std::collections::HashMap::new();
+        let mut module_write_counts: crate::domain::hash::FastMap<String, usize> =
+            crate::domain::hash::FastMap::default();
+        let mut module_definition_counts: crate::domain::hash::FastMap<String, usize> =
+            crate::domain::hash::FastMap::default();
+        let mut expression_writes: crate::domain::hash::FastMap<String, Vec<std::ops::Range<u32>>> =
+            crate::domain::hash::FastMap::default();
         let track_context_writes = parsed
             .facts
             .imports
@@ -7179,7 +7179,7 @@ impl<'a> Parser<'a> {
     fn context_binding_calls(
         &self,
         parsed: &Parsed,
-        writes: &std::collections::HashMap<Option<u32>, FastSet<String>>,
+        writes: &crate::domain::hash::FastMap<Option<u32>, FastSet<String>>,
         attribute_writes: &[(Option<u32>, String, String)],
         shadowed_refs: &FastSet<u32>,
         external_writes: &FastSet<String>,
@@ -7191,8 +7191,8 @@ impl<'a> Parser<'a> {
         }) {
             return;
         }
-        let mut calls: std::collections::HashMap<(u32, Option<u32>), Option<usize>> =
-            std::collections::HashMap::new();
+        let mut calls: crate::domain::hash::FastMap<(u32, Option<u32>), Option<usize>> =
+            crate::domain::hash::FastMap::default();
         for (index, reference) in parsed.facts.refs.iter().enumerate() {
             if reference.kind != RefKind::Call {
                 continue;

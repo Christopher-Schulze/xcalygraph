@@ -7,7 +7,7 @@
 //! statements) are the file's words. URLs are skipped:
 //! their host words (`api.realworld.show`) say nothing about behavior.
 
-use std::collections::HashSet;
+use crate::domain::hash::FastSet as HashSet;
 
 use crate::domain::facts::{BODY_TERMS, Facts, SymKind};
 
@@ -115,7 +115,7 @@ pub fn add(content: &[u8], facts: &mut Facts, spans: &[(usize, usize)]) {
         None
     };
     let mut direct_children = Vec::new();
-    let mut seen: HashSet<u64> = HashSet::new();
+    let mut seen: HashSet<u64> = HashSet::default();
     facts.terms = match &ownership {
         Some(plan) => {
             plan.file_children(&mut direct_children);
@@ -849,7 +849,7 @@ mod tests {
     /// Original all-ranges behavior used as the equivalence oracle for the optimized plan.
     fn legacy_add(content: &[u8], initial: &Facts, ranges: &[(usize, usize)]) -> Facts {
         let mut facts = initial.clone();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         facts.terms = collect(content, (0, content.len()), ranges, &mut seen);
         for (index, symbol) in facts.symbols.iter_mut().enumerate() {
             symbol.terms = collect(content, ranges[index], ranges, &mut seen).into();

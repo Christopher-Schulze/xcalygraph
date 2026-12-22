@@ -4,8 +4,8 @@
 //! otherwise.
 
 use super::Ids;
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::name::Name;
-use std::collections::{HashMap, HashSet};
 
 use super::modules::parent_dir;
 use super::{Imports, Index, Target};
@@ -287,7 +287,7 @@ pub fn tables(
     surfaces: &[Option<super::surface::Surface<'_>>],
 ) -> JsTables {
     let mut tables = JsTables::default();
-    let mut raw = HashMap::new();
+    let mut raw = HashMap::default();
     for (file, (record, surface)) in files.iter().zip(surfaces).enumerate() {
         if record.file_type == Some(FileType::JavaScript)
             && let Some(entries) = surface.as_ref().and_then(|s| {
