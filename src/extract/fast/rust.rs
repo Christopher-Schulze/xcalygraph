@@ -2697,7 +2697,11 @@ impl<'a> Parser<'a> {
                 || crate::extract::lang::rust::MACRO_DECLARATIONS.contains(&self.tok_text(before))
         });
         let literal = names_type && self.is_punct(next, b'{');
-        if declared || !(in_path || called || invoked || literal) {
+        // `vec![Any]`: a constant, unit struct or variant, as in code outside a macro.
+        let constant = names_type
+            && previous
+                .is_none_or(|before| !matches!(self.tok_text(before), "const" | "static" | "type"));
+        if declared || !(in_path || called || invoked || literal || constant) {
             return Some(());
         }
         let member = previous.is_some_and(|before| self.is_member_dot(before));
@@ -5838,8 +5842,8 @@ impl<'a> Parser<'a> {
             }
             let variant_end = self
                 .peek()
-                .map(|at| self.byte_of(at))
-                .unwrap_or_else(|| self.end_of(variant_tok));
+                .and_then(|next| self.prev_code(next))
+                .map_or_else(|| self.end_of(variant_tok), |last| self.end_of(last));
             self.push_def(
                 variant_name,
                 SymKind::Const,
@@ -5940,8 +5944,7 @@ impl<'a> Parser<'a> {
         if has_bounds && has_default {
             return None;
         }
-        // `type Error;` of a trait declares a member, and nothing else in scope.
-        if !has_default {
+        if !has_default && !matches!(ctx, ItemCtx::Trait(_)) {
             return Some(());
         }
         let owner = match &ctx {
@@ -5974,7 +5977,11 @@ impl<'a> Parser<'a> {
             None,
             owner,
             impl_id,
-            "type_item",
+            if has_default {
+                "type_item"
+            } else {
+                "associated_type"
+            },
         );
         Some(())
     }
@@ -6768,7 +6775,11 @@ impl<'a> Parser<'a> {
             let parent_is_type = parent.is_some_and(|p| symbols[p].kind().is_type());
             let enclosing_impl = def.impl_id.and_then(|id| {
                 let record = &self.impls[id];
-                (record.start <= def.start && def.start < record.end).then_some(id)
+                // An item inside a method belongs to that method, not to the type.
+                (record.start <= def.start
+                    && def.start < record.end
+                    && parent.is_none_or(|p| ranges[p].0 < record.start))
+                .then_some(id)
             });
             let mut kind = def.kind;
             if kind == SymKind::Fn && (enclosing_impl.is_some() || parent_is_type) && !parent_is_fn

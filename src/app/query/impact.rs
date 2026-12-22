@@ -592,6 +592,12 @@ fn definitions(facts: &Facts, identities: &[Option<String>]) -> Option<Vec<Defin
                 let enclosing = facts.symbols.get(parent as usize)?;
                 parents.push(enclosing.name.as_ref());
                 current = enclosing.parent;
+                if current.is_none_or(|parent| !facts.symbols[parent as usize].kind().is_type())
+                    && enclosing.kind() == SymKind::Method
+                    && !enclosing.owner.is_empty()
+                {
+                    parents.push(enclosing.owner.as_ref());
+                }
             }
             if !symbol.owner.is_empty() && parents.first() != Some(&symbol.owner.as_ref()) {
                 parents.insert(0, &symbol.owner);

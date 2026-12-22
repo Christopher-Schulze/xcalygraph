@@ -12,6 +12,8 @@
 (enum_variant name: (identifier) @name) @definition.constant
 (trait_item name: (type_identifier) @name) @definition.trait
 (type_item name: (type_identifier) @name) @definition.type
+(trait_item body: (declaration_list
+  (associated_type name: (type_identifier) @name) @definition.type))
 (const_item name: (identifier) @name) @definition.constant
 (static_item name: (identifier) @name) @definition.variable
 (macro_definition name: (identifier) @name) @definition.macro

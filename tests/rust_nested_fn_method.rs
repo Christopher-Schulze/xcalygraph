@@ -58,11 +58,24 @@ fn rust_nested_fn_call_inside_method_resolves() -> TestResult {
          \x20       }\n\
          \x20       helper(41)\n\
          \x20   }\n\
+         }\n\
+         mod inner {\n\
+         \x20   struct Lexer;\n\
+         \x20   impl Lexer {\n\
+         \x20       fn scan(&self) {\n\
+         \x20           fn step() {}\n\
+         \x20           step();\n\
+         \x20       }\n\
+         \x20   }\n\
          }\n",
     )?;
     assert_eq!(
         calls_of(root, "parse")?,
         ["crate::Parser::parse::helper exact"]
+    );
+    assert_eq!(
+        calls_of(root, "scan")?,
+        ["crate::inner::Lexer::scan::step exact"]
     );
     Ok(())
 }

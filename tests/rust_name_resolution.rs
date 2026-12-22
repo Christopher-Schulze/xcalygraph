@@ -576,24 +576,14 @@ fn rust_generic_parameters_in_impl_headers_do_not_reach_associated_types()
             "pub trait TextProvider<I> where I: AsRef<[u8]> {\n    type I: Iterator<Item = I>;\n}\nimpl<'a> TextProvider<&'a [u8]> for &'a [u8] {\n    type I = std::iter::Once<&'a [u8]>;\n}\npub struct QueryMatches<I> { p: std::marker::PhantomData<I> }\nimpl<'tree, T: TextProvider<I>, I: AsRef<[u8]>> Iterator for QueryMatches<I> {\n    type Item = u32;\n    fn next(&mut self) -> Option<u32> { None }\n}\n",
         )],
     )?;
-    let output = support::command(BINARY, &root)
-        .args(["show", "I", "--all", "-C"])
-        .arg(&root)
-        .output()?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let text = String::from_utf8(output.stdout)?;
-    assert!(
-        !text.contains("uses p::I src/lib.rs:5") && !text.contains("uses p::I src/lib.rs:7"),
-        "{text}"
-    );
-    assert!(
-        text.contains("src/lib.rs:5-5 alias TextProvider::I"),
-        "{text}"
-    );
+    // The trait declares `I` at line 2, the `impl` at line 5; every other `I` is a parameter.
+    for (place, alias) in [
+        ("src/lib.rs:2", "src/lib.rs:2-2 alias TextProvider::I"),
+        ("src/lib.rs:5", "src/lib.rs:5-5 alias TextProvider::I"),
+    ] {
+        assert!(shown(&root, place)?.contains(alias), "{place}");
+        assert_eq!(users(&root, place)?, [""; 0], "{place}");
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -1237,4 +1227,96 @@ pub fn updated() -> Settings { Settings { level: 3, ..Default::default() } }
             ("updated", &["Settings::default"], &["Other::default"]),
         ],
     )
+}
+
+#[test]
+fn rust_associated_types_are_used_through_their_trait() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-associated-types",
+        &[
+            ("src/lib.rs", "pub mod sink;\npub mod run;\n"),
+            (
+                "src/sink.rs",
+                r#"pub trait Sink {
+    type Failure;
+    fn matched(&self) -> Result<bool, Self::Failure>;
+}
+pub trait Other {
+    type Failure;
+}
+pub struct Core;
+impl Sink for Core {
+    type Failure = u8;
+    fn matched(&self) -> Result<bool, Self::Failure> { Ok(true) }
+}
+"#,
+            ),
+            (
+                "src/run.rs",
+                r#"use crate::sink::{Other, Sink};
+pub fn bound<S: Sink>(sink: &S) -> Result<bool, S::Failure> { sink.matched() }
+pub fn clause<S>(sink: &S) -> Result<bool, S::Failure>
+where
+    S: Sink,
+{
+    sink.matched()
+}
+pub struct Twin<S>(S);
+impl<S: Sink> Twin<S> {
+    pub fn outer(&self) -> Option<S::Failure> { None }
+}
+pub fn cast<S: Sink + Other>(_: &S) -> Option<<S as Other>::Failure> { None }
+pub fn unclear<S: Sink + Other>(_: &S) -> Option<S::Failure> { None }
+pub fn foreign<S: Iterator>(_: &S) -> Option<S::Failure> { None }
+"#,
+            ),
+        ],
+    )?;
+    let sink = users(&root, "src/sink.rs:2")?;
+    assert_eq!(
+        sink,
+        [
+            "src/sink.rs:3",
+            "src/run.rs:2",
+            "src/run.rs:3",
+            "src/run.rs:11"
+        ]
+    );
+    let other = users(&root, "src/sink.rs:6")?;
+    assert_eq!(other, ["src/run.rs:13"]);
+    Ok(())
+}
+
+#[test]
+fn rust_variants_are_found_in_methods_macros_and_struct_literals() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-variant-places",
+        &[(
+            "src/lib.rs",
+            r#"pub enum Token { Any, Class { wide: bool } }
+pub struct Reader;
+impl Reader {
+    pub fn read(&self) -> u8 {
+        enum Phase { Start, Stop }
+        let mut phase = Phase::Start;
+        if self.done() { phase = Phase::Stop; }
+        match phase { Phase::Start => 0, Phase::Stop => 1 }
+    }
+    fn done(&self) -> bool { true }
+}
+pub mod shapes {
+    use super::Token::{self, *};
+    pub fn class() -> Token { Class { wide: true } }
+    pub fn list() -> Vec<Token> {
+        vec![Any]
+    }
+}
+pub fn closed() -> usize { stringify!(Any).len() }
+"#,
+        )],
+    )?;
+    assert_eq!(users(&root, "Start")?, ["src/lib.rs:6", "src/lib.rs:8"]);
+    assert_eq!(users(&root, "Class")?, ["src/lib.rs:14"]);
+    assert_eq!(users(&root, "Any")?, ["src/lib.rs:16"]);
+    Ok(())
 }

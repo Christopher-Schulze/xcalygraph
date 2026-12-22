@@ -2183,6 +2183,11 @@ fn collect(
     }
     #[cfg(feature = "lang-rust")]
     let generated = generated_definitions(root, source, hooks, &item_macro_groups, &mut defs);
+    // The argument that names a function is its declaration, not a use.
+    #[cfg(feature = "lang-rust")]
+    for function in generated.values() {
+        refs.remove(&macro_token_key(function.start));
+    }
     #[cfg(feature = "lang-rust")]
     returns.extend(
         generated
@@ -2632,6 +2637,12 @@ fn generated_definitions<'tree>(
     generated
 }
 
+/// Key of what a macro token at `byte` contributes, clear of every node address.
+#[cfg(feature = "lang-rust")]
+fn macro_token_key(byte: u32) -> usize {
+    usize::MAX - byte as usize
+}
+
 /// References and typed closure parameters inside macro arguments.
 #[cfg(feature = "lang-rust")]
 fn collect_macro_tokens(
@@ -2642,8 +2653,7 @@ fn collect_macro_tokens(
     bindings: &mut FastMap<usize, RawBinding>,
 ) {
     let found = super::fast::rust::macro_facts(source, hooks, groups);
-    // Keys above every node address stay clear of the captured nodes.
-    let key = |byte: u32| usize::MAX - byte as usize;
+    let key = macro_token_key;
     for reference in found.references {
         let entry = refs.entry(key(reference.byte)).or_default();
         if priority(Some(reference.kind)) < priority(entry.kind) {
@@ -2804,7 +2814,12 @@ fn assemble(assembly: Assembly) -> Parsed {
             .filter(|(impl_node, _, _)| {
                 impl_node.start_byte() <= start && start < impl_node.end_byte()
             })
-            .min_by_key(|(impl_node, _, _)| impl_node.end_byte() - impl_node.start_byte());
+            .min_by_key(|(impl_node, _, _)| impl_node.end_byte() - impl_node.start_byte())
+            // An item inside a method belongs to that method, not to the type.
+            .filter(|(impl_node, _, _)| {
+                !path.ends_with(".rs")
+                    || parent.is_none_or(|p| ranges[p].0 < impl_node.start_byte())
+            });
         let parent_is_type = parent.is_some_and(|p| symbols[p].kind().is_type());
         let parent_is_fn =
             parent.is_some_and(|p| matches!(symbols[p].kind(), SymKind::Fn | SymKind::Method));
@@ -4914,7 +4929,7 @@ pub fn impl_owner(text: &str) -> String {
 
 /// The impl type or trait around a Rust `type` item: such a type is reachable through its owner only.
 fn rust_associated_type_owner(node: Node, path: &str, source: &[u8]) -> Option<String> {
-    if !path.ends_with(".rs") || node.kind() != "type_item" {
+    if !path.ends_with(".rs") || !matches!(node.kind(), "type_item" | "associated_type") {
         return None;
     }
     let container = node.parent()?.parent()?;

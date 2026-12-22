@@ -1276,6 +1276,64 @@ impl<'a> Index<'a> {
         Some(traits.into())
     }
 
+    /// The `type Error` that `Self::Error`, `S::Error` or `<S as Sink>::Error` names in the trait
+    /// the path proves. Inside an `impl` it is an alias of the type written next to it.
+    pub(super) fn rust_associated(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        qualifier: &str,
+        name: &str,
+    ) -> Option<u32> {
+        let owners = if let Some(inner) = qualifier.strip_prefix('<') {
+            let inner = inner.strip_suffix('>')?;
+            let (_, path) = inner
+                .match_indices(" as ")
+                .map(|(at, separator)| (&inner[..at], &inner[at + separator.len()..]))
+                .find(|(value, _)| value.matches('<').count() == value.matches('>').count())?;
+            let path = path.split('<').next()?;
+            self.resolve_type(file, Some(imports), scope, path)
+                .filter(|(_, confidence)| *confidence == Confidence::Exact)?
+                .0
+        } else if qualifier == "Self" {
+            self.owner_type(file, scope)?
+        } else {
+            scope_chain(self.facts(file)?, scope).find_map(|local| {
+                self.rust_generic_bound_types(file, imports, Some(local), qualifier)
+            })?
+        };
+        let mut found: Ids = smallvec::SmallVec::new();
+        for owner in owners {
+            if self.symbols[owner as usize].kind != SymKind::Trait {
+                continue;
+            }
+            let inherited = self.supertypes.get(&owner).into_iter().flatten().copied();
+            for declaring in std::iter::once(owner).chain(inherited) {
+                let target = &self.symbols[declaring as usize];
+                let base = self.base[target.file as usize];
+                let symbols = &self.surface(target.file)?.symbols;
+                let named = &self.named[target.file as usize].symbols;
+                found.extend(
+                    named_indices(named, symbols, |item| &item.name, name)
+                        .filter(|&local| {
+                            let symbol = &symbols[local];
+                            symbol.name == name
+                                && symbol.kind() == SymKind::Alias
+                                && symbol.parent == Some(declaring - base)
+                        })
+                        .map(|local| base + local as u32),
+                );
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        match found.as_slice() {
+            &[only] => Some(only),
+            _ => None,
+        }
+    }
+
     /// Whether a qualified path leaves the root, respecting locally imported module aliases.
     pub(super) fn rust_external_path(&self, file: u32, imports: &Imports, path: &str) -> bool {
         if !path.contains("::") || path.starts_with("Self::") {

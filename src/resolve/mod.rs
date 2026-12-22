@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 211;
+pub const RESOLVE_VERSION: u32 = 212;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -554,6 +554,12 @@ impl<'a> Index<'a> {
                     let enclosing = &surface.symbols[index as usize];
                     path.push(enclosing.name.as_ref());
                     current = enclosing.parent;
+                    // A Rust method names its type through the `impl`, which is no symbol.
+                    let in_type = current
+                        .is_some_and(|parent| surface.symbols[parent as usize].kind().is_type());
+                    if !in_type && enclosing.kind() == SymKind::Method {
+                        path.extend(Some(enclosing.owner.as_ref()).filter(|o| !o.is_empty()));
+                    }
                 }
                 // The owner of an out-of-line member (`Type::name` inside a namespace) is its
                 // innermost qualifier; of a lexically nested item it is the outermost one.
@@ -565,7 +571,9 @@ impl<'a> Index<'a> {
                         )
                     });
                     if nested_in_fn {
-                        path.push(symbol.owner.as_ref());
+                        if path.last() != Some(&symbol.owner.as_ref()) {
+                            path.push(symbol.owner.as_ref());
+                        }
                     } else {
                         path.insert(0, symbol.owner.as_ref());
                     }
@@ -4766,8 +4774,7 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        if !wants_type
-            && !wants_macro
+        if !wants_macro
             && !imports.rust_variants.is_empty()
             && !imports.names.contains_key(name)
             && let Some(variant) = self.rust_glob_variant(file, imports, name, reference.line)
@@ -5035,6 +5042,16 @@ impl<'a> Index<'a> {
                 Some((types, confidence)) => pick_members(self, types, confidence, facts::NO_ARITY),
                 None => Outcome::Unresolved,
             };
+        }
+        if rust
+            && reference.kind == RefKind::Type
+            && let Some(found) =
+                self.rust_associated(file, imports, reference.scope, qualifier, name)
+        {
+            return Outcome::Targets(
+                smallvec::smallvec![(found, Confidence::Exact)],
+                Confidence::Exact,
+            );
         }
         if rust
             && qualifier == "(**self)"

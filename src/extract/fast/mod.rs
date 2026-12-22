@@ -2248,6 +2248,31 @@ mod tests_rust {
 ",
         ),
         (
+            "src/associated.rs",
+            "pub trait Sink {
+    type Error: std::fmt::Debug;
+    type View<'a>: Clone where Self: 'a;
+    fn end(&self) -> Result<(), Self::Error>;
+}
+extern \"C\" { type Opaque; fn close(handle: *mut Opaque); }
+impl Sink for Core {
+    type Error = u8;
+    fn end(&self) -> Result<(), Self::Error> {
+        enum Phase { Start, Stop(u8) }
+        struct Inner;
+        impl Inner { fn deep() { fn deeper() {} } }
+        fn helper() {}
+        const LIMIT: u8 = 1;
+        Ok(())
+    }
+}
+fn run<S: Sink>(sink: S) -> <S as Sink>::Error { todo!(sink, Phase) }
+macro_rules! assert_impl { ($ty:ident is $marker:ident) => { fn $ty() { need::<$ty, dyn $marker>(); } }; }
+assert_impl!(Delimiter is Send);
+fn list() { check!(vec![Any, Many], x as Kind, LIMIT, const FIRST: u8 = 1, a.Upper); }
+",
+        ),
+        (
             "x.rs",
             "macro_rules! getters {
     ($( $(#[$meta:meta])* $get:ident / $get_mut:ident : $variant:ident => ($ret:ty, $mut_ty:ty) = $text:literal, ($($pat:tt)*); )+) => {
