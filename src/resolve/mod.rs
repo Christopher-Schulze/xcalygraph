@@ -21,6 +21,7 @@ mod surface;
 mod typescript;
 #[cfg(feature = "lang-typescript")]
 mod typescript_groups;
+mod values;
 
 use crate::domain::name::Name;
 use std::borrow::Cow;
@@ -48,7 +49,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 224;
+pub const RESOLVE_VERSION: u32 = 225;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -5993,6 +5994,9 @@ impl<'a> Index<'a> {
                 let Some(&result) = self.returns.get(&callee) else {
                     return false;
                 };
+                if result.starts_with(facts::VALUE_PREFIX) {
+                    return false;
+                }
                 let callee_file = self.symbols[callee as usize].file;
                 let callee_scope = Some(callee - self.base[callee_file as usize]);
                 if self.file_type(callee_file) == Some(FileType::Python)
@@ -6141,6 +6145,14 @@ impl<'a> Index<'a> {
                 {
                     return Receiver::External;
                 }
+                None if binding.type_name == facts::HIDING_BINDING => None,
+                None if chain.len() > 1
+                    && let Some((callee, _)) = chains::call_binding(&binding.type_name)
+                    && let Some(Ok(types)) =
+                        self.called_member(file, imports, scope, binding, callee, &chain[1..]) =>
+                {
+                    return Receiver::Known(types, Confidence::Inferred);
+                }
                 None if chains::call_binding(&binding.type_name).is_some()
                     || binding.type_name.starts_with(facts::PATTERN_BINDING)
                     || !objc && binding.type_name.starts_with(facts::TYPEOF_PREFIX) =>
@@ -6183,7 +6195,20 @@ impl<'a> Index<'a> {
                 None => return Receiver::External,
             }
         } else {
-            self.resolve_type(file, Some(imports), scope, head)
+            let named = self.resolve_type(file, Some(imports), scope, head);
+            if named.is_none()
+                && self.is_ecmascript(file)
+                && let Some((types, confidence)) =
+                    self.constant_types(file, imports, head, &chain[1..])
+                // Code may add a member at run time: without one the value proves nothing.
+                && (reference.kind != RefKind::Call
+                    || types
+                        .iter()
+                        .any(|&owner| !self.members(owner, &reference.name).is_empty()))
+            {
+                return Receiver::Known(types, confidence);
+            }
+            named
         };
         let start = start.or_else(|| {
             if is_common_member(&reference.name) {

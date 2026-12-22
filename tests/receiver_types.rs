@@ -1081,6 +1081,140 @@ export function plain() { hone() }
     Ok(())
 }
 
+/// A function without a declared result and a constant of a module lead to what they hold, in
+/// JavaScript and in TypeScript; a value that something else may replace stays unknown.
+#[test]
+fn values_lead_on_from_results_and_constants() -> TestResult {
+    let lib = "export class Disk {
+  spin() { return this }
+  stop() {}
+}
+export class Bait {
+  spin() {}
+  stop() {}
+}
+export const main = new Disk()
+export const tools = { disk: new Disk(), bait: new Bait() }
+export function kit() { const disk = new Disk().spin(); return { disk, other: new Bait() } }
+export function plain() { const disk = new Disk().spin(); return disk }
+const hidden = new Disk()
+export default hidden
+";
+    let uses = "import single, { main, tools, kit, plain } from './lib'
+import * as lib from './lib'
+function local() { const disk = new lib.Disk(); disk.spin(); return { disk } }
+const arrow = () => ({ disk: new lib.Disk() })
+function byConstant() { main.stop() }
+function byDefault() { single.stop() }
+function byNamespace() { lib.main.stop() }
+function byObject() { tools.disk.stop() }
+function byPart() { const { disk } = local(); disk.stop() }
+function byResult() { const made = local(); made.disk.stop() }
+function byCall() { local().disk.stop() }
+function byOther() { const { disk } = kit(); disk.stop() }
+function byVariable() { plain().stop() }
+function byArrow() { const { disk } = arrow(); disk.stop() }
+function byAlias() { const disk = tools.disk; disk.stop() }
+function byChain() { new lib.Disk().spin().spin().stop() }
+function either(x) { return x ? new lib.Bait() : new lib.Disk() }
+function guard(x) { if (x instanceof lib.Disk) { return x } return new lib.Disk() }
+function guardAlone(x) { if (x instanceof lib.Disk) return x; return null }
+function otherGuard(x) { if (x instanceof lib.Bait) { return x } return new lib.Disk() }
+function noMember(x) { if (x instanceof lib.Disk) { return x.bait } return new lib.Disk() }
+function negated(x) { if (!(x instanceof lib.Disk)) { return x } return new lib.Disk() }
+function widened(x, y) { if (y || x instanceof lib.Disk) { return x } return new lib.Disk() }
+function byGuard() { guard(1).stop() }
+function byGuardAlone() { guardAlone(1).stop() }
+function noOtherGuard() { otherGuard(1).stop() }
+function noGuardMember() { noMember(1).stop() }
+function noNegated() { negated(1).stop() }
+function noWidened() { widened(1).stop() }
+function two(x) { if (x) return { disk: new lib.Bait() }; return { disk: new lib.Disk() } }
+function spread(rest) { return { disk: new lib.Disk(), ...rest } }
+function hides(tools) { return tools.disk }
+function inner() { const disk = new lib.Disk(); [1].map((disk) => { return disk }); return { disk } }
+function noShadowed() { inner().disk.stop() }
+function noEither() { either(1).stop() }
+function noTwo() { two(1).disk.stop() }
+function noSpread() { spread({}).disk.stop() }
+function noHidden() { hides({}).stop() }
+function noParameter(main) { main.stop() }
+function noInner(disk) { { const disk = lib.main } disk.stop() }
+";
+    let plain = "export function Reel() { return named(this) }
+function named(it) { return it }
+Reel.prototype.wind = function () {}
+export class Spool { wind() {} }
+";
+    let plain_uses = "import { Reel } from './lib'
+function byConstructor() { new Reel().wind() }
+";
+    let typed = "export const written: Disk = open()
+export function open(): any { return new Bait() }
+";
+    let typed_uses = "import { written } from './lib'
+function declared(): lib.Disk { return new lib.Bait() as any }
+function outer() { const f = (x: any): lib.Bait => { return new lib.Bait() }; return new lib.Disk() }
+function byAnnotation() { written.stop() }
+function byDeclared() { declared().stop() }
+function byOuter() { outer().stop() }
+";
+    for (ending, more, more_uses) in [("js", plain, plain_uses), ("ts", typed, typed_uses)] {
+        let root = support::exclusive_dir("receiver-values")?;
+        let (lib_name, use_name) = (format!("lib.{ending}"), format!("use.{ending}"));
+        let (lib, uses) = (format!("{lib}{more}"), format!("{uses}{more_uses}"));
+        write(&root, &[(&lib_name, &lib), (&use_name, &uses)])?;
+        let disk = format!("stop {lib_name}:3");
+        let bait = format!("stop {lib_name}:7");
+        let mut callers = vec![
+            "byConstant",
+            "byDefault",
+            "byNamespace",
+            "byObject",
+            "byPart",
+            "byResult",
+            "byCall",
+            "byOther",
+            "byVariable",
+            "byArrow",
+            "byAlias",
+            "byChain",
+            "byGuard",
+            "byGuardAlone",
+        ];
+        if ending == "ts" {
+            callers.extend(["byAnnotation", "byDeclared", "byOuter"]);
+        } else {
+            assert_members(
+                &root,
+                "byConstructor",
+                &["wind lib.js:17"],
+                &["wind lib.js:18"],
+            )?;
+        }
+        for caller in callers {
+            assert_members(&root, caller, &[&disk], &[&bait, "stop :7"])?;
+        }
+        for caller in [
+            "noEither",
+            "noTwo",
+            "noOtherGuard",
+            "noGuardMember",
+            "noNegated",
+            "noWidened",
+            "noSpread",
+            "noHidden",
+            "noShadowed",
+            "noParameter",
+            "noInner",
+        ] {
+            assert_members(&root, caller, &[], &[&disk, &bait, "stop :3", "stop :7"])?;
+        }
+        fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
 /// Svelte runes leave no reference; what is known about the references behind them stays theirs.
 #[test]
 fn runes_leave_the_references_behind_them_alone() -> TestResult {

@@ -286,6 +286,8 @@ pub const MACRO_BODY_ARGUMENTS: &str = "silphscope:macro-body-arguments:";
 
 /// Binding type of a name bound by a destructuring pattern: its value exists, its type is unknown.
 pub const PATTERN_BINDING: &str = "pattern:";
+/// Binding type of an untyped ECMAScript local that hides an import or outer variable.
+pub const HIDING_BINDING: &str = "hides:";
 /// Internal qualifier for lexical Lua uses. An empty payload shadows globals.
 /// `#index` names a symbol in this file, `@spec/member` names a required member.
 /// A qualified or plain identifier retains the lexical alias expression.
@@ -356,6 +358,10 @@ pub const JS_PART_IDENTITY: &str = "js:part";
 /// A binding takes the type of an expression (Objective-C `__typeof__`, Go field selection,
 /// name taken out of a JavaScript object).
 pub const TYPEOF_PREFIX: &str = "typeof:";
+/// Result of a function or value of a constant without a declared type, as an expression that
+/// names only what its module declares or imports. `new api.Store()`, `open().next` and
+/// `{store:new Store();next:open();}` keep no arguments and no member without a value.
+pub const VALUE_PREFIX: &str = "value:";
 /// A type named in a JSDoc comment, which needs no import to name a class of the project.
 pub const JSDOC_TYPE_PREFIX: &str = "jsdoc:";
 /// Chain steps that are no member access: an item of a loop, an indexed element, the value inside

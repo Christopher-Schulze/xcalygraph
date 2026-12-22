@@ -822,10 +822,12 @@ impl Index<'_> {
         };
         let symbol = &self.symbols[function as usize];
         // A function that returns another object constructs that one.
-        let own = self
-            .returns
-            .get(&function)
-            .is_none_or(|result| *result == symbol.name.as_str());
+        let own = self.returns.get(&function).is_none_or(|result| {
+            *result == symbol.name.as_str()
+                || result
+                    .strip_prefix(super::facts::VALUE_PREFIX)
+                    .is_some_and(|value| !value.starts_with('{') && !value.starts_with("new "))
+        });
         (symbol.kind == SymKind::Fn
             && own
             && self.file_type(symbol.file) == Some(FileType::JavaScript))

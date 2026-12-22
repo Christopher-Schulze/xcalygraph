@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,4 +66,19 @@ pub fn command(program: impl AsRef<OsStr>, fixture: &Path) -> Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("CARGO_TARGET_DIR", fixture.join("cargo-target"));
     command
+}
+
+/// Full-image comparisons include the macOS bulk walk's time-dependent
+/// fingerprint eligibility. Keep both captures in the recent-entry window
+/// even if a process stalls. The rule file participates in the listing but
+/// excludes only itself, leaving every source file and its timestamps intact.
+#[allow(dead_code)]
+pub fn pin_fingerprint_window(root: &Path) -> io::Result<()> {
+    if cfg!(target_os = "macos") {
+        let path = root.join(".silphscopeignore");
+        let mut rule = std::fs::File::create_new(path)?;
+        rule.write_all(b".silphscopeignore\n")?;
+        rule.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))?;
+    }
+    Ok(())
 }

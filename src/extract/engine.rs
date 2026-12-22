@@ -2665,42 +2665,83 @@ fn member_values(root: tree_sitter::Node, source: &[u8]) -> Option<SourceIdentit
     values.identity()
 }
 
-/// Keep only collisions with actual imports. An untyped local must still
-/// prevent a qualified call from using the outer module.
-pub(super) fn js_import_shadows<'a>(
+/// A local variable of unknown type still hides an import and an outer variable of its name:
+/// `function close(main) { main.stop() }` says nothing about an imported `main`.
+pub(super) fn js_hiding_locals<'a>(
     imports: &[Import],
     bindings: &mut Vec<Binding>,
     refs: &[Ref],
     locals: impl Iterator<Item = (&'a str, usize, u32, Option<(usize, usize, usize)>)>,
     scope_of: &dyn Fn(usize) -> Option<u32>,
 ) {
-    let aliases: HashSet<_> = imports
-        .iter()
-        .filter(|import| !import.reexport && !import.type_only && !import.names.is_empty())
-        .filter_map(|import| import.alias.as_deref())
-        .collect();
-    if aliases.is_empty() {
-        return;
-    }
-    for (name, byte, line, bounds) in locals {
-        if !aliases.contains(name) || !refs.iter().any(|r| r.qualifier.as_deref() == Some(name)) {
+    // Imports, and whether they have another name in their module.
+    let mut imported: FastMap<Name, bool> = FastMap::default();
+    for import in imports {
+        if import.reexport || import.type_only || import.names.is_empty() {
             continue;
         }
+        match import.alias {
+            Some(alias) => {
+                imported.insert(alias, true);
+            }
+            None => imported.extend(import.names.iter().map(|&name| (name, false))),
+        }
+    }
+    let mut outer: FastMap<Name, Vec<Option<std::ops::Range<u32>>>> = FastMap::default();
+    for binding in bindings.iter().filter(|binding| {
+        !binding.name.is_empty() && (binding.scope.is_none() || binding.visibility.is_some())
+    }) {
+        let visible = outer.entry(binding.name).or_default();
+        visible.push(binding.visibility.clone());
+    }
+    if imported.is_empty() && outer.is_empty() {
+        return;
+    }
+    let receivers: HashSet<&str> = refs
+        .iter()
+        .filter_map(|reference| {
+            reference
+                .qualifier
+                .as_deref()?
+                .split(['.', '?', '!'])
+                .next()
+        })
+        .collect();
+    let taken: HashSet<(Name, u32)> = bindings
+        .iter()
+        .map(|binding| (binding.name, binding.value_byte))
+        .collect();
+    for (name, byte, line, bounds) in locals {
+        if !receivers.contains(name) {
+            continue;
+        }
+        let local = Name::from(name);
         let scope = scope_of(byte);
         if scope.is_none() && bounds.is_none() {
             continue;
         }
         let value_byte = byte as u32;
-        if bindings
-            .iter()
-            .any(|b| b.name == name && b.value_byte == value_byte)
-        {
+        let renamed = imported.get(&local).copied();
+        let covers = |visible: &Option<std::ops::Range<u32>>| {
+            visible
+                .as_ref()
+                .is_none_or(|range| range.contains(&value_byte))
+        };
+        let hides = renamed.is_some()
+            || outer
+                .get(&local)
+                .is_some_and(|visible| visible.iter().any(covers));
+        if !hides || taken.contains(&(local, value_byte)) {
             continue;
         }
         bindings.push(Binding {
             scope,
-            name: name.into(),
-            type_name: Name::default(),
+            name: local,
+            type_name: if renamed == Some(true) {
+                Name::default()
+            } else {
+                facts::HIDING_BINDING.into()
+            },
             line,
             visibility: bounds.map(|(start, end, _)| start as u32..end as u32),
             value_byte,
@@ -3918,8 +3959,14 @@ fn assemble(assembly: Assembly) -> Parsed {
         let scope = scope_of(guard.position);
         guard.binding(source, scope)
     }));
-    if !locals.is_empty() && matches!(path.rsplit('.').next(), Some("js" | "jsx" | "mjs" | "cjs")) {
-        js_import_shadows(
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let stated = super::js_types::read(path, source, None, &symbols, &scope_of);
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    facts_bindings.extend(stated.bindings);
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    refs.extend(stated.inherits);
+    if !locals.is_empty() && super::bindings::javascript(path) {
+        js_hiding_locals(
             &facts_imports,
             &mut facts_bindings,
             &refs,
@@ -3934,12 +3981,6 @@ fn assemble(assembly: Assembly) -> Parsed {
             &scope_of,
         );
     }
-    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-    let stated = super::js_types::read(path, source, None, &symbols, &scope_of);
-    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-    facts_bindings.extend(stated.bindings);
-    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-    refs.extend(stated.inherits);
     for (position, type_name) in returns {
         if let Some(scope) = scope_of(position) {
             facts_bindings.push(Binding {

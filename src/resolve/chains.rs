@@ -249,7 +249,10 @@ impl Index<'_> {
         scope: Option<u32>,
         result: &str,
     ) -> Option<(Ids, Confidence)> {
-        if self.file_type(file) == Some(FileType::Rust) {
+        if let Some(value) = result.strip_prefix(facts::VALUE_PREFIX) {
+            self.value_types(file, scope, value)
+                .map(|types| (types, Confidence::Inferred))
+        } else if self.file_type(file) == Some(FileType::Rust) {
             let (result, _) = self.rust_result(file, scope, result);
             let result = crate::extract::engine::type_name(result);
             self.resolve_type(file, None, scope, &result)
@@ -308,6 +311,22 @@ impl Index<'_> {
                 .rust_chain(file, imports, reference, steps)
                 .map(ChainState::Rust);
         }
+        // `new api.Option().env()`: the namespace and its member name one callee.
+        if let [space, member, rest @ ..] = steps
+            && !space.call
+            && self.is_namespace(file, imports, reference, space.name)
+        {
+            let name = format!("{}.{}", space.name, member.name);
+            let mut joined: smallvec::SmallVec<[Step<'_>; 4]> = smallvec::smallvec![Step {
+                name: &name,
+                ..*member
+            }];
+            joined.extend_from_slice(rest);
+            return self.chain_state(file, imports, reference, &joined);
+        }
+        if let Some(found) = self.called_object(file, imports, reference, steps) {
+            return found.map(ChainState::Types);
+        }
         let (first, rest) = steps.split_first().ok_or(ChainFailure::Unknown)?;
         let types = if first.call {
             let binding = Binding {
@@ -335,7 +354,7 @@ impl Index<'_> {
                 None => return Err(ChainFailure::Unknown),
             }
         } else {
-            let chain = [first.name];
+            let chain: smallvec::SmallVec<[&str; 2]> = first.name.split('.').collect();
             match self.receiver_type(file, imports, reference, &chain) {
                 Receiver::Known(types, _) => types,
                 Receiver::External => return Err(ChainFailure::External),
@@ -347,7 +366,7 @@ impl Index<'_> {
             .map(ChainState::Types)
     }
 
-    fn advance_chain(&self, types: &Ids, step: Step<'_>) -> Result<Ids, ChainFailure> {
+    pub(super) fn advance_chain(&self, types: &Ids, step: Step<'_>) -> Result<Ids, ChainFailure> {
         (!step.call)
             .then(|| {
                 types.iter().find_map(|&part| {

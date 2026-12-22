@@ -7959,8 +7959,9 @@ impl<'a> Skim<'a> {
                 declared: raw.declared,
             });
         }
-        if !self.is_ts && !self.locals.is_empty() {
-            engine::js_import_shadows(
+        facts_bindings.extend(stated);
+        if !self.locals.is_empty() {
+            engine::js_hiding_locals(
                 imports,
                 &mut facts_bindings,
                 refs,
@@ -7985,7 +7986,6 @@ impl<'a> Skim<'a> {
             let scope = scope_of(guard.position);
             facts_bindings.extend(guard.binding(self.src.as_bytes(), scope));
         }
-        facts_bindings.extend(stated);
         for (position, type_name) in &self.returns {
             if let Some(scope) = scope_of(*position) {
                 facts_bindings.push(Binding {

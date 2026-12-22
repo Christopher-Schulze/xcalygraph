@@ -49,6 +49,7 @@ impl Fixture {
             root.join("lib.rs"),
             "pub fn recoverable_marker() -> usize { 42 }\n",
         )?;
+        support::pin_fingerprint_window(&root)?;
         Ok(Self {
             work,
             root,
