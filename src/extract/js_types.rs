@@ -1,6 +1,6 @@
-//! Types that a JavaScript file states without type syntax: JSDoc of parameters and results, and
-//! bodies that only return `this` or a new object. Read from the tokens, once for both
-//! extraction paths.
+//! Types that a JavaScript file states without type syntax: JSDoc of parameters, fields and
+//! results, and bodies that only return `this` or a new object or store one in a field. Read from
+//! the tokens, once for both extraction paths.
 
 use super::fast::lexer::{Lexer, Tok, Token};
 use crate::domain::facts::{self, Binding, Import, Symbol};
@@ -29,6 +29,8 @@ struct Function<'s> {
     parameters: std::ops::Range<usize>,
     doc: Option<&'s str>,
     returned: Returned<'s>,
+    /// `this.field = value` as token of the field, class or variable and whether it is a class.
+    fields: Vec<(usize, &'s str, bool)>,
     generator: bool,
     /// Byte behind the body.
     end: usize,
@@ -85,24 +87,39 @@ pub(super) fn add_imports(path: &str, source: &[u8], imports: &mut Vec<Import>) 
     }
 }
 
-/// Adds the bindings that `path` states in comments and bodies.
-pub(super) fn bind(
+/// What comments and bodies state.
+#[derive(Default)]
+pub(super) struct Stated {
+    pub bindings: Vec<Binding>,
+    /// Position, name and type of a field of the enclosing class.
+    pub fields: Vec<(usize, String, String)>,
+}
+
+/// Reads the types that `path` states in comments and bodies.
+pub(super) fn read(
     path: &str,
     source: &[u8],
     tokens: Option<&[Token]>,
     symbols: &[Symbol],
     scope_of: &dyn Fn(usize) -> Option<u32>,
-    bindings: &mut Vec<Binding>,
-) {
+) -> Stated {
+    let mut stated = Stated::default();
     if !applies(
         path,
         source,
-        &["return this", "return new ", "= new ", "@param", "@return"],
+        &[
+            "return this",
+            "return new ",
+            "= new ",
+            "@param",
+            "@return",
+            "@type",
+        ],
     ) {
-        return;
+        return stated;
     }
     let Ok(text) = std::str::from_utf8(source) else {
-        return;
+        return stated;
     };
     let lexed: Vec<Token>;
     let tokens = match tokens {
@@ -117,8 +134,10 @@ pub(super) fn bind(
         tokens,
     };
     for function in reader.functions() {
-        reader.bind(&function, symbols, scope_of, bindings);
+        reader.state(&function, symbols, scope_of, &mut stated);
     }
+    reader.documented_fields(&mut stated.fields);
+    stated
 }
 
 #[derive(Clone, Copy)]
@@ -168,10 +187,19 @@ impl<'s> Reader<'s, '_> {
             if self.tokens[at].bad {
                 return Vec::new();
             }
-            if self.is_comment(at) {
-                continue;
-            }
-            let text = self.text(at);
+            let text = match self.tokens[at].kind {
+                Tok::LineComment | Tok::BlockComment => continue,
+                Tok::Word
+                    if !matches!(
+                        self.source.as_bytes()[self.tokens[at].start as usize],
+                        b'r' | b'c' | b't'
+                    ) =>
+                {
+                    parameters = None;
+                    continue;
+                }
+                _ => self.text(at),
+            };
             let template = self.tokens[at].kind == Tok::RawStr && text.ends_with("${");
             match text {
                 _ if template => open.push((at, None)),
@@ -197,6 +225,14 @@ impl<'s> Reader<'s, '_> {
                                 .find(|object| object.0 == body && object.1 == name)
                                 .map_or(Returned::Unknown, |object| Returned::New(object.2));
                         }
+                        for (_, value, class) in &mut functions[body].fields {
+                            if let Some(object) = objects
+                                .iter()
+                                .find(|object| object.0 == body && object.1 == *value)
+                            {
+                                (*value, *class) = (object.2, true);
+                            }
+                        }
                         objects.retain(|object| object.0 != body);
                     }
                     let next = self.after(at);
@@ -219,6 +255,21 @@ impl<'s> Reader<'s, '_> {
                         } else if returned != Returned::Nothing && *known != returned {
                             *known = Returned::Unknown;
                         }
+                    }
+                }
+                "this" if self.text(at + 1) == "." && self.text(at + 3) == "=" => {
+                    let value = self.after(at + 3);
+                    let named = self
+                        .tokens
+                        .get(value)
+                        .is_some_and(|it| it.kind == Tok::Word);
+                    if let Some(&body) = bodies.last()
+                        && named
+                        && self.ends(self.after(value), value)
+                    {
+                        functions[body]
+                            .fields
+                            .push((at + 2, self.text(value), false));
                     }
                 }
                 "const" if let Some(&(_, Some(body))) = open.last() => {
@@ -279,6 +330,7 @@ impl<'s> Reader<'s, '_> {
             parameters,
             doc: names.iter().flatten().find_map(|&name| self.doc(name)),
             returned: Returned::Nothing,
+            fields: Vec::new(),
             generator,
             end: 0,
         }
@@ -384,12 +436,12 @@ impl<'s> Reader<'s, '_> {
         self.ends(at, last).then_some(class)
     }
 
-    fn bind(
+    fn state(
         &self,
         function: &Function<'s>,
         symbols: &[Symbol],
         scope_of: &dyn Fn(usize) -> Option<u32>,
-        bindings: &mut Vec<Binding>,
+        stated: &mut Stated,
     ) {
         let returned = match function.returned {
             Returned::This => Some("this".into()),
@@ -410,7 +462,7 @@ impl<'s> Reader<'s, '_> {
             && let Some((scope, symbol)) = declared
             && (result.as_str() != "this" || symbol.kind() == facts::SymKind::Method)
         {
-            bindings.push(Binding {
+            stated.bindings.push(Binding {
                 scope: Some(scope),
                 name: String::new().into(),
                 type_name: result,
@@ -420,30 +472,67 @@ impl<'s> Reader<'s, '_> {
                 declared: true,
             });
         }
+        for &(field, value, class) in &function.fields {
+            let written = if class {
+                Some(value.to_owned())
+            } else {
+                function
+                    .doc
+                    .filter(|_| self.parameter(function, value).is_some())
+                    .and_then(|doc| parameter_type(doc, value))
+                    .map(|name| name.to_string())
+            };
+            if let Some(type_name) = written {
+                let position = self.tokens[field].start as usize;
+                stated
+                    .fields
+                    .push((position, self.text(field).to_owned(), type_name));
+            }
+        }
         let Some(doc) = function.doc else {
             return;
         };
         for (_, written, rest) in tags(doc).filter(|tag| tag.0 == "param") {
-            let name = rest.trim_start().trim_start_matches('[');
-            let end = name
-                .find(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '_' | '$' | '.'))
-                .unwrap_or(name.len());
+            let name = parameter_name(rest);
             let Some(type_name) = single_type(written) else {
                 continue;
             };
-            let Some(at) = self.parameter(function, &name[..end]) else {
+            let Some(at) = self.parameter(function, name) else {
                 continue;
             };
             let token = self.tokens[at];
-            bindings.push(Binding {
+            stated.bindings.push(Binding {
                 scope: scope_of(token.start as usize),
-                name: name[..end].into(),
+                name: name.into(),
                 type_name,
                 line: token.line,
                 visibility: u32::try_from(function.end).ok().map(|end| token.start..end),
                 value_byte: token.start,
                 declared: false,
             });
+        }
+    }
+
+    /// `/** @type {Store} */ this.store = null` and the same in front of a class field.
+    fn documented_fields(&self, fields: &mut Vec<(usize, String, String)>) {
+        for (at, token) in self.tokens.iter().enumerate() {
+            if token.kind != Tok::BlockComment || !self.text(at).starts_with("/**") {
+                continue;
+            }
+            let name = match (self.text(at + 1), self.text(at + 2)) {
+                ("this", ".") => at + 3,
+                (_, "=" | ";") => at + 1,
+                _ => continue,
+            };
+            let written = tags(self.text(at)).find(|tag| tag.0 == "type");
+            if let Some(type_name) = written.and_then(|tag| single_type(tag.1))
+                && self.tokens[name].kind == Tok::Word
+                && matches!(self.text(name + 1), "=" | ";")
+                && self.text(name + 2) != "="
+            {
+                let position = self.tokens[name].start as usize;
+                fields.push((position, self.text(name).to_owned(), type_name.to_string()));
+            }
         }
     }
 
@@ -463,6 +552,21 @@ impl<'s> Reader<'s, '_> {
         }
         None
     }
+}
+
+/// `store` of `[store=null] - the store`.
+fn parameter_name(rest: &str) -> &str {
+    let name = rest.trim_start().trim_start_matches('[');
+    let end = name
+        .find(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '_' | '$' | '.'))
+        .unwrap_or(name.len());
+    &name[..end]
+}
+
+fn parameter_type(doc: &str, parameter: &str) -> Option<Name> {
+    tags(doc)
+        .find(|tag| tag.0 == "param" && parameter_name(tag.2) == parameter)
+        .and_then(|tag| single_type(tag.1))
 }
 
 /// The tags of a comment as name, text in braces and rest of the line.

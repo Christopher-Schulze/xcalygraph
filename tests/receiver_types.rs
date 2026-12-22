@@ -944,6 +944,63 @@ function container(d) { d.close() }
     Ok(())
 }
 
+/// A field has the class of the object, parameter or comment that fills it.
+#[test]
+fn stored_values_type_the_fields_of_javascript() -> TestResult {
+    let root = support::exclusive_dir("receiver-fields")?;
+    write(
+        &root,
+        &[
+            ("disk.js", "export class Disk { spin() {} }\n"),
+            (
+                "hold.js",
+                "import { Disk } from './disk.js'
+class Decoy { spin() {} }
+export class Hold {
+  /** @type {Disk} */
+  front = null
+  /** @param {Disk} given @param {string} text */
+  constructor(given, text, raw) {
+    this.given = given
+    this.text = text
+    this.raw = raw
+    this.late = null
+    /** @type {Disk} */
+    this.noted = null
+    this.both = new Disk()
+  }
+  init(other) {
+    const disk = new Disk()
+    this.late = disk
+    this.both = new Decoy()
+    this.part = disk.part
+  }
+  byLate() { this.late.spin() }
+  byGiven() { this.given.spin() }
+  byNoted() { this.noted.spin() }
+  byFront() { this.front.spin() }
+  byText() { this.text.spin() }
+  byRaw() { this.raw.spin() }
+  byBoth() { this.both.spin() }
+  byPart() { this.part.spin() }
+}
+",
+            ),
+        ],
+    )?;
+    let disk = &["spin disk.js:1"][..];
+    let decoy = &["spin hold.js:2", "spin :2"][..];
+    for caller in ["byLate", "byGiven", "byNoted", "byFront"] {
+        assert_members(&root, caller, disk, decoy)?;
+    }
+    for caller in ["byText", "byRaw", "byBoth", "byPart"] {
+        assert_members(&root, caller, &[], disk)?;
+        assert_members(&root, caller, &[], decoy)?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// `new T().m()` is as certain as `T t = new T(); t.m()`, and the argument count selects.
 #[test]
 fn a_constructed_receiver_names_its_type() -> TestResult {

@@ -359,6 +359,35 @@ fn a_required_module_leads_to_what_it_exports() -> TestResult {
         let found = reached(case, &[(BOX.0, &source), ("main.js", main)])?;
         assert_eq!(found, expected, "{case}");
     }
+    // `Crate.Lid = Lid` beside `module.exports = Crate`, where both come from other files.
+    let index = "const Crate = require('./box');\nconst Lid = require('./lid');\nCrate.Lid = Lid;\nCrate.Many = Lid;\nCrate.Many = Crate;\nmodule.exports = Crate;\n";
+    for (case, main, expected) in [
+        (
+            "cjs-assigned-class",
+            "function main() { const lid = new Crate.Lid(); lid.lift(); }\n",
+            "> Lid lid.js:1\n> Lid.lift :1\n> Box box.js:1 uses",
+        ),
+        (
+            "cjs-assigned-twice",
+            "function main() { new Crate.Many(); }\n",
+            "> Box box.js:1 uses",
+        ),
+        (
+            "cjs-never-assigned",
+            "function main() { new Crate.Other(); }\n",
+            "> Box box.js:1 uses",
+        ),
+    ] {
+        let source = format!("{}module.exports = Box;\n", BOX.1);
+        let main = format!("const Crate = require('./index');\n{main}");
+        let files = [
+            (BOX.0, source.as_str()),
+            ("lid.js", "class Lid { lift() {} }\nmodule.exports = Lid;\n"),
+            ("index.js", index),
+            ("main.js", &main),
+        ];
+        assert_eq!(reached(case, &files)?, expected, "{case}");
+    }
     for (case, index) in [
         ("cjs-forwarded", "module.exports = require('./box');\n"),
         ("cjs-spread", "module.exports = { ...require('./box') };\n"),

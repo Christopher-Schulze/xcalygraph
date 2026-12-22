@@ -3884,7 +3884,9 @@ fn assemble(assembly: Assembly) -> Parsed {
         );
     }
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-    super::js_types::bind(path, source, None, &symbols, &scope_of, &mut facts_bindings);
+    let stated = super::js_types::read(path, source, None, &symbols, &scope_of);
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    facts_bindings.extend(stated.bindings);
     for (position, type_name) in returns {
         if let Some(scope) = scope_of(position) {
             facts_bindings.push(Binding {
@@ -3921,6 +3923,18 @@ fn assemble(assembly: Assembly) -> Parsed {
     facts_bindings.dedup();
     let mut grouped: Vec<Fields> = Vec::new();
     let mut raw_fields: Vec<RawField> = fields.into_values().collect();
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    raw_fields.extend(
+        stated
+            .fields
+            .into_iter()
+            .map(|(position, name, type_name)| RawField {
+                name: Some(FieldName::Text(name)),
+                type_name,
+                position,
+                conditional_callee: None,
+            }),
+    );
     raw_fields.sort_by_key(|field| field.position);
     for field in raw_fields {
         let (Some(name), Some(mut owner)) = (field.name, scope_of(field.position)) else {

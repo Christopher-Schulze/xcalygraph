@@ -748,7 +748,36 @@ impl Index<'_> {
                     })
                 })
         });
+        if found.is_empty() {
+            found = self.commonjs_assigned(module, name, 0);
+        }
         found
+    }
+
+    /// `Socket.Server = SocketServer` next to `module.exports = Socket`.
+    fn commonjs_assigned(&self, module: u32, name: &str, depth: usize) -> Ids {
+        let export = self.modules.modules[module as usize]
+            .key
+            .strip_prefix("js:")
+            .and_then(|path| self.path_index.get(path))
+            .filter(|&&file| depth < 8 && self.commonjs_context(file))
+            .and_then(|&file| {
+                let surface = self.surface(file)?;
+                let export = surface.source_identity(SourceIdentityKind::CommonJsExport, 0)?;
+                Some((file, export))
+            });
+        let Some((file, export)) = export else {
+            return Ids::new();
+        };
+        if let Some(value) = export.strip_prefix("local:") {
+            return self.assigned_member(file, value, name);
+        }
+        export
+            .strip_prefix("module:")
+            .and_then(|spec| self.required_module(file, spec))
+            .map_or_else(Ids::new, |target| {
+                self.commonjs_assigned(target, name, depth + 1)
+            })
     }
 
     /// The declaration behind `module.exports = value`.
@@ -1287,19 +1316,26 @@ impl Index<'_> {
     /// `isCancel` of the value `axios` after `axios.isCancel = isCancel` in its file.
     pub(super) fn js_member_value(&self, owner: u32, name: &str) -> Ids {
         let owner = &self.symbols[owner as usize];
+        if owner.parent != u32::MAX {
+            return Ids::new();
+        }
+        self.assigned_member(owner.file, &owner.name, name)
+    }
+
+    /// The value of `owner.name = value` in the file.
+    fn assigned_member(&self, file: u32, owner: &str, name: &str) -> Ids {
         let Some(value) = self
             .js_tables
             .member_values
-            .get(&owner.file)
-            .filter(|_| owner.parent == u32::MAX)
-            .and_then(|values| values.get(&format!("{}.{name}", owner.name)))
+            .get(&file)
+            .and_then(|values| values.get(&format!("{owner}.{name}")))
             .filter(|value| !value.is_empty())
         else {
             return Ids::new();
         };
-        let own = self.module_symbol(self.module_of(owner.file), value, None);
+        let own = self.module_symbol(self.module_of(file), value, None);
         if own.is_empty() {
-            self.imported_as(owner.file, value, 0, false)
+            self.imported_as(file, value, 0, false)
         } else {
             own
         }

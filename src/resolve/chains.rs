@@ -249,9 +249,7 @@ impl Index<'_> {
         scope: Option<u32>,
         result: &str,
     ) -> Option<(Ids, Confidence)> {
-        if let Some(name) = result.strip_prefix(facts::JSDOC_TYPE_PREFIX) {
-            self.documented_type(file, self.file_imports.get(file as usize), scope, name)
-        } else if self.file_type(file) == Some(FileType::Rust) {
+        if self.file_type(file) == Some(FileType::Rust) {
             let (result, _) = self.rust_result(file, scope, result);
             let result = crate::extract::engine::type_name(result);
             self.resolve_type(file, None, scope, &result)

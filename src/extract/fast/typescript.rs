@@ -7297,8 +7297,27 @@ impl<'a> Skim<'a> {
                 }
             }
         }
-        let facts_bindings =
-            self.assemble_bindings(&symbols, &scope_of, &facts_imports, &final_refs);
+        let stated = super::super::js_types::read(
+            self.path,
+            self.src.as_bytes(),
+            Some(&self.tokens),
+            &symbols,
+            &scope_of,
+        );
+        let fields = stated.fields.into_iter();
+        self.fields
+            .extend(fields.map(|(position, name, type_name)| RawField {
+                name: Some(FieldName::Text(name)),
+                position,
+                type_name,
+            }));
+        let facts_bindings = self.assemble_bindings(
+            &symbols,
+            &scope_of,
+            &facts_imports,
+            &final_refs,
+            stated.bindings,
+        );
         if let Some((_, object)) = self.default_object.take()
             && let Some(identity) = object.identity()
         {
@@ -7645,6 +7664,7 @@ impl<'a> Skim<'a> {
         scope_of: &dyn Fn(usize) -> Option<u32>,
         imports: &[Import],
         refs: &[Ref],
+        stated: Vec<Binding>,
     ) -> Vec<Binding> {
         let mut bindings = self.bindings.clone();
         if bindings.iter().any(|raw| raw.reassignment) {
@@ -7778,14 +7798,7 @@ impl<'a> Skim<'a> {
             let scope = scope_of(guard.position);
             facts_bindings.extend(guard.binding(self.src.as_bytes(), scope));
         }
-        super::super::js_types::bind(
-            self.path,
-            self.src.as_bytes(),
-            Some(&self.tokens),
-            symbols,
-            scope_of,
-            &mut facts_bindings,
-        );
+        facts_bindings.extend(stated);
         for (position, type_name) in &self.returns {
             if let Some(scope) = scope_of(*position) {
                 facts_bindings.push(Binding {

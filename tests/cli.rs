@@ -5059,7 +5059,12 @@ try:
     os.write(master, b'y')
     see(b'Graph removed')
     os.write(master, b'\x03')
-    assert child.wait(5) == 0
+    # Restoring the terminal waits until the last screen is read.
+    end = time.monotonic() + 5
+    while child.poll() is None and time.monotonic() < end:
+        if select.select([master], [], [], 0.05)[0]:
+            os.read(master, 8192)
+    assert child.poll() == 0
     assert termios.tcgetattr(slave) == saved
 finally:
     if child.poll() is None:

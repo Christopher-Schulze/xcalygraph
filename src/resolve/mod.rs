@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 221;
+pub const RESOLVE_VERSION: u32 = 222;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -949,9 +949,23 @@ impl<'a> Index<'a> {
                 for name in fields.names.iter().filter_map(|name| name.text()) {
                     self.field_names.insert((owner, name));
                 }
+                // Two different values leave a field of JavaScript without a type.
+                let mut assigned: HashMap<&str, &str> = HashMap::default();
+                if record_type == Some(FileType::JavaScript) {
+                    for (name, kind) in fields.names.iter().zip(&fields.types) {
+                        let kind = kind.strip_prefix(facts::JSDOC_TYPE_PREFIX).unwrap_or(kind);
+                        if let Some(name) = name.text().filter(|_| !kind.is_empty()) {
+                            let known = assigned.entry(name).or_insert(kind);
+                            if *known != kind {
+                                *known = "";
+                            }
+                        }
+                    }
+                }
                 for (name, kind) in fields.names.iter().zip(&fields.types) {
                     if !kind.is_empty()
                         && let Some(name) = name.text()
+                        && assigned.get(name) != Some(&"")
                     {
                         self.field_types.insert((owner, name), kind.as_str());
                         if surface
@@ -1884,6 +1898,9 @@ impl<'a> Index<'a> {
         scope: Option<u32>,
         name: &str,
     ) -> Option<(Ids, Confidence)> {
+        if let Some(documented) = name.strip_prefix(facts::JSDOC_TYPE_PREFIX) {
+            return self.documented_type(file, imports, scope, documented);
+        }
         // A container kept with its arguments is found by its own name.
         let container = name
             .strip_prefix(facts::FULL_TYPE_PREFIX)
@@ -6360,9 +6377,6 @@ impl<'a> Index<'a> {
         } else {
             Confidence::Inferred
         };
-        if let Some(name) = binding.type_name.strip_prefix(facts::JSDOC_TYPE_PREFIX) {
-            return self.documented_type(file, Some(imports), scope, name);
-        }
         if let Some(expression) = binding.type_name.strip_prefix(facts::TYPEOF_PREFIX) {
             // Objective-C `__typeof__(self) weakSelf`: the binding takes the type of the
             // expression, resolved through the same receiver chain as a member access.
