@@ -2,7 +2,9 @@ sym 1-3 fn named it callback parent=- owner= priv flags=1 sig="function ()" doc=
 sym 4-6 fn named test callback parent=- owner= priv flags=1 sig="() =>" doc=""
 sym 7-9 fn named %s callback parent=- owner= priv flags=1 sig="function (mode)" doc=""
 sym 10-12 fn escaped callback parent=- owner= priv flags=1 sig="function ()" doc=""
+ref 5 Value NAMED_TEST_SETTING qualifier=process.env scope=named test callback
 ref 7 Call each qualifier=it scope=- args=1
+ref 14 Value NAMED_TEST_SETTING qualifier=process.env scope=-
 ref 16 Call before qualifier=- scope=- args=1
 ref 19 Call after qualifier=- scope=- args=1
 ref 22 Call handle qualifier=service scope=- args=2

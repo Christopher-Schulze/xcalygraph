@@ -20,12 +20,19 @@
 (function_signature name: (identifier) @name) @definition.function
 ((lexical_declaration (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function) @_top (#parent? @_top "program"))
 ((export_statement (lexical_declaration (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function)) @_top (#parent? @_top "program"))
+; The declared result of a function held by a constant or a class property.
+((lexical_declaration (variable_declarator value: [(arrow_function return_type: (type_annotation (_) @return.type)) (function_expression return_type: (type_annotation (_) @return.type))]) @return) @_top (#parent? @_top "program"))
+((export_statement (lexical_declaration (variable_declarator value: [(arrow_function return_type: (type_annotation (_) @return.type)) (function_expression return_type: (type_annotation (_) @return.type))]) @return)) @_top (#parent? @_top "program"))
+(public_field_definition name: [(property_identifier) (private_property_identifier)] value: [(arrow_function return_type: (type_annotation (_) @return.type)) (function_expression return_type: (type_annotation (_) @return.type))]) @return
+(function_signature return_type: (type_annotation (_) @return.type)) @return
+(method_signature name: (property_identifier) return_type: (type_annotation (_) @return.type)) @return
+(abstract_method_signature name: (property_identifier) return_type: (type_annotation (_) @return.type)) @return
 (class_declaration name: (type_identifier) @name) @definition.class
 (abstract_class_declaration name: (type_identifier) @name) @definition.class
 (method_definition name: (property_identifier) @name) @definition.method
 ; ECMAScript private methods `#clone()` and their calls `this.#clone()`.
 (method_definition name: (private_property_identifier) @name) @definition.method
-(method_definition return_type: (type_annotation (_) @return.type)) @return
+(method_definition name: [(property_identifier) (private_property_identifier)] return_type: (type_annotation (_) @return.type)) @return
 (method_signature name: (property_identifier) @name) @definition.method
 (abstract_method_signature name: (property_identifier) @name) @definition.method
 (interface_declaration name: (type_identifier) @name) @definition.interface
@@ -64,6 +71,8 @@
   value: (call_expression function: (identifier) @_require arguments: (arguments . (string) @import.path))
   (#eq? @_require "require")) @import
 
+; `await import("./page")` loads the module; the engine binds the names around it.
+(call_expression function: (import) arguments: (arguments . (string) @import.path)) @import
 (call_expression function: (identifier) @name) @reference.call
 (call_expression function: (member_expression object: (_) @qualifier property: (property_identifier) @name)) @reference.call
 (call_expression function: (member_expression object: (_) @qualifier property: (private_property_identifier) @name)) @reference.call
@@ -130,12 +139,20 @@
 (arguments (identifier) @name @reference.value)
 (arguments (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
 (pair value: (identifier) @name @reference.value)
+(pair value: (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
 (shorthand_property_identifier) @name @reference.value
 (return_statement (identifier) @name @reference.value)
+(return_statement (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
 (variable_declarator value: (identifier) @name @reference.value)
+(variable_declarator value: (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
 (assignment_expression right: (identifier) @name @reference.value)
+(assignment_expression right: (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
 (export_statement (export_clause (export_specifier name: (identifier) @name @reference.value)))
 (export_statement value: (identifier) @name @reference.value)
+(export_statement value: (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
+; Any other identifier of an expression counts when it names an import or a declaration of the
+; file (`names_value`, `module_values` in src/extract/lang/typescript.rs).
+(identifier) @name @reference.name
 ; A parenthesized expression statement only comes from Svelte markup (`onclick={save}`,
 ; `{$user.name}`, src/extract/sfc.rs): the identifier or member object is used as a value.
 (expression_statement (parenthesized_expression (identifier) @name @reference.value))

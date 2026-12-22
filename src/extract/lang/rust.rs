@@ -122,7 +122,10 @@ fn builtin(name: &str) -> bool {
 /// visible as the trait.
 fn exported(definition: &Definition) -> bool {
     // Enum variants carry no own visibility; they are as visible as their enum.
+    // The linker sees a function with a fixed symbol name whatever its visibility.
     definition.text.starts_with("pub ")
+        || definition.decorations.contains("no_mangle")
+        || definition.decorations.contains("export_name")
         || definition.text.starts_with("pub\n")
         || definition.in_trait_impl
         || matches!(
@@ -722,7 +725,11 @@ pub fn names_value(node: Node) -> bool {
         | "label"
         | "mut_pattern"
         | "ref_pattern" => false,
-        "call_expression" | "generic_function" => field("function") != Some(node.id()),
+        "call_expression" => field("function") != Some(node.id()),
+        "generic_function" => parent.parent().is_none_or(|call| {
+            call.kind() != "call_expression"
+                || call.child_by_field_name("function").map(|child| child.id()) != Some(parent.id())
+        }),
         "captured_pattern" => parent.named_child(0).map(|child| child.id()) != Some(node.id()),
         _ => field("name") != Some(node.id()),
     }

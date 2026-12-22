@@ -199,6 +199,7 @@
 (reference_expression value: (identifier) @name @reference.value)
 (tuple_expression (identifier) @name @reference.value)
 (array_expression (identifier) @name @reference.value)
+(generic_function function: (identifier) @name @reference.value)
 ; A constant, unit struct or variant counts wherever an expression or pattern names it
 ; (`names_value` in `src/extract/lang/rust.rs`).
 ((identifier) @name @reference.value (#match? @name "^[A-Z]"))

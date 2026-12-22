@@ -17,7 +17,7 @@
 #   and recall rows (recall-calls / recall-types / recall-variants: distinct source-file/target pairs the compiler
 #   references, and how many have an edge; edges are deduplicated per source symbol and target,
 #   so recall is measured per file and target rather than per line), and site rows (site-calls,
-#   site-types, Rust variant-types and import-*, member-*: each compiler reference on its own
+#   site-types, Rust variant-types, import-* (Rust, TypeScript, JavaScript), member-*: each compiler reference on its own
 #   line; columns total, found, missing, unknown, share found, repeats of a caller's kept value
 #   reference, share with repeats). *.missed-sites.tsv lists group, file, line, target, compiler
 #   symbol and count of every missing one except member rows.
@@ -264,6 +264,10 @@ owned_references = collections.defaultdict(set)
 unknown_ownership = collections.defaultdict(set)
 missing_scopes = set()
 reference_owners = collections.defaultdict(list)
+# Every definition one written name reaches: declaration merging (`interface X` in two files, a
+# value and a type of one name) gives one occurrence per declaration at the same position.
+merged_names = collections.defaultdict(set)
+reference_positions = collections.defaultdict(list)
 for document in index["documents"]:
     path = document["relative_path"]
     scopes = []
@@ -305,12 +309,14 @@ for document in index["documents"]:
             continue
         values = {symbol, owner(symbol)}
         location = (path, start_line(occurrence) + 1)
+        merged_names[(path, point)].add(symbol)
         if not active:
             if path in missing_scopes:
                 unknown_ownership[location].update(values)
             else:
                 owned_references[(*location, None)].update(values)
                 reference_owners[location].append((values, None))
+                reference_positions[location].append(point)
             continue
         start = max(scope[0] for scope in active)
         end = min(scope[1] for scope in active)
@@ -324,6 +330,7 @@ for document in index["documents"]:
             enclosing = None
         owned_references[(*location, enclosing)].update(values)
         reference_owners[location].append((values, enclosing))
+        reference_positions[location].append(point)
 
 def generated_owner(path, line, expected):
     owners = [owner for values, owner in reference_owners.get((path, line), ())
@@ -371,6 +378,19 @@ def rust_headers(path):
             headers[number] = subject
             subject = None if "{" in text else subject
     return imports, headers
+
+@functools.cache
+def script_imports(path):
+    # Lines of `import ... from "x"` and `export {...}` / `export * from "x"` lists.
+    imports, inside = set(), False
+    root = os.path.realpath(edges_path.replace(".edges.tsv", ""))
+    for number, text in enumerate(open(os.path.join(root, path), encoding="utf-8"), 1):
+        inside = inside or re.match(r"\s*(?:import\b(?!\s*[(.])|export\s+(?:type\s+)?[{*])", text) is not None
+        if inside:
+            imports.add(number)
+            closed = re.search(r"""["'][^"']*["']|;|=""", text) or "}" in text and "from" not in text
+            inside = not closed
+    return imports
 
 indexed = {document["relative_path"] for document in index["documents"]}
 stats = collections.Counter()
@@ -537,7 +557,7 @@ for group in ("recall-calls", "recall-types", "recall-variants"):
 # before one representative per caller and target is kept. A target referenced twice on a line needs
 # two resolved edges. Extraction keeps one value reference per caller and name; its repeats have
 # the caller's edge on another line and count in the `target` column. Rust enum variants and names
-# in `use` items form own rows; an import counts in the `target` column when its file reaches the
+# in `use` items or JavaScript import and export lists form own rows; an import counts in the `target` column when its file reaches the
 # name elsewhere. References of a type inside its own declaration or methods and recursive calls
 # say nothing about users of the target: silphscope leaves them out, so they form their own rows.
 resolved_path = edges_path.replace(".edges.tsv", ".resolved.tsv")
@@ -550,13 +570,23 @@ if os.path.exists(resolved_path):
             resolved_sites[(source, int(line), symbol)] += 1
             if caller[2:] == ["symbol"]:
                 resolved_callers.add((source, int(caller[0]), symbol))
+            elif caller[2:] == ["file"]:
+                resolved_callers.add((source, None, symbol))
     sites = collections.Counter()
     repeats = collections.Counter()
+    seen = set()
     for (path, line), owners in reference_owners.items():
-        for values, enclosing in owners:
+        for (values, enclosing), point in zip(owners, reference_positions[(path, line)]):
             for symbol in values:
                 if ACCESSOR.search(symbol) or owner(symbol) != symbol or not symbol.endswith((").", "#")):
                     continue
+                # One written name is one site; an edge to any of its merged declarations finds it.
+                merged = frozenset(merged_names[(path, point)])
+                if len(merged) > 1:
+                    if (path, point) in seen:
+                        continue
+                    seen.add((path, point))
+                    symbol = min(value for value in merged if value.endswith((").", "#")))
                 caller = enclosing[0] if enclosing else ""
                 member = caller == symbol or symbol.endswith("#") and (
                     caller.startswith(symbol) or f"impl#[{descriptor_name(symbol)}]" in caller
@@ -570,28 +600,37 @@ if os.path.exists(resolved_path):
                         population = "member"
                     elif symbol.count("#") >= 2 and symbol.endswith("#"):
                         population = "variant"
-                site = (population, path, line, symbol)
+                elif language in ("typescript", "javascript") and line in script_imports(path):
+                    population = "import"
+                site = (population, path, line, symbol, merged | {symbol})
                 sites[site] += 1
-                if population == "import" and symbol in edge_targets.get(path, ()):
+                if population == "import" and merged & edge_targets.get(path, set()):
                     repeats[site] += 1
-                elif enclosing and (path, enclosing[1][0] + 1, symbol) in resolved_callers:
+                elif any((path, enclosing[1][0] + 1 if enclosing else None, value) in resolved_callers
+                         for value in merged):
                     repeats[site] += 1
     totals = collections.Counter()
     with open(verdicts_path.replace(".verdicts.tsv", ".missed-sites.tsv"), "w") as missed:
-        for (population, path, line, symbol), count in sorted(sites.items()):
+        for site, count in sorted(sites.items(), key=lambda item: (item[0][:3], len(item[0][4]), item[0][3])):
+            population, path, line, symbol, merged = site
             group = f"{population}-{'calls' if symbol.endswith(').') else 'types'}"
-            locations = definitions[symbol]
             totals[(group, "total")] += count
-            if not all(targets_of(target, descriptor_name(symbol), number) == {symbol}
-                       for target, number in locations):
+            known = sorted(value for value in merged
+                           if all(targets_of(target, descriptor_name(value), number) == {value}
+                                  for target, number in definitions[value]))
+            if symbol not in known:
                 totals[(group, "unknown")] += count
                 continue
-            found = min(count, resolved_sites[(path, line, symbol)])
+            found = 0
+            for value in known:
+                credit = min(count - found, resolved_sites[(path, line, value)])
+                resolved_sites[(path, line, value)] -= credit
+                found += credit
             totals[(group, "found")] += found
-            repeated = min(count - found, repeats[(population, path, line, symbol)])
+            repeated = min(count - found, repeats[site])
             totals[(group, "repeated")] += repeated
             if found + repeated < count and population != "member":
-                [(target, number)] = locations
+                [(target, number)] = definitions[symbol]
                 missed.write(f"{group}\t{path}\t{line}\t{target}:{number}\t{symbol}\t{count - found - repeated}\n")
     for group in ("site-calls", "site-types", "variant-types", "import-calls", "import-types",
                   "member-calls", "member-types"):

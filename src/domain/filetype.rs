@@ -199,6 +199,18 @@ pub const ALL: [FileType; 75] = {
 };
 
 impl FileType {
+    /// Languages with common bindings share one representative.
+    pub const fn family(self) -> Self {
+        use FileType::*;
+        match self {
+            JavaScript | Vue | Svelte | Astro => TypeScript,
+            Cpp | ObjC => C,
+            Kotlin | Scala | Groovy => Java,
+            VbNet => CSharp,
+            other => other,
+        }
+    }
+
     pub const fn from_u8(value: u8) -> Option<Self> {
         if value == 0 || value as usize > ALL.len() {
             return None;

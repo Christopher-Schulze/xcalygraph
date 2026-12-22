@@ -1,3 +1,4 @@
 ref 4 Call each qualifier=it scope=- args=1
+ref 5 Value NAMED_TEST_SETTING qualifier=process.env scope=-
 env 2 NAMED_TEST_SETTING access=write scope=-
 env 5 NAMED_TEST_SETTING access=read scope=-

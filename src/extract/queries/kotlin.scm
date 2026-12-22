@@ -21,10 +21,20 @@
 
 (import) @import.tree @import
 
-(delegation_specifier (constructor_invocation (user_type . (identifier) @name))) @reference.inherit
-(delegation_specifier (user_type . (identifier) @name)) @reference.implement
+; `Holder.Base<T>` extends the nested type, not `Holder`.
+(delegation_specifier (constructor_invocation (user_type . (identifier) @name .))) @reference.inherit
+(delegation_specifier (constructor_invocation (user_type . (identifier) @name . (type_arguments) .))) @reference.inherit
+(delegation_specifier (constructor_invocation (user_type (identifier) @qualifier . (identifier) @name .))) @reference.inherit
+(delegation_specifier (constructor_invocation (user_type (identifier) @qualifier . (identifier) @name . (type_arguments) .))) @reference.inherit
+(delegation_specifier (user_type . (identifier) @name .)) @reference.implement
+(delegation_specifier (user_type . (identifier) @name . (type_arguments) .)) @reference.implement
+(delegation_specifier (user_type (identifier) @qualifier . (identifier) @name .)) @reference.implement
+(delegation_specifier (user_type (identifier) @qualifier . (identifier) @name . (type_arguments) .)) @reference.implement
 ; `Taggable by tagMap`: the class implements the interface through a delegate.
-(delegation_specifier (explicit_delegation (user_type . (identifier) @name))) @reference.implement
+(delegation_specifier (explicit_delegation (user_type . (identifier) @name .))) @reference.implement
+(delegation_specifier (explicit_delegation (user_type . (identifier) @name . (type_arguments) .))) @reference.implement
+(delegation_specifier (explicit_delegation (user_type (identifier) @qualifier . (identifier) @name .))) @reference.implement
+(delegation_specifier (explicit_delegation (user_type (identifier) @qualifier . (identifier) @name . (type_arguments) .))) @reference.implement
 
 (call_expression . (identifier) @name (value_arguments)) @reference.call
 (call_expression . (identifier) @name (annotated_lambda)) @reference.call

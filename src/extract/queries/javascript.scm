@@ -72,6 +72,8 @@
     property: (property_identifier) @import.name)
   (#eq? @_require "require")) @import
 
+; `await import("./page")` loads the module; the engine binds the names around it.
+(call_expression function: (import) arguments: (arguments . (string) @import.path)) @import
 (call_expression function: (identifier) @name) @reference.call
 (call_expression function: (member_expression object: (_) @qualifier property: (property_identifier) @name)) @reference.call
 (call_expression function: (member_expression object: (_) @qualifier property: (private_property_identifier) @name)) @reference.call
@@ -115,12 +117,20 @@
 (arguments (identifier) @name @reference.value)
 (arguments (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
 (pair value: (identifier) @name @reference.value)
+(pair value: (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
 (shorthand_property_identifier) @name @reference.value
 (return_statement (identifier) @name @reference.value)
+(return_statement (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
 (variable_declarator value: (identifier) @name @reference.value)
+(variable_declarator value: (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
 (assignment_expression right: (identifier) @name @reference.value)
+(assignment_expression right: (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
 (export_statement (export_clause (export_specifier name: (identifier) @name @reference.value)))
 (export_statement value: (identifier) @name @reference.value)
+(export_statement value: (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.value)
+; Any other identifier of an expression counts when it names an import or a declaration of the
+; file (`names_value`, `module_values` in src/extract/lang/typescript.rs).
+(identifier) @name @reference.name
 ; A parenthesized expression statement only comes from Svelte markup (`onclick={save}`,
 ; `{$user.name}`, src/extract/sfc.rs): the identifier or member object is used as a value.
 (expression_statement (parenthesized_expression (identifier) @name @reference.value))

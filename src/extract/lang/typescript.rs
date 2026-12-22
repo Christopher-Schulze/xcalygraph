@@ -4,8 +4,9 @@
 use super::Pack;
 #[cfg(feature = "lang-typescript")]
 use crate::domain::facts::FieldName;
-use crate::domain::facts::{FLAG_DECLARATION, Import, SymKind};
+use crate::domain::facts::{FLAG_DECLARATION, Import, SymKind, Symbol};
 use crate::domain::filetype::FileType;
+use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion, unquote};
 
@@ -61,6 +62,35 @@ pub(in crate::extract) fn is_typescript_path(path: &str) -> bool {
             .iter()
             .any(|candidate| extension.eq_ignore_ascii_case(candidate))
     })
+}
+
+/// Length of `typeof import("spec")` when `text` starts with it as the only type argument of a
+/// call: `load<typeof import("./page")>()`.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn module_type_argument(text: &[u8]) -> Option<usize> {
+    let rest = text.strip_prefix(b"typeof import(")?;
+    let quote = *rest.first().filter(|byte| matches!(byte, b'"' | b'\''))?;
+    let close = 1 + memchr::memchr3(quote, b'\n', b'\\', &rest[1..])?;
+    rest[close..]
+        .strip_prefix(&[quote, b')', b'>', b'('])
+        .is_some()
+        .then(|| text.len() - rest.len() + close + 2)
+}
+
+/// The grammar reads `load<typeof import("./page")>()` as comparisons and loses the declarations
+/// around it. `any` in its place parses alike; facts still read the original text.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn plain_module_arguments(source: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut plain = std::borrow::Cow::Borrowed(source);
+    for position in memchr::memmem::find_iter(source, b"<typeof import(") {
+        let start = position + 1;
+        if let Some(length) = module_type_argument(&source[start..]) {
+            let argument = &mut plain.to_mut()[start..start + length];
+            argument.fill(b' ');
+            argument[..3].copy_from_slice(b"any");
+        }
+    }
+    plain
 }
 
 /// The grammar refuses automatic semicolons before '<', even between generic
@@ -2023,6 +2053,209 @@ fn import_specifier<'a>(
             .map(unquote),
         type_only_import(node),
     ))
+}
+
+/// Whether the declared type of a variable holds after every assignment. `any` and unions say
+/// less than the value written last.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn fixes_type(type_name: &str) -> bool {
+    use crate::domain::facts;
+    !type_name.is_empty()
+        && !matches!(type_name, "any" | "unknown" | "object")
+        && !type_name.starts_with(facts::TYPESCRIPT_UNION_FIELD_TYPE_PREFIX)
+        && !type_name.starts_with(facts::PATTERN_BINDING)
+}
+
+/// A name bound by `const { name: alias } = await import("spec")` or `const all = await import()`.
+pub(in crate::extract) struct DynamicName {
+    pub spec: Name,
+    pub name: Name,
+    pub alias: Option<Name>,
+    /// Position of the bound identifier.
+    pub byte: usize,
+    pub line: u32,
+}
+
+impl DynamicName {
+    fn local(&self) -> &Name {
+        self.alias.as_ref().unwrap_or(&self.name)
+    }
+}
+
+/// Binds dynamically imported names like static imports, unless the file gives the name another
+/// meaning. Returns the positions of the bound identifiers, which are no locals of unknown value.
+pub(in crate::extract) fn bind_dynamic_names(
+    dynamic: &[DynamicName],
+    imports: &mut Vec<Import>,
+    symbols: &[Symbol],
+) -> Vec<usize> {
+    let mut meanings: FastMap<&str, Option<(Name, Name)>> = FastMap::default();
+    for symbol in symbols {
+        meanings.insert(symbol.name.as_str(), None);
+    }
+    let known: Vec<(Name, (Name, Name))> = imports
+        .iter()
+        .filter(|import| !import.reexport)
+        .flat_map(|import| {
+            import.names.iter().map(|name| {
+                (
+                    import.alias.unwrap_or(*name),
+                    (import.spec.as_str().into(), *name),
+                )
+            })
+        })
+        .collect();
+    let written = dynamic
+        .iter()
+        .map(|entry| (*entry.local(), (entry.spec, entry.name)));
+    let all: Vec<(Name, (Name, Name))> = known.iter().cloned().chain(written).collect();
+    for (local, meaning) in &all {
+        meanings
+            .entry(local.as_str())
+            .and_modify(|current| {
+                if current.as_ref() != Some(meaning) {
+                    *current = None;
+                }
+            })
+            .or_insert(Some(*meaning));
+    }
+    let mut bound = Vec::new();
+    for entry in dynamic {
+        let local = entry.local();
+        if meanings.get(local.as_str()).is_none_or(Option::is_none) {
+            continue;
+        }
+        bound.push(entry.byte);
+        if imports.iter().any(|import| {
+            !import.reexport
+                && import.names.contains(&entry.name)
+                && import.alias.as_ref().unwrap_or(&entry.name) == local
+        }) {
+            continue;
+        }
+        imports.push(Import {
+            spec: entry.spec.as_str().into(),
+            alias: entry.alias,
+            names: vec![entry.name],
+            line: entry.line,
+            reexport: false,
+            type_only: false,
+        });
+    }
+    bound.sort_unstable();
+    bound
+}
+
+/// Names bound by the declarator around an `import("spec")` call.
+pub(in crate::extract) fn dynamic_names(
+    call: tree_sitter::Node,
+    source: &[u8],
+    spec: &str,
+    line: u32,
+) -> Vec<DynamicName> {
+    let declarator = call
+        .parent()
+        .filter(|node| node.kind() == "await_expression")
+        .and_then(|node| node.parent())
+        .filter(|node| node.kind() == "variable_declarator");
+    let Some(pattern) = declarator.and_then(|node| node.child_by_field_name("name")) else {
+        return Vec::new();
+    };
+    let text = |node: tree_sitter::Node| node.utf8_text(source).unwrap_or_default();
+    let entry = |name: &str, alias: Option<&str>, byte: usize| DynamicName {
+        spec: spec.into(),
+        name: name.into(),
+        alias: alias.map(Name::from),
+        byte,
+        line,
+    };
+    if pattern.kind() == "identifier" {
+        return vec![entry("*", Some(text(pattern)), pattern.start_byte())];
+    }
+    if pattern.kind() != "object_pattern" {
+        return Vec::new();
+    }
+    let mut cursor = pattern.walk();
+    pattern
+        .named_children(&mut cursor)
+        .filter_map(|child| match child.kind() {
+            "shorthand_property_identifier_pattern" => {
+                Some(entry(text(child), None, child.start_byte()))
+            }
+            "pair_pattern" => {
+                let key = child.child_by_field_name("key")?;
+                let value = child.child_by_field_name("value")?;
+                (key.kind() == "property_identifier" && value.kind() == "identifier")
+                    .then(|| entry(text(key), Some(text(value)), value.start_byte()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Names that stand for an import or a declaration of the file in an expression.
+pub(in crate::extract) fn module_values<'a>(
+    imports: &'a [Import],
+    symbols: &'a [Symbol],
+) -> FastSet<&'a str> {
+    let imported =
+        imports
+            .iter()
+            .filter(|import| !import.reexport)
+            .flat_map(|import| match &import.alias {
+                Some(alias) => std::slice::from_ref(alias),
+                None => import.names.as_slice(),
+            });
+    let declared = symbols.iter().filter(|symbol| {
+        !matches!(
+            symbol.kind,
+            None | Some(SymKind::Method | SymKind::Iface | SymKind::Alias)
+        )
+    });
+    imported
+        .map(Name::as_str)
+        .chain(declared.map(|symbol| symbol.name.as_str()))
+        .collect()
+}
+
+/// Whether an identifier of the syntax tree is read in an expression or a type query: no declared
+/// or bound name, no part of an import, export list, namespace path or JSX tag.
+pub(in crate::extract) fn names_value(node: tree_sitter::Node) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let field = |name: &str| parent.child_by_field_name(name).map(|child| child.id());
+    match parent.kind() {
+        "import_specifier"
+        | "import_clause"
+        | "namespace_import"
+        | "import_require_clause"
+        | "import_alias"
+        | "export_specifier"
+        | "namespace_export"
+        | "nested_identifier"
+        | "nested_type_identifier"
+        | "formal_parameters"
+        | "rest_pattern"
+        | "array_pattern"
+        | "object_pattern"
+        | "pair_pattern"
+        | "catch_clause"
+        | "type_predicate"
+        | "asserts"
+        | "index_signature"
+        | "jsx_opening_element"
+        | "jsx_closing_element"
+        | "jsx_self_closing_element"
+        | "jsx_attribute"
+        | "jsx_namespace_name" => false,
+        "assignment_pattern" | "object_assignment_pattern" | "for_in_statement" => {
+            field("left") != Some(node.id())
+        }
+        "required_parameter" | "optional_parameter" => field("pattern") != Some(node.id()),
+        "arrow_function" => field("parameter") != Some(node.id()),
+        _ => field("name") != Some(node.id()),
+    }
 }
 
 fn builtin(name: &str) -> bool {

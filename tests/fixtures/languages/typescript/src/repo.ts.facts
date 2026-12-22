@@ -12,6 +12,7 @@ ref 12 Type Row qualifier=- scope=get
 ref 13 Call get qualifier=this.rows scope=get args=1
 ref 17 Type Repo qualifier=- scope=openRepo
 ref 18 Call MemoryRepo qualifier=- scope=openRepo args=0
+bind 3 "": Row declared scope=get
 bind 3 "id": string declared scope=get
 bind 12 "": Row declared scope=get
 bind 12 "id": string declared scope=get

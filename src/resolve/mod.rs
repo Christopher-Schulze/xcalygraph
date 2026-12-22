@@ -48,7 +48,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 212;
+pub const RESOLVE_VERSION: u32 = 215;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -813,6 +813,20 @@ impl<'a> Index<'a> {
             })
             .collect();
         index
+    }
+
+    /// An interface or type alias next to a value of the same name (`const Api = ...; type Api`)
+    /// is never what an expression names.
+    fn retain_values(&self, js_like: bool, wants_type: bool, candidates: &mut Ids) {
+        let is_value = |symbol: u32| {
+            !matches!(
+                self.symbols[symbol as usize].kind,
+                SymKind::Iface | SymKind::Alias
+            )
+        };
+        if js_like && !wants_type && candidates.iter().any(|&symbol| is_value(symbol)) {
+            candidates.retain(|symbol| is_value(*symbol));
+        }
     }
 
     #[cfg(feature = "lang-typescript")]
@@ -1621,20 +1635,96 @@ impl<'a> Index<'a> {
                         .cloned()
                         .unwrap_or_default()
                 };
-                for supertype in supertypes {
-                    if supertype != type_symbol {
-                        let inherited = self.members_direct(supertype, name);
-                        found.extend(inherited);
+                // The nearest level that declares the member wins.
+                let mut visited: Ids = smallvec::smallvec![type_symbol];
+                let mut level = supertypes;
+                while found.is_empty() && !level.is_empty() {
+                    let mut next = Ids::new();
+                    for supertype in level {
+                        if visited.contains(&supertype) {
+                            continue;
+                        }
+                        visited.push(supertype);
+                        found.extend(self.members_direct(supertype, name));
+                        next.extend(
+                            self.supertypes
+                                .get(&supertype)
+                                .into_iter()
+                                .flatten()
+                                .copied(),
+                        );
                     }
+                    level = next;
                 }
                 if found.is_empty() {
-                    found = self.rust_alias_members(type_symbol, name);
+                    found = self.alias_members(type_symbol, name);
                 }
             }
         }
         found.sort_unstable();
         found.dedup();
         found
+    }
+
+    /// Members reached through `type Range = Match;` or `type Client = Base & Extra`.
+    fn alias_members(&self, symbol: u32, name: &str) -> Ids {
+        self.alias_targets(symbol)
+            .into_iter()
+            .flat_map(|target| self.members(target, name))
+            .collect()
+    }
+
+    /// Named types a Rust or TypeScript alias stands for.
+    fn alias_targets(&self, symbol: u32) -> Ids {
+        let record = &self.symbols[symbol as usize];
+        if record.kind != SymKind::Alias {
+            return Ids::new();
+        }
+        let typescript = match self.file_type(record.file) {
+            Some(FileType::Rust) => false,
+            Some(FileType::TypeScript) => true,
+            _ => return Ids::new(),
+        };
+        let Some(_guard) = DepthGuard::enter() else {
+            return Ids::new();
+        };
+        let targets: smallvec::SmallVec<[String; 2]> = if typescript {
+            crate::domain::typescript_text::alias_targets(&record.signature)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        } else {
+            let Some((_, aliased)) = record.signature.split_once('=') else {
+                return Ids::new();
+            };
+            smallvec::smallvec![crate::extract::engine::type_name(
+                aliased.trim().trim_end_matches(';')
+            )]
+        };
+        let scope = typescript.then(|| symbol - self.base[record.file as usize]);
+        targets
+            .iter()
+            .filter_map(|target| self.resolve_type(record.file, None, scope, target))
+            .flat_map(|(types, _)| types)
+            .filter(|&target| target != symbol)
+            .collect()
+    }
+
+    /// The type, what it is an alias of, and its supertypes, nearest first.
+    fn declaring_types(&self, type_symbol: u32) -> Ids {
+        let mut types: Ids = smallvec::smallvec![type_symbol];
+        let mut cursor = 0;
+        while cursor < types.len() {
+            let current = types[cursor];
+            let parents = self.supertypes.get(&current).into_iter().flatten().copied();
+            for parent in self.alias_targets(current).into_iter().chain(parents) {
+                if !types.contains(&parent) {
+                    types.push(parent);
+                }
+            }
+            cursor += 1;
+        }
+        types
     }
 
     /// The locally verified interface group may have a transitive, multi-base hierarchy.
@@ -3940,11 +4030,10 @@ impl<'a> Index<'a> {
                 && self
                     .file_type(source - symbols)
                     .is_some_and(crate::extract::lang::records_local_bindings);
+            // `it("...", () => { create<State>() })`: callbacks of a file own no symbol, so the
+            // file stands for them.
             let local_type = reference_kind == RefKind::Type
-                && target < symbols
-                && self
-                    .source_identity_of_symbol(target)
-                    .is_some_and(|identity| identity.starts_with("ts-local:"));
+                && self.file_type(source - symbols) == Some(FileType::TypeScript);
             // `impl Render for str {}`: no symbol of the root stands for the implementing type.
             let foreign_impl = reference_kind == RefKind::Implement
                 && self.file_type(source - symbols) == Some(FileType::Rust);
@@ -4709,6 +4798,12 @@ impl<'a> Index<'a> {
             }
             found.sort_unstable();
             found.dedup();
+            if js_like && !wants_type && found.len() > 1 {
+                let mut values: Ids = found.iter().map(|&(_, id)| id).collect();
+                self.retain_values(js_like, wants_type, &mut values);
+                found.retain(|(_, id)| values.contains(id));
+                best = found.last().copied();
+            }
             let mut count = found.len();
             // Forward declarations and prototypes announce a definition of the same file.
             let declared = |id: u32| self.symbols[id as usize].flags & FLAG_DECLARATION != 0;
@@ -4785,7 +4880,8 @@ impl<'a> Index<'a> {
         if let Some(target) = imports.names.get(name) {
             return match target {
                 Target::Symbols(symbols) => {
-                    let wanted: Ids = symbols.iter().copied().filter(|&s| kind_ok(s)).collect();
+                    let mut wanted: Ids = symbols.iter().copied().filter(|&s| kind_ok(s)).collect();
+                    self.retain_values(js_like, wants_type, &mut wanted);
                     if self.overload_set(&wanted) {
                         pick_members(self, wanted, Confidence::Exact, reference.arity)
                     } else {
@@ -4908,12 +5004,11 @@ impl<'a> Index<'a> {
         } else {
             Reach::Root
         };
-        let caller_is_test = self.caller_is_test(file, reference.scope);
         // Structural templates and markup call methods of their code-behind (XAML handlers).
         let structural = self.file_type(file).is_some_and(|file_type| {
             file_type.class() == crate::domain::filetype::Class::Structural
         });
-        self.unique_fallback(imports, name, reach, caller_is_test, |s| {
+        self.unique_fallback(imports, name, reach, file, reference.scope, |s| {
             kind_ok(s) && (structural || self.symbols[s as usize].kind != SymKind::Method)
         })
     }
@@ -5011,6 +5106,17 @@ impl<'a> Index<'a> {
         match outcome {
             Outcome::Targets(targets, Confidence::Exact) => {
                 Outcome::Targets(targets, Confidence::Exact)
+            }
+            // `serve({ fetch: app.fetch })` with an inferred receiver names one member.
+            Outcome::Targets(targets, confidence)
+                if targets.len() == 1
+                    && reference.qualifier.is_some()
+                    && matches!(
+                        self.file_type(file),
+                        Some(FileType::JavaScript | FileType::TypeScript)
+                    ) =>
+            {
+                Outcome::Targets(targets, confidence)
             }
             _ => Outcome::Unresolved,
         }
@@ -5577,8 +5683,7 @@ impl<'a> Index<'a> {
         } else {
             Reach::Root
         };
-        let caller_is_test = self.caller_is_test(file, reference.scope);
-        self.unique_fallback(imports, name, reach, caller_is_test, |s| {
+        self.unique_fallback(imports, name, reach, file, reference.scope, |s| {
             self.symbols[s as usize].kind == SymKind::Method
         })
     }
@@ -5736,6 +5841,21 @@ impl<'a> Index<'a> {
                 return Receiver::External;
             }
             Some((self.objc_class_parts(&supers), Confidence::Exact))
+        } else if self
+            .file_type(file)
+            .is_some_and(|language| names_superclass(language, head))
+        {
+            let Some(types) = self.owner_type(file, scope) else {
+                return Receiver::Unknown;
+            };
+            let supers: Ids = types
+                .iter()
+                .flat_map(|owner| self.supertypes.get(owner).into_iter().flatten().copied())
+                .collect();
+            if supers.is_empty() {
+                return Receiver::External;
+            }
+            Some((supers, Confidence::Exact))
         } else if let Some(binding) =
             self.binding(file, scope, head, reference.line, reference.byte)
         {
@@ -5827,8 +5947,10 @@ impl<'a> Index<'a> {
                 self.objc_class_parts(&types)
             } else if types.len() == 1 && self.interface_canonical.contains_key(&types[0]) {
                 self.interface_ancestors(types[0])
-            } else {
+            } else if self.field_types.contains_key(&(types[0], *field)) {
                 Ids::from_slice(&types[..1])
+            } else {
+                self.declaring_types(types[0])
             };
             let Some((type_symbol, field_type)) = parts.iter().find_map(|&part| {
                 self.field_types
@@ -6260,6 +6382,19 @@ impl<'a> Index<'a> {
                     return Some((types, Confidence::Inferred));
                 }
             }
+            // `mount(): this` returns the receiver, whichever type declares it.
+            if result == "this"
+                && self.file_type(callee_file) == Some(FileType::TypeScript)
+                && let Some(steps) = reference
+                    .qualifier
+                    .as_deref()
+                    .and_then(chains::receiver_steps)
+            {
+                return self
+                    .chain_type(file, imports, &reference, &steps)
+                    .ok()
+                    .map(|types| (types, Confidence::Inferred));
+            }
             let callee_scope = Some(callee - self.base[callee_file as usize]);
             let (types, _) = self.resolve_result_type(callee_file, callee_scope, result)?;
             return Some((types, Confidence::Inferred));
@@ -6449,9 +6584,30 @@ impl<'a> Index<'a> {
         imports: &Imports,
         name: &str,
         reach: Reach,
-        caller_is_test: bool,
+        file: u32,
+        scope: Option<u32>,
         accept: impl Fn(u32) -> bool,
     ) -> Outcome {
+        let caller_is_test = self.caller_is_test(file, scope);
+        // A name alone never crosses into another language; markup calls its code-behind and
+        // a page's inline scripts are JavaScript.
+        let family = self
+            .file_type(file)
+            .filter(|file_type| file_type.class() != crate::domain::filetype::Class::Structural)
+            .map(FileType::family);
+        let speaks = |symbol: u32| {
+            let target = self
+                .file_type(self.symbols[symbol as usize].file)
+                .map(FileType::family);
+            family.is_none()
+                || family == target
+                || matches!(
+                    (family, target),
+                    (Some(FileType::Swift), Some(FileType::C))
+                        | (Some(FileType::C), Some(FileType::Swift))
+                        | (Some(FileType::Html), Some(FileType::TypeScript))
+                )
+        };
         // Test symbols are targets only for test code; definitions nested in a function are
         // invisible outside it.
         let candidates: Ids = self
@@ -6460,7 +6616,7 @@ impl<'a> Index<'a> {
             .into_iter()
             .flatten()
             .copied()
-            .filter(|&s| accept(s))
+            .filter(|&s| speaks(s) && accept(s))
             .filter(|&s| caller_is_test || !self.is_test(s))
             .filter(|&s| {
                 let parent = self.symbols[s as usize].parent;
@@ -6566,9 +6722,10 @@ impl<'a> Index<'a> {
                 if self.file_type(file) == Some(FileType::Rust) && reference.scope.is_some() {
                     continue;
                 }
-                // `class C implements I` names the implementing type by scope; Rust
-                // `impl I for T` by qualifier.
-                let Some(qualifier) = &reference.qualifier else {
+                // `class C implements Outer.I` names the implementing type by scope; Rust
+                // `impl I for T` has no scope and names it by qualifier.
+                let target = reference.qualifier.as_ref();
+                let Some(qualifier) = target.filter(|_| reference.scope.is_none()) else {
                     if let Some(scope) = reference.scope
                         && let Outcome::Targets(targets, confidence) =
                             self.resolve_supertype(file, &imports[file as usize], reference)
@@ -8023,6 +8180,19 @@ fn static_modifier(signature: &str, name: &str) -> bool {
         search = end;
     }
     false
+}
+
+/// Whether `word` in front of a member selects the superclass of the enclosing class.
+fn names_superclass(language: FileType, word: &str) -> bool {
+    use FileType::*;
+    match language {
+        JavaScript | TypeScript | Vue | Svelte | Astro | Java | Kotlin | Scala | Groovy | Swift
+        | Dart => word == "super",
+        CSharp => word == "base",
+        VbNet => word.eq_ignore_ascii_case("MyBase"),
+        Php => word == "parent",
+        _ => false,
+    }
 }
 
 fn is_common_member(name: &str) -> bool {

@@ -739,30 +739,6 @@ impl<'a> Index<'a> {
         self.rust_path_within(file, depth, segments)
     }
 
-    /// Members reached through `type Range = Match;`.
-    pub(super) fn rust_alias_members(&self, symbol: u32, name: &str) -> Ids {
-        let record = &self.symbols[symbol as usize];
-        if record.kind != SymKind::Alias || self.file_type(record.file) != Some(FileType::Rust) {
-            return Ids::new();
-        }
-        let Some(_guard) = DepthGuard::enter() else {
-            return Ids::new();
-        };
-        let Some((_, aliased)) = record.signature.split_once('=') else {
-            return Ids::new();
-        };
-        let aliased = crate::extract::engine::type_name(aliased.trim().trim_end_matches(';'));
-        self.resolve_type(record.file, None, None, &aliased)
-            .map(|(types, _)| {
-                types
-                    .into_iter()
-                    .filter(|&target| target != symbol)
-                    .flat_map(|target| self.members(target, name))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     /// A sibling of an explicit suite can also be a target in its own right.
     /// Keep only unambiguous declarations and never route conflicts to the library.
     pub(super) fn rust_suite_roots(&self) -> HashMap<u32, Option<u32>> {

@@ -1539,22 +1539,26 @@ impl<'a> Skim<'a> {
             {
                 self.pos += 2;
             }
+            // `Holder.Base<T>` extends the nested type, not `Holder`.
+            let base = self.pos - 1;
+            let qualifier = (base > first)
+                .then(|| self.text[self.byte_of(first)..self.end_of(base - 2)].to_owned());
             let mut args = 0;
             if self.punct_is(self.pos, b'<') {
                 args = self.parse_type_args()?;
             }
             if self.punct_is(self.pos, b'(') {
                 let arity = u8::try_from(args).unwrap_or(NO_ARITY - 1);
-                self.emit_ref(RefKind::Inherit, first, None, arity);
+                self.emit_ref(RefKind::Inherit, base, qualifier, arity);
                 self.pos = self.scan_paren_args(self.pos)?;
             } else if self.word_is(self.pos, "by") {
                 self.pos += 1;
                 self.scan_expr(ScanCtx::DelegateBy)?;
                 let arity = u8::try_from(args).unwrap_or(NO_ARITY - 1);
-                self.emit_ref(RefKind::Implement, first, None, arity);
+                self.emit_ref(RefKind::Implement, base, qualifier, arity);
             } else {
                 let arity = u8::try_from(args).unwrap_or(NO_ARITY - 1);
-                self.emit_ref(RefKind::Implement, first, None, arity);
+                self.emit_ref(RefKind::Implement, base, qualifier, arity);
             }
             if self.punct_is(self.pos, b',') {
                 self.pos += 1;
@@ -4003,6 +4007,10 @@ mod differential_oracle {
     }
 
     const MATCH_FIXTURES: &[(&str, &str)] = &[
+        (
+            "a.kt",
+            "class A : Holder.Base<Int>(1), k.q.Far(), Near.Face<A>, Plain, Own<A>(), Wide.Face<A> by b\n",
+        ),
         (
             "x.kt",
             "package com.example.app\n\nimport com.example.lib.Thing\nimport com.example.lib.*\n\nclass Greeter(val name: String, var count: Int = 0) : Base(name) {\n    fun greet(times: Int): String = \"hi\"\n    val label: String\n        get() = name\n}\n",

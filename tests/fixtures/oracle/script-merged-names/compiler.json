@@ -1,0 +1,297 @@
+{
+  "provenance": {
+    "generator": "scip-typescript 0.6.2",
+    "source_sha256": {
+      "package.json": "f15f7b3c0731b2b9d1abcd36d9700ae33f8ef17bdf15bec20ea48038857f1e20",
+      "tsconfig.json": "69ad109fd1ad52a392bd6a94a30a550324fe3be02cfb36b90371c4943edaa256",
+      "definitions.ts": "79ef51881cbcbc76bfca613be78f225814aef25ad439c9e2041375da6c6de5ef",
+      "index.ts": "19982b9a6d684fa503b8dec9c3111cc221c237dfc5b36ba92c18f55bff081ce2"
+    }
+  },
+  "documents": [
+    {
+      "language": "TypeScript",
+      "relative_path": "definitions.ts",
+      "occurrences": [
+        {
+          "range": [
+            0,
+            0,
+            0
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            0,
+            0,
+            5,
+            0
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            0,
+            6,
+            12
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Hidden#",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            0,
+            0,
+            2,
+            1
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            1,
+            2,
+            5
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Hidden#run().",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            1,
+            2,
+            16
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            3,
+            13,
+            18
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Store.",
+          "symbol_roles": 1,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            3,
+            21,
+            27
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Hidden#",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            4,
+            12,
+            17
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Store#",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            4,
+            0,
+            27
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            4,
+            20,
+            26
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Hidden#",
+          "TypedEnclosingRange": null
+        }
+      ],
+      "symbols": [
+        {
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/",
+          "documentation": [
+            "```ts\nmodule \"definitions.ts\"\n```"
+          ],
+          "kind": 16
+        },
+        {
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Hidden#",
+          "documentation": [
+            "```ts\nclass Hidden\n```"
+          ],
+          "kind": 7
+        },
+        {
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Hidden#run().",
+          "documentation": [
+            "```ts\n(method) run(): void\n```"
+          ],
+          "kind": 26
+        },
+        {
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Store.",
+          "documentation": [
+            "```ts\ntype Store\n```"
+          ],
+          "kind": 8
+        },
+        {
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Store#",
+          "documentation": [
+            "```ts\ntype Store\n```"
+          ],
+          "kind": 55
+        }
+      ]
+    },
+    {
+      "language": "TypeScript",
+      "relative_path": "index.ts",
+      "occurrences": [
+        {
+          "range": [
+            0,
+            0,
+            0
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `index.ts`/",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            0,
+            0,
+            6,
+            0
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            0,
+            9,
+            14
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Store.",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            0,
+            9,
+            14
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Store#",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            0,
+            22,
+            37
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            2,
+            16,
+            22
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `index.ts`/caller().",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            2,
+            0,
+            5,
+            1
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            3,
+            8,
+            13
+          ],
+          "TypedRange": null,
+          "symbol": "local 2",
+          "symbol_roles": 1,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            3,
+            20,
+            25
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Store.",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            3,
+            20,
+            25
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Store#",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            4,
+            2,
+            7
+          ],
+          "TypedRange": null,
+          "symbol": "local 2",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            4,
+            8,
+            11
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `definitions.ts`/Hidden#run().",
+          "TypedEnclosingRange": null
+        }
+      ],
+      "symbols": [
+        {
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `index.ts`/",
+          "documentation": [
+            "```ts\nmodule \"index.ts\"\n```"
+          ],
+          "kind": 16
+        },
+        {
+          "symbol": "scip-typescript npm oracle-script-merged-names 0.0.0 `index.ts`/caller().",
+          "documentation": [
+            "```ts\nfunction caller(): void\n```"
+          ],
+          "kind": 17
+        },
+        {
+          "symbol": "local 2",
+          "documentation": [
+            "```ts\nvar first: Hidden\n```"
+          ],
+          "kind": 8
+        }
+      ]
+    }
+  ]
+}

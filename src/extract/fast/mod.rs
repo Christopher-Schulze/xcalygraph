@@ -887,12 +887,28 @@ mod tests {
             "x.js",
             "module.\nexports.fetch = function fetch() {};\nmodule /* c */.exports.b = () => 1;\nA.\nprototype.c = function () {};\n",
         ),
+        (
+            "x.ts",
+            "mock(\"a\", async (load) => {\n  const all = await load<typeof import(\"./a\")>();\n  return all;\n});\nf<typeof import('x')>(y);\nconst app = new App();\napp.run();\n",
+        ),
+        (
+            "x.ts",
+            "export async function load() {\n  const { run, stop: halt, ...rest } = await import(\"./a\");\n  const all = await import('./b');\n  let run2 = await import(name);\n  run(); halt(); all.go(); rest.x();\n  return import(\"./c\");\n}\n",
+        ),
+        (
+            "x.ts",
+            "const make = ({ a }: { a?: number } = {}): Pool => pool;\nexport const held = function (): Pool { return pool; };\nabstract class A { hold = (): Pool => pool; abstract cut(): Pool; \"odd\"(): Pool { return pool; } }\ninterface I { chain(): this; \"x\"(): Pool }\ndeclare function far(): Pool;\nfunction outer() { const inner = (): Pool => pool; return inner; }\n",
+        ),
+        (
+            "x.ts",
+            "let router: Router<string>;\nrouter = make();\nrouter.add(1);\nlet some: A | B;\nsome = make();\nsome.go();\nlet any: any;\nany = new C();\nany.go();\n",
+        ),
     ];
 
     /// Text the grammar reads differently from the language; the skim leaves it to the engine.
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_GRAMMAR_QUIRKS: &[(&str, &str)] = &[
-        ("x.ts", "f<typeof import(\"x\")>(y);\n"),
+        ("x.ts", "f<typeof import(\"x\"), A>(y);\n"),
         ("x.ts", "let e: import(\"m\").Foo[] = [];\n"),
         ("x.ts", "interface Box<in out T> { x: T }\n"),
         ("x.ts", "const q = sql.raw<Row>`select`;\n"),
@@ -2244,7 +2260,13 @@ mod tests_rust {
     let f = Options { ..make(Default::default()) };
     let g = Outer { inner: Inner { ..Default::default() }, ..Default::default() };
     let h = ::config::Options { ..Default::default() };
+    let i = Holder { decode: Some(inner::<D>), other: other::<D> };
+    let j = outer::<D>;
+    let k = outer::<D>()?.next::<D>(Wrap::<u8>, make::<D>);
+    run(m::deep::<D>, (each::<D>, 1), &whole::<D>);
 }
+#[unsafe(no_mangle)]
+extern \"C\" fn exported_symbol() {}
 ",
         ),
         (

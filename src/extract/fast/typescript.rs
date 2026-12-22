@@ -17,6 +17,7 @@ use crate::domain::facts::{
 };
 use crate::domain::name::Name;
 use crate::extract::engine::{self, Hooks, Parsed};
+use crate::extract::lang::typescript::{self, DynamicName};
 use std::collections::{HashMap, HashSet};
 
 use super::lexer::{Lexer, Tok, Token};
@@ -109,6 +110,8 @@ pub fn extract(
         loop_depth: 0,
         defs: Vec::new(),
         refs: Vec::new(),
+        names: Vec::new(),
+        dynamic_names: Vec::new(),
         bindings: Vec::new(),
         arrow_params: Vec::new(),
         last_assertion: None,
@@ -480,6 +483,8 @@ struct PatternOut {
     name: Option<Token>,
     /// Shorthand elements without default of the outermost object pattern.
     shorthands: Vec<Token>,
+    /// Elements `key` and `key: name` without default of the outermost object pattern.
+    members: Vec<(Token, Option<Token>)>,
 }
 
 #[derive(Clone)]
@@ -590,6 +595,9 @@ struct Skim<'a> {
     loop_depth: usize,
     defs: Vec<RawDef>,
     refs: Vec<RawRef>,
+    /// Every identifier read as an expression: start, end and scope frame. The ones that name an
+    /// import or a declaration of the file become value references.
+    names: Vec<(u32, u32, u32)>,
     bindings: Vec<RawBind>,
     /// Direct parameters of each parsed arrow or function expression (finish_call rewrites
     /// the simple untyped ones through the callback rule).
@@ -602,6 +610,7 @@ struct Skim<'a> {
     callback_candidates: Vec<RawBind>,
     fields: Vec<RawField>,
     imports: Vec<Import>,
+    dynamic_names: Vec<DynamicName>,
     envs: Vec<RawEnv>,
     locals: Vec<Local>,
     literal_impls: Vec<LiteralImpl>,
@@ -972,9 +981,11 @@ struct Snapshot {
     last_end_line: u32,
     defs: usize,
     refs: usize,
+    names: usize,
     bindings: usize,
     fields: usize,
     imports: usize,
+    dynamic_names: usize,
     envs: usize,
     locals: usize,
     literal_impls: usize,
@@ -1021,6 +1032,7 @@ struct ArrowParams {
     start: usize,
     complex: bool,
     slots: Vec<(usize, bool)>,
+    return_type: Option<(usize, usize)>,
 }
 
 struct ParamInfo {
@@ -1308,9 +1320,15 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
+    fn record_name(&mut self, name: &Token) {
+        let frame = u32::try_from(self.current_frame()).unwrap_or(0);
+        self.names.push((name.start, name.end, frame));
+    }
+
+    /// Value reference of a stored, returned or passed identifier or member (`{ fetch: app.fetch }`).
     fn emit_value(&mut self, shape: &Shape) -> SkimResult<()> {
-        if let Shape::Ident { start, name, .. } = shape {
-            self.emit_ref(RefKind::Value, name, None, *start, NO_ARITY)?;
+        if !matches!(shape, Shape::Member { name, .. } if name.starts_with('#')) {
+            self.emit_named(RefKind::Value, shape, NO_ARITY)?;
         }
         Ok(())
     }
@@ -1993,6 +2011,7 @@ impl<'a> Skim<'a> {
                             object_ident: Some((byte, name)),
                             ..
                         } => self.emit_ref(RefKind::Value, name, None, *byte, NO_ARITY)?,
+                        Shape::Member { .. } => {}
                         inner => self.emit_value(inner)?,
                     }
                 }
@@ -2326,6 +2345,7 @@ impl<'a> Skim<'a> {
             }],
             name: Some(name),
             shorthands: Vec::new(),
+            members: Vec::new(),
         })
     }
 
@@ -2372,7 +2392,15 @@ impl<'a> Skim<'a> {
                     return Err(());
                 }
                 self.next_code()?;
+                let value = *self.peek_code().ok_or(())?;
                 self.parse_pattern_element(&mut pattern.idents, depth, assign, false)?;
+                if depth == 0
+                    && key.kind == Tok::Word
+                    && value.kind == Tok::Word
+                    && self.last_end == value.end as usize
+                {
+                    pattern.members.push((key, Some(value)));
+                }
             } else {
                 let name = self.next_name()?;
                 pattern.idents.push(PatIdent {
@@ -2384,6 +2412,7 @@ impl<'a> Skim<'a> {
                     self.bracketed(Self::parse_assignment_expr)?;
                 } else if depth == 0 {
                     pattern.shorthands.push(name);
+                    pattern.members.push((name, None));
                 }
             }
             if !self.eat_punct(b',') && !self.at_punct(b'}') {
@@ -2604,6 +2633,7 @@ impl<'a> Skim<'a> {
                 }
             }
         }
+        self.record_dynamic_names(pattern, value.as_ref())?;
         let Some(name) = pattern.name else {
             return Ok(());
         };
@@ -2695,6 +2725,7 @@ impl<'a> Skim<'a> {
             });
         }
         if scope.top && (!scope.var || !self.is_ts && function) {
+            self.record_value_return(start, value.as_ref());
             let def = RawDef {
                 export_wrapper: !self.wrappers.is_empty(),
                 ..self.raw_def(
@@ -2723,6 +2754,50 @@ impl<'a> Skim<'a> {
                 });
             }
         }
+        Ok(())
+    }
+
+    fn record_dynamic_names(
+        &mut self,
+        pattern: &PatternOut,
+        value: Option<&Shape>,
+    ) -> SkimResult<()> {
+        let Some(Shape::Await(inner)) = value else {
+            return Ok(());
+        };
+        let Shape::Call {
+            func_start,
+            func_end,
+            string_arg: Some(spec),
+            ..
+        } = &**inner
+        else {
+            return Ok(());
+        };
+        if self.slice(*func_start, *func_end) != "import" {
+            return Ok(());
+        }
+        let spec: Name = self.unquoted(spec)?.into();
+        let line = self.line_at(*func_start);
+        let namespace = pattern
+            .name
+            .iter()
+            .map(|name| (Name::from("*"), Some(*name), name.start));
+        let members = pattern
+            .members
+            .iter()
+            .map(|(key, alias)| (self.text(key).into(), *alias, alias.unwrap_or(*key).start));
+        let entries: Vec<DynamicName> = namespace
+            .chain(members)
+            .map(|(name, alias, byte)| DynamicName {
+                spec,
+                name,
+                alias: alias.map(|alias| self.text(&alias).into()),
+                byte: byte as usize,
+                line,
+            })
+            .collect();
+        self.dynamic_names.extend(entries);
         Ok(())
     }
 
@@ -2785,6 +2860,11 @@ impl<'a> Skim<'a> {
         self.expect_punct(b'(')?;
         let params = self.parse_params()?;
         self.expect_punct(b')')?;
+        let return_type = if self.eat_punct(b':') {
+            self.parse_return_type()?
+        } else {
+            None
+        };
         if !declaration {
             let complex = params.iter().any(|param| param.complex);
             let slots = params
@@ -2795,13 +2875,9 @@ impl<'a> Skim<'a> {
                 start,
                 complex,
                 slots,
+                return_type,
             });
         }
-        let return_type = if self.eat_punct(b':') {
-            self.parse_return_type()?
-        } else {
-            None
-        };
         let body_start = self
             .at_punct(b'{')
             .then(|| self.peek_code().map(|token| token.start as usize))
@@ -2827,7 +2903,7 @@ impl<'a> Skim<'a> {
         self.pop_frame(end);
         self.pop_owner();
         if declaration && let Some(name) = name {
-            if body_start.is_some() && !generator {
+            if !generator {
                 self.record_return(start, return_type);
             }
             let def = RawDef {
@@ -2855,6 +2931,22 @@ impl<'a> Skim<'a> {
             let result = engine::result_type(self.path, self.slice(from, to));
             self.returns.push((start, result));
         }
+    }
+
+    /// The declared result of a function held by the declaration at `position`.
+    fn record_value_return(&mut self, position: usize, value: Option<&Shape>) {
+        let Some((start, _, _, _)) = value.and_then(callback) else {
+            return;
+        };
+        // An outer function follows its nested ones closely: stop before its own start.
+        let return_type = self
+            .arrow_params
+            .iter()
+            .rev()
+            .take_while(|function| function.start >= start)
+            .find(|function| function.start == start)
+            .and_then(|function| function.return_type);
+        self.record_return(position, return_type);
     }
 
     /// Formal parameters between `(` and `)`. Records locals and typed
@@ -2971,9 +3063,11 @@ impl<'a> Skim<'a> {
             last_end_line: self.last_end_line,
             defs: self.defs.len(),
             refs: self.refs.len(),
+            names: self.names.len(),
             bindings: self.bindings.len(),
             fields: self.fields.len(),
             imports: self.imports.len(),
+            dynamic_names: self.dynamic_names.len(),
             envs: self.envs.len(),
             locals: self.locals.len(),
             literal_impls: self.literal_impls.len(),
@@ -3010,12 +3104,14 @@ impl<'a> Skim<'a> {
         self.last_end_line = snap.last_end_line;
         self.defs.truncate(snap.defs);
         self.refs.truncate(snap.refs);
+        self.names.truncate(snap.names);
         self.bindings.truncate(snap.bindings);
         self.arrow_params.truncate(snap.arrow_params);
         self.callback_candidates.truncate(snap.callback_candidates);
         self.last_assertion = snap.last_assertion;
         self.fields.truncate(snap.fields);
         self.imports.truncate(snap.imports);
+        self.dynamic_names.truncate(snap.dynamic_names);
         self.envs.truncate(snap.envs);
         self.locals.truncate(snap.locals);
         self.literal_impls.truncate(snap.literal_impls);
@@ -3368,6 +3464,9 @@ impl<'a> Skim<'a> {
             || self.text(&head) != "this" && is_reserved_word(self.text(&head))
         {
             return Err(());
+        }
+        if self.text(&head) != "this" {
+            self.record_name(&head);
         }
         loop {
             if self.op_at(b"?.") {
@@ -4190,6 +4289,7 @@ impl<'a> Skim<'a> {
                 start,
                 complex: false,
                 slots: vec![(byte, true)],
+                return_type: None,
             });
         } else {
             if self.at_punct(b'<') {
@@ -4198,8 +4298,12 @@ impl<'a> Skim<'a> {
             self.expect_punct(b'(')?;
             let params = self.parse_params()?;
             self.expect_punct(b')')?;
-            if self.eat_punct(b':')
-                && let Some((from, to)) = self.parse_return_type()?
+            let return_type = if self.eat_punct(b':') {
+                self.parse_return_type()?
+            } else {
+                None
+            };
+            if let Some((from, to)) = return_type
                 && self
                     .token_at(from)
                     .is_some_and(|token| token.kind == Tok::Word && token.end as usize == to)
@@ -4215,6 +4319,7 @@ impl<'a> Skim<'a> {
                 start,
                 complex,
                 slots,
+                return_type,
             });
         }
         if !self.eat_arrow_op() {
@@ -4513,13 +4618,17 @@ impl<'a> Skim<'a> {
                 let snap = self.snapshot();
                 let arguments = self.peek_code().ok_or(())?.start as usize;
                 let parsed = self.parse_type_arguments().is_ok();
-                // No tagged template takes type arguments, and the grammar reads
-                // `f<typeof import("x")>(y)` as comparisons.
+                // No tagged template takes type arguments; the grammar reads `import(...)`
+                // among several of them as comparisons.
                 if parsed
                     && (self
                         .peek_code()
                         .is_some_and(|next| next.kind == Tok::RawStr)
-                        || self.slice(arguments, self.last_end).contains("import"))
+                        || self.slice(arguments, self.last_end).contains("import")
+                            && typescript::module_type_argument(
+                                &self.src.as_bytes()[arguments + 1..],
+                            )
+                            .is_none())
                 {
                     return Err(());
                 }
@@ -4858,9 +4967,7 @@ impl<'a> Skim<'a> {
 
     fn emit_arg_value_refs(&mut self, arguments: &[ArgInfo]) -> SkimResult<()> {
         for argument in arguments {
-            if !matches!(&argument.shape, Shape::Member { name, .. } if name.starts_with('#')) {
-                self.emit_named(RefKind::Value, &argument.shape, NO_ARITY)?;
-            }
+            self.emit_value(&argument.shape)?;
         }
         Ok(())
     }
@@ -5082,11 +5189,23 @@ impl<'a> Skim<'a> {
                     if self.at_punct(b'(') {
                         let arguments = self.parse_call_args()?;
                         self.emit_arg_value_refs(&arguments)?;
+                        let string_arg = arguments.first().and_then(|argument| argument.string);
+                        if let Some(spec) = &string_arg {
+                            let spec = self.unquoted(spec)?;
+                            self.imports.push(Import {
+                                spec: spec.into(),
+                                alias: None,
+                                names: Vec::new(),
+                                line: self.line_at(start),
+                                reexport: false,
+                                type_only: false,
+                            });
+                        }
                         return Ok(Shape::Call {
                             end: self.last_end,
                             func_start: start,
                             func_end: keyword_end,
-                            string_arg: None,
+                            string_arg,
                             argc: u8::try_from(arguments.len()).unwrap_or(254),
                             each_of_it: false,
                         });
@@ -5118,6 +5237,7 @@ impl<'a> Skim<'a> {
                         self.next_name()?
                     };
                     self.cjs_leaf(name.start as usize);
+                    self.record_name(&name);
                     Ok(Shape::Ident {
                         start,
                         name: self.text(&name).to_owned(),
@@ -5549,10 +5669,8 @@ impl<'a> Skim<'a> {
                 None if is_abstract => "abstract_method_signature",
                 None => "method_signature",
             };
-            if tail.body_start.is_some() {
-                self.record_return(start, tail.return_type);
-            }
             if let Some(name) = name.filter(|_| tail.body_start.is_some() || !private) {
+                self.record_return(start, tail.return_type);
                 let def = RawDef {
                     body_start: tail.body_start,
                     ..self.raw_def(
@@ -5615,6 +5733,7 @@ impl<'a> Skim<'a> {
                 });
             }
             if callable_value {
+                self.record_value_return(start, value.as_ref());
                 let node_kind = if self.is_ts {
                     "public_field_definition"
                 } else {
@@ -5792,6 +5911,7 @@ impl<'a> Skim<'a> {
                 return Err(());
             }
             if let Some(word) = &word {
+                self.record_return(start, tail.return_type);
                 let def = self.raw_def(
                     SymKind::Method,
                     word,
@@ -7117,6 +7237,13 @@ impl<'a> Skim<'a> {
                 candidate = parents[candidate]? as usize;
             }
         };
+        let bound =
+            typescript::bind_dynamic_names(&self.dynamic_names, &mut self.imports, &symbols);
+        if !bound.is_empty() {
+            let free = |position: usize| bound.binary_search(&position).is_err();
+            self.locals.retain(|local| free(local.byte));
+            self.bindings.retain(|raw| free(raw.position));
+        }
         // References: priority merge per name node, builtins, locals.
         let refs = self.assemble_refs(&defs, &symbols, &scope_of, hooks);
         // Literal implementations become ImplementLiteral references.
@@ -7559,6 +7686,26 @@ impl<'a> Skim<'a> {
                 }
             }
         }
+        let module_values = typescript::module_values(&self.imports, symbols);
+        for &(start, end, frame) in &self.names {
+            let name = self.slice(start as usize, end as usize);
+            if module_values.contains(name)
+                && let std::collections::hash_map::Entry::Vacant(entry) =
+                    merged.entry(start as usize)
+            {
+                order.push(start as usize);
+                entry.insert(RawRef {
+                    kind: RefKind::Value,
+                    name: name.to_owned(),
+                    qualifier: None,
+                    byte: start as usize,
+                    line: self.line_at(start as usize),
+                    arity: NO_ARITY,
+                    frame: frame as usize,
+                    identity: None,
+                });
+            }
+        }
         let def_name_bytes: HashSet<usize> = defs.iter().map(|def| def.name_byte).collect();
         let local_functions: HashSet<String> = symbols
             .iter()
@@ -7741,6 +7888,18 @@ impl<'a> Skim<'a> {
                 !raw.reassignment
                     || declared_locals.contains(&(scope_of(raw.position), raw.name.clone()))
             });
+            if self.is_ts {
+                let fixed: HashSet<(Option<u32>, String)> = bindings
+                    .iter()
+                    .filter(|raw| !raw.reassignment && !raw.call)
+                    .filter(|raw| raw.type_name.as_deref().is_some_and(typescript::fixes_type))
+                    .map(|raw| (scope_of(raw.position), raw.name.clone()))
+                    .collect();
+                bindings.retain(|raw| {
+                    !raw.reassignment
+                        || !fixed.contains(&(scope_of(raw.position), raw.name.clone()))
+                });
+            }
         }
         let typed: HashSet<(Option<u32>, &str)> = bindings
             .iter()

@@ -36,9 +36,9 @@
 (invocation_expression function: (identifier) @name) @reference.call
 (invocation_expression function: (generic_name (identifier) @name)) @reference.call
 (invocation_expression
-  function: (member_access_expression expression: (_) @qualifier name: (identifier) @name)) @reference.call
+  function: (member_access_expression expression: [(_) "this" "base"] @qualifier name: (identifier) @name)) @reference.call
 (invocation_expression
-  function: (member_access_expression expression: (_) @qualifier name: (generic_name (identifier) @name))) @reference.call
+  function: (member_access_expression expression: [(_) "this" "base"] @qualifier name: (generic_name (identifier) @name))) @reference.call
 (object_creation_expression type: (identifier) @name) @reference.call
 (object_creation_expression type: (generic_name (identifier) @name)) @reference.call
 (object_creation_expression type: (qualified_name qualifier: (_) @qualifier name: (identifier) @name)) @reference.call

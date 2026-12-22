@@ -164,6 +164,9 @@ struct RawRef {
     line: u32,
     arity: u8,
     julia_arguments: Vec<(u8, String)>,
+    /// A JavaScript or TypeScript identifier in any expression: kept when it names an import or
+    /// a declaration of the file.
+    named: bool,
 }
 
 struct AssembledRef {
@@ -509,6 +512,14 @@ pub fn extract_with_post_parse(
         } else {
             source
         };
+        #[cfg(feature = "lang-typescript")]
+        let plain = if super::lang::typescript::is_typescript_path(path) {
+            super::lang::typescript::plain_module_arguments(parse_source)
+        } else {
+            std::borrow::Cow::Borrowed(parse_source)
+        };
+        #[cfg(feature = "lang-typescript")]
+        let parse_source = plain.as_ref();
         match parser.parse(parse_source, None) {
             Some(tree) => {
                 #[cfg(feature = "lang-typescript")]
@@ -1039,6 +1050,8 @@ fn collect(
         .any(|candidate| extension.eq_ignore_ascii_case(candidate))
     });
     let mut locals: Vec<LocalCapture<'_>> = Vec::new();
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let mut dynamic_names: Vec<super::lang::typescript::DynamicName> = Vec::new();
     let mut python_list_values = HashSet::new();
     let mut python_list_local_captures = Vec::new();
     let mut python_list_lambda_captures = Vec::new();
@@ -1280,6 +1293,21 @@ fn collect(
             {
                 reference_key ^= scope.id().rotate_left(usize::BITS / 2);
             }
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            if kind == "name" {
+                if super::lang::typescript::names_value(primary_node) {
+                    refs.entry(reference_key).or_insert_with(|| RawRef {
+                        kind: Some(RefKind::Value),
+                        name: name_text,
+                        position: name.start_byte(),
+                        line,
+                        arity: facts::NO_ARITY,
+                        named: true,
+                        ..RawRef::default()
+                    });
+                }
+                continue;
+            }
             let kind = ref_kind(kind);
             #[cfg(feature = "lang-python")]
             if python_post_parse_capture.is_some()
@@ -1364,6 +1392,7 @@ fn collect(
                 continue;
             }
             reference.kind = kind;
+            reference.named = false;
             reference.arity = match kind {
                 Some(RefKind::Call) if path.ends_with(".jl") => julia_arity(primary_node),
                 Some(RefKind::Call) => arity(primary_node),
@@ -1408,7 +1437,14 @@ fn collect(
                     .then(|| rust_chain_link(qualifier, source))
                     .flatten();
                 let qualifier_text = || {
-                    let source_text = text(qualifier);
+                    let source_text = match qualifier.parent() {
+                        // Kotlin `a.b.Base` lists its names side by side.
+                        Some(list) if list.kind() == "user_type" && kind != Some(RefKind::Type) => {
+                            std::str::from_utf8(&source[list.start_byte()..qualifier.end_byte()])
+                                .unwrap_or_default()
+                        }
+                        _ => text(qualifier),
+                    };
                     let source_text = if path.ends_with(".rs") && kind == Some(RefKind::Type) {
                         source_text.strip_prefix("::").unwrap_or(source_text)
                     } else {
@@ -1544,6 +1580,15 @@ fn collect(
                     entry.line = line;
                     if let Some(node) = get("import.path") {
                         entry.path = Some(unquote(text(node)).to_owned());
+                        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                        if primary_node.kind() == "call_expression" {
+                            dynamic_names.extend(super::lang::typescript::dynamic_names(
+                                primary_node,
+                                source,
+                                unquote(text(node)),
+                                line,
+                            ));
+                        }
                     }
                     if let Some(node) = get("import.tree") {
                         entry.tree = Some(node);
@@ -2214,6 +2259,8 @@ fn collect(
         envs,
         scope_index,
         locals,
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        dynamic_names,
         #[cfg(feature = "lang-rust")]
         generated,
         python_list_locals,
@@ -2705,6 +2752,8 @@ struct Assembly<'a, 'tree> {
     envs: FastMap<usize, RawEnv<'tree>>,
     scope_index: ScopeIndex<'tree>,
     locals: Vec<LocalCapture<'tree>>,
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    dynamic_names: Vec<super::lang::typescript::DynamicName>,
     /// Functions declared by Rust macros, by the node of their name.
     #[cfg(feature = "lang-rust")]
     generated: FastMap<usize, super::fast::rust::GeneratedFunction>,
@@ -2735,6 +2784,8 @@ fn assemble(assembly: Assembly) -> Parsed {
         envs,
         scope_index,
         locals,
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        dynamic_names,
         #[cfg(feature = "lang-rust")]
         generated,
         python_list_locals,
@@ -3046,11 +3097,66 @@ fn assemble(assembly: Assembly) -> Parsed {
     } else {
         std::collections::HashSet::new()
     };
+    let mut facts_imports: Vec<Import> = imports
+        .into_values()
+        .flat_map(|raw| match (raw.tree, raw.path) {
+            (Some(tree), _) => match hooks.expand_import {
+                ImportExpansion::Text(expand) => expand(text(tree), raw.line, raw.reexport),
+                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                ImportExpansion::Tree(expand) => expand(tree, source, raw.line, raw.reexport),
+            },
+            (None, Some(path)) => vec![Import {
+                spec: path.into(),
+                alias: raw.alias.map(Name::from),
+                names: raw.names.iter().map(Name::from).collect(),
+                line: raw.line,
+                reexport: raw.reexport,
+                type_only: false,
+            }],
+            (None, None) => Vec::new(),
+        })
+        .collect();
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let mut locals = locals;
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    if !dynamic_names.is_empty() {
+        let bound = super::lang::typescript::bind_dynamic_names(
+            &dynamic_names,
+            &mut facts_imports,
+            &symbols,
+        );
+        let free = |position: usize| bound.binary_search(&position).is_err();
+        locals.retain(|local| free(local.node.start_byte()));
+        bindings.retain(|_, raw| free(raw.position));
+    }
+    facts_imports.sort_by(|a, b| {
+        (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
+            b.line,
+            &b.spec,
+            &b.names,
+            &b.alias,
+            b.reexport,
+            b.type_only,
+        ))
+    });
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let module_values = refs
+        .values()
+        .any(|raw| raw.named)
+        .then(|| super::lang::typescript::module_values(&facts_imports, &symbols));
     let mut facts_refs: Vec<AssembledRef> = refs
         .into_iter()
         .filter(|(name_node, _)| !def_name_nodes.contains(name_node))
         .filter_map(|(node_id, mut raw)| {
             let kind = raw.kind?;
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            if raw.named
+                && !module_values
+                    .as_ref()
+                    .is_some_and(|names| names.contains(raw.name.as_str()))
+            {
+                return None;
+            }
             let builtin = raw.qualifier.is_none() && (hooks.builtin)(&raw.name);
             let local_function = local_functions.contains(&(
                 raw.name.as_str(),
@@ -3482,35 +3588,6 @@ fn assemble(assembly: Assembly) -> Parsed {
     source_identities.sort_unstable_by_key(|identity| (identity.kind, identity.index));
     let source_identities =
         (!source_identities.is_empty()).then(|| source_identities.into_boxed_slice());
-    let mut facts_imports: Vec<Import> = imports
-        .into_values()
-        .flat_map(|raw| match (raw.tree, raw.path) {
-            (Some(tree), _) => match hooks.expand_import {
-                ImportExpansion::Text(expand) => expand(text(tree), raw.line, raw.reexport),
-                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-                ImportExpansion::Tree(expand) => expand(tree, source, raw.line, raw.reexport),
-            },
-            (None, Some(path)) => vec![Import {
-                spec: path.into(),
-                alias: raw.alias.map(Name::from),
-                names: raw.names.iter().map(Name::from).collect(),
-                line: raw.line,
-                reexport: raw.reexport,
-                type_only: false,
-            }],
-            (None, None) => Vec::new(),
-        })
-        .collect();
-    facts_imports.sort_by(|a, b| {
-        (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-            b.line,
-            &b.spec,
-            &b.names,
-            &b.alias,
-            b.reexport,
-            b.type_only,
-        ))
-    });
     // A reassignment counts only beside a declaration of the same name in its scope; one of an
     // outer variable (`root = mkdtemp()` in a callback) must not become a local declaration.
     if bindings.values().any(|raw| raw.reassignment) {
@@ -3532,6 +3609,25 @@ fn assemble(assembly: Assembly) -> Parsed {
         drop(declared_locals);
         for key in outer {
             bindings.remove(&key);
+        }
+        #[cfg(feature = "lang-typescript")]
+        if super::lang::typescript::is_typescript_path(path) {
+            let fixed: HashSet<(Option<u32>, Name)> = bindings
+                .values()
+                .filter(|raw| !raw.reassignment && !raw.call)
+                .filter(|raw| {
+                    raw.type_name
+                        .as_deref()
+                        .is_some_and(super::lang::typescript::fixes_type)
+                })
+                .filter_map(|raw| Some((scope_of(raw.position), raw.name?)))
+                .collect();
+            bindings.retain(|_, raw| {
+                !raw.reassignment
+                    || !raw
+                        .name
+                        .is_some_and(|name| fixed.contains(&(scope_of(raw.position), name)))
+            });
         }
     }
     let unknown_writes: HashSet<_> = if path.ends_with(".py") || super::bindings::javascript(path) {
@@ -5114,6 +5210,27 @@ fn composite_type_identity(path: &str, text: &str) -> Option<String> {
 /// Type a call result binds: like [`declared_type`], with `Result` and `Option` unwrapped.
 pub fn result_type(path: &str, text: &str) -> String {
     let mut text = facts::normalize_space(text);
+    // `Page | Promise<Page> | null`: one type, whether awaited or not.
+    #[cfg(feature = "lang-typescript")]
+    if super::lang::typescript::is_typescript_path(path) {
+        let parts = type_parts(&text, b'|');
+        let mut named = parts
+            .iter()
+            .map(|part| part.trim())
+            .filter(|part| !matches!(*part, "null" | "undefined"))
+            .map(|part| {
+                part.strip_prefix("Promise<")
+                    .and_then(|inner| inner.strip_suffix('>'))
+                    .unwrap_or(part)
+                    .trim()
+            });
+        if parts.len() > 1
+            && let Some(first) = named.next()
+            && named.all(|part| part == first)
+        {
+            text = first.to_owned();
+        }
+    }
     let mut wrapped = false;
     loop {
         let unwrapped = [
@@ -5725,6 +5842,14 @@ mod tests {
             "Store"
         );
         assert_eq!(result_type("a.go", "(*Store, error)"), "Store");
+        for (written, expected) in [
+            ("Store | Promise<Store>", "Store"),
+            ("Promise<Store | undefined> | Store", ""),
+            ("Promise<Store> | null", "Store"),
+            ("Store | Other", ""),
+        ] {
+            assert_eq!(result_type("a.ts", written), expected, "{written}");
+        }
     }
 
     #[test]

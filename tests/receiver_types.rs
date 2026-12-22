@@ -1,0 +1,416 @@
+//! Calls and value uses reach their declaration through the type of the receiver: inherited over
+//! several levels, behind an alias, returned by a call or bound by a dynamic import.
+
+mod support;
+
+use std::error::Error;
+use std::fs;
+use std::path::Path;
+
+const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// Targets of `show NAME` as `name path:line`; the output writes a repeated path once.
+fn targets(root: &Path, name: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let output = support::command(BINARY, root)
+        .args(["show", name, "-C"])
+        .arg(root)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let mut path = String::new();
+    let mut found = Vec::new();
+    for line in String::from_utf8(output.stdout)?.lines() {
+        let Some(target) = line.trim_start().strip_prefix("> ") else {
+            continue;
+        };
+        let mut words = target.split(' ');
+        let (Some(name), Some(place)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let (file, line) = place.rsplit_once(':').unwrap_or((place, ""));
+        if !file.is_empty() {
+            file.clone_into(&mut path);
+        }
+        let member = name.rsplit('.').next().unwrap_or(name);
+        found.push(format!("{member} {path}:{line}"));
+    }
+    Ok(found)
+}
+
+fn write(root: &Path, files: &[(&str, &str)]) -> TestResult {
+    for (path, content) in files {
+        let path = root.join(path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, content)?;
+    }
+    Ok(())
+}
+
+/// `caller` reaches exactly the expected members (name and place), whatever else it uses.
+fn assert_members(root: &Path, caller: &str, expected: &[&str], absent: &[&str]) -> TestResult {
+    let lines = targets(root, caller)?;
+    for member in expected {
+        assert!(
+            lines.iter().any(|line| line.contains(member)),
+            "{caller} misses {member}: {lines:?}"
+        );
+    }
+    for member in absent {
+        assert!(
+            !lines.iter().any(|line| line.contains(member)),
+            "{caller} must not reach {member}: {lines:?}"
+        );
+    }
+    Ok(())
+}
+
+const LIBRARY: &str = "export declare class Core { fetch(url: string): string }
+export declare class Api extends Core {
+  request(url: string): string
+  chain(): this
+}
+export class Mid extends Api { mid() {} }
+export class Leaf extends Mid { leaf() {} }
+export interface Pool { run(work: () => void): Promise<Pool>; drain(): void }
+export interface Router<T> { add(path: string, handler: T): void }
+export class Other { run() {} request() {} leaf() {} add() {} fetch() {} }
+";
+
+#[test]
+fn typescript_receivers_reach_members_through_their_declared_types() -> TestResult {
+    let root = support::exclusive_dir("receiver-typescript")?;
+    write(
+        &root,
+        &[
+            ("lib.ts", LIBRARY),
+            (
+                "api.ts",
+                "import type { Api as ApiType, Core, Pool } from './lib';
+export type Same = ApiType;
+export type Both = Readonly<ApiType> & { extra: number };
+export type Either = ApiType | Core;
+export const createPool = ({ size }: { size?: number } = {}): Pool => null as any;
+export function maker(): Pool { return null as any; }
+",
+            ),
+            (
+                "use.ts",
+                "import { createPool, maker } from './api';
+import type { Both, Either, Same } from './api';
+import { Leaf } from './lib';
+import type { Api, Pool, Router } from './lib';
+export function deep(value: Leaf) { value.leaf(); value.request('a'); value.fetch('b'); }
+export function aliased(value: Same) { value.request('a'); }
+export function joined(value: Both) { value.request('a'); }
+export function either(value: Either) { value.request('a'); }
+export function pooled() { const pool = createPool(); pool.run(() => {}); }
+export async function awaited() { (await maker().run(() => {})).drain(); }
+export function chained() { new Leaf().chain().leaf(); }
+export function reassigned() { let router: Router<string>; router = unknown(); router.add('a', 'b'); }
+export function rebound() { let value: any; value = new Leaf(); value.leaf(); }
+export function nested() { const inner = (): Pool => null as any; const own = nested(); own.run(); }
+",
+            ),
+        ],
+    )?;
+    for (caller, expected, absent) in [
+        (
+            "deep",
+            &["leaf lib.ts:7", "request lib.ts:3", "fetch lib.ts:1"][..],
+            &["lib.ts:10"][..],
+        ),
+        ("aliased", &["request lib.ts:3"], &["lib.ts:10"]),
+        ("joined", &["request lib.ts:3"], &["lib.ts:10"]),
+        // A union proves no single member owner.
+        ("either", &[], &["lib.ts:10"]),
+        ("pooled", &["run lib.ts:8"], &["lib.ts:10"]),
+        (
+            "awaited",
+            &["run lib.ts:8", "drain lib.ts:8"],
+            &["lib.ts:10"],
+        ),
+        ("chained", &["leaf lib.ts:7"], &["lib.ts:10"]),
+        ("reassigned", &["add lib.ts:9"], &["lib.ts:10"]),
+        ("rebound", &["leaf lib.ts:7"], &["lib.ts:10"]),
+        // The result of an inner function is not the result of the outer one.
+        ("nested", &[], &["run lib.ts"]),
+    ] {
+        assert_members(&root, caller, expected, absent)?;
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn dynamic_imports_bind_the_names_around_them() -> TestResult {
+    let root = support::exclusive_dir("receiver-dynamic-import")?;
+    write(
+        &root,
+        &[
+            (
+                "page.ts",
+                "export function render() {}\nexport function stop() {}\n",
+            ),
+            (
+                "decoy.ts",
+                "export function render() {}\nexport function stop() {}\n",
+            ),
+            (
+                "use.ts",
+                "export async function named() { const { render, stop: halt } = await import('./page'); render(); halt(); }
+export async function whole() { const page = await import('./page'); page.render(); }
+",
+            ),
+            (
+                "conflict.ts",
+                "export async function first() { const { render } = await import('./page'); render(); }
+export async function second() { const { render } = await import('./decoy'); render(); }
+",
+            ),
+        ],
+    )?;
+    assert_members(
+        &root,
+        "named",
+        &["render page.ts:1", "stop page.ts:2"],
+        &["decoy.ts"],
+    )?;
+    assert_members(&root, "whole", &["render page.ts:1"], &["decoy.ts"])?;
+    // Two meanings of one name in a file prove neither.
+    assert_members(&root, "first", &[], &["decoy.ts"])?;
+    assert_members(&root, "second", &[], &["render page.ts"])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn module_type_arguments_keep_the_declarations_around_them() -> TestResult {
+    let root = support::exclusive_dir("receiver-module-argument")?;
+    write(
+        &root,
+        &[
+            ("lib.ts", LIBRARY),
+            (
+                "use.ts",
+                "import { Leaf } from './lib';
+mock('./lib', async (load) => { const all = await load<typeof import('./lib')>(); return all; });
+export function after() { const value = new Leaf(); value.leaf(); }
+",
+            ),
+        ],
+    )?;
+    assert_members(&root, "after", &["leaf lib.ts:7"], &["lib.ts:10"])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn expressions_use_the_values_they_name() -> TestResult {
+    let root = support::exclusive_dir("receiver-values")?;
+    write(
+        &root,
+        &[
+            (
+                "lib.ts",
+                "export class Failure extends Error {}
+export enum Level { Low, High }
+export const db = { name: 'a' };
+export interface Shape { side: number }
+export function legacy() {}
+",
+            ),
+            (
+                "use.ts",
+                "import { Failure, Level, db, legacy } from './lib';
+export function check(error: unknown) { return error instanceof Failure; }
+export function level() { return Level.High; }
+export function label() { return `${db.name}`; }
+export function install() { legacy.prototype.run = 1; }
+export function shadow(db: string) { return db.length; }
+const Shape = 1;
+export function local() { return Shape + 1; }
+",
+            ),
+        ],
+    )?;
+    for (caller, expected, absent) in [
+        ("check", &["Failure lib.ts:1"][..], &[][..]),
+        ("level", &["Level lib.ts:2"], &[]),
+        ("label", &["db lib.ts:3"], &[]),
+        ("install", &["legacy lib.ts:5"], &[]),
+        ("shadow", &[], &["db lib.ts"]),
+        // An interface is never the value an expression names.
+        ("local", &["Shape use.ts:7"], &["Shape lib.ts"]),
+    ] {
+        assert_members(&root, caller, expected, absent)?;
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn inherited_members_are_found_over_several_levels() -> TestResult {
+    let root = support::exclusive_dir("receiver-inheritance")?;
+    write(
+        &root,
+        &[
+            (
+                "a.py",
+                "class A:\n    def go(self): pass\nclass B(A): pass\nclass C(B): pass\nclass D(C):\n    def run_py(self): self.go()\nclass Decoy:\n    def go(self): pass\n",
+            ),
+            (
+                "src/X.java",
+                "package p;\nclass A { void go() {} }\nclass B extends A {}\nclass C extends B {}\nclass D extends C { void runJava() { go(); } }\nclass Decoy { void go() {} }\n",
+            ),
+            (
+                "c.cs",
+                "class A { public void Go() {} }\nclass B : A {}\nclass C : B {}\nclass D : C { void RunSharp() { this.Go(); } }\nclass Decoy { public void Go() {} }\n",
+            ),
+            (
+                "p.php",
+                "<?php\nclass A { function go() {} }\nclass B extends A {}\nclass C extends B {}\nclass D extends C { function runPhp() { $this->go(); } }\nclass Decoy { function go() {} }\n",
+            ),
+            // The nearest declaration wins over the one above it.
+            (
+                "near.py",
+                "class Top:\n    def pick(self): pass\nclass Middle(Top):\n    def pick(self): pass\nclass Low(Middle): pass\nclass Lowest(Low):\n    def run_near(self): self.pick()\n",
+            ),
+        ],
+    )?;
+    for (caller, expected, absent) in [
+        ("run_py", "go a.py:2", "go a.py:8"),
+        ("runJava", "go src/X.java:2", "go src/X.java:6"),
+        ("RunSharp", "Go c.cs:1", "Go c.cs:5"),
+        ("runPhp", "go p.php:2", "go p.php:6"),
+        ("run_near", "pick near.py:4", "pick near.py:2"),
+    ] {
+        assert_members(&root, caller, &[expected], &[absent])?;
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn a_method_name_alone_never_crosses_into_another_language() -> TestResult {
+    let root = support::exclusive_dir("receiver-languages")?;
+    write(
+        &root,
+        &[
+            (
+                "job.rb",
+                "class Job\n  def start_ruby(x)\n    x.recalibrate\n  end\nend\n",
+            ),
+            (
+                "tool.kt",
+                "package t\n\nclass Tool {\n    fun recalibrate() {}\n}\n",
+            ),
+            (
+                "page.html",
+                "<script>\nfunction startPage(x) { x.realign(); }\n</script>\n",
+            ),
+            ("lib.js", "export class Panel { realign() {} }\n"),
+        ],
+    )?;
+    assert_members(&root, "start_ruby", &[], &["recalibrate tool.kt"])?;
+    // The inline script of a page is JavaScript.
+    assert_members(&root, "startPage", &["realign lib.js:1"], &[])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn superclass_calls_reach_the_inherited_member() -> TestResult {
+    let root = support::exclusive_dir("receiver-superclass")?;
+    // Per language: a member two levels up, a class overriding it and a decoy with the same names.
+    write(
+        &root,
+        &[
+            (
+                "c.cs",
+                "class A { public virtual void Go() {}\npublic void Up() {} }\nclass M : A {}\nclass B : M { void FromSharp() { base.Go(); this.Up(); }\npublic override void Go() {} }\nclass Decoy { public void Go() {}\npublic void Up() {} }\n",
+            ),
+            (
+                "d.dart",
+                "class A2 { void go() {}\nvoid up() {} }\nclass M2 extends A2 {}\nclass B2 extends M2 { void fromDart() { super.go(); this.up(); }\nvoid go() {} }\nclass Decoy2 { void go() {}\nvoid up() {} }\n",
+            ),
+            (
+                "t.ts",
+                "class A { go() {}\nup() {} }\nclass M extends A {}\nclass B extends M { fromScript() { super.go(); this.up(); }\ngo() {} }\nclass Decoy { go() {}\nup() {} }\n",
+            ),
+            (
+                "src/X.java",
+                "class A { void go() {}\nvoid up() {} }\nclass M extends A {}\nclass B extends M { void fromJava() { super.go(); this.up(); }\nvoid go() {} }\nclass Decoy { void go() {}\nvoid up() {} }\n",
+            ),
+            (
+                "p.php",
+                "<?php class A { function go() {}\nfunction up() {} }\nclass M extends A {}\nclass B extends M { function fromPhp() { parent::go(); $this->up(); }\nfunction go() {} }\nclass Decoy { function go() {}\nfunction up() {} }\n",
+            ),
+            (
+                "s.scala",
+                "class A3 { def go(): Unit = {}\ndef up(): Unit = {} }\nclass M3 extends A3 {}\nclass B3 extends M3 { def fromScala(): Unit = { super.go(); this.up() }\noverride def go(): Unit = {} }\nclass Decoy3 { def go(): Unit = {}\ndef up(): Unit = {} }\n",
+            ),
+            (
+                "s.swift",
+                "class A { func go() {}\nfunc up() {} }\nclass M: A {}\nclass B: M { func fromSwift() { super.go(); self.up() }\noverride func go() {} }\nclass Decoy { func go() {}\nfunc up() {} }\n",
+            ),
+        ],
+    )?;
+    for (caller, file, go, up) in [
+        ("FromSharp", "c.cs", "Go", "Up"),
+        ("fromDart", "d.dart", "go", "up"),
+        ("fromScript", "t.ts", "go", "up"),
+        ("fromJava", "src/X.java", "go", "up"),
+        ("fromPhp", "p.php", "go", "up"),
+        ("fromScala", "s.scala", "go", "up"),
+        ("fromSwift", "s.swift", "go", "up"),
+    ] {
+        let line = |name: &str, line: u32| format!("{name} {file}:{line}");
+        assert_members(
+            &root,
+            caller,
+            &[&line(go, 1), &line(up, 2)],
+            &[&line(go, 5), &line(go, 6), &line(up, 7)],
+        )?;
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn nested_supertypes_are_the_nested_type_not_its_holder() -> TestResult {
+    let root = support::exclusive_dir("receiver-nested-supertype")?;
+    write(
+        &root,
+        &[
+            (
+                "a.kt",
+                "package k\n\nopen class Holder {\n    fun go() {}\n    open class Base {\n        fun go() {}\n    }\n    interface Face<T> {\n        fun act()\n    }\n    fun act() {}\n}\n",
+            ),
+            (
+                "b.kt",
+                "package k\n\nclass Heir : Holder.Base(), Holder.Face<Heir> {\n    fun fromBase() {\n        super.go()\n    }\n\n    fun fromFace() {\n        this.act()\n    }\n}\n",
+            ),
+            (
+                "src/Outer.java",
+                "class Outer {\n    interface Role<T> { default void play() {} }\n    void play() {}\n}\n",
+            ),
+            (
+                "src/Actor.java",
+                "class Actor implements Outer.Role<Actor> {\n    void fromRole() { this.play(); }\n}\n",
+            ),
+        ],
+    )?;
+    assert_members(&root, "fromBase", &["go a.kt:6"], &["go a.kt:4"])?;
+    assert_members(&root, "fromFace", &["act a.kt:9"], &["act a.kt:11"])?;
+    assert_members(
+        &root,
+        "fromRole",
+        &["play src/Outer.java:2"],
+        &["play src/Outer.java:3"],
+    )?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

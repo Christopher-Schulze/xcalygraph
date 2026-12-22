@@ -16,6 +16,7 @@ ref 16 Call openRepo qualifier=- scope=makeService args=0
 ref 17 Call MemoryRepo qualifier=- scope=makeService args=0
 ref 18 Call get qualifier=memory scope=makeService args=1
 ref 19 Call MemoryRepo qualifier=store scope=makeService args=0
+ref 19 Value store qualifier=- scope=makeService
 ref 20 Call Service qualifier=- scope=makeService args=1
 bind 7 "repo": Repo declared scope=constructor
 bind 9 "": string declared scope=find

@@ -38,18 +38,6 @@ pub struct Filter {
 /// FileType discriminants are one-based. Share a slot across languages with common bindings.
 const FAMILY_SLOTS: usize = crate::domain::filetype::ALL.len() + 1;
 
-fn family_slot(file_type: FileType) -> usize {
-    use FileType::*;
-    let family = match file_type {
-        JavaScript | Vue | Svelte | Astro => TypeScript,
-        Cpp | ObjC => C,
-        Kotlin | Scala | Groovy => Java,
-        VbNet => CSharp,
-        other => other,
-    };
-    family as usize
-}
-
 /// A negative occupies one indivisible line. With test evidence only coverage can add a note.
 pub(super) fn write_inbound_note(
     index: &Index,
@@ -83,7 +71,7 @@ fn inbound_note(
     let mut ambiguous = None;
     for node in nodes {
         match index.file_of(node).file_type() {
-            Some(language) => families[family_slot(language)] = true,
+            Some(language) => families[language.family() as usize] = true,
             None => unknown_language = true,
         }
         if has_tests {
@@ -137,7 +125,7 @@ pub(super) fn coverage_note(
             || families.is_some_and(|scope| {
                 !file
                     .file_type()
-                    .is_some_and(|kind| scope[family_slot(kind)])
+                    .is_some_and(|kind| scope[kind.family() as usize])
             })
         {
             continue;

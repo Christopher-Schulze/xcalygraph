@@ -1320,3 +1320,37 @@ pub fn closed() -> usize { stringify!(Any).len() }
     assert_eq!(users(&root, "Any")?, ["src/lib.rs:16"]);
     Ok(())
 }
+
+#[test]
+fn rust_generic_functions_passed_as_values_are_not_dead() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-generic-values",
+        &[(
+            "src/lib.rs",
+            r#"pub struct Hooks { decode: Option<fn()>, last: fn() }
+pub fn hooks<D>() -> Hooks {
+    fn nested<D>() {}
+    Hooks { decode: Some(nested::<D>), last: outer::<D> }
+}
+fn outer<D>() {}
+fn unused<D>() {}
+#[unsafe(no_mangle)]
+extern "C" fn linked() {}
+"#,
+        )],
+    )?;
+    assert_eq!(users(&root, "nested")?, ["src/lib.rs:4"]);
+    assert_eq!(users(&root, "outer")?, ["src/lib.rs:4"]);
+    let output = support::command(BINARY, &root)
+        .args(["audit", "-C"])
+        .arg(&root)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    let dead = text
+        .split("dead\n")
+        .nth(1)
+        .and_then(|rest| rest.split("unused\n").next())
+        .unwrap_or_default();
+    assert_eq!(dead, "p::unused src/lib.rs:7\n", "{text}");
+    Ok(())
+}

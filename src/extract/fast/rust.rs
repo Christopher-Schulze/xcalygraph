@@ -3899,8 +3899,13 @@ impl<'a> Parser<'a> {
             if !self.peek_is_punct(b'(') {
                 self.emit_value_scoped(&segs)?;
             }
-        } else if !turbo && !self.peek_is_punct(b'(') {
-            self.emit_constant(segs[0].tok);
+        } else if !self.peek_is_punct(b'(') {
+            if !turbo {
+                self.emit_constant(segs[0].tok);
+            } else if self.rooted_start(segs[0].tok).is_none() {
+                // `Some(decode::<D>)`: only a function or constructor takes type arguments.
+                self.emit_value_plain(segs[0].tok);
+            }
         }
         Some((
             Atom::Path {

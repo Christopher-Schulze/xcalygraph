@@ -313,5 +313,33 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
         )
         actual = [row[0] for row in csv.reader(verdicts.open(), delimiter="\t")]
         assert actual == [case[-1] for case in cases], f"{fixture_name}: {actual}"
+    # Names in import and export lists (lines 2, 3 and 5) are no call or type sites. One written
+    # name with a value and a type meaning is one site, found by an edge to either declaration.
+    merged = [
+        "calls\t1\tindex.ts\t4\tdefinitions.ts\t4\tStore\t3\tcaller\tsymbol",
+        "calls\t1\tindex.ts\t5\tdefinitions.ts\t2\trun\t3\tcaller\tsymbol",
+    ]
+    lists = {"site-calls": ("1", "0"), "site-types": ("3", "0"), "import-calls": ("1", "0"), "import-types": ("3", "0")}
+    for number, (name, edges, expected) in enumerate((
+        ("script-import-lists", [], lists),
+        ("script-merged-names", merged, {"site-types": ("3", "1"), "site-calls": ("1", "1")}),
+        ("script-merged-names", merged[1:], {"site-types": ("3", "0"), "site-calls": ("1", "1")}),
+    )):
+        fixture = repo / "tests/fixtures/oracle" / name
+        compiler = fixture / "compiler.json"
+        for relative, expected_hash in json.loads(compiler.read_text())["provenance"]["source_sha256"].items():
+            assert hashlib.sha256((fixture / relative).read_bytes()).hexdigest() == expected_hash, relative
+        corpus = f"names{number}"
+        (work / corpus).symlink_to(fixture)
+        for kind in ("edges", "resolved"):
+            with (work / f"{corpus}.{kind}.tsv").open("x") as rows:
+                rows.writelines(edge + "\n" for edge in edges)
+        result = subprocess.run(
+            [sys.executable, "-I", "-", corpus, "typescript", str(compiler),
+             str(work / f"{corpus}.edges.tsv"), str(work / f"{corpus}.verdicts.tsv")],
+            input=program, text=True, capture_output=True, env=dict(os.environ, HOME=str(home)), check=True,
+        )
+        totals = {row.split("\t")[2]: tuple(row.split("\t")[4:6]) for row in result.stdout.splitlines()}
+        assert expected.items() <= totals.items(), (name, totals, expected)
 print("PASS: real compiler identities prove targets and callers, reject shared-line/nested calls, and retain recall reference lines")
 PYTHON

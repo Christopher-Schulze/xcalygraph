@@ -67,6 +67,19 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step
     let bytes = text.as_bytes();
     let mut steps: smallvec::SmallVec<[Step<'_>; 4]> = smallvec::SmallVec::new();
     let mut position = 0;
+    // `(await client.send()).json()`: a parenthesized receiver is the chain inside it.
+    if bytes.first() == Some(&b'(') {
+        let close = closing(bytes, 0, b'(', b')')?;
+        let inner = text[1..close].trim();
+        steps = receiver_steps(inner.strip_prefix("await ").unwrap_or(inner))?;
+        position = close + 1;
+        position += usize::from(matches!(bytes.get(position), Some(b'?' | b'!')));
+        match bytes.get(position) {
+            None => return Some(steps),
+            Some(b'.') if position + 1 < bytes.len() => position += 1,
+            _ => return None,
+        }
+    }
     while position < bytes.len() {
         let start = position;
         while position < bytes.len() {
@@ -247,6 +260,9 @@ impl Index<'_> {
             let member = *self.members(type_symbol, name).first()?;
             let result = *self.returns.get(&member)?;
             let file = self.symbols[member as usize].file;
+            if result == "this" && self.file_type(file) == Some(FileType::TypeScript) {
+                return Some(smallvec::smallvec![type_symbol]);
+            }
             let scope = Some(member - self.base[file as usize]);
             self.resolve_result_type(file, scope, result)
                 .map(|(types, _)| types)
@@ -493,7 +509,26 @@ mod tests {
             names("new Hono<Env>().route"),
             Some(vec![("Hono", true), ("route", false)])
         );
-        for rejected in ["a + b", "(a).b", "f(", "", "foo().", "foo() .  ", "a."] {
+        for (qualifier, expected) in [
+            ("(a).b", vec![("a", false), ("b", false)]),
+            (
+                "(await c.send()).body",
+                vec![("c", false), ("send", true), ("body", false)],
+            ),
+            ("(await c.send())", vec![("c", false), ("send", true)]),
+        ] {
+            assert_eq!(names(qualifier), Some(expected), "{qualifier}");
+        }
+        for rejected in [
+            "a + b",
+            "(a + b).c",
+            "(a as B).c",
+            "f(",
+            "",
+            "foo().",
+            "foo() .  ",
+            "a.",
+        ] {
             assert_eq!(names(rejected), None, "{rejected}");
         }
         // Indexing is not type-neutral outside Go (`Vec<T>` does not collapse to `T`), so
