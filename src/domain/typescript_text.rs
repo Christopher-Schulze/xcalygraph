@@ -113,6 +113,53 @@ fn top_level(text: &str, wanted: u8) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+/// Type parameters of `interface Route<T, E extends Env = Env>`: `T` and `E`, none without a
+/// list. `None` for a clipped list.
+pub fn type_parameters(signature: &str) -> Option<Vec<&str>> {
+    match signature.split_once('<') {
+        Some((head, list)) if !head.contains(" extends ") => {
+            type_parameter_names(list).map(|(names, _)| names)
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
+/// Names of the type parameters behind an opened `<` and the length of the list.
+pub fn type_parameter_names(list: &str) -> Option<(Vec<&str>, usize)> {
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut start = 0;
+    let mut previous = ' ';
+    for (index, ch) in list.char_indices() {
+        let ends = depth == 0 && (ch == ',' || ch == '>' && previous != '=');
+        match (quote, ch) {
+            (Some(open), _) => {
+                if ch == open && previous != '\\' {
+                    quote = None;
+                }
+            }
+            (None, '"' | '\'' | '`') => quote = Some(ch),
+            (None, _) if ends => {
+                let name = list[start..index]
+                    .split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$')))
+                    .find(|word| !matches!(*word, "" | "const" | "in" | "out"));
+                names.extend(name);
+                if ch == '>' {
+                    return Some((names, index));
+                }
+                start = index + 1;
+            }
+            (None, '<' | '(' | '[' | '{') => depth += 1,
+            (None, '>') if previous == '=' => {}
+            (None, '>' | ')' | ']' | '}') => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        previous = ch;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::alias_targets;

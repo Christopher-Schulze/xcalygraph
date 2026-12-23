@@ -24,6 +24,7 @@
 ((lexical_declaration (variable_declarator value: [(arrow_function return_type: (type_annotation (_) @return.type)) (function_expression return_type: (type_annotation (_) @return.type))]) @return) @_top (#parent? @_top "program"))
 ((export_statement (lexical_declaration (variable_declarator value: [(arrow_function return_type: (type_annotation (_) @return.type)) (function_expression return_type: (type_annotation (_) @return.type))]) @return)) @_top (#parent? @_top "program"))
 (public_field_definition name: [(property_identifier) (private_property_identifier)] value: [(arrow_function return_type: (type_annotation (_) @return.type)) (function_expression return_type: (type_annotation (_) @return.type))]) @return
+(interface_declaration body: (interface_body (call_signature) @return.call))
 (function_signature return_type: (type_annotation (_) @return.type)) @return
 (method_signature name: (property_identifier) return_type: (type_annotation (_) @return.type)) @return
 (abstract_method_signature name: (property_identifier) return_type: (type_annotation (_) @return.type)) @return
@@ -126,10 +127,10 @@
   name: [(property_identifier) (private_property_identifier)] @name
   value: [(arrow_function) (function_expression)]) @definition.method
 (interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name) @field))
-(interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name type: (type_annotation [(type_identifier) (nested_type_identifier) (predefined_type)] @field.type)) @field))
+(interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name type: (type_annotation [(type_identifier) (generic_type) (nested_type_identifier) (predefined_type)] @field.type)) @field))
 (interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name type: (type_annotation [(union_type) (intersection_type)] @field.type)) @field))
 (interface_declaration body: (interface_body (property_signature name: [(string) (number)] @field.name @field.literal) @field))
-(interface_declaration body: (interface_body (property_signature name: [(string) (number)] @field.name @field.literal type: (type_annotation [(type_identifier) (nested_type_identifier) (predefined_type)] @field.type)) @field))
+(interface_declaration body: (interface_body (property_signature name: [(string) (number)] @field.name @field.literal type: (type_annotation [(type_identifier) (generic_type) (nested_type_identifier) (predefined_type)] @field.type)) @field))
 (interface_declaration body: (interface_body (property_signature name: [(string) (number)] @field.name @field.literal type: (type_annotation [(union_type) (intersection_type)] @field.type)) @field))
 (required_parameter (accessibility_modifier) pattern: (identifier) @field.name type: (type_annotation (_) @field.type)) @field
 (assignment_expression
@@ -222,10 +223,18 @@
 ; A callback supplied in an options object owns a body, not a global binding.
 (call_expression arguments: (arguments (object
   (pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @definition.option)))
-; Only direct returns of a function whose annotated result names a callback alias.
+; Only direct returns of a function whose annotated result is or names a function type.
 [
-  (arrow_function return_type: (type_annotation (type_identifier) @cb.callee)
+  (arrow_function return_type: (type_annotation [(type_identifier) @cb.callee (generic_type name: (type_identifier) @cb.callee) (function_type) @cb.callee])
+    body: [
+      (statement_block (return_statement [(arrow_function) (function_expression)] @cb.fn))
+      (arrow_function) @cb.fn
+      (function_expression) @cb.fn
+    ])
+  (function_declaration return_type: (type_annotation [(type_identifier) @cb.callee (generic_type name: (type_identifier) @cb.callee) (function_type) @cb.callee])
     body: (statement_block (return_statement [(arrow_function) (function_expression)] @cb.fn)))
-  (function_declaration return_type: (type_annotation (type_identifier) @cb.callee)
+  (function_expression return_type: (type_annotation [(type_identifier) @cb.callee (generic_type name: (type_identifier) @cb.callee) (function_type) @cb.callee])
+    body: (statement_block (return_statement [(arrow_function) (function_expression)] @cb.fn)))
+  (method_definition return_type: (type_annotation [(type_identifier) @cb.callee (generic_type name: (type_identifier) @cb.callee) (function_type) @cb.callee])
     body: (statement_block (return_statement [(arrow_function) (function_expression)] @cb.fn)))
 ]

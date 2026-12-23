@@ -1071,6 +1071,8 @@ fn collect(
     let mut imports: FastMap<usize, RawImport> = FastMap::default();
     let mut bindings: FastMap<usize, RawBinding> = FastMap::default();
     let mut returns: Vec<(usize, String)> = Vec::new();
+    #[cfg(feature = "lang-typescript")]
+    let mut call_results: FastMap<usize, Vec<String>> = FastMap::default();
     let mut macro_groups: Vec<usize> = Vec::new();
     #[cfg(feature = "lang-rust")]
     let mut item_macro_groups: Vec<usize> = Vec::new();
@@ -1087,14 +1089,7 @@ fn collect(
     let mut assigned: Vec<String> = Vec::new();
     // Local variables and parameters (`@local`): a bare value reference of that name in the same
     // scope reads the local, not a method (Ruby `x = 1; x`).
-    let javascript_path = path.rsplit('.').next().is_some_and(|extension| {
-        [
-            "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "ets", "vue", "svelte", "astro",
-            "html", "htm",
-        ]
-        .iter()
-        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-    });
+    let javascript_path = is_javascript_path(path);
     let mut locals: Vec<LocalCapture<'_>> = Vec::new();
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     let mut dynamic_names: Vec<super::lang::typescript::DynamicName> = Vec::new();
@@ -1836,6 +1831,20 @@ fn collect(
                         returns.push((primary_node.start_byte(), return_type(node)));
                     }
                 }
+                #[cfg(feature = "lang-typescript")]
+                "return.call" => {
+                    let interface = primary_node.parent().and_then(|body| body.parent());
+                    if let Some(interface) = interface {
+                        let result = primary_node
+                            .child_by_field_name("return_type")
+                            .filter(|node| node.kind() == "type_annotation")
+                            .and_then(|node| node.named_child(0));
+                        call_results
+                            .entry(interface.start_byte())
+                            .or_default()
+                            .push(result.map_or_else(String::new, return_type));
+                    }
+                }
                 "return.construct" => {
                     let Some(expr) = get("return.value") else {
                         continue;
@@ -2360,6 +2369,11 @@ fn collect(
     }
     #[cfg(feature = "lang-rust")]
     let generated = generated_definitions(root, source, hooks, &item_macro_groups, &mut defs);
+    #[cfg(feature = "lang-typescript")]
+    returns.extend(call_results.into_iter().filter_map(|(interface, results)| {
+        super::lang::typescript::agreed_result(results.into_iter())
+            .map(|result| (interface, result))
+    }));
     // The argument that names a function is its declaration, not a use.
     #[cfg(feature = "lang-rust")]
     for function in generated.values() {
@@ -3251,17 +3265,26 @@ fn assemble(assembly: Assembly) -> Parsed {
                 0
             };
         let prefix = (hooks.signature_prefix)(kind, node_text);
-        let signature = facts::clip(
-            &compact_parameters(
-                &match declared {
-                    Some((signature, _)) => format!("{prefix}{signature}"),
-                    None => format!("{prefix}{}", signature(node, source, kind)),
-                },
-                &def.name,
-                160,
-            ),
-            160,
-        );
+        let written = match declared {
+            Some((signature, _)) => format!("{prefix}{signature}"),
+            None => {
+                #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+                let header = is_javascript_path(path)
+                    .then(|| script_signature(node, source, kind))
+                    .flatten();
+                #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+                let header = None;
+                let header = header.unwrap_or_else(|| signature(node, source, kind));
+                format!("{prefix}{header}")
+            }
+        };
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        let written = if is_javascript_path(path) {
+            super::lang::typescript::compact(written, &def.name, 160)
+        } else {
+            written
+        };
+        let signature = facts::clip(&compact_parameters(&written, &def.name, 160), 160);
         if capture_identities {
             identities.push(
                 def.last_clause
@@ -4263,6 +4286,7 @@ fn is_primary(name: &str) -> bool {
                 | "binding"
                 | "return"
                 | "return.construct"
+                | "return.call"
                 | "field"
                 | "variant"
                 | "env"
@@ -4638,18 +4662,51 @@ fn julia_arguments(arguments: Node, source: &[u8]) -> Vec<(u8, String)> {
     result
 }
 
+/// `type Handler<E>` and `c: Context<E>, next: () => void` of
+/// `type Handler<E> = (c: Context<E>, next: () => void) => void`. `None` for every other alias
+/// and for lists with comments or literals, whose brackets close nothing.
+fn callback_parts(declaration: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut previous = b' ';
+    let mut header = None;
+    for (at, byte) in declaration.bytes().enumerate() {
+        match byte {
+            b'\'' | b'"' | b'`' | b'/' => return None,
+            b'=' if depth == 0 && header.is_none() => {
+                let value = &declaration[at + 1..];
+                let list = value.trim_start();
+                if !list.starts_with('(') {
+                    return None;
+                }
+                header = Some((at, at + 1 + value.len() - list.len()));
+            }
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b'>' if previous == b'=' => {}
+            b')' | b']' | b'}' | b'>' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0
+                    && let Some((end, open)) = header
+                {
+                    return declaration[at + 1..]
+                        .trim_start()
+                        .starts_with("=>")
+                        .then(|| (&declaration[..end], &declaration[open + 1..at]));
+                }
+            }
+            _ => {}
+        }
+        previous = byte;
+    }
+    None
+}
+
 /// The display signature stops at the first newline. Preserve the generic
 /// constraints and parameter list of direct callable aliases across files.
 pub(super) fn callback_alias(declaration: &str) -> Option<String> {
-    let (left, _) = declaration.split_once("=>")?;
-    let (header, params) = left.rsplit_once('=')?;
-    let params = params.trim().strip_prefix('(')?.strip_suffix(')')?;
-    if params.contains([
-        '(', ')', '[', ']', '{', '}', '|', '&', '/', '\'', '"', '`', '.',
-    ]) || header.contains(['(', ')', '|', '&', '/', '\'', '"', '`'])
-        || params
-            .split_once(':')
-            .is_none_or(|(name, _)| name.trim() == "this")
+    let (header, params) = callback_parts(declaration)?;
+    if params
+        .split_once(':')
+        .is_none_or(|(name, _)| name.trim() == "this")
     {
         return None;
     }
@@ -5713,27 +5770,6 @@ fn rust_scoped_value_is_covered_elsewhere(node: Node) -> bool {
     }
 }
 
-/// Standalone line comments in generic class headers can consume the whole
-/// signature budget and hide the parameter boundary. Leave literals alone.
-pub(super) fn class_header(raw: &str) -> std::borrow::Cow<'_, str> {
-    if !raw.contains('<')
-        || !raw.contains("//")
-        || raw.contains("/*")
-        || raw.contains(['\'', '"', '`'])
-    {
-        return raw.into();
-    }
-    let mut header = String::with_capacity(raw.len());
-    for line in raw
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-    {
-        header.push_str(line);
-        header.push('\n');
-    }
-    header.into()
-}
-
 fn signature(node: Node, source: &[u8], kind: SymKind) -> String {
     let start = node.start_byte();
     let mut walker = node.walk();
@@ -5747,32 +5783,68 @@ fn signature(node: Node, source: &[u8], kind: SymKind) -> String {
         let raw = String::from_utf8_lossy(&source[start..header.end_byte().min(source.len())]);
         return tidy_brackets(&facts::normalize_space(&raw));
     }
-    let body = if kind == SymKind::Option {
-        node.child_by_field_name("value")
-            .and_then(|value| value.child_by_field_name("body"))
-            .map(|body| body.start_byte())
-    } else {
-        body_start(node, source)
-    };
+    let body = header_end(node, source, kind);
     let end = body.unwrap_or_else(|| node.end_byte()).max(start);
     let raw = String::from_utf8_lossy(&source[start..end.min(source.len())]);
     let raw = match body {
         Some(_) => raw.as_ref(),
         None => raw.split(['{', '\n']).next().unwrap_or_default(),
     };
-    let header = if matches!(
-        node.kind(),
-        "class_declaration" | "abstract_class_declaration"
-    ) && node.child_by_field_name("type_parameters").is_some()
-    {
-        class_header(raw)
-    } else {
-        raw.into()
-    };
-    let text = tidy_brackets(&facts::normalize_space(&header));
+    let text = tidy_brackets(&facts::normalize_space(raw));
     text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
         .trim_end_matches(" =")
         .to_owned()
+}
+
+/// JavaScript, TypeScript or a component file whose scripts are one of them.
+fn is_javascript_path(path: &str) -> bool {
+    path.rsplit('.').next().is_some_and(|extension| {
+        [
+            "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "ets", "vue", "svelte", "astro",
+            "html", "htm",
+        ]
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+    })
+}
+
+/// Where the header of a definition ends at a body.
+fn header_end(node: Node, source: &[u8], kind: SymKind) -> Option<usize> {
+    if kind == SymKind::Option {
+        return node
+            .child_by_field_name("value")
+            .and_then(|value| value.child_by_field_name("body"))
+            .map(|body| body.start_byte());
+    }
+    body_start(node, source)
+}
+
+/// Header of a JavaScript or TypeScript definition, up to the body of the function it names.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+fn script_signature(node: Node, source: &[u8], kind: SymKind) -> Option<String> {
+    let text = |from: usize, to: usize| std::str::from_utf8(&source[from..to]).ok();
+    let body = header_end(node, source, kind);
+    let value = value_body(node).unwrap_or(node.end_byte());
+    let header = text(node.start_byte(), body.unwrap_or(value))?;
+    let rest = match body {
+        Some(_) => None,
+        None => Some(text(value, node.end_byte())?),
+    };
+    Some(super::lang::typescript::header(header, rest, kind))
+}
+
+/// Where the body of the function starts that a JavaScript or TypeScript name is bound to.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+fn value_body(node: Node) -> Option<usize> {
+    let field = match node.kind() {
+        "variable_declarator" | "public_field_definition" | "field_definition" => "value",
+        "assignment_expression" => "right",
+        _ => return None,
+    };
+    node.child_by_field_name(field)
+        .filter(|value| matches!(value.kind(), "arrow_function" | "function_expression"))
+        .and_then(|value| value.child_by_field_name("body"))
+        .map(|body| body.start_byte())
 }
 
 /// The parser's body boundary, or the opening brace of a Go structural type.
@@ -5896,6 +5968,11 @@ pub(in crate::extract) fn compact_parameters(signature: &str, name: &str, max: u
     let Some(open) = rest.find('(').map(|offset| name_end + offset) else {
         return signature.to_owned();
     };
+    compact_list(signature, open)
+}
+
+/// `signature` with the parameters behind the bracket at `open` shrunk to labels and names.
+pub(in crate::extract) fn compact_list(signature: &str, open: usize) -> String {
     let mut depth = 0i32;
     let mut close = None;
     let mut cuts = vec![open + 1];

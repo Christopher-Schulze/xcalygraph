@@ -106,6 +106,7 @@ pub fn extract(
         dynamic_names: Vec::new(),
         bindings: Vec::new(),
         arrow_params: Vec::new(),
+        returned: None,
         last_assertion: None,
         callback_candidates: Vec::new(),
         fields: Vec::new(),
@@ -406,8 +407,8 @@ struct Frame {
     start: usize,
     end: usize,
     parent: Option<usize>,
-    /// Simple callback alias in the function's return annotation.
-    return_alias: Option<usize>,
+    /// Named or written function type in the function's return annotation.
+    returned: Option<ReturnedType>,
     /// Catch-clause body span (statement block start/end), for local bounds.
     body_start: usize,
     body_end: usize,
@@ -443,6 +444,8 @@ struct RawDef {
     ambient: bool,
     /// Function declaration directly in a block or the program (definitions map).
     direct: bool,
+    /// Body of the function a variable, field or member is bound to.
+    value_body: Option<usize>,
     /// Enclosing statement_block/program frame at creation (definitions map).
     block_frame: Option<usize>,
     /// Innermost frame at recording (js_bound walks, lexical_names).
@@ -589,7 +592,9 @@ enum IfaceMember {
         /// Plain predefined value type, with its optional marker.
         value: Option<(String, bool)>,
     },
-    /// Computed name, call or construct signature: no member identity.
+    /// Call signature with the result it declares.
+    Call(Option<(usize, usize)>),
+    /// Computed name or construct signature: no member identity.
     Unnamed,
 }
 
@@ -646,6 +651,8 @@ struct Skim<'a> {
     /// Direct parameters of each parsed arrow or function expression (finish_call rewrites
     /// the simple untyped ones through the callback rule).
     arrow_params: Vec<ArrowParams>,
+    /// Result type of the annotation read last, taken by its function.
+    returned: Option<ReturnedType>,
     /// Last top-level `as Type` assertion of the current expression: (type end byte, type).
     /// `record_declarator` consumes it when it ends the declarator's value.
     last_assertion: Option<(usize, TypeInfo)>,
@@ -866,6 +873,15 @@ struct PairMethod {
 }
 
 /// A parsed type as the binding and field rules read it.
+/// Where the result a function declares can type the function it returns.
+#[derive(Clone, Copy)]
+enum ReturnedType {
+    /// Start of `Handler` or `Handler<Env>`.
+    Named(usize),
+    /// Span of `(event: Event) => void`.
+    Function(usize, usize),
+}
+
 #[derive(Clone)]
 struct TypeInfo {
     start: usize,
@@ -1173,7 +1189,7 @@ impl<'a> Skim<'a> {
             start,
             end: start,
             parent,
-            return_alias: None,
+            returned: None,
             body_start: 0,
             body_end: 0,
             module_name: None,
@@ -1415,6 +1431,7 @@ impl<'a> Skim<'a> {
             direct: false,
             anchor_start: start,
             body_start: None,
+            value_body: None,
             module_exports_fn: false,
             block_frame: self.block_frame(),
             frame: self.current_frame(),
@@ -1862,14 +1879,9 @@ impl<'a> Skim<'a> {
                     if self.is_ts
                         && matches!(shape, Shape::Arrow { .. } | Shape::Function { .. })
                         && let Some(owner) = self.frames[self.current_frame()].parent
-                        && let Some(from) = self.frames[owner].return_alias
-                        && let Some(alias) = self.token_at(from)
+                        && let Some(returned) = self.frames[owner].returned
+                        && let Some(chain) = self.returned_chain(returned)
                     {
-                        let chain = format!(
-                            "{}#return,{}",
-                            facts::CHAIN_QUALIFIER_PREFIX,
-                            self.text(alias)
-                        );
                         self.type_callback_params(&chain, 0, &shape);
                     }
                     return self.end_statement(Ends::Expression);
@@ -2638,6 +2650,7 @@ impl<'a> Skim<'a> {
             self.record_value_return(start, value.as_ref());
             let def = RawDef {
                 export_wrapper: !self.wrappers.is_empty(),
+                value_body: value.as_ref().and_then(function_body),
                 ..self.raw_def(
                     if function {
                         SymKind::Fn
@@ -2764,11 +2777,15 @@ impl<'a> Skim<'a> {
         self.expect_punct(b'(')?;
         let params = self.parse_params()?;
         self.expect_punct(b')')?;
+        self.returned = None;
         let return_type = if self.eat_punct(b':') {
             self.parse_return_type()?
         } else {
             None
         };
+        if !generator {
+            self.frames[frame].returned = self.returned.take();
+        }
         if !declaration {
             let complex = params.iter().any(|param| param.complex);
             let slots = params
@@ -2786,15 +2803,6 @@ impl<'a> Skim<'a> {
             .at_punct(b'{')
             .then(|| self.peek_code().map(|token| token.start as usize))
             .flatten();
-        if declaration
-            && !generator
-            && let Some((from, to)) = return_type
-            && self
-                .token_at(from)
-                .is_some_and(|token| token.kind == Tok::Word && token.end as usize == to)
-        {
-            self.frames[frame].return_alias = Some(from);
-        }
         if body_start.is_some() {
             self.parse_block(!declaration || !self.plain_export(start))?;
         } else if declaration && !generator && self.is_ts {
@@ -3350,8 +3358,27 @@ impl<'a> Skim<'a> {
             return Ok(None);
         }
         let start = self.peek_code().ok_or(())?.start as usize;
-        self.parse_type()?;
+        let info = self.parse_type()?;
+        self.returned = if info.function {
+            Some(ReturnedType::Function(start, self.last_end))
+        } else {
+            info.single_ident.map(|_| ReturnedType::Named(start))
+        };
         Ok(Some((start, self.last_end)))
+    }
+
+    /// Callee chain of a function returned where the current function declares its result.
+    fn returned_chain(&self, returned: ReturnedType) -> Option<String> {
+        match returned {
+            ReturnedType::Function(from, to) => Some(typescript::typed_chain(self.slice(from, to))),
+            ReturnedType::Named(from) => self.token_at(from).map(|name| {
+                format!(
+                    "{}#return,{}",
+                    facts::CHAIN_QUALIFIER_PREFIX,
+                    self.text(name)
+                )
+            }),
+        }
     }
 
     /// `import("mod").Name`: member syntax without type names. Type arguments do not parse.
@@ -3653,7 +3680,7 @@ impl<'a> Skim<'a> {
             TypeForm::Union(parts) => union_field_text(parts, optional, '|'),
             TypeForm::Intersection(parts) => union_field_text(parts, optional, '&'),
             TypeForm::Complex => String::new(),
-            TypeForm::Plain => engine::type_name(self.slice(info.start, info.end)),
+            TypeForm::Plain => typescript::field_type(self.slice(info.start, info.end)),
         }
     }
 
@@ -3999,6 +4026,7 @@ impl<'a> Skim<'a> {
         {
             self.defs.push(RawDef {
                 owner: Some(engine::type_name("module")),
+                value_body: body_start,
                 ..self.raw_def(
                     SymKind::Method,
                     name,
@@ -4044,6 +4072,7 @@ impl<'a> Skim<'a> {
         };
         self.defs.push(RawDef {
             owner,
+            value_body: body_start,
             ..self.raw_def(
                 kind,
                 &name,
@@ -4186,18 +4215,13 @@ impl<'a> Skim<'a> {
             self.expect_punct(b'(')?;
             let params = self.parse_params()?;
             self.expect_punct(b')')?;
+            self.returned = None;
             let return_type = if self.eat_punct(b':') {
                 self.parse_return_type()?
             } else {
                 None
             };
-            if let Some((from, to)) = return_type
-                && self
-                    .token_at(from)
-                    .is_some_and(|token| token.kind == Tok::Word && token.end as usize == to)
-            {
-                self.frames[frame].return_alias = Some(from);
-            }
+            self.frames[frame].returned = self.returned.take();
             let complex = params.iter().any(|param| param.complex);
             let slots = params
                 .iter()
@@ -4217,7 +4241,14 @@ impl<'a> Skim<'a> {
         if self.at_punct(b'{') {
             self.parse_block(true)?;
         } else {
-            self.nested(Self::parse_assignment_expr)?;
+            let body = self.nested(Self::parse_assignment_expr)?;
+            if self.is_ts
+                && callback(&body).is_some()
+                && let Some(returned) = self.frames[frame].returned
+                && let Some(chain) = self.returned_chain(returned)
+            {
+                self.type_callback_params(&chain, 0, &body);
+            }
         }
         let end = self.last_end;
         self.pop_frame(end);
@@ -5521,11 +5552,13 @@ impl<'a> Skim<'a> {
         self.expect_punct(b'(')?;
         let params = self.parse_params()?;
         self.expect_punct(b')')?;
+        self.returned = None;
         let return_type = if self.eat_punct(b':') {
             self.parse_return_type()?
         } else {
             None
         };
+        self.frames[frame].returned = self.returned.take();
         let body_start = self
             .at_punct(b'{')
             .then(|| self.peek_code().map(|token| token.start as usize))
@@ -5814,7 +5847,7 @@ impl<'a> Skim<'a> {
                     "field_definition"
                 };
                 let def = RawDef {
-                    body_start: None,
+                    value_body: value.as_ref().and_then(function_body),
                     ..self.raw_def(
                         SymKind::Method,
                         &name,
@@ -5887,6 +5920,14 @@ impl<'a> Skim<'a> {
         }
         let body_start = self.expect_punct(b'{')?.start as usize;
         let members = self.parse_type_members(true)?;
+        let result = typescript::agreed_result(members.iter().filter_map(|member| {
+            let IfaceMember::Call(result) = member else {
+                return None;
+            };
+            let result = result.map(|(from, to)| self.slice(from, to));
+            Some(result.map_or_else(String::new, |text| engine::result_type(self.path, text)))
+        }));
+        self.returns.extend(result.map(|result| (start, result)));
         self.iface_members.push((start, members));
         let def = RawDef {
             body_start: Some(body_start),
@@ -5916,7 +5957,8 @@ impl<'a> Skim<'a> {
 
     fn parse_type_member(&mut self, interface: bool) -> SkimResult<IfaceMember> {
         let start = self.peek_code().ok_or(())?.start as usize;
-        if self.at_word("new") && (self.peek_punct2(b'(') || self.peek_punct2(b'<')) {
+        let construct = self.at_word("new") && (self.peek_punct2(b'(') || self.peek_punct2(b'<'));
+        if construct {
             self.next_code()?;
         }
         if self.at_punct(b'(') || self.at_punct(b'<') {
@@ -5926,10 +5968,16 @@ impl<'a> Skim<'a> {
             self.expect_punct(b'(')?;
             self.type_level(Self::parse_params)?;
             self.expect_punct(b')')?;
-            if self.eat_punct(b':') {
-                self.parse_return_type()?;
-            }
-            return Ok(IfaceMember::Unnamed);
+            let result = if self.eat_punct(b':') {
+                self.parse_return_type()?
+            } else {
+                None
+            };
+            return Ok(if construct {
+                IfaceMember::Unnamed
+            } else {
+                IfaceMember::Call(result)
+            });
         }
         let mapped_sign = self.at_punct(b'-') || self.at_punct(b'+');
         if mapped_sign {
@@ -6032,6 +6080,7 @@ impl<'a> Skim<'a> {
                 .filter(|info| {
                     info.predefined
                         || info.path_name.is_some()
+                        || info.single_ident.is_some()
                         || matches!(info.form, TypeForm::Union(_) | TypeForm::Intersection(_))
                 })
                 .map(|info| self.field_type_text(info, optional))
@@ -7147,29 +7196,14 @@ impl<'a> Skim<'a> {
             let exported = (hooks.exported)(&definition);
             let flags = (hooks.flags)(&definition, &context) | inherited;
             let prefix = (hooks.signature_prefix)(kind, node_text);
-            let raw_end = def.body_start.unwrap_or(def.end);
-            let raw = match def.body_start {
-                Some(_) => self.slice(def.start, raw_end).to_owned(),
-                None => self
-                    .slice(def.start, raw_end)
-                    .split(['{', '\n'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
-            };
-            let header = if self.is_ts && kind == SymKind::Class {
-                engine::class_header(&raw)
-            } else {
-                std::borrow::Cow::Borrowed(raw.as_str())
-            };
-            let signature_text = engine::tidy_brackets(&facts::normalize_space(&header))
-                .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
-                .trim_end_matches(" =")
-                .to_owned();
-            let signature = facts::clip(
-                &engine::compact_parameters(&format!("{prefix}{signature_text}"), &def.name, 160),
-                160,
+            let value = def.value_body.unwrap_or(def.end);
+            let written = typescript::header(
+                self.slice(def.start, def.body_start.unwrap_or(value)),
+                def.body_start.is_none().then(|| self.slice(value, def.end)),
+                kind,
             );
+            let written = typescript::compact(format!("{prefix}{written}"), &def.name, 160);
+            let signature = facts::clip(&engine::compact_parameters(&written, &def.name, 160), 160);
             let line = self.line_at(if kind == SymKind::Alias {
                 def.name_byte
             } else {
@@ -7523,7 +7557,7 @@ impl<'a> Skim<'a> {
         let mut identity = String::from("interface_members:");
         for member in members {
             match member {
-                IfaceMember::Unnamed => return None,
+                IfaceMember::Call(_) | IfaceMember::Unnamed => return None,
                 IfaceMember::Index(index, value) => {
                     if !matches!(index.as_str(), "string" | "number")
                         || !matches!(
@@ -8212,6 +8246,10 @@ fn callback(shape: &Shape) -> Option<(usize, usize, &'static str, Option<usize>)
         } if *node_kind != "generator_function" => Some((*start, *end, node_kind, *body_start)),
         _ => None,
     }
+}
+
+fn function_body(shape: &Shape) -> Option<usize> {
+    callback(shape).and_then(|(.., body)| body)
 }
 
 fn is_predefined_word(text: &str) -> bool {

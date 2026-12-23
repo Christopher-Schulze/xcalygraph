@@ -979,6 +979,22 @@ mod tests {
         ),
         (
             "x.ts",
+            "type H<E> = (c: Ctx<E>, next: () => void, o?: { a: (x: A) => B }) => R;\ntype Q = (a: 'x', b: B) => R;\ntype O = ((c: C) => R) | null;\nexport type P = <T>(c: C) => R;\nconst a = (o: O): H<E> => async function a(c, next) { return c.x(); };\nconst b = (o: O): H => (c, next) => c.x();\nfunction d(): (e: E) => void { return (e) => e.x(); }\nconst e = function (): H { return function (c) { c.x(); }; };\nclass K { m(): H<E> { return (c) => c.x(); } get g(): H { return (c) => c.x(); } }\nfunction f(): H { if (a) { return (c) => c.x(); } const g = (c) => c.x(); return g; }\nconst h = (): a.H => (c) => c.x();\nconst i = (): ((c: C) => R) => (c) => c.x();\nconst j = (): H => ((c) => c.x());\nfunction* k(): H { return (c) => c.x(); }\nconst l = (): H => (): H => (c) => c.x();\n",
+        ),
+        (
+            "x.ts",
+            "export const wide = <\n  Input,\n  // the \"path\"\n  P extends { in: { a: 'x>' } } = { in: { a: 'x>' } },\n  /* c */ F extends (v: Input) => any = (v: Input) => any,\n>(\n  target: Input, /* t */\n  run: F, late?: Array<{ a: number }>\n): Pool<Input, P, F> => {\n  return pool;\n};\nconst short = <V extends { a: B }>(o: V, c: C) => c.go(o, {\n  a: 1\n});\nclass Box<T extends { a: string } = { a: string }> extends Base<T> { hold = async <V extends { b: B }>(\n  v: V\n) => { v; }; wait = 1; }\nconst named = async function named<T>(\n  a: { b: T }\n) { return a; };\nconst url = \"http://a/*b\";\n",
+        ),
+        (
+            "x.js",
+            "exports.run = function (\n  { a },\n  b // last\n) { return b; };\nA.prototype.go = (a, {b}) => a;\nmodule.exports = function make({ a }, b) {};\nconst f = ({ a } = {}) => a;\nclass K { m = ({ a }) => a; n({ a }, /* x */ b) {} }\n",
+        ),
+        (
+            "x.ts",
+            "interface Route<T, E extends { a: B } = { a: B }> { <R>(p: string, h?: H<R>): T; (p: B): T; new (q: C): D }\ninterface Mixed { (a: A): B; (a: B): C; go(): D }\ninterface Bare { (a: A); }\ninterface Same { (a: A): Promise<B>; (b: B): B; repo: Repo<User>; 'x': Repo<User, ns.B>; deep: Repo<Box<User>>; lit: Repo<'a'>; map?: Map<string, User>; list: Array<User> }\nclass App { get: Route<this>; put!: Route<this, B>; private box: Box< User >; all: ns.Route<this>; constructor(private repo: Repo<User>) {} }\n",
+        ),
+        (
+            "x.ts",
             "const make = ({ a }: { a?: number } = {}): Pool => pool;\nexport const held = function (): Pool { return pool; };\nabstract class A { hold = (): Pool => pool; abstract cut(): Pool; \"odd\"(): Pool { return pool; } }\ninterface I { chain(): this; \"x\"(): Pool }\ndeclare function far(): Pool;\nfunction outer() { const inner = (): Pool => pool; return inner; }\n",
         ),
         (

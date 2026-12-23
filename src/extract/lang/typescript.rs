@@ -8,7 +8,9 @@ use crate::domain::facts::{FLAG_DECLARATION, Import, SymKind, Symbol};
 use crate::domain::filetype::FileType;
 use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
-use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion, unquote};
+use crate::extract::engine::{
+    Definition, FileContext, Hooks, ImportExpansion, compact_list, tidy_brackets, unquote,
+};
 
 #[cfg(feature = "lang-typescript")]
 #[path = "typescript_number.rs"]
@@ -622,10 +624,7 @@ pub(crate) fn field_type_identity(node: tree_sitter::Node, source: &[u8]) -> Opt
         "intersection_type" => (TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX, '&'),
         "array_type" | "tuple_type" | "parenthesized_type" => return None,
         _ => {
-            return node
-                .utf8_text(source)
-                .ok()
-                .map(crate::extract::engine::type_name);
+            return node.utf8_text(source).ok().map(field_type);
         }
     };
     if has_optional_field_marker(node, source) {
@@ -640,6 +639,38 @@ pub(crate) fn field_type_identity(node: tree_sitter::Node, source: &[u8]) -> Opt
         return None;
     }
     Some(format!("{prefix}{}", names.join(&separator.to_string())))
+}
+
+/// Type of a field: `Route<this>` keeps its plain arguments, a call of the field may give one.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn field_type(text: &str) -> String {
+    let name = crate::extract::engine::type_name(text);
+    let text = crate::domain::facts::normalize_space(text);
+    let plain = |argument: &str| {
+        let argument = argument.trim();
+        !argument.is_empty()
+            && argument
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.'))
+    };
+    let kept = text
+        .strip_prefix(name.as_str())
+        .and_then(|rest| rest.strip_prefix('<')?.strip_suffix('>'))
+        .is_some_and(|arguments| arguments.split(',').all(plain));
+    if kept {
+        format!("{}{text}", crate::domain::facts::FULL_TYPE_PREFIX)
+    } else {
+        name
+    }
+}
+
+/// The result every call signature of an interface declares.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn agreed_result(
+    mut results: impl Iterator<Item = String>,
+) -> Option<String> {
+    let first = results.next().filter(|result| !result.is_empty())?;
+    results.all(|result| result == first).then_some(first)
 }
 
 #[cfg(feature = "lang-typescript")]
@@ -2295,6 +2326,127 @@ pub(in crate::extract) fn dynamic_names(
             _ => None,
         })
         .collect()
+}
+
+/// Header of a declaration without its comments. `value` is the text behind the header when no
+/// body starts there; it counts up to its first brace or line end.
+pub(in crate::extract) fn header(head: &str, value: Option<&str>, kind: SymKind) -> String {
+    let typed = matches!(
+        kind,
+        SymKind::Fn | SymKind::Method | SymKind::Class | SymKind::Iface
+    );
+    let first_line = |text: &str| -> usize { text.find(['{', '\n']).unwrap_or(text.len()) };
+    let (head, value) = match value {
+        // No function: the header is the first line of the declaration.
+        Some("") => (&head[..first_line(head)], ""),
+        Some(value) => (head, &value[..first_line(value)]),
+        None => (head, ""),
+    };
+    let head = if typed {
+        without_comments(head)
+    } else {
+        head.into()
+    };
+    let text = format!("{head}{value}");
+    tidy_brackets(&crate::domain::facts::normalize_space(&text))
+        .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
+        .trim_end_matches(" =")
+        .to_owned()
+}
+
+/// `text` with every comment outside string literals replaced by a space.
+fn without_comments(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("//") && !text.contains("/*") {
+        return text.into();
+    }
+    let bytes = text.as_bytes();
+    let mut kept = String::with_capacity(text.len());
+    let (mut from, mut at) = (0, 0);
+    let mut quote = None;
+    while at < bytes.len() {
+        let end = match (quote, bytes[at], bytes.get(at + 1)) {
+            (Some(_), b'\\', _) => {
+                at += 2;
+                continue;
+            }
+            (Some(open), byte, _) => {
+                if byte == open {
+                    quote = None;
+                }
+                None
+            }
+            (None, b'"' | b'\'' | b'`', _) => {
+                quote = Some(bytes[at]);
+                None
+            }
+            (None, b'/', Some(b'/')) => {
+                Some(text[at..].find('\n').map_or(text.len(), |end| at + end))
+            }
+            (None, b'/', Some(b'*')) => Some(
+                text[at + 2..]
+                    .find("*/")
+                    .map_or(text.len(), |end| at + 2 + end + 2),
+            ),
+            _ => None,
+        };
+        let Some(end) = end else {
+            at += 1;
+            continue;
+        };
+        kept.push_str(&text[from..at]);
+        kept.push(' ');
+        (from, at) = (end, end);
+    }
+    kept.push_str(&text[from..]);
+    kept.into()
+}
+
+/// A signature over `max` characters names its type parameters without their constraints and
+/// defaults, then its parameters without their types.
+pub(in crate::extract) fn compact(signature: String, name: &str, max: usize) -> String {
+    if signature.chars().count() <= max {
+        return signature;
+    }
+    let Some(list) = declared_list(&signature, name) else {
+        return signature;
+    };
+    let mut open = list;
+    let mut text = signature;
+    if text[list..].starts_with('<') {
+        let Some((names, length)) =
+            crate::domain::typescript_text::type_parameter_names(&text[list + 1..])
+        else {
+            return text;
+        };
+        let shrunk = names.join(", ");
+        text.replace_range(list + 1..list + 1 + length, &shrunk);
+        open = list + shrunk.len() + 2;
+    }
+    if text.chars().count() > max && text[open..].starts_with('(') {
+        return compact_list(&text, open);
+    }
+    text
+}
+
+/// Where the type parameters or parameters of `name` start: `name<`, `name(`, `name = async (`.
+fn declared_list(signature: &str, name: &str) -> Option<usize> {
+    let word = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$');
+    let end = signature
+        .match_indices(name)
+        .map(|(start, _)| (start, start + name.len()))
+        .find(|&(start, end)| {
+            !signature[..start].ends_with(word) && !signature[end..].starts_with(word)
+        })?
+        .1;
+    let mut rest = &signature[end..];
+    if let Some(value) = rest.strip_prefix(" = ") {
+        rest = value.strip_prefix("async").map_or(value, str::trim_start);
+        if let Some(function) = rest.strip_prefix("function") {
+            rest = function.trim_start().trim_start_matches(word);
+        }
+    }
+    rest.starts_with(['<', '('])
+        .then(|| signature.len() - rest.len())
 }
 
 /// Callee chain of a function whose variable declares the function type `annotation`.

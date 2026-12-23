@@ -51,7 +51,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 229;
+pub const RESOLVE_VERSION: u32 = 230;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -6525,19 +6525,25 @@ impl<'a> Index<'a> {
         if let ["#return", alias] = steps.as_slice() {
             let (types, _) = self.resolve_type(file, Some(imports), scope, alias)?;
             let &[id] = types.as_slice() else { return None };
-            let (generics, params) = self
+            // `E = Env>=(c: Context<E>, next: () => void)`: the list starts at the first `=(`.
+            let recorded = self
                 .source_identity_of_symbol(id)?
-                .strip_prefix("ts-params:")?
-                .rsplit_once('=')?;
-            let ty = typescript_function_parameter(params, param)?;
+                .strip_prefix("ts-params:")?;
+            let (generics, params) = recorded.split_at(recorded.find("=(")?);
+            let ty = typescript_function_parameter(&params[1..], param)?;
             let nominal = ty
                 .split_once('<')
                 .map_or(ty.as_str(), |(name, _)| name)
                 .trim();
             if !is_identifier(nominal)
-                || generics
-                    .split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$')))
-                    .any(|word| word == nominal)
+                || split_type_parts(generics.trim_end_matches('>'))
+                    .iter()
+                    .any(|generic| {
+                        let name = generic.trim_start_matches("const ");
+                        name.split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$')))
+                            .next()
+                            == Some(nominal)
+                    })
             {
                 return None;
             }
@@ -6750,6 +6756,17 @@ impl<'a> Index<'a> {
                     .map(|(types, _)| (types, Confidence::Inferred))
             };
             let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &reference) else {
+                if self.is_ecmascript(file)
+                    && let Some(steps) = reference
+                        .qualifier
+                        .as_deref()
+                        .and_then(chains::receiver_steps)
+                    && let Ok(owner) = self.chain_type(file, imports, &reference, &steps)
+                {
+                    return self
+                        .called_field(&owner, &reference.name)
+                        .map(|types| (types, Confidence::Inferred));
+                }
                 return rust_self();
             };
             let Some(&(callee, _)) = callees.first() else {
@@ -6778,10 +6795,20 @@ impl<'a> Index<'a> {
             if self.symbols[callee as usize].kind.is_type() {
                 return Some((smallvec::smallvec![callee], Confidence::Inferred));
             }
+            let callee_file = self.symbols[callee as usize].file;
             let Some(&result) = self.returns.get(&callee) else {
+                // `const App = (() => class {..})() as { new (): AppType }; type App = AppType`:
+                // the type that shares the name of a constant is what a call of it gives.
+                if self.file_type(callee_file) == Some(FileType::TypeScript)
+                    && self.symbols[callee as usize].kind == SymKind::Const
+                    && reference.qualifier.is_none()
+                {
+                    return self
+                        .resolve_type(file, Some(imports), scope, &reference.name)
+                        .map(|(types, _)| (types, Confidence::Inferred));
+                }
                 return rust_self();
             };
-            let callee_file = self.symbols[callee as usize].file;
             if self.file_type(callee_file) == Some(FileType::Python)
                 && result == "Self"
                 && self.symbols[callee as usize].kind == SymKind::Method

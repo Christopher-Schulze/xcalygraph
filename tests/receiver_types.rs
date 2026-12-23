@@ -1765,3 +1765,114 @@ fn python_contracts_and_super_name_the_declared_member() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// The written result of a function types the parameters of the function it returns; the header
+/// of a generic function hides only its own type parameters.
+#[test]
+fn a_returned_function_learns_its_parameters_from_the_declared_result() -> TestResult {
+    let root = support::exclusive_dir("typescript-returned")?;
+    write(
+        &root,
+        &[
+            (
+                "t.ts",
+                "export class Ctx { go(): void {} }\nexport class Decoy { go(): void {} }\n\
+                 export type Handler<E> = (c: Ctx, next: () => void) => E\n\
+                 export type Shadow<Ctx> = (c: Ctx, next: () => void) => void\n",
+            ),
+            (
+                "use.ts",
+                "import type { Ctx, Decoy, Handler, Shadow } from './t'\n\
+                 export const arrow = (o: string): Handler<string> => async (c, next) => c.go()\n\
+                 export const named = (o: string): Handler<string> => async function n(c, next) { c.go() }\n\
+                 export const written = (): ((c: Ctx) => void) => (c) => c.go()\n\
+                 export class Box { made(): Handler<string> { return (c) => c.go() } }\n\
+                 export const shadowed = (o: string): Shadow<string> => (c, next) => c.go()\n\
+                 export const wide = <V extends { out: string }, // the \"value\"\n  \
+                 W extends { value: string } = { value: string }>(o: V, c: Ctx) => { c.go() }\n\
+                 export const own = <Ctx extends { go(): void }>(o: string, c: Ctx) => { c.go() }\n",
+            ),
+        ],
+    )?;
+    for caller in ["arrow", "named", "Box.made", "wide"] {
+        assert_members(&root, caller, &["go t.ts:1"], &["go t.ts:2", "go :2"])?;
+    }
+    for caller in ["shadowed", "own"] {
+        assert_members(&root, caller, &[], &["go "])?;
+    }
+    let output = support::command(BINARY, &root)
+        .args(["show", "wide", "-C"])
+        .arg(&root)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(
+        text.contains("{ value: string } = { value: string }>(o: V, c: Ctx) =>"),
+        "{text}"
+    );
+    assert!(!text.contains("the \"value\""), "{text}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A field whose interface declares a call gives what every call signature agrees on; a type
+/// parameter stands for the argument written at the field.
+#[test]
+fn a_called_field_gives_the_result_of_its_interface() -> TestResult {
+    let root = support::exclusive_dir("typescript-called-field")?;
+    write(
+        &root,
+        &[
+            (
+                "t.ts",
+                "export interface Route<T> { <R extends object>(path: string, handler: R): T; (path: string): T }\n\
+                 export interface Make<A, B> { (key: string): B }\n\
+                 export interface Fixed { (key: string): User }\n\
+                 export interface Mixed { (key: string): User; (key: number): Decoy }\n\
+                 export interface Built { new (key: string): User }\n\
+                 export class User { run(): void {} }\n\
+                 export class Decoy { run(): void {} }\n\
+                 export class App {\n  get: Route<this>; make: Make<Decoy, User>; fixed: Fixed\n  \
+                 mixed: Mixed; built: Built; other: Make<User, Error>\n  run(): void {}\n}\n",
+            ),
+            (
+                "app.ts",
+                "import type { App as Shape } from './t'\n\
+                 export const App = (() => class {})() as unknown as { new (): Shape }\n\
+                 export type App = Shape\n",
+            ),
+            (
+                "use.ts",
+                "import type { App } from './t'\nimport { App as Made } from './app'\n\
+                 export function chained(a: App) { a.get('/', {}).get('/').run() }\n\
+                 export function kept(a: App) { const next = a.get('/'); next.run() }\n\
+                 export function second(a: App) { a.make('x').run() }\n\
+                 export function plain(a: App) { a.fixed('x').run() }\n\
+                 export function constructed() { const next = new Made().get('/'); next.run() }\n\
+                 export function mixed(a: App) { a.mixed('x').run() }\n\
+                 export function built(a: App) { a.built('x').run() }\n\
+                 export function outside(a: App) { a.other('x').run() }\n",
+            ),
+        ],
+    )?;
+    for caller in ["chained", "kept", "constructed"] {
+        assert_members(
+            &root,
+            caller,
+            &["run t.ts:11"],
+            &["run t.ts:6", "run t.ts:7"],
+        )?;
+    }
+    for caller in ["second", "plain"] {
+        assert_members(
+            &root,
+            caller,
+            &["run t.ts:6"],
+            &["run t.ts:11", "run t.ts:7"],
+        )?;
+    }
+    for caller in ["mixed", "built", "outside"] {
+        assert_members(&root, caller, &[], &["run "])?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

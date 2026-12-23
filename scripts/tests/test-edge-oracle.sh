@@ -338,6 +338,8 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
         "calls\t1\tindex.ts\t4\tdefinitions.ts\t4\tStore\t3\tcaller\tsymbol",
         "calls\t1\tindex.ts\t5\tdefinitions.ts\t2\trun\t3\tcaller\tsymbol",
     ]
+    # The compiler keeps the quotes of `"~run"() {}` in the name of the method.
+    quoted = ["calls\t1\tindex.ts\t4\tdefinitions.ts\t2\t~run\t3\tcaller\tsymbol"]
     lists = {"site-calls": ("1", "0"), "site-types": ("3", "0"), "import-calls": ("1", "0"), "import-types": ("3", "0")}
     # Lines 14, 16 and 17 define `read`: none of them is a use, and the last one, which carries the
     # body, is the target of the call in line 22 and the caller in line 18.
@@ -352,6 +354,7 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
         ("script-import-lists", "typescript", [], lists),
         ("script-merged-names", "typescript", merged, {"site-types": ("3", "1"), "site-calls": ("1", "1")}),
         ("script-merged-names", "typescript", merged[1:], {"site-types": ("3", "0"), "site-calls": ("1", "1")}),
+        ("script-quoted-names", "typescript", quoted, {"site-calls": ("1", "1")}),
     )):
         fixture = repo / "tests/fixtures/oracle" / name
         compiler = fixture / "compiler.json"

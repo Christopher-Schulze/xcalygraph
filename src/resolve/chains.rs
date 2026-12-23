@@ -461,7 +461,52 @@ impl Index<'_> {
             })
             .flatten()
             .or_else(|| self.member_result(types, step.name))
+            .or_else(|| {
+                step.call
+                    .then(|| self.called_field(types, step.name))
+                    .flatten()
+            })
             .ok_or(ChainFailure::Unknown)
+    }
+
+    /// Result of `app.get(..)` where `get: Route<this>` is a field and `interface Route<T>`
+    /// declares `(..): T`: what its call signatures agree on, the argument for a type parameter.
+    pub(super) fn called_field(&self, types: &[u32], name: &str) -> Option<Ids> {
+        types.iter().find_map(|&part| {
+            let (owner, declared) = self
+                .declaring_types(part)
+                .into_iter()
+                .find_map(|owner| Some((owner, *self.field_types.get(&(owner, name))?)))?;
+            let file = self.symbols[owner as usize].file;
+            if self.file_type(file) != Some(FileType::TypeScript) {
+                return None;
+            }
+            let (called, _) = self.resolve_type(file, None, None, declared)?;
+            let &[interface] = called.as_slice() else {
+                return None;
+            };
+            let result = *self.returns.get(&interface)?;
+            let record = &self.symbols[interface as usize];
+            if record.kind != SymKind::Iface {
+                return None;
+            }
+            if self.returns_receiver(record.file, result) {
+                return Some(called);
+            }
+            let parameters = crate::domain::typescript_text::type_parameters(&record.signature)?;
+            let Some(position) = parameters.iter().position(|&name| name == result) else {
+                return self
+                    .resolve_result_type(record.file, None, result)
+                    .map(|(types, _)| types);
+            };
+            let (_, arguments) = declared.strip_suffix('>')?.split_once('<')?;
+            match arguments.split(',').nth(position)?.trim() {
+                "this" => Some(smallvec::smallvec![part]),
+                argument => self
+                    .resolve_type(file, None, None, argument)
+                    .map(|(types, _)| types),
+            }
+        })
     }
 
     /// Linked Rust receivers are evaluated once in lexical byte order. The anchor uses the

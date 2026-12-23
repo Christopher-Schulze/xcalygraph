@@ -1,0 +1,239 @@
+{
+  "provenance": {
+    "generator": "scip-typescript 0.6.2",
+    "source_sha256": {
+      "package.json": "67ff2e84b5881adbae85fc2a331a13caab4edb9b39281362acc797a2be894147",
+      "tsconfig.json": "69ad109fd1ad52a392bd6a94a30a550324fe3be02cfb36b90371c4943edaa256",
+      "definitions.ts": "fe515b6cb4e3e2a4d7fb879a527079bca97d0bb163e7cba532b2c70d52de834a",
+      "index.ts": "3dccc529333552e153d126c13b4d9d4e5a5f54d3f62fa2d723be4f0dd6cd3214"
+    }
+  },
+  "documents": [
+    {
+      "language": "TypeScript",
+      "relative_path": "definitions.ts",
+      "occurrences": [
+        {
+          "range": [
+            0,
+            0,
+            0
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            0,
+            0,
+            4,
+            0
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            0,
+            13,
+            18
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/Store#",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            0,
+            0,
+            3,
+            1
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            1,
+            2,
+            8
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/Store#`\"~run\"`().",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            1,
+            2,
+            19
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            2,
+            2,
+            9
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/Store#`\"~stop\"`().",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            2,
+            2,
+            20
+          ],
+          "TypedEnclosingRange": null
+        }
+      ],
+      "symbols": [
+        {
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/",
+          "documentation": [
+            "```ts\nmodule \"definitions.ts\"\n```"
+          ],
+          "kind": 16
+        },
+        {
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/Store#",
+          "documentation": [
+            "```ts\nclass Store\n```"
+          ],
+          "kind": 7
+        },
+        {
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/Store#`\"~run\"`().",
+          "documentation": [
+            "```ts\n(method) \"~run\"(): void\n```"
+          ],
+          "kind": 26
+        },
+        {
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/Store#`\"~stop\"`().",
+          "documentation": [
+            "```ts\n(method) \"~stop\"(): void\n```"
+          ],
+          "kind": 26
+        }
+      ]
+    },
+    {
+      "language": "TypeScript",
+      "relative_path": "index.ts",
+      "occurrences": [
+        {
+          "range": [
+            0,
+            0,
+            0
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `index.ts`/",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            0,
+            0,
+            5,
+            0
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            0,
+            9,
+            14
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/Store#",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            0,
+            22,
+            37
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            2,
+            16,
+            22
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `index.ts`/caller().",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            2,
+            0,
+            4,
+            1
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            2,
+            23,
+            28
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `index.ts`/caller().(store)",
+          "symbol_roles": 1,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            2,
+            30,
+            35
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/Store#",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            3,
+            2,
+            7
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `index.ts`/caller().(store)",
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            3,
+            8,
+            14
+          ],
+          "TypedRange": null,
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `definitions.ts`/Store#`\"~run\"`().",
+          "TypedEnclosingRange": null
+        }
+      ],
+      "symbols": [
+        {
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `index.ts`/",
+          "documentation": [
+            "```ts\nmodule \"index.ts\"\n```"
+          ],
+          "kind": 16
+        },
+        {
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `index.ts`/caller().",
+          "documentation": [
+            "```ts\nfunction caller(store: Store): void\n```"
+          ],
+          "kind": 17
+        },
+        {
+          "symbol": "scip-typescript npm oracle-script-quoted-names 0.0.0 `index.ts`/caller().(store)",
+          "documentation": [
+            "```ts\n(parameter) store: Store\n```"
+          ],
+          "kind": 37
+        }
+      ]
+    }
+  ]
+}

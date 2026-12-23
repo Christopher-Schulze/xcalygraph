@@ -194,7 +194,8 @@ def descriptor_name(symbol):
     # Last descriptor of a SCIP symbol: `pkg`/Type#method(). -> method
     # rust-analyzer: crate/impl#[`Index<'a>`]method(). ; scip-go: `pkg`/Type#Method().
     match = re.search(r"(`[^`]*`|[^\s#/.:`\[\]()!]+)(?:\([^()]*\))?[.#/:!]?$", symbol)
-    return match.group(1).strip("`") if match else ""
+    # TypeScript keeps the quotes of a method named by a string: `"~request"`().
+    return match.group(1).strip("`").strip("\"'") if match else ""
 
 # Generated files outside the corpus (Go build cache test mains) are not corpus source.
 index["documents"] = [d for d in index["documents"] if not d["relative_path"].startswith("..")]
