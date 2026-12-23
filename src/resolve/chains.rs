@@ -96,6 +96,24 @@ pub(super) fn rust_receiver_steps(qualifier: &str) -> Option<Steps<'_>> {
     split_steps(qualifier, true)
 }
 
+/// `owner!.disk?.cache!` as `owner.disk.cache`; `None` for everything but such a chain of names.
+pub(super) fn without_presence_marks(qualifier: &str) -> Option<String> {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.');
+    let mark = |byte: u8| matches!(byte, b'!' | b'?');
+    let bytes = qualifier.as_bytes();
+    let marked = bytes.iter().any(|&byte| mark(byte))
+        && bytes.iter().enumerate().all(|(at, &byte)| {
+            // A mark follows a name and ends it.
+            plain(byte)
+                || mark(byte)
+                    && at > 0
+                    && bytes
+                        .get(at + 1)
+                        .is_none_or(|&next| next == b'.' || mark(next))
+        });
+    marked.then(|| qualifier.replace(['!', '?'], ""))
+}
+
 fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
     if let Some(payload) = qualifier.strip_prefix(crate::domain::facts::CHAIN_QUALIFIER_PREFIX) {
         return (!payload.starts_with('@'))
@@ -607,6 +625,13 @@ impl Index<'_> {
     }
 
     pub(super) fn chain_targets(&self, types: &[u32], name: &str) -> Option<Outcome> {
+        #[cfg(feature = "lang-typescript")]
+        let arms = match self.alias_arms(types) {
+            Some(arms) => Some(self.receiving_arms(&arms, name)?.0),
+            None => None,
+        };
+        #[cfg(feature = "lang-typescript")]
+        let types = arms.as_deref().unwrap_or(types);
         let mut targets: Targets = types
             .iter()
             .flat_map(|&owner| self.members(owner, name))

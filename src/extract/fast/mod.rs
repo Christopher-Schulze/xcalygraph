@@ -995,6 +995,14 @@ mod tests {
         ),
         (
             "x.ts",
+            "export type Node =\n  | A // first\n  | ns.B<T>\n  | null;\ntype Lit = 'a' | B;\ntype Both = (A & B) | C;\nfunction f() { type Inner = A | B; }\nclass K { a: A | null = null; b?: A | B; c: null | undefined | A<B>; d: A & B; e: A[] | null; f: (() => A) | null; g: { a: A }; h: 'x' | A; i: typeof x; j: A['b']; k: | A | B | C; constructor(private m: A | undefined, readonly n?: A | B) {} }\nclass L { l /* c */ : /* d */ A /* e */; }\ninterface I { a: A | null; b?: A | B; c: () => A; d: A[]; e: { a: A }; 'f': [A, B]; g: A extends B ? C : D; h: keyof A; readonly i: A }\n",
+        ),
+        (
+            "x.ts",
+            "class K { #p: any; m(a, ns) { if (this.a instanceof A) { this.a.x(); } if (a.b.c instanceof A && a.b.c.d()) { a.b = 1; a.b.c.x(); } if (this.#p instanceof A) { this.#p.x(); } if (a?.b instanceof A) { a.b.x(); } if (a.b! instanceof A) { a.b.x(); } if (a[0] instanceof A) { a[0].x(); } if (a().b instanceof A) { a().b.x(); } if (a.b instanceof ns.A) { a.b.x(); } if (a . b instanceof A) { a.b.x(); } if (this instanceof A) { this.x(); } if (!(a.b instanceof A)) return; a.b.x(); } }\n",
+        ),
+        (
+            "x.ts",
             "const make = ({ a }: { a?: number } = {}): Pool => pool;\nexport const held = function (): Pool { return pool; };\nabstract class A { hold = (): Pool => pool; abstract cut(): Pool; \"odd\"(): Pool { return pool; } }\ninterface I { chain(): this; \"x\"(): Pool }\ndeclare function far(): Pool;\nfunction outer() { const inner = (): Pool => pool; return inner; }\n",
         ),
         (

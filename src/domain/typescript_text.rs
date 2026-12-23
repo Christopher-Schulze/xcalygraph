@@ -113,6 +113,121 @@ fn top_level(text: &str, wanted: u8) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+/// `text` with every comment outside string literals replaced by a space.
+pub fn without_comments(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("//") && !text.contains("/*") {
+        return text.into();
+    }
+    let bytes = text.as_bytes();
+    let mut kept = String::with_capacity(text.len());
+    let (mut from, mut at) = (0, 0);
+    let mut quote = None;
+    while at < bytes.len() {
+        let end = match (quote, bytes[at], bytes.get(at + 1)) {
+            (Some(_), b'\\', _) => {
+                at += 2;
+                continue;
+            }
+            (Some(open), byte, _) => {
+                if byte == open {
+                    quote = None;
+                }
+                None
+            }
+            (None, b'"' | b'\'' | b'`', _) => {
+                quote = Some(bytes[at]);
+                None
+            }
+            (None, b'/', Some(b'/')) => {
+                Some(text[at..].find('\n').map_or(text.len(), |end| at + end))
+            }
+            (None, b'/', Some(b'*')) => Some(
+                text[at + 2..]
+                    .find("*/")
+                    .map_or(text.len(), |end| at + 2 + end + 2),
+            ),
+            _ => None,
+        };
+        let Some(end) = end else {
+            at += 1;
+            continue;
+        };
+        kept.push_str(&text[from..at]);
+        kept.push(' ');
+        (from, at) = (end, end);
+    }
+    kept.push_str(&text[from..]);
+    kept.into()
+}
+
+/// The alternatives of a written type besides `null` and `undefined`.
+pub fn arms(text: &str) -> Vec<&str> {
+    let mut arms = split(text, b'|');
+    arms.retain(|arm| !matches!(*arm, "null" | "undefined" | "void" | "never"));
+    arms
+}
+
+/// Whether a written type names `null` or `undefined` beside other alternatives.
+#[cfg(feature = "lang-typescript")]
+pub fn is_nullable(text: &str) -> bool {
+    split(text, b'|')
+        .iter()
+        .any(|arm| matches!(*arm, "null" | "undefined"))
+}
+
+/// The parts of `A & B`.
+#[cfg(feature = "lang-typescript")]
+pub fn intersected(text: &str) -> Vec<&str> {
+    split(text, b'&')
+}
+
+fn split(text: &str, separator: u8) -> Vec<&str> {
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for end in top_level(text, separator).chain(std::iter::once(text.len())) {
+        parts.push(text[start..end].trim());
+        start = (end + 1).min(text.len());
+    }
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// `Store`, `ns.Store` or `Store<T>` without its arguments.
+pub fn plain_name(text: &str) -> Option<&str> {
+    let name = match text.split_once('<') {
+        Some((name, rest)) => {
+            let (_, length) = type_parameter_names(rest)?;
+            (rest.len() == length + 1).then_some(name)?
+        }
+        None => text,
+    };
+    let word = |part: &str| {
+        part.starts_with(|ch: char| !ch.is_ascii_digit())
+            && part
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+    };
+    name.split('.').all(word).then_some(name)
+}
+
+pub fn plain_names<'t>(parts: &[&'t str]) -> Option<Vec<&'t str>> {
+    (parts.len() > 1)
+        .then(|| parts.iter().map(|part| plain_name(part)).collect())
+        .flatten()
+}
+
+/// The arms of a union of named types, as `A|B`.
+pub fn arm_names(arms: &[&str]) -> Option<String> {
+    plain_names(arms).map(|names| names.join("|"))
+}
+
+/// The arms of `type A = B | C<D>`.
+pub fn union_alias(declaration: &str) -> Option<String> {
+    let equals = top_level(declaration, b'=').next()?;
+    let value = crate::domain::facts::normalize_space(&declaration[equals + 1..]);
+    arm_names(&arms(value.trim_end_matches(';')))
+}
+
 /// Type parameters of `interface Route<T, E extends Env = Env>`: `T` and `E`, none without a
 /// list. `None` for a clipped list.
 pub fn type_parameters(signature: &str) -> Option<Vec<&str>> {

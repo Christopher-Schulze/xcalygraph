@@ -1959,8 +1959,10 @@ fn collect(
                         #[cfg(feature = "lang-typescript")]
                         {
                             entry.type_name = if super::lang::typescript::is_typescript_path(path) {
-                                super::lang::typescript::field_type_identity(node, source)
-                                    .unwrap_or_default()
+                                super::lang::typescript::field_type(
+                                    text(node),
+                                    super::lang::typescript::is_optional_field(node),
+                                )
                             } else {
                                 declared_type(path, text(node)).unwrap_or_default()
                             };
@@ -4662,6 +4664,16 @@ fn julia_arguments(arguments: Node, source: &[u8]) -> Vec<(u8, String)> {
     result
 }
 
+/// What an alias stands for beyond its header: the parameters of a function type or the arms of
+/// a union.
+pub(super) fn alias_identity(declaration: &str) -> Option<String> {
+    callback_alias(declaration).or_else(|| {
+        let declaration = crate::domain::typescript_text::without_comments(declaration);
+        let arms = crate::domain::typescript_text::union_alias(&declaration)?;
+        Some(format!("{}{arms}", facts::TYPESCRIPT_UNION_ALIAS_PREFIX))
+    })
+}
+
 /// `type Handler<E>` and `c: Context<E>, next: () => void` of
 /// `type Handler<E> = (c: Context<E>, next: () => void) => void`. `None` for every other alias
 /// and for lists with comments or literals, whose brackets close nothing.
@@ -4702,7 +4714,7 @@ fn callback_parts(declaration: &str) -> Option<(&str, &str)> {
 
 /// The display signature stops at the first newline. Preserve the generic
 /// constraints and parameter list of direct callable aliases across files.
-pub(super) fn callback_alias(declaration: &str) -> Option<String> {
+fn callback_alias(declaration: &str) -> Option<String> {
     let (header, params) = callback_parts(declaration)?;
     if params
         .split_once(':')
@@ -4737,7 +4749,7 @@ fn source_definition_identity(path: &str, node: Node, name: &str, source: &[u8])
         ));
     }
     if node.kind() == "type_alias_declaration" {
-        return callback_alias(node.utf8_text(source).ok()?);
+        return alias_identity(node.utf8_text(source).ok()?);
     }
     if node.kind() == "function_expression"
         && let Some(assignment) = node.parent().filter(|parent| {

@@ -506,8 +506,8 @@ enum Joint {
     Start,
     And,
     Or,
-    /// `instanceof` behind the name at this byte.
-    Test(usize),
+    /// `instanceof` behind the name or member chain of this span.
+    Test(usize, usize),
     Other,
 }
 
@@ -518,9 +518,16 @@ impl Joint {
     }
 }
 
-fn plain_name(shape: &Shape) -> Option<usize> {
+/// Span of a name or member access.
+fn name_span(shape: &Shape) -> Option<(usize, usize)> {
     match shape {
-        Shape::Ident { start, .. } => Some(*start),
+        Shape::Ident { start, name } => Some((*start, start + name.len())),
+        Shape::Member {
+            start,
+            name,
+            name_byte,
+            ..
+        } => Some((*start, name_byte + name.len())),
         _ => None,
     }
 }
@@ -888,8 +895,6 @@ struct TypeInfo {
     end: usize,
     /// `Name` or `Name<...>` (the `@literal.iface` shapes).
     single_ident: Option<String>,
-    /// Dotted path for a plain or nested identifier type (`A.B.C`).
-    path_name: Option<String>,
     predefined: bool,
     /// `(name: Type) => Result`.
     function: bool,
@@ -897,7 +902,6 @@ struct TypeInfo {
     element: Option<Box<TypeInfo>>,
     /// Generic container name (`Array`, `Set`, ...) for shadowing checks.
     container_name: Option<String>,
-    form: TypeForm,
 }
 
 /// One call argument; `string` when it is exactly one string literal.
@@ -956,15 +960,6 @@ struct Snapshot {
     named_functions: usize,
     hook_calls: usize,
     iface_members: usize,
-}
-
-#[derive(Clone)]
-enum TypeForm {
-    Plain,
-    Union(Vec<TypeInfo>),
-    Intersection(Vec<TypeInfo>),
-    /// Array, tuple, parenthesized or nested combined type (no field type identity).
-    Complex,
 }
 
 /// Direct parameters of one arrow or function expression: whether a destructured, rest
@@ -3099,16 +3094,14 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_type_union(&mut self) -> SkimResult<TypeInfo> {
-        self.parse_combined_type(b'|', Self::parse_type_intersection, TypeForm::Union)
+        self.parse_combined_type(b'|', Self::parse_type_intersection)
     }
 
-    /// Operands joined by `separator`. The grammar nests a leading separator and every operand
-    /// past the second, so only `A | B` has two directly named parts.
+    /// Operands joined by `separator`.
     fn parse_combined_type(
         &mut self,
         separator: u8,
         operand: fn(&mut Self) -> SkimResult<TypeInfo>,
-        form: fn(Vec<TypeInfo>) -> TypeForm,
     ) -> SkimResult<TypeInfo> {
         let start = self.peek_code().ok_or(())?.start as usize;
         let leading = self.at_type_operator(separator);
@@ -3119,23 +3112,15 @@ impl<'a> Skim<'a> {
         if !leading && !self.at_type_operator(separator) {
             return Ok(first);
         }
-        let mut parts = vec![first];
         while self.at_type_operator(separator) {
             self.next_code()?;
-            parts.push(operand(self)?);
+            operand(self)?;
         }
-        Ok(TypeInfo {
-            form: if leading || parts.len() != 2 {
-                TypeForm::Complex
-            } else {
-                form(parts)
-            },
-            ..self.plain_type(start)
-        })
+        Ok(self.plain_type(start))
     }
 
     fn parse_type_intersection(&mut self) -> SkimResult<TypeInfo> {
-        self.parse_combined_type(b'&', Self::parse_type_postfix, TypeForm::Intersection)
+        self.parse_combined_type(b'&', Self::parse_type_postfix)
     }
 
     fn parse_type_postfix(&mut self) -> SkimResult<TypeInfo> {
@@ -3164,7 +3149,6 @@ impl<'a> Skim<'a> {
             if self.eat_punct(b']') {
                 info = TypeInfo {
                     element: Some(Box::new(info)),
-                    form: TypeForm::Complex,
                     ..self.plain_type(start)
                 };
             } else {
@@ -3181,12 +3165,10 @@ impl<'a> Skim<'a> {
             start,
             end: self.last_end,
             single_ident: None,
-            path_name: None,
             predefined: false,
             function: false,
             element: None,
             container_name: None,
-            form: TypeForm::Plain,
         }
     }
 
@@ -3275,7 +3257,6 @@ impl<'a> Skim<'a> {
                     self.parse_type()?;
                     self.expect_punct(b')')?;
                     Ok(TypeInfo {
-                        form: TypeForm::Complex,
                         ..self.plain_type(start)
                     })
                 }
@@ -3289,7 +3270,6 @@ impl<'a> Skim<'a> {
                 b'[' => {
                     self.parse_tuple_type()?;
                     Ok(TypeInfo {
-                        form: TypeForm::Complex,
                         ..self.plain_type(start)
                     })
                 }
@@ -3508,7 +3488,6 @@ impl<'a> Skim<'a> {
             }
             return Ok(TypeInfo {
                 single_ident: single.map(str::to_owned),
-                path_name: Some(path),
                 ..self.plain_type(start)
             });
         }
@@ -3672,15 +3651,11 @@ impl<'a> Skim<'a> {
     /// Field type text: the TS identity form (union/intersection prefixes)
     /// on TS paths, `declared_type` elsewhere.
     fn field_type_text(&self, info: &TypeInfo, optional: bool) -> String {
-        if !self.is_ts {
-            return engine::declared_type(self.path, self.slice(info.start, info.end))
-                .unwrap_or_default();
-        }
-        match &info.form {
-            TypeForm::Union(parts) => union_field_text(parts, optional, '|'),
-            TypeForm::Intersection(parts) => union_field_text(parts, optional, '&'),
-            TypeForm::Complex => String::new(),
-            TypeForm::Plain => typescript::field_type(self.slice(info.start, info.end)),
+        let text = self.slice(info.start, info.end);
+        if self.is_ts {
+            typescript::field_type(text, optional)
+        } else {
+            engine::declared_type(self.path, text).unwrap_or_default()
         }
     }
 
@@ -4320,7 +4295,7 @@ impl<'a> Skim<'a> {
         let mut alternatives = false;
         let mut conjoined = false;
         let mut shape = self.parse_unary(None)?;
-        let mut name = plain_name(&shape);
+        let mut name = name_span(&shape);
         self.lifted = false;
         loop {
             if self.eat_type_assertion()? {
@@ -4340,7 +4315,7 @@ impl<'a> Skim<'a> {
                 }
             } else if self.at_word("instanceof") {
                 name.filter(|_| before.is_logical())
-                    .map_or(Joint::Other, Joint::Test)
+                    .map_or(Joint::Other, |(start, end)| Joint::Test(start, end))
             } else if self.at_word("in") {
                 Joint::Other
             } else {
@@ -4385,7 +4360,7 @@ impl<'a> Skim<'a> {
             self.nest_depth += 1;
             let operand = self.parse_unary(tight.then_some(group))?;
             self.nest_depth -= 1;
-            name = plain_name(&operand);
+            name = name_span(&operand);
             let relational = matches!(text[0], b'<' | b'>');
             if self.lifted && relational {
                 return Err(());
@@ -4406,7 +4381,7 @@ impl<'a> Skim<'a> {
         conjoined: bool,
         before: Joint,
         after: Joint,
-        name: Option<usize>,
+        name: Option<(usize, usize)>,
     ) {
         let grouped = self.grouped_end == self.last_end;
         for open in &mut self.guards[earlier.end..] {
@@ -4420,14 +4395,13 @@ impl<'a> Skim<'a> {
                 open.guard.end = self.last_end;
             }
         }
-        let word = |byte: usize| {
-            let index = self.token_index_at(byte)?;
-            Some(self.text(&self.tokens[index]).to_owned())
-        };
-        if let (Joint::Test(position), Some(type_name)) = (before, name)
+        if let (Joint::Test(position, end), Some((type_start, type_end))) = (before, name)
             && after.is_logical()
-            && let (Some(name), Some(type_name)) = (word(position), word(type_name))
+            && let (name, type_name) = (self.slice(position, end), self.slice(type_start, type_end))
+            && crate::extract::narrowing::is_name_chain(name)
+            && !type_name.contains('.')
         {
+            let (name, type_name) = (name.to_owned(), type_name.to_owned());
             self.guards.push(OpenGuard {
                 guard: Guard {
                     name,
@@ -6074,15 +6048,8 @@ impl<'a> Skim<'a> {
                 .map(|info| (self.slice(info.start, info.end).to_owned(), optional)),
         };
         if interface {
-            // Other type shapes match the name-only pattern.
             let type_name = type_info
                 .as_ref()
-                .filter(|info| {
-                    info.predefined
-                        || info.path_name.is_some()
-                        || info.single_ident.is_some()
-                        || matches!(info.form, TypeForm::Union(_) | TypeForm::Intersection(_))
-                })
                 .map(|info| self.field_type_text(info, optional))
                 .unwrap_or_default();
             self.fields.push(RawField {
@@ -7235,7 +7202,7 @@ impl<'a> Skim<'a> {
                     identity: format!("ts-local:{}:{}", block.start, block.end),
                 });
             } else if def.node_kind == "type_alias_declaration"
-                && let Some(identity) = engine::callback_alias(self.slice(def.start, def.end))
+                && let Some(identity) = engine::alias_identity(self.slice(def.start, def.end))
                 && let Ok(index) = u32::try_from(symbol_index)
             {
                 source_identities.push(SourceIdentity {
@@ -8459,35 +8426,6 @@ fn ref_priority(kind: RefKind) -> u8 {
         RefKind::Value => 0,
         _ => 1,
     }
-}
-
-fn union_field_text(parts: &[TypeInfo], optional: bool, separator: char) -> String {
-    if optional {
-        return String::new();
-    }
-    let mut names = Vec::new();
-    for part in parts {
-        let Some(path) = &part.path_name else {
-            return String::new();
-        };
-        // The engine names plain type identifiers only.
-        if path.contains('.') {
-            return String::new();
-        }
-        match super::super::lang::typescript::normalize_identifier_name(path) {
-            Some(name) => names.push(name),
-            None => return String::new(),
-        }
-    }
-    if names.len() < 2 {
-        return String::new();
-    }
-    let prefix = if separator == '|' {
-        facts::TYPESCRIPT_UNION_FIELD_TYPE_PREFIX
-    } else {
-        facts::TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX
-    };
-    format!("{prefix}{}", names.join(&separator.to_string()))
 }
 
 /// `engine::type_parts` replica over a type text.

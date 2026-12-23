@@ -51,7 +51,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 230;
+pub const RESOLVE_VERSION: u32 = 231;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -5418,6 +5418,11 @@ impl<'a> Index<'a> {
         } else if self.file_type(file) == Some(FileType::Cpp) && qualifier.contains('[') {
             indexed_qualifier = chains::without_index_segments(qualifier);
             indexed_qualifier.as_ref()
+        } else if self.file_type(file).is_some_and(asserts_presence)
+            && let Some(plain) = chains::without_presence_marks(qualifier)
+        {
+            indexed_qualifier = Cow::Owned(plain);
+            indexed_qualifier.as_ref()
         } else {
             qualifier
         };
@@ -5760,21 +5765,25 @@ impl<'a> Index<'a> {
                 self.receiver_type(file, imports, reference, &chain)
             };
             #[cfg(feature = "lang-typescript")]
-            let receiver = match receiver {
-                Receiver::Composite(branches, confidence) => {
-                    if branches.iter().any(|branch| {
-                        branch
-                            .iter()
-                            .all(|&type_symbol| self.members(type_symbol, name).is_empty())
-                    }) {
-                        return Outcome::Unresolved;
+            let receiver = {
+                let arms = match &receiver {
+                    Receiver::Composite(branches, confidence) => {
+                        Some((branches.clone(), *confidence))
                     }
-                    let mut types: Ids = branches.into_iter().flatten().collect();
-                    types.sort_unstable();
-                    types.dedup();
-                    Receiver::Known(types, confidence)
+                    // Code tells the arms of a named union apart before it calls them.
+                    Receiver::Known(types, _) => self
+                        .alias_arms(types)
+                        .map(|arms| (arms, Confidence::Inferred)),
+                    _ => None,
+                };
+                match arms {
+                    Some((arms, confidence)) => match self.receiving_arms(&arms, name) {
+                        Some((types, true)) => Receiver::Known(types, Confidence::Inferred),
+                        Some((types, false)) => Receiver::Known(types, confidence),
+                        None => return Outcome::Unresolved,
+                    },
+                    None => receiver,
                 }
-                receiver => receiver,
             };
             // Declared type of a single receiver variable: selects among extension overloads.
             let receiver_name = (chain.len() == 1)
@@ -6153,7 +6162,30 @@ impl<'a> Index<'a> {
         {
             return Receiver::Known(types, Confidence::Inferred);
         }
-        let start = if head == "this"
+        // `if (this.disk instanceof Remote) this.disk.fetch()`: the longest tested part of the
+        // chain has the type of the test.
+        let mut fields = &chain[1..];
+        let tested = (self.is_ecmascript(file) && chain.len() > 1)
+            .then(|| {
+                (2..=chain.len()).rev().find_map(|length| {
+                    self.binding(
+                        file,
+                        scope,
+                        &chain[..length].join("."),
+                        reference.line,
+                        reference.byte,
+                    )
+                    .map(|guard| (guard, length))
+                })
+            })
+            .flatten();
+        let start = if let Some((guard, length)) = tested {
+            fields = &chain[length..];
+            match self.bound_type(file, imports, scope, guard) {
+                Some(Some(found)) => Some(found),
+                _ => return Receiver::External,
+            }
+        } else if head == "this"
             && let Some(binding) =
                 self.kotlin_receiver_binding(file, scope, reference.line, reference.byte)
         {
@@ -6195,9 +6227,23 @@ impl<'a> Index<'a> {
             let Some(types) = self.owner_type(file, scope) else {
                 return Receiver::Unknown;
             };
+            // Where a class names its interfaces apart, `super` never means one of them.
+            let class_only = matches!(
+                self.file_type(file),
+                Some(
+                    FileType::JavaScript
+                        | FileType::TypeScript
+                        | FileType::Java
+                        | FileType::CSharp
+                        | FileType::Php
+                )
+            );
             let supers: Ids = types
                 .iter()
                 .flat_map(|owner| self.supertypes.get(owner).into_iter().flatten().copied())
+                .filter(|&parent| {
+                    !class_only || self.symbols[parent as usize].kind != SymKind::Iface
+                })
                 .collect();
             if supers.is_empty() {
                 return Receiver::External;
@@ -6315,7 +6361,7 @@ impl<'a> Index<'a> {
                 Receiver::Unknown
             };
         };
-        for (field_index, field) in chain[1..].iter().enumerate() {
+        for (field_index, field) in fields.iter().enumerate() {
             #[cfg(not(feature = "lang-typescript"))]
             let _ = field_index;
             if types.is_empty() {
@@ -6436,7 +6482,7 @@ impl<'a> Index<'a> {
                 && (field_type.starts_with(facts::TYPESCRIPT_UNION_FIELD_TYPE_PREFIX)
                     || field_type.starts_with(facts::TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX))
             {
-                if field_index + 2 != chain.len() {
+                if field_index + 1 != fields.len() {
                     return Receiver::External;
                 }
                 return self
@@ -7858,7 +7904,7 @@ enum Reach {
 enum Receiver {
     Known(Ids, Confidence),
     #[cfg(feature = "lang-typescript")]
-    Composite(Vec<Vec<u32>>, Confidence),
+    Composite(Vec<Ids>, Confidence),
     External,
     Unknown,
 }
@@ -8841,6 +8887,15 @@ fn static_modifier(signature: &str, name: &str) -> bool {
         search = end;
     }
     false
+}
+
+/// Whether `x!` and `x?` name the same value as `x`.
+fn asserts_presence(language: FileType) -> bool {
+    use FileType::*;
+    matches!(
+        language,
+        JavaScript | TypeScript | Vue | Svelte | Astro | Kotlin | Swift | Dart | CSharp
+    )
 }
 
 /// Whether `word` in front of a member selects the superclass of the enclosing class.

@@ -127,11 +127,9 @@
   name: [(property_identifier) (private_property_identifier)] @name
   value: [(arrow_function) (function_expression)]) @definition.method
 (interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name) @field))
-(interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name type: (type_annotation [(type_identifier) (generic_type) (nested_type_identifier) (predefined_type)] @field.type)) @field))
-(interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name type: (type_annotation [(union_type) (intersection_type)] @field.type)) @field))
+(interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name type: (type_annotation (_) @field.type)) @field))
 (interface_declaration body: (interface_body (property_signature name: [(string) (number)] @field.name @field.literal) @field))
-(interface_declaration body: (interface_body (property_signature name: [(string) (number)] @field.name @field.literal type: (type_annotation [(type_identifier) (generic_type) (nested_type_identifier) (predefined_type)] @field.type)) @field))
-(interface_declaration body: (interface_body (property_signature name: [(string) (number)] @field.name @field.literal type: (type_annotation [(union_type) (intersection_type)] @field.type)) @field))
+(interface_declaration body: (interface_body (property_signature name: [(string) (number)] @field.name @field.literal type: (type_annotation (_) @field.type)) @field))
 (required_parameter (accessibility_modifier) pattern: (identifier) @field.name type: (type_annotation (_) @field.type)) @field
 (assignment_expression
   left: (member_expression object: (this) property: (property_identifier) @field.name)

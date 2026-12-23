@@ -22,7 +22,12 @@ impl Guard {
     pub fn binding(self, source: &[u8], scope: Option<u32>) -> Option<Binding> {
         let end = self.end.min(self.start.saturating_add(MAX_GUARDED_BYTES));
         let guarded = source.get(self.start..end)?;
-        let end = first_write(guarded, self.name.as_bytes()).map_or(end, |at| self.start + at);
+        // A write of `a` or `a.b` ends what is known of `a.b.c`.
+        let end = memchr::memchr_iter(b'.', self.name.as_bytes())
+            .chain(std::iter::once(self.name.len()))
+            .filter_map(|length| first_write(guarded, &self.name.as_bytes()[..length]))
+            .min()
+            .map_or(end, |at| self.start + at);
         let visibility = u32::try_from(self.start).ok()?..u32::try_from(end).ok()?;
         (!visibility.is_empty()).then(|| Binding {
             scope,
@@ -100,6 +105,13 @@ fn in_assigned_pattern(text: &[u8]) -> bool {
     text.len() > MAX_PATTERN_BYTES
 }
 
+/// Whether a type test of this expression can type it: `x`, `this.field` or `a.b.#c`.
+pub(super) fn is_name_chain(text: &str) -> bool {
+    text.chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.' | '#'))
+        && text != "this"
+}
+
 /// Guards of a syntax tree.
 pub(super) fn guards(root: tree_sitter::Node, source: &[u8]) -> Vec<Guard> {
     const OPERATOR: &[u8] = b"instanceof";
@@ -110,11 +122,13 @@ pub(super) fn guards(root: tree_sitter::Node, source: &[u8]) -> Vec<Guard> {
                 .parent()
                 .filter(|_| operator.kind() == "instanceof")
                 .filter(|node| node.kind() == "binary_expression")?;
-            let operand = |field| {
-                test.child_by_field_name(field)
-                    .filter(|node| node.kind() == "identifier")
-            };
-            let (left, right) = (operand("left")?, operand("right")?);
+            let left = test
+                .child_by_field_name("left")
+                .filter(|node| matches!(node.kind(), "identifier" | "member_expression"))
+                .filter(|node| node.utf8_text(source).is_ok_and(is_name_chain))?;
+            let right = test
+                .child_by_field_name("right")
+                .filter(|node| node.kind() == "identifier")?;
             let (start, end) = guarded_range(test)?;
             Some(Guard {
                 name: left.utf8_text(source).ok()?.to_owned(),

@@ -837,6 +837,65 @@ fn a_type_test_types_the_name_it_guards() -> TestResult {
     Ok(())
 }
 
+/// A type test of a field types the field, and what lies behind it, until something on the way to
+/// it is written.
+#[test]
+fn a_type_test_types_the_field_it_guards() -> TestResult {
+    let root = support::exclusive_dir("receiver-instanceof-field")?;
+    write(
+        &root,
+        &[(
+            "shapes.ts",
+            "export class Disk { halt() {} }\nexport class Lamp { bulb: Bulb = new Bulb(); halt() {} }\n\
+             export class Bulb { halt() {} }\nexport class Box { item: Disk = new Disk(); #own: any }\n",
+        )],
+    )?;
+    let (disk, lamp, bulb) = ("halt shapes.ts:1", "halt shapes.ts:2", "halt shapes.ts:3");
+    for (body, wanted, unwanted) in [
+        ("if (x.item instanceof Lamp) { x.item.halt() }", lamp, disk),
+        (
+            "if (x.item instanceof Lamp) { x.item.bulb.halt() }",
+            bulb,
+            lamp,
+        ),
+        (
+            "if (!(x.item instanceof Lamp)) { return }\n  x.item.halt()",
+            lamp,
+            disk,
+        ),
+        (
+            "if (x.item instanceof Lamp) { y() } else { x.item.halt() }",
+            disk,
+            lamp,
+        ),
+        (
+            "if (x.item instanceof Lamp) { y() }\n  x.item.halt()",
+            disk,
+            lamp,
+        ),
+        (
+            "if (x.item instanceof Lamp) { x.item = y; x.item.halt() }",
+            disk,
+            lamp,
+        ),
+        (
+            "if (x.item instanceof Lamp) { x = y; x.item.halt() }",
+            disk,
+            lamp,
+        ),
+        ("if (y.item instanceof Lamp) { x.item.halt() }", disk, lamp),
+    ] {
+        let source = format!(
+            "import {{ Box, Disk, Lamp }} from './shapes'\nexport function tested(x: Box, y: any) {{\n  {body}\n}}\n"
+        );
+        write(&root, &[("use.ts", &source)])?;
+        assert_members(&root, "tested", &[wanted], &[unwanted])
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// A method named by a string is a method, and `this["name"]()` calls it.
 #[test]
 fn a_method_named_by_a_string_has_callers() -> TestResult {

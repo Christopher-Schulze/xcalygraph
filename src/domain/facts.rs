@@ -428,6 +428,11 @@ pub const TYPESCRIPT_CALLABLE_IDENTITY_PREFIX: &str = "typescript_callable:v1:";
 /// Prefix of a TypeScript union of source-resolved field type names.
 #[cfg(feature = "lang-typescript")]
 pub const TYPESCRIPT_UNION_FIELD_TYPE_PREFIX: &str = "typescript_union:v1:";
+/// Arm of a recorded union whose field may be absent, so code checks it before a call.
+#[cfg(feature = "lang-typescript")]
+pub const TYPESCRIPT_ABSENT_ARM: &str = "undefined";
+/// Symbol identity of a union alias, followed by `A|B`.
+pub const TYPESCRIPT_UNION_ALIAS_PREFIX: &str = "ts-union:";
 
 /// Prefix of a TypeScript intersection of source-resolved field type names.
 #[cfg(feature = "lang-typescript")]

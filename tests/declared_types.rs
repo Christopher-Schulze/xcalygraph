@@ -501,6 +501,60 @@ fn typescript_unions_reach_every_alternative() -> TestResult {
 }
 
 #[test]
+fn typescript_named_unions_reach_the_arms_that_declare_the_member() -> TestResult {
+    let root = support::exclusive_dir("declared-ts-named-unions")?;
+    fs::write(
+        root.join("a.ts"),
+        "export class Left { run() { return 1 } }\n\
+         export class Right { run() { return 2 } }\n\
+         export class Only { solo() { return 3 } }\n\
+         export type Side =\n  | Left // first\n  | Right;\n\
+         export type Any = Side | Only | null;\n\
+         export type Open = Left | Outside;\n\
+         export type Listed = Left[] | Right;\n\
+         export class Holder { side: Side | null = null; any?: Any; item: Left | null = null }\n\
+         export function named(x: Side) { x.run(); }\n\
+         export function nested(x: Any) { x.run(); }\n\
+         export function apart(x: Any) { x.solo(); }\n\
+         export function field(x: Holder) { x.side!.run(); }\n\
+         export function optional(x: Holder) { x.any?.solo(); }\n\
+         export function nullable(x: Holder) { x.item!.run(); }\n\
+         export function open(x: Open) { x.run(); }\n\
+         export function listed(x: Listed) { x.run(); }\n\
+         export function missing(x: Side) { x.solo(); }\n",
+    )?;
+    let both = ["a.Left.run inferred", "a.Right.run inferred"];
+    for caller in ["named", "nested", "field"] {
+        assert_eq!(calls(&root, caller)?, both, "{caller}");
+    }
+    for caller in ["apart", "optional"] {
+        assert_eq!(calls(&root, caller)?, ["a.Only.solo inferred"], "{caller}");
+    }
+    assert_eq!(calls(&root, "nullable")?, ["a.Left.run exact"]);
+    for caller in ["open", "listed", "missing"] {
+        assert!(calls(&root, caller)?.is_empty(), "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn super_reaches_the_class_and_never_an_interface() -> TestResult {
+    let root = support::exclusive_dir("declared-ts-super")?;
+    fs::write(
+        root.join("a.ts"),
+        "export interface Entity { store(): void }\n\
+         export class Base implements Entity { store() {} }\n\
+         export class Item extends Base implements Entity { store() { super.store(); } }\n\
+         export class Loose extends Outside implements Entity { store() { super.store(); } }\n",
+    )?;
+    assert_eq!(calls(&root, "Item.store")?, ["a.Base.store exact"]);
+    assert!(calls(&root, "Loose.store")?.is_empty());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn python_and_php_unions_are_never_exact() -> TestResult {
     let root = support::exclusive_dir("declared-py-php")?;
     fs::write(

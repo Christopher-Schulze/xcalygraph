@@ -444,7 +444,7 @@ impl<'a> Index<'a> {
         imports: Option<&Imports>,
         scope: Option<u32>,
         type_name: &str,
-    ) -> Option<(Vec<Vec<u32>>, Confidence)> {
+    ) -> Option<(Vec<Ids>, Confidence)> {
         use facts::{
             TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX, TYPESCRIPT_UNION_FIELD_TYPE_PREFIX,
         };
@@ -457,7 +457,14 @@ impl<'a> Index<'a> {
             } else {
                 return None;
             };
-        let names: Vec<&str> = type_name.strip_prefix(prefix)?.split(separator).collect();
+        let mut names: Vec<&str> = type_name.strip_prefix(prefix)?.split(separator).collect();
+        let present = names.len();
+        names.retain(|&name| name != facts::TYPESCRIPT_ABSENT_ARM);
+        let certainty = if names.len() == present {
+            Confidence::Exact
+        } else {
+            Confidence::Inferred
+        };
         if names.len() < 2 || names.iter().any(|name| name.is_empty()) {
             return None;
         }
@@ -474,11 +481,94 @@ impl<'a> Index<'a> {
         let branches = if union {
             types
                 .into_iter()
-                .map(|type_symbol| vec![type_symbol])
+                .map(|type_symbol| smallvec::smallvec![type_symbol])
                 .collect()
         } else {
-            vec![types]
+            vec![Ids::from_vec(types)]
         };
-        Some((branches, Confidence::Exact))
+        Some((branches, certainty))
+    }
+
+    /// The types behind the arms of a union alias, those of nested aliases included. `None` for
+    /// every other type and unless each arm is a type of the project.
+    fn union_arms(&self, symbol: u32) -> Option<Ids> {
+        let names = |symbol: u32| {
+            (self.symbols[symbol as usize].kind == SymKind::Alias)
+                .then(|| {
+                    self.source_identity_of_symbol(symbol)?
+                        .strip_prefix(facts::TYPESCRIPT_UNION_ALIAS_PREFIX)
+                })
+                .flatten()
+        };
+        names(symbol)?;
+        let mut seen: Ids = smallvec::smallvec![symbol];
+        let mut arms = Ids::new();
+        let mut next = 0;
+        while let Some(&current) = seen.get(next) {
+            next += 1;
+            let Some(written) = names(current) else {
+                arms.push(current);
+                continue;
+            };
+            let file = self.symbols[current as usize].file;
+            let scope = Some(current - self.base[file as usize]);
+            for name in written.split('|') {
+                for arm in self.resolve_type(file, None, scope, name)?.0 {
+                    if !seen.contains(&arm) {
+                        seen.push(arm);
+                    }
+                }
+            }
+        }
+        Some(arms)
+    }
+
+    /// The arms of a union that a member `name` can belong to and whether some have none, so the
+    /// code must have told them apart. More members than a dispatch lists give way to the one
+    /// declaration that all of them carry out.
+    pub(super) fn receiving_arms(&self, arms: &[Ids], name: &str) -> Option<(Ids, bool)> {
+        let mut types = Ids::new();
+        let mut narrowed = false;
+        for arm in arms {
+            if arm.iter().any(|&part| !self.members(part, name).is_empty()) {
+                types.extend_from_slice(arm);
+            } else {
+                narrowed = true;
+            }
+        }
+        types.sort_unstable();
+        types.dedup();
+        let mut members: Ids = types
+            .iter()
+            .flat_map(|&part| self.members(part, name))
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        if members.len() <= super::MAX_DISPATCH {
+            return (!types.is_empty()).then_some((types, narrowed));
+        }
+        let (first, others) = types.split_first()?;
+        let others: Vec<Ids> = others
+            .iter()
+            .map(|&part| self.declaring_types(part))
+            .collect();
+        self.declaring_types(*first)
+            .into_iter()
+            .find(|shared| {
+                !self.members_direct(*shared, name).is_empty()
+                    && others.iter().all(|declaring| declaring.contains(shared))
+            })
+            .map(|shared| (smallvec::smallvec![shared], true))
+    }
+
+    /// The arms of `type A = B | C` when the only type of a receiver is such an alias.
+    pub(super) fn alias_arms(&self, types: &[u32]) -> Option<Vec<Ids>> {
+        let &[alias] = types else { return None };
+        let arms = self.union_arms(alias)?;
+        Some(
+            arms.into_iter()
+                .map(|arm| smallvec::smallvec![arm])
+                .collect(),
+        )
     }
 }

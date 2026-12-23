@@ -8,6 +8,7 @@ use crate::domain::facts::{FLAG_DECLARATION, Import, SymKind, Symbol};
 use crate::domain::filetype::FileType;
 use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
+use crate::domain::typescript_text;
 use crate::extract::engine::{
     Definition, FileContext, Hooks, ImportExpansion, compact_list, tidy_brackets, unquote,
 };
@@ -612,40 +613,41 @@ pub(in crate::extract) fn normalize_identifier_name(name: &str) -> Option<String
     identifier.is_match(&decoded).then_some(decoded)
 }
 
-/// Stores flat source type combinations without collapsing them to their first name.
+/// Type of a field, `null` and `undefined` left out: `Left | Right` and `Left & Right` keep their
+/// plain names, `Route<this>` its plain arguments, a call of the field may give one. Empty for
+/// arrays, functions and every other shape that names no type. A union that `optional` or a null
+/// arm lets be absent says so with a last arm.
 #[cfg(feature = "lang-typescript")]
-pub(crate) fn field_type_identity(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
+pub(in crate::extract) fn field_type(text: &str, optional: bool) -> String {
     use crate::domain::facts::{
-        TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX, TYPESCRIPT_UNION_FIELD_TYPE_PREFIX,
+        FULL_TYPE_PREFIX, TYPESCRIPT_ABSENT_ARM, TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX,
+        TYPESCRIPT_UNION_FIELD_TYPE_PREFIX, normalize_space,
     };
-
-    let (prefix, separator) = match node.kind() {
-        "union_type" => (TYPESCRIPT_UNION_FIELD_TYPE_PREFIX, '|'),
-        "intersection_type" => (TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX, '&'),
-        "array_type" | "tuple_type" | "parenthesized_type" => return None,
-        _ => {
-            return node.utf8_text(source).ok().map(field_type);
-        }
+    let text = normalize_space(&typescript_text::without_comments(text));
+    let arms = typescript_text::arms(&text);
+    let [value] = arms.as_slice() else {
+        return typescript_text::arm_names(&arms).map_or_else(String::new, |names| {
+            let absent = if optional || typescript_text::is_nullable(&text) {
+                format!("|{TYPESCRIPT_ABSENT_ARM}")
+            } else {
+                String::new()
+            };
+            format!("{TYPESCRIPT_UNION_FIELD_TYPE_PREFIX}{names}{absent}")
+        });
     };
-    if has_optional_field_marker(node, source) {
-        return None;
+    let parts = typescript_text::intersected(value);
+    if parts.len() > 1 {
+        return typescript_text::plain_names(&parts).map_or_else(String::new, |names| {
+            format!(
+                "{TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX}{}",
+                names.join("&")
+            )
+        });
     }
-    let mut cursor = node.walk();
-    let names: Vec<String> = node
-        .named_children(&mut cursor)
-        .map(|child| simple_type_reference_name(child, source))
-        .collect::<Option<_>>()?;
-    if names.len() < 2 {
-        return None;
+    if typescript_text::plain_name(value).is_none() {
+        return String::new();
     }
-    Some(format!("{prefix}{}", names.join(&separator.to_string())))
-}
-
-/// Type of a field: `Route<this>` keeps its plain arguments, a call of the field may give one.
-#[cfg(feature = "lang-typescript")]
-pub(in crate::extract) fn field_type(text: &str) -> String {
-    let name = crate::extract::engine::type_name(text);
-    let text = crate::domain::facts::normalize_space(text);
+    let name = crate::extract::engine::type_name(value);
     let plain = |argument: &str| {
         let argument = argument.trim();
         !argument.is_empty()
@@ -653,15 +655,36 @@ pub(in crate::extract) fn field_type(text: &str) -> String {
                 .chars()
                 .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.'))
     };
-    let kept = text
+    let kept = value
         .strip_prefix(name.as_str())
         .and_then(|rest| rest.strip_prefix('<')?.strip_suffix('>'))
         .is_some_and(|arguments| arguments.split(',').all(plain));
     if kept {
-        format!("{}{text}", crate::domain::facts::FULL_TYPE_PREFIX)
+        format!("{FULL_TYPE_PREFIX}{value}")
     } else {
         name
     }
+}
+
+/// Whether the field that `annotation` types is written with `?`.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn is_optional_field(node: tree_sitter::Node) -> bool {
+    let Some(annotation) = node
+        .parent()
+        .filter(|parent| parent.kind() == "type_annotation")
+    else {
+        return false;
+    };
+    let Some(field) = annotation.parent() else {
+        return false;
+    };
+    let mut walker = field.walk();
+    let optional = field.children(&mut walker).any(|child| child.kind() == "?");
+    optional
+        && matches!(
+            field.kind(),
+            "property_signature" | "public_field_definition"
+        )
 }
 
 /// The result every call signature of an interface declares.
@@ -671,43 +694,6 @@ pub(in crate::extract) fn agreed_result(
 ) -> Option<String> {
     let first = results.next().filter(|result| !result.is_empty())?;
     results.all(|result| result == first).then_some(first)
-}
-
-#[cfg(feature = "lang-typescript")]
-fn has_optional_field_marker(node: tree_sitter::Node, source: &[u8]) -> bool {
-    let Some(annotation) = node
-        .parent()
-        .filter(|parent| parent.kind() == "type_annotation")
-    else {
-        return false;
-    };
-    let Some(field) = annotation.parent().filter(|parent| {
-        matches!(
-            parent.kind(),
-            "property_signature" | "public_field_definition"
-        )
-    }) else {
-        return false;
-    };
-    let Some(name) = field.child_by_field_name("name") else {
-        return false;
-    };
-    source
-        .get(name.end_byte()..annotation.start_byte())
-        .is_some_and(|between| between.contains(&b'?'))
-}
-
-#[cfg(feature = "lang-typescript")]
-fn simple_type_reference_name(node: tree_sitter::Node, source: &[u8]) -> Option<String> {
-    match node.kind() {
-        "type_identifier" => normalize_identifier_name(node.utf8_text(source).ok()?),
-        "nested_type_identifier" => Some(format!(
-            "{}.{}",
-            simple_type_reference_name(node.child_by_field_name("module")?, source)?,
-            simple_type_reference_name(node.child_by_field_name("name")?, source)?
-        )),
-        _ => None,
-    }
 }
 
 /// Normalize escaped names in the dotted receiver chains accepted by the resolver.
@@ -2343,7 +2329,7 @@ pub(in crate::extract) fn header(head: &str, value: Option<&str>, kind: SymKind)
         None => (head, ""),
     };
     let head = if typed {
-        without_comments(head)
+        typescript_text::without_comments(head)
     } else {
         head.into()
     };
@@ -2352,53 +2338,6 @@ pub(in crate::extract) fn header(head: &str, value: Option<&str>, kind: SymKind)
         .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
         .trim_end_matches(" =")
         .to_owned()
-}
-
-/// `text` with every comment outside string literals replaced by a space.
-fn without_comments(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains("//") && !text.contains("/*") {
-        return text.into();
-    }
-    let bytes = text.as_bytes();
-    let mut kept = String::with_capacity(text.len());
-    let (mut from, mut at) = (0, 0);
-    let mut quote = None;
-    while at < bytes.len() {
-        let end = match (quote, bytes[at], bytes.get(at + 1)) {
-            (Some(_), b'\\', _) => {
-                at += 2;
-                continue;
-            }
-            (Some(open), byte, _) => {
-                if byte == open {
-                    quote = None;
-                }
-                None
-            }
-            (None, b'"' | b'\'' | b'`', _) => {
-                quote = Some(bytes[at]);
-                None
-            }
-            (None, b'/', Some(b'/')) => {
-                Some(text[at..].find('\n').map_or(text.len(), |end| at + end))
-            }
-            (None, b'/', Some(b'*')) => Some(
-                text[at + 2..]
-                    .find("*/")
-                    .map_or(text.len(), |end| at + 2 + end + 2),
-            ),
-            _ => None,
-        };
-        let Some(end) = end else {
-            at += 1;
-            continue;
-        };
-        kept.push_str(&text[from..at]);
-        kept.push(' ');
-        (from, at) = (end, end);
-    }
-    kept.push_str(&text[from..]);
-    kept.into()
 }
 
 /// A signature over `max` characters names its type parameters without their constraints and
