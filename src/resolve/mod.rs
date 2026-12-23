@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 238;
+pub const RESOLVE_VERSION: u32 = 239;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -837,6 +837,11 @@ impl<'a> Index<'a> {
 
     /// Leaves of `const NAME` and `type NAME` behind `Kind.NAME` the one the place asks for.
     fn retain_named(&self, file: u32, kind: RefKind, found: &mut Ids) {
+        // `Limits::max()` in PHP never names the constant `max`.
+        if kind == RefKind::Call && self.file_type(file) == Some(FileType::Php) {
+            found.retain(|symbol| self.symbols[*symbol as usize].kind != SymKind::Const);
+            return;
+        }
         if found.len() < 2 || !self.is_ecmascript(file) {
             return;
         }
@@ -3209,8 +3214,9 @@ impl<'a> Index<'a> {
             // `hook(1)`, `handlers[Open](x)`: the function a variable holds is unknown, the
             // variable is used.
             let mut holds = false;
-            // Ruby writes a constant like a class: `LIMIT`, `Limits::MAX`.
-            if (reference.kind == RefKind::Call
+            // Ruby writes a constant like a class: `LIMIT`, `Limits::MAX`. PHP keeps functions and
+            // constants apart: `limit()` never names a constant.
+            if ((reference.kind == RefKind::Call && file_type != Some(FileType::Php))
                 || (reference.kind == RefKind::Type && file_type == Some(FileType::Ruby)))
                 && matches!(outcome, Outcome::External | Outcome::Unresolved)
                 && let Some(held) = self.held_function(file, imports, reference)
@@ -6322,6 +6328,12 @@ impl<'a> Index<'a> {
                 Receiver::Known(types, confidence) => Some((types, confidence)),
                 Receiver::External => return Receiver::External,
                 _ => return Receiver::Unknown,
+            }
+        } else if head == "static" && self.file_type(file) == Some(FileType::Php) {
+            // The class of the call at run time, so a subclass may answer instead.
+            match self.owner_type(file, scope) {
+                Some(types) => Some((types, Confidence::Inferred)),
+                None => return Receiver::Unknown,
             }
         } else if matches!(head, "self" | "this" | "Self" | "$this") {
             match self.owner_type(file, scope) {

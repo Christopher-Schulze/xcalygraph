@@ -75,9 +75,13 @@ fn lexer(file_type: FileType, source: &[u8]) -> Option<Lexer<'_>> {
         FileType::Kotlin => Some(Lexer::new_kt(source)),
         #[cfg(feature = "lang-swift")]
         FileType::Swift => Some(Lexer::new_sw(source)),
-        FileType::Java | FileType::CSharp | FileType::Groovy | FileType::Dart | FileType::Scala => {
-            Some(Lexer::new(source))
-        }
+        FileType::Php if memchr::memmem::find(source, b"<<<").is_some() => None,
+        FileType::Php
+        | FileType::Java
+        | FileType::CSharp
+        | FileType::Groovy
+        | FileType::Dart
+        | FileType::Scala => Some(Lexer::new(source)),
         _ => None,
     }
 }
@@ -97,6 +101,11 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
     if tokens.iter().any(|token| token.bad) {
         return;
     }
+    let tokens = if file_type == FileType::Php {
+        php_code(text, tokens)
+    } else {
+        tokens
+    };
     let mut words = Words {
         text,
         tokens: &tokens,
@@ -197,6 +206,7 @@ fn reads(words: &Words<'_>, spans: &Spans, facts: &Facts) -> Found {
     };
     let mut found = Found::default();
     let mut reads: Vec<(usize, &str, u32)> = Vec::new();
+    let mut members: FastSet<(Option<u32>, &str, &str)> = FastSet::default();
     let mut directive = 0;
     let mut enumerators = 0;
     for (index, token) in words.tokens.iter().enumerate() {
@@ -212,6 +222,17 @@ fn reads(words: &Words<'_>, spans: &Spans, facts: &Facts) -> Found {
                     .into_iter()
                     .filter(|(_, name)| candidate(name));
                 reads.extend(names.map(|(at, name)| (token.start as usize + at, name, token.line)));
+            }
+            continue;
+        }
+        if file_type == FileType::Php
+            && let Some(owner) = words.php_owner(index)
+        {
+            let scope = scopes.at(token.start as usize);
+            if members.insert((scope, owner, word)) {
+                found
+                    .refs
+                    .push(value(word, Some(owner), scope, token.line, token.start));
             }
             continue;
         }
@@ -273,17 +294,47 @@ fn reads(words: &Words<'_>, spans: &Spans, facts: &Facts) -> Found {
         {
             continue;
         }
-        found.refs.push(Ref {
-            kind: RefKind::Value,
-            name: name.into(),
-            qualifier: None,
-            scope,
-            line,
-            byte,
-            arity: NO_ARITY,
-        });
+        found.refs.push(value(name, None, scope, line, byte));
     }
     found
+}
+
+fn value(name: &str, owner: Option<&str>, scope: Option<u32>, line: u32, byte: u32) -> Ref {
+    Ref {
+        kind: RefKind::Value,
+        name: name.into(),
+        qualifier: owner.map(Into::into),
+        scope,
+        line,
+        byte,
+        arity: NO_ARITY,
+    }
+}
+
+/// The tokens of a PHP file without `#` comments and without the text outside `<?php .. ?>`.
+fn php_code(text: &str, tokens: Vec<Token>) -> Vec<Token> {
+    let bytes = text.as_bytes();
+    let pair = |token: &Token, wanted: &[u8]| bytes[token.start as usize..].starts_with(wanted);
+    let mut outside = true;
+    let mut comment = 0;
+    tokens
+        .into_iter()
+        .filter(|token| {
+            if outside {
+                outside = !pair(token, b"<?");
+                return false;
+            }
+            if token.line == comment && !pair(token, b"?>") {
+                return false;
+            }
+            if token.kind == Tok::Punct && pair(token, b"#") && !pair(token, b"#[") {
+                comment = token.line;
+                return false;
+            }
+            outside = token.kind == Tok::Punct && pair(token, b"?>");
+            !outside
+        })
+        .collect()
 }
 
 /// The symbols around a byte, innermost first.
@@ -539,6 +590,9 @@ impl<'s> Words<'s> {
     }
 
     fn role(&self, index: usize) -> Role {
+        if self.file_type == FileType::Php {
+            return self.php_role(index);
+        }
         let word = self.at(index);
         let before = self.before(index);
         let after = self.at(index + 1);
@@ -590,6 +644,59 @@ impl<'s> Words<'s> {
             return Role::Declared;
         }
         Role::Read
+    }
+
+    /// A bare name in a PHP expression is a constant: locals carry a `$`.
+    fn php_role(&self, index: usize) -> Role {
+        let before = self.before(index);
+        let after = self.at(index + 1);
+        let member = index > 1
+            && (self.operator(index - 2, "->") || self.operator(index - 2, "::"))
+            || self.operator(index + 1, "::");
+        // `LIMIT $row`, `LIMIT|null $row`, `App\LIMIT\Row`, `f(LIMIT: 5)`.
+        let other = matches!(after, "(" | "$" | "\\" | "&")
+            || self
+                .tokens
+                .get(index + 1)
+                .is_some_and(|next| next.kind == Tok::Word)
+                && !matches!(after, "and" | "or" | "xor" | "instanceof" | "as")
+            || (after == ":" && matches!(before, "(" | ","))
+            || (after == "|" && matches!(before, "(" | "," | ":" | "?"));
+        let declared = before == "$"
+            || matches!(
+                before,
+                "new"
+                    | "function"
+                    | "class"
+                    | "interface"
+                    | "trait"
+                    | "enum"
+                    | "const"
+                    | "use"
+                    | "namespace"
+                    | "instanceof"
+                    | "extends"
+                    | "implements"
+                    | "insteadof"
+                    | "goto"
+            );
+        if member || other || declared {
+            Role::Other
+        } else {
+            Role::Read
+        }
+    }
+
+    /// The type in front of a constant or enum case: `Limits::MAX`, `self::MAX`.
+    fn php_owner(&self, index: usize) -> Option<&'s str> {
+        let owner = index.checked_sub(3)?;
+        let named = self.tokens[index].kind == Tok::Word
+            && self.tokens[owner].kind == Tok::Word
+            && self.operator(index - 2, "::")
+            && self.before(owner) != "$"
+            && self.at(index) != "class"
+            && self.at(index + 1) != "(";
+        named.then(|| self.at(owner))
     }
 
     /// Whether types follow their names: `val limit: Int`.

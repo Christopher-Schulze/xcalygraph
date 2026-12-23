@@ -165,8 +165,11 @@ pub fn extract(
         if window[0].kind == Tok::Punct
             && window[1].kind == Tok::Punct
             && window[0].end == window[1].start
-            && bytes.get(window[0].start as usize) == Some(&b'?')
-            && bytes.get(window[1].start as usize) == Some(&b'>')
+            // `*/` without its comment is an error.
+            && matches!(
+                bytes.get(window[0].start as usize..=window[1].start as usize),
+                Some(b"?>" | b"*/")
+            )
         {
             return None;
         }
@@ -1320,6 +1323,34 @@ impl<'a> Skim<'a> {
         false
     }
 
+    /// The `,` or `;` behind the value of a constant or enum case.
+    fn constant_value_end(&self, mut cursor: usize) -> Bail<usize> {
+        let mut prev_primary_end = false;
+        loop {
+            if self.at_end(cursor) || self.punct(cursor, b'#') {
+                return Err(());
+            }
+            let cur_start = self.tok(cursor).kind == Tok::Word
+                || self.punct(cursor, b'$')
+                || matches!(self.tok(cursor).kind, Tok::Str | Tok::Rune | Tok::Number);
+            if prev_primary_end && cur_start {
+                return Err(());
+            }
+            prev_primary_end = matches!(
+                self.tok(cursor).kind,
+                Tok::Word | Tok::Str | Tok::Rune | Tok::Number
+            ) || self.punct(cursor, b')')
+                || self.punct(cursor, b']');
+            if self.opener(cursor) {
+                cursor = self.match_at(cursor)? + 1;
+            } else if self.punct(cursor, b',') || self.punct(cursor, b';') {
+                return Ok(cursor);
+            } else {
+                cursor += 1;
+            }
+        }
+    }
+
     fn parse_const(&mut self, index: usize) -> Bail<()> {
         let mut cursor = index + 1;
         let mut last_name: Option<usize>;
@@ -1334,30 +1365,7 @@ impl<'a> Skim<'a> {
                 return Err(());
             }
             cursor += 1;
-            let mut prev_primary_end = false;
-            loop {
-                if self.at_end(cursor) {
-                    return Err(());
-                }
-                let cur_start = self.tok(cursor).kind == Tok::Word
-                    || self.punct(cursor, b'$')
-                    || matches!(self.tok(cursor).kind, Tok::Str | Tok::Rune | Tok::Number);
-                if prev_primary_end && cur_start {
-                    return Err(());
-                }
-                prev_primary_end = matches!(
-                    self.tok(cursor).kind,
-                    Tok::Word | Tok::Str | Tok::Rune | Tok::Number
-                ) || self.punct(cursor, b')')
-                    || self.punct(cursor, b']');
-                if self.opener(cursor) {
-                    cursor = self.match_at(cursor)? + 1;
-                } else if self.punct(cursor, b',') || self.punct(cursor, b';') {
-                    break;
-                } else {
-                    cursor += 1;
-                }
-            }
+            cursor = self.constant_value_end(cursor)?;
             if self.punct(cursor, b',') {
                 cursor += 1;
                 continue;
@@ -1613,24 +1621,30 @@ impl<'a> Skim<'a> {
         }
         let after_modifiers = cursor;
         if self.word_is(cursor, "case") {
-            let mut at = cursor + 1;
-            if at >= self.sig.len() || self.tok(at).kind != Tok::Word {
+            let name = cursor + 1;
+            if name >= self.sig.len() || self.tok(name).kind != Tok::Word {
                 return Err(());
             }
-            at += 1;
+            let mut at = name + 1;
             if self.punct(at, b'=') {
-                at += 1;
-                while !self.at_end(at) && !self.punct(at, b';') {
-                    if self.opener(at) {
-                        at = self.match_at(at)? + 1;
-                    } else {
-                        at += 1;
-                    }
-                }
+                at = self.constant_value_end(at + 1)?;
             }
             if !self.punct(at, b';') {
                 return Err(());
             }
+            // Behind an attribute the case was read from the attribute on.
+            if index == cursor && index > 0 && self.punct(index - 1, b']') {
+                return Ok(());
+            }
+            self.defs.push(RawDef {
+                name: self.txt(name).to_owned(),
+                kind: SymKind::Const,
+                start: self.tok(index).start as usize,
+                end: self.tok(at).end as usize,
+                name_start: self.tok(name).start as usize,
+                body_brace: None,
+                doc: self.doc_for(index)?,
+            });
             return Ok(());
         }
         let mut var: Option<usize> = None;
@@ -3954,6 +3968,10 @@ mod tests {
         (
             "x.php",
             "<?php\nenum Suit: string { case Hearts = 'H'; case Spades = 'S'; }\n",
+        ),
+        (
+            "x.php",
+            "<?php\n/** Level. */\nenum Level: string\n{\n    // low one\n    case Low = 'low';\n    /** High one. */\n    #[Label('x')]\n    case High = self::BASE . 'x';\n    const BASE = 'a';\n}\n",
         ),
         (
             "x.php",

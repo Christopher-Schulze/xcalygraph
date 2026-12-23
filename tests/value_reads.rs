@@ -267,6 +267,33 @@ const LANGUAGES: &[Language] = &[
             "try { } catch (const E &limit) { use(table[limit]); }",
         ],
     },
+    Language {
+        file: "a.php",
+        source: "<?php\nconst limit = 5;\nclass Limits {\n  const top = 1;\n  const limit = 2;\n  function taken($xs, $n) {\n    BODY\n    return null;\n  }\n}\n",
+        reads: &[
+            "return $n > limit;",
+            "switch ($n) { case limit: return 1; }",
+            "for ($i = 0; $i < limit; $i++) { }",
+            "return $xs[limit];",
+            "return $n > 0 ? limit : 2;",
+            "return $n > self::limit;",
+            "return $n > static::limit;",
+            "return [Limits::limit => 1];",
+            "return match ($n) { Limits::limit => 1 };",
+        ],
+        others: &[
+            "$limit = $n; return $limit;",
+            "return $this->limit;",
+            "return $xs->limit(1);",
+            "return f(limit: 5);",
+            "return self::$limit;",
+            "return Limits::limit();",
+            "# reads limit\n",
+            "return 'limit';",
+            "return function (limit $row) { };",
+            "return new limit;",
+        ],
+    },
 ];
 
 /// Statements whose `show` answer is not `expected` about a use of `limit`.
@@ -322,5 +349,30 @@ fn a_local_or_an_argument_name_is_no_read() -> TestResult {
         false_uses.extend(wrong(language, language.others, false)?);
     }
     assert_eq!(false_uses, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn an_enum_case_and_an_inherited_constant_lead_to_their_declaration() -> TestResult {
+    let root = support::exclusive_dir("value-reads")?;
+    fs::write(
+        root.join("a.php"),
+        "<?php\nclass Base { const TOP = 1; }\nclass Kid extends Base {\n  function own() { return self::TOP; }\n  function late() { return static::TOP; }\n}\nenum Suit { case Hearts; case Spades; }\nfunction red($suit) { return $suit === Suit::Hearts; }\n",
+    )?;
+    let uses = |name: &str| -> Result<Vec<String>, Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .args(["show", name, "-C"])
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?
+            .lines()
+            .filter(|line| line.starts_with("> "))
+            .map(str::to_owned)
+            .collect())
+    };
+    assert_eq!(uses("own")?, ["> Base.TOP a.php:2 uses"]);
+    // A subclass may answer instead, so the late binding is inferred.
+    assert_eq!(uses("late")?, ["> Base.TOP a.php:2 uses?"]);
+    assert!(uses("red")?.contains(&"> Suit.Hearts :7 uses".to_owned()));
     Ok(())
 }
