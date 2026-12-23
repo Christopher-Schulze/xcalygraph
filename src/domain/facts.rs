@@ -262,6 +262,8 @@ pub struct Ref {
 
 /// Arity of references that are no calls or whose arguments were not counted.
 pub const NO_ARITY: u8 = u8::MAX;
+/// Arity of a Rust operator (`a + b` as a call of `add` on `a`): only a known operand type proves it.
+pub const RUST_OPERATOR: u8 = 253;
 /// Internal C++ operator= value-category markers (not argument counts).
 pub const CXX_OPERATOR_LVALUE: u8 = 253;
 pub const CXX_OPERATOR_RVALUE: u8 = 254;

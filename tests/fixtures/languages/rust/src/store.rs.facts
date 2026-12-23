@@ -65,6 +65,7 @@ ref 69 Call row qualifier=- scope=load
 ref 70 Call check qualifier=helpers scope=load args=1
 ref 70 Type helpers qualifier=- scope=load
 ref 70 Value row qualifier=- scope=load
+ref 71 Call add qualifier=reader.len() scope=load args=253
 ref 71 Call len qualifier=other scope=load args=0
 ref 71 Call len qualifier=reader scope=load args=0
 ref 71 Call len qualifier=store scope=load args=0

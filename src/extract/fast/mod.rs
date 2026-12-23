@@ -2277,6 +2277,14 @@ mod tests_rust {
             "fn go(a: &A, b: bool) {\n    let one = match a.x() { Ok(v) => v, Err(_) => return (1, 2) };\n    let two = if b { return } else if let Some(w) = a.y() { w.z().q } else { (*a).w()? };\n    let three = match a { None => a.b(), mut v if v.c() => { v.d() } FIRST => 1 };\n    let four = &(a.x()[1..]);\n    let five = match b { true => Some(a), _ => crate::make(a) };\n    let (six, _) = match a.x() { A::B(v) | A::C(v) => v.d(), _ => Self::LAST };\n    let seven = a.map(|x| x.y(1).z).and_then(A::parse).map_or(1, |x| { x }).filter_map(|&x| a.b(x)?.c());\n    a.a_long_name_for_the_first_step(b).another_long_name_for_the_second_step(1).map(|x| x.y()).unwrap().then_this();\n    match a.x() { ref v => v.a(), 1 => 2, v => { v.b() } };\n    match a.x() { _ if b => 1, v if b => v.c(), ref v if b => v.d(), _ => 2 };\n}\n",
         ),
         (
+            "tuples.rs",
+            "fn take(a: A, b: B) {\n    let (Some(x), y, _) = (&mut a.x, b.y()?, 1) else { return };\n    let (one, (two, three)) = (a, (b.f::<u8, V>(), /* c */ &a.z));\n    if let (Some(four), Ok(five)) = (a.g(), b.h(1, 2)) { four.x(five); }\n    match (a, b.k) { (p, q) => p.x(q), (Some(r), _) if r.z() => 1 };\n    let (six, seven) = (a.x)(b, a);\n    let (eight,) = (a.f(),);\n    let (nine, ten) = (if a { b } else { a }, [a, b]);\n    let (cut, tail): (&A, &B) = (&a.x, &b.y);\n}\n",
+        ),
+        (
+            "operators.rs",
+            "impl V {\n    fn operate(&self, a: V, mut b: V, m: M) -> V {\n        let c = &a + &b - a;\n        b += a * 2;\n        b |= Self::K.x();\n        self.v <<= b >> a;\n        m[&1].x(m[0] ^ 1.0);\n        m[..2] = a.f()?[1];\n        let d = a.f() % b as u8 & c || a == b && a < b;\n        let e = &mut a.x / &&b + -a * !b - (a) - x!(a + b);\n        a.x().y\n            // why\n            + b;\n        self + a[b][c] - a.0 + 3\n    }\n}\n",
+        ),
+        (
             "bounds.rs",
             "struct A<T: x::Extra + Plain, U> where U: Bound<u8>, T: Copy { t: T, u: U }\nstruct B<T>(T) where T: Extra;\nunion C<T: Copy> { t: T }\nenum D<T: Extra> where T: Plain { E(T) }\ntrait F<T: Extra>: Base where T: Plain { fn f(&self, t: T) { t.g(); } }\ntype G<T: Extra> = B<T>;\nfn go(r: R) {\n    let one = r.get::<Level>().cloned().unwrap();\n    let two = r.names().collect::<Vec< x::Item >>();\n    r.pick::<A, B>().get::<&'static str>().f();\n    r.map::<Level, _>(A::b).g();\n}\n",
         ),

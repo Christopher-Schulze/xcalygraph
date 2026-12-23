@@ -337,6 +337,16 @@ struct Parser<'a> {
     branches: Vec<Branch>,
     /// Receiver start, opening parenthesis and argument slot of a method callback.
     closure_host: Option<(usize, usize, usize)>,
+    /// The last `&value` that an operator can apply to.
+    borrowed: Option<Borrowed>,
+}
+
+/// First token of a `&value`, and the tokens of the value.
+#[derive(Clone, Copy)]
+struct Borrowed {
+    first: usize,
+    start: usize,
+    end: usize,
 }
 
 /// One name bound inside a pattern.
@@ -389,6 +399,7 @@ impl<'a> Parser<'a> {
             leaves: Vec::new(),
             branches: Vec::new(),
             closure_host: None,
+            borrowed: None,
             impl_stack: Vec::new(),
             item_macros: Vec::new(),
         })
@@ -1149,16 +1160,77 @@ impl<'a> Parser<'a> {
         });
     }
 
-    /// A destructured local shadows outer items even when its type cannot be recovered.
-    fn bind_leaves(&mut self, from: usize, chain: Option<&str>) {
+    /// Engine `tuple_part`: the tokens of `a` that `x` takes from `(x, y) = (a, b)`, and the steps
+    /// that are left.
+    fn tuple_part<'s>(
+        &self,
+        (start, end): (usize, usize),
+        steps: &'s str,
+    ) -> Option<(usize, usize, &'s str)> {
+        let part = steps
+            .strip_prefix(',')?
+            .strip_prefix(crate::domain::facts::STEP_TUPLE_PART)?;
+        let digits = part.find(',').unwrap_or(part.len());
+        let (position, rest) = part.split_at(digits);
+        let position = position.parse::<usize>().ok()?;
+        if !self.is_punct(start, b'(') || !self.is_punct(end - 1, b')') {
+            return None;
+        }
+        let mut commas = Vec::new();
+        let (mut depth, mut angles, mut at) = (0usize, 0usize, start + 1);
+        while at < end - 1 {
+            if self.toks[at].kind == Tok::Punct {
+                match self.src[self.toks[at].start as usize] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+                    b'<' if angles > 0
+                        || self
+                            .prev_code(at)
+                            .is_some_and(|last| self.is_punct(last, b':')) =>
+                    {
+                        angles += 1;
+                    }
+                    b'>' => angles = angles.saturating_sub(1),
+                    b',' if depth == 0 && angles == 0 => commas.push(at),
+                    _ => {}
+                }
+            }
+            at += 1;
+        }
+        // `(a)` is no tuple.
+        commas.first()?;
+        commas.push(end - 1);
+        let from = match position.checked_sub(1) {
+            Some(before) => commas.get(before)? + 1,
+            None => start + 1,
+        };
+        let (from, to) = (self.next_code(from)?, *commas.get(position)?);
+        if from >= to {
+            return None;
+        }
+        self.tuple_part((from, to), rest)
+            .or(Some((from, self.prev_code(to)? + 1, rest)))
+    }
+
+    /// A destructured local shadows outer items even when its type cannot be recovered. `value`
+    /// holds the tokens of the value it comes from.
+    fn bind_leaves(&mut self, from: usize, chain: Option<&str>, value: Option<(usize, usize)>) {
         if self.leaves.len() == from {
             return;
         }
         let ancestors = self.ancestors();
         for leaf in self.leaves.split_off(from) {
-            let typed = chain
+            let part = value
                 .zip(leaf.steps.as_deref())
-                .map(|(chain, steps)| format!("{chain}{steps}"));
+                .and_then(|(value, steps)| self.tuple_part(value, steps));
+            let typed = match part {
+                Some((start, end, steps)) => self
+                    .value_chain(start, end)
+                    .map(|chain| format!("{chain}{steps}")),
+                None => chain
+                    .zip(leaf.steps.as_deref())
+                    .map(|(chain, steps)| format!("{chain}{steps}")),
+            };
             if let Some(binding) = leaf.binding {
                 if let Some(typed) =
                     typed.filter(|typed| typed.ends_with(crate::domain::facts::STEP_INNER))
@@ -3399,6 +3471,8 @@ impl<'a> Parser<'a> {
                 end = tend;
                 continue;
             }
+            let operator = self.peek()?;
+            let operand = self.operand(&atom, start, end);
             for _ in 0..count {
                 self.bump()?;
             }
@@ -3411,11 +3485,50 @@ impl<'a> Parser<'a> {
                 atom = Atom::Other;
                 continue;
             }
-            let (_, _, rend) = self.parse_expr(next_prec, no_struct)?;
+            let (_, rstart, rend) = self.parse_expr(next_prec, no_struct)?;
+            let number = self.toks[rstart].kind == Tok::Number && rend == rstart + 1;
+            if !number && let Some(operand) = operand {
+                self.emit_operator(operator, count, operand);
+            }
             atom = Atom::Other;
             end = rend;
         }
         Some((atom, start, end))
+    }
+
+    /// Tokens of the operand `[start, end)` whose type can define an operator.
+    fn operand(&self, atom: &Atom, start: usize, end: usize) -> Option<(usize, usize)> {
+        match atom {
+            Atom::Path {
+                segs, turbo: false, ..
+            } if segs.len() == 1 => Some((start, end)),
+            Atom::FieldAccess { .. } | Atom::Called { .. } | Atom::Try(_) => Some((start, end)),
+            Atom::Other => self
+                .borrowed
+                .filter(|value| value.first == start && value.end == end)
+                .map(|value| (value.start, value.end)),
+            _ => None,
+        }
+    }
+
+    /// Engine `operator_call`: the operator of `count` tokens applied to the tokens of `operand`.
+    fn emit_operator(&mut self, operator: usize, count: usize, (start, end): (usize, usize)) {
+        let text = self.text_of(self.byte_of(operator), self.end_of(operator + count - 1));
+        let Some(method) = crate::domain::rust_text::operator_method(text) else {
+            return;
+        };
+        let operand = self.text_of(self.byte_of(start), self.end_of(end - 1));
+        if operand.len() > QUALIFIER_BUDGET {
+            return;
+        }
+        let qualifier = clip_space(operand, QUALIFIER_BUDGET);
+        self.emit_call_obs(
+            operator,
+            self.byte_of(operator),
+            method.to_owned(),
+            Some(qualifier),
+            usize::from(crate::domain::facts::RUST_OPERATOR),
+        );
     }
 
     fn parse_prefix(&mut self, no_struct: bool) -> Option<(Atom, usize, usize)> {
@@ -3441,7 +3554,12 @@ impl<'a> Parser<'a> {
                         self.bump()?;
                         self.bump()?;
                     }
-                    let (value, _, end) = self.parse_prefix(no_struct)?;
+                    let (value, start, end) = self.parse_prefix(no_struct)?;
+                    self.borrowed = match value {
+                        Atom::Other | Atom::Try(_) => None,
+                        _ => self.operand(&value, start, end),
+                    }
+                    .map(|(start, end)| Borrowed { first, start, end });
                     if let Atom::Path {
                         segs, turbo: false, ..
                     } = value
@@ -3765,7 +3883,7 @@ impl<'a> Parser<'a> {
                     let chain = host.as_ref().map(|(chain, argument)| {
                         crate::extract::lang::rust::closure_binding(chain, *argument, parameter)
                     });
-                    self.bind_leaves(leaves, chain.as_deref());
+                    self.bind_leaves(leaves, chain.as_deref(), None);
                 }
                 self.leaves.truncate(leaves);
                 parameter += 1;
@@ -4227,8 +4345,12 @@ impl<'a> Parser<'a> {
             if self.is_punct(at, b'[') {
                 // An index is never empty: `x[]` is no Rust.
                 self.bump()?;
+                let operand = self.operand(&atom, start, end);
                 self.parse_expr(0, false)?;
                 let close = self.expect_punct(b']')?;
+                if let Some(operand) = operand {
+                    self.emit_operator(at, 1, operand);
+                }
                 atom = Atom::Other;
                 end = close + 1;
                 continue;
@@ -4827,7 +4949,7 @@ impl<'a> Parser<'a> {
                     self.leaves.truncate(leaves);
                 } else if self.leaves.len() > leaves {
                     let chain = self.value_chain(start, end);
-                    self.bind_leaves(leaves, chain.as_deref());
+                    self.bind_leaves(leaves, chain.as_deref(), Some((start, end)));
                 }
                 let end_byte = if end > 0 { self.end_of(end - 1) } else { 0 };
                 self.pop_frame(cond_frame, end_byte);
@@ -4932,7 +5054,11 @@ impl<'a> Parser<'a> {
             if named {
                 self.leaves.truncate(leaves);
             }
-            self.bind_leaves(leaves, scrutinee_chain.as_deref());
+            self.bind_leaves(
+                leaves,
+                scrutinee_chain.as_deref(),
+                Some((scrut_first, scrut_last)),
+            );
             let pattern_end = self.peek()?;
             if self.peek_word("if") {
                 self.bump()?;
@@ -5003,7 +5129,7 @@ impl<'a> Parser<'a> {
         if pattern.plain_ident.is_some() {
             self.leaves.truncate(leaves);
         }
-        self.bind_leaves(leaves, item_chain.as_deref());
+        self.bind_leaves(leaves, item_chain.as_deref(), None);
         let (open, close) = self.parse_block_expr()?;
         self.frames[frame].body_start = self.byte_of(open);
         let end_byte = self.end_of(close);
@@ -5226,7 +5352,11 @@ impl<'a> Parser<'a> {
                     .flatten()
                     .filter(|chain| chain.contains('('));
             } else if pattern.plain_ident.is_none() {
-                self.bind_leaves(leaves, value_chain.as_deref().or(branch_chain.as_deref()));
+                self.bind_leaves(
+                    leaves,
+                    value_chain.as_deref().or(branch_chain.as_deref()),
+                    typed.is_none().then_some((value_start, value_end)),
+                );
             } else {
                 // A call alone is recorded as a call result, a path names an item.
                 value_chain = value_chain.filter(|chain| {

@@ -457,6 +457,20 @@ fn keeps_type(method: &str) -> bool {
     )
 }
 
+/// `Vec<Row>` of the parameter `T` in `struct Content<T: AsRef<[Row]> = Vec<Row>>`.
+fn parameter_default<'t>(signature: &'t str, parameter: &str) -> Option<&'t str> {
+    let open = signature.find('<')?;
+    let close = chains::closing(signature.as_bytes(), open, b'<', b'>')?;
+    let own = arguments(&signature[open + 1..close]).find(|own| {
+        own.strip_prefix(parameter)
+            .is_some_and(|rest| rest.trim_start().starts_with([':', '=']))
+    })?;
+    let (_, given) = own.rsplit_once('=')?;
+    // `T: Iterator<Item = Row>` has no default.
+    let balanced = given.matches('<').count() == given.matches('>').count();
+    balanced.then(|| given.trim())
+}
+
 impl Index<'_> {
     /// The written type as a project type or a standard container with its arguments.
     fn rust_value(
@@ -476,6 +490,15 @@ impl Index<'_> {
             && bare == "Self"
         {
             return Ok(RustValue::Project(this.clone()));
+        }
+        if let Some(this) = this
+            && let Some(name) = bare.strip_prefix("Self::")
+        {
+            let _guard = DepthGuard::enter().ok_or(ChainFailure::Unknown)?;
+            let (declared, file, scope) = self
+                .rust_agreed_type(this, name)
+                .ok_or(ChainFailure::Unknown)?;
+            return self.rust_value(declared, file, scope, Some(this));
         }
         let named = if bare.starts_with(['(', '[']) {
             None
@@ -864,6 +887,25 @@ impl Index<'_> {
         self.rust_applied_member(&self.members(owner, name), argument)
     }
 
+    /// The method behind `a + b`: only a known project type of `a` proves it, every other operator
+    /// belongs to the language or another crate.
+    pub(super) fn rust_operator(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
+        let name = reference.name.as_str();
+        if !self.by_name.contains_key(name) {
+            return Outcome::External;
+        }
+        let called = || {
+            let steps = chains::rust_receiver_steps(reference.qualifier.as_deref()?)?;
+            let value = self.rust_chain(file, imports, reference, &steps).ok()?;
+            if let Some(method) = self.rust_applied_target(&value, name) {
+                return Some(pick(&[method], Confidence::Inferred));
+            }
+            let types = self.rust_project_types(Ok(value)).ok()?;
+            self.chain_targets(&types, name)
+        };
+        called().unwrap_or(Outcome::External)
+    }
+
     /// Whether a project iterator leaves `name` to the standard trait.
     fn rust_adapts(&self, types: &Ids, name: &str) -> bool {
         types
@@ -953,6 +995,14 @@ impl Index<'_> {
                 })?,
                 _ => return Err(ChainFailure::Unknown),
             }
+        } else if step.name == facts::STEP_INDEX
+            && let RustValue::Project(types) = &value
+        {
+            // `config["name"]` calls the `index` of the project's `impl Index`.
+            if self.rust_adapts(types, "index") {
+                return Err(ChainFailure::Unknown);
+            }
+            self.rust_method(types, "index", argument)?
         } else if step.name == facts::STEP_INDEX {
             self.rust_part(&value, |kind, parts| match kind {
                 Container::Map => parts.get(1).map(|part| (*part).to_owned()),
@@ -992,25 +1042,41 @@ impl Index<'_> {
     /// Text, file and scope of the associated `type Item = ...` of a project type's
     /// `impl Iterator for Type` block.
     fn rust_custom_item(&self, types: &Ids) -> Option<(&str, u32, Option<u32>)> {
-        for &type_symbol in types {
+        self.rust_associated_types(types, "Item").next()
+    }
+
+    /// The associated type `name` of a project type, when all its `impl` blocks agree on it.
+    fn rust_agreed_type(&self, types: &Ids, name: &str) -> Option<(&str, u32, Option<u32>)> {
+        let mut found = self.rust_associated_types(types, name);
+        let first = found.next()?;
+        found.all(|other| other.0 == first.0).then_some(first)
+    }
+
+    fn rust_associated_types<'s>(
+        &'s self,
+        types: &Ids,
+        name: &str,
+    ) -> impl Iterator<Item = (&'s str, u32, Option<u32>)> {
+        let candidates = self.by_name.get(name);
+        types.iter().flat_map(move |&type_symbol| {
             let owner = &self.symbols[type_symbol as usize];
-            let candidates = self.by_name.get("Item")?;
-            for &candidate in candidates {
-                let alias = &self.symbols[candidate as usize];
-                if alias.kind != SymKind::Alias
-                    || alias.file != owner.file
-                    || self.owner_name(candidate) != owner.name
-                {
-                    continue;
-                }
-                let (_, declared) = alias.signature.split_once('=')?;
-                let declared = declared.trim().trim_end_matches(';');
-                let file = alias.file;
-                let scope = Some(candidate - self.base[file as usize]);
-                return Some((declared, file, scope));
-            }
-        }
-        None
+            candidates
+                .into_iter()
+                .flatten()
+                .filter_map(move |&candidate| {
+                    let alias = &self.symbols[candidate as usize];
+                    if alias.kind != SymKind::Alias
+                        || alias.file != owner.file
+                        || self.owner_name(candidate) != owner.name
+                    {
+                        return None;
+                    }
+                    let (_, declared) = alias.signature.split_once('=')?;
+                    let declared = declared.trim().trim_end_matches(';');
+                    let scope = Some(candidate - self.base[alias.file as usize]);
+                    Some((declared, alias.file, scope))
+                })
+        })
     }
 
     /// Iterator item type of a project type: the associated `type Item = ...` of its
@@ -1073,6 +1139,17 @@ impl Index<'_> {
             if let (Some(bound), None) = (bounds.next(), bounds.next()) {
                 return Ok(RustValue::Project(bound));
             }
+        }
+        // `struct Content<T = Vec<Row>>` holds what the default says unless its user names another
+        // type. Inside its own `impl` blocks the parameter stays open.
+        if matches!(value, Err(ChainFailure::External))
+            && let Some(given) =
+                parameter_default(&self.symbols[owner as usize].signature, pointee(declared))
+            && !self
+                .owner_type(site.file, site.scope)
+                .is_some_and(|owners| owners.contains(&owner))
+        {
+            return self.rust_value(given, file, scope, None);
         }
         value
     }

@@ -1321,6 +1321,20 @@ fn collect(
             let Some(name_text) = normalize_captured_name(path, name, text(name)) else {
                 continue;
             };
+            #[cfg(feature = "lang-rust")]
+            let operator = kind == "operator";
+            #[cfg(not(feature = "lang-rust"))]
+            let operator = false;
+            #[cfg(feature = "lang-rust")]
+            let (kind, name_text) = if operator {
+                let method = get("qualifier").and_then(|operand| {
+                    super::lang::rust::operator_call(primary_node, name, operand, source)
+                });
+                let Some(method) = method else { continue };
+                ("call", Name::new(method))
+            } else {
+                (kind, name_text)
+            };
             if path.ends_with(".rs") && kind == "path" {
                 let Some(module) = rust_path_module(primary_node, source) else {
                     continue;
@@ -1455,6 +1469,7 @@ fn collect(
             reference.kind = kind;
             reference.named = false;
             reference.arity = match kind {
+                Some(RefKind::Call) if operator => facts::RUST_OPERATOR,
                 Some(RefKind::Call) if path.ends_with(".jl") => julia_arity(primary_node),
                 Some(RefKind::Call) => arity(primary_node),
                 // Base lists: the type argument count tells `IRequest` from `IRequest<T>`.

@@ -1693,3 +1693,144 @@ impl Tables {
         ],
     )
 }
+
+#[test]
+fn rust_operators_call_the_method_of_a_known_operand() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-operators",
+        &[(
+            "src/lib.rs",
+            "use std::ops::{Add, BitOrAssign, Index};
+#[derive(Clone, Copy)]
+pub struct Moment;
+pub struct Span;
+impl Add<Span> for Moment { type Output = Moment; fn add(self, span: Span) -> Moment { self } }
+pub struct Flags;
+impl BitOrAssign<u16> for Flags { fn bitor_assign(&mut self, bits: u16) {} }
+pub struct Header { flags: Flags, size: u16 }
+pub struct Table;
+impl Index<u8> for Table { type Output = u8; fn index(&self, at: u8) -> &u8 { &0 } }
+pub fn later(start: Moment, span: Span) -> Moment { start + span }
+pub fn borrowed(start: &Moment, span: Span) { let end = &start + span; }
+pub fn marked(header: &mut Header, bits: u16) { header.flags |= bits; }
+pub fn placed(table: &Table, at: u8) -> u8 { table[at] }
+pub fn numbers(first: u16, second: u16) -> u16 { first + second }
+pub fn sized(header: &mut Header, bits: u16) { header.size |= bits; }
+pub fn listed(items: Vec<u8>, at: usize) -> u8 { items[at] }
+pub fn unknown(start: chrono::Moment, span: Span) { let end = start + span; }
+pub fn reversed(start: u8, moment: Moment) { let end = start + moment; }
+",
+        )],
+    )?;
+    let add: &[&str] = &["Moment::add"];
+    let or: &[&str] = &["Flags::bitor_assign"];
+    let index: &[&str] = &["Table::index"];
+    assert_outgoing(
+        &root,
+        &[
+            ("later", add, &[]),
+            ("borrowed", add, &[]),
+            ("marked", or, &[]),
+            ("placed", index, &[]),
+            ("numbers", &[], add),
+            ("sized", &[], or),
+            ("listed", &[], index),
+            ("unknown", &[], add),
+            ("reversed", &[], add),
+        ],
+    )
+}
+
+#[test]
+fn rust_tuple_patterns_take_the_values_of_a_tuple_apart() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-tuple-values",
+        &[(
+            "src/lib.rs",
+            "pub struct Call;
+impl Call { pub fn seal(&self) {} }
+pub struct Link;
+impl Link { pub fn seal(&self) {} }
+pub struct Run { call: Option<Call>, link: Option<Link> }
+impl Run {
+    pub fn first(&mut self) {
+        let (Some(call), Some(_)) = (&mut self.call, &mut self.link) else { return };
+        call.seal();
+    }
+    pub fn second(&mut self) {
+        if let (Some(_), Some(link)) = (&self.call, &self.link) { link.seal(); }
+    }
+    pub fn arm(&self, call: Call, link: Link) {
+        match (call, link) { (_, other) => other.seal() }
+    }
+    pub fn made(&self) { let (_, value) = (self.call)(1, 2); value.seal(); }
+}
+",
+        )],
+    )?;
+    let call: &[&str] = &["Call::seal"];
+    let link: &[&str] = &["Link::seal"];
+    assert_outgoing(
+        &root,
+        &[
+            ("Run::first", call, link),
+            ("Run::second", link, call),
+            ("Run::arm", link, call),
+            ("Run::made", &[], link),
+        ],
+    )
+}
+
+#[test]
+fn rust_associated_types_and_index_blocks_give_the_type_they_name() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-associated-types",
+        &[(
+            "src/lib.rs",
+            "use std::ops::Index;
+pub struct Node;
+impl Node { pub fn text(&self) {} }
+pub struct Walk;
+impl Walk { pub fn rewind(&self) {} pub fn text(&self) {} }
+impl Iterator for Walk { type Item = Node; fn next(&mut self) -> Option<Node> { None } }
+pub struct Tree;
+impl IntoIterator for Tree {
+    type Item = Node;
+    type IntoIter = Walk;
+    fn into_iter(self) -> Self::IntoIter { Walk }
+}
+impl Index<usize> for Tree { type Output = Node; fn index(&self, at: usize) -> &Self::Output { loop {} } }
+pub struct Pair;
+impl Index<usize> for Pair { type Output = Node; fn index(&self, at: usize) -> &Node { loop {} } }
+impl Index<char> for Pair { type Output = Walk; fn index(&self, at: char) -> &Walk { loop {} } }
+pub fn walk(tree: Tree) { let walk = tree.into_iter(); walk.rewind(); }
+pub fn step(tree: Tree) { let mut walk = tree.into_iter(); assert!(walk.next().unwrap().text() == ()); }
+pub fn pick(tree: &Tree) { tree[0].text(); }
+pub fn either(pair: &Pair) { pair[0].text(); }
+pub struct Page<T: AsRef<[Node]> = Vec<Node>> { cells: T }
+impl<T: AsRef<[Node]>> Page<T> { pub fn own(&self) { self.cells[0].text(); } }
+pub fn page(page: &Page) { page.cells[0].text(); }
+pub struct Rows { rows: Vec<Vec<Node>> }
+impl Rows {
+    pub fn cell(&self, at: usize) { self.rows[at][self.rows[..at].len()].text(); }
+    pub fn slice(&self, walks: &[Walk]) { walks[1..][0].text(); }
+}
+",
+        )],
+    )?;
+    let node: &[&str] = &["Node::text"];
+    let walk: &[&str] = &["Walk::text"];
+    assert_outgoing(
+        &root,
+        &[
+            ("walk", &["Walk::rewind"], &[]),
+            ("step", node, walk),
+            ("pick", node, walk),
+            ("either", &[], &["Node::text", "Walk::text"]),
+            ("page", node, walk),
+            ("Page::own", &[], &["Node::text", "Walk::text"]),
+            ("Rows::cell", node, walk),
+            ("Rows::slice", walk, node),
+        ],
+    )
+}

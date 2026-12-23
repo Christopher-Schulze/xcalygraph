@@ -51,7 +51,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 228;
+pub const RESOLVE_VERSION: u32 = 229;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4345,6 +4345,12 @@ impl<'a> Index<'a> {
         }
         let visible = self.rust_visible_imports(file, imports, reference);
         let imports = visible.as_ref().unwrap_or(imports);
+        if reference.arity == facts::RUST_OPERATOR
+            && reference.kind == RefKind::Call
+            && self.file_type(file) == Some(FileType::Rust)
+        {
+            return self.rust_operator(file, imports, reference);
+        }
         let outcome = match reference.qualifier.as_deref() {
             None => self.resolve_plain(file, imports, reference, wants_type, false),
             Some(qualifier) => self.resolve_qualified(file, imports, reference, qualifier),
@@ -5692,9 +5698,16 @@ impl<'a> Index<'a> {
         }
         // 5b. Receiver chain through calls and getters (`Builder::new().depth(1).build()`).
         if !go
-            && let Some(steps) = chains::receiver_steps(qualifier)
+            && let Some(steps) = if rust {
+                chains::rust_receiver_steps(qualifier)
+            } else {
+                chains::receiver_steps(qualifier)
+            }
             && (rust || steps.len() > 1)
-            && (steps.iter().any(|step| step.call) || rust && steps[0].name.contains("::"))
+            && (steps
+                .iter()
+                .any(|step| step.call || rust && step.name == facts::STEP_INDEX)
+                || rust && steps[0].name.contains("::"))
         {
             let state = self.chain_state(file, imports, reference, &steps);
             if let Some(outcome) = state
@@ -5771,7 +5784,7 @@ impl<'a> Index<'a> {
                 .map(|binding| binding.type_name.as_ref());
             if let Receiver::External = receiver {
                 if rust
-                    && let Some(steps) = chains::receiver_steps(qualifier)
+                    && let Some(steps) = chains::rust_receiver_steps(qualifier)
                     && let Some(member) = self.rust_foreign_member(file, imports, reference, &steps)
                 {
                     return member;

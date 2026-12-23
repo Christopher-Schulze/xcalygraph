@@ -68,10 +68,35 @@ pub(super) fn tagged_steps(payload: &str) -> Option<smallvec::SmallVec<[Step<'_>
     (!steps.is_empty()).then_some(steps)
 }
 
+type Steps<'a> = smallvec::SmallVec<[Step<'a>; 4]>;
+
+/// Whether `..` stands in an index outside nested brackets.
+fn is_range(index: &[u8]) -> bool {
+    let mut depth = 0usize;
+    index.iter().enumerate().any(|(at, byte)| {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && index[at..].starts_with(b"..")
+    })
+}
+
 /// Splits a receiver expression at its top-level member accesses; `None` for anything else, such
 /// as an index or an operator. Rust try operators are retained; TypeScript's non-null assertion
 /// and optional access do not change the recorded type.
-pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step<'_>; 4]>> {
+pub(super) fn receiver_steps(qualifier: &str) -> Option<Steps<'_>> {
+    split_steps(qualifier, false)
+}
+
+/// `receiver_steps` of a Rust expression, where `rows[0].cells` steps into an element and
+/// `rows[1..]` stays what `rows` is.
+pub(super) fn rust_receiver_steps(qualifier: &str) -> Option<Steps<'_>> {
+    split_steps(qualifier, true)
+}
+
+fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
     if let Some(payload) = qualifier.strip_prefix(crate::domain::facts::CHAIN_QUALIFIER_PREFIX) {
         return (!payload.starts_with('@'))
             .then(|| tagged_steps(payload))
@@ -80,7 +105,7 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step
     let text = qualifier.trim();
     let text = text.strip_prefix("new ").map_or(text, str::trim_start);
     let bytes = text.as_bytes();
-    let mut steps: smallvec::SmallVec<[Step<'_>; 4]> = smallvec::SmallVec::new();
+    let mut steps: Steps<'_> = smallvec::SmallVec::new();
     let mut position = 0;
     // `(await client.send()).json()`: a parenthesized receiver is the chain inside it.
     if bytes.first() == Some(&b'(') {
@@ -88,7 +113,7 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step
         let inner = text[1..close].trim();
         let place = inner.trim_start_matches(['*', '&']);
         let place = place.strip_prefix("mut ").unwrap_or(place);
-        steps = receiver_steps(place.strip_prefix("await ").unwrap_or(place))?;
+        steps = split_steps(place.strip_prefix("await ").unwrap_or(place), indexes)?;
         position = close + 1;
         position += usize::from(matches!(bytes.get(position), Some(b'?' | b'!')));
         match bytes.get(position) {
@@ -163,6 +188,26 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step
             });
         } else if let Some(previous) = steps.last_mut() {
             previous.tries += tries;
+        }
+        while indexes && bytes.get(position) == Some(&b'[') {
+            let close = closing(bytes, position, b'[', b']')?;
+            let element = !is_range(&bytes[position + 1..close]);
+            position = close + 1;
+            let mut tries = 0;
+            while bytes.get(position) == Some(&b'?') {
+                tries += 1;
+                position += 1;
+            }
+            if element {
+                steps.push(Step {
+                    name: crate::domain::facts::STEP_INDEX,
+                    call: false,
+                    tries,
+                    callback: "",
+                });
+            } else if let Some(previous) = steps.last_mut() {
+                previous.tries += tries;
+            }
         }
         while bytes.get(position).is_some_and(u8::is_ascii_whitespace) {
             position += 1;

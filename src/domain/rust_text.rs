@@ -18,6 +18,36 @@ pub fn takes_callback(method: &str) -> bool {
     )
 }
 
+/// The method that the operator `a + b`, `a |= b` or `a[b]` calls on `a`. `None` for comparisons,
+/// which the prelude types derive, and for operators no type can define.
+#[cfg(feature = "lang-rust")]
+pub fn operator_method(operator: &str) -> Option<&'static str> {
+    Some(match operator {
+        "+" => "add",
+        "-" => "sub",
+        "*" => "mul",
+        "/" => "div",
+        "%" => "rem",
+        "&" => "bitand",
+        "|" => "bitor",
+        "^" => "bitxor",
+        "<<" => "shl",
+        ">>" => "shr",
+        "+=" => "add_assign",
+        "-=" => "sub_assign",
+        "*=" => "mul_assign",
+        "/=" => "div_assign",
+        "%=" => "rem_assign",
+        "&=" => "bitand_assign",
+        "|=" => "bitor_assign",
+        "^=" => "bitxor_assign",
+        "<<=" => "shl_assign",
+        ">>=" => "shr_assign",
+        "[" => "index",
+        _ => return None,
+    })
+}
+
 /// The callback among the call `arguments`, which is the last of them: `Object::as_dict` as
 /// written, `|o| o.get(b"Key").ok()` as `|o|o.get().ok()`. `None` for a body that is more than
 /// one chain of members. The short form gives itself.

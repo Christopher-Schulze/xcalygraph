@@ -138,6 +138,18 @@
 (call_expression
   function: (generic_function
     function: (field_expression value: (_) @qualifier field: (field_identifier) @name))) @reference.call
+; Operators call a method of the operand's type (`Instant + Duration` calls `add`).
+(binary_expression
+  left: [(identifier) (self) (field_expression) (call_expression) (try_expression)] @qualifier
+  operator: ["+" "-" "*" "/" "%" "&" "|" "^" "<<" ">>"] @name) @reference.operator
+(binary_expression
+  left: (reference_expression
+    value: [(identifier) (self) (field_expression) (call_expression)] @qualifier)
+  operator: ["+" "-" "*" "/" "%" "&" "|" "^" "<<" ">>"] @name) @reference.operator
+(compound_assignment_expr
+  left: [(identifier) (self) (field_expression) (call_expression)] @qualifier
+  operator: _ @name) @reference.operator
+(index_expression . [(identifier) (self) (field_expression) (call_expression) (try_expression)] @qualifier "[" @name) @reference.operator
 (macro_invocation macro: (identifier) @name) @reference.call
 (macro_invocation
   macro: (scoped_identifier path: (_) @qualifier name: (identifier) @name)) @reference.call

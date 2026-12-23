@@ -567,6 +567,25 @@ enum PatternSource {
     Unknown,
 }
 
+/// Method that the operator token `operator` of `expression` calls on `operand`. A number on the
+/// right belongs to arithmetic of the language, a long operand to no variable or field.
+pub fn operator_call(
+    expression: Node,
+    operator: Node,
+    operand: Node,
+    source: &[u8],
+) -> Option<&'static str> {
+    let number = expression
+        .child_by_field_name("right")
+        .is_some_and(|right| matches!(right.kind(), "integer_literal" | "float_literal"));
+    if number
+        || operand.end_byte() - operand.start_byte() > crate::domain::facts::QUALIFIER_TEXT_BUDGET
+    {
+        return None;
+    }
+    crate::domain::rust_text::operator_method(operator.utf8_text(source).ok()?)
+}
+
 /// Walks from a pattern name to the value its pattern takes apart, collecting the steps between.
 fn pattern_source(name: Node, source: &[u8]) -> PatternSource {
     // `None => ..` and `FIRST => ..` name a value instead of binding one.
@@ -646,9 +665,10 @@ fn pattern_source(name: Node, source: &[u8]) -> PatternSource {
             }
         };
         if let Some(value) = value {
+            let part = tuple_part(value, &mut steps);
             let chain = || {
-                crate::extract::engine::rust_value_chain(value, source).or_else(|| {
-                    (parent.kind() == "let_declaration")
+                crate::extract::engine::rust_value_chain(part, source).or_else(|| {
+                    (parent.kind() == "let_declaration" && part.id() == value.id())
                         .then(|| branch_chain(value, source))
                         .flatten()
                 })
@@ -662,6 +682,27 @@ fn pattern_source(name: Node, source: &[u8]) -> PatternSource {
         node = parent;
     }
     PatternSource::Unknown
+}
+
+/// The value `a` that `x` takes from `(x, y) = (a, b)`; the steps into the tuple are done then.
+fn tuple_part<'tree>(mut value: Node<'tree>, steps: &mut Vec<String>) -> Node<'tree> {
+    while value.kind() == "tuple_expression" {
+        let position = steps
+            .last()
+            .and_then(|step| step.strip_prefix(STEP_TUPLE_PART))
+            .and_then(|position| position.parse::<usize>().ok());
+        let mut cursor = value.walk();
+        let part = position.and_then(|position| {
+            value
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra())
+                .nth(position)
+        });
+        let Some(part) = part else { break };
+        value = part;
+        steps.pop();
+    }
+    value
 }
 
 /// `chain` followed by the steps collected from the name outwards.
