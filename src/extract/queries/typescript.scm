@@ -50,6 +50,11 @@
 (interface_declaration name: (type_identifier) @name) @definition.interface
 (type_alias_declaration name: (type_identifier) @name) @definition.type
 (enum_declaration name: (identifier) @name) @definition.enum
+(enum_body name: (property_identifier) @name @definition.constant)
+(enum_assignment name: (property_identifier) @name) @definition.constant
+; Fields of the class itself: `static readonly LIMIT = 5`.
+(public_field_definition "static" name: (property_identifier) @name) @definition.variable
+(public_field_definition "static" "readonly" name: (property_identifier) @name) @definition.constant
 ; `namespace Geometry { export function unit() }`: members resolve as `Geometry.unit`.
 (internal_module name: (identifier) @name) @definition.module
 (internal_module name: (nested_identifier) @name) @definition.module

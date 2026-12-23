@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 239;
+pub const RESOLVE_VERSION: u32 = 240;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -927,7 +927,7 @@ impl<'a> Index<'a> {
                     Some(owner)
                         if kind == SymKind::Method
                             || kind.is_callable()
-                            || kind == SymKind::Const =>
+                            || matches!(kind, SymKind::Const | SymKind::Var) =>
                     {
                         let method_scope = symbol
                             .parent
@@ -1944,7 +1944,7 @@ impl<'a> Index<'a> {
                 let symbol = &self.symbols[member as usize];
                 symbol.parent == type_symbol
                     && (symbol.kind.is_callable()
-                        || symbol.kind == SymKind::Const
+                        || matches!(symbol.kind, SymKind::Const | SymKind::Var)
                         || (symbol.kind == SymKind::Class
                             && self.file_type(symbol.file) == Some(FileType::Python)))
             })
@@ -4951,6 +4951,18 @@ impl<'a> Index<'a> {
                 }
             }
             let kind = candidate.kind;
+            // `low` alone never names the static field or enum member `Limits.low`.
+            if js_like
+                && reference.qualifier.is_none()
+                && matches!(kind, SymKind::Const | SymKind::Var)
+                && candidate.parent != NONE
+                && matches!(
+                    self.symbols[candidate.parent as usize].kind,
+                    SymKind::Class | SymKind::Enum
+                )
+            {
+                return false;
+            }
             if wants_macro {
                 kind == SymKind::Macro
             } else if wants_type {
@@ -4980,7 +4992,7 @@ impl<'a> Index<'a> {
                         .filter(|&member| {
                             let symbol = &self.symbols[member as usize];
                             if reference.kind == RefKind::Value {
-                                symbol.kind == SymKind::Const
+                                matches!(symbol.kind, SymKind::Const | SymKind::Var)
                             } else {
                                 symbol.kind.is_callable()
                             }
@@ -5009,7 +5021,7 @@ impl<'a> Index<'a> {
                     } else if reference.kind == RefKind::Value {
                         // C# and VB.NET method groups (`Register(Handle)`) name methods as values;
                         // a bare Pascal or Ruby method name in an expression calls it (`X := Count`).
-                        kind == SymKind::Const
+                        matches!(kind, SymKind::Const | SymKind::Var)
                             || ((jvm::is_dotnet(self.file_type(file))
                                 || matches!(
                                     self.file_type(file),

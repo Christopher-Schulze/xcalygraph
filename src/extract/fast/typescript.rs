@@ -2608,10 +2608,8 @@ impl<'a> Skim<'a> {
         };
         let written = written.filter(|(type_name, call)| {
             type_info.as_ref().is_none_or(|info| {
-                let text = self.slice(info.start, info.end);
-                let kept = typescript_text::kept_type(text);
                 !typescript_text::annotation_says_more(
-                    kept.as_deref().unwrap_or(text),
+                    &self.resolved_binding_type(info),
                     if *call { "" } else { type_name },
                     scope.fixed,
                 )
@@ -5619,6 +5617,7 @@ impl<'a> Skim<'a> {
         let start = self.peek_code().ok_or(())?.start as usize;
         let mut is_abstract = false;
         let mut fixed = false;
+        let mut is_static = false;
         while let Some(
             word @ ("static" | "public" | "private" | "protected" | "readonly" | "abstract"
             | "override" | "async" | "get" | "set" | "declare" | "accessor"),
@@ -5627,6 +5626,7 @@ impl<'a> Skim<'a> {
         {
             is_abstract |= word == "abstract";
             fixed |= word == "readonly";
+            is_static |= word == "static";
             self.next_code()?;
             if self.at_word(word) && self.modifier_ahead() {
                 return Err(());
@@ -5766,6 +5766,14 @@ impl<'a> Skim<'a> {
                         node_kind,
                     )
                 };
+                self.defs.push(def);
+            } else if is_static && !private {
+                let (kind, node_kind) = match (self.is_ts, fixed) {
+                    (true, true) => (SymKind::Const, "public_field_definition"),
+                    (true, false) => (SymKind::Var, "public_field_definition"),
+                    (false, _) => (SymKind::Var, "field_definition"),
+                };
+                let def = self.raw_def(kind, &name, (start, self.last_end), name_byte, node_kind);
                 self.defs.push(def);
             }
         }
@@ -6075,9 +6083,21 @@ impl<'a> Skim<'a> {
         let name = self.next_name()?;
         let body_start = self.expect_punct(b'{')?.start as usize;
         while !self.eat_punct(b'}') {
-            self.parse_member_name()?;
-            if self.eat_punct(b'=') {
+            let start = self.peek_code().ok_or(())?.start as usize;
+            let (name_byte, member) = self.parse_member_name()?;
+            let assigned = self.eat_punct(b'=');
+            if assigned {
                 self.bracketed(Self::parse_assignment_expr)?;
+            }
+            if let Some(member) = member {
+                let node_kind = if assigned {
+                    "enum_assignment"
+                } else {
+                    "property_identifier"
+                };
+                let range = (start, self.last_end);
+                let def = self.raw_def(SymKind::Const, &member, range, name_byte, node_kind);
+                self.defs.push(def);
             }
             if !self.eat_punct(b',') && !self.at_punct(b'}') {
                 return Err(());
@@ -7099,7 +7119,11 @@ impl<'a> Skim<'a> {
             };
             let exported = (hooks.exported)(&definition);
             let flags = (hooks.flags)(&definition, &context) | inherited;
-            let prefix = (hooks.signature_prefix)(kind, node_text);
+            let prefix = if typescript::is_member_node(def.node_kind) {
+                ""
+            } else {
+                (hooks.signature_prefix)(kind, node_text)
+            };
             let value = def.value_body.unwrap_or(def.end);
             let written = typescript::header(
                 self.slice(def.start, def.body_start.unwrap_or(value)),
@@ -7504,12 +7528,12 @@ impl<'a> Skim<'a> {
                 }
             }
         }
-        let imported = typescript::imported_values(&self.imports);
-        let module_values = typescript::module_values(&imported, symbols);
+        let owners = typescript::member_owners(&self.imports, symbols);
+        let module_values = typescript::module_values(&owners, symbols);
         for &(start, end, frame) in &self.names {
             let name = self.slice(start as usize, end as usize);
             // `case Kind.FIELD`: the member is read as well.
-            if imported.contains(name)
+            if owners.contains(name)
                 && let Some(range) = typescript::read_member(self.src.as_bytes(), end as usize)
                 && let std::collections::hash_map::Entry::Vacant(entry) = merged.entry(range.start)
             {

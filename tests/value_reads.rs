@@ -329,6 +329,7 @@ fn wrong(
             found.push(format!("{}: {statement}", language.file));
         }
     }
+    fs::remove_dir_all(root)?;
     Ok(found)
 }
 
@@ -374,5 +375,87 @@ fn an_enum_case_and_an_inherited_constant_lead_to_their_declaration() -> TestRes
     // A subclass may answer instead, so the late binding is inferred.
     assert_eq!(uses("late")?, ["> Base.TOP a.php:2 uses?"]);
     assert!(uses("red")?.contains(&"> Suit.Hearts :7 uses".to_owned()));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Files, then the constant of a type and the functions that read it. Every other function of
+/// the files spells its name without reading it.
+type Members = (
+    &'static [(&'static str, &'static str)],
+    &'static str,
+    &'static [&'static str],
+);
+
+const MEMBERS: &[Members] = &[
+    (
+        &[
+            (
+                "limits.ts",
+                "export class Limits {\n  static readonly MAX = 5;\n  own(n: number) { return n > Limits.MAX; }\n}\nexport function bare(n: any) { use(MAX); return MAX(n); }\n",
+            ),
+            (
+                "use.ts",
+                "import { Limits } from \"./limits\";\nfunction other(n: number) { return n > Limits.MAX; }\nfunction index(n: number[]) { return n[Limits.MAX]; }\nfunction shadow(Limits: any) { return Limits.MAX; }\n",
+            ),
+        ],
+        "Limits.MAX",
+        &["Limits.own", "other", "index"],
+    ),
+    (
+        &[
+            (
+                "color.ts",
+                "export enum Color { Red = \"r\", Green }\nfunction same(c: Color) { switch (c) { case Color.Green: return 1; } }\nfunction bare(c: any) { return c === Green; }\n",
+            ),
+            (
+                "use.ts",
+                "import { Color } from \"./color\";\nfunction other(c: Color) { return c === Color.Green; }\nfunction red(c: Color) { return c === Color.Red; }\n",
+            ),
+        ],
+        "Color.Green",
+        &["same", "other"],
+    ),
+    (
+        &[(
+            "limits.js",
+            "class Limits {\n  static low = 1;\n  own(n) { return n > Limits.low; }\n}\nfunction other(n) { return n > Limits.low; }\nfunction bare(n) { use(low); return low(n); }\n",
+        )],
+        "Limits.low",
+        &["Limits.own", "other"],
+    ),
+    // Solidity makes a getter for every public state variable.
+    (
+        &[(
+            "token.sol",
+            "contract Token {\n  uint256 public total;\n}\ncontract Other { uint256 public total; }\ncontract Use {\n  function other(address at) public view returns (uint256) { return Token(at).total(); }\n  function third(Other at) public view returns (uint256) { return at.total(); }\n}\n",
+        )],
+        "Token.total",
+        &["Use.other"],
+    ),
+];
+
+#[test]
+fn a_constant_of_a_type_is_read_behind_the_type() -> TestResult {
+    for (files, constant, readers) in MEMBERS {
+        let root = support::exclusive_dir("value-reads")?;
+        for (name, text) in *files {
+            fs::write(root.join(name), text)?;
+        }
+        let output = support::command(BINARY, &root)
+            .args(["show", constant, "-C"])
+            .arg(&root)
+            .output()?;
+        let card = String::from_utf8(output.stdout)?;
+        let mut found: Vec<&str> = card
+            .lines()
+            .filter_map(|line| line.strip_prefix("< ")?.split(' ').next())
+            .collect();
+        found.sort_unstable();
+        let mut want = readers.to_vec();
+        want.sort_unstable();
+        assert_eq!(found, want, "{constant} in {}\n{card}", files[0].0);
+        fs::remove_dir_all(root)?;
+    }
     Ok(())
 }

@@ -2456,8 +2456,23 @@ pub(in crate::extract) fn last_operand(
     }
 }
 
-/// Names that stand for an import in an expression.
-pub(in crate::extract) fn imported_values(imports: &[Import]) -> FastSet<&str> {
+/// Whether the definition is a member of an enum or class: no `const` stands in front of it.
+pub(in crate::extract) fn is_member_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "enum_assignment" | "property_identifier" | "public_field_definition" | "field_definition"
+    )
+}
+
+/// Names whose members are read in an expression: imports, and the enums and classes of the file.
+pub(in crate::extract) fn member_owners<'a>(
+    imports: &'a [Import],
+    symbols: &'a [Symbol],
+) -> FastSet<&'a str> {
+    let declared = symbols
+        .iter()
+        .filter(|symbol| matches!(symbol.kind, Some(SymKind::Enum | SymKind::Class)))
+        .map(|symbol| symbol.name.as_str());
     imports
         .iter()
         .filter(|import| !import.reexport)
@@ -2466,21 +2481,33 @@ pub(in crate::extract) fn imported_values(imports: &[Import]) -> FastSet<&str> {
             None => import.names.as_slice(),
         })
         .map(Name::as_str)
+        .chain(declared)
         .collect()
 }
 
-/// `imported` and the names that stand for a declaration of the file in an expression.
+/// `owners` and the names that stand for a declaration of the file in an expression.
 pub(in crate::extract) fn module_values<'a>(
-    imported: &FastSet<&'a str>,
+    owners: &FastSet<&'a str>,
     symbols: &'a [Symbol],
 ) -> FastSet<&'a str> {
+    // `RED` alone never names the member of `Color`.
+    let member = |symbol: &Symbol| {
+        matches!(symbol.kind, Some(SymKind::Const | SymKind::Var))
+            && symbol.parent.is_some_and(|parent| {
+                matches!(
+                    symbols[parent as usize].kind,
+                    Some(SymKind::Enum | SymKind::Class)
+                )
+            })
+    };
     let declared = symbols.iter().filter(|symbol| {
-        !matches!(
-            symbol.kind,
-            None | Some(SymKind::Method | SymKind::Iface | SymKind::Alias)
-        )
+        !member(symbol)
+            && !matches!(
+                symbol.kind,
+                None | Some(SymKind::Method | SymKind::Iface | SymKind::Alias)
+            )
     });
-    imported
+    owners
         .iter()
         .copied()
         .chain(declared.map(|symbol| symbol.name.as_str()))

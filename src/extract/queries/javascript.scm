@@ -100,6 +100,8 @@
 (assignment_expression
   left: (member_expression object: (this) property: (property_identifier) @field.name)
   right: (new_expression constructor: (_) @field.type)) @field
+; Fields of the class itself: `static limit = 5`.
+(field_definition "static" property: (property_identifier) @name) @definition.variable
 (field_definition property: (property_identifier) @field.name value: (new_expression constructor: (_) @field.type)) @field
 ; A class property holding a function is callable: a method symbol (`this.name(...)`).
 (field_definition

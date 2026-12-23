@@ -47,6 +47,7 @@ fn uses(body: &str) -> Result<Vec<String>, Box<dyn Error>> {
         .arg(&root)
         .output()?;
     assert!(output.status.success(), "{output:?}");
+    fs::remove_dir_all(root)?;
     Ok(String::from_utf8(output.stdout)?
         .lines()
         .filter_map(|line| line.trim_start().strip_prefix("> "))

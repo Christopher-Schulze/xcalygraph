@@ -2028,6 +2028,7 @@ fn everyday_types_are_followed_to_the_type_they_name() -> TestResult {
         assert_members(&root, "taken", &[], &[row, decoy, bus])
             .map_err(|error| format!("{parameters}: {body}: {error}"))?;
     }
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -2091,6 +2092,7 @@ fn a_passed_on_namespace_leads_to_its_module() -> TestResult {
         assert_members(&root, "taken", &[], &["NAME", "decoy.ts"])
             .map_err(|error| format!("{source}: {error}"))?;
     }
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -2141,6 +2143,7 @@ fn ambient_constants_and_held_functions_are_followed() -> TestResult {
         assert_members(&root, "taken", &[], &["shut api.d.ts"])
             .map_err(|error| format!("{body}: {error}"))?;
     }
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -2188,6 +2191,7 @@ fn a_written_type_wins_where_the_value_may_change() -> TestResult {
         assert_members(&root, "taken", wanted, unwanted)
             .map_err(|error| format!("{body}: {error}"))?;
     }
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 

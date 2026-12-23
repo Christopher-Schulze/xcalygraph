@@ -1024,6 +1024,7 @@ pub fn list(object: &Object) { object.as_list(); }
             && card.contains("pub fn as_map_mut(&mut self) -> Result<&mut Map, ()>"),
         "{card}"
     );
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -1064,6 +1065,7 @@ pub fn single() { crate::Single::<Vec<Left>>::only(); }
     let single = line("single")?;
     assert!(single.contains("> Single::only"), "{single}");
     assert!(!exact(&other, ":7") && !exact(&other, ":10"), "{other}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -1097,6 +1099,7 @@ impl Builder<{second}> {{\n    pub fn make() {{}}\n}}\n"
     std::fs::write(root.join("src/build.rs"), header("Full", "Empty"))?;
     let after = shown(&root, "empty")?;
     assert!(called(&after, "8"), "{after}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -1136,7 +1139,9 @@ impl Owner {
             ("upgraded", pool, entry),
             ("nested", entry, &["Pool::add", "Pool::read"]),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1174,7 +1179,9 @@ pub fn direct() { let writer = crate::write::Writer::new(); writer.finish(); }
     assert_outgoing(
         &root,
         &[("root", expected, wrong), ("direct", expected, wrong)],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1226,7 +1233,9 @@ pub fn updated() -> Settings { Settings { level: 3, ..Default::default() } }
             ("guarded", archive, other),
             ("updated", &["Settings::default"], &["Other::default"]),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1284,6 +1293,7 @@ pub fn foreign<S: Iterator>(_: &S) -> Option<S::Failure> { None }
     );
     let other = users(&root, "src/sink.rs:6")?;
     assert_eq!(other, ["src/run.rs:13"]);
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -1318,6 +1328,7 @@ pub fn closed() -> usize { stringify!(Any).len() }
     assert_eq!(users(&root, "Start")?, ["src/lib.rs:6", "src/lib.rs:8"]);
     assert_eq!(users(&root, "Class")?, ["src/lib.rs:14"]);
     assert_eq!(users(&root, "Any")?, ["src/lib.rs:16"]);
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -1352,6 +1363,7 @@ extern "C" fn linked() {}
         .and_then(|rest| rest.split("unused\n").next())
         .unwrap_or_default();
     assert_eq!(dead, "p::unused src/lib.rs:7\n", "{text}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -1403,7 +1415,9 @@ pub fn number() { open().map(|node| node.size() + 1).unwrap().seal(); }
             ("unknown", &["open"], &["Table::seal", "Node::seal"]),
             ("number", &["open"], &["Table::seal", "Node::seal"]),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1452,7 +1466,9 @@ pub fn place(node: *const Node) { unsafe { (*node).table().unwrap().seal(); } }
             ("wrapped", &[], &["Table::seal", "Node::seal"]),
             ("place", table, node),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1502,7 +1518,9 @@ pub fn hidden(mut file: std::fs::File) { file.read_word(); }
             ("own", &[], &["OwnExt::read_page"]),
             ("hidden", &[], word),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1539,7 +1557,9 @@ impl Files {
             ("pointed", entry, name),
             ("keys", name, entry),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1571,7 +1591,9 @@ impl<A: Plain, B: sealed::Extra> Pair<A, B> { pub fn either(&self) { self.first.
             ("found", plain, extra),
             ("either", &[], extra),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1623,7 +1645,9 @@ pub fn lazy() { LIMIT.seal(); }
             ("received", limit, other),
             ("lazy", limit, other),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1660,7 +1684,9 @@ pub fn unknown<S>(builder: Builder<S>) { builder.build().seal(); }
             ("unknown", &[], config),
             ("unknown", &[], request),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1691,7 +1717,9 @@ impl Tables {
             ("named", &["Node::seal"], &["Other::seal"]),
             ("bytes", &[], &["Lone::key_ref"]),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1738,7 +1766,9 @@ pub fn reversed(start: u8, moment: Moment) { let end = start + moment; }
             ("unknown", &[], add),
             ("reversed", &[], add),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1778,7 +1808,9 @@ impl Run {
             ("Run::arm", link, call),
             ("Run::made", &[], link),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[test]
@@ -1832,5 +1864,7 @@ impl Rows {
             ("Rows::cell", node, walk),
             ("Rows::slice", walk, node),
         ],
-    )
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

@@ -637,6 +637,18 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
         (
+            "members.ts",
+            "enum Color { Red = 'r', Green, 'quoted' = 3 }\nclass Limits {\n  /** Top. */\n  static readonly MAX: number = 5;\n  private static low = 1;\n  static #secret = 3;\n  static make = () => 1;\n  declare static x: number;\n  plain = 4;\n}\nfunction f(c: Color) { return c === Color.Red && Limits.MAX > low; }\n",
+        ),
+        (
+            "annotated.ts",
+            "function f() {\n  const stream: ReadableStream | undefined = open();\n  const key: unique symbol = Symbol();\n  return [stream, key];\n}\n",
+        ),
+        (
+            "members.js",
+            "class Limits {\n  static low = 1;\n  static make = () => 1;\n  plain = 4;\n}\nconst f = () => Limits.low;\n",
+        ),
+        (
             "annotated_functions.ts",
             "import type { Context, Handler, Generic, Lib } from './a';\nexport const alias: Handler = (c) => { c.header() };\nexport const generic: Generic<string> = async (c, t) => { c.header() };\nexport const inline: (c: Context, n?: Map<string, number>) => void = (x, y) => { x.header() };\nexport const either: (c: Context) => void = alias ? (x) => { x.header() } : function (y) { y.status() };\nexport const poly: <T>(c: T) => void = (c) => c.header();\nexport const nested: Lib.Handler = (c) => c.header();\nexport const made: Handler = make((c) => c.header());\nexport const gen: Handler = function* (c) { c.header() };\nexport const plain: Handler = function (c) { c.header() };\nexport const wrapped: ((c: Context) => void) = (c) => c.header();\nexport class Box { run: Handler = (c) => { c.header() }; go: (c: Context) => void = (x) => { x.status() }; pick: Handler = a ? (c) => c.b() : d }\nfunction local() { let f: Handler = c => c.header(); f = c => c.status(); for (const g: Handler = (c) => c.x();;) {} }\n",
         ),

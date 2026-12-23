@@ -3282,7 +3282,15 @@ fn assemble(assembly: Assembly) -> Parsed {
             } else {
                 0
             };
-        let prefix = (hooks.signature_prefix)(kind, node_text);
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        let member = super::lang::typescript::is_member_node(node.kind());
+        #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+        let member = false;
+        let prefix = if member {
+            ""
+        } else {
+            (hooks.signature_prefix)(kind, node_text)
+        };
         let written = match declared {
             Some((signature, _)) => format!("{prefix}{signature}"),
             None => {
@@ -3506,9 +3514,9 @@ fn assemble(assembly: Assembly) -> Parsed {
     });
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     let module_values = refs.values().any(|raw| raw.named).then(|| {
-        let imported = super::lang::typescript::imported_values(&facts_imports);
-        let known = super::lang::typescript::module_values(&imported, &symbols);
-        (imported, known)
+        let owners = super::lang::typescript::member_owners(&facts_imports, &symbols);
+        let known = super::lang::typescript::module_values(&owners, &symbols);
+        (owners, known)
     });
     let mut facts_refs: Vec<AssembledRef> = refs
         .into_iter()
@@ -3517,9 +3525,9 @@ fn assemble(assembly: Assembly) -> Parsed {
             let kind = raw.kind?;
             #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
             if raw.named
-                && !module_values.as_ref().is_some_and(|(imported, known)| {
+                && !module_values.as_ref().is_some_and(|(owners, known)| {
                     match raw.qualifier.as_deref() {
-                        Some(head) => imported.contains(head),
+                        Some(head) => owners.contains(head),
                         None => known.contains(raw.name.as_str()),
                     }
                 })

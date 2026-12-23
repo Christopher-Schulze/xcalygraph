@@ -80,6 +80,7 @@ fn users_of_members_are_users_of_the_type() -> TestResult {
     }
     assert!(!impact.iter().any(|line| line.contains("Color.first")));
     assert!(!impact.iter().any(|line| line.starts_with('!')));
+    fs::remove_dir_all(root)?;
     Ok(())
 }
 
@@ -97,5 +98,6 @@ fn a_type_used_only_by_itself_keeps_the_absence_note() -> TestResult {
         );
         assert!(!lines.iter().any(|line| line.starts_with('<')));
     }
+    fs::remove_dir_all(root)?;
     Ok(())
 }
