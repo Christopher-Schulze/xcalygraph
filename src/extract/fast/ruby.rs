@@ -3467,7 +3467,7 @@ fn token_is_interpolated_start(text: &str, token: &Token) -> bool {
 #[cfg(all(test, feature = "lang-ruby"))]
 #[allow(clippy::expect_used)]
 mod differential_oracle {
-    use super::super::support::first_difference;
+    use super::super::support::{first_difference, mutations_agree};
     use crate::domain::filetype::FileType;
     use crate::extract::engine::{self, Parsed};
     use std::path::PathBuf;
@@ -3610,43 +3610,7 @@ mod differential_oracle {
     }
     #[test]
     fn mutations_never_differ() -> Result<(), String> {
-        let mut checked = 0usize;
-        let mut bailed = 0usize;
-        for (path, source) in MATCH_FIXTURES {
-            let bytes = source.as_bytes();
-            let mut variants: Vec<Vec<u8>> = Vec::new();
-            for end in 0..=bytes.len() {
-                variants.push(bytes[..end].to_vec());
-            }
-            for index in 0..bytes.len() {
-                let mut deleted = bytes.to_vec();
-                deleted.remove(index);
-                variants.push(deleted);
-            }
-            for index in 0..=bytes.len() {
-                for &insert in b"{}[]()'\";=<.`$@:?!#\n" {
-                    let mut inserted = bytes.to_vec();
-                    inserted.insert(index, insert);
-                    variants.push(inserted);
-                }
-            }
-            for variant in &variants {
-                checked += 1;
-                match check(path, variant) {
-                    Ok(true) => {}
-                    Ok(false) => bailed += 1,
-                    Err(diff) => {
-                        return Err(format!(
-                            "mutation diff (checked {checked}, bailed {bailed}):\n{}\n---\n{}",
-                            String::from_utf8_lossy(variant),
-                            diff
-                        ));
-                    }
-                }
-            }
-        }
-        eprintln!("mutations checked={checked} bailed={bailed} diffs=0");
-        Ok(())
+        mutations_agree(MATCH_FIXTURES, b"{}[]()'\";=<.`$@:?!#\n", check)
     }
 
     const RACK_ROOT: &str = ".cache/corpus-snapshots/5f6a6f563bda34d05329165c1c10ed844ff00bac9cb001b277bcba0039f0dde1/source/source";

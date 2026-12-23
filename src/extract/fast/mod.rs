@@ -283,6 +283,57 @@ mod support {
         }
         None
     }
+
+    /// Fixtures that end early, miss a byte or have one more give the engine's facts or a bail.
+    /// Inside a word or a run of spaces all places are alike, so each change stands at the edges
+    /// and once in the middle.
+    pub fn mutations_agree(
+        fixtures: &[(&str, &str)],
+        inserts: &[u8],
+        check: impl Fn(&str, &[u8]) -> Result<bool, String> + Sync,
+    ) -> Result<(), String> {
+        use rayon::prelude::*;
+        let class = |byte: u8| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => b'a',
+            b' ' => b' ',
+            _ => 0,
+        };
+        let mut mutants: Vec<(&str, Vec<u8>)> = Vec::new();
+        for (path, source) in fixtures {
+            let bytes = source.as_bytes();
+            let runs = bytes.chunk_by(|a, b| class(*a) != 0 && class(*a) == class(*b));
+            let mut start = 0;
+            let mut places = vec![0];
+            for run in runs {
+                places.extend((run.len() > 2).then_some(start + run.len() / 2));
+                start += run.len();
+                places.push(start);
+            }
+            for at in places {
+                let (front, back) = bytes.split_at(at);
+                mutants.push((*path, front.to_vec()));
+                mutants.push((*path, [front, back.get(1..).unwrap_or_default()].concat()));
+                let inserted = inserts.iter().map(|byte| [front, &[*byte], back].concat());
+                mutants.extend(inserted.map(|mutant| (*path, mutant)));
+            }
+        }
+        let identical = mutants
+            .par_iter()
+            .map(|(path, mutant)| {
+                check(path, mutant).map(usize::from).map_err(|diff| {
+                    format!("{diff} in {path}:\n{}", String::from_utf8_lossy(mutant))
+                })
+            })
+            .try_reduce(|| 0, |a, b| Ok(a + b))?;
+        eprintln!(
+            "mutations: {} checked, {identical} identical, rest bailed",
+            mutants.len()
+        );
+        if identical == 0 {
+            return Err("every mutation bailed".to_owned());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, any(feature = "lang-go", feature = "lang-typescript")))]
@@ -290,7 +341,7 @@ mod support {
 mod tests {
     #[cfg(feature = "lang-go")]
     use super::go;
-    use super::support::first_difference;
+    use super::support::{first_difference, mutations_agree};
     use crate::domain::filetype::FileType;
     use crate::extract::engine::{self, Parsed};
 
@@ -317,12 +368,11 @@ mod tests {
     /// Ok(true) when the fast path produced identical facts, Ok(false) on bail.
     #[cfg(feature = "lang-go")]
     fn check(path: &str, source: &[u8]) -> Result<bool, String> {
-        let engine = engine_parsed(path, source);
         let (pack, _, _) = super::super::lang::lookup_for_source(FileType::Go, path, Some(source))
             .expect("Go pack");
         match go::extract(path, source, false, true, &pack.hooks) {
             None => Ok(false),
-            Some(fast) => match first_difference(&fast, &engine) {
+            Some(fast) => match first_difference(&fast, &engine_parsed(path, source)) {
                 None => Ok(true),
                 Some(diff) => Err(format!("{path}: {diff}")),
             },
@@ -517,40 +567,12 @@ mod tests {
     /// may never accept a mutation the engine's error recovery shapes differently.
     #[cfg(feature = "lang-go")]
     #[test]
-    fn differential_oracle_mutations() {
-        let mut diffs = Vec::new();
-        let mut checked = 0usize;
-        let mut identical = 0usize;
-        for (index, source) in FIXTURES.iter().enumerate() {
-            let bytes = source.as_bytes();
-            let mut mutants: Vec<(String, Vec<u8>)> = Vec::new();
-            for end in 0..=bytes.len() {
-                mutants.push((format!("trunc@{end}"), bytes[..end].to_vec()));
-            }
-            for at in 0..bytes.len() {
-                let mut mutant = bytes.to_vec();
-                mutant.remove(at);
-                mutants.push((format!("del@{at}"), mutant));
-            }
-            for at in (0..bytes.len()).step_by(5) {
-                for brace in *b"{}" {
-                    let mut mutant = bytes.to_vec();
-                    mutant.insert(at, brace);
-                    mutants.push((format!("ins{}@{at}", brace as char), mutant));
-                }
-            }
-            eprintln!("mutations fixture {index}: {} mutants", mutants.len());
-            for (desc, mutant) in &mutants {
-                checked += 1;
-                match check("mutant.go", mutant) {
-                    Ok(true) => identical += 1,
-                    Ok(false) => {}
-                    Err(diff) => diffs.push(format!("fixture {index} {desc}: {diff}")),
-                }
-            }
-        }
-        eprintln!("mutations: {checked} checked, {identical} identical, rest bailed");
-        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    fn differential_oracle_mutations() -> Result<(), String> {
+        let fixtures: Vec<_> = FIXTURES
+            .iter()
+            .map(|source| ("mutant.go", *source))
+            .collect();
+        mutations_agree(&fixtures, b"{}", check)
     }
 
     /// Paired single-thread extraction throughput on the frozen sqlc Go corpus:
@@ -1042,17 +1064,10 @@ mod tests {
         else {
             return Ok(false);
         };
-        let engine = engine_parsed_ts(path, source);
-        if std::env::var_os("TS_DUMP").is_some() {
-            eprintln!("engine {path}: {:#?}", engine.facts);
-        }
         let Some(fast) = super::typescript::extract(path, source, false, true, &pack.hooks) else {
             return Ok(false);
         };
-        if std::env::var_os("TS_DUMP").is_some() {
-            eprintln!("fast {path}: {:#?}", fast.facts);
-        }
-        match first_difference(&fast, &engine) {
+        match first_difference(&fast, &engine_parsed_ts(path, source)) {
             None => Ok(true),
             Some(diff) => Err(diff),
         }
@@ -1201,7 +1216,7 @@ mod tests {
     }
 
     /// Single-file probe: `TS_PROBE_FILE=path cargo test -- --ignored ts_probe_file` prints
-    /// both fact sets with TS_DUMP and the verdict.
+    /// the verdict.
     #[cfg(feature = "lang-typescript")]
     #[test]
     #[ignore = "development probe"]
@@ -1473,39 +1488,8 @@ mod tests {
 
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
-    fn differential_oracle_ts_mutations() {
-        let mut diffs = Vec::new();
-        let mut checked = 0usize;
-        let mut identical = 0usize;
-        for (index, (path, source)) in TS_FIXTURES.iter().enumerate() {
-            let bytes = source.as_bytes();
-            let mut mutants: Vec<(String, Vec<u8>)> = Vec::new();
-            for end in 0..=bytes.len() {
-                mutants.push((format!("trunc@{end}"), bytes[..end].to_vec()));
-            }
-            for at in 0..bytes.len() {
-                let mut mutant = bytes.to_vec();
-                mutant.remove(at);
-                mutants.push((format!("del@{at}"), mutant));
-            }
-            for at in (0..bytes.len()).step_by(5) {
-                for brace in *b"{}" {
-                    let mut mutant = bytes.to_vec();
-                    mutant.insert(at, brace);
-                    mutants.push((format!("ins{}@{at}", brace as char), mutant));
-                }
-            }
-            for (desc, mutant) in &mutants {
-                checked += 1;
-                match check_ts(path, mutant) {
-                    Ok(true) => identical += 1,
-                    Ok(false) => {}
-                    Err(diff) => diffs.push(format!("fixture {index} {desc}: {diff}")),
-                }
-            }
-        }
-        eprintln!("ts mutations: {checked} checked, {identical} identical, rest bailed");
-        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    fn differential_oracle_ts_mutations() -> Result<(), String> {
+        mutations_agree(TS_FIXTURES, b"{}", check_ts)
     }
 
     /// Token mutations of the corpus files: a deleted, replaced or inserted token, or a line

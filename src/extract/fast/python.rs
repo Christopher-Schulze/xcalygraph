@@ -214,7 +214,6 @@ struct FrameSnap {
     kind: &'static str,
     end: u32,
     id: usize,
-    typing_tc: bool,
 }
 
 /// One parser frame mirroring a named tree-sitter node on the ancestor chain.
@@ -225,8 +224,6 @@ struct Frame {
     end: u32,
     /// Index into `Parser::frames` of the enclosing frame.
     parent: Option<usize>,
-    /// `if typing.TYPE_CHECKING:` condition marker.
-    typing_tc: bool,
     /// Statements parsed directly in this block/module frame.
     stmt_count: u32,
 }
@@ -243,7 +240,6 @@ struct PpWrite {
     optional_left: Option<String>,
     optional_none_chain: bool,
     try_frame: Option<usize>,
-    typing_type_checking: bool,
 }
 
 struct PpImport {
@@ -599,7 +595,6 @@ impl<'a> Parser<'a> {
             start,
             end: start,
             parent,
-            typing_tc: false,
             stmt_count: 0,
         });
         self.frame_stack.push(id);
@@ -622,7 +617,6 @@ impl<'a> Parser<'a> {
                     kind: frame.kind,
                     end: frame.end,
                     id,
-                    typing_tc: frame.typing_tc,
                 }
             })
             .collect()
@@ -739,6 +733,10 @@ impl<'a> Parser<'a> {
     // ---- expression parser ----
 
     fn parse_conditional(&mut self) -> Option<u32> {
+        // Python itself reads 200 nested brackets; each level costs stack here.
+        if self.nest > 100 {
+            return bail();
+        }
         if self.peek_word("yield") {
             if self.at_eol() {
                 return bail();
@@ -2413,7 +2411,6 @@ impl<'a> Parser<'a> {
                     optional_left: None,
                     optional_none_chain: false,
                     try_frame: None,
-                    typing_type_checking: false,
                 });
                 self.list_captures.push(ListCapture {
                     start: token.start,
@@ -2938,17 +2935,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn typing_type_checking_target(&self, target: u32) -> bool {
-        let expr = &self.exprs[target as usize];
-        expr.kind == EK::Attr
-            && self.tok_text(expr.tok as usize) == "TYPE_CHECKING"
-            && self.exprs[expr.x as usize].kind == EK::Ident
-            && self.tok_text(self.exprs[expr.x as usize].tok as usize) == "typing"
-    }
-
     fn push_pp_write(&mut self, target: u32, optional_left: Option<String>, none_chain: bool) {
         let (start, _) = self.expr_range(target);
-        let typing = self.typing_type_checking_target(target);
         self.pp_writes.push(PpWrite {
             position: start,
             names: self.written_names_of(target),
@@ -2956,7 +2944,6 @@ impl<'a> Parser<'a> {
             optional_left,
             optional_none_chain: none_chain,
             try_frame: self.except_try_frame(),
-            typing_type_checking: typing,
         });
     }
 
@@ -3305,7 +3292,6 @@ impl<'a> Parser<'a> {
             optional_left: None,
             optional_none_chain: false,
             try_frame: None,
-            typing_type_checking: false,
         });
         self.list_captures.push(ListCapture {
             start,
@@ -4603,7 +4589,6 @@ impl<'a> Parser<'a> {
             optional_left: None,
             optional_none_chain: false,
             try_frame: None,
-            typing_type_checking: false,
         });
         Some((Vec::new(), first_param))
     }
@@ -4715,16 +4700,6 @@ impl<'a> Parser<'a> {
         let frame = self.push_frame("if_statement", start);
         let condition = self.parse_conditional()?;
         self.check_entry(condition)?;
-        {
-            let node = &self.exprs[condition as usize];
-            if node.kind == EK::Attr
-                && self.tok_text(node.tok as usize) == "TYPE_CHECKING"
-                && self.exprs[node.x as usize].kind == EK::Ident
-                && self.tok_text(self.exprs[node.x as usize].tok as usize) == "typing"
-            {
-                self.frames[frame].typing_tc = true;
-            }
-        }
         self.walk(condition)?;
         self.expect_punct(b':')?;
         let suite = self.parse_suite(level, Ctx::Suite)?;
@@ -4962,7 +4937,6 @@ impl<'a> Parser<'a> {
                     optional_left: None,
                     optional_none_chain: false,
                     try_frame: None,
-                    typing_type_checking: false,
                 });
                 if target_expr.kind == EK::Ident {
                     let tok = target_expr.tok as usize;
@@ -5264,7 +5238,6 @@ impl<'a> Parser<'a> {
                 optional_left: None,
                 optional_none_chain: false,
                 try_frame: None,
-                typing_type_checking: false,
             });
             self.list_captures.push(ListCapture {
                 start: token.start,
@@ -5286,7 +5259,6 @@ impl<'a> Parser<'a> {
             optional_left: None,
             optional_none_chain: false,
             try_frame: None,
-            typing_type_checking: false,
         });
         Some((names, attributes))
     }
@@ -5466,7 +5438,6 @@ impl<'a> Parser<'a> {
                 optional_left: None,
                 optional_none_chain: false,
                 try_frame: None,
-                typing_type_checking: false,
             });
             self.list_captures.push(ListCapture {
                 start: token.start,
@@ -6570,9 +6541,6 @@ impl<'a> Parser<'a> {
                             .is_some_and(|sig| self.optional_import_try(sig, name))
                     })
             });
-            if !optional_fallback && write.typing_type_checking {
-                external_writes.insert("typing".to_owned());
-            }
             if track_context_writes {
                 for (object, member) in &write.attributes {
                     context_writes.push((owner, object.clone(), member.clone()));
@@ -6644,17 +6612,14 @@ impl<'a> Parser<'a> {
                 .insert(symbol.name.to_string());
         }
 
-        // Non-direct imports: scopes, after-try, optional-try, TYPE_CHECKING.
+        // Non-direct imports: scopes, after-try, optional-try.
         let mut scopes: Vec<(usize, String)> = Vec::new();
         let mut after_tries: Vec<(usize, String)> = Vec::new();
         let mut optional_tries: Vec<(usize, String)> = Vec::new();
-        let mut type_candidates: Vec<usize> = Vec::new();
         let mut repeated: FastSet<usize> = FastSet::default();
         for record in self.pp_imports.iter().filter(|record| !record.direct) {
-            let ancestors = &record.ancestors;
             let scope_identity = self.import_scope_identity(parsed, record);
             let after_try_identity = self.import_after_try_identity(parsed, record);
-            let type_checking = self.is_type_checking_import(ancestors);
             for import in &record.expanded {
                 let first = parsed
                     .facts
@@ -6672,8 +6637,7 @@ impl<'a> Parser<'a> {
                 let optional_identity = self.import_optional_try_identity(parsed, record, import);
                 let already = scopes.iter().any(|(i, _)| *i == index)
                     || after_tries.iter().any(|(i, _)| *i == index)
-                    || optional_tries.iter().any(|(i, _)| *i == index)
-                    || type_candidates.contains(&index);
+                    || optional_tries.iter().any(|(i, _)| *i == index);
                 if already {
                     repeated.insert(index);
                 } else {
@@ -6686,33 +6650,6 @@ impl<'a> Parser<'a> {
                     if let Some(identity) = optional_identity {
                         optional_tries.push((index, identity));
                     }
-                    if type_checking {
-                        type_candidates.push(index);
-                    }
-                }
-            }
-        }
-        // TYPE_CHECKING type-only marking.
-        let typing_bound: Vec<usize> = parsed
-            .facts
-            .imports
-            .iter()
-            .enumerate()
-            .filter(|(_, import)| bound_name(import).as_deref() == Some("typing"))
-            .map(|(index, _)| index)
-            .collect();
-        let typing_proven = matches!(typing_bound.as_slice(), [index]
-            if facts_imports[*index].spec == "typing"
-                && facts_imports[*index].names.is_empty()
-                && direct_imports[*index])
-            && !writes
-                .get(&None)
-                .is_some_and(|names| names.contains("typing"))
-            && !external_writes.contains("typing");
-        if typing_proven {
-            for &index in &type_candidates {
-                if !repeated.contains(&index) {
-                    parsed.facts.imports[index].type_only = true;
                 }
             }
         }
@@ -7036,22 +6973,6 @@ impl<'a> Parser<'a> {
             None => 0,
         };
         Some(format!("{owner}:{start}:{end}"))
-    }
-
-    fn is_type_checking_import(&self, ancestors: &[FrameSnap]) -> bool {
-        let Some(block) = ancestors.last() else {
-            return false;
-        };
-        let Some(statement) = ancestors.get(ancestors.len().wrapping_sub(2)) else {
-            return false;
-        };
-        let Some(outer) = ancestors.get(ancestors.len().wrapping_sub(3)) else {
-            return false;
-        };
-        block.kind == "block"
-            && statement.kind == "if_statement"
-            && statement.typing_tc
-            && outer.kind == "module"
     }
 
     fn context_manager_identity(

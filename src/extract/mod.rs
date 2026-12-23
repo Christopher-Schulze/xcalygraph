@@ -38,6 +38,8 @@ mod markup;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod narrowing;
 mod prose;
+#[cfg(feature = "lang-python")]
+pub mod python_types;
 #[cfg(test)]
 mod query_cost;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
@@ -60,7 +62,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 264;
+const EXTRACTION_VERSION: u32 = 265;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -510,6 +512,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                 *identity = Some(symbol.name.to_string());
             }
         }
+    }
+    #[cfg(feature = "lang-python")]
+    if record.file_type == Some(FileType::Python) && facts.coverage == Coverage::Complete {
+        python_types::add(content, &spans, &mut facts);
     }
     #[cfg(feature = "lang-kotlin")]
     if record.file_type == Some(FileType::Kotlin) {

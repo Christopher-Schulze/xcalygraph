@@ -7,6 +7,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && printf '%s.' "$PWD")"
 REPO_ROOT="${REPO_ROOT%.}"
 readonly REPO_ROOT
 readonly MIN_FREE_KIB=$((2 * 1024 * 1024))
+readonly REBUILD_KIB=$((1024 * 1024))
 
 usage() {
   echo "usage: check-build-space.sh [--profile debug|release] [MIN_BUILD_KIB]" >&2
@@ -112,6 +113,9 @@ measure_artifacts() {
   fi
   if [[ -n "${profile}" && ! -d "${target_artifacts}" && ! -d "${build_artifacts}" ]]; then
     combined_size="$(directory_size "${REPO_ROOT}/target/${profile}" 'reference build profile')"
+  elif (( combined_size > REBUILD_KIB )); then
+    # A rebuild replaces most of what stands there; only the new copies need space.
+    combined_size="${REBUILD_KIB}"
   fi
   (( combined_size <= estimate )) || estimate="${combined_size}"
 }

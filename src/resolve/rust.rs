@@ -25,67 +25,25 @@ struct VariantPattern<'a> {
 /// A module, and whether its re-exports or its plain `use` lines are asked for a name.
 type UseLines = (u32, bool);
 
-#[derive(Default)]
-struct UsedNames {
-    known: HashMap<UseLines, HashMap<Box<str>, Option<Target>>>,
-    /// The questions in work, outermost first.
-    open: Vec<(UseLines, Box<str>)>,
-    /// The outermost question that a circle led back to since the innermost one started.
-    circle: Option<usize>,
-}
-
 thread_local! {
     /// Where the `use` lines of modules lead, for the file in work.
-    static USED_NAMES: std::cell::RefCell<UsedNames> = std::cell::RefCell::default();
+    static USED_NAMES: std::cell::RefCell<known::Known<(UseLines, Name), Option<Target>>> =
+        std::cell::RefCell::default();
 }
 
 /// Forgets what the previous file asked.
 pub(super) fn start_file() {
-    USED_NAMES.with_borrow_mut(|names| names.known.clear());
+    known::clear(&USED_NAMES);
 }
 
-/// Follows the `use` lines of a module to `name` once. Modules can re-export each other: a way
-/// back to a question in work leads nowhere, and what it answers holds only inside that question.
+/// Follows the `use` lines of a module to `name` once; modules can re-export each other.
 fn remembered(
     lines: UseLines,
     name: &str,
     follow: impl FnOnce() -> Option<Target>,
 ) -> Option<Target> {
-    let ready = USED_NAMES.with_borrow_mut(|names| {
-        if let Some(target) = names.known.get(&lines).and_then(|known| known.get(name)) {
-            return Err(target.clone());
-        }
-        let open =
-            |(asked, asked_name): &(UseLines, Box<str>)| *asked == lines && **asked_name == *name;
-        if let Some(at) = names.open.iter().position(open) {
-            names.circle = Some(names.circle.map_or(at, |outer| outer.min(at)));
-            return Err(None);
-        }
-        names.open.push((lines, name.into()));
-        Ok((names.open.len() - 1, names.circle.take()))
-    });
-    let (at, outer) = match ready {
-        Ok(ready) => ready,
-        Err(target) => return target,
-    };
-    let hits = TYPING_LIMIT_HITS.get();
-    let target = DepthGuard::enter().and_then(|_guard| follow());
-    USED_NAMES.with_borrow_mut(|names| {
-        names.open.pop();
-        let inner = names.circle.filter(|&circle| circle < at);
-        if inner.is_none() && hits == TYPING_LIMIT_HITS.get() {
-            names
-                .known
-                .entry(lines)
-                .or_default()
-                .insert(name.into(), target.clone());
-        }
-        names.circle = match (inner, outer) {
-            (Some(inner), Some(outer)) => Some(inner.min(outer)),
-            (inner, outer) => inner.or(outer),
-        };
-    });
-    target
+    let guarded = || DepthGuard::enter().and_then(|_guard| follow());
+    known::remembered(&USED_NAMES, (lines, Name::new(name)), || None, guarded)
 }
 
 /// Whether the module `key` lies in the module `outer`.

@@ -659,15 +659,20 @@ def direct():
             .filter_map(|line| line.split_once(" @").map(|(edge, _)| edge))
             .filter(|edge| edge.starts_with(&prefix) && edge.ends_with(".read"))
             .collect();
-        if matches!(caller, "stable" | "direct") {
-            assert_eq!(
-                edges,
-                [format!("stream.{caller} -calls-> stream.Detached.read")],
-                "{text}"
-            );
-        } else {
-            assert!(edges.is_empty(), "{text}");
-        }
+        // The check names the base class; two different writes leave two possible targets.
+        let expected: &[&str] = match caller {
+            "maybe" => &["-calls?-> stream.Base.read"],
+            "mixed" => &[
+                "-calls?-> stream.Detached.read",
+                "-calls?-> stream.Other.read",
+            ],
+            _ => &["-calls-> stream.Detached.read"],
+        };
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|edge| format!("{prefix}{edge}"))
+            .collect();
+        assert_eq!(edges, expected, "{text}");
     }
     Ok(())
 }
@@ -2600,8 +2605,8 @@ fn python_conditional_call_results_type_when_branches_agree() -> io::Result<()> 
     assert!(
         !text
             .lines()
-            .any(|line| line.contains("use.disagree") && line.contains("use.URL.host")),
-        "disagreeing branches must not type\n{text}"
+            .any(|line| line.contains("use.disagree -uses-> use.URL.host")),
+        "one of two alternatives is never exact\n{text}"
     );
     assert!(
         !text.lines().any(|line| {
@@ -3734,13 +3739,17 @@ fn python_not_implemented_bases_dispatch_to_local_overrides() -> std::io::Result
     };
     assert_eq!(
         target_lines(".decode", 3),
-        vec![(7, Confidence::Inferred), (10, Confidence::Inferred)],
-        "Python contract stubs must dispatch to each local override, not the raising base:\n{}",
+        vec![
+            (2, Confidence::Exact),
+            (7, Confidence::Inferred),
+            (10, Confidence::Inferred)
+        ],
+        "a call through a contract names the declared member and each local override:\n{}",
         render(&graph)
     );
     assert_eq!(
         target_lines(".flush", 5),
-        vec![(12, Confidence::Inferred)],
+        vec![(4, Confidence::Exact), (12, Confidence::Inferred)],
         "Python contract stubs must dispatch through inherited overrides:\n{}",
         render(&graph)
     );

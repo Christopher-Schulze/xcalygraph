@@ -1,4 +1,5 @@
 app.models.AdminAccount -inherits-> app.models.Account @25
+app.models.AdminAccount.__init__ -uses?-> app.models.Account.label @28
 app.models.AuditedSaver -inherits-> app.models.Saver @36
 app.models.AuditedSaver.save -calls-> app.models.Saver.save @38
 app.models.describe -calls-> app.models.logged @20
@@ -6,6 +7,7 @@ app.models.describe -uses-> app.models.Account @21
 app.models.describe -uses-> app.models.Account.label @22
 app.report.report -calls-> app.store.db.connect @5
 app.report.report -calls?-> app.store.db.Database.query @5
+app.report.report -uses-> app.store.db.Database @5
 app.service.Service -inherits-> app.service.Base @11
 app.service.Service.__init__ -calls-> app.store.db.Database @13
 app.service.Service.run -calls-> app.service.Base.describe @21

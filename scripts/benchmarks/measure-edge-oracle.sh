@@ -17,7 +17,7 @@
 #   and recall rows (recall-calls / recall-types / recall-variants: distinct source-file/target pairs the compiler
 #   references, and how many have an edge; edges are deduplicated per source symbol and target,
 #   so recall is measured per file and target rather than per line), and site rows (site-calls,
-#   site-types, Rust variant-types, import-* (Rust, TypeScript, JavaScript), member-*: each compiler reference on its own
+#   site-types, Rust variant-types, import-* (Rust, Python, TypeScript, JavaScript), member-*: each compiler reference on its own
 #   line; columns total, found, missing, unknown, share found, repeats of a caller's kept value
 #   reference, share with repeats). *.missed-sites.tsv lists group, file, line, target, compiler
 #   symbol and count of every missing one except member rows.
@@ -153,6 +153,7 @@ for corpus in "$@"; do
   scip print --json "${WORK}/${corpus}.scip" > "${WORK}/${corpus}.scip.json"
   python3 -I - "${corpus}" "${language}" "${WORK}/${corpus}.scip.json" "${WORK}/${corpus}.edges.tsv" \
     "${WORK}/${corpus}.verdicts.tsv" "${site_binary}" "${REPO_ROOT}" >> "${WORK}/summary.tsv" <<'PYTHON'
+import ast
 import collections
 import functools
 import json
@@ -197,6 +198,41 @@ def descriptor_name(symbol):
 
 # Generated files outside the corpus (Go build cache test mains) are not corpus source.
 index["documents"] = [d for d in index["documents"] if not d["relative_path"].startswith("..")]
+@functools.cache
+def python_tree(path):
+    root = os.path.realpath(edges_path.replace(".edges.tsv", ""))
+    try:
+        with open(os.path.join(root, path), "rb") as source:
+            return ast.parse(source.read())
+    except (OSError, SyntaxError, ValueError):
+        return ast.Module([], [])
+
+@functools.cache
+def python_imports(path):
+    # Lines of `import a.b` and `from a import (b, c)`.
+    return {line for node in ast.walk(python_tree(path)) if isinstance(node, (ast.Import, ast.ImportFrom))
+            for line in range(node.lineno, node.end_lineno + 1)}
+
+# scip-python defines a function at its first `def` only. The name of every further `def` (the
+# implementation behind `@overload`, a property setter) stands as a reference to it.
+if language == "python":
+    for document in index["documents"]:
+        functions = {}
+        for node in ast.walk(python_tree(document["relative_path"])):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                functions[(node.lineno - 1, node.name)] = node
+        for occurrence in document["occurrences"] or []:
+            symbol, position = occurrence["symbol"], occurrence.get("range")
+            if occurrence.get("symbol_roles", 0) & DEFINITION or not position or not symbol.endswith("()."):
+                continue
+            node = functions.get((position[0], descriptor_name(symbol)))
+            prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+            if node and position[1] == node.col_offset + len(prefix):
+                start = min([node, *node.decorator_list], key=lambda item: item.lineno)
+                occurrence["symbol_roles"] = DEFINITION
+                occurrence["enclosing_range"] = [start.lineno - 1, node.col_offset,
+                                                 node.end_lineno - 1, node.end_col_offset]
+
 # A reused compiler symbol cannot identify which physical target a reference reaches.
 definitions, implements = collections.defaultdict(set), collections.defaultdict(set)
 for document in index["documents"]:
@@ -564,7 +600,7 @@ for group in ("recall-calls", "recall-types", "recall-variants"):
 # before one representative per caller and target is kept. A target referenced twice on a line needs
 # two resolved edges. Extraction keeps one value reference per caller and name; its repeats have
 # the caller's edge on another line and count in the `target` column. Rust enum variants and names
-# in `use` items or JavaScript import and export lists form own rows; an import counts in the `target` column when its file reaches the
+# in `use` items, Python imports or JavaScript import and export lists form own rows; an import counts in the `target` column when its file reaches the
 # name elsewhere. References of a type inside its own declaration or methods and recursive calls
 # say nothing about users of the target: silphscope leaves them out, so they form their own rows.
 resolved_path = edges_path.replace(".edges.tsv", ".resolved.tsv")
@@ -608,6 +644,8 @@ if os.path.exists(resolved_path):
                     elif symbol.count("#") >= 2 and symbol.endswith("#"):
                         population = "variant"
                 elif language in ("typescript", "javascript") and line in script_imports(path):
+                    population = "import"
+                elif language == "python" and line in python_imports(path):
                     population = "import"
                 site = (population, path, line, symbol, merged | {symbol})
                 sites[site] += 1

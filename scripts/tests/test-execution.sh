@@ -11,6 +11,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && printf '%s.' "$PWD")"
 REPO_ROOT="${REPO_ROOT%.}"
 readonly REPO_ROOT
 cd "${REPO_ROOT}"
+# Debug steps compile only what changed since the last gate.
+export CARGO_INCREMENTAL=1
 cargo fmt --all --check
 check_feature_subset() {
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
@@ -23,7 +25,7 @@ check_feature_subset --no-default-features --features lang-typescript
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 cargo clippy --all-targets --locked -- -D warnings
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
-cargo test --locked
+cargo test --locked --no-fail-fast
 if [[ -d "${REPO_ROOT}/.cache/corpus-snapshots" ]]; then
   cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
 else
@@ -51,7 +53,7 @@ elif ! /usr/bin/time -l true 2>&1 | grep 'instructions retired' >/dev/null; then
   echo "check-instructions.sh: no retired-instruction count; instructions unchecked" >&2
 else
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile release
-  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
     RUSTFLAGS="-Dwarnings" cargo build --release --locked --bin silphscope --message-format=json \
     > "${work}/release-build.jsonl"
   instruction_binary="$(python3 -I - "${work}/release-build.jsonl" <<'PYTHON'

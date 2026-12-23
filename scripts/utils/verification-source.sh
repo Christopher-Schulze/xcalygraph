@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
 import stat
@@ -130,7 +131,8 @@ def snapshot():
         packages[package["name"]] = hash_paths(tree_paths(manifest.parent))
     if root_package is None:
         raise ValueError("Cargo metadata did not identify the root package")
-    return {"source": hash_paths(paths), "root": root_package, "packages": packages}
+    build = {Path(name) for name in ("build.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")}
+    return {"source": hash_paths(paths), "root": root_package, "packages": packages, "build": hash_paths(build)}
 
 def append(stream, record):
     stream.seek(0, os.SEEK_END)
@@ -169,8 +171,9 @@ with os.fdopen(descriptor, "r+b") as state:
         if len(lines) >= 3 and lines[-1].startswith(b"ok ") and lines[-2] == b"start " + lines[-1][3:]:
             try:
                 previous = json.loads(lines[-1][3:])
-                if (not isinstance(previous, dict) or set(previous) != {"source", "root", "packages"}
+                if (not isinstance(previous, dict) or set(previous) != {"source", "root", "packages", "build"}
                         or previous["root"] != current["root"] or not isinstance(previous["source"], str)
+                        or not isinstance(previous["build"], str)
                         or not isinstance(previous["packages"], dict)
                         or not all(isinstance(key, str) and isinstance(value, str)
                                    for key, value in previous["packages"].items())):
@@ -186,11 +189,20 @@ with os.fdopen(descriptor, "r+b") as state:
             old_packages = previous["packages"] if previous is not None else {}
             changed = [package for package, digest in current["packages"].items()
                        if old_packages.get(package) != digest]
-            arguments = ["--package", current["root"]]
-            for package in changed:
-                arguments.extend(("--package", package))
-            subprocess.run(["cargo", "clean", "--locked", *arguments],
-                           cwd=root, env=source_environment(), check=True, pass_fds=(state.fileno(),))
+            # Without its fingerprints Cargo compiles the root package again, whatever the file times
+            # say; rustc compares contents and reuses the incremental state of what did not change.
+            # The build script compiles whole grammars and names every file it reads, so it runs again
+            # only for a change of its own source, the dependencies or the toolchain.
+            keep_build = previous is not None and not changed and previous["build"] == current["build"]
+            for profile in ("debug", "release"):
+                for fingerprint in (target / profile / ".fingerprint").glob(current["root"] + "-*"):
+                    built = any("build-script" in item.name for item in fingerprint.iterdir())
+                    if not (keep_build and built):
+                        shutil.rmtree(fingerprint)
+            if changed:
+                arguments = [part for package in changed for part in ("--package", package)]
+                subprocess.run(["cargo", "clean", "--locked", *arguments],
+                               cwd=root, env=source_environment(), check=True, pass_fds=(state.fileno(),))
         child_env = source_environment()
         child_env.pop("SILPHSCOPE_VERIFICATION_FD", None)
         child_fd = state.fileno()

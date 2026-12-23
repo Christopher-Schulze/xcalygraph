@@ -12,8 +12,10 @@ mod imports;
 mod js;
 mod julia;
 mod jvm;
+mod known;
 pub mod modules;
 mod python;
+mod python_types;
 mod rust;
 mod rust_values;
 mod surface;
@@ -49,7 +51,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 225;
+pub const RESOLVE_VERSION: u32 = 226;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -135,6 +137,8 @@ struct Index<'a> {
     python_import_sources: Vec<Box<[Option<u32>]>>,
     /// Memoized `python_exported` per (module, depth) and name; cleared with the tables.
     python_exports: Mutex<PythonExports>,
+    /// What each Python file states about its values, read when a receiver needs it.
+    python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
     /// Implementations of abstract types and supertypes of concrete ones.
     implementations: HashMap<u32, Ids>,
     supertypes: HashMap<u32, Ids>,
@@ -722,6 +726,7 @@ impl<'a> Index<'a> {
             file_imports: Vec::new(),
             js_tables: js::tables(input.files, input.surfaces),
             python_import_sources,
+            python_files: Self::python_files(input.files.len()),
             python_exports: Mutex::default(),
             path_index: input
                 .files
@@ -847,6 +852,15 @@ impl<'a> Index<'a> {
                 }
                 let kind = symbol.kind();
                 let name = symbol.name.as_ref();
+                // `@overload` states a signature of the definition that follows in its scope.
+                if record_type == Some(FileType::Python)
+                    && symbol.flags & FLAG_DECLARATION != 0
+                    && surface.symbols[local + 1..]
+                        .iter()
+                        .any(|next| next.parent == symbol.parent && *next.name == *symbol.name)
+                {
+                    continue;
+                }
                 self.by_name.entry(name).or_default().push(id);
                 if kind.is_type() {
                     self.types_by_name.entry(name).or_default().push(id);
@@ -1630,7 +1644,10 @@ impl<'a> Index<'a> {
             }
         }
         if found.is_empty() {
-            if self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Go) {
+            if self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Python) {
+                found = self.python_inherited(type_symbol, name);
+            } else if self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Go)
+            {
                 // A declared field shadows every promoted member; otherwise the
                 // shallowest unique embedding depth decides (`go.rs`).
                 if !self.field_names.contains(&(type_symbol, name)) {
@@ -2825,6 +2842,7 @@ impl<'a> Index<'a> {
         // Loop-invariant: loading it per reference repeated the bounds check and indexed
         // load for every ref of this file (TASK 223 profile).
         let file_type = self.input.files[file as usize].file_type;
+        let _memory = FileMemory::start();
         if file_type == Some(FileType::Rust) {
             rust_values::start_file();
             rust::start_file();
@@ -3071,6 +3089,17 @@ impl<'a> Index<'a> {
                     _ => Outcome::Unresolved,
                 }
             };
+            if file_type == Some(FileType::Python)
+                && (reference.kind == RefKind::Call || reference.kind.is_value_access())
+                && reference.byte != facts::NO_BYTE
+                && (!matches!(outcome, Outcome::Targets(_, Confidence::Exact))
+                    || self.python_narrowed(file, reference))
+                && let Some(typed) = self.python_typed(file, reference)
+                && (matches!(typed, Outcome::Targets(..))
+                    || !matches!(outcome, Outcome::Targets(..)))
+            {
+                outcome = typed;
+            }
             // Only `new` calls a class.
             if reference.kind == RefKind::Call
                 && source_identity.is_none()
@@ -4957,9 +4986,14 @@ impl<'a> Index<'a> {
                 let property_getter = self.file_type(file) == Some(FileType::Python)
                     && symbol.flags & facts::PYTHON_PROPERTY_MASK == facts::PYTHON_GETTER
                     && (reference.scope == symbol.parent || in_decorator);
+                // `head = _refuse` in the body of a class reads a method defined above it.
+                let class_name = self.file_type(file) == Some(FileType::Python)
+                    && symbol.parent.is_some()
+                    && reference.scope == symbol.parent
+                    && symbol.line < reference.line;
                 if *symbol.name != *name
                     || !kind_ok(id)
-                    || (symbol.kind() == SymKind::Method && !property_getter)
+                    || (symbol.kind() == SymKind::Method && !property_getter && !class_name)
                     || closed.is_some_and(|module| !self.declared_inside(id, module))
                 {
                     continue;
@@ -5368,14 +5402,27 @@ impl<'a> Index<'a> {
             return outcome;
         }
         // Python `super().__init__(...)`: the member in the enclosing class's supertypes.
-        if qualifier == "super()" && self.file_type(file) == Some(FileType::Python) {
+        if self.file_type(file) == Some(FileType::Python)
+            && let Some(written) = qualifier
+                .strip_prefix("super(")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .filter(|written| !written.contains(['(', ')']))
+        {
             let Some(types) = self.owner_type(file, reference.scope) else {
                 return Outcome::Unresolved;
             };
+            // `super(Disk, self)` names the class whose bases follow.
+            let named = written.split(',').next().unwrap_or_default().trim();
+            if !named.is_empty()
+                && !types
+                    .iter()
+                    .any(|&owner| *self.symbols[owner as usize].name == *named)
+            {
+                return Outcome::Unresolved;
+            }
             let found: Ids = types
                 .iter()
-                .flat_map(|owner| self.supertypes.get(owner).into_iter().flatten().copied())
-                .flat_map(|supertype| self.members(supertype, &reference.name))
+                .flat_map(|&owner| self.python_inherited(owner, &reference.name))
                 .collect();
             return if found.is_empty() {
                 Outcome::External
@@ -5457,7 +5504,15 @@ impl<'a> Index<'a> {
         } else {
             Cow::Borrowed(qualifier)
         };
-        if ((plain_head && !rust_receiver) || (rust && qualifier.contains("::")))
+        // `import pkg.store` and `pkg.store.load()`: the qualifier is a path of modules.
+        let python_path = chain.len() > 1
+            && !shadowed
+            && self.file_type(file) == Some(FileType::Python)
+            && matches!(
+                imports.names.get(head),
+                Some(Target::Module(_) | Target::External(_))
+            );
+        if ((plain_head && !rust_receiver) || python_path || (rust && qualifier.contains("::")))
             && let Some(found) =
                 self.qualified_symbols(file, Some(imports), reference.scope, &path, name)
         {
@@ -5767,26 +5822,24 @@ impl<'a> Index<'a> {
                             self.symbols[member as usize].flags & facts::FLAG_PYTHON_ABSTRACT_STUB
                                 != 0
                         });
+                    // The declared contract is what the call names; its overrides are what runs.
+                    targets.extend(direct.iter().map(|&member| (member, overload)));
                     if python_contract_stub {
                         let caller_is_test = self.input.files[file as usize].role == Role::Test
                             || reference.scope.is_some_and(|scope| {
                                 self.is_test(self.base[file as usize] + scope)
                             });
-                        let Some(implementations) = self.python_stub_implementations(
-                            type_symbol,
-                            name,
-                            reference.arity,
-                            caller_is_test,
-                        ) else {
-                            return Outcome::Ambiguous;
-                        };
                         targets.extend(
-                            implementations
-                                .into_iter()
-                                .map(|method| (method, Confidence::Inferred)),
+                            self.python_stub_implementations(
+                                type_symbol,
+                                name,
+                                reference.arity,
+                                caller_is_test,
+                            )
+                            .into_iter()
+                            .flatten()
+                            .map(|method| (method, Confidence::Inferred)),
                         );
-                    } else {
-                        targets.extend(direct.iter().map(|&member| (member, overload)));
                     }
                     // 6. Abstract receiver or C++ virtual member: every implementation, inferred.
                     let virtual_member = self.file_type(self.symbols[type_symbol as usize].file)
@@ -6131,20 +6184,11 @@ impl<'a> Index<'a> {
                         Receiver::Composite(branches, confidence)
                     });
             }
-            match self.binding_type(file, imports, scope, binding) {
+            let Some(bound) = self.bound_type(file, imports, scope, binding) else {
+                return Receiver::External;
+            };
+            match bound {
                 Some(found) => Some(found),
-                None if let Some((callee, _)) = chains::call_binding(&binding.type_name)
-                    && self.call_result_is_external(
-                        file,
-                        imports,
-                        scope,
-                        binding.line,
-                        binding.value_byte,
-                        callee,
-                    ) =>
-                {
-                    return Receiver::External;
-                }
                 None if binding.type_name == facts::HIDING_BINDING => None,
                 None if chain.len() > 1
                     && let Some((callee, _)) = chains::call_binding(&binding.type_name)
@@ -6475,6 +6519,34 @@ impl<'a> Index<'a> {
         let callee_imports = self.imports(callee_file);
         self.resolve_type(callee_file, Some(&callee_imports), Some(local), &inner)
             .map(|(types, _)| (types, Confidence::Inferred))
+    }
+
+    /// Type of a variable, or `None` when the call behind it leads out of the root.
+    fn bound_type(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+    ) -> BoundType {
+        let follow = || {
+            let found = self.binding_type(file, imports, scope, binding);
+            let outside = found.is_none()
+                && chains::call_binding(&binding.type_name).is_some_and(|(callee, _)| {
+                    let (line, byte) = (binding.line, binding.value_byte);
+                    self.call_result_is_external(file, imports, scope, line, byte, callee)
+                });
+            (!outside).then_some(found)
+        };
+        let index = self
+            .facts(file)
+            .and_then(|facts| facts.bindings.element_offset(binding));
+        match index {
+            Some(index) if RESOLVING.get() => {
+                known::remembered(&BOUND_TYPES, (file, index, scope), || Some(None), follow)
+            }
+            _ => follow(),
+        }
     }
 
     fn binding_type(
@@ -7186,10 +7258,16 @@ impl<'a> Index<'a> {
                     }
                 }
             }
-            for reference in lock(&self.input.refs[file as usize]).iter() {
-                if reference.kind != RefKind::Inherit {
-                    continue;
-                }
+            let refs = lock(&self.input.refs[file as usize]);
+            let mut bases: Vec<&Ref> = refs
+                .iter()
+                .filter(|reference| reference.kind == RefKind::Inherit)
+                .collect();
+            if self.file_type(file) == Some(FileType::Python) {
+                // The first base that has a member gives it.
+                bases.sort_by_key(|reference| reference.byte);
+            }
+            for reference in bases {
                 let Some(scope) = reference.scope else {
                     continue;
                 };
@@ -7631,6 +7709,39 @@ impl DepthGuard {
 impl Drop for DepthGuard {
     fn drop(&mut self) {
         TYPING_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// See `Index::bound_type`.
+type BoundType = Option<Option<(Ids, Confidence)>>;
+/// File, binding and scope.
+type AskedBinding = (u32, usize, Option<u32>);
+
+thread_local! {
+    /// Types of the variables that the file in work asked for.
+    static BOUND_TYPES: std::cell::RefCell<known::Known<AskedBinding, BoundType>> =
+        std::cell::RefCell::default();
+}
+
+thread_local! {
+    static RESOLVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Answers are kept only while the finished index resolves one file.
+struct FileMemory;
+
+impl FileMemory {
+    fn start() -> Self {
+        RESOLVING.set(true);
+        Self
+    }
+}
+
+impl Drop for FileMemory {
+    fn drop(&mut self) {
+        RESOLVING.set(false);
+        known::clear(&BOUND_TYPES);
+        python_types::forget();
     }
 }
 

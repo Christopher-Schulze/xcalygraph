@@ -1,0 +1,448 @@
+{
+  "provenance": {
+    "generator": "scip-python 0.6.8",
+    "source_sha256": {
+      "definitions.py": "ad8e5a2eead1ce976a8de823d3d895489ba1de4bc94bd28fbcdfe3156677917b",
+      "index.py": "cbe6b8c85bc3bd58228cdea3fbf685cd9ecd18a5aa54439b1d255005a2759137"
+    }
+  },
+  "documents": [
+    {
+      "relative_path": "definitions.py",
+      "occurrences": [
+        {
+          "range": [
+            0,
+            0,
+            0
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/__init__:",
+          "symbol_roles": 1,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            0,
+            6,
+            12
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/Target#",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            0,
+            0,
+            1,
+            8
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            4,
+            4,
+            8
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/make().",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            4,
+            0,
+            5,
+            19
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            4,
+            14,
+            20
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/Target#",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            5,
+            11,
+            17
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/Target#",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        }
+      ],
+      "symbols": [
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/__init__:",
+          "documentation": [
+            "(module) definitions"
+          ]
+        },
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/Target#",
+          "documentation": [
+            "```python\nclass Target:\n```"
+          ]
+        },
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/make().",
+          "documentation": [
+            "```python\ndef make() -> Target:\n```"
+          ]
+        }
+      ]
+    },
+    {
+      "relative_path": "index.py",
+      "occurrences": [
+        {
+          "range": [
+            0,
+            0,
+            0
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/__init__:",
+          "symbol_roles": 1,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            0,
+            7,
+            18
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/__init__:",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            1,
+            5,
+            16
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/__init__:",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            2,
+            4,
+            10
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/Target#",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            3,
+            4,
+            8
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/make().",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            5,
+            5,
+            11
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python python-stdlib 3.11 typing/__init__:",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            5,
+            19,
+            27
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python python-stdlib 3.11 typing/overload().",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            8,
+            4,
+            10
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/caller().",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            8,
+            0,
+            9,
+            17
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            8,
+            16,
+            22
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/Target#",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            9,
+            11,
+            15
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/make().",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            12,
+            1,
+            9
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python python-stdlib 3.11 typing/overload().",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            13,
+            4,
+            8
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            12,
+            0,
+            13,
+            32
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            13,
+            24,
+            27
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python python-stdlib 3.11 builtins/int#",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            13,
+            9,
+            14
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().(value)",
+          "symbol_roles": 1,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            13,
+            16,
+            19
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python python-stdlib 3.11 builtins/int#",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            14,
+            1,
+            9
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python python-stdlib 3.11 typing/overload().",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            15,
+            4,
+            8
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            15,
+            24,
+            27
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python python-stdlib 3.11 builtins/str#",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            15,
+            9,
+            14
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().(value)",
+          "symbol_roles": 1,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            15,
+            16,
+            19
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python python-stdlib 3.11 builtins/str#",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            16,
+            4,
+            8
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            16,
+            9,
+            14
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().(value)",
+          "symbol_roles": 1,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            17,
+            11,
+            15
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 definitions/make().",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            20,
+            4,
+            10
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/reader().",
+          "symbol_roles": 1,
+          "enclosing_range": [
+            20,
+            0,
+            21,
+            18
+          ],
+          "TypedEnclosingRange": null
+        },
+        {
+          "range": [
+            21,
+            11,
+            15
+          ],
+          "TypedRange": null,
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().",
+          "symbol_roles": 8,
+          "TypedEnclosingRange": null
+        }
+      ],
+      "symbols": [
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/__init__:",
+          "documentation": [
+            "(module) index"
+          ]
+        },
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/caller().",
+          "documentation": [
+            "```python\ndef caller() -> Target:\n```"
+          ]
+        },
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().",
+          "documentation": [
+            "```python\n@overload\ndef read(\n  value: int\n) -> int:\n```"
+          ]
+        },
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().(value)"
+        },
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().",
+          "documentation": [
+            "```python\n@overload\ndef read(\n  value: str\n) -> str:\n```"
+          ]
+        },
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().(value)"
+        },
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().",
+          "documentation": [
+            "```python\ndef read(\n  value\n): # -> Target:\n```"
+          ]
+        },
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/read().(value)"
+        },
+        {
+          "symbol": "scip-python python oracle-python-overloads 0.0.0 index/reader().",
+          "documentation": [
+            "```python\ndef reader(): # -> int:\n```"
+          ]
+        }
+      ]
+    }
+  ]
+}

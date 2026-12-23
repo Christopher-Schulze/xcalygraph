@@ -4,7 +4,7 @@
 use super::Ids;
 use super::{Imports, Index, MAX_DISPATCH, Outcome, Pair, Target};
 use crate::domain::facts;
-use crate::domain::facts::{Facts, SourceIdentityKind, SymKind};
+use crate::domain::facts::{Facts, Import, SourceIdentityKind, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
 use crate::domain::hash::FastSet as HashSet;
@@ -22,6 +22,9 @@ pub(super) struct PythonImport {
     redefined: bool,
     target: Option<Target>,
 }
+
+/// Module and name that an import takes a name from.
+type Source = (u32, String);
 
 /// Modules a re-exported name is followed through (`pkg/__init__` -> `pkg/api` -> `pkg/impl`).
 const MAX_REEXPORT_DEPTH: usize = 3;
@@ -276,11 +279,9 @@ impl Index<'_> {
         let current = self.modules.modules[self.module_of(file) as usize]
             .name
             .clone();
-        let is_package = self.input.files[file as usize]
-            .path
-            .ends_with("__init__.py");
+        let is_package = is_package(&self.input.files[file as usize].path);
         for (index, import) in facts.imports.iter().enumerate() {
-            let Some(module_path) = absolute(&import.spec, &current, is_package) else {
+            let Some(module_path) = located(&self.modules, import, &current, is_package) else {
                 let local = import
                     .alias
                     .as_deref()
@@ -297,12 +298,13 @@ impl Index<'_> {
                 let (local, bound) = match &import.alias {
                     Some(alias) => (alias.to_string(), module_path.clone()),
                     None => {
-                        let first = module_path
-                            .split('.')
-                            .next()
-                            .unwrap_or(&module_path)
-                            .to_owned();
-                        (first.clone(), first)
+                        let (first, rest) = import
+                            .spec
+                            .split_once('.')
+                            .unwrap_or((import.spec.as_str(), ""));
+                        let behind = if rest.is_empty() { 0 } else { rest.len() + 1 };
+                        let bound = &module_path[..module_path.len() - behind];
+                        (first.to_owned(), bound.to_owned())
                     }
                 };
                 match self.python_module(&bound) {
@@ -324,14 +326,18 @@ impl Index<'_> {
                             .next()
                             .unwrap_or(&module_path)
                             .to_owned();
+                        // A package without `__init__.py` is no module; what it holds is.
+                        match self.python_module(&module_path) {
+                            Some(full) => imports.modules.push(full),
+                            None => imports.externals.push(top.clone()),
+                        }
                         self.record_python_import(
                             facts,
                             imports,
                             index,
                             local,
-                            Some(Target::External(top.clone())),
+                            Some(Target::External(top)),
                         );
-                        imports.externals.push(top);
                     }
                 }
                 continue;
@@ -516,6 +522,34 @@ impl Index<'_> {
         Outcome::Targets(targets, Confidence::Inferred)
     }
 
+    /// What the nearest import of `name` around `scope` binds, and where a name comes from that is
+    /// no symbol of its module; `None` when no import binds it.
+    pub(super) fn python_imported(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        name: &str,
+    ) -> Option<(Option<Target>, Option<Source>)> {
+        let candidates = imports.python_names.as_ref()?.get(name)?;
+        let surface = self.surface(file)?;
+        let mut owner = scope;
+        let import = loop {
+            let found = candidates.iter().rev().find(|import| import.owner == owner);
+            if let Some(found) = found {
+                break found;
+            }
+            owner = surface.symbols.get(owner? as usize)?.parent;
+        };
+        let source = || {
+            let index = import.index as usize;
+            let module = (*self.python_import_sources[file as usize].get(index)?)?;
+            let name = surface.imports.get(index)?.names.first()?;
+            Some((module, name.to_string()))
+        };
+        Some((import.target.clone(), source()))
+    }
+
     pub(super) fn python_import_reference(
         &self,
         file: u32,
@@ -684,7 +718,7 @@ impl Index<'_> {
     /// Symbols a module offers as `name`: its own definitions, else names it imports itself
     /// (`__init__.py` and facade re-exports such as `from .install import claude_install`),
     /// followed through at most a few modules.
-    fn python_exported(&self, module: u32, name: &str, depth: usize) -> Ids {
+    pub(super) fn python_exported(&self, module: u32, name: &str, depth: usize) -> Ids {
         let cache = || {
             self.python_exports
                 .lock()
@@ -866,7 +900,7 @@ impl Index<'_> {
         }
     }
 
-    fn python_module(&self, dotted: &str) -> Option<u32> {
+    pub(super) fn python_module(&self, dotted: &str) -> Option<u32> {
         self.modules.get(&format!("py:{dotted}"))
     }
 
@@ -879,15 +913,20 @@ impl Index<'_> {
     ) -> Option<Ids> {
         let mut segments = qualifier.split('.');
         let head = segments.next()?;
-        let Target::Module(start) = imports.names.get(head)? else {
-            return None;
+        let module = match imports.names.get(head)? {
+            Target::Module(start) => {
+                let mut dotted = self.modules.modules[*start as usize].name.clone();
+                let mut module = *start;
+                for segment in segments {
+                    dotted = join(&dotted, segment);
+                    module = self.python_module(&dotted)?;
+                }
+                module
+            }
+            // `import pkg.store` with `pkg` a package without `__init__.py`.
+            Target::External(package) if package == head => self.python_module(qualifier)?,
+            _ => return None,
         };
-        let mut dotted = self.modules.modules[*start as usize].name.clone();
-        let mut module = *start;
-        for segment in segments {
-            dotted = join(&dotted, segment);
-            module = self.python_module(&dotted)?;
-        }
         let found = self.python_exported(module, name, 0);
         (!found.is_empty()).then_some(found)
     }
@@ -911,17 +950,267 @@ pub(super) fn import_sources(
                 return Box::default();
             };
             let current = &modules.modules[modules.file_module[file] as usize].name;
-            let is_package = files[file].path.ends_with("__init__.py");
+            let is_package = is_package(&files[file].path);
             surface
                 .imports
                 .iter()
                 .map(|import| {
-                    absolute(&import.spec, current, is_package)
+                    located(modules, import, current, is_package)
                         .and_then(|path| modules.get(&format!("py:{path}")))
                 })
                 .collect()
         })
         .collect()
+}
+
+/// Dotted name in the root of what an import names. An absolute name that does not start at the
+/// root starts at the nearest directory above the file that is no package, or at its `src`: a
+/// project inside the root, scripts next to each other.
+fn located(
+    modules: &super::modules::ModuleMap,
+    import: &Import,
+    current: &str,
+    is_package: bool,
+) -> Option<String> {
+    let spec = import.spec.as_str();
+    let path = absolute(spec, current, is_package)?;
+    if spec.starts_with('.') {
+        return Some(path);
+    }
+    let holds = |path: &str| {
+        modules.get(&format!("py:{path}")).is_some()
+            || import
+                .names
+                .iter()
+                .any(|name| modules.get(&format!("py:{path}.{name}")).is_some())
+    };
+    let head = spec.split('.').next().unwrap_or(spec);
+    if modules.get(&format!("py:{head}")).is_some()
+        || STANDARD_MODULES.binary_search(&head).is_ok()
+        || holds(&path)
+    {
+        return Some(path);
+    }
+    let mut directory = current;
+    while let Some((outer, _)) = directory.rsplit_once('.') {
+        directory = outer;
+        if modules.get(&format!("py:{directory}")).is_some() {
+            continue;
+        }
+        for start in [directory.to_owned(), format!("{directory}.src")] {
+            let inner = format!("{start}.{path}");
+            if holds(&inner) {
+                return Some(inner);
+            }
+        }
+    }
+    Some(path)
+}
+
+/// Modules of the standard library: a file with such a name shadows none of them for the files
+/// next to it when they are imported as a package.
+const STANDARD_MODULES: [&str; 196] = [
+    "abc",
+    "annotationlib",
+    "antigravity",
+    "argparse",
+    "array",
+    "ast",
+    "asynchat",
+    "asyncio",
+    "asyncore",
+    "atexit",
+    "base64",
+    "bdb",
+    "binascii",
+    "bisect",
+    "builtins",
+    "bz2",
+    "cProfile",
+    "calendar",
+    "cmath",
+    "cmd",
+    "code",
+    "codecs",
+    "codeop",
+    "collections",
+    "colorsys",
+    "compileall",
+    "compression",
+    "concurrent",
+    "configparser",
+    "contextlib",
+    "contextvars",
+    "copy",
+    "copyreg",
+    "csv",
+    "ctypes",
+    "curses",
+    "dataclasses",
+    "datetime",
+    "dbm",
+    "decimal",
+    "difflib",
+    "dis",
+    "distutils",
+    "doctest",
+    "email",
+    "encodings",
+    "ensurepip",
+    "enum",
+    "errno",
+    "faulthandler",
+    "fcntl",
+    "filecmp",
+    "fileinput",
+    "fnmatch",
+    "fractions",
+    "ftplib",
+    "functools",
+    "gc",
+    "genericpath",
+    "getopt",
+    "getpass",
+    "gettext",
+    "glob",
+    "graphlib",
+    "grp",
+    "gzip",
+    "hashlib",
+    "heapq",
+    "hmac",
+    "html",
+    "http",
+    "idlelib",
+    "imaplib",
+    "imp",
+    "importlib",
+    "inspect",
+    "io",
+    "ipaddress",
+    "itertools",
+    "json",
+    "keyword",
+    "linecache",
+    "locale",
+    "logging",
+    "lzma",
+    "mailbox",
+    "marshal",
+    "math",
+    "mimetypes",
+    "mmap",
+    "modulefinder",
+    "msvcrt",
+    "multiprocessing",
+    "netrc",
+    "nt",
+    "ntpath",
+    "nturl2path",
+    "numbers",
+    "opcode",
+    "operator",
+    "optparse",
+    "os",
+    "pathlib",
+    "pdb",
+    "pickle",
+    "pickletools",
+    "pkgutil",
+    "platform",
+    "plistlib",
+    "poplib",
+    "posix",
+    "posixpath",
+    "pprint",
+    "profile",
+    "profiling",
+    "pstats",
+    "pty",
+    "pwd",
+    "py_compile",
+    "pyclbr",
+    "pydoc",
+    "pydoc_data",
+    "pyexpat",
+    "queue",
+    "quopri",
+    "random",
+    "re",
+    "readline",
+    "reprlib",
+    "resource",
+    "rlcompleter",
+    "runpy",
+    "sched",
+    "secrets",
+    "select",
+    "selectors",
+    "shelve",
+    "shlex",
+    "shutil",
+    "signal",
+    "site",
+    "smtplib",
+    "socket",
+    "socketserver",
+    "sqlite3",
+    "ssl",
+    "stat",
+    "statistics",
+    "string",
+    "stringprep",
+    "struct",
+    "subprocess",
+    "symtable",
+    "sys",
+    "sysconfig",
+    "syslog",
+    "tabnanny",
+    "tarfile",
+    "tempfile",
+    "termios",
+    "textwrap",
+    "this",
+    "threading",
+    "time",
+    "timeit",
+    "tkinter",
+    "token",
+    "tokenize",
+    "tomllib",
+    "trace",
+    "traceback",
+    "tracemalloc",
+    "tty",
+    "turtle",
+    "turtledemo",
+    "types",
+    "typing",
+    "unicodedata",
+    "unittest",
+    "urllib",
+    "uuid",
+    "venv",
+    "warnings",
+    "wave",
+    "weakref",
+    "webbrowser",
+    "winreg",
+    "winsound",
+    "wsgiref",
+    "xml",
+    "xmlrpc",
+    "zipapp",
+    "zipfile",
+    "zipimport",
+    "zlib",
+    "zoneinfo",
+];
+
+/// `__init__.py` and its stub `__init__.pyi` stand for the directory they are in.
+fn is_package(path: &str) -> bool {
+    path.ends_with("__init__.py") || path.ends_with("__init__.pyi")
 }
 
 /// Absolute dotted module of an import spec; leading dots climb from the current package.

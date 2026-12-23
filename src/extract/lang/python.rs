@@ -219,7 +219,6 @@ pub(in crate::extract) fn post_parse(
     let mut after_tries = vec![None; parsed.facts.imports.len()];
     let mut optional_tries = vec![None; parsed.facts.imports.len()];
     let mut repeated = vec![false; parsed.facts.imports.len()];
-    let mut type_candidates = vec![false; parsed.facts.imports.len()];
     let mut writes: FastMap<Option<u32>, FastSet<&str>> = FastMap::default();
     let track_context_writes = parsed
         .facts
@@ -236,6 +235,7 @@ pub(in crate::extract) fn post_parse(
     let mut module_definition_counts: FastMap<&str, usize> = FastMap::default();
     let mut callable_fallbacks = Vec::new();
     let mut context_managers = Vec::new();
+    let mut none_chain: Option<(usize, Option<Node>)> = None;
     let mut external_writes: FastSet<&str> = FastSet::default();
     let mut expression_writes: FastMap<&str, Vec<std::ops::Range<u32>>> = FastMap::default();
     for &node in nodes {
@@ -270,24 +270,23 @@ pub(in crate::extract) fn post_parse(
         };
         if let Some(target) = target {
             let owner = import_owner(target.start_byte(), parsed);
-            let optional_fallback = is_optional_import_fallback(node, source);
+            let mut optional_fallback = false;
+            if kind == "assignment" {
+                // `a = b = None` nests one assignment in the other; the parts of one chain end at
+                // the same byte and the outermost comes first, so the chain is read once.
+                let end = node.end_byte();
+                if none_chain.is_none_or(|(last, _)| last != end) {
+                    none_chain = Some((end, none_fallback_statement(node, source)));
+                }
+                optional_fallback = none_chain
+                    .and_then(|(_, statement)| statement)
+                    .zip(target.utf8_text(source).ok())
+                    .is_some_and(|(statement, name)| optional_import_try(statement, name, source));
+            }
             if track_context_writes {
                 collect_written_attributes(target, source, &mut |object, name| {
                     context_attribute_writes.push((owner, object, name));
                 });
-            }
-            if !optional_fallback
-                && target.kind() == "attribute"
-                && target
-                    .child_by_field_name("object")
-                    .and_then(|item| item.utf8_text(source).ok())
-                    == Some("typing")
-                && target
-                    .child_by_field_name("attribute")
-                    .and_then(|item| item.utf8_text(source).ok())
-                    == Some("TYPE_CHECKING")
-            {
-                external_writes.insert("typing");
             }
             collect_written_names(target, source, &mut |name| {
                 if track_context_writes {
@@ -395,7 +394,6 @@ pub(in crate::extract) fn post_parse(
         {
             let identity = import_scope_identity(node, &ancestors, parsed);
             let after_try = import_after_try_identity(node, &ancestors, parsed);
-            let type_checking = is_type_checking_import(&ancestors, source);
             let start = parsed
                 .facts
                 .imports
@@ -416,14 +414,12 @@ pub(in crate::extract) fn post_parse(
                     if scopes[index].is_some()
                         || after_tries[index].is_some()
                         || optional_tries[index].is_some()
-                        || type_candidates[index]
                     {
                         repeated[index] = true;
                     } else {
                         scopes[index] = identity.clone();
                         after_tries[index] = after_try.clone();
                         optional_tries[index] = optional_try.clone();
-                        type_candidates[index] = type_checking;
                     }
                 }
             }
@@ -457,33 +453,6 @@ pub(in crate::extract) fn post_parse(
                 index,
                 identity: "unwritten".to_owned(),
             });
-        }
-    }
-    let typing_imports: Vec<_> = parsed
-        .facts
-        .imports
-        .iter()
-        .enumerate()
-        .filter(|(_, import)| {
-            import
-                .alias
-                .as_deref()
-                .or_else(|| import.names.first().map(|name| name.as_str()))
-                .or_else(|| import.spec.split('.').next())
-                == Some("typing")
-        })
-        .collect();
-    let typing_proven = matches!(typing_imports.as_slice(), [(index, import)]
-                    if import.spec == "typing" && import.names.is_empty() && direct_imports[*index])
-        && !writes
-            .get(&None)
-            .is_some_and(|names| names.contains("typing"))
-        && !external_writes.contains("typing");
-    if typing_proven {
-        for (index, candidate) in type_candidates.iter().enumerate() {
-            if *candidate && !repeated[index] {
-                parsed.facts.imports[index].type_only = true;
-            }
         }
     }
     for (index, identity) in scopes.into_iter().enumerate() {
@@ -1124,55 +1093,12 @@ fn callable_import_fallback(
     ))
 }
 
-fn is_optional_import_fallback(assignment: Node, source: &[u8]) -> bool {
-    if assignment.kind() != "assignment" {
-        return false;
-    }
-    let Some(left) = assignment.child_by_field_name("left") else {
-        return false;
-    };
-    if left.kind() != "identifier" {
-        return false;
-    }
-    let Some(mut value) = assignment.child_by_field_name("right") else {
-        return false;
-    };
-    while value.kind() == "assignment" {
-        let Some(next) = value.child_by_field_name("right") else {
-            return false;
-        };
-        value = next;
-    }
-    if value.kind() != "none" {
-        return false;
-    }
-    let Ok(name) = left.utf8_text(source) else {
-        return false;
-    };
-    let mut outer = assignment;
-    while let Some(parent) = outer
-        .parent()
-        .filter(|parent| parent.kind() == "assignment")
-    {
-        outer = parent;
-    }
-    let Some(expression) = outer
-        .parent()
-        .filter(|parent| parent.kind() == "expression_statement")
-    else {
-        return false;
-    };
-    if none_assignment_names(expression, source).is_none_or(|names| !names.contains(&name)) {
-        return false;
-    }
-    let Some(try_statement) = expression
-        .parent()
-        .and_then(|item| item.parent())
-        .and_then(|item| item.parent())
-    else {
-        return false;
-    };
-    optional_import_try(try_statement, name, source)
+/// The statement around the handler whose block assigns `None` to a chain of names.
+fn none_fallback_statement<'tree>(assignment: Node<'tree>, source: &[u8]) -> Option<Node<'tree>> {
+    let expression = std::iter::successors(assignment.parent(), Node::parent)
+        .find(|parent| parent.kind() != "assignment")?;
+    none_assignment_names(expression, source)?;
+    expression.parent()?.parent()?.parent()
 }
 
 fn none_assignment_names<'a>(expression: Node, source: &'a [u8]) -> Option<Vec<&'a str>> {
@@ -1256,36 +1182,6 @@ fn optional_import_try(statement: Node, name: &str, source: &[u8]) -> bool {
         }
     }
     handlers > 0
-}
-
-fn is_type_checking_import(ancestors: &[Node], source: &[u8]) -> bool {
-    let Some(block) = ancestors.last().copied() else {
-        return false;
-    };
-    let Some(statement) = ancestors.get(ancestors.len().saturating_sub(2)).copied() else {
-        return false;
-    };
-    if block.kind() != "block"
-        || statement.kind() != "if_statement"
-        || ancestors
-            .get(ancestors.len().saturating_sub(3))
-            .is_none_or(|parent| parent.kind() != "module")
-        || statement.child_by_field_name("consequence") != Some(block)
-    {
-        return false;
-    }
-    let Some(condition) = statement.child_by_field_name("condition") else {
-        return false;
-    };
-    condition.kind() == "attribute"
-        && condition
-            .child_by_field_name("object")
-            .and_then(|item| item.utf8_text(source).ok())
-            == Some("typing")
-        && condition
-            .child_by_field_name("attribute")
-            .and_then(|item| item.utf8_text(source).ok())
-            == Some("TYPE_CHECKING")
 }
 
 fn import_scope_identity(
@@ -1796,6 +1692,11 @@ pub(crate) fn attribute_access(mut node: Node<'_>) -> Option<RefKind> {
     Some(RefKind::Value)
 }
 
+/// `@overload` and `@typing.overload`: the definition only states a signature.
+fn is_overload(decorator: &str) -> bool {
+    decorator == "overload" || decorator.ends_with(".overload")
+}
+
 fn flags(definition: &Definition, context: &FileContext) -> u8 {
     let decorated = if matches!(definition.kind, SymKind::Fn | SymKind::Method)
         && definition.decorations.contains('@')
@@ -1837,10 +1738,32 @@ fn flags(definition: &Definition, context: &FileContext) -> u8 {
             !matches!(
                 name,
                 "property" | "staticmethod" | "classmethod" | "abstractmethod" | "override"
-            ) && !name.ends_with(".setter")
+            ) && !is_overload(decorator)
+                && !name.ends_with(".setter")
                 && !name.ends_with(".getter")
                 && !name.ends_with(".deleter")
         });
+    let overload = definition
+        .decorations
+        .split('@')
+        .any(|decorator| is_overload(decorator.trim()));
+    let declaration = if overload {
+        crate::domain::facts::FLAG_DECLARATION
+    } else {
+        0
+    };
+    // `@abstractmethod`: a contract that subclasses fulfil.
+    let contract = if definition.kind == SymKind::Method
+        && definition
+            .decorations
+            .split('@')
+            .any(|decorator| decorator.trim().rsplit('.').next() == Some("abstractmethod"))
+    {
+        crate::domain::facts::FLAG_PYTHON_ABSTRACT_STUB
+    } else {
+        0
+    };
+    let declaration = declaration | contract;
     let entry = if registered {
         crate::domain::facts::FLAG_ENTRY
     } else {
@@ -1851,9 +1774,9 @@ fn flags(definition: &Definition, context: &FileContext) -> u8 {
         && definition.name.starts_with("test"))
         || (definition.kind == SymKind::Class && definition.name.starts_with("Test"));
     if test_name && (test_file || matches!(definition.parent, Some((SymKind::Class, _)))) {
-        FLAG_TEST | entry | decorated | property_role
+        FLAG_TEST | entry | decorated | declaration | property_role
     } else {
-        entry | decorated | property_role
+        entry | decorated | declaration | property_role
     }
 }
 
@@ -2175,15 +2098,13 @@ mod tests {
         // `auth` was an ambiguous getter+setter property; TASK 264 resolves it by role
         // (getter for reads, setter for writes), so only genuinely unresolved context
         // members stay ambiguous.
-        for name in ["unknown_only", "union_only", "rebound_only", "mutated_only"] {
-            assert!(
-                graph
-                    .ambiguous_names
-                    .iter()
-                    .any(|candidate| candidate == name),
-                "{name}: unresolved context members must remain ambiguous"
-            );
-        }
+        assert!(
+            graph
+                .ambiguous_names
+                .iter()
+                .any(|candidate| candidate == "mutated_only"),
+            "a manager that changes its class has an unknown target"
+        );
         assert_eq!(
             calls,
             [
@@ -2194,11 +2115,14 @@ mod tests {
                 ("factory", "Resource", Confidence::Inferred),
                 ("generic", "GenericManager", Confidence::Inferred),
                 ("generic_async", "GenericAsync", Confidence::Inferred),
+                ("mixed", "MixedManager", Confidence::Inferred),
+                ("mixed", "Resource", Confidence::Inferred),
                 ("nominal", "Resource", Confidence::Inferred),
                 ("own", "Own", Confidence::Inferred),
                 ("property_after", "Resource", Confidence::Inferred),
                 ("qualified", "Derived", Confidence::Inferred),
                 ("quoted", "Resource", Confidence::Inferred),
+                ("rebound", "Resource", Confidence::Inferred),
             ]
         );
         let mut properties: Vec<_> = graph

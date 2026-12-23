@@ -1,0 +1,2130 @@
+//! Types of Python expressions (`domain::python_values`): what a receiver is, through
+//! annotations with arguments, containers, assignments, results and attributes. Everything found
+//! here is inferred.
+
+use super::*;
+use crate::domain::python_values::{Locals, Seen, Statement, split};
+use std::sync::OnceLock;
+
+/// Nested values that one receiver is followed through.
+const MAX_DEPTH: u32 = 24;
+/// Values that one receiver may read in total.
+const MAX_STEPS: u32 = 600;
+/// Alternatives that still name a receiver.
+const MAX_ALTERNATIVES: usize = 8;
+/// Classes above one class; a base named by several of them counts each time.
+const MAX_BASES: usize = 64;
+
+/// What one file states, by symbol and name.
+#[derive(Default)]
+pub(super) struct PythonFile<'a> {
+    results: HashMap<u32, &'a str>,
+    getters: HashSet<u32>,
+    decorators: HashMap<u32, Vec<&'a str>>,
+    /// Fixtures by name with whether they yield their value.
+    fixtures: HashMap<&'a str, Vec<(u32, bool)>>,
+    parameters: HashMap<u32, Vec<&'a str>>,
+    bases: HashMap<u32, Vec<&'a str>>,
+    fields: HashMap<(u32, &'a str), Held<'a>>,
+    variables: HashMap<&'a str, Held<'a>>,
+    locals: Locals<'a>,
+}
+
+/// The values of a field or variable.
+#[derive(Default)]
+struct Held<'a> {
+    declared: Option<&'a str>,
+    values: Vec<&'a str>,
+}
+
+impl<'a> Held<'a> {
+    fn add(&mut self, value: &'a str, declared: bool) {
+        if declared {
+            self.declared.get_or_insert(value);
+        } else if self.values.len() < MAX_ALTERNATIVES {
+            self.values.push(value);
+        }
+    }
+}
+
+impl<'a> PythonFile<'a> {
+    fn read(surface: Option<&Surface<'a>>) -> Self {
+        let mut file = Self::default();
+        let text = |kind| {
+            surface
+                .and_then(|surface| {
+                    let identities = surface.source_identities?;
+                    let at = identities
+                        .binary_search_by_key(&(kind, 0), |item| (item.kind, item.index))
+                        .ok()?;
+                    Some(identities[at].identity.as_str())
+                })
+                .unwrap_or_default()
+        };
+        for statement in text(SourceIdentityKind::PythonTypes)
+            .lines()
+            .filter_map(Statement::read)
+        {
+            match statement {
+                // The last definition of a name with several is the one that counts.
+                Statement::Result(symbol, value) => {
+                    file.results.insert(symbol, value);
+                }
+                Statement::Getter(symbol) => {
+                    file.getters.insert(symbol);
+                }
+                Statement::Decorator(symbol, value) => {
+                    file.decorators.entry(symbol).or_default().push(value);
+                }
+                Statement::Fixture(symbol, name, yields) => {
+                    file.fixtures
+                        .entry(name)
+                        .or_default()
+                        .push((symbol, yields));
+                }
+                Statement::Parameter(symbol, value) => {
+                    file.parameters.entry(symbol).or_default().push(value);
+                }
+                Statement::Base(symbol, value) => {
+                    file.bases.entry(symbol).or_default().push(value);
+                }
+                Statement::Field(symbol, name, value, declared) => file
+                    .fields
+                    .entry((symbol, name))
+                    .or_default()
+                    .add(value, declared),
+                Statement::Variable(name, value, declared) => {
+                    file.variables.entry(name).or_default().add(value, declared)
+                }
+            }
+        }
+        file.locals = Locals::read(text(SourceIdentityKind::PythonLocals));
+        file
+    }
+}
+
+/// Standard types whose values lead on to other types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standard {
+    /// A sequence, set, iterator or generator of its first argument.
+    Items,
+    Mapping,
+    Tuple,
+    /// A tuple of any length.
+    Tuples,
+    Awaitable,
+    Manager,
+    /// The last argument is the result.
+    Callable,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Atom {
+    Instance(u32, Vec<Type>),
+    Class(u32, Vec<Type>),
+    /// A function with the receiver it is bound to.
+    Function(u32, Option<Box<Atom>>),
+    Module(u32),
+    Standard(Standard, Vec<Type>),
+    StandardClass(Standard, Vec<Type>),
+    /// A method of a standard type.
+    Method(Box<Atom>, Known),
+    /// A standard function whose result follows from its arguments.
+    Known(Known),
+    /// `super()` in a method of the class with this receiver.
+    Super(u32, Box<Atom>),
+    None,
+    /// Outside of the root.
+    External,
+    Unknown,
+}
+
+/// Standard functions and methods that the evaluation follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    Awaited,
+    Cast,
+    Entries,
+    Enumerate,
+    Filter,
+    First,
+    Item,
+    Iterate,
+    Keys,
+    Largest,
+    Map,
+    Same,
+    Super,
+    Type,
+    Values,
+    Zip,
+}
+
+type Type = Vec<Atom>;
+/// Classes with their arguments in the order of lookup.
+type Order = smallvec::SmallVec<[(u32, Vec<Type>); 4]>;
+
+fn unknown() -> Type {
+    vec![Atom::Unknown]
+}
+
+fn add(all: &mut Type, more: Type) {
+    for atom in more {
+        if all.len() < MAX_ALTERNATIVES && !all.contains(&atom) {
+            all.push(atom);
+        }
+    }
+}
+
+/// Whether evaluation knows every alternative.
+fn is_known(value: &Type) -> bool {
+    !value.is_empty() && !value.contains(&Atom::Unknown)
+}
+
+/// Standard types by the last part of their name.
+fn standard_type(name: &str) -> Option<Standard> {
+    Some(match name {
+        "list" | "List" | "set" | "Set" | "frozenset" | "FrozenSet" | "deque" | "Deque"
+        | "Sequence" | "MutableSequence" | "Collection" | "Container" | "Iterable" | "Iterator"
+        | "Generator" | "AsyncIterable" | "AsyncIterator" | "AsyncGenerator" | "AbstractSet"
+        | "MutableSet" | "KeysView" | "ValuesView" | "Reversible" | "WeakSet" | "ContextVar" => {
+            Standard::Items
+        }
+        "dict"
+        | "Dict"
+        | "Mapping"
+        | "MutableMapping"
+        | "defaultdict"
+        | "DefaultDict"
+        | "OrderedDict"
+        | "ChainMap"
+        | "Counter"
+        | "WeakKeyDictionary"
+        | "WeakValueDictionary" => Standard::Mapping,
+        "tuple" | "Tuple" => Standard::Tuple,
+        "Awaitable" | "Coroutine" | "Future" | "Task" | "Deferred" => Standard::Awaitable,
+        "ContextManager"
+        | "AsyncContextManager"
+        | "AbstractContextManager"
+        | "AbstractAsyncContextManager" => Standard::Manager,
+        "Callable" => Standard::Callable,
+        _ => return None,
+    })
+}
+
+/// Standard functions by name: builtins and what is imported from outside of the root.
+fn known_function(name: &str) -> Option<Known> {
+    Some(match name {
+        "next" | "anext" | "choice" => Known::First,
+        "max" | "min" => Known::Largest,
+        "iter" | "aiter" | "reversed" | "chain" | "sorted" => Known::Iterate,
+        "enumerate" => Known::Enumerate,
+        "zip" => Known::Zip,
+        "filter" => Known::Filter,
+        "map" => Known::Map,
+        "cast" => Known::Cast,
+        "copy" | "deepcopy" | "partial" => Known::Same,
+        "type" => Known::Type,
+        "super" => Known::Super,
+        "run" => Known::Awaited,
+        _ => return None,
+    })
+}
+
+/// Where the names of an expression are read.
+#[derive(Clone)]
+struct Place<'p> {
+    file: u32,
+    scope: Option<u32>,
+    /// Byte inside the function; `None` for a value in names of the module.
+    byte: Option<u32>,
+    receiver: Option<&'p Atom>,
+    /// Type parameters with their values.
+    types: &'p [(String, Type)],
+    depth: u32,
+}
+
+impl Place<'_> {
+    /// Where the values of names of the module are read.
+    fn of_module(file: u32, depth: u32) -> Self {
+        Self {
+            file,
+            scope: None,
+            byte: None,
+            receiver: None,
+            types: &[],
+            depth,
+        }
+    }
+}
+
+/// File, scope, byte and address of an expression that stands in the facts.
+type Asked = (u32, Option<u32>, Option<u32>, usize);
+
+thread_local! {
+    /// Values that hold without a receiver and type arguments, for the file in work.
+    static VALUES: std::cell::RefCell<known::Known<Asked, Type>> = std::cell::RefCell::default();
+}
+
+/// Forgets what the file asked.
+pub(super) fn forget() {
+    known::clear(&VALUES);
+}
+
+/// Reads one expression.
+struct Cursor<'t> {
+    text: &'t str,
+    at: usize,
+}
+
+impl<'t> Cursor<'t> {
+    fn new(text: &'t str) -> Self {
+        Self { text, at: 0 }
+    }
+
+    fn peek(&self) -> u8 {
+        self.text.as_bytes().get(self.at).copied().unwrap_or(0)
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        let found = self.peek() == byte;
+        self.at += usize::from(found);
+        found
+    }
+
+    fn word(&mut self) -> &'t str {
+        let rest = &self.text[self.at..];
+        let end = rest
+            .find(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .unwrap_or(rest.len());
+        self.at += end;
+        &rest[..end]
+    }
+
+    /// The text up to the bracket that closes the one before the cursor, which is passed.
+    fn bracket(&mut self, open: u8, close: u8) -> &'t str {
+        let rest = &self.text[self.at..];
+        let mut depth = 1_u32;
+        let end = rest
+            .bytes()
+            .position(|byte| {
+                depth += u32::from(byte == open);
+                depth -= u32::from(byte == close);
+                depth == 0
+            })
+            .unwrap_or(rest.len());
+        self.at = (self.at + end + 1).min(self.text.len());
+        &rest[..end]
+    }
+}
+
+/// Removes every class that stands again further behind: a shared base follows all its subclasses.
+fn keep_last<T, A: smallvec::Array<Item = T>>(
+    order: &mut smallvec::SmallVec<A>,
+    class: impl Fn(&T) -> u32,
+) {
+    let mut index = 0;
+    while index < order.len() {
+        let current = class(&order[index]);
+        if order[index + 1..].iter().any(|item| class(item) == current) {
+            order.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+struct Evaluator<'i, 'a> {
+    index: &'i Index<'a>,
+    steps: std::cell::Cell<u32>,
+}
+
+impl<'a> Index<'a> {
+    pub(super) fn python_files(count: usize) -> Vec<OnceLock<PythonFile<'a>>> {
+        std::iter::repeat_with(OnceLock::new).take(count).collect()
+    }
+
+    fn python_file(&self, file: u32) -> &PythonFile<'a> {
+        self.python_files[file as usize].get_or_init(|| PythonFile::read(self.surface(file)))
+    }
+
+    /// The class and its bases in the order in which Python looks for a member.
+    fn python_order(&self, class: u32) -> Ids {
+        let mut order = Ids::new();
+        let mut pending: Ids = smallvec::smallvec![class];
+        while let Some(current) = pending.pop() {
+            if order.len() >= MAX_BASES {
+                break;
+            }
+            order.push(current);
+            let bases = self.supertypes.get(&current).into_iter().flatten();
+            pending.extend(bases.rev().copied().filter(|base| *base != current));
+        }
+        keep_last(&mut order, |id| *id);
+        order
+    }
+
+    /// The nearest definition of `name` behind the class itself.
+    pub(super) fn python_inherited(&self, class: u32, name: &str) -> Ids {
+        self.python_order(class)
+            .into_iter()
+            .skip(1)
+            .map(|base| self.members_direct(base, name))
+            .find(|found| !found.is_empty())
+            .unwrap_or_default()
+    }
+
+    /// Whether an `isinstance` check decides what the receiver of `reference` is.
+    pub(super) fn python_narrowed(&self, file: u32, reference: &Ref) -> bool {
+        reference.qualifier.as_deref().is_some_and(|path| {
+            self.python_file(file)
+                .locals
+                .narrowed(reference.scope, path, reference.byte)
+        })
+    }
+
+    /// The member that `receiver.name` means, or the function a local name holds.
+    pub(super) fn python_typed(&self, file: u32, reference: &Ref) -> Option<Outcome> {
+        let evaluator = Evaluator {
+            index: self,
+            steps: std::cell::Cell::new(MAX_STEPS),
+        };
+        let place = Place {
+            file,
+            scope: reference.scope,
+            byte: Some(reference.byte),
+            receiver: None,
+            types: &[],
+            depth: 0,
+        };
+        let name = reference.name.as_str();
+        let Some(qualifier) = reference.qualifier.as_deref() else {
+            if reference.kind != RefKind::Call {
+                return None;
+            }
+            // `make = Disk; make()`
+            evaluator.local(name, &place)?;
+            let value = evaluator.name(name, &place);
+            let targets: Targets = value
+                .iter()
+                .filter_map(|atom| match atom {
+                    Atom::Class(id, _) | Atom::Function(id, _) => Some((*id, Confidence::Inferred)),
+                    _ => None,
+                })
+                .collect();
+            return (!targets.is_empty())
+                .then_some(Outcome::Targets(targets, Confidence::Inferred));
+        };
+        let written;
+        let expression = if let Some(steps) = qualifier.strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)
+        {
+            written = steps.replace(',', ".");
+            &written
+        } else if qualifier.split('.').all(is_identifier) {
+            qualifier
+        } else {
+            #[cfg(feature = "lang-python")]
+            {
+                written = crate::extract::python_types::expression(qualifier);
+                &written
+            }
+            #[cfg(not(feature = "lang-python"))]
+            return None;
+        };
+        let receiver = evaluator.value(expression, &place);
+        let mut targets = Targets::new();
+        for atom in &receiver {
+            let found = evaluator.targets(atom, reference, &place);
+            targets.extend(found.into_iter().map(|id| (id, Confidence::Inferred)));
+        }
+        targets.sort_unstable();
+        targets.dedup_by_key(|(id, _)| *id);
+        if !targets.is_empty() {
+            return Some(Outcome::Targets(targets, Confidence::Inferred));
+        }
+        let outside = is_known(&receiver)
+            && receiver.iter().all(|atom| {
+                matches!(
+                    atom,
+                    Atom::External | Atom::Standard(..) | Atom::StandardClass(..) | Atom::None
+                )
+            });
+        outside.then_some(Outcome::External)
+    }
+}
+
+impl<'a> Evaluator<'_, 'a> {
+    fn symbol(&self, id: u32) -> &GraphSymbol {
+        &self.index.symbols[id as usize]
+    }
+
+    /// The statements of the file of a symbol and its index there.
+    fn home(&self, id: u32) -> (&PythonFile<'a>, u32, u32) {
+        let file = self.symbol(id).file;
+        (
+            self.index.python_file(file),
+            file,
+            id - self.index.base[file as usize],
+        )
+    }
+
+    // ------------------------------------------------------------------ targets
+
+    /// The functions and classes that `reference` reaches through one receiver.
+    fn targets(&self, receiver: &Atom, reference: &Ref, place: &Place) -> Ids {
+        let index = self.index;
+        let name = reference.name.as_str();
+        let (class, arguments, from) = match receiver {
+            Atom::Instance(class, arguments) | Atom::Class(class, arguments) => {
+                (*class, arguments.as_slice(), 0)
+            }
+            Atom::Super(class, receiver) => match &**receiver {
+                Atom::Instance(own, arguments) | Atom::Class(own, arguments) => {
+                    let (order, _) = self.order(*own, arguments, place);
+                    let from = order.iter().position(|(id, _)| id == class);
+                    (*own, arguments.as_slice(), from.map_or(1, |at| at + 1))
+                }
+                _ => return Ids::new(),
+            },
+            Atom::Module(module) => {
+                return index
+                    .python_exported(*module, name, 0)
+                    .into_iter()
+                    .filter(|&id| {
+                        let kind = self.symbol(id).kind;
+                        kind.is_callable() || kind.is_type()
+                    })
+                    .collect();
+            }
+            _ => return Ids::new(),
+        };
+        for (owner, _) in self.order(class, arguments, place).0.iter().skip(from) {
+            let mut members = index.members_direct(*owner, name);
+            members.retain(|id| self.symbol(*id).kind != SymKind::Const);
+            if members.is_empty() {
+                let (home, _, local) = self.home(*owner);
+                if home.fields.contains_key(&(local, name)) {
+                    return Ids::new();
+                }
+                continue;
+            }
+            let access = if reference.kind == RefKind::Call {
+                RefKind::Value
+            } else {
+                reference.kind
+            };
+            if let Some(outcome) =
+                index.python_property_access(&members, access, Confidence::Inferred)
+            {
+                return match outcome {
+                    Outcome::Targets(targets, _) => targets.into_iter().map(|(id, _)| id).collect(),
+                    _ => Ids::new(),
+                };
+            }
+            let last = members
+                .iter()
+                .copied()
+                .max_by_key(|id| self.symbol(*id).line);
+            let Some(member) = last else { continue };
+            if self.symbol(member).flags & facts::FLAG_PYTHON_ABSTRACT_STUB != 0 {
+                let from_test = index.input.files[place.file as usize].role == Role::Test
+                    || place.scope.is_some_and(|scope| {
+                        index.is_test(index.base[place.file as usize] + scope)
+                    });
+                if let Some(found) =
+                    index.python_stub_implementations(*owner, name, reference.arity, from_test)
+                {
+                    let mut all: Ids = smallvec::smallvec![member];
+                    all.extend(found);
+                    return all;
+                }
+            }
+            return smallvec::smallvec![member];
+        }
+        Ids::new()
+    }
+
+    // ------------------------------------------------------------------ expressions
+
+    fn deeper<'p>(&self, place: &Place<'p>) -> Option<Place<'p>> {
+        let steps = self.steps.get();
+        if steps == 0 || place.depth >= MAX_DEPTH {
+            TYPING_LIMIT_HITS.set(TYPING_LIMIT_HITS.get().wrapping_add(1));
+            return None;
+        }
+        self.steps.set(steps - 1);
+        Some(Place {
+            depth: place.depth + 1,
+            ..place.clone()
+        })
+    }
+
+    fn value(&self, text: &str, place: &Place) -> Type {
+        let Some(place) = self.deeper(place) else {
+            return unknown();
+        };
+        let mut cursor = Cursor::new(text);
+        self.alternatives(&mut cursor, &place)
+    }
+
+    /// The value of an expression that stands in the facts, read once per place.
+    fn stated(&self, text: &'a str, place: &Place) -> Type {
+        if place.receiver.is_some() || !place.types.is_empty() || !RESOLVING.get() {
+            return self.value(text, place);
+        }
+        let asked = (place.file, place.scope, place.byte, text.as_ptr() as usize);
+        known::remembered(&VALUES, asked, unknown, || self.value(text, place))
+    }
+
+    fn alternatives(&self, cursor: &mut Cursor, place: &Place) -> Type {
+        let mut all = self.steps_of(cursor, place);
+        while cursor.eat(b'|') {
+            let more = self.steps_of(cursor, place);
+            add(&mut all, more);
+        }
+        all
+    }
+
+    fn steps_of(&self, cursor: &mut Cursor, place: &Place) -> Type {
+        let start = cursor.at;
+        let mut plain = false;
+        let mut value = match cursor.peek() {
+            b'?' => {
+                cursor.at += 1;
+                unknown()
+            }
+            b'<' => {
+                cursor.at += 1;
+                let text = cursor.bracket(b'<', b'>');
+                self.annotation(text, place)
+            }
+            b'@' => {
+                cursor.at += 1;
+                let instance = cursor.word() == "self";
+                self.receiver(place, instance)
+            }
+            b'%' => {
+                cursor.at += 1;
+                self.fixture(cursor.word(), place)
+            }
+            b'~' => {
+                cursor.at += 1;
+                vec![Atom::Standard(
+                    Standard::Items,
+                    vec![self.steps_of(cursor, place)],
+                )]
+            }
+            b'&' => {
+                cursor.at += 1;
+                vec![Atom::Standard(
+                    Standard::Awaitable,
+                    vec![self.steps_of(cursor, place)],
+                )]
+            }
+            b'*' => {
+                cursor.at += 1;
+                let given = self.steps_of(cursor, place);
+                if self.index.python_module("contextlib").is_some() {
+                    // The root replaces the module of the decorator.
+                    unknown()
+                } else {
+                    vec![Atom::Standard(Standard::Manager, vec![given])]
+                }
+            }
+            b'[' => {
+                cursor.at += 1;
+                let item = self.alternatives(cursor, place);
+                cursor.eat(b']');
+                vec![Atom::Standard(Standard::Items, vec![item])]
+            }
+            b'{' => {
+                cursor.at += 1;
+                let first = self.alternatives(cursor, place);
+                let value = if cursor.eat(b':') {
+                    let second = self.alternatives(cursor, place);
+                    vec![Atom::Standard(Standard::Mapping, vec![first, second])]
+                } else {
+                    vec![Atom::Standard(Standard::Items, vec![first])]
+                };
+                cursor.eat(b'}');
+                value
+            }
+            b'(' => {
+                cursor.at += 1;
+                let mut parts = Vec::new();
+                let mut tuple = cursor.peek() == b',';
+                while !matches!(cursor.peek(), b')' | b',' | 0) {
+                    parts.push(self.alternatives(cursor, place));
+                    tuple |= cursor.peek() == b',';
+                    if !cursor.eat(b',') {
+                        break;
+                    }
+                }
+                cursor.eat(b',');
+                cursor.eat(b')');
+                if tuple {
+                    vec![Atom::Standard(Standard::Tuple, parts)]
+                } else {
+                    parts.pop().unwrap_or_else(unknown)
+                }
+            }
+            _ => {
+                let name = cursor.word();
+                if name.is_empty() {
+                    cursor.at = cursor.text.len();
+                    return unknown();
+                }
+                plain = true;
+                self.name(name, place)
+            }
+        };
+        loop {
+            match cursor.peek() {
+                b'.' => {
+                    cursor.at += 1;
+                    let name = cursor.word();
+                    let path = &cursor.text[start..cursor.at];
+                    // `self.disk = Disk()` holds until the next assignment.
+                    let seen = plain.then(|| self.seen_path(path, place)).flatten();
+                    value = match seen {
+                        Some((held, false)) if is_known(&held) => held,
+                        Some((mut held, _)) => {
+                            held.retain(|atom| *atom != Atom::Unknown);
+                            add(&mut held, self.attribute(&value, name, place));
+                            held
+                        }
+                        None => self.attribute(&value, name, place),
+                    };
+                }
+                b'(' => {
+                    cursor.at += 1;
+                    plain = false;
+                    let mut arguments = Vec::new();
+                    while !matches!(cursor.peek(), b')' | 0) {
+                        arguments.push(self.alternatives(cursor, place));
+                        if !cursor.eat(b',') {
+                            break;
+                        }
+                    }
+                    cursor.eat(b')');
+                    value = self.call(&value, &arguments, place);
+                }
+                b'[' => {
+                    cursor.at += 1;
+                    plain = false;
+                    let index = cursor.bracket(b'[', b']');
+                    value = self.element(&value, index, place);
+                }
+                b'!' => {
+                    cursor.at += 1;
+                    plain = false;
+                    let step = cursor.word();
+                    value = match step {
+                        "i" => self.items(&value, false, place),
+                        "A" => self.items(&value, true, place),
+                        "a" => self.awaited(&value, place),
+                        "e" => self.entered(&value, "__enter__", place),
+                        "E" => {
+                            let entered = self.entered(&value, "__aenter__", place);
+                            self.awaited_result(&value, entered, place)
+                        }
+                        part => self.part(&value, part, place),
+                    };
+                }
+                _ => return value,
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ names
+
+    fn receiver(&self, place: &Place, instance: bool) -> Type {
+        let own;
+        let receiver = match place.receiver {
+            Some(receiver) => receiver,
+            None => {
+                let Some(class) = self.enclosing_class(place) else {
+                    return unknown();
+                };
+                own = Atom::Instance(class, Vec::new());
+                &own
+            }
+        };
+        match (receiver, instance) {
+            (Atom::Instance(class, arguments), false) => {
+                vec![Atom::Class(*class, arguments.clone())]
+            }
+            (Atom::Class(class, arguments), true) => {
+                vec![Atom::Instance(*class, arguments.clone())]
+            }
+            (receiver, _) => vec![receiver.clone()],
+        }
+    }
+
+    /// What a pytest fixture gives: one of the class, then of the file, then of the nearest
+    /// `conftest.py`. A fixture that takes one of its own name means the next one.
+    fn fixture(&self, name: &str, place: &Place) -> Type {
+        let index = self.index;
+        let own = place.scope;
+        let found = |file: u32, class: Option<u32>| {
+            let named = index.python_file(file).fixtures.get(name)?;
+            let base = index.base[file as usize];
+            named.iter().rev().copied().find_map(|(local, yields)| {
+                let parent = self.symbol(base + local).parent;
+                let here = file == place.file && Some(local) == own;
+                (!here && parent == class.unwrap_or(NONE)).then_some((base + local, yields))
+            })
+        };
+        let of_class = || {
+            index
+                .python_order(self.enclosing_class(place)?)
+                .into_iter()
+                .find_map(|class| found(self.symbol(class).file, Some(class)))
+        };
+        let of_directory = || {
+            let mut package = index.modules.modules[index.module_of(place.file) as usize]
+                .name
+                .as_str();
+            loop {
+                package = package.rsplit_once('.').map_or("", |(outer, _)| outer);
+                let name = if package.is_empty() {
+                    "conftest".to_owned()
+                } else {
+                    format!("{package}.conftest")
+                };
+                let module = index.python_module(&name);
+                let files = module.map(|module| index.modules.files_of(module));
+                let known = files
+                    .into_iter()
+                    .flatten()
+                    .filter(|&&file| file != place.file)
+                    .find_map(|&file| found(file, None));
+                if known.is_some() || package.is_empty() {
+                    return known;
+                }
+            }
+        };
+        let Some((id, yields)) = of_class()
+            .or_else(|| found(place.file, None))
+            .or_else(of_directory)
+        else {
+            return unknown();
+        };
+        let Some(place) = &self.deeper(place) else {
+            return unknown();
+        };
+        let receiver = self
+            .enclosing_class(place)
+            .filter(|_| self.symbol(id).parent != NONE)
+            .map(|class| Atom::Instance(class, Vec::new()));
+        let mut given = self.result(id, receiver.as_ref(), &[], place);
+        let waiting = |value: &Type| {
+            value
+                .iter()
+                .any(|atom| matches!(atom, Atom::Standard(Standard::Awaitable, _)))
+        };
+        if waiting(&given) {
+            given = self.awaited(&given, place);
+        }
+        if yields {
+            given = self.items(&given, false, place);
+        }
+        given
+    }
+
+    fn enclosing_class(&self, place: &Place) -> Option<u32> {
+        let base = self.index.base[place.file as usize];
+        let mut current = base + place.scope?;
+        loop {
+            let symbol = self.symbol(current);
+            if symbol.kind.is_type() {
+                return Some(current);
+            }
+            current = Some(symbol.parent).filter(|&parent| parent != NONE)?;
+        }
+    }
+
+    /// The values that locals and names around the function give `name`.
+    fn local(&self, name: &str, place: &Place) -> Option<(Seen<'a>, Option<u32>)> {
+        let byte = place.byte?;
+        let locals = &self.index.python_file(place.file).locals;
+        if let Some(seen) = locals.at(place.scope, name, byte) {
+            return Some((seen, place.scope));
+        }
+        let base = self.index.base[place.file as usize];
+        let mut scope = place.scope;
+        while let Some(index) = scope {
+            let symbol = self.symbol(base + index);
+            scope = Some(symbol.parent)
+                .filter(|&parent| parent != NONE)
+                .map(|parent| parent - base);
+            let inner = scope.is_none_or(|scope| self.symbol(base + scope).kind.is_type());
+            if inner {
+                continue;
+            }
+            if let Some(seen) = locals.captured(scope, name) {
+                return Some((seen, scope));
+            }
+        }
+        None
+    }
+
+    /// The value of a path such as `self.disk` and whether other values are possible.
+    fn seen_path(&self, path: &str, place: &Place) -> Option<(Type, bool)> {
+        let byte = place.byte?;
+        let locals = &self.index.python_file(place.file).locals;
+        let seen = locals.at(place.scope, path, byte)?;
+        let open = seen.open;
+        Some((self.seen(&seen, place.scope, place), open))
+    }
+
+    fn seen(&self, seen: &Seen<'a>, scope: Option<u32>, place: &Place) -> Type {
+        let read = |at: u32, value: &'a str| {
+            self.stated(
+                value,
+                &Place {
+                    scope,
+                    byte: Some(at),
+                    ..place.clone()
+                },
+            )
+        };
+        let mut all = Type::new();
+        for &(at, value) in &seen.values {
+            add(&mut all, read(at, value));
+        }
+        match seen.declared {
+            Some((at, value)) if !is_known(&all) || all.contains(&Atom::External) => {
+                read(at, value)
+            }
+            _ if all.is_empty() => unknown(),
+            _ => all,
+        }
+    }
+
+    fn name(&self, name: &str, place: &Place) -> Type {
+        if name == "None" {
+            return vec![Atom::None];
+        }
+        if let Some((seen, scope)) = self.local(name, place) {
+            return self.seen(&seen, scope, place);
+        }
+        let index = self.index;
+        let base = index.base[place.file as usize];
+        // Functions and classes defined inside the functions around the place.
+        let mut scope = place.scope.map(|scope| base + scope);
+        let mut own = true;
+        while let Some(id) = scope {
+            let symbol = self.symbol(id);
+            if own || !symbol.kind.is_type() {
+                let inner = index
+                    .by_name
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .rfind(|&inner| self.symbol(inner).parent == id);
+                if let Some(inner) = inner {
+                    return self.symbol_value(inner, place);
+                }
+                if symbol.kind.is_type() {
+                    let (home, _, local) = self.home(id);
+                    if let Some(held) = home.fields.get(&(local, name)) {
+                        return self.held(held, place);
+                    }
+                }
+            }
+            own = false;
+            scope = Some(symbol.parent).filter(|&parent| parent != NONE);
+        }
+        let Some(imports) = index.file_imports.get(place.file as usize) else {
+            return unknown();
+        };
+        let mut found = index.python_imported(place.file, imports, place.scope, name);
+        if found.is_some()
+            && let Some(held) = index.python_file(place.file).variables.get(name)
+        {
+            // `disk = other()` behind `from disks import disk`; `disk = None` only stands in when
+            // the import fails.
+            let here = Place::of_module(place.file, place.depth);
+            if self.held(held, &here) != [Atom::None] {
+                found = None;
+            }
+        }
+        if let Some((target, source)) = found {
+            match target {
+                Some(Target::Module(module)) => return vec![Atom::Module(module)],
+                Some(Target::Symbols(symbols)) => {
+                    let mut all = Type::new();
+                    for id in symbols {
+                        add(&mut all, self.symbol_value(id, place));
+                    }
+                    return all;
+                }
+                Some(Target::External(_)) => return self.outside(name),
+                // A variable of the module is no symbol.
+                None => {
+                    let found =
+                        source.and_then(|(module, name)| self.module_value(module, &name, place));
+                    return found.unwrap_or_else(unknown);
+                }
+            }
+        }
+        let module = index.module_of(place.file);
+        if let Some(found) = self.own_value(module, place.file, name, place) {
+            return found;
+        }
+        for &module in &imports.globs {
+            if let Some(found) = self.module_value(module, name, place) {
+                return found;
+            }
+        }
+        self.outside(name)
+    }
+
+    /// A name that no file of the root defines: a builtin or something imported.
+    fn outside(&self, name: &str) -> Type {
+        let name = name.rsplit('.').next().unwrap_or(name);
+        vec![match (standard_type(name), known_function(name)) {
+            (Some(kind), _) => Atom::StandardClass(kind, Vec::new()),
+            (None, Some(known)) => Atom::Known(known),
+            (None, None) => Atom::External,
+        }]
+    }
+
+    /// A function, class or variable that the file itself defines.
+    fn own_value(&self, module: u32, file: u32, name: &str, place: &Place) -> Option<Type> {
+        let index = self.index;
+        let mut symbols = index.module_symbol(module, name, None);
+        symbols.retain(|id| {
+            let symbol = self.symbol(*id);
+            symbol.file == file && symbol.kind != SymKind::Mod
+        });
+        let variable = index.python_file(file).variables.get(name);
+        if symbols.is_empty() && variable.is_none() {
+            return None;
+        }
+        let mut all = Type::new();
+        if let Some(held) = variable {
+            let here = Place::of_module(file, place.depth);
+            add(&mut all, self.held(held, &here));
+        }
+        // `load = other` puts another function in the place of the defined one.
+        if !is_known(&all) || all == [Atom::None] {
+            all.retain(|atom| !matches!(atom, Atom::Unknown | Atom::None));
+            for id in symbols {
+                if !matches!(self.symbol(id).kind, SymKind::Const | SymKind::Var) {
+                    add(&mut all, self.symbol_value(id, place));
+                }
+            }
+        }
+        Some(if all.is_empty() { unknown() } else { all })
+    }
+
+    /// `name` as other files see it in `module`.
+    fn module_value(&self, module: u32, name: &str, place: &Place) -> Option<Type> {
+        let place = &self.deeper(place)?;
+        let index = self.index;
+        let exported = index.python_exported(module, name, 0);
+        if !exported.is_empty() {
+            let mut all = Type::new();
+            for id in exported {
+                add(&mut all, self.symbol_value(id, place));
+            }
+            return Some(all);
+        }
+        for &file in index.modules.files_of(module) {
+            if let Some(found) = self.own_value(module, file, name, place) {
+                return Some(found);
+            }
+            let imports = index.file_imports.get(file as usize)?;
+            match index.python_imported(file, imports, None, name) {
+                Some((Some(Target::Module(module)), _)) => return Some(vec![Atom::Module(module)]),
+                Some((Some(Target::External(_)), _)) => return Some(self.outside(name)),
+                Some((None, Some((source, name)))) if source != module => {
+                    return self.module_value(source, &name, place);
+                }
+                _ => {}
+            }
+            for &glob in imports.globs.iter().filter(|&&glob| glob != module) {
+                if let Some(found) = self.module_value(glob, name, place) {
+                    return Some(found);
+                }
+            }
+        }
+        let child = format!("{}.{name}", index.modules.modules[module as usize].name);
+        index
+            .python_module(&child)
+            .map(|module| vec![Atom::Module(module)])
+    }
+
+    fn symbol_value(&self, id: u32, place: &Place) -> Type {
+        let symbol = self.symbol(id);
+        if symbol.kind.is_type() {
+            return vec![Atom::Class(id, Vec::new())];
+        }
+        if symbol.kind.is_callable() {
+            return self.function(id, None, place);
+        }
+        if symbol.kind == SymKind::Mod {
+            return vec![Atom::Module(self.index.module_of(symbol.file))];
+        }
+        let (home, file, _) = self.home(id);
+        let Some(held) = home.variables.get(symbol.name.as_str()) else {
+            return unknown();
+        };
+        self.held(held, &Place::of_module(file, place.depth))
+    }
+
+    /// The function, or the one a decorator of the root puts in its place when that says what it
+    /// gives back.
+    fn function(&self, id: u32, receiver: Option<Box<Atom>>, place: &Place) -> Type {
+        let mut value = vec![Atom::Function(id, receiver)];
+        let (home, file, local) = self.home(id);
+        let (Some(decorators), Some(place)) = (home.decorators.get(&local), self.deeper(place))
+        else {
+            return value;
+        };
+        let parent = self.symbol(id).parent;
+        let here = Place {
+            file,
+            scope: (parent != NONE).then(|| parent - self.index.base[file as usize]),
+            byte: None,
+            receiver: None,
+            types: &[],
+            depth: place.depth,
+        };
+        for text in decorators {
+            let decorator = self.value(text, &here);
+            if !matches!(decorator.as_slice(), [Atom::Function(..)]) {
+                continue;
+            }
+            let made = self.call(&decorator, std::slice::from_ref(&value), &here);
+            let [Atom::Function(other, _)] = made.as_slice() else {
+                continue;
+            };
+            let given = self.call(&made, &[], &here);
+            if *other != id && is_known(&given) && !given.contains(&Atom::External) {
+                value = made;
+            }
+        }
+        value
+    }
+
+    fn held(&self, held: &Held<'a>, place: &Place) -> Type {
+        if let Some(declared) = held.declared {
+            return self.stated(declared, place);
+        }
+        let mut all = Type::new();
+        for value in &held.values {
+            add(&mut all, self.stated(value, place));
+        }
+        // `self.disk = None` in front of the value it gets later.
+        if all.len() > 1 {
+            all.retain(|atom| *atom != Atom::None);
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    // ------------------------------------------------------------------ annotations
+
+    /// An instance of the annotated type.
+    fn annotation(&self, text: &str, place: &Place) -> Type {
+        let Some(place) = &self.deeper(place) else {
+            return unknown();
+        };
+        let mut all = Type::new();
+        for part in split(text, b'|') {
+            add(&mut all, self.annotated(part, place));
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    fn annotated(&self, text: &str, place: &Place) -> Type {
+        let text = text.trim_matches(['(', ')']);
+        let (path, arguments) = match text.split_once('[') {
+            Some((path, rest)) => (path, split(rest.strip_suffix(']').unwrap_or(rest), b',')),
+            None => (text, Vec::new()),
+        };
+        let name = path.rsplit('.').next().unwrap_or(path);
+        if !path.split('.').all(is_identifier) {
+            return unknown();
+        }
+        if let Some((_, value)) = place.types.iter().rev().find(|(known, _)| known == path) {
+            return value.clone();
+        }
+        if name == "None" {
+            return vec![Atom::None];
+        }
+        // The names of a type are never values of the function.
+        let here = Place {
+            byte: None,
+            ..place.clone()
+        };
+        let mut segments = path.split('.');
+        let mut named = self.name(segments.next().unwrap_or_default(), &here);
+        for segment in segments {
+            named = self.attribute(&named, segment, &here);
+        }
+        let mut all = Type::new();
+        for atom in named {
+            let made = match atom {
+                Atom::Class(class, known) => {
+                    let arguments = if arguments.is_empty() {
+                        known
+                    } else {
+                        arguments
+                            .iter()
+                            .map(|text| self.annotation(text, place))
+                            .collect()
+                    };
+                    vec![Atom::Instance(class, arguments)]
+                }
+                Atom::StandardClass(kind, _) => self.standard(kind, &arguments, place),
+                Atom::External | Atom::Known(_) => self.special(name, &arguments, place),
+                // A name for a type with arguments, or a type parameter without a value.
+                Atom::Instance(..) | Atom::Standard(..) | Atom::None => vec![atom],
+                _ => unknown(),
+            };
+            add(&mut all, made);
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    fn standard(&self, kind: Standard, arguments: &[&str], place: &Place) -> Type {
+        let read = |text: &&str| self.annotation(text, place);
+        if kind == Standard::Tuple && arguments.last() == Some(&"...") {
+            return vec![Atom::Standard(
+                Standard::Tuples,
+                arguments[..1].iter().map(read).collect(),
+            )];
+        }
+        if kind == Standard::Callable {
+            return vec![Atom::Standard(
+                kind,
+                arguments.last().into_iter().map(read).collect(),
+            )];
+        }
+        vec![Atom::Standard(kind, arguments.iter().map(read).collect())]
+    }
+
+    /// Forms of `typing` and types outside of the root.
+    fn special(&self, name: &str, arguments: &[&str], place: &Place) -> Type {
+        let first = || {
+            arguments
+                .first()
+                .map_or_else(unknown, |text| self.annotation(text, place))
+        };
+        match name {
+            "Any" | "object" | "TypeVar" => unknown(),
+            "Self" => self.receiver(place, true),
+            "Optional" => {
+                let mut value = first();
+                add(&mut value, vec![Atom::None]);
+                value
+            }
+            "Union" => {
+                let mut all = Type::new();
+                for text in arguments {
+                    add(&mut all, self.annotation(text, place));
+                }
+                if all.is_empty() { unknown() } else { all }
+            }
+            "Annotated" | "Final" | "ClassVar" | "Required" | "NotRequired" | "ReadOnly"
+            | "InitVar" => first(),
+            "type" | "Type" => first()
+                .into_iter()
+                .map(|atom| match atom {
+                    Atom::Instance(class, arguments) => Atom::Class(class, arguments),
+                    Atom::Standard(kind, arguments) => Atom::StandardClass(kind, arguments),
+                    atom => atom,
+                })
+                .collect(),
+            _ => vec![Atom::External],
+        }
+    }
+
+    // ------------------------------------------------------------------ classes
+
+    /// The class and its bases in the order of lookup, and what no file of the root defines.
+    fn order(&self, class: u32, arguments: &[Type], place: &Place) -> (Order, Type) {
+        let mut order = Order::new();
+        let mut outside = Type::new();
+        self.collect_order(class, arguments, place, &mut order, &mut outside);
+        keep_last(&mut order, |(id, _)| *id);
+        (order, outside)
+    }
+
+    fn collect_order(
+        &self,
+        class: u32,
+        arguments: &[Type],
+        place: &Place,
+        order: &mut Order,
+        outside: &mut Type,
+    ) {
+        let Some(place) = self.deeper(place) else {
+            outside.push(Atom::Unknown);
+            return;
+        };
+        if order.len() >= MAX_BASES {
+            return;
+        }
+        order.push((class, arguments.to_vec()));
+        let (home, file, local) = self.home(class);
+        let Some(bases) = home.bases.get(&local) else {
+            return;
+        };
+        let types = self.bound(class, arguments);
+        let here = Place {
+            file,
+            scope: Some(self.symbol(class).parent)
+                .filter(|&parent| parent != NONE)
+                .map(|parent| parent - self.index.base[file as usize]),
+            byte: None,
+            receiver: None,
+            types: &types,
+            depth: place.depth,
+        };
+        for base in bases {
+            let text = base.trim_matches(['<', '>']);
+            if matches!(type_head(text), "Generic" | "Protocol") {
+                continue;
+            }
+            for atom in self.annotation(text, &here) {
+                match atom {
+                    Atom::Instance(base, arguments) if base != class => {
+                        self.collect_order(base, &arguments, &here, order, outside);
+                    }
+                    atom => add(outside, vec![atom]),
+                }
+            }
+        }
+    }
+
+    /// The type parameters of a class with their arguments.
+    fn bound(&self, class: u32, arguments: &[Type]) -> Vec<(String, Type)> {
+        if arguments.is_empty() {
+            return Vec::new();
+        }
+        let (home, file, local) = self.home(class);
+        let Some(bases) = home.bases.get(&local) else {
+            return Vec::new();
+        };
+        let texts = || bases.iter().map(|base| base.trim_matches(['<', '>']));
+        let mut names: Vec<&str> = Vec::new();
+        let stated = texts()
+            .find(|text| text.contains('[') && matches!(type_head(text), "Generic" | "Protocol"));
+        let words = |text: &'_ str| -> Vec<String> {
+            text.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let candidates: Vec<String> = match stated {
+            Some(text) => words(text).into_iter().skip(1).collect(),
+            None => texts()
+                .flat_map(words)
+                .filter(|name| self.is_type_parameter(file, name))
+                .collect(),
+        };
+        for name in &candidates {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        names
+            .into_iter()
+            .map(str::to_owned)
+            .zip(arguments.iter().cloned())
+            .collect()
+    }
+
+    fn is_type_parameter(&self, file: u32, name: &str) -> bool {
+        let is_parameter = |file: u32, name: &str| {
+            self.index
+                .python_file(file)
+                .variables
+                .get(name)
+                .is_some_and(|held| {
+                    held.values.iter().any(|value| {
+                        matches!(value.rsplit('.').next(), Some("TypeVar()" | "ParamSpec()"))
+                    })
+                })
+        };
+        if is_parameter(file, name) {
+            return true;
+        }
+        let Some(imports) = self.index.file_imports.get(file as usize) else {
+            return false;
+        };
+        match self.index.python_imported(file, imports, None, name) {
+            Some((Some(Target::Symbols(symbols)), _)) => symbols
+                .iter()
+                .any(|&id| is_parameter(self.symbol(id).file, self.symbol(id).name.as_str())),
+            Some((None, Some((module, name)))) => self
+                .index
+                .modules
+                .files_of(module)
+                .iter()
+                .any(|&file| is_parameter(file, &name)),
+            _ => false,
+        }
+    }
+
+    /// The attribute `name` of an instance or class.
+    fn member(&self, receiver: &Atom, name: &str, place: &Place, skip: usize) -> Option<Type> {
+        let place = &self.deeper(place)?;
+        let (class, arguments, instance) = match receiver {
+            Atom::Instance(class, arguments) => (*class, arguments, true),
+            Atom::Class(class, arguments) => (*class, arguments, false),
+            _ => return None,
+        };
+        let index = self.index;
+        let (order, outside) = self.order(class, arguments, place);
+        let mut partial = None;
+        for (owner, arguments) in order.iter().skip(skip) {
+            let (home, file, local) = self.home(*owner);
+            let types = self.bound(*owner, arguments);
+            let mut members = index.members_direct(*owner, name);
+            members.retain(|id| self.symbol(*id).kind != SymKind::Const);
+            if let Some(&member) = members.iter().max_by_key(|id| self.symbol(**id).line) {
+                let symbol = self.symbol(member);
+                if symbol.kind.is_type() {
+                    return Some(vec![Atom::Class(member, Vec::new())]);
+                }
+                let base = index.base[file as usize];
+                let getter = members
+                    .iter()
+                    .copied()
+                    .find(|id| home.getters.contains(&(id - base)));
+                if let Some(getter) = getter {
+                    return Some(if instance {
+                        self.result(getter, Some(receiver), &[], place)
+                    } else {
+                        vec![Atom::External]
+                    });
+                }
+                let static_method = symbol.signature.contains("@staticmethod");
+                let bound = (!static_method).then(|| Box::new(receiver.clone()));
+                return Some(self.function(member, bound, place));
+            }
+            let Some(held) = home.fields.get(&(local, name)) else {
+                continue;
+            };
+            let here = Place {
+                file,
+                scope: Some(local),
+                byte: None,
+                receiver: Some(receiver),
+                types: &types,
+                depth: place.depth,
+            };
+            let value = self.described(self.held(held, &here), receiver, instance, place);
+            // `RED = 1` in an enumeration is one of its values.
+            if !instance && held.declared.is_none() && self.is_enumeration(*owner, place) {
+                return Some(vec![Atom::Instance(class, Vec::new())]);
+            }
+            if is_known(&value) {
+                return Some(value);
+            }
+            partial.get_or_insert(value);
+        }
+        partial.or_else(|| {
+            (!outside.is_empty()).then(|| {
+                if outside.contains(&Atom::Unknown) {
+                    unknown()
+                } else {
+                    vec![Atom::External]
+                }
+            })
+        })
+    }
+
+    /// A class attribute with `__get__` gives what that returns.
+    fn described(&self, value: Type, receiver: &Atom, instance: bool, place: &Place) -> Type {
+        if !instance {
+            return value;
+        }
+        let mut all = Type::new();
+        for atom in value {
+            let getter = match &atom {
+                Atom::Instance(class, known) => {
+                    let order = self.order(*class, known, place).0;
+                    order.iter().find_map(|(owner, _)| {
+                        let found = self.index.members_direct(*owner, "__get__");
+                        found.iter().copied().max_by_key(|id| self.symbol(*id).line)
+                    })
+                }
+                _ => None,
+            };
+            let Some(getter) = getter else {
+                add(&mut all, vec![atom]);
+                continue;
+            };
+            let arguments = [vec![receiver.clone()]];
+            let mut given = self.result(getter, Some(&atom), &arguments, place);
+            // `if instance is None: return self`
+            given.retain(|other| *other != atom);
+            add(&mut all, given);
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    fn is_enumeration(&self, class: u32, place: &Place) -> bool {
+        self.order(class, &[], place).0.iter().any(|(id, _)| {
+            let (home, _, local) = self.home(*id);
+            home.bases.get(&local).is_some_and(|bases| {
+                bases.iter().any(|base| {
+                    matches!(
+                        base.trim_matches(['<', '>']).rsplit('.').next(),
+                        Some("Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag")
+                    )
+                })
+            })
+        })
+    }
+
+    fn attribute(&self, value: &Type, name: &str, place: &Place) -> Type {
+        let mut all = Type::new();
+        for atom in value {
+            let found = match atom {
+                Atom::Instance(..) | Atom::Class(..) => {
+                    self.member(atom, name, place, 0).unwrap_or_else(unknown)
+                }
+                Atom::Super(class, receiver) => {
+                    let skip = match &**receiver {
+                        Atom::Instance(own, arguments) | Atom::Class(own, arguments) => {
+                            let order = self.order(*own, arguments, place).0;
+                            order.iter().position(|(id, _)| id == class)
+                        }
+                        _ => None,
+                    };
+                    self.member(receiver, name, place, skip.map_or(1, |at| at + 1))
+                        .unwrap_or_else(unknown)
+                }
+                Atom::Module(module) => self
+                    .module_value(*module, name, place)
+                    .unwrap_or_else(unknown),
+                Atom::Standard(kind, _) => vec![match standard_method(*kind, name) {
+                    Some(method) => Atom::Method(Box::new(atom.clone()), method),
+                    None => Atom::External,
+                }],
+                Atom::External => self.outside(name),
+                Atom::None => continue,
+                Atom::Unknown => unknown(),
+                _ => vec![Atom::External],
+            };
+            add(&mut all, found);
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    // ------------------------------------------------------------------ calls
+
+    fn call(&self, callee: &Type, arguments: &[Type], place: &Place) -> Type {
+        let mut all = Type::new();
+        for atom in callee {
+            let found = match atom {
+                Atom::Class(class, known) => vec![Atom::Instance(*class, known.clone())],
+                Atom::Function(id, receiver) => {
+                    self.result(*id, receiver.as_deref(), arguments, place)
+                }
+                Atom::StandardClass(kind, known) => {
+                    self.standard_made(*kind, known, arguments, place)
+                }
+                Atom::Instance(..) => match self.member(atom, "__call__", place, 0) {
+                    Some(called) if called != *callee => self.call(&called, arguments, place),
+                    _ => unknown(),
+                },
+                Atom::Standard(Standard::Callable, result) => {
+                    result.first().cloned().unwrap_or_else(unknown)
+                }
+                Atom::Method(receiver, method) => self.applied(*method, receiver, arguments, place),
+                Atom::Known(known) => self.known_result(*known, arguments, place),
+                Atom::None => continue,
+                Atom::External | Atom::Standard(..) => vec![Atom::External],
+                Atom::Module(_) | Atom::Super(..) | Atom::Unknown => unknown(),
+            };
+            add(&mut all, found);
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    /// What a function gives back when it is called on `receiver`.
+    fn result(&self, id: u32, receiver: Option<&Atom>, arguments: &[Type], place: &Place) -> Type {
+        let value = self.stated_result(id, receiver, arguments, place);
+        if is_known(&value) && !value.contains(&Atom::External) {
+            return value;
+        }
+        // `def build(kind: Any) -> Any` behind the `@overload` signatures that say more.
+        let symbol = self.symbol(id);
+        let first = self.index.base[symbol.file as usize];
+        let mut stubs: Ids = (first..id)
+            .rev()
+            .take_while(|&stub| {
+                let other = self.symbol(stub);
+                other.name == symbol.name
+                    && other.parent == symbol.parent
+                    && other.flags & FLAG_DECLARATION != 0
+            })
+            .collect();
+        stubs.reverse();
+        let mut all = Type::new();
+        for stub in stubs {
+            let mut stated = self.stated_result(stub, receiver, arguments, place);
+            stated.retain(|atom| !matches!(atom, Atom::Unknown | Atom::External));
+            let solved = !stated.is_empty();
+            add(&mut all, stated);
+            // A result that follows from the arguments proves that this signature fits.
+            let (home, file, local) = self.home(stub);
+            let text = home.results.get(&local).copied().unwrap_or_default();
+            if solved && self.is_type_parameter(file, text.trim_matches(['<', '>'])) {
+                break;
+            }
+        }
+        if all.is_empty() { value } else { all }
+    }
+
+    fn stated_result(
+        &self,
+        id: u32,
+        receiver: Option<&Atom>,
+        arguments: &[Type],
+        place: &Place,
+    ) -> Type {
+        let Some(place) = self.deeper(place) else {
+            return unknown();
+        };
+        let (home, file, local) = self.home(id);
+        let Some(text) = home.results.get(&local) else {
+            return unknown();
+        };
+        let owner = self.symbol(id).parent;
+        let mut types = Vec::new();
+        if owner != NONE
+            && self.symbol(owner).kind.is_type()
+            && let Some(Atom::Instance(class, known) | Atom::Class(class, known)) = receiver
+        {
+            let order = self.order(*class, known, &place).0;
+            if let Some((_, known)) = order.iter().find(|(id, _)| *id == owner) {
+                types = self.bound(owner, known);
+            }
+        }
+        if let Some(parameters) = home.parameters.get(&local) {
+            // `def set(self: T) -> T` and `def first(items: list[T]) -> T`.
+            let receiver = receiver.map(|receiver| match receiver {
+                Atom::Class(class, known) => vec![Atom::Class(*class, known.clone())],
+                receiver => vec![receiver.clone()],
+            });
+            let given = receiver.iter().chain(arguments);
+            for (parameter, value) in parameters.iter().zip(given) {
+                self.solve(
+                    parameter.trim_matches(['<', '>']),
+                    value,
+                    file,
+                    &mut types,
+                    &place,
+                );
+            }
+        }
+        self.value(
+            text,
+            &Place {
+                file,
+                scope: Some(local),
+                byte: None,
+                receiver,
+                types: &types,
+                depth: place.depth,
+            },
+        )
+    }
+
+    /// Binds the type parameters inside an annotation to what stands there in the argument:
+    /// `T`, `type[T]`, `Iterable[T]`, `Callable[..., T]`, `T | None`.
+    fn solve(
+        &self,
+        annotation: &str,
+        value: &Type,
+        file: u32,
+        types: &mut Vec<(String, Type)>,
+        place: &Place,
+    ) {
+        if !is_known(value) {
+            return;
+        }
+        let alternatives = split(annotation, b'|');
+        if alternatives.len() > 1 {
+            for part in alternatives.into_iter().filter(|part| *part != "None") {
+                self.solve(part, value, file, types, place);
+            }
+            return;
+        }
+        let Some((head, rest)) = annotation.split_once('[') else {
+            if is_identifier(annotation)
+                && self.is_type_parameter(file, annotation)
+                && !types.iter().any(|(known, _)| known == annotation)
+            {
+                types.push((annotation.to_owned(), value.clone()));
+            }
+            return;
+        };
+        let arguments = split(rest.strip_suffix(']').unwrap_or(rest), b',');
+        let name = type_head(head);
+        let mut inner = |index: usize, value: Type| {
+            if let Some(part) = arguments.get(index) {
+                self.solve(part, &value, file, types, place);
+            }
+        };
+        match (name, standard_type(name)) {
+            ("type" | "Type", _) => {
+                let made = value.iter().map(|atom| match atom {
+                    Atom::Class(id, known) => Atom::Instance(*id, known.clone()),
+                    _ => Atom::Unknown,
+                });
+                inner(0, made.collect());
+            }
+            ("Optional", _) => inner(0, value.clone()),
+            (_, Some(Standard::Callable)) => {
+                let result = self.call(value, &[], place);
+                inner(arguments.len().saturating_sub(1), result);
+            }
+            (_, Some(Standard::Items)) => inner(0, self.items(value, false, place)),
+            (_, Some(Standard::Awaitable)) => {
+                let result = self.awaited(value, place);
+                inner(arguments.len().saturating_sub(1), result);
+            }
+            (_, Some(Standard::Mapping)) => {
+                inner(0, self.items(value, false, place));
+                inner(1, self.element(value, "", place));
+            }
+            _ => {
+                let given = self.class_arguments(head, arguments.len(), value, file, place);
+                for (index, value) in given.into_iter().enumerate() {
+                    inner(index, value);
+                }
+            }
+        }
+    }
+
+    /// What a value gives the type parameters of a class of the root: the arguments of that base
+    /// class or, for a protocol, the results of the methods with its names.
+    fn class_arguments(
+        &self,
+        head: &str,
+        count: usize,
+        value: &Type,
+        file: u32,
+        place: &Place,
+    ) -> Vec<Type> {
+        let here = Place::of_module(file, place.depth);
+        let named = self.annotation(head, &here);
+        let [Atom::Instance(class, _)] = named.as_slice() else {
+            return Vec::new();
+        };
+        let mut given = vec![Type::new(); count];
+        let parameters = self.bound(*class, &given);
+        let (home, home_file, _) = self.home(*class);
+        let base = self.index.base[home_file as usize];
+        for atom in value {
+            let (Atom::Instance(own, known) | Atom::Class(own, known)) = atom else {
+                continue;
+            };
+            let order = self.order(*own, known, place).0;
+            if let Some((_, known)) = order.iter().find(|(id, _)| id == class) {
+                for (all, known) in given.iter_mut().zip(known) {
+                    add(all, known.clone());
+                }
+                continue;
+            }
+            let mut results: Vec<_> = home.results.iter().collect();
+            results.sort_unstable();
+            for (&local, text) in results {
+                let method = self.symbol(base + local);
+                if method.parent != *class {
+                    continue;
+                }
+                let Some(member) = self.member(atom, method.name.as_str(), place, 0) else {
+                    continue;
+                };
+                let result = self.call(&member, &[], place);
+                let mut types = Vec::new();
+                let annotation = text.trim_matches(['<', '>']);
+                self.solve(annotation, &result, home_file, &mut types, place);
+                for ((name, _), all) in parameters.iter().zip(&mut given) {
+                    let solved = types.iter().find(|(known, _)| known == name);
+                    if let Some((_, value)) = solved {
+                        add(all, value.clone());
+                    }
+                }
+            }
+        }
+        given
+    }
+
+    /// `list(disks)`, `dict(pairs)`, `list[Disk]()`.
+    fn standard_made(
+        &self,
+        kind: Standard,
+        known: &[Type],
+        arguments: &[Type],
+        place: &Place,
+    ) -> Type {
+        if !known.is_empty() {
+            return vec![Atom::Standard(kind, known.to_vec())];
+        }
+        let Some(first) = arguments.first() else {
+            return vec![Atom::Standard(kind, Vec::new())];
+        };
+        match kind {
+            Standard::Items => {
+                vec![Atom::Standard(kind, vec![self.items(first, false, place)])]
+            }
+            Standard::Tuple => vec![Atom::Standard(
+                Standard::Tuples,
+                vec![self.items(first, false, place)],
+            )],
+            Standard::Mapping => {
+                let mut all = Type::new();
+                for atom in first.iter().filter(|atom| **atom != Atom::None) {
+                    let made = match atom {
+                        Atom::Standard(Standard::Mapping, known) => known.clone(),
+                        // `defaultdict(Disk)` makes what is missing.
+                        Atom::Class(..) | Atom::StandardClass(..) | Atom::Function(..) => {
+                            vec![unknown(), self.call(&vec![atom.clone()], &[], place)]
+                        }
+                        // `dict(pairs)`
+                        _ => {
+                            let pair = self.items(&vec![atom.clone()], false, place);
+                            vec![self.part(&pair, "0", place), self.part(&pair, "1", place)]
+                        }
+                    };
+                    add(&mut all, vec![Atom::Standard(kind, made)]);
+                }
+                if all.is_empty() { unknown() } else { all }
+            }
+            _ => vec![Atom::External],
+        }
+    }
+
+    fn known_result(&self, known: Known, arguments: &[Type], place: &Place) -> Type {
+        let first = || arguments.first().cloned().unwrap_or_else(unknown);
+        let second = || arguments.get(1).cloned().unwrap_or_else(unknown);
+        let items = |value: Type| vec![Atom::Standard(Standard::Items, vec![value])];
+        match known {
+            // `max(one, other)` against `max(all)`.
+            Known::Largest if arguments.len() > 1 => {
+                let mut all = first();
+                add(&mut all, second());
+                all
+            }
+            Known::First | Known::Largest => {
+                let mut all = self.items(&first(), false, place);
+                // `next(disks, disk)` also gives its default.
+                if let Some(default) = arguments.get(1) {
+                    add(&mut all, default.clone());
+                }
+                all
+            }
+            Known::Iterate => items(self.items(&first(), false, place)),
+            Known::Enumerate => {
+                let item = self.items(&first(), false, place);
+                let number = vec![Atom::External];
+                items(vec![Atom::Standard(Standard::Tuple, vec![number, item])])
+            }
+            Known::Zip => {
+                let parts = arguments
+                    .iter()
+                    .map(|value| self.items(value, false, place))
+                    .collect();
+                items(vec![Atom::Standard(Standard::Tuple, parts)])
+            }
+            Known::Filter => items(self.items(&second(), false, place)),
+            Known::Map => {
+                let item = self.items(&second(), false, place);
+                items(self.call(&first(), &[item], place))
+            }
+            Known::Cast => first()
+                .into_iter()
+                .map(|atom| match atom {
+                    Atom::Class(class, known) => Atom::Instance(class, known),
+                    Atom::StandardClass(kind, known) => Atom::Standard(kind, known),
+                    atom => atom,
+                })
+                .collect(),
+            Known::Same => first(),
+            Known::Type => first()
+                .into_iter()
+                .map(|atom| match atom {
+                    Atom::Instance(class, known) => Atom::Class(class, known),
+                    Atom::Standard(kind, known) => Atom::StandardClass(kind, known),
+                    atom => atom,
+                })
+                .collect(),
+            Known::Awaited => self.awaited(&first(), place),
+            Known::Super => {
+                let Some(class) = self.enclosing_class(place) else {
+                    return unknown();
+                };
+                let receiver = match place.receiver {
+                    Some(receiver) => receiver.clone(),
+                    None => Atom::Instance(class, Vec::new()),
+                };
+                vec![Atom::Super(class, Box::new(receiver))]
+            }
+            Known::Entries | Known::Item | Known::Keys | Known::Values => unknown(),
+        }
+    }
+
+    /// The result of a method of a standard type.
+    fn applied(&self, method: Known, receiver: &Atom, arguments: &[Type], place: &Place) -> Type {
+        let Atom::Standard(kind, known) = receiver else {
+            return unknown();
+        };
+        let argument = |at: usize| known.get(at).cloned().unwrap_or_else(unknown);
+        let items = |value: Type| vec![Atom::Standard(Standard::Items, vec![value])];
+        match method {
+            Known::Item => {
+                let mut value = argument(usize::from(*kind == Standard::Mapping));
+                // `disks.get(name, disk)` also gives its default.
+                if let Some(default) = arguments.get(1) {
+                    add(&mut value, default.clone());
+                }
+                value
+            }
+            Known::Values => items(argument(1)),
+            Known::Keys => items(argument(0)),
+            Known::Entries => items(vec![Atom::Standard(
+                Standard::Tuple,
+                vec![argument(0), argument(1)],
+            )]),
+            Known::Same => vec![receiver.clone()],
+            Known::Awaited => self.awaited(&vec![receiver.clone()], place),
+            _ => unknown(),
+        }
+    }
+
+    // ------------------------------------------------------------------ steps
+
+    /// Calls the method `name` of an instance without arguments.
+    fn special_result(&self, atom: &Atom, name: &str, place: &Place) -> Option<Type> {
+        let method = self.member(atom, name, place, 0)?;
+        method
+            .iter()
+            .any(|atom| matches!(atom, Atom::Function(..)))
+            .then(|| self.call(&method, &[], place))
+    }
+
+    /// The standard types that a class extends: `class Headers(dict[str, Disk])`.
+    fn standard_bases(&self, atom: &Atom, place: &Place) -> Type {
+        match atom {
+            Atom::Instance(class, known) => {
+                let mut outside = self.order(*class, known, place).1;
+                outside.retain(|atom| matches!(atom, Atom::Standard(..)));
+                outside
+            }
+            _ => Type::new(),
+        }
+    }
+
+    /// An item of a loop over the value.
+    fn items(&self, value: &Type, asynchronous: bool, place: &Place) -> Type {
+        let Some(place) = &self.deeper(place) else {
+            return unknown();
+        };
+        let mut all = Type::new();
+        for atom in value {
+            let found = match atom {
+                Atom::Standard(Standard::Items | Standard::Tuples | Standard::Mapping, known) => {
+                    known.first().cloned().unwrap_or_else(unknown)
+                }
+                Atom::Standard(Standard::Tuple, known) => {
+                    let mut parts = Type::new();
+                    for part in known {
+                        add(&mut parts, part.clone());
+                    }
+                    parts
+                }
+                Atom::Instance(..) => {
+                    let (iterate, next) = if asynchronous {
+                        ("__aiter__", "__anext__")
+                    } else {
+                        ("__iter__", "__next__")
+                    };
+                    let step = |atom: &Atom| {
+                        let item = self.special_result(atom, next, place)?;
+                        Some(if asynchronous {
+                            self.awaited(&item, place)
+                        } else {
+                            item
+                        })
+                    };
+                    if let Some(iterator) = self.special_result(atom, iterate, place) {
+                        let mut items = Type::new();
+                        for made in &iterator {
+                            let item = match made {
+                                Atom::Instance(..) => step(made).unwrap_or_else(unknown),
+                                made => self.items(&vec![made.clone()], asynchronous, place),
+                            };
+                            add(&mut items, item);
+                        }
+                        items
+                    } else if let Some(item) = self.special_result(atom, "__getitem__", place) {
+                        item
+                    } else {
+                        let bases = self.standard_bases(atom, place);
+                        if bases.is_empty() {
+                            unknown()
+                        } else {
+                            self.items(&bases, asynchronous, place)
+                        }
+                    }
+                }
+                Atom::Class(class, _) if self.is_enumeration(*class, place) => {
+                    vec![Atom::Instance(*class, Vec::new())]
+                }
+                Atom::External => vec![Atom::External],
+                Atom::None => continue,
+                _ => unknown(),
+            };
+            add(&mut all, found);
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    /// `value[0]`, `value[key]` and `value[1:]`.
+    fn element(&self, value: &Type, index: &str, place: &Place) -> Type {
+        let Some(place) = &self.deeper(place) else {
+            return unknown();
+        };
+        let mut all = Type::new();
+        for atom in value {
+            let found = match atom {
+                Atom::Standard(..) if index == ":" => vec![atom.clone()],
+                Atom::Standard(Standard::Items | Standard::Tuples, known) => {
+                    known.first().cloned().unwrap_or_else(unknown)
+                }
+                Atom::Standard(Standard::Mapping, known) => {
+                    known.get(1).cloned().unwrap_or_else(unknown)
+                }
+                Atom::Standard(Standard::Tuple, known) => match index.parse::<usize>() {
+                    Ok(at) => known.get(at).cloned().unwrap_or_else(unknown),
+                    Err(_) => self.items(&vec![atom.clone()], false, place),
+                },
+                Atom::Instance(..) => match self.special_result(atom, "__getitem__", place) {
+                    Some(item) => item,
+                    None => {
+                        let bases = self.standard_bases(atom, place);
+                        if bases.is_empty() {
+                            unknown()
+                        } else {
+                            self.element(&bases, index, place)
+                        }
+                    }
+                },
+                Atom::Class(..) | Atom::StandardClass(..) => vec![atom.clone()],
+                Atom::External => vec![Atom::External],
+                Atom::None => continue,
+                _ => unknown(),
+            };
+            add(&mut all, found);
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    /// Part `index` of an unpacked value.
+    fn part(&self, value: &Type, index: &str, place: &Place) -> Type {
+        let mut all = Type::new();
+        for atom in value {
+            let found = match (atom, index.parse::<usize>()) {
+                (Atom::Standard(Standard::Tuple, known), Ok(at)) => {
+                    known.get(at).cloned().unwrap_or_else(unknown)
+                }
+                _ => self.items(&vec![atom.clone()], false, place),
+            };
+            add(&mut all, found);
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    fn awaited(&self, value: &Type, place: &Place) -> Type {
+        let mut all = Type::new();
+        for atom in value {
+            let found = match atom {
+                Atom::Standard(Standard::Awaitable, known) => {
+                    // `Coroutine[Any, Any, Disk]` gives its last argument.
+                    known.last().cloned().unwrap_or_else(unknown)
+                }
+                Atom::Instance(class, known) => {
+                    let bases = self.order(*class, known, place).1;
+                    let waiting: Type = bases
+                        .into_iter()
+                        .filter(|atom| matches!(atom, Atom::Standard(Standard::Awaitable, _)))
+                        .collect();
+                    if waiting.is_empty() {
+                        unknown()
+                    } else {
+                        self.awaited(&waiting, place)
+                    }
+                }
+                Atom::External => vec![Atom::External],
+                Atom::None => continue,
+                _ => unknown(),
+            };
+            add(&mut all, found);
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    /// The target of `with value as target`.
+    fn entered(&self, value: &Type, method: &str, place: &Place) -> Type {
+        let mut all = Type::new();
+        for atom in value {
+            let found = match atom {
+                Atom::Standard(Standard::Manager, known) => {
+                    known.first().cloned().unwrap_or_else(unknown)
+                }
+                Atom::Instance(..) => self
+                    .special_result(atom, method, place)
+                    .unwrap_or_else(unknown),
+                Atom::External => vec![Atom::External],
+                Atom::None => continue,
+                _ => unknown(),
+            };
+            add(&mut all, found);
+        }
+        if all.is_empty() { unknown() } else { all }
+    }
+
+    /// `__aenter__` of a class is awaited; a manager already gives its value.
+    fn awaited_result(&self, value: &Type, entered: Type, place: &Place) -> Type {
+        if value.iter().any(|atom| matches!(atom, Atom::Instance(..))) {
+            self.awaited(&entered, place)
+        } else {
+            entered
+        }
+    }
+}
+
+/// Methods of standard types whose result leads on.
+fn standard_method(kind: Standard, name: &str) -> Option<Known> {
+    Some(match (kind, name) {
+        (Standard::Mapping, "get" | "pop" | "setdefault") => Known::Item,
+        (Standard::Mapping, "values") => Known::Values,
+        (Standard::Mapping, "keys") => Known::Keys,
+        (Standard::Mapping, "items") => Known::Entries,
+        (Standard::Items, "get" | "pop" | "popleft" | "__next__" | "__anext__" | "send") => {
+            Known::Item
+        }
+        (Standard::Items | Standard::Mapping, "copy" | "union" | "difference") => Known::Same,
+        (Standard::Awaitable, "result") => Known::Awaited,
+        _ => return None,
+    })
+}
+
+/// `Generic` of `typing.Generic[T]`.
+fn type_head(text: &str) -> &str {
+    let path = text.split('[').next().unwrap_or(text);
+    path.rsplit('.').next().unwrap_or(path)
+}

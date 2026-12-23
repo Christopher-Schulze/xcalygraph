@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify that hidden build-script inputs remain protected by the source guard.
+# Verify that the gate runs a changed build script again and an unchanged one never.
 # Usage: scripts/tests/test-verification-inputs.sh
 set -euo pipefail
 (( $# == 0 )) || { echo "usage: test-verification-inputs.sh" >&2; exit 2; }
@@ -23,17 +23,16 @@ with tempfile.TemporaryDirectory(prefix="verification-inputs.", dir=repo / ".cac
         directory.mkdir(parents=True)
     (root / "Cargo.toml").write_text('[package]\nname="silphscope"\nversion="0.0.0"\nedition="2024"\n')
     (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "silphscope"\nversion = "0.0.0"\n')
-    (root / "build.rs").write_text(
+    script = root / "build.rs"
+    first = (
         'use std::{env, error::Error, fs, path::PathBuf};\n'
         'fn main() -> Result<(), Box<dyn Error>> {\n'
-        '    let text = fs::read_to_string("README.md")?;\n'
-        '    fs::write(PathBuf::from(env::var("OUT_DIR")?).join("value.txt"), text)?;\n'
+        '    fs::write(PathBuf::from(env::var("OUT_DIR")?).join("value.txt"), "FIRST")?;\n'
         '    println!("cargo:rerun-if-changed=build.rs");\n'
         '    Ok(())\n}\n')
+    script.write_text(first)
     (root / "src/main.rs").write_text(
         'fn main() { print!("{}", include_str!(concat!(env!("OUT_DIR"), "/value.txt"))); }\n')
-    document = root / "README.md"
-    document.write_text("FIRST")
     for name in ("verification-target.sh", "verification-source.sh"):
         shutil.copyfile(repo / "scripts/utils" / name, root / "scripts/utils" / name)
     environment = {key: value for key, value in os.environ.items()
@@ -65,23 +64,27 @@ with tempfile.TemporaryDirectory(prefix="verification-inputs.", dir=repo / ".cac
         return subprocess.run([str(target / "debug/silphscope")], cwd=root, env=environment,
                               capture_output=True, text=True, check=True).stdout
 
-    def replace_document(text):
-        before = document.stat()
-        assert len(document.read_bytes()) == len(text.encode())
-        document.write_text(text)
-        os.utime(document, ns=(before.st_atime_ns, before.st_mtime_ns))
+    def replace_preserving_mtime(path, content):
+        before = path.stat()
+        assert len(path.read_bytes()) == len(content.encode())
+        path.write_text(content)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    def script_runs():
+        return {path: path.stat().st_mtime_ns for path in (target / "debug/build").glob("silphscope-*/output")}
 
     build()
     assert output() == "FIRST"
-    depfiles = list((target / "debug/deps").glob("silphscope-*.d"))
-    assert depfiles and all("README.md" not in path.read_text() for path in depfiles)
-    replace_document("OTHER")
+    replace_preserving_mtime(script, first.replace("FIRST", "OTHER"))
     stale = build(guarded=False)
     assert output() == "FIRST", stale.stderr
     build()
     assert output() == "OTHER"
-    replace_document("FIRST")
+    runs = script_runs()
+    assert runs
+    main = root / "src/main.rs"
+    replace_preserving_mtime(main, main.read_text().replace("{}", "<{}", 1).replace("; }", ";}"))
     build()
-    assert output() == "FIRST"
-    print("PASS: hidden build-script input stays current despite missing Cargo dep-info")
+    assert output() == "<OTHER" and script_runs() == runs
+    print("PASS: a changed build script runs again, a changed source alone does not run it")
 PYTHON

@@ -339,10 +339,19 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
         "calls\t1\tindex.ts\t5\tdefinitions.ts\t2\trun\t3\tcaller\tsymbol",
     ]
     lists = {"site-calls": ("1", "0"), "site-types": ("3", "0"), "import-calls": ("1", "0"), "import-types": ("3", "0")}
-    for number, (name, edges, expected) in enumerate((
-        ("script-import-lists", [], lists),
-        ("script-merged-names", merged, {"site-types": ("3", "1"), "site-calls": ("1", "1")}),
-        ("script-merged-names", merged[1:], {"site-types": ("3", "0"), "site-calls": ("1", "1")}),
+    # Lines 14, 16 and 17 define `read`: none of them is a use, and the last one, which carries the
+    # body, is the target of the call in line 22 and the caller in line 18.
+    python = {"import-calls": ("1", "0"), "import-types": ("1", "0"), "site-types": ("3", "0")}
+    further = [
+        "calls\t1\tindex.py\t22\tindex.py\t17\tread\t21\treader\tsymbol",
+        "calls\t1\tindex.py\t18\tdefinitions.py\t5\tmake\t17\tread\tsymbol",
+    ]
+    for number, (name, language, edges, expected) in enumerate((
+        ("python-definitions", "python", [], {**python, "site-calls": ("3", "0")}),
+        ("python-definitions", "python", further, {**python, "site-calls": ("3", "2")}),
+        ("script-import-lists", "typescript", [], lists),
+        ("script-merged-names", "typescript", merged, {"site-types": ("3", "1"), "site-calls": ("1", "1")}),
+        ("script-merged-names", "typescript", merged[1:], {"site-types": ("3", "0"), "site-calls": ("1", "1")}),
     )):
         fixture = repo / "tests/fixtures/oracle" / name
         compiler = fixture / "compiler.json"
@@ -354,7 +363,7 @@ with tempfile.TemporaryDirectory(prefix="edge-oracle-regression.", dir=cache) as
             with (work / f"{corpus}.{kind}.tsv").open("x") as rows:
                 rows.writelines(edge + "\n" for edge in edges)
         result = subprocess.run(
-            [sys.executable, "-I", "-", corpus, "typescript", str(compiler),
+            [sys.executable, "-I", "-", corpus, language, str(compiler),
              str(work / f"{corpus}.edges.tsv"), str(work / f"{corpus}.verdicts.tsv")],
             input=program, text=True, capture_output=True, env=dict(os.environ, HOME=str(home)), check=True,
         )

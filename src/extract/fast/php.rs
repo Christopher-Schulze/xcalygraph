@@ -184,6 +184,27 @@ pub fn extract(
                 b'\\' => at += 2,
                 b'$' if inner.get(at + 1) == Some(&b'{') => return None,
                 b'{' if inner.get(at + 1) == Some(&b'$') => return None,
+                // `"$x[0]"`, `"$x[key]"`, `"$x[$i]"`: any other index is an error.
+                b'$' => {
+                    let word = |from: usize| {
+                        from + inner[from..]
+                            .iter()
+                            .take_while(|byte| {
+                                byte.is_ascii_alphanumeric() || **byte == b'_' || **byte >= 0x80
+                            })
+                            .count()
+                    };
+                    let name = word(at + 1);
+                    if name > at + 1 && inner.get(name) == Some(&b'[') {
+                        let signed = matches!(inner.get(name + 1), Some(b'$' | b'-'));
+                        let from = name + 1 + usize::from(signed);
+                        let end = word(from);
+                        if end == from || inner.get(end) != Some(&b']') {
+                            return None;
+                        }
+                    }
+                    at = name;
+                }
                 _ => at += 1,
             }
         }
@@ -3878,7 +3899,7 @@ impl<'a> Skim<'a> {
 #[cfg(all(test, feature = "lang-php"))]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::super::support::first_difference;
+    use super::super::support::{first_difference, mutations_agree};
     use crate::domain::facts::Coverage;
     use crate::domain::filetype::FileType;
     use crate::extract::engine::{self, Parsed};
@@ -4375,38 +4396,7 @@ mod tests {
     }
 
     #[test]
-    fn differential_oracle_mutations() {
-        let mut diffs = Vec::new();
-        let mut checked = 0usize;
-        let mut identical = 0usize;
-        for (index, (path, source)) in MATCH_FIXTURES.iter().enumerate() {
-            let bytes = source.as_bytes();
-            let mut mutants: Vec<(String, Vec<u8>)> = Vec::new();
-            for end in 0..=bytes.len() {
-                mutants.push((format!("trunc@{end}"), bytes[..end].to_vec()));
-            }
-            for at in 0..bytes.len() {
-                let mut mutant = bytes.to_vec();
-                mutant.remove(at);
-                mutants.push((format!("del@{at}"), mutant));
-            }
-            for at in (0..bytes.len()).step_by(7) {
-                for brace in *b"{}[]()'" {
-                    let mut mutant = bytes.to_vec();
-                    mutant.insert(at, brace);
-                    mutants.push((format!("ins{}@{at}", brace as char), mutant));
-                }
-            }
-            for (desc, mutant) in &mutants {
-                checked += 1;
-                match check(path, mutant) {
-                    Ok(true) => identical += 1,
-                    Ok(false) => {}
-                    Err(diff) => diffs.push(format!("fixture {index} {desc}: {diff}")),
-                }
-            }
-        }
-        eprintln!("mutations: {checked} checked, {identical} identical, rest bailed");
-        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    fn differential_oracle_mutations() -> Result<(), String> {
+        mutations_agree(MATCH_FIXTURES, b"{}[]()'", check)
     }
 }

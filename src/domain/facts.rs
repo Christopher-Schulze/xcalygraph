@@ -108,7 +108,8 @@ pub const FLAG_GENERATED: u8 = 4;
 pub const FLAG_DECLARATION: u8 = 8;
 /// A TypeScript interface whose complete relative module-augmentation evidence was captured.
 pub const FLAG_TYPESCRIPT_AUGMENTATION: u8 = 16;
-/// A Python method whose body consists only of an optional docstring and `raise NotImplementedError`.
+/// A Python method that subclasses fulfil: `@abstractmethod`, or a body of an optional docstring and
+/// `raise NotImplementedError`.
 pub const FLAG_PYTHON_ABSTRACT_STUB: u8 = 32;
 /// Lua method on a different table than the file's literal return. The bit is language-local.
 pub const FLAG_LUA_OTHER_TABLE: u8 = 32;
@@ -483,6 +484,10 @@ pub enum SourceIdentityKind {
     TypeScriptAmbient,
     /// File-level `owner.key:value,` list of the top-level assignments `owner.key = value`.
     JavaScriptMemberValues,
+    /// File-level results, fields, bases and variables of a Python file (`python_values`).
+    PythonTypes,
+    /// Values of the names inside the functions of a Python file, which no other file sees.
+    PythonLocals,
 }
 
 impl SourceIdentityKind {
@@ -544,6 +549,8 @@ impl SourceIdentityKind {
             value if value == Self::JavaScriptMemberValues as u8 => {
                 Some(Self::JavaScriptMemberValues)
             }
+            value if value == Self::PythonTypes as u8 => Some(Self::PythonTypes),
+            value if value == Self::PythonLocals as u8 => Some(Self::PythonLocals),
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }

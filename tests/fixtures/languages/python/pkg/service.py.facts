@@ -22,6 +22,7 @@ ref 21 Call describe qualifier=self scope=run args=0
 ref 25 Call Service qualifier=- scope=main args=0
 ref 25 Call run qualifier=Service() scope=main args=1
 ref 29 Call main qualifier=- scope=- args=0
+ref 17 Value util qualifier=- scope=run
 bind 15 "name": str declared scope=run
 bind 16 "rows": self.db.query() inferred scope=run
 bind 18 "other": connect() inferred scope=run

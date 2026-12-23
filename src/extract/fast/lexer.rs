@@ -703,9 +703,9 @@ impl<'a> Lexer<'a> {
                             if escaped == b'\n' {
                                 self.line += 1;
                             }
-                            // Only a non-raw escape or an escaped quote stays
-                            // inside; a raw backslash before other bytes is literal.
-                            if !ctx.raw || escaped == ctx.quote {
+                            // Only a non-raw escape, an escaped quote or a second backslash
+                            // stays inside; a raw backslash before other bytes is literal.
+                            if !ctx.raw || escaped == ctx.quote || escaped == b'\\' {
                                 self.pos += 1;
                             }
                         }
@@ -792,7 +792,7 @@ impl<'a> Lexer<'a> {
                             if escaped == b'\n' {
                                 self.line += 1;
                             }
-                            if !raw || escaped == quote {
+                            if !raw || escaped == quote || escaped == b'\\' {
                                 self.pos += 1;
                             }
                         }

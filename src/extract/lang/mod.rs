@@ -254,9 +254,10 @@ mod tests {
 
     #[test]
     fn every_query_compiles() {
+        use rayon::prelude::*;
         // Production queries skip the parse-table analysis; this rejects patterns the grammar can
         // never match.
-        for pack in packs() {
+        packs().par_iter().for_each(|pack| {
             let compiled = Query::new_analyzed(&(pack.language)(""), pack.query);
             assert!(
                 compiled.is_ok(),
@@ -264,7 +265,7 @@ mod tests {
                 pack.file_type.id(),
                 compiled.err()
             );
-        }
+        });
     }
 
     #[cfg(feature = "lang-python")]

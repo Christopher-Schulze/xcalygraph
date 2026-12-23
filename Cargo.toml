@@ -133,8 +133,7 @@ incremental = false
 [profile.dev.build-override]
 opt-level = 3
 
+# Tests spend their time in the parsers and other dependencies, which compile once.
 [profile.dev.package."*"]
 debug = false
-
-[profile.dev.package.xxhash-rust]
-opt-level = 3
+opt-level = 2

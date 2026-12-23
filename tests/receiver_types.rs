@@ -1215,6 +1215,89 @@ function byOuter() { outer().stop() }
     Ok(())
 }
 
+/// `@overload` states a signature: every way to the function leads to the definition behind it.
+#[test]
+fn python_overloads_lead_to_the_definition() -> TestResult {
+    let root = support::exclusive_dir("receiver-python-overloads")?;
+    let lib = "import typing
+from typing import overload
+@overload
+def cut(value: bytes) -> bytes: ...
+@typing.overload
+def cut(value: str) -> str: ...
+def cut(value): return value
+class Tool:
+    @overload
+    def run(self, a: int) -> int: ...
+    @overload
+    def run(self, a: str) -> str: ...
+    def run(self, a): return a
+class Other:
+    @overload
+    def run(self, a: int) -> int: ...
+@overload
+def stub(value: bytes) -> bytes: ...
+@overload
+def stub(value: str) -> str: ...
+if typing.TYPE_CHECKING:
+    def either(): return 1
+else:
+    def either(): return 2
+";
+    let uses = "from pk.lib import cut, stub, Tool, Other
+import pk.lib
+import pk.lib as lib
+import space.store
+import foreign as other
+def by_name(): return cut(1)
+def by_path(): return pk.lib.cut(1)
+def by_alias(): return lib.cut(1)
+def by_member(): return Tool().run(1)
+def by_other(): return Other().run(1)
+def by_stub(): return stub(1)
+def by_space(): return space.store.load(1)
+def by_foreign(): return other.store.load(1)
+@cut
+def decorated(): return 1
+";
+    write(
+        &root,
+        &[
+            ("pk/__init__.py", ""),
+            ("pk/lib.py", lib),
+            ("space/store.py", "def load(key): return key\n"),
+            ("other/store.py", "def load(key): return key\n"),
+            ("use.py", uses),
+        ],
+    )?;
+    let headers = ["cut pk/lib.py:4", "cut pk/lib.py:6", "cut :4", "cut :6"];
+    for caller in ["by_name", "by_path", "by_alias", "decorated"] {
+        assert_members(&root, caller, &["cut pk/lib.py:7"], &headers)?;
+    }
+    assert_members(
+        &root,
+        "by_member",
+        &["run pk/lib.py:13"],
+        &["lib.py:10", "lib.py:12", "lib.py:16"],
+    )?;
+    assert_members(&root, "by_other", &["run pk/lib.py:16"], &["lib.py:13"])?;
+    assert_members(
+        &root,
+        "by_stub",
+        &["stub pk/lib.py:20"],
+        &["stub pk/lib.py:18"],
+    )?;
+    assert_members(
+        &root,
+        "by_space",
+        &["load space/store.py:1"],
+        &["other/store.py"],
+    )?;
+    assert_members(&root, "by_foreign", &[], &["load"])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Svelte runes leave no reference; what is known about the references behind them stays theirs.
 #[test]
 fn runes_leave_the_references_behind_them_alone() -> TestResult {
@@ -1336,6 +1419,333 @@ fn a_constructed_receiver_names_its_type() -> TestResult {
     let text = String::from_utf8(output.stdout)?;
     assert!(text.contains("> Store.put :2\n"), "{text}");
     assert!(!text.contains(":3"), "{text}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Callers in `use.py` with the line of the member `spin` in `pk/core.py` that they reach:
+/// 9 of `Disk`, 34 of `Lamp`.
+const PYTHON_CALLERS: &[(&str, &str, u32)] = &[
+    ("made()", "d = Disk()\n    d.spin()", 9),
+    ("chained()", "Disk().clone().spin()", 9),
+    ("by_class_method()", "Disk.raw().spin()", 9),
+    ("by_static_method()", "Disk.build().spin()", 9),
+    ("by_property(b: Box)", "b.disk.twin.spin()", 9),
+    ("by_cached(b: Box)", "b.disk.cached.spin()", 9),
+    ("optional(b: Box)", "b.maybe.spin()", 9),
+    ("each(b: Box)", "for d in b.many: d.spin()", 9),
+    ("indexed(b: Box)", "b.many[0].spin()", 9),
+    ("by_key(b: Box)", "b.table['x'].spin()", 9),
+    (
+        "entries(b: Box)",
+        "for k, d in b.table.items(): d.spin()",
+        9,
+    ),
+    ("comprehended(b: Box)", "[d.spin() for d in b.many]", 9),
+    ("by_argument()", "DiskRepo().get().spin()", 9),
+    ("by_parameter(r: Repo[Lamp])", "r.get().spin()", 34),
+    ("managed()", "with opened() as d: d.spin()", 9),
+    ("entered()", "with Disk() as d: d.spin()", 9),
+    ("walrus()", "if (d := pick(1)): d.spin()", 9),
+    ("inferred()", "infer().spin()", 9),
+    ("unpacked()", "d, l = pair()\n    l.spin()", 34),
+    ("generated()", "for d in gen(): d.spin()", 9),
+    ("by_variable()", "pk.main_disk.spin()", 9),
+    ("by_export()", "Drive().spin()", 9),
+    ("checked(x)", "if isinstance(x, Disk): x.spin()", 9),
+    (
+        "narrowed(x: 'Disk | Lamp')",
+        "assert isinstance(x, Lamp)\n    x.spin()",
+        34,
+    ),
+    ("by_type(kind: type[Lamp])", "kind().spin()", 34),
+    ("replaced()", "d = Disk()\n    d = Lamp()\n    d.spin()", 34),
+    ("starred(*lamps: Lamp)", "for l in lamps: l.spin()", 34),
+    ("sorted_first(b: Box)", "sorted(b.many)[0].spin()", 9),
+    ("held()", "f = Disk().spin; f()", 9),
+    ("described()", "Shelf().slot.spin()", 34),
+    ("overloaded()", "build(Lamp, 1).spin()", 34),
+    ("by_protocol()", "build(Maker, 1).spin()", 9),
+    ("by_context()", "current.get().spin()", 34),
+    ("typed_only(l: Hidden)", "l.spin()", 34),
+    ("diamond()", "Bottom().turn().spin()", 34),
+];
+
+/// The value of a receiver decides which of two members with one name a call reaches.
+#[test]
+fn python_values_type_the_receiver() -> TestResult {
+    let root = support::exclusive_dir("python-values")?;
+    let core = r#"from __future__ import annotations
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from functools import cached_property
+from typing import Any, Callable, Generic, Iterator, Optional, Protocol, TypeVar, Union, overload
+T = TypeVar("T")
+class Disk:
+    def spin(self): ...
+    def clone(self) -> Disk: return self
+    @classmethod
+    def raw(cls): return cls()
+    @staticmethod
+    def build() -> "Disk": return Disk()
+    @property
+    def twin(self) -> Disk: return self
+    @cached_property
+    def cached(self) -> Disk: return self
+    def __enter__(self): return self
+    def __exit__(self, *a): ...
+class Repo(Generic[T]):
+    def get(self) -> T: ...
+class DiskRepo(Repo[Disk]): ...
+@dataclass
+class Box:
+    disk: Disk
+    maybe: Optional[Disk] = None
+    many: list[Disk] = field(default_factory=list)
+    table: dict[str, Disk] = field(default_factory=dict)
+WALL = r"\\"
+
+
+class Lamp:
+    def spin(self): ...
+@contextmanager
+def opened():
+    d = Disk()
+    yield d
+def pick(flag) -> Union[Disk, None]: ...
+def infer(): return Disk()
+def pair() -> tuple[Disk, Lamp]: ...
+def gen() -> Iterator[Disk]: ...
+main_disk = Disk()
+current: ContextVar[Lamp] = ContextVar("current")
+class Slot:
+    def __get__(self, owner, kind) -> Lamp: ...
+class Shelf:
+    slot = Slot()
+class Makes(Protocol[T]):
+    @classmethod
+    def make(cls) -> T: ...
+class Maker:
+    @classmethod
+    def make(cls) -> Disk: ...
+    def spin(self): ...
+@overload
+def build(kind: Makes[T], size: int) -> T: ...
+@overload
+def build(kind: Callable[..., T], size: int) -> T: ...
+def build(kind: Any, size: int) -> Any: return kind(size)
+class Top:
+    def turn(self) -> Disk: ...
+class Side(Top): ...
+class Other(Top):
+    def turn(self) -> Lamp: ...
+class Bottom(Side, Other): ...
+"#;
+    let mut uses = String::from(
+        "import pk\nfrom typing import TYPE_CHECKING\nfrom pk import Drive\nfrom pk.core import *\n\
+         from pk.core import Bottom, Box, Disk, DiskRepo, Lamp, Maker, Repo, Shelf, build, current\n\
+         from pk.core import gen, infer, opened, pair, pick\nif TYPE_CHECKING:\n    \
+         from pk.core import Lamp as Hidden\nclass Bait:\n    def spin(self): ...\n",
+    );
+    for (caller, body, _) in PYTHON_CALLERS {
+        uses.push_str(&format!("def {caller}:\n    {body}\n"));
+    }
+    write(
+        &root,
+        &[
+            (
+                "pk/__init__.py",
+                "from .core import Disk as Drive, main_disk\n",
+            ),
+            ("pk/core.py", core),
+            ("use.py", &uses),
+        ],
+    )?;
+    let mut wrong = Vec::new();
+    for (caller, _, line) in PYTHON_CALLERS {
+        let name = caller.split('(').next().unwrap_or(caller);
+        let mut found = targets(&root, name)?;
+        found.retain(|target| target.starts_with("spin "));
+        let place = format!("spin pk/core.py:{line}");
+        if !matches!(found.as_slice(), [only] if only.trim_end_matches('?') == place) {
+            wrong.push(format!("{caller} {line}: {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A test parameter is what the nearest fixture of its name gives; `parametrize` replaces it.
+#[test]
+fn pytest_fixtures_type_the_parameters_of_tests() -> TestResult {
+    let root = support::exclusive_dir("python-fixtures")?;
+    write(
+        &root,
+        &[
+            (
+                "app/core.py",
+                "class Disk:\n    def spin(self): ...\nclass Lamp:\n    def spin(self): ...\n",
+            ),
+            (
+                "tests/conftest.py",
+                "import pytest\nfrom app.core import Disk, Lamp\n@pytest.fixture\ndef thing():\n    \
+                 yield Disk()\n@pytest.fixture(name=\"light\")\ndef make_light() -> Lamp: ...\n",
+            ),
+            (
+                "tests/inner/conftest.py",
+                "import pytest\nfrom app.core import Lamp\n@pytest.fixture\ndef thing(thing):\n    \
+                 thing.spin()\n    return Lamp()\n",
+            ),
+            (
+                "tests/test_outer.py",
+                "import pytest\nfrom app.core import Lamp\ndef test_outer(thing):\n    thing.spin()\n\
+                 def test_named(light):\n    light.spin()\n\
+                 @pytest.mark.parametrize(\"thing\", [Lamp()])\ndef test_given(thing):\n    \
+                 thing.spin()\ndef plain(thing):\n    thing.spin()\nclass TestOwn:\n    \
+                 @pytest.fixture\n    def thing(self): return Lamp()\n    \
+                 def test_own(self, thing):\n        thing.spin()\n",
+            ),
+            (
+                "tests/inner/test_inner.py",
+                "def test_inner(thing):\n    thing.spin()\n",
+            ),
+        ],
+    )?;
+    let (disk, lamp) = ("spin app/core.py:2", "spin app/core.py:4");
+    assert_members(&root, "test_outer", &[disk], &[lamp])?;
+    assert_members(&root, "test_named", &[lamp], &[disk])?;
+    assert_members(&root, "test_inner", &[lamp], &[disk])?;
+    assert_members(&root, "test_own", &[lamp], &[disk])?;
+    assert_members(&root, "tests/inner/conftest.py:4", &[disk], &[lamp])?;
+    for unknown in ["test_given", "plain"] {
+        assert_members(&root, unknown, &[], &[disk, lamp])?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// What `next`, `max`, `dict` and `defaultdict` make is an item, a mapping or a default, never
+/// the value they were given.
+#[test]
+fn python_builtins_give_items_and_mappings() -> TestResult {
+    let root = support::exclusive_dir("python-builtins")?;
+    write(
+        &root,
+        &[(
+            "app.py",
+            "from collections import defaultdict\nclass Disk:\n    def pop(self, key): ...\n    \
+             def read(self): ...\nclass Shelf:\n    def __iter__(self): return iter([Disk()])\n    \
+             def pop(self, key): ...\n    def read(self): ...\n\
+             def by_next(shelf: Shelf):\n    disk = next((d for d in shelf), None)\n    disk.read()\n\
+             def by_iterator(shelf: Shelf):\n    next(iter(shelf), None).read()\n\
+             def by_largest(disks: list[Disk]):\n    max(disks, key=len).read()\n\
+             def by_larger(one: Disk, other: Shelf):\n    max(one, other).read()\n\
+             def by_factory():\n    disks = defaultdict(Disk)\n    disks.pop('a')\n    disks['a'].read()\n\
+             def by_copy(shelf: Shelf):\n    dict(shelf).pop('a')\n\
+             def by_pairs():\n    dict([('a', Disk())])['a'].read()\n",
+        )],
+    )?;
+    let (disk, shelf) = ("read app.py:4", "read app.py:8");
+    let pops = ["pop app.py:3", "pop app.py:7"];
+    for name in ["by_next", "by_iterator", "by_largest", "by_pairs"] {
+        assert_members(&root, name, &[disk], &[shelf])?;
+    }
+    assert_members(&root, "by_larger", &[disk, shelf], &[])?;
+    assert_members(&root, "by_factory", &[disk], &pops)?;
+    assert_members(&root, "by_copy", &[], &pops)?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A project inside the root imports from its own directory or `src`, never a module of the
+/// standard library or one of a package around it.
+#[test]
+fn python_imports_start_at_the_project_inside_the_root() -> TestResult {
+    let root = support::exclusive_dir("python-inner-project")?;
+    write(
+        &root,
+        &[
+            ("shop/store/db.py", "def load(): ...\n"),
+            ("shop/src/api/__init__.py", "def serve(): ...\n"),
+            ("shop/logging.py", "def load(): ...\n"),
+            ("shop/kit/__init__.py", ""),
+            ("shop/kit/redis.py", "def load(): ...\n"),
+            (
+                "shop/kit/use.py",
+                "import redis\ndef outside(): redis.load()\n",
+            ),
+            ("other/store/db.py", "def load(): ...\n"),
+            (
+                "shop/tests/test_db.py",
+                "import logging\nimport store.db as db\nfrom store.db import load\nfrom api import serve\n\
+                 def direct(): load()\ndef aliased(): db.load()\ndef started(): serve()\n\
+                 def standard(): logging.load()\n",
+            ),
+        ],
+    )?;
+    let load = "load shop/store/db.py:1";
+    assert_members(&root, "direct", &[load], &["other/", "logging"])?;
+    assert_members(&root, "aliased", &[load], &["other/", "logging"])?;
+    assert_members(&root, "started", &["serve shop/src/api/__init__.py:1"], &[])?;
+    assert_members(&root, "standard", &[], &["load "])?;
+    assert_members(&root, "outside", &[], &["load "])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A function that is only named has a use, so `audit` never calls it dead; the unused one
+/// next to it stays there. A name that a parameter hides is no use.
+#[test]
+fn python_names_in_any_position_are_uses() -> TestResult {
+    let root = support::exclusive_dir("python-names")?;
+    write(
+        &root,
+        &[(
+            "a.py",
+            "def _paired(x): return x\ndef _tabled(x): return x\ndef _printed(x): return x\n\
+             def _unused(x): return x\ndef _hidden(x): return x\n\
+             def second(): return (_paired, 3)\nTABLE = [(404, _tabled, {})]\n\
+             def shown(): return f\"{_printed}\"\ndef other(_hidden): return (_hidden, 1)\n\
+             print(second, shown, other, TABLE)\n",
+        )],
+    )?;
+    let output = support::command(BINARY, &root)
+        .args(["audit", "-C"])
+        .arg(&root)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    for used in ["_paired", "_tabled", "_printed"] {
+        assert!(!text.contains(used), "{used} is dead: {text}");
+    }
+    for unused in ["_unused", "_hidden"] {
+        assert!(text.contains(unused), "{unused} is missing: {text}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A call through a contract is a use of the declared member and may run every override;
+/// `super()` never falls back to the class itself.
+#[test]
+fn python_contracts_and_super_name_the_declared_member() -> TestResult {
+    let root = support::exclusive_dir("python-contracts")?;
+    write(
+        &root,
+        &[(
+            "a.py",
+            "from abc import ABC, abstractmethod\nimport click\nclass Port(ABC):\n    @abstractmethod\n    \
+             def send(self, data): ...\nclass Wire(Port):\n    def send(self, data): return data\n\
+             class Group(click.Group):\n    def command(self):\n        def wrap(f):\n            \
+             return super(Group, self).command()(f)\n        return wrap\n\
+             class Loud(Wire):\n    def send(self, data): return super(Loud, self).send(data)\n\
+             def push(port: Port): port.send(1)\n",
+        )],
+    )?;
+    assert_members(&root, "push", &["send a.py:5", "send a.py:7"], &[])?;
+    assert_members(&root, "Group.command.wrap", &[], &["command "])?;
+    assert_members(&root, "Loud.send", &["send :7"], &["send :5"])?;
     fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -1097,6 +1097,7 @@ mod tests {
 
     #[test]
     fn damaged_scripts_never_stop_the_extraction() -> io::Result<()> {
+        use rayon::prelude::*;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/resolve/bash-idioms");
         for path in ["bin/main", "lib/tool.sh", "test/tool.bats"] {
@@ -1112,7 +1113,7 @@ mod tests {
                     ));
                 }
             }
-            for text in &damaged {
+            damaged.par_iter().for_each(|text| {
                 for reference in &facts(path, text).refs {
                     let argument = reference
                         .qualifier
@@ -1127,7 +1128,7 @@ mod tests {
                         );
                     }
                 }
-            }
+            });
         }
         Ok(())
     }
