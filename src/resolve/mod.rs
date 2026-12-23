@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 236;
+pub const RESOLVE_VERSION: u32 = 237;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -130,6 +130,8 @@ struct Index<'a> {
     by_name: HashMap<&'a str, Ids>,
     /// The types among them.
     types_by_name: HashMap<&'a str, Ids>,
+    /// Names of variables, constants and enum cases.
+    value_names: HashSet<&'a str>,
     /// Declared result type of callables (bindings named "").
     returns: HashMap<u32, &'a str>,
     /// Field types per (type symbol, field name).
@@ -457,6 +459,7 @@ impl<'a> Index<'a> {
         self.types.clear();
         self.by_name.clear();
         self.types_by_name.clear();
+        self.value_names.clear();
         self.returns.clear();
         self.field_types.clear();
         self.field_owners.clear();
@@ -783,6 +786,7 @@ impl<'a> Index<'a> {
             rust_suite_roots: HashMap::default(),
             by_name: HashMap::default(),
             types_by_name: HashMap::default(),
+            value_names: HashSet::default(),
             returns: HashMap::default(),
             field_types: HashMap::default(),
             field_owners: HashMap::default(),
@@ -893,6 +897,9 @@ impl<'a> Index<'a> {
                     continue;
                 }
                 self.by_name.entry(name).or_default().push(id);
+                if matches!(kind, SymKind::Var | SymKind::Const) {
+                    self.value_names.insert(name);
+                }
                 if kind.is_type() {
                     self.types_by_name.entry(name).or_default().push(id);
                 }
@@ -3199,6 +3206,16 @@ impl<'a> Index<'a> {
                     );
                 }
             }
+            // `hook(1)`, `handlers[Open](x)`: the function a variable holds is unknown, the
+            // variable is used.
+            let mut holds = false;
+            if reference.kind == RefKind::Call
+                && matches!(outcome, Outcome::External | Outcome::Unresolved)
+                && let Some(held) = self.held_function(file, imports, reference)
+            {
+                outcome = held;
+                holds = true;
+            }
             if reference.kind == RefKind::Path
                 || (reference.kind == RefKind::Mention && reference.name.contains('/'))
             {
@@ -3227,6 +3244,7 @@ impl<'a> Index<'a> {
                         file_is_test || (source < file_node && self.is_test(source))
                     };
                     let mut kind = match reference.kind {
+                        RefKind::Call if holds => EdgeKind::Uses,
                         RefKind::Call => EdgeKind::Calls,
                         RefKind::Value => EdgeKind::Uses,
                         RefKind::Inherit => EdgeKind::Inherits,
@@ -5293,6 +5311,31 @@ impl<'a> Index<'a> {
         self.unique_fallback(imports, name, reach, file, reference.scope, |s| {
             kind_ok(s) && (structural || self.symbols[s as usize].kind != SymKind::Method)
         })
+    }
+
+    /// The variable or constant that a call names instead of a function.
+    fn held_function(&self, file: u32, imports: &Imports, reference: &Ref) -> Option<Outcome> {
+        let name = reference.name.as_str();
+        if !(self.value_names.contains(name) || imports.names.contains_key(name))
+            || !self
+                .file_type(file)
+                .is_some_and(crate::extract::lang::records_local_bindings)
+        {
+            return None;
+        }
+        let read = Ref {
+            kind: RefKind::Value,
+            arity: facts::NO_ARITY,
+            ..reference.clone()
+        };
+        let held = self.resolve_value(file, imports, &read);
+        matches!(&held, Outcome::Targets(targets, Confidence::Exact)
+        if targets.iter().all(|&(target, _)| {
+            self.symbols
+                .get(target as usize)
+                .is_some_and(|symbol| matches!(symbol.kind, SymKind::Var | SymKind::Const))
+        }))
+        .then_some(held)
     }
 
     /// A value reference: a local definition, an imported or same-module symbol, or a qualified

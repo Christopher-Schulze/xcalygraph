@@ -2430,6 +2430,11 @@ fn collect(
         } else {
             Vec::new()
         },
+        #[cfg(feature = "lang-go")]
+        go_reads: match std::str::from_utf8(source) {
+            Ok(text) if path.ends_with(".go") => super::lang::go::reads(root, text),
+            _ => Default::default(),
+        },
     });
     #[cfg(feature = "lang-go")]
     if path.ends_with(".go") {
@@ -3074,6 +3079,8 @@ struct Assembly<'a, 'tree> {
     python_list_globals: Vec<(usize, String)>,
     #[cfg(feature = "lang-go")]
     go_locals: Vec<super::lang::go::Local>,
+    #[cfg(feature = "lang-go")]
+    go_reads: (Vec<super::lang::go::Read>, Vec<super::lang::go::Bracketed>),
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     guards: Vec<super::narrowing::Guard>,
 }
@@ -3106,6 +3113,8 @@ fn assemble(assembly: Assembly) -> Parsed {
         python_list_globals,
         #[cfg(feature = "lang-go")]
         go_locals,
+        #[cfg(feature = "lang-go")]
+        go_reads,
         #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
         guards,
     } = assembly;
@@ -3671,7 +3680,34 @@ fn assemble(assembly: Assembly) -> Parsed {
         });
     }
     #[cfg(feature = "lang-go")]
-    if !go_locals.is_empty() {
+    if let (reads, bracketed) = go_reads
+        && !(go_locals.is_empty() && reads.is_empty())
+    {
+        let assembled = |reference: Ref| AssembledRef {
+            position: reference.byte as usize,
+            reference,
+            identity: None,
+            julia_builtin: false,
+            arguments: Vec::new(),
+            node_id: 0,
+        };
+        facts_refs.retain(|entry| {
+            // Ascending and disjoint: the outermost expression holds every inner one.
+            let after = bracketed.partition_point(|(range, _)| range.start <= entry.position);
+            !after
+                .checked_sub(1)
+                .is_some_and(|index| bracketed[index].0.contains(&entry.position))
+        });
+        for (_, inner) in bracketed {
+            for mut reference in inner {
+                let known = reference.qualifier.is_none() && (hooks.builtin)(&reference.name);
+                if known && !local_functions.contains(&(reference.name.as_str(), false)) {
+                    continue;
+                }
+                reference.scope = scope_of(reference.byte as usize);
+                facts_refs.push(assembled(reference));
+            }
+        }
         let shadows = super::lang::go::Shadows::new(&go_locals, scope_of);
         facts_refs.retain(|entry| {
             let reference = &entry.reference;
@@ -3679,6 +3715,13 @@ fn assemble(assembly: Assembly) -> Parsed {
                 || reference.qualifier.is_some()
                 || !shadows.hide(&reference.name, entry.position, reference.scope)
         });
+        let taken = facts_refs.iter().map(|entry| entry.position).collect();
+        let text = std::str::from_utf8(source).unwrap_or_default();
+        if !text.is_empty() {
+            let read =
+                super::lang::go::read_refs(reads, text, &facts_imports, &shadows, &taken, scope_of);
+            facts_refs.extend(read.into_iter().map(assembled));
+        }
     }
     if !locals.is_empty() {
         let local_names: crate::domain::hash::FastSet<(Option<u32>, &str)> = locals
@@ -6197,7 +6240,11 @@ fn doc_comment(node: Node, source: &[u8], python: bool) -> String {
     let anchor = anchor(node);
     let mut expected_row = anchor.start_position().row;
     let mut lines: Vec<String> = Vec::new();
-    let mut current = anchor.prev_named_sibling();
+    // A comment in front of the first statement of a block stands outside the statement list.
+    let mut current = anchor.prev_named_sibling().or_else(|| {
+        let list = anchor.parent()?;
+        (list.kind() == "statement_list").then(|| list.prev_named_sibling())?
+    });
     while let Some(sibling) = current {
         let kind = sibling.kind();
         let end_row = sibling.end_position().row;

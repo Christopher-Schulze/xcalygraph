@@ -426,19 +426,25 @@ mod tests {
         "package p\nfunc f(x any, ch <-chan T) {\nif v, ok := x.(*T); ok { v.F() } else if v := g(); v != nil { v.F() }\nswitch x := x.(type) {\ncase *T: x.F()\ncase nil, U:\n x.F()\ndefault: x.F(); y := x; y.F()\n}\nswitch v := g(); v.K { case 1: w := v; w.F(); case 2: w := g(); w.F() }\nselect {\ncase m, ok := <-ch: m.F(); _ = ok\ncase ch2 <- g():\ndefault: m := g(); m.F()\n}\n}\n",
         "package p\nvar root = &Cmd{Run: func(c *Cmd, args []string) { s := c.Sub(1)[0]; s.F() }}\nfunc f(cb func(c Cmd) error, xs map[string][]T) {\nfor k, v := range xs { k.F(); v[0].F(); for i := range v { i.F() } }\nfor v := range ch { v.F() }\nfor _, v = range xs { v.F() }\nfor i, v := 0, g(); i < 1; i++ { v.F() }\ngo func(c T) (d T) { c.F(); d.F(); return }(c)\nc.F()\nvar a, b T; var c, d = g(), h(1, 2); var e, g2 = pair(); a.F(); b.F(); c.F(); d.F(); e.F(); g2.F()\n}\ntype I interface{ M(c T) (d T) }\ntype F func(c T) T\n",
         "package p\nfunc f() { rows := make([]*T, 3); p := new(T); q := append(rows, p); m := []T{{}}[0]; n := (&T{A: 1}).With(\"a)\", 'b'); z := a + b; rows[0].F(); p.F(); q[1:][0].F(); m.F(); n.F(); z.F(); (*p).F(); Map[int, T](rows).F(); w := func() T { return T{} }; w().F() // it's (\n}\n",
+        "package p\nimport (\n\"math\"\ny \"example.com/yaml.v3\"\n)\nconst Limit = 5\nconst Twice = Limit * 2 - math.MaxInt8\nvar table = [...]string{Limit: \"a\", math.MaxInt8: \"b\"}\nvar cfg T\ntype T struct{ Limit, N int; grid [Limit]int }\nfunc f(n int, xs [Limit]T) (last int) {\n_ = T{Limit: n, N: -Limit}\n_ = []T{Limit: {Limit: 1}}\n_ = table[n]\n_ = table[Limit+1:cfg.N]\nif n > Limit && !(cfg.N == y.Max) { cfg.N++; table[0] = \"x\" }\nswitch n { case Limit, y.Min: }\nswitch { case cfg.N < math.\nMaxInt8: }\nfor i := Limit; i < cfg.N; i += Limit {}\nfor range Limit {}\nfor n = range Limit {}\nvar a [Limit + 1]int; _ = a\nvar Limit = Limit; _ = Limit > 1\nselect { case v, ok := <-cfg.ch: _ = v == ok; case cfg.ch <- Twice: }\nLimit:\ngoto Limit\nreturn n << y.Shift\n}\n",
+        "package p\nimport \"example.com/at\"\ntype Pair[K, V any] struct{ k K; v V }\ntype List[T any] []T\nfunc Map[T, U any](xs []T, f func(T) U) []U { return nil }\nfunc f(i int, hs []func(int)) any {\nMap[int, string](nil, conv)\nMap[Key](nil, nil)\nNone[*Key]()\nNone[at.Key]()\nat.New[Key, List[int]](Limit)\nhs[i](1)\nhandlers[i](1)\nhandlers[i+1](1)\n_ = Map[int, string]\n_ = grid[row][col] > grid[at.Row][at.Col]\nsorted[offset[lengths[i]]] = i\nfor range grid[row] {}\nif grid[row][i] { }\n_ = (*Pair[Key, int])(nil)\n_ = []List[Key]{{}, List[Key]{}}\nreturn Pair[Key, int]{}\n}\n",
+        "package p\ntype Base struct{}\ntype Other struct{}\ntype Both struct {\n\tBase\n\tOther\n\tio.Reader `json:\"r\"`\n\t*Base `json:\"b\"`\n\tn int\n}\ntype rows []struct{ n int }\ntype empty []interface{}\ntype pair [2]Base\ntype cells [N]Base\ntype sized [N * M]Base\ntype param[P *Base,] struct{}\ntype Elt interface{ *Base; Base | Other }\nfunc f() {\n// Doc of the first local.\ntype local struct{ Base }\n// Doc of the second.\ntype second = Base\n}\n",
     ];
 
     #[cfg(feature = "lang-go")]
     #[test]
     fn differential_oracle_fixtures() {
         let mut diffs = Vec::new();
+        let mut bails = Vec::new();
         for (index, source) in FIXTURES.iter().enumerate() {
             match check("fixture.go", source.as_bytes()) {
-                Ok(_) => {}
+                Ok(true) => {}
+                Ok(false) => bails.push(index),
                 Err(diff) => diffs.push(format!("fixture {index}: {diff}")),
             }
         }
         assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+        assert_eq!(bails, [2, 8], "fixtures the fast path does not read");
     }
 
     #[cfg(feature = "lang-go")]
@@ -465,7 +471,10 @@ mod tests {
 
     #[cfg(feature = "lang-go")]
     fn corpus_go_files() -> Vec<std::path::PathBuf> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("research/corpora/sqlc");
+        let root = std::env::var_os("GO_PROBE_ROOT").map_or_else(
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("research/corpora/sqlc"),
+            std::path::PathBuf::from,
+        );
         let mut files = Vec::new();
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else {

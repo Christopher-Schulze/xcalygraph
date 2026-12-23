@@ -1,11 +1,12 @@
 //! Go: package-level visibility by capitalization, `_test.go` test functions, `main` entry.
 
 use super::Pack;
-use crate::domain::facts::{self, Binding, FLAG_ENTRY, FLAG_TEST, Ref, RefKind, SymKind};
+use crate::domain::facts::{self, Binding, FLAG_ENTRY, FLAG_TEST, Import, Ref, RefKind, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::go_text;
 use crate::domain::hash::{FastMap, FastSet as HashSet};
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion};
+use crate::extract::fast::go::expression;
 use tree_sitter::Node;
 
 pub static PACK: Pack = Pack {
@@ -255,6 +256,192 @@ impl<'a> Shadows<'a> {
     }
 }
 
+/// An identifier that starts an operand of an expression: `Limit`, `cfg` in `cfg.Limit`.
+pub(in crate::extract) struct Read {
+    pub start: usize,
+    pub end: usize,
+    pub line: u32,
+    /// Start, end and line of the name selected from it.
+    pub member: Option<(usize, usize, u32)>,
+    /// Arity of a call behind brackets, with the first name in them: `One[Row](x)`. A local
+    /// name there is an index and the callee an element of the value.
+    pub call: Option<(u8, Option<(usize, usize)>)>,
+}
+
+/// Value references of the names no other rule records: package constants, variables and
+/// functions, and exported names of imported packages. `taken` holds the recorded name starts.
+pub(in crate::extract) fn read_refs(
+    reads: Vec<Read>,
+    source: &str,
+    imports: &[Import],
+    shadows: &Shadows,
+    taken: &HashSet<usize>,
+    scope_of: impl Fn(usize) -> Option<u32>,
+) -> Vec<Ref> {
+    let mut refs = Vec::new();
+    for read in reads {
+        let head = &source[read.start..read.end];
+        if head == "_" || builtin(head) {
+            continue;
+        }
+        let scope = scope_of(read.start);
+        if shadows.hide(head, read.start, scope) {
+            continue;
+        }
+        let imported = imports.iter().any(|import| match import.alias.as_deref() {
+            Some(alias) => alias == head,
+            None => names_package(&import.spec, head),
+        });
+        let (start, end, line, qualifier) = match read.member {
+            Some((start, end, line)) if imported => (start, end, line, Some(head.into())),
+            None if imported => continue,
+            _ => (read.start, read.end, read.line, None),
+        };
+        if taken.contains(&start) {
+            continue;
+        }
+        let called = read.call.filter(|(_, argument)| {
+            // The brackets behind `value.field` belong to the field.
+            (imported || read.member.is_none())
+                && !argument.is_some_and(|(from, to)| shadows.hide(&source[from..to], from, scope))
+        });
+        refs.push(Ref {
+            kind: if called.is_some() {
+                RefKind::Call
+            } else {
+                RefKind::Value
+            },
+            name: source[start..end].into(),
+            qualifier,
+            scope,
+            line,
+            byte: start as u32,
+            arity: called.map_or(facts::NO_ARITY, |(arity, _)| arity),
+        });
+    }
+    refs
+}
+
+/// Whether an import path may introduce `name`: `yaml` of `gopkg.in/yaml.v3` or `go-yaml`,
+/// `gocheck` of `go-check`. Go allows no package item of the name an import introduces.
+fn names_package(path: &str, name: &str) -> bool {
+    path.split(['/', '.', '-']).any(|part| part == name)
+        || path
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| last.contains(['-', '.']) && last.replace(['-', '.'], "") == name)
+}
+
+/// Every operand identifier of a syntax tree. Names of declarations, parameters, range and
+/// `:=` targets are locals or symbols; a key of a struct literal is a field.
+///
+/// The second list holds the references of every expression with brackets, by its byte range.
+pub(in crate::extract) fn reads(root: Node, source: &str) -> (Vec<Read>, Vec<Bracketed>) {
+    let mut found = Vec::new();
+    let mut bracketed = Vec::new();
+    // Node, its parent, and whether a key of the literal around it names a field.
+    let mut open = vec![(root, root, false)];
+    while let Some((node, parent, fields)) = open.pop() {
+        // Which names are locals is unknown in code the grammar could not read.
+        if node.is_error() {
+            continue;
+        }
+        if has_brackets(node)
+            && let line = node.start_position().row as u32 + 1
+            && let Some((refs, reads)) = expression(source, node.byte_range(), line)
+        {
+            found.extend(reads);
+            bracketed.push((node.byte_range(), refs));
+            continue;
+        }
+        // `grid[at.Row][at.Column]` reads like a type with arguments: `at` is an operand there,
+        // or the package of a real type.
+        if !matches!(node.kind(), "identifier" | "package_identifier") {
+            let declared = match node.kind() {
+                "range_clause" | "short_var_declaration" => Some("left"),
+                "receive_statement" if defines(node) => Some("left"),
+                "type_switch_statement" => Some("alias"),
+                "var_spec" | "const_spec" => Some("name"),
+                "keyed_element" if fields => Some("key"),
+                _ => None,
+            };
+            let fields = match node.kind() {
+                "composite_literal" => !node.child_by_field_name("type").is_some_and(|kind| {
+                    matches!(
+                        kind.kind(),
+                        "map_type" | "slice_type" | "array_type" | "implicit_length_array_type"
+                    )
+                }),
+                "literal_value" => fields,
+                _ => true,
+            };
+            let mut cursor = node.walk();
+            let mut more = cursor.goto_first_child();
+            while more {
+                let child = cursor.node();
+                let field = declared.and_then(|_| cursor.field_name());
+                let names_field = field == Some("key")
+                    && child
+                        .named_child(0)
+                        .is_some_and(|key| key.kind() == "identifier");
+                let skipped = declared.is_some()
+                    && field == declared
+                    && (field != Some("key") || names_field);
+                if child.is_named() && !skipped {
+                    open.push((child, node, fields));
+                }
+                more = cursor.goto_next_sibling();
+            }
+            continue;
+        }
+        let member = match parent.kind() {
+            "package_clause"
+            | "import_spec"
+            | "function_declaration"
+            | "parameter_declaration"
+            | "variadic_parameter_declaration"
+            | "type_parameter_declaration" => continue,
+            "selector_expression" => parent.child_by_field_name("field").map(|field| {
+                let line = field.start_position().row as u32 + 1;
+                (field.start_byte(), field.end_byte(), line)
+            }),
+            _ => None,
+        };
+        found.push(Read {
+            start: node.start_byte(),
+            end: node.end_byte(),
+            line: node.start_position().row as u32 + 1,
+            member,
+            call: None,
+        });
+    }
+    bracketed.sort_unstable_by_key(|(range, _)| range.start);
+    (found, bracketed)
+}
+
+/// Byte range of an expression and the references in it.
+pub(in crate::extract) type Bracketed = (std::ops::Range<usize>, Vec<Ref>);
+
+/// Whether an expression reads a name with brackets behind it, or calls it.
+fn has_brackets(node: Node) -> bool {
+    let kind_of = |field: &str| node.child_by_field_name(field).map(|child| child.kind());
+    match node.kind() {
+        "index_expression" | "type_instantiation_expression" => true,
+        "call_expression" => {
+            kind_of("type_arguments").is_some() || kind_of("function") == Some("index_expression")
+        }
+        "type_conversion_expression" => {
+            matches!(kind_of("type"), Some("generic_type" | "parenthesized_type"))
+        }
+        _ => false,
+    }
+}
+
+fn defines(node: Node) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| child.kind() == ":=")
+}
+
 fn named(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
@@ -265,10 +452,6 @@ fn named(node: Node<'_>) -> Vec<Node<'_>> {
 /// Every local of a file, with the lexical extent Go gives it.
 pub(in crate::extract) fn locals(root: Node, source: &[u8]) -> Vec<Local> {
     let text = |node: Node| node.utf8_text(source).unwrap_or_default();
-    let defines = |node: Node| {
-        let mut cursor = node.walk();
-        node.children(&mut cursor).any(|child| child.kind() == ":=")
-    };
     let mut locals = Vec::new();
     let mut open: Vec<(Node, Option<usize>)> = vec![(root, None)];
     while let Some((node, end)) = open.pop() {
