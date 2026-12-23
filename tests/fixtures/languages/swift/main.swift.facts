@@ -6,10 +6,8 @@ ref 3 Type main qualifier=- scope=App
 ref 6 Call MemoryRepository qualifier=- scope=main args=0
 ref 7 Call put qualifier=repository scope=main args=2
 ref 8 Call label qualifier=- scope=main args=2
-ref 8 Value repository qualifier=- scope=main
 ref 11 Type Repository qualifier=- scope=label
 ref 12 Call find qualifier=repository scope=label args=1
-ref 12 Value id qualifier=- scope=label
 bind 6 "repository": MemoryRepository declared scope=main
 bind 11 "": String declared scope=label
 bind 11 "id": Int declared scope=label

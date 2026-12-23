@@ -10,18 +10,15 @@ ref 2 Type Store qualifier=App scope=-
 ref 4 Type Web qualifier=App scope=-
 ref 6 Type ApiController qualifier=- scope=UsersController
 ref 9 Type Repo qualifier=- scope=UsersController
-ref 9 Value repository qualifier=- scope=UsersController
 ref 11 Type Repo qualifier=- scope=UsersController
 ref 16 Type HttpGet qualifier=- scope=Get
 ref 19 Call Find qualifier=repository scope=Get args=1
-ref 19 Value id qualifier=- scope=Get
 ref 20 Call Label qualifier=row scope=Get args=0
 ref 25 Call MemoryRepository qualifier=- scope=Main args=0
 ref 25 Call UsersController qualifier=- scope=Main args=1
 ref 26 Call GetEnvironmentVariable qualifier=Environment scope=Main args=1
 ref 27 Call Get qualifier=controller scope=Main args=1
 ref 27 Call WriteLine qualifier=Console scope=Main args=1
-ref 27 Value url qualifier=- scope=Main
 bind 11 "repository": Repo declared scope=UsersController
 bind 16 "": string declared scope=Get
 bind 17 "id": int declared scope=Get

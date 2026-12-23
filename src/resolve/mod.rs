@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 237;
+pub const RESOLVE_VERSION: u32 = 238;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3209,7 +3209,9 @@ impl<'a> Index<'a> {
             // `hook(1)`, `handlers[Open](x)`: the function a variable holds is unknown, the
             // variable is used.
             let mut holds = false;
-            if reference.kind == RefKind::Call
+            // Ruby writes a constant like a class: `LIMIT`, `Limits::MAX`.
+            if (reference.kind == RefKind::Call
+                || (reference.kind == RefKind::Type && file_type == Some(FileType::Ruby)))
                 && matches!(outcome, Outcome::External | Outcome::Unresolved)
                 && let Some(held) = self.held_function(file, imports, reference)
             {
@@ -5313,7 +5315,8 @@ impl<'a> Index<'a> {
         })
     }
 
-    /// The variable or constant that a call names instead of a function.
+    /// The variable or constant that a call names instead of a function, a type name in Ruby
+    /// instead of a class.
     fn held_function(&self, file: u32, imports: &Imports, reference: &Ref) -> Option<Outcome> {
         let name = reference.name.as_str();
         if !(self.value_names.contains(name) || imports.names.contains_key(name))

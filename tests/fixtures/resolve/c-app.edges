@@ -8,6 +8,7 @@ include/store/store.store_get -uses-> include/store/store.store_t @20
 include/store/store.store_open -uses-> include/store/store.store_t @18
 include/store/store.store_put -uses-> include/store/store.row @19
 include/store/store.store_put -uses-> include/store/store.store_t @19
+include/store/store.store_t.store -uses-> include/store/store.MAX_ROWS @13
 include/store/store.store_t.store -uses-> include/store/store.row @13
 src/main.apply -uses-> include/store/store.row @8
 src/main.apply -uses-> include/store/store.store_t @7

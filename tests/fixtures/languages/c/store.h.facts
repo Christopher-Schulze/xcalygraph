@@ -12,6 +12,7 @@ ref 19 Type row qualifier=- scope=store_put
 ref 19 Type store_t qualifier=- scope=store_put
 ref 20 Type row qualifier=- scope=store_get
 ref 20 Type store_t qualifier=- scope=store_get
+ref 13 Value MAX_ROWS qualifier=- scope=store
 bind 19 "row": row declared scope=store_put
 bind 19 "store": store_t declared scope=store_put
 bind 20 "id": int declared scope=store_get

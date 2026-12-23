@@ -10,12 +10,24 @@ mod documents;
 pub mod engine;
 #[cfg(any(
     feature = "lang-bash",
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-elixir",
+    feature = "lang-erlang",
     feature = "lang-go",
+    feature = "lang-groovy",
+    feature = "lang-java",
     feature = "lang-javascript",
     feature = "lang-julia",
+    feature = "lang-kotlin",
+    feature = "lang-php",
     feature = "lang-python",
     feature = "lang-ruby",
     feature = "lang-rust",
+    feature = "lang-scala",
+    feature = "lang-swift",
     feature = "lang-typescript"
 ))]
 mod fast;
@@ -51,6 +63,18 @@ mod sql;
 mod structural;
 mod tasks;
 mod terms;
+#[cfg(any(
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-groovy",
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-scala",
+    feature = "lang-swift"
+))]
+mod value_reads;
 pub mod word;
 mod yaml;
 
@@ -62,7 +86,7 @@ use crate::domain::role::{self, Role};
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
-const EXTRACTION_VERSION: u32 = 277;
+const EXTRACTION_VERSION: u32 = 278;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -531,6 +555,23 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         Some(FileType::C | FileType::Cpp | FileType::ObjC)
     ) {
         lang::c::macro_references(content, &mut facts);
+    }
+    #[cfg(any(
+        feature = "lang-c",
+        feature = "lang-cpp",
+        feature = "lang-csharp",
+        feature = "lang-dart",
+        feature = "lang-groovy",
+        feature = "lang-java",
+        feature = "lang-kotlin",
+        feature = "lang-scala",
+        feature = "lang-swift"
+    ))]
+    if let Some(file_type) = record
+        .file_type
+        .filter(|_| parsed_with_grammar && !incomplete)
+    {
+        value_reads::add(file_type, content, &spans, &mut facts);
     }
     if matches!(
         record.file_type,

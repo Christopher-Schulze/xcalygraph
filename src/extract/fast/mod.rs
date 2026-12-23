@@ -24,8 +24,12 @@ pub mod julia;
 pub mod kotlin;
 #[cfg(any(
     feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-csharp",
+    feature = "lang-dart",
     feature = "lang-erlang",
     feature = "lang-go",
+    feature = "lang-groovy",
     feature = "lang-java",
     feature = "lang-javascript",
     feature = "lang-kotlin",
@@ -33,6 +37,7 @@ pub mod kotlin;
     feature = "lang-python",
     feature = "lang-ruby",
     feature = "lang-rust",
+    feature = "lang-scala",
     feature = "lang-swift",
     feature = "lang-typescript"
 ))]

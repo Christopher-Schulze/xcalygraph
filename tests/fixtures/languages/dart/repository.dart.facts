@@ -12,7 +12,6 @@ ref 11 Implement Repository qualifier=- scope=MemoryRepository args=0
 ref 12 Type Row qualifier=- scope=MemoryRepository
 ref 15 Type Row qualifier=- scope=find
 ref 16 Call _check qualifier=- scope=find args=1
-ref 16 Value id qualifier=- scope=find
 ref 20 Type Row qualifier=- scope=put
 bind 3 "id": int declared scope=find
 bind 14 "": Row declared scope=find

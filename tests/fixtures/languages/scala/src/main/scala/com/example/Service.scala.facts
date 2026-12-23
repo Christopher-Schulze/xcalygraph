@@ -10,9 +10,7 @@ import 3 "com.example.store" names=Row alias=StoredRow reexport=false
 ref 5 Type Repository qualifier=- scope=Service
 ref 7 Type StoredRow qualifier=- scope=name
 ref 7 Call find qualifier=repository scope=name args=1
-ref 7 Value id qualifier=- scope=name
 ref 8 Call format qualifier=- scope=name args=1
-ref 8 Value row qualifier=- scope=name
 ref 11 Type StoredRow qualifier=- scope=format
 ref 11 Call getOrElse qualifier=row.map(_.name) scope=format args=1
 ref 11 Call map qualifier=row scope=format args=1

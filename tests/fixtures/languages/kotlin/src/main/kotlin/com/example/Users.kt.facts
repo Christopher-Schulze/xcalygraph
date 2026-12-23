@@ -17,14 +17,12 @@ import 4 "com.example.db" names=Database alias=Db reexport=false
 ref 13 Type User qualifier=- scope=Registry
 ref 15 Type User qualifier=- scope=add
 ref 16 Call add qualifier=users scope=add args=1
-ref 16 Value user qualifier=- scope=add
 ref 20 Type Service qualifier=- scope=UserService
 ref 21 Type Db qualifier=- scope=UserService
 ref 22 Value LIMIT qualifier=Registry scope=all
 ref 22 Call User qualifier=- scope=all args=2
 ref 22 Type User qualifier=- scope=all
 ref 22 Value id qualifier=it scope=all
-ref 22 Value limit qualifier=- scope=all
 ref 22 Call map qualifier=db.query(limit) scope=all args=1
 ref 22 Value name qualifier=it scope=all
 ref 22 Call query qualifier=db scope=all args=1
@@ -36,7 +34,6 @@ ref 36 Call UserService qualifier=- scope=main args=1
 ref 36 Call all qualifier=UserService(Db()) scope=main args=0
 ref 37 Call User qualifier=- scope=main args=2
 ref 37 Call add qualifier=Registry scope=main args=1
-ref 37 Value token qualifier=- scope=main
 bind 7 "id": Long declared scope=User
 bind 7 "name": String declared scope=User
 bind 13 "users": mutableListOf() inferred scope=Registry

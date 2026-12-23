@@ -18,7 +18,6 @@ ref 9 Type RestController qualifier=- scope=Controller
 ref 13 Type UserService qualifier=- scope=Controller
 ref 15 Type UserService qualifier=- scope=Controller
 ref 16 Call requireNonNull qualifier=- scope=Controller args=1
-ref 16 Value users qualifier=- scope=Controller
 ref 20 Type GetMapping qualifier=- scope=list
 ref 21 Type List qualifier=- scope=list
 ref 21 Type User qualifier=- scope=list
@@ -29,6 +28,7 @@ ref 35 Type User qualifier=- scope=changed
 ref 39 Call Controller qualifier=- scope=main args=1
 ref 39 Call UserService qualifier=- scope=main args=0
 ref 39 Call list qualifier=new Controller(new UserService()) scope=main args=0
+ref 20 Value PREFIX qualifier=- scope=list
 bind 15 "users": UserService declared scope=Controller
 bind 20 "": List declared scope=list
 bind 25 "": String declared scope=toString

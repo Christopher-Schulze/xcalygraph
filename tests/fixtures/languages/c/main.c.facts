@@ -10,14 +10,10 @@ ref 7 Type putter qualifier=- scope=apply
 ref 7 Type store_t qualifier=- scope=apply
 ref 8 Type row qualifier=- scope=apply
 ref 9 Call put qualifier=- scope=apply args=2
-ref 9 Value row qualifier=- scope=apply
-ref 9 Value store qualifier=- scope=apply
 ref 14 Call store_open qualifier=- scope=main args=0
 ref 14 Type store_t qualifier=- scope=main
 ref 15 Call apply qualifier=- scope=main args=2
-ref 15 Value store qualifier=- scope=main
 ref 15 Value store_put qualifier=- scope=main
-ref 16 Value path qualifier=- scope=main
 ref 16 Call store_get qualifier=- scope=main args=2
 bind 7 "put": putter declared scope=apply
 bind 7 "store": store_t declared scope=apply

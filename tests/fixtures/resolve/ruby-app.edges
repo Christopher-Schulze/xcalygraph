@@ -3,6 +3,7 @@ file:test/repository_test.rb -imports-> file:lib/store/repository.rb @1
 lib.App.run -calls-> lib.App.report @8
 lib.App.run -calls-> lib/store.Store.MemoryRepository.find @8
 lib.App.run -calls-> lib/store.Store.MemoryRepository.put @6
+lib.App.run -uses-> lib.Row @6
 lib.App.run -uses-> lib/store.Store.MemoryRepository @5
 lib.App.run -uses?-> lib/store.Store @5
 lib/store.Store.Base.check -calls-> lib/store.Store.Base.valid? @11
