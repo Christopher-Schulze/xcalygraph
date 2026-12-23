@@ -51,7 +51,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 226;
+pub const RESOLVE_VERSION: u32 = 227;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2990,6 +2990,14 @@ impl<'a> Index<'a> {
                     .and_then(|q| q.strip_prefix(facts::LUA_LOCAL_PREFIX))
             {
                 self.lua_local_call(file, reference, alias)
+            } else if file_type == Some(FileType::Python)
+                && reference.qualifier.as_deref() == Some(facts::PYTEST_FIXTURE)
+            {
+                self.python_fixture(&reference.name, file, reference.scope)
+                    .map_or(Outcome::External, |(fixture, _)| {
+                        let targets = smallvec::smallvec![(fixture, Confidence::Inferred)];
+                        Outcome::Targets(targets, Confidence::Inferred)
+                    })
             } else if let Some(outcome) = python_import {
                 outcome
             } else if let Some(reference_index) = julia_builtin {

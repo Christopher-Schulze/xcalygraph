@@ -1609,7 +1609,8 @@ fn pytest_fixtures_type_the_parameters_of_tests() -> TestResult {
             ),
             (
                 "tests/inner/test_inner.py",
-                "def test_inner(thing):\n    thing.spin()\n",
+                "import pytest\ndef test_inner(thing):\n    thing.spin()\n\
+                 @pytest.mark.usefixtures(\"thing\")\ndef test_marked(tmp_path): ...\n",
             ),
         ],
     )?;
@@ -1621,6 +1622,21 @@ fn pytest_fixtures_type_the_parameters_of_tests() -> TestResult {
     assert_members(&root, "tests/inner/conftest.py:4", &[disk], &[lamp])?;
     for unknown in ["test_given", "plain"] {
         assert_members(&root, unknown, &[], &[disk, lamp])?;
+    }
+    // The tests that a fixture runs for are its callers.
+    let (outer, inner, own) = (
+        "thing tests/conftest.py:4",
+        "thing tests/inner/conftest.py:4",
+        "thing tests/test_outer.py",
+    );
+    assert_members(&root, "test_outer", &[outer], &[inner, own])?;
+    assert_members(&root, "test_inner", &[inner], &[outer, own])?;
+    assert_members(&root, "test_marked", &[inner], &[outer, own])?;
+    assert_members(&root, "tests/inner/conftest.py:4", &[outer], &[inner, own])?;
+    assert_members(&root, "test_own", &[own], &["conftest"])?;
+    assert_members(&root, "test_named", &["make_light"], &["thing"])?;
+    for unknown in ["test_given", "plain"] {
+        assert_members(&root, unknown, &[], &["thing"])?;
     }
     fs::remove_dir_all(root)?;
     Ok(())

@@ -374,6 +374,68 @@ impl<'a> Index<'a> {
             .unwrap_or_default()
     }
 
+    fn python_class_around(&self, file: u32, scope: Option<u32>) -> Option<u32> {
+        let mut current = self.base[file as usize] + scope?;
+        loop {
+            let symbol = &self.symbols[current as usize];
+            if symbol.kind.is_type() {
+                return Some(current);
+            }
+            current = Some(symbol.parent).filter(|&parent| parent != NONE)?;
+        }
+    }
+
+    /// The pytest fixture that `name` means in a function and whether it yields: one of the class,
+    /// then of the file, then of the nearest `conftest.py`. A fixture that takes one of its own
+    /// name means the next one.
+    pub(super) fn python_fixture(
+        &self,
+        name: &str,
+        file: u32,
+        scope: Option<u32>,
+    ) -> Option<(u32, bool)> {
+        let found = |other: u32, class: Option<u32>| {
+            let named = self.python_file(other).fixtures.get(name)?;
+            let base = self.base[other as usize];
+            named.iter().rev().copied().find_map(|(local, yields)| {
+                let parent = self.symbols[(base + local) as usize].parent;
+                let own = other == file && Some(local) == scope;
+                (!own && parent == class.unwrap_or(NONE)).then_some((base + local, yields))
+            })
+        };
+        let of_class = || {
+            self.python_order(self.python_class_around(file, scope)?)
+                .into_iter()
+                .find_map(|class| found(self.symbols[class as usize].file, Some(class)))
+        };
+        let of_directory = || {
+            let mut package = self.modules.modules[self.module_of(file) as usize]
+                .name
+                .as_str();
+            loop {
+                package = package.rsplit_once('.').map_or("", |(outer, _)| outer);
+                let name = if package.is_empty() {
+                    "conftest".to_owned()
+                } else {
+                    format!("{package}.conftest")
+                };
+                let module = self.python_module(&name);
+                let files = module.map(|module| self.modules.files_of(module));
+                let known = files
+                    .into_iter()
+                    .flatten()
+                    .filter(|&&other| other != file)
+                    .find_map(|&other| found(other, None));
+                if known.is_some() || package.is_empty() {
+                    return known;
+                }
+            }
+        };
+        of_class()
+            .or_else(|| found(file, None))
+            .or_else(of_directory)
+    }
+
     /// Whether an `isinstance` check decides what the receiver of `reference` is.
     pub(super) fn python_narrowed(&self, file: u32, reference: &Ref) -> bool {
         reference.qualifier.as_deref().is_some_and(|path| {
@@ -761,53 +823,9 @@ impl<'a> Evaluator<'_, 'a> {
         }
     }
 
-    /// What a pytest fixture gives: one of the class, then of the file, then of the nearest
-    /// `conftest.py`. A fixture that takes one of its own name means the next one.
+    /// What a pytest fixture gives to the test or fixture at `place`.
     fn fixture(&self, name: &str, place: &Place) -> Type {
-        let index = self.index;
-        let own = place.scope;
-        let found = |file: u32, class: Option<u32>| {
-            let named = index.python_file(file).fixtures.get(name)?;
-            let base = index.base[file as usize];
-            named.iter().rev().copied().find_map(|(local, yields)| {
-                let parent = self.symbol(base + local).parent;
-                let here = file == place.file && Some(local) == own;
-                (!here && parent == class.unwrap_or(NONE)).then_some((base + local, yields))
-            })
-        };
-        let of_class = || {
-            index
-                .python_order(self.enclosing_class(place)?)
-                .into_iter()
-                .find_map(|class| found(self.symbol(class).file, Some(class)))
-        };
-        let of_directory = || {
-            let mut package = index.modules.modules[index.module_of(place.file) as usize]
-                .name
-                .as_str();
-            loop {
-                package = package.rsplit_once('.').map_or("", |(outer, _)| outer);
-                let name = if package.is_empty() {
-                    "conftest".to_owned()
-                } else {
-                    format!("{package}.conftest")
-                };
-                let module = index.python_module(&name);
-                let files = module.map(|module| index.modules.files_of(module));
-                let known = files
-                    .into_iter()
-                    .flatten()
-                    .filter(|&&file| file != place.file)
-                    .find_map(|&file| found(file, None));
-                if known.is_some() || package.is_empty() {
-                    return known;
-                }
-            }
-        };
-        let Some((id, yields)) = of_class()
-            .or_else(|| found(place.file, None))
-            .or_else(of_directory)
-        else {
+        let Some((id, yields)) = self.index.python_fixture(name, place.file, place.scope) else {
             return unknown();
         };
         let Some(place) = &self.deeper(place) else {
@@ -833,15 +851,7 @@ impl<'a> Evaluator<'_, 'a> {
     }
 
     fn enclosing_class(&self, place: &Place) -> Option<u32> {
-        let base = self.index.base[place.file as usize];
-        let mut current = base + place.scope?;
-        loop {
-            let symbol = self.symbol(current);
-            if symbol.kind.is_type() {
-                return Some(current);
-            }
-            current = Some(symbol.parent).filter(|&parent| parent != NONE)?;
-        }
+        self.index.python_class_around(place.file, place.scope)
     }
 
     /// The values that locals and names around the function give `name`.

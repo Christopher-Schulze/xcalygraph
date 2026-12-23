@@ -4,7 +4,8 @@
 use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok};
 use crate::domain::facts::{
-    Facts, Import, NO_ARITY, Ref, RefKind, SourceIdentity, SourceIdentityKind, SymKind, Symbol,
+    Facts, Import, NO_ARITY, PYTEST_FIXTURE, Ref, RefKind, SourceIdentity, SourceIdentityKind,
+    SymKind, Symbol,
 };
 use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
@@ -128,6 +129,8 @@ struct Reader<'s, 'f> {
     annotations: RefCell<Vec<Range<usize>>>,
     /// Words inside formatted strings.
     embedded: Vec<Token>,
+    /// Fixtures that pytest runs for a function or class: byte, name and symbol.
+    requested: Vec<(u32, &'s str, u32)>,
     /// Expressions and blocks around the current one.
     depth: Cell<usize>,
     /// The file binds the name `isinstance` itself.
@@ -158,8 +161,10 @@ pub(super) fn add(source: &[u8], spans: &Spans, facts: &mut Facts) {
     reader.block(0..reader.lines.len(), &module);
     reader.type_only_imports(&mut facts.imports);
     let names = reader.names(&facts.imports, &facts.refs);
+    let requested = reader.requested();
     let (types, locals) = reader.finish();
     facts.refs.extend(names);
+    facts.refs.extend(requested);
     let mut identities = facts
         .source_identities
         .take()
@@ -381,6 +386,7 @@ impl<'s, 'f> Reader<'s, 'f> {
             binding: Vec::new(),
             annotations: RefCell::default(),
             embedded,
+            requested: Vec::new(),
             depth: Cell::new(0),
             own_check: symbols.iter().any(|symbol| *symbol.name == *"isinstance"),
             globals: FastSet::default(),
@@ -1078,7 +1084,7 @@ impl<'s, 'f> Reader<'s, 'f> {
             let next = suite.end.max(at + 1);
             match self.word(first) {
                 "def" => self.function(first..header.end, suite, block, &decorators, asynchronous),
-                "class" => self.class(first..header.end, suite, block),
+                "class" => self.class(first..header.end, suite, block, &decorators),
                 "if" | "try" | "match" | "for" | "while" | "with"
                     if self.header_end(first..header.end).is_some()
                         && (self.word(first) != "match" || !suite.is_empty()) =>
@@ -1639,7 +1645,13 @@ impl<'s, 'f> Reader<'s, 'f> {
         format!("({},)", values.join(","))
     }
 
-    fn class(&mut self, header: Range<usize>, body: Range<usize>, block: &Block) {
+    fn class(
+        &mut self,
+        header: Range<usize>,
+        body: Range<usize>,
+        block: &Block,
+        decorators: &[Range<usize>],
+    ) {
         let name = header.start + 1;
         let Some(symbol) = self.symbol(self.start(name), self.word(name)) else {
             return;
@@ -1647,6 +1659,7 @@ impl<'s, 'f> Reader<'s, 'f> {
         let Some(colon) = self.header_end(header.clone()) else {
             return;
         };
+        self.marked_fixtures(decorators, symbol);
         self.heads
             .push((self.start(header.start), self.start(colon), symbol));
         let mut open = name + 1;
@@ -1719,6 +1732,7 @@ impl<'s, 'f> Reader<'s, 'f> {
         let Some(colon) = self.header_end(close..header.end) else {
             return;
         };
+        self.marked_fixtures(decorators, symbol);
         let start = decorators.first().map_or(header.start, |range| range.start);
         self.heads
             .push((self.start(start), self.start(colon), symbol));
@@ -1828,7 +1842,8 @@ impl<'s, 'f> Reader<'s, 'f> {
                 None => match default.map(|equal| self.value(equal + 1..part.end)) {
                     Some(value) if value != "None" => alternatives([value]),
                     None if injected && stars == 0 && !self.parametrized(decorators, &path) => {
-                        format!("%{path}")
+                        self.requested.push((from, self.word(at), symbol));
+                        format!("{PYTEST_FIXTURE}{path}")
                     }
                     _ => UNKNOWN.to_owned(),
                 },
@@ -2080,7 +2095,7 @@ impl<'s, 'f> Reader<'s, 'f> {
             }
         }
         found.sort_unstable_by_key(|&(byte, ..)| byte);
-        let (mut line, mut counted) = (1_u32, 0_usize);
+        let mut lines = LineCount::new(self.text);
         let mut refs = Vec::new();
         for (byte, name, kind) in found {
             if !visible.contains_key(name) || known.contains(&(byte, name)) {
@@ -2119,21 +2134,53 @@ impl<'s, 'f> Reader<'s, 'f> {
                 around = symbol.parent;
             }
             if !hidden {
-                let passed = &self.text.as_bytes()[counted..byte as usize];
-                line += memchr::memchr_iter(b'\n', passed).count() as u32;
-                counted = byte as usize;
                 refs.push(Ref {
                     kind,
                     name: Name::from(name),
                     qualifier: None,
                     scope,
-                    line,
+                    line: lines.at(byte),
                     byte,
                     arity: NO_ARITY,
                 });
             }
         }
         refs
+    }
+
+    /// `def test_disk(disk):` and `@pytest.mark.usefixtures("disk")` run the fixture `disk`.
+    fn requested(&mut self) -> Vec<Ref> {
+        self.requested.sort_unstable();
+        let mut lines = LineCount::new(self.text);
+        self.requested
+            .iter()
+            .map(|&(byte, name, symbol)| Ref {
+                kind: RefKind::Call,
+                name: Name::from(name),
+                qualifier: Some(Name::from(PYTEST_FIXTURE)),
+                scope: Some(symbol),
+                line: lines.at(byte),
+                byte,
+                arity: NO_ARITY,
+            })
+            .collect()
+    }
+
+    fn marked_fixtures(&mut self, decorators: &[Range<usize>], symbol: u32) {
+        for decorator in decorators {
+            let Some(open) = self.find(decorator.clone(), "(") else {
+                continue;
+            };
+            if self.word(open - 1) != "usefixtures" {
+                continue;
+            }
+            for at in open + 1..self.mates[open] {
+                let name = self.word(at).trim_matches(['"', '\'']);
+                if self.tokens[at].kind == Tok::Str && !name.is_empty() {
+                    self.requested.push((self.start(at), name, symbol));
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ result
@@ -2307,6 +2354,30 @@ impl<'s, 'f> Reader<'s, 'f> {
 /// Whether a parameter value is one annotation and not the type of a default.
 fn annotated_origin(value: &str) -> bool {
     value.find('>') == Some(value.len() - 1)
+}
+
+/// Lines of bytes that are asked in ascending order.
+struct LineCount<'t> {
+    text: &'t str,
+    counted: usize,
+    line: u32,
+}
+
+impl<'t> LineCount<'t> {
+    fn new(text: &'t str) -> Self {
+        Self {
+            text,
+            counted: 0,
+            line: 1,
+        }
+    }
+
+    fn at(&mut self, byte: u32) -> u32 {
+        let passed = &self.text.as_bytes()[self.counted..byte as usize];
+        self.line += memchr::memchr_iter(b'\n', passed).count() as u32;
+        self.counted = byte as usize;
+        self.line
+    }
 }
 
 /// One `for` clause of a comprehension.

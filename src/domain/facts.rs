@@ -310,6 +310,10 @@ pub const RUST_MODULE_PATH_REF_PREFIX: &str = "silphscope:rust-module-path:";
 /// Qualifier source-text budget in characters; longer member-call chains are recorded as steps.
 pub const QUALIFIER_TEXT_BUDGET: usize = 80;
 
+/// Qualifier of a fixture that pytest runs for a test; also the mark of its value in
+/// `python_values`.
+pub const PYTEST_FIXTURE: &str = "%";
+
 /// Internal qualifier tag for member-call chains that exceed [`QUALIFIER_TEXT_BUDGET`].
 /// The payload is head-first steps joined by `,`: `name`, `name()` for calls and trailing
 /// `?` per try operator. A Rust payload starting with `@byte:tries` shares a preceding
