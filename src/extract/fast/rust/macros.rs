@@ -3,7 +3,7 @@
 
 use crate::domain::hash::FastMap as HashMap;
 
-use super::{Parser, Tok, normalize_space};
+use super::{HashSet, Parser, Tok, normalize_space};
 
 /// A function declared by a macro invocation, placed at the argument that names it.
 pub struct GeneratedFunction {
@@ -96,6 +96,11 @@ impl Parser<'_> {
                 }
             }
         }
+        // `cfg` siblings in one rule declare the same name once.
+        let mut declared = HashSet::default();
+        functions.reverse();
+        functions.retain(|function| declared.insert(function.start));
+        functions.reverse();
         functions
     }
 

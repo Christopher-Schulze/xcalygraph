@@ -412,6 +412,11 @@ pub fn updated_struct<'t>(path: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
         return None;
     }
     let owner = base.parent()?.parent()?.child_by_field_name("name")?;
+    let owner = if owner.kind() == "generic_type_with_turbofish" {
+        owner.child_by_field_name("type")?
+    } else {
+        owner
+    };
     (!owner.utf8_text(source).ok()?.starts_with("::")).then_some(owner)
 }
 
@@ -633,10 +638,12 @@ fn pattern_source(name: Node, source: &[u8]) -> PatternSource {
                 {
                     return PatternSource::Unknown;
                 }
-                if parent.child_by_field_name("type").is_some() {
+                let value = parent.child_by_field_name("value");
+                // `let (low, high);` declares both, the value follows.
+                if value.is_none() || parent.child_by_field_name("type").is_some() {
                     return PatternSource::Local;
                 }
-                parent.child_by_field_name("value")
+                value
             }
             "match_arm" => parent
                 .parent()
@@ -727,6 +734,7 @@ fn pattern_position(pattern: Node, element: Node, skipped: Option<Node>) -> Opti
         }
         if child.is_extra()
             || (!child.is_named() && child.kind() != "_")
+            || child.kind() == "attribute_item"
             || skipped.is_some_and(|skipped| skipped.id() == child.id())
         {
             continue;
@@ -756,6 +764,7 @@ fn closure_parameter_chain(parameters: Node, element: Node, source: &[u8]) -> Op
     {
         return None;
     }
+    let closure = crate::extract::bindings::whole_closure(closure);
     let arguments = closure.parent().filter(|node| node.kind() == "arguments")?;
     let call = arguments
         .parent()
@@ -881,6 +890,15 @@ pub fn names_value(node: Node) -> bool {
         | "label"
         | "mut_pattern"
         | "ref_pattern" => false,
+        // `let mut H = 1`, `mut H: [u32; 8]`
+        "let_declaration" | "parameter"
+            if field("pattern") == Some(node.id())
+                && node
+                    .prev_named_sibling()
+                    .is_some_and(|before| before.kind() == "mutable_specifier") =>
+        {
+            false
+        }
         "call_expression" => field("function") != Some(node.id()),
         "generic_function" => parent.parent().is_none_or(|call| {
             call.kind() != "call_expression"

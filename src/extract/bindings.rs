@@ -54,6 +54,20 @@ pub(super) fn visibility(path: &str, binding: Node<'_>) -> Option<Range<u32>> {
     None
 }
 
+/// The Rust grammar reads `|x| 0..(x + 1)` as a call of the closure `|x| 0..`, which no closure
+/// without parentheses can be.
+pub(super) fn whole_closure(closure: Node<'_>) -> Node<'_> {
+    closure
+        .parent()
+        .filter(|call| {
+            call.kind() == "call_expression"
+                && call
+                    .child_by_field_name("function")
+                    .is_some_and(|function| function.id() == closure.id())
+        })
+        .unwrap_or(closure)
+}
+
 /// A pattern name lives from the end of its pattern's value to the end of the arm, consequence,
 /// loop body, closure or, for `let ... else`, of the enclosing block.
 fn pattern_visibility(name: Node<'_>) -> Option<Range<u32>> {
@@ -72,7 +86,7 @@ fn pattern_visibility(name: Node<'_>) -> Option<Range<u32>> {
                 );
             }
             "closure_expression" if scrutinee_end.is_none() => {
-                return bytes(name.end_byte(), current.end_byte());
+                return bytes(name.end_byte(), whole_closure(current).end_byte());
             }
             "let_condition" => {
                 scrutinee_end.get_or_insert(current.end_byte());

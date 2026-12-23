@@ -363,6 +363,16 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// `1.` without a fraction, unlike the range `1..`, the call `1.max(x)` and the index `x.0.y`.
+    fn ends_float(&self, start: usize) -> bool {
+        let next = self.src.get(self.pos + 1);
+        !next.is_some_and(|&byte| byte == b'.' || is_word_start(byte))
+            && (start == 0 || self.src[start - 1] != b'.')
+            && self.src[start..self.pos]
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || *byte == b'_')
+    }
+
     /// A Rust word-position token: raw/byte/C string prefixes and `r#` raw identifiers
     /// are recognized before the plain word scan.
     fn rs_word(&mut self) -> Token {
@@ -414,7 +424,7 @@ impl<'a> Lexer<'a> {
             while at(hash_at + hashes) == Some(b'#') {
                 hashes += 1;
             }
-            if hashes > 0 || first == b'r' {
+            if hashes > 0 || first == b'r' || hash_at > start + 1 {
                 match at(hash_at + hashes) {
                     Some(b'"') => {
                         self.pos = hash_at + hashes + 1;
@@ -2175,7 +2185,8 @@ impl<'a> Iterator for Lexer<'a> {
                             || b == b'_'
                             || (b == b'.'
                                 && ((!self.rs && !self.erl && !self.sw && !self.rb && !self.el)
-                                    || self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit)))
+                                    || self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit)
+                                    || self.rs && self.ends_float(start)))
                         {
                             self.pos += 1;
                         } else {

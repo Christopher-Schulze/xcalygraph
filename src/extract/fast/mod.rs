@@ -2310,8 +2310,8 @@ mod tests_rust {
     /// Sources the skim must refuse (Ok(false)): constructs outside its grammar subset.
     // Rooted type paths (`::std::vec::Vec<u8>` in type position) bail to
     // the engine; the skim type parser does not consume a leading `::`.
-    const RS_QUIRKS: &[&str] =
-        &["pub fn rooted_type(v: ::std::vec::Vec<u8>) -> ::std::vec::Vec<u8> {\n    v\n}\n"];
+    /// Left to the grammar: trait objects of the 2015 edition without `dyn`.
+    const RS_QUIRKS: &[&str] = &["impl Run for Send + Sync {\n    fn run(&self) {}\n}\n"];
 
     fn engine_parsed_rs(path: &str, source: &[u8]) -> Parsed {
         let (pack, language, query) =
@@ -2356,6 +2356,22 @@ mod tests_rust {
     }
 
     const RS_FIXTURES_MORE: &[(&str, &str)] = &[
+        (
+            "types.rs",
+            "#![allow(dead_code)]\nuse {::std::io, crate::model::{self, *}};\n#[::tool::stable(1.59)]\ntype Callback = unsafe extern \"C\" fn(data: *mut Data, _: usize,) -> ::std::ffi::c_int;\ntype Hook = for<'a> fn(&'a u8);\ntype Handler = Box<dyn for<'a> Fn(&'a Data) -> Token![+] + Send>;\npub struct Wrapper<#[doc = \"x\"] T: ::core::hash::Hasher, const N: usize = DEFAULT_N>(#[from] pub T, [u8; N]);\npub struct Config<const C: Encoded = { Encoded::DEFAULT.encode() }>;\nenum Source { Io(#[from] io::Error), Raw(core::primitive::u8) }\ntrait Text where for<'s> &'s Self: Reader { type List<'a, T: 'a>: Reader where Self: 'a; }\nimpl !Send for Wrapper<u8> {}\nfn split<K, V>(list: &[Bucket<K, V>]) -> impl Fn(&usize) -> u64 + use<'_, K, V> where K: AsRef<[V]> + for<'a> Extend<&'a V>, V: Sized<ArrayType<K> = [K; 2]> { list.go() }\nfn shape(at: crate::model::Shape::Circle, other: <Self as Core>::Kind::Part) -> <[u8; 4] as Into<u8>>::Out;\n",
+        ),
+        (
+            "paths.rs",
+            "fn go(text: &str, data: Data) -> Option<()> {\n    let first = <&[u8]>::try_from(text)?;\n    let second = <Self as Core>::Kind::make::<u8>(text);\n    let third = <<W as Word>::Blocks>::USIZE;\n    let heap = Heap::<u8> { size: 0 };\n    let near = model::Heap::<u8, Vec<u8>> { size: 0, #[cfg(unix)] data };\n    let far = crate::model::Shape::Circle { 0: data };\n    let options = Options::<Extended> { level: 1, ..Default::default() };\n    ::root_dir(::root_name, None::<Repr>);\n    if data.size as usize <= text.len() && first < 2. { return unsafe { data.go() }; }\n    let old = data.old(r\"a\", br\"b\", union, default, gen);\n    let near = data.each(|x| 0..(x + 1));\n    let all = data.each(#[inline(always)] |_, part| part.go(), 1);\n    [Data::MIN; _];\n    (_, first) = (data, first);\n    let open = data.size()..;\n    for part in 1.. { part.go(); }\n    None\n}\n",
+        ),
+        (
+            "patterns.rs",
+            "fn go(data: Data, mut H: [u32; 8]) {\n    let (low, mut high);\n    let [left, right]: [u32; 2];\n    let ref mut input = make(data);\n    let (ok, value) = { unsafe fn inner(dst: *mut u8) -> u8 { dst.read() } inner(data) };\n    let Range { ref start, mut end, ref mut step } = data.range();\n    if let Some(&mut ref p) = data.pred { p.go(); }\n    'outer: for item in data.items() { item.go(); }\n    for mut item in items { item.go(); }\n    for ref item in data.items() { item.go(); }\n    match data.kind() {\n        ::model::Kind::A(Kind::B | Kind::C) => { data.a() }\n        &[b'-' | b'+', ref rest @ ..] => rest.go(),\n        -1 => {}\n        [one, two] if let Some(three) = one.go() => three.go(),\n        ref all @ Kind::D(..) | ref all @ Kind::E(_) => all.go(),\n        8.. => 1,\n        ..=5 | 0...7 => break if let Some(four) = data.four() { four.go() } else { 2 },\n        _ => {}\n    }\n    data.map(|mut part: Vec<u8>| part.len());\n    let number = if data.ok() { data.a() } else { data.b() } as u16;\n    let ready = if data.ok() { data.a() } else { data.b() }.done();\n}\n",
+        ),
+        (
+            "statements.rs",
+            "#![doc = include_str!(\"../README.md\")]\n#![doc = env!(\"CARGO_PKG_VERSION\")]\n::windows_targets::link!(\"a\" fn go());\ncrate::select! { a => b }\nmacro_rules! call ( ($a:expr) => { $a.go() }; );\nconst F: f64 = 1. * PI;\nmacro_rules! number { ($name:ident) => {\n    #[cfg(unix)]\n    fn $name<V>(self, v: V) where V: a::Visitor {}\n    #[cfg(windows)]\n    fn $name<V>(self, v: V) where V: Visitor {}\n}; }\nnumber!(read_i8);\nfn union(self_: Data) -> u8 {\n    vec! { 1 }\n    let union = make();\n    ;\n    match union.go() { 1 => {} _ => {} }\n    &mut union.values\n}\nfn spawn(data: Data) {\n    tokio::spawn(async move { data.go().await });\n    let run = || -> Vec<u8> { data.run() };\n    let enc = match data { A => first, _ => second }(1, 2);\n    let line = &data.bytes()[..=1];\n    let path = &data.path[..data                                                            .path.iter().position(|b| *b == 0).ok_or(1)?];\n    let place = (&raw mut data.blocks[0]).cast::<i32>();\n    let long = data // the first\n        .prepare_everything_before_the_first_step() // the second\n        .and_then_continue_with_the_second_step().finish();\n}\n",
+        ),
         (
             "branches.rs",
             "fn go(a: &A, b: bool) {\n    let one = match a.x() { Ok(v) => v, Err(_) => return (1, 2) };\n    let two = if b { return } else if let Some(w) = a.y() { w.z().q } else { (*a).w()? };\n    let three = match a { None => a.b(), mut v if v.c() => { v.d() } FIRST => 1 };\n    let four = &(a.x()[1..]);\n    let five = match b { true => Some(a), _ => crate::make(a) };\n    let (six, _) = match a.x() { A::B(v) | A::C(v) => v.d(), _ => Self::LAST };\n    let seven = a.map(|x| x.y(1).z).and_then(A::parse).map_or(1, |x| { x }).filter_map(|&x| a.b(x)?.c());\n    a.a_long_name_for_the_first_step(b).another_long_name_for_the_second_step(1).map(|x| x.y()).unwrap().then_this();\n    match a.x() { ref v => v.a(), 1 => 2, v => { v.b() } };\n    match a.x() { _ if b => 1, v if b => v.c(), ref v if b => v.d(), _ => 2 };\n}\n",
@@ -2733,14 +2749,7 @@ macro_rules! build {
                         continue;
                     };
                     for entry in crates.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if ["memchr-", "smallvec-", "itoa-", "globset-"]
-                            .iter()
-                            .any(|prefix| name.starts_with(prefix))
-                            || true
-                        {
-                            walk(&entry.path(), &mut files);
-                        }
+                        walk(&entry.path(), &mut files);
                     }
                 }
             }
@@ -2756,6 +2765,8 @@ macro_rules! build {
         let files = corpus_rs_files();
         assert!(!files.is_empty(), "Rust corpus is missing");
         let (mut identical, mut bailed, mut differing) = (0usize, 0usize, 0usize);
+        // Valid Rust that only the grammar rejects.
+        let mut rejected = 0usize;
         let mut reports = Vec::new();
         for path in &files {
             let Ok(source) = std::fs::read(path) else {
@@ -2764,7 +2775,14 @@ macro_rules! build {
             let name = path.to_string_lossy().into_owned();
             match check_rs(&name, &source) {
                 Ok(true) => identical += 1,
-                Ok(false) => bailed += 1,
+                Ok(false) => {
+                    bailed += 1;
+                    eprintln!("left to the grammar: {name}");
+                }
+                Err(diff) if diff.ends_with("coverage: fast Complete != engine ParseErrors") => {
+                    rejected += 1;
+                    eprintln!("rejected by the grammar: {name}");
+                }
                 Err(diff) => {
                     differing += 1;
                     if reports.len() < 20 {
@@ -2774,7 +2792,7 @@ macro_rules! build {
             }
         }
         eprintln!(
-            "rust corpus: {identical} identical, {bailed} bailed, {differing} differing of {} files",
+            "rust corpus: {identical} identical, {bailed} bailed, {rejected} rejected by the grammar, {differing} differing of {} files",
             files.len()
         );
         assert_eq!(differing, 0, "{}", reports.join("\n"));

@@ -257,6 +257,7 @@ enum Atom {
     Qualified {
         name_tok: usize,
         qualifier: String,
+        turbo: bool,
     },
     Try(Box<Atom>),
     Await,
@@ -329,6 +330,10 @@ struct Parser<'a> {
     inline_mods: Vec<(String, Option<String>)>,
     ticks: u32,
     suppress_or_pattern: bool,
+    /// The next expression is a statement, see `parse_statement_expr`.
+    statement: bool,
+    /// The parsed statement ended with its block.
+    block_ends: bool,
     /// Steps from the current pattern up to its root; `None` blocks typing the names below.
     pattern_steps: Vec<Option<String>>,
     /// Names bound by the patterns of the open statements.
@@ -395,6 +400,8 @@ impl<'a> Parser<'a> {
             inline_mods: Vec::new(),
             ticks: 0,
             suppress_or_pattern: false,
+            statement: false,
+            block_ends: false,
             pattern_steps: Vec::new(),
             leaves: Vec::new(),
             branches: Vec::new(),
@@ -487,6 +494,22 @@ impl<'a> Parser<'a> {
 
     fn adjacent(&self, first: usize, second: usize) -> bool {
         self.toks[first].end == self.toks[second].start
+    }
+
+    /// `::` from the token `first` on; `H: ::core::hash::Hasher` starts with a single colon.
+    fn double_colon(&self, first: usize) -> bool {
+        self.is_punct(first, b':')
+            && self
+                .next_code(first + 1)
+                .is_some_and(|second| self.is_punct(second, b':') && self.adjacent(first, second))
+    }
+
+    fn single_colon(&self, at: usize) -> bool {
+        self.is_punct(at, b':') && !self.double_colon(at)
+    }
+
+    fn peek_single_colon(&self) -> bool {
+        self.peek().is_some_and(|at| self.single_colon(at))
     }
 
     fn expect_punct(&mut self, byte: u8) -> Option<usize> {
@@ -603,8 +626,7 @@ impl<'a> Parser<'a> {
     /// Attribute groups (`#[...]` and inner `#![...]`) at the cursor.
     fn collect_attrs(&mut self) -> Option<Vec<AttrRec>> {
         let mut attrs = Vec::new();
-        loop {
-            let hash = self.peek()?;
+        while let Some(hash) = self.peek() {
             if !self.is_punct(hash, b'#') {
                 break;
             }
@@ -657,12 +679,11 @@ impl<'a> Parser<'a> {
                         }
                         state = match state {
                             0 | 6 => 1,
-                            5 => 1,
                             _ => return None,
                         };
                     } else if self.is_punct(tok_at, b':') {
                         state = match state {
-                            1 => 2,
+                            0 | 1 => 2,
                             2 => 6,
                             _ => return None,
                         };
@@ -681,20 +702,14 @@ impl<'a> Parser<'a> {
                         if state != 1 {
                             return None;
                         }
-                        state = 5;
-                    } else if self.is_punct(tok_at, b'-') {
-                        if state != 5 {
+                        // `#![doc = include_str!("../README.md")]`
+                        self.pos = tok_at + 1;
+                        self.parse_expr(0, false)?;
+                        if self.peek() != Some(close) {
                             return None;
                         }
-                        state = 3;
-                    } else if matches!(
-                        self.toks[tok_at].kind,
-                        Tok::Str | Tok::RawStr | Tok::Number | Tok::Rune
-                    ) {
-                        state = match state {
-                            5 | 3 => 4,
-                            _ => return None,
-                        };
+                        state = 4;
+                        break;
                     } else {
                         return None;
                     }
@@ -712,7 +727,7 @@ impl<'a> Parser<'a> {
             // The attribute token tree (its first group) carries the same
             // call patterns as macro bodies: `#[cfg(not(unix))]` refs `not`.
             let mut at = bracket + 1;
-            while at < close {
+            while at < close && self.pos <= bracket {
                 if !self.is_comment(at)
                     && (self.is_punct(at, b'(')
                         || self.is_punct(at, b'[')
@@ -1093,7 +1108,9 @@ impl<'a> Parser<'a> {
                 break last;
             }
             if self.is_member_tok(last)
-                && self.prev_code(last).is_some_and(|d| self.is_punct(d, b'.'))
+                && self
+                    .prev_code(last)
+                    .is_some_and(|dot| dot >= start && self.is_punct(dot, b'.'))
             {
                 let name = self.tok_text(last);
                 if !is_chain_step(name) {
@@ -1281,7 +1298,7 @@ impl<'a> Parser<'a> {
     fn branch_chain(&self, branch: &Branch, bindings: usize) -> Option<String> {
         let start = self.next_code(branch.value.0)?;
         let head = self.tok_text(start);
-        if is_hard_keyword(head) && !matches!(head, "crate" | "self" | "super" | "Self") {
+        if !is_binding_ident(head) && !matches!(head, "crate" | "self" | "super" | "Self") {
             return None;
         }
         let chain = self.value_chain(start, branch.value.1)?;
@@ -1308,7 +1325,7 @@ impl<'a> Parser<'a> {
         let single = self.next_code(start + 1).is_none_or(|next| next >= end);
         if single
             && (self.toks[start].kind != Tok::Word
-                || is_hard_keyword(self.tok_text(start)) && !self.is_word(start, "self"))
+                || !is_binding_ident(self.tok_text(start)) && !self.is_word(start, "self"))
         {
             return None;
         }
@@ -1413,6 +1430,12 @@ impl<'a> Parser<'a> {
                     start = self.next_code(start + 1)?;
                     while self.is_punct(start, b'*') || self.is_punct(start, b'&') {
                         start = self.next_code(start + 1)?;
+                        if self.is_word(start, "raw")
+                            && let Some(kind) = self.next_code(start + 1)
+                            && (self.is_word(kind, "const") || self.is_word(kind, "mut"))
+                        {
+                            start = self.next_code(kind + 1)?;
+                        }
                         if self.is_word(start, "mut") {
                             start = self.next_code(start + 1)?;
                         }
@@ -1425,7 +1448,7 @@ impl<'a> Parser<'a> {
                 let member = self.is_member_tok(name_tok)
                     && self
                         .prev_code(name_tok)
-                        .is_some_and(|d| self.is_punct(d, b'.'));
+                        .is_some_and(|dot| dot >= start && self.is_punct(dot, b'.'));
                 if member {
                     if let Some(callback) = self.callback(name_tok, lparen, last) {
                         callbacks.push((steps.len(), callback));
@@ -1435,18 +1458,20 @@ impl<'a> Parser<'a> {
                     pos = self.prev_code(name_tok)?;
                     continue 'steps;
                 }
-                steps.push((self.tok_range_text(start, fend), true, tries));
+                steps.push((self.tok_range_text(start, name_tok + 1), true, tries));
                 break 'steps;
             }
             if self.is_member_tok(last)
-                && self.prev_code(last).is_some_and(|d| self.is_punct(d, b'.'))
+                && self
+                    .prev_code(last)
+                    .is_some_and(|dot| dot >= start && self.is_punct(dot, b'.'))
             {
                 steps.push((self.tok_text(last).to_owned(), false, tries));
                 tries = 0;
                 pos = self.prev_code(last)?;
                 continue;
             }
-            steps.push((self.tok_range_text(start, pos), false, tries));
+            steps.push((self.tok_range_text(start, last + 1), false, tries));
             break 'steps;
         }
         if steps.len() < shortest || steps.iter().any(|(name, _, _)| !is_chain_step(name)) {
@@ -1641,7 +1666,8 @@ impl<'a> Parser<'a> {
             {
                 continue;
             }
-            if is_primitive(text) || root_ref_suppressed(text) {
+            let bare = last_index == 0 || index != last_index;
+            if bare && is_primitive(text) || root_ref_suppressed(text) {
                 continue;
             }
             if index == last_index && info.segs.len() >= 2 {
@@ -1651,7 +1677,7 @@ impl<'a> Parser<'a> {
                 self.emit_type(seg.tok, None);
             }
         }
-        Some(())
+        self.emit_path_owner(&info.segs)
     }
 
     fn bound_position(&self, bound: &BoundInfo) -> u32 {
@@ -1729,12 +1755,7 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 self.parse_type()?;
             } else if self.toks[arg_start].kind == Tok::Word
-                && self.peek2().is_some_and(|next| {
-                    self.is_punct(next, b':')
-                        && self
-                            .next_code(next + 1)
-                            .is_none_or(|after| !self.is_punct(after, b':'))
-                })
+                && self.peek2().is_some_and(|next| self.single_colon(next))
             {
                 // Associated bounds `Name: Bound + Bound`.
                 self.bump()?;
@@ -1750,11 +1771,21 @@ impl<'a> Parser<'a> {
                 }
                 self.bump()?;
             } else if self.is_punct(arg_start, b'{') {
-                self.bump()?;
-                self.parse_expr(0, false)?;
-                self.expect_punct(b'}')?;
+                self.parse_block_expr()?;
             } else {
+                let known = self.refs.len();
                 self.parse_type()?;
+                if self.peek_is_punct(b'=') {
+                    // `ArrayType<T> = Self`: the bound name is no reference here either.
+                    if let Some(at) = self.refs[known..]
+                        .iter()
+                        .position(|found| found.key == (arg_start as u32, 0))
+                    {
+                        self.refs.remove(known + at);
+                    }
+                    self.bump()?;
+                    self.parse_type()?;
+                }
             }
             if first_arg.is_none() {
                 let end = self.peek().unwrap_or(arg_start);
@@ -1796,8 +1827,12 @@ impl<'a> Parser<'a> {
                 return None;
             }
             segs.push(Seg { tok: seg });
-            // Generic arguments on this segment.
-            if self.peek_is_punct(b'<') {
+            // Generic arguments on this segment, unlike `x as u32 <= y`.
+            if self.peek_is_punct(b'<')
+                && self.peek().zip(self.peek2()).is_some_and(|(open, next)| {
+                    !self.is_punct(next, b'=') || !self.adjacent(open, next)
+                })
+            {
                 let (count, arg) = self.parse_generic_args()?;
                 generic_args = Some(count);
                 if first_arg.is_none() {
@@ -1807,7 +1842,7 @@ impl<'a> Parser<'a> {
             if self.peek_is_punct(b':') {
                 let colon = self.peek()?;
                 let next = self.next_code(colon + 1)?;
-                if !self.is_punct(next, b':') {
+                if !self.double_colon(colon) {
                     break;
                 }
                 if self
@@ -1828,8 +1863,7 @@ impl<'a> Parser<'a> {
                     // `>::` continues the path after turbofish in exotic
                     // qualified forms; consume and continue.
                     let colon = self.peek()?;
-                    let next = self.next_code(colon + 1)?;
-                    if !self.is_punct(next, b':') {
+                    if !self.double_colon(colon) {
                         break;
                     }
                     self.bump()?;
@@ -1858,6 +1892,17 @@ impl<'a> Parser<'a> {
         loop {
             self.tick()?;
             match self.peek() {
+                // `trait Text: where ..` and a trailing `+`
+                Some(index)
+                    if self.is_word(index, "where")
+                        || self.toks[index].kind == Tok::Punct
+                            && matches!(
+                                self.src[self.toks[index].start as usize],
+                                b'{' | b'=' | b';' | b',' | b'>'
+                            ) =>
+                {
+                    break;
+                }
                 Some(index) if self.is_punct(index, b'\'') => {
                     self.bump()?;
                     let name = self.bump()?;
@@ -1874,40 +1919,32 @@ impl<'a> Parser<'a> {
                     bounds.push(bound);
                 }
                 Some(_) if self.peek_word("use") => {
-                    // Precise-capturing `use<'a, T>`: lifetimes and names only.
+                    // Precise-capturing `use<'a, T>`: lifetimes and names of type parameters.
                     self.bump()?;
                     if self.peek_is_punct(b'<') {
                         self.bump()?;
-                        let mut depth = 1usize;
-                        while depth > 0 {
+                        let mut lifetime = false;
+                        loop {
                             let at = self.bump()?;
-                            if self.is_punct(at, b'<') {
-                                depth += 1;
-                            } else if self.is_punct(at, b'>') {
-                                depth -= 1;
+                            if self.is_punct(at, b'>') {
+                                break;
                             }
+                            if self.toks[at].kind == Tok::Word && !lifetime {
+                                self.emit_type(at, None);
+                            }
+                            lifetime = self.is_punct(at, b'\'');
                         }
                     }
                 }
                 Some(_) => {
+                    let ranked = self.skip_for_lifetimes()?;
                     let info = self.parse_type_path()?;
                     self.emit_type_path(&info)?;
                     let mut sugar = false;
                     if self.peek_is_punct(b'(') {
                         sugar = true;
                         // Parenthesized fn-trait sugar `Fn(A) -> B`.
-                        self.bump()?;
-                        if !self.peek_is_punct(b')') {
-                            loop {
-                                self.parse_type()?;
-                                if self.peek_is_punct(b',') {
-                                    self.bump()?;
-                                    continue;
-                                }
-                                break;
-                            }
-                        }
-                        self.expect_punct(b')')?;
+                        self.parse_parameters(true)?;
                         if self.peek_is_punct(b'-') {
                             self.bump()?;
                             self.expect_punct(b'>')?;
@@ -1916,7 +1953,9 @@ impl<'a> Parser<'a> {
                     }
                     let mut bound = self.bound_info(&info);
                     bound.sugar = sugar;
-                    bounds.push(bound);
+                    if !ranked {
+                        bounds.push(bound);
+                    }
                 }
                 None => return None,
             }
@@ -1937,7 +1976,7 @@ impl<'a> Parser<'a> {
         };
         BoundInfo {
             tag,
-            start_tok: info.segs[0].tok,
+            start_tok: info.first,
             generic_args: info.generic_args,
             sugar: false,
             question: false,
@@ -2019,11 +2058,11 @@ impl<'a> Parser<'a> {
             return Some((first, end, TypeShape::Other));
         }
         if self.is_punct(first, b'<') {
-            // Qualified path `<Type as Trait>::Assoc`.
+            // Qualified path `<Type as Trait>::Assoc` or `<[u8; 4]>::try_from`.
             self.bump()?;
             self.parse_type()?;
-            self.expect_word("as")?;
-            {
+            if self.peek_word("as") {
+                self.bump()?;
                 let trait_first = self.peek()?;
                 if self.toks[trait_first].kind == Tok::Word || self.is_punct(trait_first, b':') {
                     let info = self.parse_type_path()?;
@@ -2036,8 +2075,7 @@ impl<'a> Parser<'a> {
             let mut segs: Vec<Seg> = Vec::new();
             while self.peek_is_punct(b':') {
                 let colon = self.peek()?;
-                let second = self.next_code(colon + 1)?;
-                if !self.is_punct(second, b':') {
+                if !self.double_colon(colon) {
                     break;
                 }
                 self.bump()?;
@@ -2047,10 +2085,16 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 segs.push(Seg { tok: seg });
-                if self.peek_is_punct(b'<') {
-                    let (count, _) = self.parse_generic_args()?;
-                    let _ = count;
+                if self.turbofish_after(seg) {
+                    self.bump()?;
+                    self.bump()?;
                 }
+                if self.peek_is_punct(b'<') {
+                    self.parse_generic_args()?;
+                }
+            }
+            if let [.., owner, _] = segs.as_slice() {
+                self.emit_qualified_owner(first, owner.tok)?;
             }
             if let Some(last_seg) = segs.last() {
                 let qualifier_end = if segs.len() == 1 {
@@ -2063,6 +2107,10 @@ impl<'a> Parser<'a> {
             }
             let end = self.peek().unwrap_or(self.pos).min(self.toks.len());
             return Some((first, end, TypeShape::Other));
+        }
+        if self.skip_for_lifetimes()? {
+            let (_, last, _) = self.parse_type()?;
+            return Some((first, last, TypeShape::Other));
         }
         // Function pointer types: `[unsafe] [extern "ABI"] fn(...) -> T`.
         let save = self.pos;
@@ -2099,25 +2147,7 @@ impl<'a> Parser<'a> {
                 self.bump()?;
             }
             self.bump()?;
-            self.expect_punct(b'(')?;
-            if !self.peek_is_punct(b')') {
-                loop {
-                    if self.peek_is_punct(b'.') {
-                        // Variadic `...` arrives as three puncts.
-                        self.bump()?;
-                        self.bump()?;
-                        self.bump()?;
-                        break;
-                    }
-                    self.parse_type()?;
-                    if self.peek_is_punct(b',') {
-                        self.bump()?;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            self.expect_punct(b')')?;
+            self.parse_parameters(true)?;
             if self.peek_is_punct(b'-') {
                 self.bump()?;
                 self.expect_punct(b'>')?;
@@ -2127,6 +2157,13 @@ impl<'a> Parser<'a> {
             return Some((first, end, TypeShape::Other));
         }
         let info = self.parse_type_path()?;
+        if info.generic_args.is_none() && self.macro_group_ahead() {
+            // `Token![+]`
+            self.bump()?;
+            let (open, close, delim) = self.consume_group()?;
+            self.emit_macro_call(&info.segs, open, close, delim)?;
+            return Some((first, close + 1, TypeShape::Other));
+        }
         self.emit_type_path(&info)?;
         let shape = match info.generic_args {
             Some(_) => TypeShape::Generic {
@@ -2136,6 +2173,25 @@ impl<'a> Parser<'a> {
             None => TypeShape::Other,
         };
         Some((info.first, info.last, shape))
+    }
+
+    /// `for<'a>` before a type or bound.
+    fn skip_for_lifetimes(&mut self) -> Option<bool> {
+        let ahead =
+            self.peek_word("for") && self.peek2().is_some_and(|next| self.is_punct(next, b'<'));
+        if ahead {
+            self.bump()?;
+            self.parse_generic_params()?;
+        }
+        Some(ahead)
+    }
+
+    /// `!` and the arguments of a macro.
+    fn macro_group_ahead(&self) -> bool {
+        self.peek_is_punct(b'!')
+            && self.peek2().is_some_and(|at| {
+                matches!(self.src[self.toks[at].start as usize], b'(' | b'[' | b'{')
+            })
     }
 
     fn prev_code_start(&self, index: usize) -> Option<usize> {
@@ -2156,6 +2212,7 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 break;
             }
+            self.collect_attrs()?;
             if self.peek_is_punct(b'\'') {
                 self.bump()?;
                 let name = self.bump()?;
@@ -2190,7 +2247,7 @@ impl<'a> Parser<'a> {
                 self.parse_type()?;
                 if self.peek_is_punct(b'=') {
                     self.bump()?;
-                    self.skip_const_expr()?;
+                    self.parse_primary(false)?;
                 }
             } else {
                 let name_tok = self.bump()?;
@@ -2199,9 +2256,7 @@ impl<'a> Parser<'a> {
                 }
                 self.emit_type(name_tok, None);
                 let mut bounds = Vec::new();
-                if self.peek_is_punct(b':')
-                    && self.peek2().is_some_and(|next| !self.is_punct(next, b':'))
-                {
+                if self.peek_single_colon() {
                     self.bump()?;
                     bounds = self.parse_bounds()?;
                 }
@@ -2226,36 +2281,6 @@ impl<'a> Parser<'a> {
             return None;
         }
         Some(params)
-    }
-
-    /// Skip a const-generic default expression up to `,` or `>` at zero
-    /// bracket/angle depth.
-    fn skip_const_expr(&mut self) -> Option<()> {
-        let (mut parens, mut angles) = (0i32, 0i32);
-        loop {
-            let index = self.peek()?;
-            if parens == 0
-                && angles == 0
-                && (self.is_punct(index, b',') || self.is_punct(index, b'>'))
-            {
-                return Some(());
-            }
-            if self.toks[index].kind == Tok::Punct {
-                match self.src[self.toks[index].start as usize] {
-                    b'(' | b'[' | b'{' => parens += 1,
-                    b')' | b']' | b'}' => parens -= 1,
-                    b'<' => angles += 1,
-                    b'>' => {
-                        if angles == 0 {
-                            return Some(());
-                        }
-                        angles -= 1;
-                    }
-                    _ => {}
-                }
-            }
-            self.bump()?;
-        }
     }
 
     /// Where clause with implement observations routed by `sink`.
@@ -2299,14 +2324,15 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else {
+                self.skip_for_lifetimes()?;
+                if self.peek_is_punct(b'!') {
+                    return None;
+                }
                 // Plain `T: bounds` predicate?
                 let plain_left = self.peek().and_then(|first| {
                     let second = self.next_code(first + 1)?;
-                    let third = self.next_code(second + 1);
-                    (self.toks[first].kind == Tok::Word
-                        && self.is_punct(second, b':')
-                        && third.is_none_or(|after| !self.is_punct(after, b':')))
-                    .then_some((first, self.tok_text(first).to_owned()))
+                    (self.toks[first].kind == Tok::Word && self.single_colon(second))
+                        .then_some((first, self.tok_text(first).to_owned()))
                 });
                 if let Some((left_tok, left_name)) = plain_left {
                     self.bump()?;
@@ -2326,9 +2352,7 @@ impl<'a> Parser<'a> {
                     }
                 } else {
                     self.parse_type()?;
-                    if self.peek_is_punct(b':')
-                        && self.peek2().is_some_and(|next| !self.is_punct(next, b':'))
-                    {
+                    if self.peek_single_colon() {
                         self.bump()?;
                         self.parse_bounds()?;
                     } else if self.peek_is_punct(b'=') {
@@ -3113,8 +3137,8 @@ impl<'a> Parser<'a> {
         qualifier: Option<String>,
         arity: usize,
     ) {
-        // `self.0(..)` calls a value, no name.
-        if is_tuple_index(&name) {
+        // `self.0(..)` and `self(..)` call a value, no name.
+        if is_tuple_index(&name) || name == "self" {
             return;
         }
         self.emit_ref(RawRefObs {
@@ -3226,6 +3250,9 @@ impl<'a> Parser<'a> {
 
     /// Value observation for a direct identifier argument.
     fn emit_value_plain(&mut self, tok: usize) {
+        if self.rooted_start(tok).is_some() {
+            return;
+        }
         let text = self.tok_text(tok);
         if text == "_" || text == "true" || text == "false" || text == "self" {
             return;
@@ -3250,6 +3277,11 @@ impl<'a> Parser<'a> {
         if !root_ref_suppressed(self.tok_text(head)) && self.rooted_start(head).is_none() {
             self.emit_type(head, None);
         }
+        self.emit_path_owner(segs)
+    }
+
+    /// `Shape` of `crate::model::Shape::Circle`.
+    fn emit_path_owner(&mut self, segs: &[Seg]) -> Option<()> {
         if let [_, .., owner, _] = segs
             && crate::extract::lang::rust::names_type(self.tok_text(owner.tok))
             && !self.turbofish_after(owner.tok)
@@ -3264,6 +3296,19 @@ impl<'a> Parser<'a> {
                     }
                 });
             self.emit_type(owner.tok, qualifier);
+        }
+        Some(())
+    }
+
+    /// The type `owner` in `<Self as Core>::Owner::name`, whose path starts at `first`.
+    fn emit_qualified_owner(&mut self, first: usize, owner: usize) -> Option<()> {
+        if self.toks[owner].kind == Tok::Word
+            && crate::extract::lang::rust::names_type(self.tok_text(owner))
+            && !self.turbofish_after(owner)
+        {
+            let end = self.rooted_start(owner)?;
+            let qualifier = self.qualifier_slice(first, end)?;
+            self.emit_type(owner, Some(qualifier));
         }
         Some(())
     }
@@ -3429,12 +3474,6 @@ impl<'a> Parser<'a> {
                     | "where"
                     | "in"
                     | "as"
-                    | "match"
-                    | "if"
-                    | "while"
-                    | "for"
-                    | "loop"
-                    | "return"
                     | "let"
                     | "fn"
                     | "struct"
@@ -3447,7 +3486,6 @@ impl<'a> Parser<'a> {
                     | "mod"
                     | "use"
                     | "pub"
-                    | "unsafe"
                     | "extern"
             );
         }
@@ -3456,6 +3494,9 @@ impl<'a> Parser<'a> {
 
     fn parse_expr(&mut self, min_prec: u8, no_struct: bool) -> Option<(Atom, usize, usize)> {
         let (mut atom, start, mut end) = self.parse_prefix(no_struct)?;
+        if std::mem::take(&mut self.block_ends) {
+            return Some((atom, start, end));
+        }
         loop {
             self.tick()?;
             let Some((prec, kind, count)) = self.peek_binop() else {
@@ -3481,8 +3522,11 @@ impl<'a> Parser<'a> {
             } else {
                 prec + 1
             };
-            if kind == OpKind::Range && !self.can_start_expr_at(self.peek()) {
+            if kind == OpKind::Range
+                && (!self.can_start_expr_at(self.peek()) || no_struct && self.peek_is_punct(b'{'))
+            {
                 atom = Atom::Other;
+                end = self.prev_code(self.pos)? + 1;
                 continue;
             }
             let (_, rstart, rend) = self.parse_expr(next_prec, no_struct)?;
@@ -3494,6 +3538,12 @@ impl<'a> Parser<'a> {
             end = rend;
         }
         Some((atom, start, end))
+    }
+
+    /// An expression that a block ends: a statement or the value of a match arm.
+    fn parse_statement_expr(&mut self) -> Option<(Atom, usize, usize)> {
+        self.statement = true;
+        self.parse_expr(0, false)
     }
 
     /// Tokens of the operand `[start, end)` whose type can define an operator.
@@ -3533,6 +3583,7 @@ impl<'a> Parser<'a> {
 
     fn parse_prefix(&mut self, no_struct: bool) -> Option<(Atom, usize, usize)> {
         self.tick()?;
+        let statement = std::mem::take(&mut self.statement);
         let first = self.peek()?;
         if self.toks[first].kind == Tok::Punct {
             let byte = self.src[self.toks[first].start as usize];
@@ -3578,11 +3629,13 @@ impl<'a> Parser<'a> {
                         if self.peek_is_punct(b'=') {
                             self.bump()?;
                         }
-                        if self.can_start_expr_at(self.peek()) {
+                        if self.can_start_expr_at(self.peek())
+                            && !(no_struct && self.peek_is_punct(b'{'))
+                        {
                             let (_, _, end) = self.parse_expr(2, no_struct)?;
                             return Some((Atom::Other, first, end));
                         }
-                        let end = self.peek().unwrap_or(self.pos);
+                        let end = self.prev_code(self.pos)? + 1;
                         return Some((Atom::Other, first, end));
                     }
                 }
@@ -3592,14 +3645,12 @@ impl<'a> Parser<'a> {
                     let colon = word.and_then(|w| self.next_code(w + 1));
                     if let (Some(word), Some(colon)) = (word, colon)
                         && self.toks[word].kind == Tok::Word
-                        && self.is_punct(colon, b':')
-                        && self
-                            .next_code(colon + 1)
-                            .is_none_or(|after| !self.is_punct(after, b':'))
+                        && self.single_colon(colon)
                     {
                         self.bump()?;
                         self.bump()?;
                         self.bump()?;
+                        self.statement = statement;
                         let (atom, _, end) = self.parse_prefix(no_struct)?;
                         return Some((atom, first, end));
                     }
@@ -3608,7 +3659,14 @@ impl<'a> Parser<'a> {
             }
         }
         let (atom, start, end) = self.parse_primary(no_struct)?;
-        self.parse_postfix(atom, start, end, no_struct)
+        let (atom, start, end) = self.parse_postfix(atom, start, end, statement)?;
+        self.block_ends = statement && self.ends_statement(&atom, end);
+        Some((atom, start, end))
+    }
+
+    /// A block or a macro with braces, behind which a statement needs no `;`.
+    fn ends_statement(&self, atom: &Atom, end: usize) -> bool {
+        matches!(atom, Atom::BlockLike | Atom::Macro) && self.is_punct(end - 1, b'}')
     }
 }
 
@@ -3640,13 +3698,7 @@ impl<'a> Parser<'a> {
                     "return" => {
                         self.bump()?;
                         let mut end = first + 1;
-                        if self.can_start_expr_at(self.peek())
-                            || self.peek_word("if")
-                            || self.peek_word("match")
-                            || self.peek_word("while")
-                            || self.peek_word("for")
-                            || self.peek_word("loop")
-                        {
+                        if self.can_start_expr_at(self.peek()) {
                             let (atom, _, rend) = self.parse_expr(0, false)?;
                             end = rend;
                             if let Atom::Path { segs, turbo, .. } = &atom
@@ -3696,14 +3748,41 @@ impl<'a> Parser<'a> {
                         let (_, close) = self.parse_block_expr()?;
                         Some((Atom::BlockLike, first, close + 1))
                     }
+                    "async"
+                        if self.peek2().is_some_and(|next| {
+                            self.is_word(next, "move")
+                                && self
+                                    .next_code(next + 1)
+                                    .is_some_and(|open| self.is_punct(open, b'{'))
+                        }) =>
+                    {
+                        self.bump()?;
+                        self.bump()?;
+                        let (_, close) = self.parse_block_expr()?;
+                        Some((Atom::BlockLike, first, close + 1))
+                    }
                     "move" | "async" if self.closure_ahead(first) => {
                         let atom_end = self.parse_closure()?;
                         Some((Atom::Other, first, atom_end))
                     }
-                    "gen" if self.peek2().is_some_and(|n| self.is_punct(n, b'{')) => None,
+                    "gen" if !no_struct && self.peek2().is_some_and(|n| self.is_punct(n, b'{')) => {
+                        None
+                    }
                     _ => {
                         if is_hard_keyword(&text)
-                            && !matches!(text.as_str(), "self" | "Self" | "super" | "crate")
+                            && !matches!(
+                                text.as_str(),
+                                "self"
+                                    | "Self"
+                                    | "super"
+                                    | "crate"
+                                    | "default"
+                                    | "union"
+                                    | "auto"
+                                    | "gen"
+                            )
+                            && !(text == "try"
+                                && self.peek2().is_some_and(|n| self.is_punct(n, b'!')))
                         {
                             return None;
                         }
@@ -3739,6 +3818,7 @@ impl<'a> Parser<'a> {
                         self.bump()?;
                         if !self.peek_is_punct(b']') {
                             loop {
+                                self.collect_attrs()?;
                                 let (atom, _, _) = self.parse_expr(0, false)?;
                                 self.emit_element(&atom);
                                 if self.peek_is_punct(b';') {
@@ -3773,7 +3853,8 @@ impl<'a> Parser<'a> {
                         // Qualified-path call `<T as Trait>::name(args)`:
                         // the type parse emitted a Type ref for `name`;
                         // convert it to a call observation.
-                        if let Some(name_tok) = self.prev_code(last)
+                        let name_end = self.strip_turbofish(last);
+                        if let Some(name_tok) = self.prev_code(name_end)
                             && self.toks[name_tok].kind == Tok::Word
                             && let Some(c1) = self.prev_code(name_tok)
                             && self.is_punct(c1, b':')
@@ -3796,6 +3877,7 @@ impl<'a> Parser<'a> {
                                     Atom::Qualified {
                                         name_tok,
                                         qualifier,
+                                        turbo: name_end != last,
                                     },
                                     first,
                                     last,
@@ -3865,12 +3947,11 @@ impl<'a> Parser<'a> {
                 let ancestors = self.ancestors();
                 let saved_suppress = self.suppress_or_pattern;
                 self.suppress_or_pattern = true;
+                let start = self.peek()?;
                 let pattern = self.parse_pattern(None)?;
                 self.suppress_or_pattern = saved_suppress;
                 let mut typed: Option<TypedBinding> = None;
-                if self.peek_is_punct(b':')
-                    && self.peek2().is_none_or(|next| !self.is_punct(next, b':'))
-                {
+                if self.peek_single_colon() {
                     self.bump()?;
                     let (first, last, shape) = self.parse_type()?;
                     typed = Some(TypedBinding {
@@ -3905,8 +3986,8 @@ impl<'a> Parser<'a> {
                             variant_scrutinee: None,
                             call_text: None,
                             call_try: false,
-                            position: self.byte_of(ident),
-                            line: self.toks[ident].line,
+                            position: self.byte_of(start),
+                            line: self.toks[start].line,
                             vis: Vis::Generic {
                                 end: param_end,
                                 local: true,
@@ -3921,15 +4002,12 @@ impl<'a> Parser<'a> {
                 }
                 break;
             }
-            let bar = self.expect_punct(b'|')?;
-            let _ = bar;
-            if self.peek_is_punct(b'-')
-                && self.peek2().is_some_and(|next| self.is_punct(next, b'>'))
-            {
-                self.bump()?;
-                self.bump()?;
-                self.parse_type()?;
-            }
+            self.expect_punct(b'|')?;
+        }
+        if self.peek_is_punct(b'-') && self.peek2().is_some_and(|next| self.is_punct(next, b'>')) {
+            self.bump()?;
+            self.bump()?;
+            self.parse_type()?;
         }
         let (_, _, end) = self.parse_expr(0, false)?;
         let end_byte = if end > 0 {
@@ -3966,7 +4044,15 @@ impl<'a> Parser<'a> {
             if is_hard_keyword(text)
                 && !matches!(
                     text,
-                    "self" | "Self" | "super" | "crate" | "default" | "union"
+                    "self"
+                        | "Self"
+                        | "super"
+                        | "crate"
+                        | "default"
+                        | "union"
+                        | "auto"
+                        | "gen"
+                        | "try"
                 )
             {
                 return None;
@@ -3988,8 +4074,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     let colon = self.peek()?;
-                    let second = self.next_code(colon + 1)?;
-                    if !self.is_punct(second, b':') {
+                    if !self.double_colon(colon) {
                         break;
                     }
                     // A turbofish ends the scoped segment in the grammar, so the chain
@@ -4002,7 +4087,7 @@ impl<'a> Parser<'a> {
                     self.bump()?;
                     continue;
                 }
-                if !self.is_punct(second, b':') {
+                if !self.double_colon(colon) {
                     break;
                 }
                 self.bump()?;
@@ -4013,18 +4098,14 @@ impl<'a> Parser<'a> {
         }
         let path_end = segs.last().map_or(first, |seg| seg.tok + 1);
         // Macro invocation.
-        if self.peek_is_punct(b'!')
-            && self.peek2().is_some_and(|at| {
-                matches!(self.src[self.toks[at].start as usize], b'(' | b'[' | b'{')
-            })
-        {
+        if self.macro_group_ahead() {
             self.bump()?;
             let (open, close, delim) = self.consume_group()?;
             self.emit_macro_call(&segs, open, close, delim)?;
             return Some((Atom::Macro, first, close + 1));
         }
         // Struct literal.
-        if !no_struct && !turbo && self.peek_is_punct(b'{') {
+        if !no_struct && turbo == turbo_last && self.peek_is_punct(b'{') {
             // The name is a type: last segment carries the type reference.
             let info = PathTypeInfo {
                 segs: segs.clone(),
@@ -4033,10 +4114,17 @@ impl<'a> Parser<'a> {
                 first: segs[0].tok,
                 last: path_end,
             };
-            self.emit_type_path(&info)?;
+            if turbo && segs.len() >= 2 {
+                self.emit_path_types(&segs)?;
+                let qualifier = self.path_qualifier(&segs, true)?;
+                self.emit_type(segs[segs.len() - 1].tok, qualifier);
+            } else {
+                self.emit_type_path(&info)?;
+            }
             self.bump()?;
             loop {
                 self.tick()?;
+                self.collect_attrs()?;
                 if self.peek_is_punct(b'}') {
                     break;
                 }
@@ -4053,13 +4141,8 @@ impl<'a> Parser<'a> {
                     self.name_updated_struct(known, (base, end), &segs, path_end)?;
                 } else if self
                     .peek()
-                    .is_some_and(|at| self.toks[at].kind == Tok::Word)
-                    && self.peek2().is_some_and(|at| {
-                        self.is_punct(at, b':')
-                            && self
-                                .next_code(at + 1)
-                                .is_none_or(|after| !self.is_punct(after, b':'))
-                    })
+                    .is_some_and(|at| matches!(self.toks[at].kind, Tok::Word | Tok::Number))
+                    && self.peek2().is_some_and(|at| self.single_colon(at))
                 {
                     self.bump()?;
                     self.bump()?;
@@ -4108,11 +4191,17 @@ impl<'a> Parser<'a> {
         } else if !self.peek_is_punct(b'(') {
             if !turbo {
                 self.emit_constant(segs[0].tok);
-            } else if self.rooted_start(segs[0].tok).is_none() {
+            } else {
                 // `Some(decode::<D>)`: only a function or constructor takes type arguments.
                 self.emit_value_plain(segs[0].tok);
             }
         }
+        // `None::<Repr>` ends behind its type arguments.
+        let end = if turbo_last {
+            self.prev_code(self.pos)? + 1
+        } else {
+            path_end
+        };
         Some((
             Atom::Path {
                 segs,
@@ -4120,7 +4209,7 @@ impl<'a> Parser<'a> {
                 turbo_last,
             },
             first,
-            path_end,
+            end,
         ))
     }
 
@@ -4129,19 +4218,20 @@ impl<'a> Parser<'a> {
         mut atom: Atom,
         start: usize,
         mut end: usize,
-        no_struct: bool,
+        statement: bool,
     ) -> Option<(Atom, usize, usize)> {
         loop {
             self.tick()?;
             let at = self.peek()?;
             if self.is_punct(at, b'(') {
-                if matches!(atom, Atom::BlockLike) {
+                if statement && self.ends_statement(&atom, end) {
                     break;
                 }
                 self.bump()?;
                 let mut args: Vec<(Atom, usize)> = Vec::new();
                 if !self.peek_is_punct(b')') {
                     loop {
+                        self.collect_attrs()?;
                         let arg_first = self.peek()?;
                         self.closure_host = match &atom {
                             Atom::FieldAccess { recv_start, .. }
@@ -4273,8 +4363,13 @@ impl<'a> Parser<'a> {
                     Atom::Qualified {
                         name_tok,
                         qualifier,
+                        turbo,
                     } => {
-                        form = CallForm::Scoped;
+                        form = if *turbo {
+                            CallForm::GenericScoped
+                        } else {
+                            CallForm::Scoped
+                        };
                         self.emit_call_obs(
                             *name_tok,
                             self.byte_of(*name_tok),
@@ -4289,6 +4384,7 @@ impl<'a> Parser<'a> {
                     Atom::Path {
                         segs, turbo_last, ..
                     } if !*turbo_last
+                        && (segs.len() > 1 || !self.is_word(segs[0].tok, "self"))
                         && matches!(
                             form,
                             CallForm::PlainIdent | CallForm::Scoped | CallForm::GenericScoped
@@ -4332,6 +4428,11 @@ impl<'a> Parser<'a> {
                         let text_start = self.rooted_start(segs[0].tok).unwrap_or(segs[0].tok);
                         Some(normalize_space(&self.tok_range_text(text_start, text_end)))
                     }
+                    Atom::Qualified {
+                        name_tok,
+                        turbo: false,
+                        ..
+                    } => Some(normalize_space(&self.tok_range_text(start, name_tok + 1))),
                     _ => None,
                 };
                 atom = Atom::Called {
@@ -4342,7 +4443,7 @@ impl<'a> Parser<'a> {
                 end = close + 1;
                 continue;
             }
-            if self.is_punct(at, b'[') {
+            if self.is_punct(at, b'[') && !(statement && self.ends_statement(&atom, end)) {
                 // An index is never empty: `x[]` is no Rust.
                 self.bump()?;
                 let operand = self.operand(&atom, start, end);
@@ -4465,7 +4566,6 @@ impl<'a> Parser<'a> {
                 end = at + 1;
                 continue;
             }
-            let _ = no_struct;
             break;
         }
         Some((atom, start, end))
@@ -4484,6 +4584,30 @@ enum PatElem {
 }
 
 impl<'a> Parser<'a> {
+    /// What follows the `..` of a range or rest pattern.
+    fn pattern_range_end(&mut self) -> Option<PatternInfo> {
+        if let Some(sign) = self.peek()
+            && self.is_punct(sign, b'=')
+            && self.adjacent(sign - 1, sign)
+            && self
+                .next_code(sign + 1)
+                .is_some_and(|next| !self.is_punct(next, b'>'))
+        {
+            self.bump()?;
+        }
+        let at = self.peek()?;
+        let open = self.is_word(at, "if")
+            || self.toks[at].kind == Tok::Punct
+                && !matches!(self.src[self.toks[at].start as usize], b'-' | b'<' | b':');
+        if !open {
+            // The end of a range is a constant, never a binding.
+            let leaves = self.leaves.len();
+            self.parse_single_pattern(None)?;
+            self.leaves.truncate(leaves);
+        }
+        Some(PatternInfo { plain_ident: None })
+    }
+
     fn pattern_range_suffix(&mut self, plain: Option<PatternInfo>) -> Option<PatternInfo> {
         if self.peek_is_punct(b'.') {
             let first = self.peek()?;
@@ -4491,16 +4615,13 @@ impl<'a> Parser<'a> {
             if second.is_some_and(|n| self.is_punct(n, b'.') && self.adjacent(first, n)) {
                 self.bump()?;
                 self.bump()?;
-                if self.peek_is_punct(b'=')
-                    && self.peek().is_some_and(|eq| self.adjacent(first + 1, eq))
-                {
+                if self.peek().is_some_and(|third| {
+                    self.is_punct(third, b'.') && self.adjacent(third - 1, third)
+                }) {
+                    // `b'0'...b'9'` of the 2015 edition
                     self.bump()?;
                 }
-                // The end of a range is a constant, never a binding.
-                let leaves = self.leaves.len();
-                self.parse_single_pattern(None)?;
-                self.leaves.truncate(leaves);
-                return Some(PatternInfo { plain_ident: None });
+                return self.pattern_range_end();
             }
         }
         Some(plain.unwrap_or(PatternInfo { plain_ident: None }))
@@ -4534,6 +4655,14 @@ impl<'a> Parser<'a> {
             return Some(PatternInfo { plain_ident: None });
         }
         Some(first)
+    }
+
+    /// A pattern inside brackets, where `|` separates alternatives even in a closure parameter.
+    fn parse_nested_pattern(&mut self) -> Option<PatternInfo> {
+        let suppressed = std::mem::take(&mut self.suppress_or_pattern);
+        let pattern = self.parse_pattern(None);
+        self.suppress_or_pattern = suppressed;
+        pattern
     }
 
     fn try_ident_element(&mut self) -> Option<usize> {
@@ -4570,6 +4699,17 @@ impl<'a> Parser<'a> {
 
     fn parse_single_pattern(&mut self, scrutinee: Option<String>) -> Option<PatternInfo> {
         self.tick()?;
+        let mut wrapped = false;
+        let mut bound = false;
+        if self.peek_word("ref") {
+            self.bump()?;
+            wrapped = true;
+            bound = true;
+        }
+        if self.peek_word("mut") {
+            self.bump()?;
+            bound = true;
+        }
         // `name @ pattern` binding form.
         if self
             .peek()
@@ -4586,24 +4726,19 @@ impl<'a> Parser<'a> {
             self.pattern_steps.pop();
             return Some(PatternInfo { plain_ident: None });
         }
-        let mut wrapped = false;
-        let mut bound = false;
-        if self.peek_word("ref") {
-            self.bump()?;
-            wrapped = true;
-            bound = true;
-        }
-        if self.peek_word("mut") {
-            self.bump()?;
-            bound = true;
-        }
         let at = self.peek()?;
         if self.is_punct(at, b'.') {
             let second = self.next_code(at + 1)?;
             if self.is_punct(second, b'.') {
                 self.bump()?;
                 self.bump()?;
-                return Some(PatternInfo { plain_ident: None });
+                if self.peek().is_some_and(|third| {
+                    self.is_punct(third, b'.') && self.adjacent(third - 1, third)
+                }) {
+                    // `b'0'...b'9'` of the 2015 edition
+                    self.bump()?;
+                }
+                return self.pattern_range_end();
             }
             return None;
         }
@@ -4641,6 +4776,7 @@ impl<'a> Parser<'a> {
             Tok::Punct => {
                 let byte = self.src[self.toks[at].start as usize];
                 match byte {
+                    b':' => self.parse_path_pattern(scrutinee, wrapped, bound),
                     b'(' => {
                         self.bump()?;
                         if !self.peek_is_punct(b')') {
@@ -4652,7 +4788,7 @@ impl<'a> Parser<'a> {
                                 self.pattern_steps.push(part.map(|part| {
                                     format!("{}{part}", crate::domain::facts::STEP_TUPLE_PART)
                                 }));
-                                self.parse_pattern(None)?;
+                                self.parse_nested_pattern()?;
                                 self.pattern_steps.pop();
                                 part = part.map(|part| part + 1);
                                 if self.peek_is_punct(b',') {
@@ -4674,7 +4810,7 @@ impl<'a> Parser<'a> {
                             loop {
                                 self.pattern_steps
                                     .push(Some(crate::domain::facts::STEP_ITEM.to_owned()));
-                                self.parse_pattern(None)?;
+                                self.parse_nested_pattern()?;
                                 self.pattern_steps.pop();
                                 if self.peek_is_punct(b',') {
                                     self.bump()?;
@@ -4720,8 +4856,7 @@ impl<'a> Parser<'a> {
             segs.push(Seg { tok: seg });
             if self.peek_is_punct(b':') {
                 let colon = self.peek()?;
-                let second = self.next_code(colon + 1)?;
-                if !self.is_punct(second, b':') {
+                if !self.double_colon(colon) {
                     break;
                 }
                 self.bump()?;
@@ -4731,11 +4866,7 @@ impl<'a> Parser<'a> {
             break;
         }
         // Macro pattern.
-        if self.peek_is_punct(b'!')
-            && self.peek2().is_some_and(|at| {
-                matches!(self.src[self.toks[at].start as usize], b'(' | b'[' | b'{')
-            })
-        {
+        if self.macro_group_ahead() {
             self.bump()?;
             let (open, close, delim) = self.consume_group()?;
             self.emit_macro_call(&segs, open, close, delim)?;
@@ -4751,14 +4882,16 @@ impl<'a> Parser<'a> {
             if !self.peek_is_punct(b')') {
                 loop {
                     self.tick()?;
-                    if self.peek_is_punct(b'.') {
-                        let dot = self.peek()?;
-                        let second = self.next_code(dot + 1)?;
-                        if !self.is_punct(second, b'.') {
-                            return None;
-                        }
+                    let rest = self.peek_is_punct(b'.')
+                        && self
+                            .peek2()
+                            .and_then(|second| self.next_code(second + 1))
+                            .is_some_and(|after| {
+                                self.is_punct(after, b',') || self.is_punct(after, b')')
+                            });
+                    if rest {
                         self.bump()?;
-                        self.bump()?;
+                        self.expect_punct(b'.')?;
                         elems.push(PatElem::Rest);
                     } else if let Some(ident) = self.try_ident_element() {
                         elems.push(PatElem::Ident(ident));
@@ -4767,7 +4900,7 @@ impl<'a> Parser<'a> {
                             (wraps && elems.is_empty())
                                 .then(|| crate::domain::facts::STEP_INNER.to_owned()),
                         );
-                        self.parse_single_pattern(None)?;
+                        self.parse_nested_pattern()?;
                         self.pattern_steps.pop();
                         elems.push(PatElem::Other);
                     }
@@ -4862,6 +4995,7 @@ impl<'a> Parser<'a> {
             self.bump()?;
             loop {
                 self.tick()?;
+                self.collect_attrs()?;
                 if self.peek_is_punct(b'}') {
                     break;
                 }
@@ -4870,24 +5004,27 @@ impl<'a> Parser<'a> {
                     self.expect_punct(b'.')?;
                 } else if self
                     .peek()
-                    .is_some_and(|at| self.toks[at].kind == Tok::Word)
-                    && self.peek2().is_some_and(|at| {
-                        self.is_punct(at, b':')
-                            && self
-                                .next_code(at + 1)
-                                .is_none_or(|after| !self.is_punct(after, b':'))
-                    })
+                    .is_some_and(|at| matches!(self.toks[at].kind, Tok::Word | Tok::Number))
+                    && self.peek2().is_some_and(|at| self.single_colon(at))
                 {
                     self.bump()?;
                     self.bump()?;
                     self.pattern_steps.push(None);
-                    self.parse_single_pattern(None)?;
+                    self.parse_nested_pattern()?;
                     self.pattern_steps.pop();
                 } else if self
                     .peek()
                     .is_some_and(|at| self.toks[at].kind == Tok::Word)
                 {
+                    for modifier in ["ref", "mut"] {
+                        if self.peek_word(modifier) {
+                            self.bump()?;
+                        }
+                    }
                     let field = self.bump()?;
+                    if self.toks[field].kind != Tok::Word {
+                        return None;
+                    }
                     self.pattern_steps.push(None);
                     self.add_leaf(field, None);
                     self.pattern_steps.pop();
@@ -5062,11 +5199,11 @@ impl<'a> Parser<'a> {
             let pattern_end = self.peek()?;
             if self.peek_word("if") {
                 self.bump()?;
-                self.parse_expr(0, false)?;
+                self.parse_condition_chain()?;
             }
             self.expect_punct(b'=')?;
             self.expect_punct(b'>')?;
-            let (body, body_first, body_end) = self.parse_expr(0, false)?;
+            let (body, body_first, body_end) = self.parse_statement_expr()?;
             let block = matches!(body, Atom::BlockLike) && self.is_punct(body_first, b'{');
             self.branches.push(Branch {
                 host: first,
@@ -5118,8 +5255,10 @@ impl<'a> Parser<'a> {
 
     fn parse_for(&mut self) -> Option<(Atom, usize, usize)> {
         let first = self.bump()?;
+        let start = self.label_start(first);
         let frame = self.push_frame(FKind::ForExpr, self.byte_of(first));
         let leaves = self.leaves.len();
+        let mutable = self.peek_word("mut");
         let pattern = self.parse_pattern(None)?;
         self.expect_word("in")?;
         let (atom, value_first, value_last) = self.parse_expr(0, true)?;
@@ -5135,7 +5274,9 @@ impl<'a> Parser<'a> {
         let end_byte = self.end_of(close);
         if let Some(ident) = pattern.plain_ident {
             let code = self.code_tokens_in(value_first, value_last);
-            let range_type = if let Atom::Path { segs, turbo, .. } = &atom
+            let range_type = if mutable {
+                None
+            } else if let Atom::Path { segs, turbo, .. } = &atom
                 && !turbo
                 && segs.len() == 1
                 && code.len() == 1
@@ -5145,14 +5286,14 @@ impl<'a> Parser<'a> {
             } else if code.len() == 2
                 && self.is_punct(code[0], b'&')
                 && self.toks[code[1]].kind == Tok::Word
-                && !is_hard_keyword(self.tok_text(code[1]))
+                && is_binding_ident(self.tok_text(code[1]))
             {
                 Some(format!("range:{}", self.tok_text(code[1])))
             } else if code.len() == 3
                 && self.is_punct(code[0], b'&')
                 && self.is_word(code[1], "mut")
                 && self.toks[code[2]].kind == Tok::Word
-                && !is_hard_keyword(self.tok_text(code[2]))
+                && is_binding_ident(self.tok_text(code[2]))
             {
                 Some(format!("range:{}", self.tok_text(code[2])))
             } else if let Atom::Called {
@@ -5166,7 +5307,7 @@ impl<'a> Parser<'a> {
                 let recv = self.code_tokens_in(info.recv_first, info.recv_last);
                 (recv.len() == 1
                     && self.toks[recv[0]].kind == Tok::Word
-                    && !is_hard_keyword(self.tok_text(recv[0])))
+                    && is_binding_ident(self.tok_text(recv[0])))
                 .then(|| format!("range:{}", self.tok_text(recv[0])))
             } else {
                 None
@@ -5184,8 +5325,8 @@ impl<'a> Parser<'a> {
                     variant_scrutinee: None,
                     call_text: None,
                     call_try: false,
-                    position: self.byte_of(first),
-                    line: self.toks[first].line,
+                    position: self.byte_of(start),
+                    line: self.toks[start].line,
                     vis: Vis::ForBody {
                         body_start: self.byte_of(open),
                         end: end_byte,
@@ -5195,6 +5336,16 @@ impl<'a> Parser<'a> {
         }
         self.pop_frame(frame, end_byte);
         Some((Atom::BlockLike, first, close + 1))
+    }
+
+    /// The `'outer:` in front of a loop, or the loop.
+    fn label_start(&self, at: usize) -> usize {
+        self.prev_code(at)
+            .filter(|&colon| self.is_punct(colon, b':'))
+            .and_then(|colon| self.prev_code(colon))
+            .and_then(|name| self.prev_code(name))
+            .filter(|&quote| self.is_punct(quote, b'\''))
+            .unwrap_or(at)
     }
 
     fn parse_block_expr(&mut self) -> Option<(usize, usize)> {
@@ -5230,25 +5381,10 @@ impl<'a> Parser<'a> {
         let next_word = word_of(next);
         matches!(
             text,
-            "pub"
-                | "fn"
-                | "struct"
-                | "enum"
-                | "union"
-                | "trait"
-                | "impl"
-                | "type"
-                | "mod"
-                | "use"
-                | "static"
+            "pub" | "fn" | "struct" | "enum" | "trait" | "impl" | "type" | "mod" | "use" | "static"
         ) || (text == "const" && {
             let second = next.and_then(|n| self.next_code(n + 1));
-            let colon_single = second.is_some_and(|c| {
-                self.is_punct(c, b':')
-                    && self
-                        .next_code(c + 1)
-                        .is_none_or(|after| !self.is_punct(after, b':'))
-            });
+            let colon_single = second.is_some_and(|c| self.single_colon(c));
             next.is_some_and(|n| !self.is_punct(n, b'{'))
                 && (matches!(
                     next_word.as_deref(),
@@ -5278,6 +5414,7 @@ impl<'a> Parser<'a> {
                     Some("fn" | "type" | "const" | "unsafe" | "impl")
                 )
             || text == "auto" && next_word.as_deref() == Some("trait")
+            || text == "union" && next_word.as_deref().is_some_and(|name| name != "as")
             || text == "macro_rules" && next.is_some_and(|n| self.is_punct(n, b'!'))
     }
 
@@ -5288,18 +5425,22 @@ impl<'a> Parser<'a> {
         if self.is_punct(at, b'}') {
             return attrs.is_empty().then_some(());
         }
+        if self.is_punct(at, b';') {
+            self.bump()?;
+            return Some(());
+        }
         if self.is_word(at, "let") {
             return self.parse_let();
         }
         if self.looks_like_item() {
             return self.parse_item(ItemCtx::Top, attrs);
         }
-        let (atom, _, _) = self.parse_expr(0, false)?;
+        let (atom, _, end) = self.parse_statement_expr()?;
         if self.peek_is_punct(b';') {
             self.bump()?;
             return Some(());
         }
-        if matches!(atom, Atom::BlockLike) {
+        if self.ends_statement(&atom, end) {
             return Some(());
         }
         if self.peek_is_punct(b'}') {
@@ -5315,7 +5456,7 @@ impl<'a> Parser<'a> {
         let leaves = self.leaves.len();
         let pattern = self.parse_pattern(None)?;
         let mut typed: Option<TypedBinding> = None;
-        if self.peek_is_punct(b':') && self.peek2().is_none_or(|next| !self.is_punct(next, b':')) {
+        if self.peek_single_colon() {
             self.bump()?;
             let (first, last, shape) = self.parse_type()?;
             typed = Some(TypedBinding {
@@ -5366,6 +5507,15 @@ impl<'a> Parser<'a> {
             }
             if value_chain.is_none()
                 && typed.is_none()
+                // `if .. { .. } as u16` has the type behind it.
+                && !matches!(
+                    atom,
+                    Atom::Other
+                        | Atom::Called {
+                            form: CallForm::Other,
+                            ..
+                        }
+                )
                 && matches!(self.tok_text(value_start), "if" | "match")
             {
                 // Every branch of a control-flow value has its type. Without a readable one the
@@ -5389,6 +5539,10 @@ impl<'a> Parser<'a> {
                 let (_, close) = self.parse_block_expr()?;
                 end_tok = close;
             }
+        }
+        if value_atom.is_none() && pattern.plain_ident.is_none() {
+            // `let [high, low]: [u32; 2];`
+            self.bind_leaves(leaves, None, None);
         }
         self.leaves.truncate(leaves);
         let semi = self.expect_punct(b';')?;
@@ -5508,6 +5662,10 @@ impl<'a> Parser<'a> {
     fn parse_item(&mut self, ctx: ItemCtx, attrs: Vec<AttrRec>) -> Option<()> {
         self.tick()?;
         let start_tok = self.peek()?;
+        if self.is_punct(start_tok, b';') {
+            self.bump()?;
+            return Some(());
+        }
         let mut reexport = false;
         if self.is_word(start_tok, "pub") {
             reexport = true;
@@ -5574,7 +5732,7 @@ impl<'a> Parser<'a> {
             }
         }
         let kw = self.peek()?;
-        if self.toks[kw].kind != Tok::Word {
+        if self.toks[kw].kind != Tok::Word && !self.double_colon(kw) {
             return None;
         }
         let kw_text = self.tok_text(kw).to_owned();
@@ -5599,7 +5757,9 @@ impl<'a> Parser<'a> {
             }
             "macro_rules" => self.parse_macro_rules(start_tok),
             _ => {
-                if is_hard_keyword(&kw_text) {
+                if is_hard_keyword(&kw_text)
+                    && !matches!(kw_text.as_str(), "crate" | "self" | "super")
+                {
                     return None;
                 }
                 // Item-position macro invocation (other paths are errors).
@@ -5702,11 +5862,13 @@ impl<'a> Parser<'a> {
                 if self.is_punct(tok, b',') || self.is_punct(tok, b')') {
                     return false;
                 }
-                if self.is_punct(tok, b':')
-                    && !self
+                if self.double_colon(tok) {
+                    at = self
                         .next_code(tok + 1)
-                        .is_some_and(|n| self.is_punct(n, b':'))
-                {
+                        .and_then(|second| self.next_code(second + 1));
+                    continue;
+                }
+                if self.is_punct(tok, b':') {
                     return true;
                 }
             }
@@ -5731,9 +5893,7 @@ impl<'a> Parser<'a> {
     fn parse_fn_item(&mut self, ctx: ItemCtx, start_tok: usize) -> Option<()> {
         self.bump()?;
         let name_tok = self.bump()?;
-        if self.toks[name_tok].kind != Tok::Word
-            || (is_hard_keyword(self.tok_text(name_tok)) && self.tok_text(name_tok) != "default")
-        {
+        if self.toks[name_tok].kind != Tok::Word || !is_binding_ident(self.tok_text(name_tok)) {
             return None;
         }
         let impl_id = match &ctx {
@@ -5742,82 +5902,7 @@ impl<'a> Parser<'a> {
         };
         let frame = self.push_frame(FKind::FnItem, self.byte_of(start_tok));
         let params = self.parse_generic_params()?;
-        self.expect_punct(b'(')?;
-        if !self.peek_is_punct(b')') {
-            loop {
-                self.tick()?;
-                let seg_first = self.peek()?;
-                if self.is_punct(seg_first, b'.')
-                    && self
-                        .next_code(seg_first + 1)
-                        .is_some_and(|n| self.is_punct(n, b'.'))
-                    && self
-                        .next_code(seg_first + 1)
-                        .and_then(|n| self.next_code(n + 1))
-                        .is_some_and(|n| self.is_punct(n, b'.'))
-                {
-                    self.bump()?;
-                    self.bump()?;
-                    self.bump()?;
-                    break;
-                }
-                self.collect_attrs()?;
-                let seg_first = self.peek()?;
-                // Self parameter?
-                if !self.try_parse_self_param() {
-                    if matches!(ctx, ItemCtx::Trait(_) | ItemCtx::Extern)
-                        && !self.segment_has_type_colon()
-                    {
-                        self.parse_type()?;
-                    } else {
-                        let pattern = self.parse_pattern(None)?;
-                        let mut seg_end_tok = seg_first;
-                        if self.peek_is_punct(b':')
-                            && self.peek2().is_none_or(|next| !self.is_punct(next, b':'))
-                        {
-                            self.bump()?;
-                            let (tf, tl, shape) = self.parse_type()?;
-                            seg_end_tok = tl.saturating_sub(1);
-                            if let Some(ident) = pattern.plain_ident {
-                                self.bindings.push(RawBinding {
-                                    name: self.tok_text(ident).to_owned(),
-                                    typed: Some(TypedBinding {
-                                        range: (tf, tl),
-                                        shape,
-                                        scope_frames: self.ancestors(),
-                                    }),
-                                    ctor_type: None,
-                                    range_type: None,
-                                    variant: false,
-                                    variant_path: None,
-                                    variant_index: 0,
-                                    variant_scrutinee: None,
-                                    call_text: None,
-                                    call_try: false,
-                                    position: self.byte_of(seg_first),
-                                    line: self.toks[seg_first].line,
-                                    vis: Vis::Generic {
-                                        end: self.end_of(seg_end_tok),
-                                        local: false,
-                                        ancestors: self.ancestors(),
-                                    },
-                                });
-                            }
-                        }
-                        let _ = seg_end_tok;
-                    }
-                }
-                if self.peek_is_punct(b',') {
-                    self.bump()?;
-                    if self.peek_is_punct(b')') {
-                        break;
-                    }
-                    continue;
-                }
-                break;
-            }
-        }
-        self.expect_punct(b')')?;
+        self.parse_parameters(matches!(ctx, ItemCtx::Trait(_) | ItemCtx::Extern))?;
         if self.peek_is_punct(b'-') {
             self.bump()?;
             self.expect_punct(b'>')?;
@@ -5888,6 +5973,84 @@ impl<'a> Parser<'a> {
         Some(())
     }
 
+    /// The parenthesized parameters of a function, a function pointer or `Fn(..)`; `anonymous`
+    /// ones may be a type alone.
+    fn parse_parameters(&mut self, anonymous: bool) -> Option<()> {
+        self.expect_punct(b'(')?;
+        if !self.peek_is_punct(b')') {
+            loop {
+                self.tick()?;
+                let seg_first = self.peek()?;
+                if self.is_punct(seg_first, b'.')
+                    && self
+                        .next_code(seg_first + 1)
+                        .is_some_and(|n| self.is_punct(n, b'.'))
+                    && self
+                        .next_code(seg_first + 1)
+                        .and_then(|n| self.next_code(n + 1))
+                        .is_some_and(|n| self.is_punct(n, b'.'))
+                {
+                    self.bump()?;
+                    self.bump()?;
+                    self.bump()?;
+                    break;
+                }
+                self.collect_attrs()?;
+                let seg_first = self.peek()?;
+                // Self parameter?
+                if !self.try_parse_self_param() {
+                    if anonymous && !self.segment_has_type_colon() {
+                        self.parse_type()?;
+                    } else {
+                        let leaves = self.leaves.len();
+                        let pattern = self.parse_pattern(None)?;
+                        self.leaves.truncate(leaves);
+                        if !self.peek_single_colon() {
+                            return None;
+                        }
+                        self.bump()?;
+                        let (tf, tl, shape) = self.parse_type()?;
+                        if let Some(ident) = pattern.plain_ident {
+                            self.bindings.push(RawBinding {
+                                name: self.tok_text(ident).to_owned(),
+                                typed: Some(TypedBinding {
+                                    range: (tf, tl),
+                                    shape,
+                                    scope_frames: self.ancestors(),
+                                }),
+                                ctor_type: None,
+                                range_type: None,
+                                variant: false,
+                                variant_path: None,
+                                variant_index: 0,
+                                variant_scrutinee: None,
+                                call_text: None,
+                                call_try: false,
+                                position: self.byte_of(seg_first),
+                                line: self.toks[seg_first].line,
+                                vis: Vis::Generic {
+                                    end: self.end_of(tl.saturating_sub(1)),
+                                    local: false,
+                                    ancestors: self.ancestors(),
+                                },
+                            });
+                        }
+                    }
+                }
+                if self.peek_is_punct(b',') {
+                    self.bump()?;
+                    if self.peek_is_punct(b')') {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_punct(b')')?;
+        Some(())
+    }
+
     /// `self`, `&self`, `&'a mut self`, `mut self`, optionally `: Type`.
     /// Returns true when a self parameter was consumed.
     fn try_parse_self_param(&mut self) -> bool {
@@ -5911,9 +6074,7 @@ impl<'a> Parser<'a> {
             });
             if ok {
                 self.bump();
-                if self.peek_is_punct(b':')
-                    && self.peek2().is_none_or(|next| !self.is_punct(next, b':'))
-                {
+                if self.peek_single_colon() {
                     self.bump();
                     if self.parse_type().is_none() {
                         self.pos = save;
@@ -5994,6 +6155,7 @@ impl<'a> Parser<'a> {
             if !self.peek_is_punct(b')') {
                 let mut index = 0usize;
                 loop {
+                    self.collect_attrs()?;
                     if self.peek_word("pub") {
                         self.bump()?;
                         if self.peek_is_punct(b'(') {
@@ -6076,6 +6238,7 @@ impl<'a> Parser<'a> {
                 let mut index = 0u32;
                 if !self.peek_is_punct(b')') {
                     loop {
+                        self.collect_attrs()?;
                         let (tf, tl, _) = self.parse_type()?;
                         let text = self.tok_range_text(tf, tl);
                         self.variants.push(RawVariant {
@@ -6153,7 +6316,7 @@ impl<'a> Parser<'a> {
         self.record_declared(&trait_name);
         let params = self.parse_generic_params()?;
         self.emit_param_implements(&params, true);
-        if self.peek_is_punct(b':') && self.peek2().is_none_or(|next| !self.is_punct(next, b':')) {
+        if self.peek_single_colon() {
             self.bump()?;
             let bounds = self.parse_bounds()?;
             for bound in &bounds {
@@ -6192,7 +6355,7 @@ impl<'a> Parser<'a> {
         let params = self.parse_generic_params()?;
         self.emit_param_implements(&params, false);
         let mut has_bounds = false;
-        if self.peek_is_punct(b':') && self.peek2().is_none_or(|next| !self.is_punct(next, b':')) {
+        if self.peek_single_colon() {
             has_bounds = true;
             self.bump()?;
             self.parse_bounds()?;
@@ -6203,6 +6366,7 @@ impl<'a> Parser<'a> {
             has_default = true;
             self.bump()?;
             self.parse_type()?;
+            self.parse_where(WhereSink::Discard)?;
         }
         let semi = self.expect_punct(b';')?;
         if has_bounds && has_default {
@@ -6357,12 +6521,12 @@ impl<'a> Parser<'a> {
                     };
                 } else if self.is_punct(at, b':') {
                     state = match state {
-                        0 | 1 => 3,
+                        0 | 1 | 5 | 6 => 3,
                         3 => 4,
                         _ => return None,
                     };
                 } else if self.is_punct(at, b'{') {
-                    if state != 4 {
+                    if !matches!(state, 0 | 4 | 5 | 6) {
                         return None;
                     }
                     state = 5;
@@ -6377,7 +6541,7 @@ impl<'a> Parser<'a> {
                         _ => return None,
                     };
                 } else if self.is_punct(at, b'*') {
-                    if state != 4 {
+                    if !matches!(state, 0 | 4 | 5 | 6) {
                         return None;
                     }
                     state = 1;
@@ -6454,8 +6618,11 @@ impl<'a> Parser<'a> {
         if self.toks[name_tok].kind != Tok::Word {
             return None;
         }
-        let (open, close, _) = self.consume_group()?;
+        let (open, mut close, delim) = self.consume_group()?;
         self.macro_rule_facts(open + 1, close)?;
+        if delim != b'{' {
+            close = self.expect_punct(b';')?;
+        }
         self.push_def(
             self.tok_text(name_tok).to_owned(),
             SymKind::Macro,
@@ -6473,6 +6640,14 @@ impl<'a> Parser<'a> {
     fn parse_impl_item(&mut self, start_tok: usize) -> Option<()> {
         self.bump()?;
         let params = self.parse_generic_params()?;
+        // `impl !Send for Handle`, unlike `impl ! {}`
+        if self.peek_is_punct(b'!')
+            && self
+                .peek2()
+                .is_some_and(|next| !self.is_punct(next, b'{') && !self.is_word(next, "for"))
+        {
+            self.bump()?;
+        }
         let (first_first, first_last, _) = self.parse_type()?;
         let (trait_range, type_range) = if self.peek_word("for") {
             self.bump()?;
@@ -6709,6 +6884,10 @@ pub fn extract(
         return None;
     }
     let mut parser = Parser::new(source, hooks)?;
+    if source.starts_with(b"#!") && !text[2..].trim_start().starts_with('[') {
+        let line = parser.line_starts.get(1).copied().unwrap_or(u32::MAX);
+        parser.pos = parser.toks.partition_point(|token| token.start < line);
+    }
     let file_frame = parser.push_frame(FKind::File, 0);
     parser.parse_decl_list(ItemCtx::Top, false)?;
     let len = u32::try_from(source.len()).unwrap_or(u32::MAX);
@@ -7466,14 +7645,12 @@ impl<'a> Parser<'a> {
         }
         let mut envs: Vec<EnvRead> = Vec::new();
         for env in env_by_position.into_values() {
-            if let Some(scope) = self.scope_of(env.position, &ranges, &symbols) {
-                envs.push(EnvRead {
-                    name: env.name,
-                    scope: Some(scope),
-                    line: env.line,
-                    access: EnvAccess::Read,
-                });
-            }
+            envs.push(EnvRead {
+                scope: self.scope_of(env.position, &ranges, &symbols),
+                name: env.name,
+                line: env.line,
+                access: EnvAccess::Read,
+            });
         }
         envs.sort_by_key(|env| (env.line, env.name.clone(), env.scope, env.access));
         let facts = crate::domain::facts::Facts {

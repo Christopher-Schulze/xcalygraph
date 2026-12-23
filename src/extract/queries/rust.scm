@@ -51,6 +51,8 @@
     (type_parameter name: (type_identifier) @name) @reference.implement))
   (type_item type_parameters: (type_parameters
     (type_parameter name: (type_identifier) @name) @reference.implement))
+  (associated_type type_parameters: (type_parameters
+    (type_parameter name: (type_identifier) @name) @reference.implement))
 ]
 [
   (struct_item type_parameters: (type_parameters
@@ -126,6 +128,7 @@
 (extern_crate_declaration (visibility_modifier)? @import.reexport name: (identifier) @import.path alias: (identifier)? @import.alias) @import
 
 (call_expression function: (identifier) @name) @reference.call
+(call_expression function: (scoped_identifier !path name: (identifier) @name)) @reference.call
 (call_expression
   function: (scoped_identifier path: (_) @qualifier name: (identifier) @name)) @reference.call
 (call_expression
@@ -155,6 +158,8 @@
   macro: (scoped_identifier path: (_) @qualifier name: (identifier) @name)) @reference.call
 (type_identifier) @name @reference.type
 (scoped_type_identifier path: (_) @qualifier name: (type_identifier) @name) @reference.type
+(generic_type_with_turbofish
+  type: (scoped_identifier path: (_) @qualifier name: (identifier) @name)) @reference.type
 
 (parameter pattern: (identifier) @binding.name type: (_) @binding.type) @binding
 (let_declaration pattern: (identifier) @binding.name) @binding
@@ -223,7 +228,19 @@
   (mut_pattern (identifier) @binding.name @binding.leaf @binding)
   (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
 ])
-(reference_pattern (identifier) @binding.name @binding.leaf @binding)
+(reference_pattern [
+  (identifier) @binding.name @binding.leaf @binding
+  (ref_pattern (identifier) @binding.name @binding.leaf @binding)
+  (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
+])
+(for_expression pattern: [
+  (ref_pattern (identifier) @binding.name @binding.leaf @binding)
+  (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
+])
+(let_declaration pattern: [
+  (ref_pattern (identifier) @binding.name @binding.leaf @binding)
+  (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
+])
 (match_pattern !condition . [
   (identifier) @binding.name @binding.leaf @binding
   (ref_pattern (identifier) @binding.name @binding.leaf @binding)
@@ -266,8 +283,8 @@
 (let_declaration value: (identifier) @name @reference.value)
 (return_expression (identifier) @name @reference.value)
 (reference_expression value: (identifier) @name @reference.value)
-(tuple_expression (identifier) @name @reference.value)
-(array_expression (identifier) @name @reference.value)
+((tuple_expression (identifier) @name @reference.value) (#not-eq? @name "_"))
+((array_expression (identifier) @name @reference.value) (#not-eq? @name "_"))
 (generic_function function: (identifier) @name @reference.value)
 ; A constant, unit struct or variant counts wherever an expression or pattern names it
 ; (`names_value` in `src/extract/lang/rust.rs`).
@@ -295,6 +312,12 @@
  (#match? @name "^[A-Z]")
  (#not-match? @name "^(Self|default|union)$"))
 (tuple_struct_pattern type: (scoped_identifier path: (identifier) @name)) @reference.type
+((scoped_type_identifier
+  path: (scoped_identifier
+    path: (_) @qualifier
+    name: (identifier) @name)) @reference.type
+ (#match? @name "^[A-Z]")
+ (#not-match? @name "^(Self|default|union)$"))
 ; `Enum::Variant { .. }` and associated types: the head names its type there, too.
 ((scoped_type_identifier path: (identifier) @name) @reference.type
  (#match? @name "^[A-Z]")

@@ -930,10 +930,10 @@ fn tagged_chain_of(
             }
         } else if rust && kind == "index_expression" {
             // `x[0]` is an element of `x`, `x[1..]` is `x` again.
-            if node
-                .named_child(1)
-                .is_none_or(|index| index.kind() != "range_expression")
-            {
+            if node.named_child(1).is_none_or(|index| {
+                // The grammar reads `x[..=end]` as an assignment to `..`.
+                index.kind() != "range_expression" && source[index.start_byte()] != b'.'
+            }) {
                 steps.push((facts::STEP_INDEX.to_owned(), false, tries));
                 tries = 0;
             }
@@ -1475,10 +1475,12 @@ fn collect(
                 && (rust_inside_use_tree(primary_node)
                     || (get("qualifier").is_some()
                         && primary_node.parent().is_some_and(|parent| {
-                            parent.kind() == "scoped_identifier"
-                                && parent
-                                    .child_by_field_name("path")
-                                    .is_some_and(|path| path.id() == primary_node.id())
+                            matches!(
+                                parent.kind(),
+                                "scoped_identifier" | "scoped_type_identifier"
+                            ) && parent
+                                .child_by_field_name("path")
+                                .is_some_and(|path| path.id() == primary_node.id())
                         })))
             {
                 continue;
@@ -4637,7 +4639,9 @@ fn type_argument_count(name: Node) -> u8 {
         .map_or(0, |list| {
             let mut inner = list.walk();
             list.named_children(&mut inner)
-                .filter(|argument| !argument.kind().contains("comment"))
+                .filter(|argument| {
+                    !argument.kind().contains("comment") && argument.kind() != "attribute_item"
+                })
                 .count()
         });
     u8::try_from(count).unwrap_or(facts::NO_ARITY - 1)
@@ -4712,7 +4716,9 @@ fn arity(call: Node) -> u8 {
             }
             let mut inner = list.walk();
             list.named_children(&mut inner)
-                .filter(|argument| !argument.kind().contains("comment"))
+                .filter(|argument| {
+                    !argument.kind().contains("comment") && argument.kind() != "attribute_item"
+                })
                 .count()
         })
         .sum();
@@ -5595,7 +5601,9 @@ pub fn type_name(text: &str) -> String {
             )
         })
         .unwrap_or(rest.len());
-    rest[..end].trim_end_matches(['?', '!']).to_owned()
+    // `Heap::<u8> { .. }` names its type arguments with `::<`.
+    let name = rest[..end].trim_end_matches(['?', '!']);
+    name.strip_suffix("::").unwrap_or(name).to_owned()
 }
 
 /// Owning wrappers of the Rust standard library, transparent in the types of values.
@@ -5918,7 +5926,7 @@ fn rust_scoped_value_is_covered_elsewhere(node: Node) -> bool {
             // `pub(in crate::extract)` restricts visibility to a module; the path is no
             // value use, and the fast path never scans the visibility modifier.
             "visibility_modifier" => return true,
-            "macro_invocation" => return true,
+            "macro_invocation" | "generic_type_with_turbofish" => return true,
             "call_expression" => {
                 return parent
                     .child_by_field_name("function")
