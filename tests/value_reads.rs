@@ -5,6 +5,7 @@ mod support;
 
 use std::error::Error;
 use std::fs;
+use std::path::Path;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
 
@@ -495,6 +496,126 @@ const LANGUAGES: &[Language] = &[
             "$env:limit",
         ],
     },
+    Language {
+        file: "a.jl",
+        source: "const limit = 5\nconst rows = [1, 2]\nfunction taken(xs, n)\n  BODY\nend\n",
+        reads: &[
+            "if n > limit; return 1; end",
+            "for i in 1:limit; use(i); end",
+            "return rows[limit]",
+            "\"at most $limit\"",
+            "\"at most $(limit + 1)\"",
+            "use(size = limit)",
+            "x = n > 1 ? limit : 0",
+            "map(x -> x + limit, xs)",
+            "use(; limit)",
+            "y = [x for x in xs if x < limit]",
+            "global limit = 3",
+            "global limit; limit += 1",
+            "use(xs)\n  limit",
+            "y::Vector{limit} = xs",
+            "a, b = limit, 2",
+            "use(\n    limit,\n  )",
+        ],
+        others: &[
+            "limit = n; return rows[limit]",
+            "local limit = n; use(limit)",
+            "local a, limit\n  use(limit)",
+            "for limit in xs; use(limit); end",
+            "for (a, limit) in xs; use(limit); end",
+            "for a in xs, limit in a; use(limit); end",
+            "map(limit -> limit + 1, xs)",
+            "map((a, limit) -> limit + 1, xs)",
+            "map(xs) do limit\n    use(limit)\n  end",
+            "map(xs) do a, limit\n    use(limit)\n  end",
+            "return xs.limit",
+            "use(limit = 1)",
+            "(limit = 1, b = 2)",
+            ":limit",
+            "\"at most \\$limit\"",
+            "raw\"$limit\"",
+            "a, limit = f(n); use(limit)",
+            "(a, limit) = f(n); use(limit)",
+            "limit += 1; use(limit)",
+            "limit::Int = 3; use(limit)",
+            "[limit for limit in xs]",
+            "@limit xs",
+            "try; use(n); catch limit; use(limit); end",
+            "# limit",
+        ],
+    },
+    Language {
+        file: "a.sh",
+        source: "#!/usr/bin/env bash\nlimit=5\ntaken() {\n  local n=$1\n  BODY\n}\n",
+        reads: &[
+            "echo \"$limit\"",
+            "echo \"${limit:-3}\"",
+            "[[ $n -gt $limit ]] && return 1",
+            "(( n > limit )) && return 1",
+            "echo $((limit+1))",
+            "for i in $(seq \"$limit\"); do echo \"$i\"; done",
+            "echo \"$(use \"$limit\")\"",
+            "limit=3",
+            "echo \"${#limit}\"",
+            "cat <<E\n$limit\nE",
+            "declare -g limit=3",
+            "echo \"${limit[0]}\"",
+        ],
+        others: &[
+            "local limit=3; echo \"$limit\"",
+            "local a limit; echo \"$limit\"",
+            "declare limit=3; echo \"$limit\"",
+            "echo '$limit'",
+            "echo limit",
+            "echo \"limit=3\"",
+            "make limit=3",
+            "limit=3 make",
+            "# $limit",
+            "cat <<'E'\n$limit\nE",
+            "echo \"\\$limit\"",
+        ],
+    },
+    Language {
+        file: "a.erl",
+        source: "-module(a).\n-define(limit, 5).\ntaken(X) ->\n  BODY\n",
+        reads: &[
+            "X > ?limit.",
+            "lists:seq(1, ?limit).",
+            "case X of ?limit -> 1; _ -> 2 end.",
+            "#row{size = ?limit}.",
+            "<<X:?limit>>.",
+            "[?limit | X].",
+        ],
+        others: &[
+            "limit.",
+            "\"?limit\" ++ X.",
+            "X. % ?limit",
+            "{$?, limit}.",
+            "'?limit'.",
+            "?MODULE:limit(X).",
+        ],
+    },
+    Language {
+        file: "a.ex",
+        source: "defmodule A do\n  @limit 5\n  def taken(n) do\n    BODY\n  end\nend\n",
+        reads: &[
+            "if n > @limit, do: 1",
+            "case n do\n      @limit -> 1\n    end",
+            "\"at most #{@limit}\"",
+            "~s(at most #{@limit})",
+            "fn x -> x + @limit end",
+            "%{size: @limit}",
+            "[?\", @limit]",
+        ],
+        others: &[
+            "\"at most @limit\"",
+            "# @limit",
+            "~S(#{@limit})",
+            "limit",
+            "\"\"\"\n    @limit\n    \"\"\"",
+            "%{limit: 1}",
+        ],
+    },
 ];
 
 /// Statements whose `show` answer is not `expected` about a use of `limit`.
@@ -835,6 +956,117 @@ fn a_type_argument_in_visual_basic_declares_nothing() -> TestResult {
         text.lines().any(|line| line.starts_with("> Row Row.vb:1")),
         "{text}"
     );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The names behind `> ` in the answer to `show name`.
+fn used_by(name: &str, root: &Path, tree: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+    let output = support::command(BINARY, root)
+        .args(["show", name, "-C"])
+        .arg(tree)
+        .output()?;
+    assert!(output.status.success(), "{name}: {output:?}");
+    Ok(String::from_utf8(output.stdout)?
+        .lines()
+        .filter_map(|line| line.strip_prefix("> "))
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect())
+}
+
+#[test]
+fn an_elixir_attribute_holds_in_its_module_from_its_line_on() -> TestResult {
+    let root = support::exclusive_dir("elixir-attributes")?;
+    let tree = root.join("tree");
+    fs::create_dir_all(&tree)?;
+    fs::write(
+        tree.join("a.ex"),
+        "defmodule A do\n  def early, do: @limit\n  @limit nil\n  @doc \"rows\"\n  def late, do: @limit\n  def limit(x), do: x\n  defmodule Inner do\n    def nested, do: @limit\n  end\nend\ndefmodule B do\n  def other, do: @limit\nend\n",
+    )?;
+    for (name, expected) in [
+        ("A.early", &[][..]),
+        ("A.late", &["A.limit"]),
+        ("nested", &[]),
+        ("B.other", &[]),
+        // `@limit nil` is no call of the function `limit`.
+        ("A", &[]),
+    ] {
+        assert_eq!(used_by(name, &root, &tree)?, expected, "{name}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn an_erlang_macro_comes_from_the_file_or_its_headers() -> TestResult {
+    let root = support::exclusive_dir("erlang-macros")?;
+    let tree = root.join("tree");
+    fs::create_dir_all(tree.join("src"))?;
+    fs::create_dir_all(tree.join("include"))?;
+    fs::write(
+        tree.join("include/row.hrl"),
+        "-include(\"deep.hrl\").\n-define(SHARED, 9).\n",
+    )?;
+    fs::write(tree.join("include/deep.hrl"), "-define(DEEP, 1).\n")?;
+    fs::write(
+        tree.join("src/a.erl"),
+        "-module(a).\n-include(\"row.hrl\").\n-define(OWN(X), X).\nown(X) -> ?OWN(X).\nshared() -> ?SHARED.\ndeep() -> ?DEEP.\n",
+    )?;
+    fs::write(
+        tree.join("src/b.erl"),
+        "-module(b).\nforeign() -> ?SHARED.\n",
+    )?;
+    for (name, expected) in [
+        ("own", &["OWN"][..]),
+        ("shared", &["SHARED"]),
+        ("deep", &["DEEP"]),
+        ("foreign", &[]),
+    ] {
+        assert_eq!(used_by(name, &root, &tree)?, expected, "{name}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn a_shell_variable_comes_from_the_script_or_a_sourced_one() -> TestResult {
+    let root = support::exclusive_dir("shell-variables")?;
+    let tree = root.join("tree");
+    fs::create_dir_all(&tree)?;
+    fs::write(
+        tree.join("conf.sh"),
+        "#!/usr/bin/env bash\nreadonly LIMIT=5\nROWS=(a b)\nLANG=C sort x\n",
+    )?;
+    fs::write(
+        tree.join("main.sh"),
+        "#!/usr/bin/env bash\nsource ./conf.sh\ntaken() { echo \"$LIMIT $HOME ${ROWS[@]} $LANG\"; }\n",
+    )?;
+    fs::write(
+        tree.join("other.sh"),
+        "#!/usr/bin/env bash\nforeign() { echo \"$LIMIT\"; }\n",
+    )?;
+    fs::write(tree.join("lib.rs"), "pub fn validate() {}\n")?;
+    fs::write(tree.join("check.sh"), "#!/usr/bin/env bash\nvalidate=1\n")?;
+    fs::write(tree.join("notes.md"), "Call `validate` first.\n")?;
+    // The word in the document names the function, not the variable of a script.
+    let output = support::command(BINARY, &root)
+        .args(["show", "notes.md", "-C"])
+        .arg(&tree)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(!text.contains("ambiguous"), "{text}");
+    assert_eq!(used_by("taken", &root, &tree)?, ["LIMIT", "ROWS"]);
+    assert_eq!(used_by("foreign", &root, &tree)?, Vec::<String>::new());
+    let output = support::command(BINARY, &root)
+        .args(["show", "taken", "-C"])
+        .arg(&tree)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    let environment: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("e ")?.split_whitespace().next())
+        .collect();
+    assert_eq!(environment, ["HOME", "LANG"], "{text}");
     fs::remove_dir_all(root)?;
     Ok(())
 }

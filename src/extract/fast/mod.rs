@@ -8,6 +8,8 @@
 
 #[cfg(feature = "lang-bash")]
 pub mod bash;
+#[cfg(feature = "lang-bash")]
+pub mod bash_variables;
 #[cfg(feature = "lang-c")]
 pub mod c;
 #[cfg(feature = "lang-elixir")]
@@ -20,6 +22,8 @@ pub mod go;
 pub mod java;
 #[cfg(feature = "lang-julia")]
 pub mod julia;
+#[cfg(feature = "lang-julia")]
+pub mod julia_reads;
 #[cfg(feature = "lang-kotlin")]
 pub mod kotlin;
 #[cfg(any(

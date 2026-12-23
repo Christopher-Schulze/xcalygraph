@@ -1,6 +1,7 @@
 doc "Deploy the service."
 sym 10-14 fn build parent=- owner= pub flags=0 sig="build()" doc=""
 sym 16-20 fn deploy parent=- owner= pub flags=0 sig="deploy()" doc=""
+sym 8-8 var TARGET parent=- owner= pub flags=0 sig="TARGET=\"${DEPLOY_TARGET:-staging}\"" doc=""
 import 5 "./lib/common.sh" names= alias=- reexport=false
 import 6 "silphscope:computed-source/.profile" names= alias=- reexport=false
 ref 12 Call cargo qualifier=- scope=build
@@ -9,6 +10,11 @@ ref 18 Call rsync qualifier=- scope=deploy
 ref 19 Call notify qualifier=- scope=deploy
 ref 22 Call deploy qualifier=- scope=-
 ref 12 Call build qualifier=silphscope:argument-of:cargo scope=build args=0
+ref 6 Value HOME qualifier=- scope=-
+ref 8 Value DEPLOY_TARGET qualifier=- scope=-
+ref 13 Value TARGET qualifier=- scope=build
+ref 18 Value REMOTE_HOST qualifier=- scope=deploy
+ref 19 Value TARGET qualifier=- scope=deploy
 env 6 HOME access=read scope=-
 env 8 DEPLOY_TARGET access=read scope=-
 env 18 REMOTE_HOST access=read scope=deploy

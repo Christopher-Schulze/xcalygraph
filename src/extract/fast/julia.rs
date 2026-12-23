@@ -16,7 +16,7 @@ type Bail<T> = Result<T, ()>;
 type BuiltRef = (Ref, bool, Vec<(u8, String)>);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum JTKind {
+pub(super) enum JTKind {
     Word,
     Num,
     Str,
@@ -28,10 +28,10 @@ enum JTKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct JTok {
-    kind: JTKind,
-    start: usize,
-    end: usize,
+pub(super) struct JTok {
+    pub(super) kind: JTKind,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 fn char_at(src: &str, pos: usize) -> Option<char> {
@@ -168,7 +168,7 @@ fn match_op(src: &str, pos: usize) -> Option<usize> {
     }
 }
 
-fn lex(source: &str) -> Bail<Vec<JTok>> {
+pub(super) fn lex(source: &str) -> Bail<Vec<JTok>> {
     use JTKind::*;
     let bytes = source.as_bytes();
     let mut out = Vec::new();

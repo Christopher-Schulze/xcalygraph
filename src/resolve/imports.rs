@@ -213,20 +213,51 @@ impl<'a> Index<'a> {
         }
     }
 
+    fn erlang_include(&self, file: u32, spec: &str) -> Option<u32> {
+        let name = spec.trim_start_matches("./");
+        [
+            name.to_owned(),
+            format!("../include/{name}"),
+            format!("include/{name}"),
+        ]
+        .iter()
+        .find_map(|candidate| self.file_by_path(file, candidate))
+        .filter(|&target| target != file)
+    }
+
+    /// `?LIMIT`: the macro of the file, else of the headers it includes, nearest first.
+    pub(super) fn erlang_macro(&self, file: u32, name: &str) -> Option<u32> {
+        let mut files = vec![file];
+        let mut next = 0;
+        while let Some(&current) = files.get(next) {
+            next += 1;
+            let Some(facts) = self.facts(current) else {
+                continue;
+            };
+            let found = self
+                .named_symbols(current, facts, name)
+                .find(|(_, symbol)| symbol.kind() == SymKind::Const && *symbol.name == *name);
+            if let Some((local, _)) = found {
+                return Some(self.base[current as usize] + local as u32);
+            }
+            for import in &facts.imports {
+                if import.spec.ends_with(".hrl")
+                    && let Some(header) = self.erlang_include(current, &import.spec)
+                    && !files.contains(&header)
+                {
+                    files.push(header);
+                }
+            }
+        }
+        None
+    }
+
     /// `-include("x.hrl")` (relative, `include/`), `-import(m, [...])`: `m`'s functions visible.
     pub(super) fn erlang_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
             let spec = import.spec.as_str();
             if spec.ends_with(".hrl") || spec.ends_with(".erl") {
-                let name = spec.trim_start_matches("./");
-                let target = [
-                    name.to_owned(),
-                    format!("../include/{name}"),
-                    format!("include/{name}"),
-                ]
-                .iter()
-                .find_map(|candidate| self.file_by_path(file, candidate));
-                if let Some(target) = target.filter(|&target| target != file) {
+                if let Some(target) = self.erlang_include(file, spec) {
                     imports.files.push((file, target));
                 }
                 continue;

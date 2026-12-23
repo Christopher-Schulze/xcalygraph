@@ -3,6 +3,12 @@
 //! every word that may be something else. The resolver decides which constant a word names.
 
 use super::engine::Spans;
+#[cfg(any(
+    feature = "lang-bash",
+    feature = "lang-elixir",
+    feature = "lang-erlang"
+))]
+use crate::domain::facts::{self, Symbol};
 use crate::domain::facts::{
     Facts, NO_ARITY, NO_BYTE, Ref, RefKind, SourceIdentity, SourceIdentityKind, SymKind,
 };
@@ -118,6 +124,11 @@ impl<'s> Reader<'s> {
         }
     }
 
+    #[cfg(feature = "lang-julia")]
+    pub(super) fn scope(&self, start: usize) -> Option<u32> {
+        self.scopes.at(start)
+    }
+
     pub(super) fn candidate(&self, word: &str) -> bool {
         self.values.contains(word) || self.imported.contains(word) || is_constant_name(word)
     }
@@ -195,7 +206,50 @@ impl<'s> Reader<'s> {
     }
 }
 
-fn value(name: &str, owner: Option<&str>, scope: Option<u32>, line: u32, byte: u32) -> Ref {
+/// A constant or variable whose declaration is one line, with the comment above it.
+#[cfg(any(
+    feature = "lang-bash",
+    feature = "lang-elixir",
+    feature = "lang-erlang"
+))]
+pub(super) fn line_symbol(
+    text: &str,
+    kind: SymKind,
+    name: &str,
+    start: usize,
+    line: u32,
+    comment: char,
+) -> Symbol {
+    let first = text[..start].rfind('\n').map_or(0, |end| end + 1);
+    let end = text[start..]
+        .find('\n')
+        .map_or(text.len(), |end| start + end);
+    let mut doc: Vec<&str> = text[..first]
+        .lines()
+        .rev()
+        .map(str::trim)
+        .take_while(|above| above.starts_with(comment) && !above.starts_with("#!"))
+        .map(|above| above.trim_start_matches(comment).trim())
+        .collect();
+    doc.reverse();
+    Symbol {
+        kind: Some(kind),
+        name: name.into(),
+        line,
+        end_line: line,
+        signature: facts::clip_space(text[first..end].trim(), 160).into(),
+        doc: facts::first_sentence(&doc.join(" ")).into(),
+        ..Symbol::default()
+    }
+}
+
+pub(super) fn value(
+    name: &str,
+    owner: Option<&str>,
+    scope: Option<u32>,
+    line: u32,
+    byte: u32,
+) -> Ref {
     Ref {
         kind: RefKind::Value,
         name: name.into(),
@@ -208,13 +262,13 @@ fn value(name: &str, owner: Option<&str>, scope: Option<u32>, line: u32, byte: u
 }
 
 /// The symbols around a byte, innermost first.
-struct Scopes<'s> {
+pub(super) struct Scopes<'s> {
     spans: &'s Spans,
     around: Vec<Option<u32>>,
 }
 
 impl<'s> Scopes<'s> {
-    fn new(spans: &'s Spans) -> Self {
+    pub(super) fn new(spans: &'s Spans) -> Self {
         let mut around: Vec<Option<u32>> = Vec::with_capacity(spans.len());
         for (index, &(start, _)) in spans.iter().enumerate() {
             let mut outer = index
@@ -230,7 +284,7 @@ impl<'s> Scopes<'s> {
         Scopes { spans, around }
     }
 
-    fn at(&self, byte: usize) -> Option<u32> {
+    pub(super) fn at(&self, byte: usize) -> Option<u32> {
         let behind = self.spans.partition_point(|&(start, _)| start <= byte);
         let mut symbol = behind
             .checked_sub(1)
@@ -243,7 +297,7 @@ impl<'s> Scopes<'s> {
         symbol
     }
 
-    fn hides(
+    pub(super) fn hides(
         &self,
         hidden: &FastSet<(Option<u32>, &str)>,
         byte: usize,
@@ -271,6 +325,7 @@ pub(super) fn is_constant_name(word: &str) -> bool {
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
+#[derive(PartialEq)]
 pub(super) enum Role {
     Read,
     Declared,

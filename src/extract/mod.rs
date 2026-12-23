@@ -47,6 +47,8 @@ pub mod json;
 pub mod lang;
 pub mod manifest;
 pub mod markdown;
+#[cfg(any(feature = "lang-elixir", feature = "lang-erlang"))]
+mod marked_constants;
 mod markup;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod narrowing;
@@ -89,7 +91,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 283;
+const EXTRACTION_VERSION: u32 = 284;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -511,6 +513,11 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         incomplete,
     } = parsed;
     #[cfg(feature = "lang-bash")]
+    if record.file_type == Some(FileType::Bash) && parsed_with_grammar && !incomplete {
+        let source = bats.as_ref().map_or(content, |bats| bats.bytes.as_slice());
+        fast::bash_variables::add(source, &spans, &mut facts);
+    }
+    #[cfg(feature = "lang-bash")]
     if let Some(bats) = &bats {
         bats.restore(&mut facts, &spans);
     }
@@ -561,6 +568,17 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         .filter(|_| parsed_with_grammar && !incomplete)
     {
         value_reads::add(file_type, content, &spans, &mut facts);
+    }
+    #[cfg(feature = "lang-julia")]
+    if record.file_type == Some(FileType::Julia) && parsed_with_grammar && !incomplete {
+        fast::julia_reads::add(content, &spans, &mut facts);
+    }
+    #[cfg(any(feature = "lang-elixir", feature = "lang-erlang"))]
+    if let Some(file_type) = record
+        .file_type
+        .filter(|_| parsed_with_grammar && !incomplete)
+    {
+        marked_constants::add(file_type, content, &spans, &mut facts);
     }
     if matches!(
         record.file_type,

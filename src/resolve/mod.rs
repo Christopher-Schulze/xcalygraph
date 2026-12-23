@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 243;
+pub const RESOLVE_VERSION: u32 = 244;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3975,10 +3975,12 @@ impl<'a> Index<'a> {
             if record.kind == SymKind::Heading {
                 return false;
             }
-            // `local text = ".."` is a name of its file only.
-            if record.kind == SymKind::Const
-                && !record.exported
-                && self.file_type(record.file) == Some(FileType::Lua)
+            // `local text = ".."` and a shell variable are names of their file only.
+            let names_value = matches!(record.kind, SymKind::Const | SymKind::Var);
+            let file_type = self.file_type(record.file);
+            if names_value
+                && (file_type == Some(FileType::Bash)
+                    || file_type == Some(FileType::Lua) && !record.exported)
             {
                 return false;
             }
@@ -4899,6 +4901,14 @@ impl<'a> Index<'a> {
             return self.bash_call(file, imports, reference);
         }
         let name = reference.name.as_str();
+        if reference.kind == RefKind::Value && self.file_type(file) == Some(FileType::Bash) {
+            return self.bash_variable(file, imports, name);
+        }
+        if reference.kind == RefKind::Value && self.file_type(file) == Some(FileType::Erlang) {
+            return self
+                .erlang_macro(file, name)
+                .map_or(Outcome::Unresolved, exact);
+        }
         if !wants_type
             && !wants_macro
             && reference.kind == RefKind::Call
@@ -7735,6 +7745,25 @@ impl<'a> Index<'a> {
         // Before the symbols move into the graph.
         let contract_edges = self.contract_edges();
         let members = self.member_pairs();
+        // A variable that a sourced script sets is no environment of the shell that reads it.
+        let sourced: HashSet<(usize, String)> = self
+            .file_imports
+            .iter()
+            .enumerate()
+            .filter(|(_, imports)| imports.bash.is_some())
+            .flat_map(|(file, imports)| {
+                let envs = self
+                    .facts(file as u32)
+                    .into_iter()
+                    .flat_map(|facts| &facts.envs);
+                envs.map(move |env| (file, imports, env.name.as_str()))
+            })
+            .filter(|&(file, imports, name)| {
+                let variable = self.bash_variable(file as u32, imports, name);
+                matches!(variable, Outcome::Targets(..))
+            })
+            .map(|(file, _, name)| (file, name.to_owned()))
+            .collect();
         // The peak of a large tree comes next: the lookup tables have served their purpose.
         self.by_name = HashMap::default();
         self.types_by_name = HashMap::default();
@@ -7859,6 +7888,9 @@ impl<'a> Index<'a> {
             let Some(facts) = facts else { continue };
             let base = self.base[file];
             for env in &facts.envs {
+                if !sourced.is_empty() && sourced.contains(&(file, env.name.clone())) {
+                    continue;
+                }
                 graph.envs.push(EnvSite {
                     name: env.name.clone(),
                     node: env

@@ -94,7 +94,7 @@ fn trap_scope(symbols: &[Symbol], line: u32) -> Option<u32> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Bk {
+pub(super) enum Bk {
     Word,
     RawStr,
     AnsiStr,
@@ -105,14 +105,15 @@ enum Bk {
 }
 
 #[derive(Clone, Copy)]
-struct Bt {
-    kind: Bk,
-    start: u32,
-    end: u32,
-    line: u32,
-    /// Variable-name byte range for `Bk::Var`, else unused.
-    name_start: u32,
-    name_end: u32,
+pub(super) struct Bt {
+    pub(super) kind: Bk,
+    pub(super) start: u32,
+    pub(super) end: u32,
+    pub(super) line: u32,
+    /// Variable-name byte range for `Bk::Var`; `name_end` is 1 for a word of code, 0 for text
+    /// in quotes.
+    pub(super) name_start: u32,
+    pub(super) name_end: u32,
 }
 
 enum Frame {
@@ -129,13 +130,15 @@ struct Heredoc {
     frame_depth: usize,
 }
 
-struct Lexer<'a> {
+pub(super) struct Lexer<'a> {
     src: &'a [u8],
     pos: usize,
     line: u32,
-    toks: Vec<Bt>,
+    pub(super) toks: Vec<Bt>,
     literals: Vec<(usize, usize)>,
-    bad: bool,
+    /// Names read in arithmetic and with a subscript (`${rows[0]}`): start, end, line.
+    pub(super) names: Vec<(u32, u32, u32)>,
+    pub(super) bad: bool,
     frames: Vec<Frame>,
     heredocs: Vec<Heredoc>,
     arith_depth: u32,
@@ -143,12 +146,18 @@ struct Lexer<'a> {
 }
 
 fn lex(src: &[u8]) -> (Vec<Bt>, Vec<(usize, usize)>, bool) {
+    let lexer = scan(src);
+    (lexer.toks, lexer.literals, lexer.bad)
+}
+
+pub(super) fn scan(src: &[u8]) -> Lexer<'_> {
     let mut lexer = Lexer {
         src,
         pos: 0,
         line: 1,
         toks: Vec::new(),
         literals: Vec::new(),
+        names: Vec::new(),
         bad: false,
         frames: vec![Frame::Code {
             subst: false,
@@ -159,7 +168,7 @@ fn lex(src: &[u8]) -> (Vec<Bt>, Vec<(usize, usize)>, bool) {
         in_test: false,
     };
     lexer.run();
-    (lexer.toks, lexer.literals, lexer.bad)
+    lexer
 }
 
 impl<'a> Lexer<'a> {
@@ -678,10 +687,29 @@ impl<'a> Lexer<'a> {
             self.bump();
         }
         self.emit(Bk::Word, at, line);
+        if let Some(word) = self.toks.last_mut() {
+            word.name_end = 1;
+        }
+        if self.arith_depth > 0 {
+            self.arithmetic_names(at, line);
+        }
         match &self.src[at..self.pos] {
             b"[[" => self.in_test = true,
             b"]]" => self.in_test = false,
             _ => {}
+        }
+    }
+
+    /// `n+limit` is one word to the shell.
+    fn arithmetic_names(&mut self, start: usize, line: u32) {
+        let mut at = start;
+        for part in
+            self.src[start..self.pos].split(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
+        {
+            if part.first().is_some_and(|byte| !byte.is_ascii_digit()) {
+                self.names.push((at as u32, (at + part.len()) as u32, line));
+            }
+            at += part.len() + 1;
         }
     }
 
@@ -826,6 +854,16 @@ impl<'a> Lexer<'a> {
             return;
         }
         let content = &self.src[content_start..self.pos.saturating_sub(1)];
+        let skipped = usize::from(matches!(content.first(), Some(b'#' | b'!')));
+        let length = content[skipped..]
+            .iter()
+            .take_while(|&&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            .count();
+        if content.get(skipped + length) == Some(&b'[') {
+            let start = content_start + skipped;
+            self.names
+                .push((start as u32, (start + length) as u32, line));
+        }
         let name = braced_name(content, content_start);
         if let Some((name_start, name_end)) = name {
             self.emit_var(at, line, name_start, name_end);
@@ -2252,14 +2290,14 @@ impl<'a> Skim<'a> {
 const DECLARATION_COMMANDS: &[&str] = &["declare", "export", "local", "readonly", "typeset"];
 
 /// Whether `text` is a plain shell variable name.
-fn shell_variable(text: &str) -> bool {
+pub(super) fn shell_variable(text: &str) -> bool {
     let mut bytes = text.bytes();
     matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// The variable name of an assignment word (`name=...` / `name+=...`), if any.
-fn assignment_name(text: &str) -> Option<&str> {
+pub(super) fn assignment_name(text: &str) -> Option<&str> {
     let eq = text.find('=')?;
     let name = text[..eq].strip_suffix('+').unwrap_or(&text[..eq]);
     if shell_variable(name) {

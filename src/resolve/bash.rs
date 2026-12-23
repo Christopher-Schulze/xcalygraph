@@ -241,6 +241,38 @@ impl Index<'_> {
         sources.segments.push(segment);
     }
 
+    /// `$LIMIT`: the variable of the script, else the one a sourced script sets.
+    pub(super) fn bash_variable(&self, file: u32, imports: &Imports, name: &str) -> Outcome {
+        let variable = |file: u32| {
+            let found = self
+                .named_symbols(file, self.facts(file)?, name)
+                .find(|(_, symbol)| {
+                    matches!(symbol.kind(), SymKind::Const | SymKind::Var) && *symbol.name == *name
+                });
+            found.map(|(local, _)| self.base[file as usize] + local as u32)
+        };
+        if let Some(own) = variable(file) {
+            return exact(own);
+        }
+        let segments = imports.bash.iter().flat_map(|sources| &sources.segments);
+        let mut found: Vec<(u32, bool)> = segments
+            .filter_map(|segment| Some((variable(segment.file)?, segment.certain)))
+            .collect();
+        found.sort_unstable();
+        found.dedup_by_key(|&mut (id, _)| id);
+        match found.as_slice() {
+            [] => Outcome::External,
+            &[(id, true)] => exact(id),
+            _ => Outcome::Targets(
+                found
+                    .iter()
+                    .map(|&(id, _)| (id, Confidence::Inferred))
+                    .collect(),
+                Confidence::Inferred,
+            ),
+        }
+    }
+
     /// Keep a definite binding plus all later conditional alternatives. The
     /// lookup uses indexed names, never a graph traversal per command.
     pub(super) fn bash_call(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
