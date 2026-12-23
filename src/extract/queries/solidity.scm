@@ -21,6 +21,11 @@
 (revert_statement error: (expression (identifier) @name)) @reference.call
 (modifier_invocation (identifier) @name) @reference.call
 (user_defined_type (identifier) @name) @reference.type
+; Every read name of an expression: `total += n`, `balances[msg.sender]`, `rows.length`.
+((expression . (identifier) @name .) @reference.value (#not-eq? @name "_"))
+((member_expression object: (identifier) @name) @reference.value (#match? @name "^[a-z_$]"))
+(parameter name: (identifier) @local)
+(variable_declaration name: (identifier) @local)
 
 (parameter type: (type_name (user_defined_type (identifier) @binding.type)) name: (identifier) @binding.name) @binding
 (variable_declaration type: (type_name (user_defined_type (identifier) @binding.type)) name: (identifier) @binding.name) @binding

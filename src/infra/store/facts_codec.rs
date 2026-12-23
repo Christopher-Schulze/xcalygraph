@@ -704,7 +704,9 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
         {
             return Err(DecodeError("Python callable import fallback"));
         }
-        if kind == SourceIdentityKind::PythonShadowedImport && identity != "shadowed" {
+        if kind == SourceIdentityKind::PythonShadowedImport
+            && !matches!(identity.as_str(), "shadowed" | "local")
+        {
             return Err(DecodeError("Python shadowed import"));
         }
         if matches!(

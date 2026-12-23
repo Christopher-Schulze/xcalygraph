@@ -462,6 +462,17 @@ pub fn detect(name: &str) -> Detection {
     Detection::Known(file_type)
 }
 
+/// Words of a `.h` file that C does not have.
+const CPP_WORDS: [&str; 7] = [
+    "class",
+    "namespace",
+    "template",
+    "constexpr",
+    "noexcept",
+    "typename",
+    "static_cast",
+];
+
 /// Decides an ambiguous suffix from the first 8 KiB; `cpp_sibling` is true when a C++ source
 /// with the same stem exists next to a `.h` file.
 pub fn resolve_ambiguous(ambiguous: Ambiguous, head: &[u8], cpp_sibling: bool) -> Option<FileType> {
@@ -471,11 +482,7 @@ pub fn resolve_ambiguous(ambiguous: Ambiguous, head: &[u8], cpp_sibling: bool) -
         Ambiguous::Header => {
             if text.contains("@interface") || text.contains("#import") {
                 Some(FileType::ObjC)
-            } else if has_word("class")
-                || has_word("namespace")
-                || has_word("template")
-                || cpp_sibling
-            {
+            } else if cpp_sibling || CPP_WORDS.iter().any(|word| has_word(word)) {
                 Some(FileType::Cpp)
             } else {
                 Some(FileType::C)
@@ -584,7 +591,7 @@ mod tests {
     #[test]
     fn ambiguous_suffixes_follow_content_markers() {
         use Ambiguous::*;
-        let cases: [(Ambiguous, &str, bool, Option<FileType>); 11] = [
+        let cases: [(Ambiguous, &str, bool, Option<FileType>); 12] = [
             (
                 Header,
                 "#import <Foundation/Foundation.h>",
@@ -593,6 +600,12 @@ mod tests {
             ),
             (Header, "namespace app { }", false, Some(FileType::Cpp)),
             (Header, "int add(int a);", true, Some(FileType::Cpp)),
+            (
+                Header,
+                "struct A { static constexpr int kMax = 5; };",
+                false,
+                Some(FileType::Cpp),
+            ),
             (Header, "int add(int a);", false, Some(FileType::C)),
             (Header, "int classify(int a);", false, Some(FileType::C)),
             (M, "@implementation Foo\n@end", false, Some(FileType::ObjC)),

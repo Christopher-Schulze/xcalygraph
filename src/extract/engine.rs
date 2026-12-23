@@ -6251,7 +6251,8 @@ fn doc_comment(node: Node, source: &[u8], python: bool) -> String {
     // A comment in front of the first statement of a block stands outside the statement list.
     let mut current = anchor.prev_named_sibling().or_else(|| {
         let list = anchor.parent()?;
-        (list.kind() == "statement_list").then(|| list.prev_named_sibling())?
+        (list.kind() == "statement_list" || python && list.kind() == "block")
+            .then(|| list.prev_named_sibling())?
     });
     while let Some(sibling) = current {
         let kind = sibling.kind();

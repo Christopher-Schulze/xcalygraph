@@ -476,7 +476,8 @@ pub enum SourceIdentityKind {
     PythonDirectImport,
     /// Import-indexed Python lexical owner and source range after the import.
     PythonImportScope,
-    /// Reference-indexed proof that a Python import name is shadowed or rebound.
+    /// Reference-indexed proof that a Python import name is shadowed or rebound (`shadowed`) or
+    /// that a local hides a definition of the file (`local`).
     PythonShadowedImport,
     /// Import-indexed continuation after a try whose exception handlers always exit.
     PythonImportAfterTry,

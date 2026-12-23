@@ -15,6 +15,16 @@
 ; Members of `extension T` belong to `T` (implementation block, like a Rust `impl`).
 (class_declaration declaration_kind: "extension" name: (user_type (type_identifier) @impl.type)) @impl
 (source_file (property_declaration name: (pattern (simple_identifier) @name)) @definition.variable)
+; Properties of the type itself: `static let limit = 5`.
+(property_declaration
+  (modifiers (property_modifier) @_static)
+  name: (pattern (simple_identifier) @name)
+  (#match? @_static "^(static|class)$")) @definition.variable
+(property_declaration
+  (modifiers (property_modifier) @_static)
+  (value_binding_pattern "let")
+  name: (pattern (simple_identifier) @name)
+  (#match? @_static "^(static|class)$")) @definition.constant
 ; Parameter types sit in repeated `name` fields: match them positionally.
 
 (import_declaration (identifier) @import.path) @import

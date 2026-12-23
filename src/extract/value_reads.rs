@@ -204,6 +204,7 @@ fn reads(words: &Words<'_>, spans: &Spans, facts: &Facts) -> Found {
         FileType::Dart | FileType::Groovy | FileType::Scala | FileType::Kotlin => Some('$'),
         _ => None,
     };
+    let php = file_type == FileType::Php;
     let mut found = Found::default();
     let mut reads: Vec<(usize, &str, u32)> = Vec::new();
     let mut members: FastSet<(Option<u32>, &str, &str)> = FastSet::default();
@@ -225,8 +226,10 @@ fn reads(words: &Words<'_>, spans: &Spans, facts: &Facts) -> Found {
             }
             continue;
         }
-        if file_type == FileType::Php
-            && let Some(owner) = words.php_owner(index)
+        if let Some(owner) = words.owner(index)
+            && (!matches!(owner, "this" | "self") || php || candidate(word))
+            && !import_lines.contains(&token.line)
+            && !(taken.contains(&(token.start, word)))
         {
             let scope = scopes.at(token.start as usize);
             if members.insert((scope, owner, word)) {
@@ -687,16 +690,50 @@ impl<'s> Words<'s> {
         }
     }
 
-    /// The type in front of a constant or enum case: `Limits::MAX`, `self::MAX`.
-    fn php_owner(&self, index: usize) -> Option<&'s str> {
-        let owner = index.checked_sub(3)?;
-        let named = self.tokens[index].kind == Tok::Word
+    /// The type in front of a constant or enum case: `Limits::MAX`, `self::MAX`, `Limits.MAX`.
+    fn owner(&self, index: usize) -> Option<&'s str> {
+        // `this->kLimit` in C++.
+        if self.file_type == FileType::Cpp
+            && index > 2
+            && self.operator(index - 2, "->")
+            && self.at(index - 3) == "this"
+            && self.tokens[index].kind == Tok::Word
+            && self.at(index + 1) != "("
+        {
+            return Some("this");
+        }
+        let paths = matches!(self.file_type, FileType::Php | FileType::Cpp);
+        let owner = index.checked_sub(if paths { 3 } else { 2 })?;
+        let joined = if paths {
+            self.operator(index - 2, "::")
+        } else {
+            self.before(index) == "."
+        };
+        let named = joined
+            && self.tokens[index].kind == Tok::Word
             && self.tokens[owner].kind == Tok::Word
-            && self.operator(index - 2, "::")
-            && self.before(owner) != "$"
             && self.at(index) != "class"
             && self.at(index + 1) != "(";
-        named.then(|| self.at(owner))
+        if !named {
+            return None;
+        }
+        let head = self.at(owner);
+        let before = self.before(owner);
+        // `row.Limits.MAX`, `std::Limits::MAX`: more than the type stands in front.
+        let whole = match self.file_type {
+            FileType::Php => before != "$",
+            _ => {
+                let own = if self.file_type == FileType::Swift {
+                    "self"
+                } else {
+                    "this"
+                };
+                (head == own || head.starts_with(|ch: char| ch.is_ascii_uppercase()))
+                    && !matches!(before, "." | "@" | "$")
+                    && !(paths && owner > 1 && self.operator(owner - 2, "::"))
+            }
+        };
+        whole.then_some(head)
     }
 
     /// Whether types follow their names: `val limit: Int`.

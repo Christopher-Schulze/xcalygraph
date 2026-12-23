@@ -21,6 +21,11 @@
   (initialized_identifier_list (initialized_identifier name: (identifier) @name))) @definition.variable
 (top_level_variable_declaration
   (static_final_declaration_list (static_final_declaration name: (identifier) @name))) @definition.constant
+; Fields of the class itself: `static const limit = 5`.
+(declaration "static"
+  (initialized_identifier_list (initialized_identifier name: (identifier) @name))) @definition.variable
+(declaration "static"
+  (static_final_declaration_list (static_final_declaration name: (identifier) @name))) @definition.constant
 
 (library_import (import_specification uri: (configurable_uri (uri (string_literal) @import.path)))) @import
 (library_import

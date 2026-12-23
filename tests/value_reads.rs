@@ -23,6 +23,7 @@ const LANGUAGES: &[Language] = &[
         file: "A.java",
         source: "class A {\n static final int limit = 5;\n static int[] table = {1};\n Object taken(java.util.List<Integer> xs, int n) {\n  BODY\n  return null;\n }\n}\n",
         reads: &[
+            "use(this.limit);",
             "use(table[limit]);",
             "int[] a = new int[limit];",
             "for (int i = 0; i < limit; i++) { }",
@@ -42,7 +43,7 @@ const LANGUAGES: &[Language] = &[
             "try { } catch (Exception limit) { use(table[limit]); }",
             "try (var limit = open()) { use(table[limit]); }",
             "int a = n, b = 2, limit = 3; use(table[limit]);",
-            "use(this.limit[0], xs.limit);",
+            "use(xs.limit);",
             "limit: for (;;) { break limit; }",
         ],
     },
@@ -433,6 +434,90 @@ const MEMBERS: &[Members] = &[
         "Token.total",
         &["Use.other"],
     ),
+    (
+        &[
+            (
+                "Limits.kt",
+                "package app\nobject Limits {\n  val low = 1\n  fun own(n: Int) = n > this.low\n}\nclass Row(val low: Int) {\n  fun bare() = low\n  fun shadow(Limits: Row) = Limits.low\n}\n",
+            ),
+            (
+                "Use.kt",
+                "package app\nclass Use {\n  fun other(n: Int) = n > Limits.low\n  fun index(n: IntArray) = n[Limits.low]\n}\n",
+            ),
+        ],
+        "Limits.low",
+        &["Limits.own", "Use.other", "Use.index"],
+    ),
+    (
+        &[(
+            "Row.kt",
+            "package app\nclass Row {\n  val top = 9\n  companion object {\n    val top = 1\n  }\n}\nclass Use {\n  fun other(n: Int) = n > Row.top\n}\nclass Free(val top: Int) { fun bare() = top }\n",
+        )],
+        "Row.top",
+        &["Use.other"],
+    ),
+    (
+        &[(
+            "limits.swift",
+            "struct Limits {\n  static let MAX = 5\n  let size = 1\n  func own(n: Int) -> Bool { return n > Self.MAX }\n}\nstruct Row {\n  let MAX: Int\n  func bare() -> Int { return self.MAX }\n}\nclass Use {\n  func other(n: Int) -> Bool { return n > Limits.MAX }\n  func index(n: [Int]) -> Int { return n[Limits.MAX] }\n}\n",
+        )],
+        "Limits.MAX",
+        &["Limits.own", "Use.other", "Use.index"],
+    ),
+    (
+        &[(
+            "limits.dart",
+            "class Limits {\n  static const max = 5;\n  bool own(int n) { return n > max; }\n}\nclass Row {\n  final int max;\n  Row(this.max);\n  int shadow(Row Limits) { return Limits.max; }\n}\nclass Use {\n  bool other(int n) { return n > Limits.max; }\n  int index(List<int> n) { return n[Limits.max]; }\n}\n",
+        )],
+        "Limits.max",
+        &["Limits.own", "Use.other", "Use.index"],
+    ),
+    (
+        &[
+            (
+                "limits.h",
+                "struct Limits {\n  static constexpr int kMax = 5;\n  int size;\n  bool own(int n) { return n > this->kMax; }\n};\n",
+            ),
+            (
+                "use.cpp",
+                "#include \"limits.h\"\nstruct Row { int kMax; };\nint index(int *n) { return n[Limits::kMax]; }\nbool other(int n) { return n > Limits::kMax; }\nint third(Row row) { return row.kMax; }\nint far() { return std::Limits::kMax; }\n",
+            ),
+        ],
+        "Limits.kMax",
+        &["Limits::own", "index", "other"],
+    ),
+    (
+        &[(
+            "limits.py",
+            "class Limits:\n    MAX = 5\n    low = 1\n\n    def own(self, n):\n        return n > self.MAX\n\n\ndef other(n):\n    return n[Limits.MAX]\n\n\ndef bare(MAX):\n    return MAX\n\n\ndef shadow(Limits):\n    return Limits.MAX\n",
+        )],
+        "Limits.MAX",
+        &["Limits.own", "other"],
+    ),
+    (
+        &[(
+            "limits.rb",
+            "class Limits\n  MAX = 5\n  def own(n)\n    n > self.class::MAX\n  end\nend\nclass Row\n  MAX = 6\n  def third(n)\n    n > self.class::MAX\n  end\nend\n",
+        )],
+        "Limits.MAX",
+        &["Limits.own"],
+    ),
+    (
+        &[(
+            "limits.groovy",
+            "class Limits {\n  static final int MAX = 5\n  boolean own(int n) { return n > this.MAX }\n}\n",
+        )],
+        "Limits.MAX",
+        &["Limits.own"],
+    ),
+    (
+        &[(
+            "own.sol",
+            "contract Base { uint256 internal total; }\ncontract Token is Base {\n  mapping(address => uint256) rows;\n  function get() public view returns (uint256) { return total; }\n  function add(uint256 n) public { total += n; }\n  function index() public view returns (uint256) { return rows[total]; }\n  function shadow(uint256 total) public pure returns (uint256) { return total; }\n  function local() public pure returns (uint256) { uint256 total = 1; return total; }\n}\n",
+        )],
+        "Base.total",
+        &["Token.get", "Token.add", "Token.index"],
+    ),
 ];
 
 #[test]
@@ -457,5 +542,50 @@ fn a_constant_of_a_type_is_read_behind_the_type() -> TestResult {
         assert_eq!(found, want, "{constant} in {}\n{card}", files[0].0);
         fs::remove_dir_all(root)?;
     }
+    Ok(())
+}
+
+/// Inside an object the type of its property leads calls; a parameter of that name hides it.
+#[test]
+fn a_call_on_a_property_of_an_object_keeps_its_receiver() -> TestResult {
+    let root = support::exclusive_dir("value-reads")?;
+    fs::write(
+        root.join("a.kt"),
+        "class Store {\n  fun open() {}\n}\nclass Other {\n  fun open() {}\n}\nobject Registry {\n  val first = Store()\n  fun inside() = first.open()\n  fun hidden(first: Other) = first.open()\n}\n",
+    )?;
+    let output = support::command(BINARY, &root)
+        .args(["show", "Store.open", "-C"])
+        .arg(&root)
+        .output()?;
+    let card = String::from_utf8(output.stdout)?;
+    let found: Vec<&str> = card
+        .lines()
+        .filter_map(|line| line.strip_prefix("< ")?.split(' ').next())
+        .collect();
+    assert_eq!(found, ["Registry.inside"], "{card}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A Python parameter or local hides the function or class of its name; `global` does not.
+#[test]
+fn a_python_local_hides_the_definition_of_the_file() -> TestResult {
+    let root = support::exclusive_dir("value-reads")?;
+    fs::write(
+        root.join("a.py"),
+        "def run():\n    pass\n\n\ndef given(run):\n    return run\n\n\ndef called(run):\n    return run()\n\n\ndef made():\n    run = open\n    return run()\n\n\ndef changed():\n    global run\n    run()\n    run = None\n\n\ndef real(other):\n    return run()\n",
+    )?;
+    let output = support::command(BINARY, &root)
+        .args(["show", "run", "-C"])
+        .arg(&root)
+        .output()?;
+    let card = String::from_utf8(output.stdout)?;
+    let mut found: Vec<&str> = card
+        .lines()
+        .filter_map(|line| line.strip_prefix("< ")?.split(' ').next())
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, ["changed", "real"], "{card}");
+    fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -68,6 +68,7 @@ pub fn extract(
         envs: Vec::new(),
         package: None,
         no_field_bodies: Vec::new(),
+        in_object: false,
         in_when: false,
     };
     if skim.parse_file().is_err() {
@@ -299,6 +300,8 @@ struct Skim<'a> {
     /// Per open class body: a `;` before the first member turns the grammar
     /// body into an enum body, which captures no fields.
     no_field_bodies: Vec<bool>,
+    /// The class body around the cursor belongs to an `object` declaration.
+    in_object: bool,
     /// Inside a `when` body: `->` separates entries there and nowhere else.
     in_when: bool,
 }
@@ -1492,11 +1495,14 @@ impl<'a> Skim<'a> {
         let mut body_start = None;
         let end = if self.punct_is(self.pos, b'{') {
             body_start = Some(self.byte_of(self.pos));
-            if info.is_enum && !interface {
+            let outer = std::mem::replace(&mut self.in_object, false);
+            let end = if info.is_enum && !interface {
                 self.parse_enum_body()?
             } else {
                 self.parse_block(Ctx::ClassBody)?.1
-            }
+            };
+            self.in_object = outer;
+            end
         } else {
             self.end_of(self.pos - 1)
         };
@@ -1614,7 +1620,11 @@ impl<'a> Skim<'a> {
                 return Err(());
             }
             body_start = Some(self.byte_of(self.pos));
-            self.parse_block(Ctx::ClassBody)?.1
+            let declared = name_index.is_some() || info.is_companion;
+            let outer = std::mem::replace(&mut self.in_object, declared);
+            let end = self.parse_block(Ctx::ClassBody)?.1;
+            self.in_object = outer;
+            end
         } else if name_index.is_some() || delegated {
             self.end_of(self.pos - 1)
         } else {
@@ -1737,7 +1747,10 @@ impl<'a> Skim<'a> {
                 return Err(());
             }
             body_start = Some(self.byte_of(self.pos));
-            self.parse_block(Ctx::ClassBody)?.1
+            let outer = std::mem::replace(&mut self.in_object, false);
+            let end = self.parse_block(Ctx::ClassBody)?.1;
+            self.in_object = outer;
+            end
         } else {
             self.end_of(self.pos - 1)
         };
@@ -2123,7 +2136,7 @@ impl<'a> Skim<'a> {
                 });
             }
         }
-        if ctx == Ctx::File
+        if (ctx == Ctx::File || info.is_const || (ctx == Ctx::ClassBody && self.in_object))
             && let Some(name_at) = name_index
         {
             self.defs.push(RawDef {

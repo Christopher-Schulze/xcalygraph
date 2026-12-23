@@ -3734,6 +3734,9 @@ impl<'a> Skim<'a> {
             let mut prim = 0usize;
             let mut structs = 0usize;
             let mut kws = 0usize;
+            let mut is_static = false;
+            let mut is_const = false;
+            let mut members: Vec<usize> = Vec::new();
             loop {
                 pos = self.sig(pos);
                 if pos >= close {
@@ -3766,6 +3769,8 @@ impl<'a> Skim<'a> {
                     return Err(());
                 }
                 if is_qualifier_or_storage(&word) {
+                    is_static |= word == "static";
+                    is_const |= word.starts_with("const");
                     if is_qualifier(&word) {
                         extend_type(
                             &mut type_range,
@@ -3875,6 +3880,13 @@ impl<'a> Skim<'a> {
                     {
                         candidate = Some(self.text_at(name_idx).to_owned());
                     }
+                    if is_static && self.cpp && !is_function {
+                        // `static Row **rows`, `static int &count`: rare, left to the grammar.
+                        let plain = !parenthesized
+                            && !self.punct(pos, b'&')
+                            && !(self.punct(pos, b'*') && self.punct(self.sig(pos + 1), b'*'));
+                        members.push(name_idx.filter(|_| plain).ok_or(())?);
+                    }
                     pos = self.sig(after);
                     if self.punct(pos, b':') {
                         pos = self.skip_field_width(pos + 1, close)?;
@@ -3890,6 +3902,23 @@ impl<'a> Skim<'a> {
                     break;
                 }
                 return Err(());
+            }
+            for name_idx in members {
+                self.defs.push(RawDef {
+                    name: self.text_at(name_idx).to_owned(),
+                    owner: String::new(),
+                    kind: if is_const {
+                        SymKind::Const
+                    } else {
+                        SymKind::Var
+                    },
+                    start: self.tokens[fstart].start as usize,
+                    end: self.tokens[pos - 1].end as usize,
+                    name_start: self.tokens[name_idx].start as usize,
+                    body_brace: None,
+                    doc: self.def_doc(fstart),
+                });
+                self.note()?;
             }
             if let (Some(name), Some((type_start, type_end))) = (candidate, type_range) {
                 self.raw_fields.push(RawField {

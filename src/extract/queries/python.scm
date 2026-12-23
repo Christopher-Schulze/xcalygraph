@@ -14,6 +14,10 @@
 (class_definition
   superclasses: (argument_list (attribute object: (_) @qualifier attribute: (identifier) @name)) @reference.inherit)
 ((expression_statement (assignment left: (identifier) @name)) @_top @definition.variable (#parent? @_top "module"))
+; Constants and enum members of a class: `MAX = 5`.
+(class_definition
+  body: (block (expression_statement (assignment left: (identifier) @name)) @definition.constant)
+  (#match? @name "^[A-Z][A-Z0-9_]+$"))
 ; Annotated class attributes (dataclasses, attrs, pydantic, typed classes) are fields.
 (class_definition
   body: (block (expression_statement (assignment left: (identifier) @field.name type: (type) @field.type) @field)))

@@ -12,6 +12,9 @@
 (function_declaration name: (identifier) @name) @definition.function
 (function_declaration (function_value_parameters) . (user_type) @return.type) @return
 (source_file (property_declaration (variable_declaration (identifier) @name)) @definition.variable)
+; Properties of an object exist once: `Limits.low`.
+(object_declaration (class_body (property_declaration (variable_declaration (identifier) @name)) @definition.variable))
+(companion_object (class_body (property_declaration (variable_declaration (identifier) @name)) @definition.variable))
 (property_declaration
   (modifiers (property_modifier) @_const)
   (variable_declaration (identifier) @name)

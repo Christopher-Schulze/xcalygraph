@@ -120,8 +120,6 @@ struct RawDef {
     docstring: Option<String>,
     /// Body raises only `NotImplementedError` (abstract stub flag candidate).
     stub: bool,
-    /// Enclosing suite block frame id, for doc-comment reachability.
-    block_frame: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -224,8 +222,6 @@ struct Frame {
     end: u32,
     /// Index into `Parser::frames` of the enclosing frame.
     parent: Option<usize>,
-    /// Statements parsed directly in this block/module frame.
-    stmt_count: u32,
 }
 
 /// A write node for the post-parse port: written names of one target subtree.
@@ -322,7 +318,8 @@ struct Parser<'a> {
     pp_imports: Vec<PpImport>,
     pp_lambdas: Vec<PpLambda>,
     pp_comps: Vec<PpComp>,
-    pp_externals: Vec<String>,
+    /// Names of `global` and `nonlocal` with their place.
+    pp_externals: Vec<(u32, String)>,
     pp_tries: Vec<TrySig>,
     /// Direct-module function definitions by start byte (undecorated only).
     pp_root_defs: Vec<u32>,
@@ -595,7 +592,6 @@ impl<'a> Parser<'a> {
             start,
             end: start,
             parent,
-            stmt_count: 0,
         });
         self.frame_stack.push(id);
         id
@@ -2660,15 +2656,6 @@ impl<'a> Parser<'a> {
             let outs = self.parse_statement(level, ctx)?;
             for out in outs {
                 self.stmt_ends.push(out.end);
-                if let Some(frame_id) = self
-                    .frame_stack
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&id| matches!(self.frames[id].kind, "block" | "module"))
-                {
-                    self.frames[frame_id].stmt_count += 1;
-                }
                 if first && !first_is_comment {
                     docstring = out.docstring;
                 }
@@ -2912,6 +2899,28 @@ impl<'a> Parser<'a> {
             self.bump()
         } else {
             bail()
+        }
+    }
+
+    /// Kind of the symbol that an assignment to `target` declares: a module variable or a class
+    /// constant such as `MAX = 5`.
+    fn value_kind(&self, ctx: Ctx, target: u32) -> Option<SymKind> {
+        let target = self.exprs[target as usize];
+        if target.kind != EK::Ident {
+            return None;
+        }
+        let constant = || {
+            let name = self.tok_text(target.tok as usize).as_bytes();
+            name.len() > 1
+                && name[0].is_ascii_uppercase()
+                && name
+                    .iter()
+                    .all(|byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+        };
+        match ctx {
+            Ctx::Module => Some(SymKind::Var),
+            Ctx::ClassBody if constant() => Some(SymKind::Const),
+            _ => None,
         }
     }
 
@@ -3163,7 +3172,7 @@ impl<'a> Parser<'a> {
             if is_global {
                 self.list_globals.push((self.toks[tok].start, name.clone()));
             }
-            self.pp_externals.push(name);
+            self.pp_externals.push((self.toks[tok].start, name));
             if self
                 .peek()
                 .is_some_and(|index| self.is_punct_tok(index, b','))
@@ -3460,13 +3469,13 @@ impl<'a> Parser<'a> {
         }
         self.walk_assignment_rhs(rhs)?;
         // Module-level variable definition from the outermost assignment.
-        if ctx == Ctx::Module && self.exprs[targets[0] as usize].kind == EK::Ident {
+        if let Some(kind) = self.value_kind(ctx, targets[0]) {
             self.tick()?;
             let target_expr = self.exprs[targets[0] as usize];
             let (start, _) = self.expr_range(targets[0]);
             self.defs.push(RawDef {
                 name: self.tok_text(target_expr.tok as usize).to_owned(),
-                kind: SymKind::Var,
+                kind,
                 start,
                 line_byte: start,
                 end: rhs_end,
@@ -3475,7 +3484,6 @@ impl<'a> Parser<'a> {
                 decorations: String::new(),
                 docstring: None,
                 stub: false,
-                block_frame: None,
             });
         }
         let sig = if level_count == 1
@@ -3771,11 +3779,11 @@ impl<'a> Parser<'a> {
             end: t_end,
             lambda_param: false,
         });
-        if ctx == Ctx::Module && target_expr.kind == EK::Ident {
+        if let Some(kind) = self.value_kind(ctx, target) {
             self.tick()?;
             self.defs.push(RawDef {
                 name: self.tok_text(target_expr.tok as usize).to_owned(),
-                kind: SymKind::Var,
+                kind,
                 start: t_start,
                 line_byte: t_start,
                 end: stmt_end,
@@ -3784,7 +3792,6 @@ impl<'a> Parser<'a> {
                 decorations: String::new(),
                 docstring: None,
                 stub: false,
-                block_frame: None,
             });
         }
         let sig = if target_expr.kind == EK::Ident && none_chain {
@@ -4154,7 +4161,6 @@ impl<'a> Parser<'a> {
             decorations: decorations.to_owned(),
             docstring: suite.docstring.clone(),
             stub,
-            block_frame: self.enclosing_block_frame(),
         });
         if !decorated && parent_is_class {
             let class_at_module = self
@@ -4409,7 +4415,6 @@ impl<'a> Parser<'a> {
             decorations: decorations.to_owned(),
             docstring: suite.docstring.clone(),
             stub: false,
-            block_frame: self.enclosing_block_frame(),
         });
         if root
             && suite.kinds.iter().all(|kind| {
@@ -5621,23 +5626,6 @@ fn ref_priority(kind: Option<RefKind>) -> u8 {
 
 impl<'a> Parser<'a> {
     fn doc_comment_for(&self, def: &RawDef) -> String {
-        // Comments above a suite block are siblings of the block, not of its
-        // first statement: the engine reaches them only when the block holds
-        // that single statement (anchor climb). First statement of a larger
-        // block therefore sees no comment doc, only its own docstring.
-        if let Some(frame) = def.block_frame.and_then(|id| self.frames.get(id))
-            && frame.stmt_count > 1
-        {
-            let between = self.stmt_ends.partition_point(|&end| end <= frame.start);
-            let is_first =
-                !(between < self.stmt_ends.len() && self.stmt_ends[between] < def.line_byte);
-            if is_first {
-                return match &def.docstring {
-                    Some(docstring) => crate::domain::facts::first_sentence(docstring),
-                    None => String::new(),
-                };
-            }
-        }
         let anchor_byte = def.line_byte;
         let mut expected_row = self.line_of_byte(anchor_byte);
         let mut lines: Vec<String> = Vec::new();
@@ -6346,14 +6334,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn enclosing_block_frame(&self) -> Option<usize> {
-        self.frame_stack
-            .iter()
-            .rev()
-            .copied()
-            .find(|&id| self.frames[id].kind == "block")
-    }
-
     fn owner_at(&self, parsed: &Parsed, position: u32) -> Option<u32> {
         import_owner_parsed(&parsed.spans, &parsed.facts.symbols, position)
     }
@@ -6441,21 +6421,7 @@ impl<'a> Parser<'a> {
                 end as usize,
             );
         }
-        let symbols = &parsed.facts.symbols;
-        // Duplicate top-level function names.
-        let mut name_counts: crate::domain::hash::FastMap<String, usize> =
-            crate::domain::hash::FastMap::default();
-        for symbol in symbols {
-            if symbol.kind == Some(SymKind::Fn) && symbol.parent.is_none() {
-                *name_counts.entry(symbol.name.to_string()).or_default() += 1;
-            }
-        }
-        let duplicates: FastSet<String> = name_counts
-            .iter()
-            .filter(|(_, count)| **count > 1)
-            .map(|(name, _)| name.clone())
-            .collect();
-        if parsed.facts.imports.is_empty() && duplicates.is_empty() {
+        if parsed.facts.symbols.is_empty() && parsed.facts.imports.is_empty() {
             return;
         }
         let mut identities: Vec<SourceIdentity> = parsed
@@ -6584,8 +6550,10 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        for name in self.pp_externals.clone() {
-            external_writes.insert(name);
+        let mut external_names: FastSet<(Option<u32>, String)> = FastSet::default();
+        for (position, name) in &self.pp_externals {
+            external_names.insert((self.owner_at(parsed, *position), name.clone()));
+            external_writes.insert(name.clone());
         }
         // Function/class definitions as writes of their parent scope. The
         // raw defs were taken by assemble; derive from the folded symbols.
@@ -6782,6 +6750,7 @@ impl<'a> Parser<'a> {
             .collect();
         // Shadowed-import references and callable fallbacks per reference.
         let mut shadowed_refs: FastSet<u32> = FastSet::default();
+        let defined = crate::extract::lang::python::module_names(&parsed.facts);
         for (index, reference) in parsed.facts.refs.iter().enumerate() {
             let head = reference
                 .qualifier
@@ -6790,6 +6759,23 @@ impl<'a> Parser<'a> {
                     qualifier.split('.').next().unwrap_or_default()
                 });
             if !imported.contains(head) {
+                if crate::extract::lang::python::hides_definition(
+                    &parsed.facts,
+                    &defined,
+                    reference,
+                    head,
+                    |owner| {
+                        writes.get(&owner).is_some_and(|names| names.contains(head))
+                            && !external_names.contains(&(owner, head.to_owned()))
+                    },
+                ) && let Ok(index) = u32::try_from(index)
+                {
+                    identities.push(SourceIdentity {
+                        kind: SourceIdentityKind::PythonShadowedImport,
+                        index,
+                        identity: "local".to_owned(),
+                    });
+                }
                 continue;
             }
             let callable = reference

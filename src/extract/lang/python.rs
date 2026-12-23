@@ -3,7 +3,8 @@
 
 use super::Pack;
 use crate::domain::facts::{
-    self, Coverage, FLAG_TEST, Import, RefKind, SourceIdentity, SourceIdentityKind, SymKind,
+    self, Coverage, FLAG_TEST, Facts, Import, Ref, RefKind, SourceIdentity, SourceIdentityKind,
+    SymKind,
 };
 use crate::domain::filetype::FileType;
 use crate::domain::hash::{FastMap, FastSet};
@@ -142,17 +143,8 @@ pub(in crate::extract) fn post_parse(
             );
         }
     }
-    if parsed.facts.imports.is_empty() {
-        let mut names = FastSet::default();
-        if !parsed
-            .facts
-            .symbols
-            .iter()
-            .filter(|symbol| symbol.parent.is_none() && symbol.kind() == SymKind::Fn)
-            .any(|symbol| !names.insert(symbol.name.as_str()))
-        {
-            return;
-        }
+    if parsed.facts.symbols.is_empty() && parsed.facts.imports.is_empty() {
+        return;
     }
     let mut identities = parsed
         .facts
@@ -237,6 +229,7 @@ pub(in crate::extract) fn post_parse(
     let mut context_managers = Vec::new();
     let mut none_chain: Option<(usize, Option<Node>)> = None;
     let mut external_writes: FastSet<&str> = FastSet::default();
+    let mut external_names: FastSet<(Option<u32>, &str)> = FastSet::default();
     let mut expression_writes: FastMap<&str, Vec<std::ops::Range<u32>>> = FastMap::default();
     for &node in nodes {
         let kind = node.kind();
@@ -364,7 +357,9 @@ pub(in crate::extract) fn post_parse(
             });
         }
         if matches!(kind, "global_statement" | "nonlocal_statement") {
+            let owner = import_owner(node.start_byte(), parsed);
             collect_written_names(node, source, &mut |name| {
+                external_names.insert((owner, name));
                 external_writes.insert(name);
             });
         }
@@ -594,6 +589,7 @@ pub(in crate::extract) fn post_parse(
         })
         .collect();
     let mut shadowed_refs = FastSet::default();
+    let defined = module_names(&parsed.facts);
     for (index, reference) in parsed.facts.refs.iter().enumerate() {
         let head = reference
             .qualifier
@@ -602,6 +598,17 @@ pub(in crate::extract) fn post_parse(
                 qualifier.split('.').next().unwrap_or_default()
             });
         if !imported.contains(head) {
+            if hides_definition(&parsed.facts, &defined, reference, head, |owner| {
+                writes.get(&owner).is_some_and(|names| names.contains(head))
+                    && !external_names.contains(&(owner, head))
+            }) && let Ok(index) = u32::try_from(index)
+            {
+                identities.push(SourceIdentity {
+                    kind: SourceIdentityKind::PythonShadowedImport,
+                    index,
+                    identity: "local".to_owned(),
+                });
+            }
             continue;
         }
         let callable = reference
@@ -671,6 +678,45 @@ pub(in crate::extract) fn post_parse(
     identities.dedup_by_key(|identity| (identity.kind, identity.index));
     parsed.facts.source_identities =
         (!identities.is_empty()).then(|| identities.into_boxed_slice());
+}
+
+/// Names of the functions, classes and variables at the top of the file.
+pub(in crate::extract) fn module_names(facts: &Facts) -> FastSet<Name> {
+    facts
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.parent.is_none())
+        .map(|symbol| symbol.name)
+        .collect()
+}
+
+/// Whether a parameter or local around the reference hides the definition `head` of the file:
+/// `def close(run): run()` beside `def run()`. An annotation is read outside the function.
+pub(in crate::extract) fn hides_definition(
+    facts: &Facts,
+    defined: &FastSet<Name>,
+    reference: &Ref,
+    head: &str,
+    written: impl Fn(Option<u32>) -> bool,
+) -> bool {
+    if reference.kind == RefKind::Type || !defined.contains(head) {
+        return false;
+    }
+    let mut owner = reference.scope;
+    let mut inner = false;
+    while let Some(symbol) = owner.and_then(|index| facts.symbols.get(index as usize)) {
+        // A class body hides its names from its methods.
+        if !(inner && symbol.kind() == SymKind::Class) && written(owner) {
+            // A function inside the function has the name itself.
+            return !facts
+                .symbols
+                .iter()
+                .any(|other| other.parent == owner && *other.name == *head);
+        }
+        inner |= symbol.kind().is_callable();
+        owner = symbol.parent;
+    }
+    false
 }
 
 /// Named ancestors of `node`, nearest first.

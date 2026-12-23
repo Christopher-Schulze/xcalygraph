@@ -77,6 +77,13 @@
 (enum_specifier name: (type_identifier) @name body: (_)) @definition.enum
 (enum_specifier name: (qualified_identifier scope: (_) @owner name: (type_identifier) @name) body: (_)) @definition.enum
 (enumerator name: (identifier) @name) @definition.constant
+; Data members of the class itself: `static constexpr int limit = 5`.
+((field_declaration (storage_class_specifier) @_static declarator: (field_identifier) @name) @definition.variable (#eq? @_static "static"))
+((field_declaration (storage_class_specifier) @_static declarator: (pointer_declarator declarator: (field_identifier) @name)) @definition.variable (#eq? @_static "static"))
+((field_declaration (storage_class_specifier) @_static declarator: (array_declarator declarator: (field_identifier) @name)) @definition.variable (#eq? @_static "static"))
+((field_declaration (storage_class_specifier) @_static (type_qualifier) @_const declarator: (field_identifier) @name) @definition.constant (#eq? @_static "static") (#match? @_const "^const"))
+((field_declaration (storage_class_specifier) @_static (type_qualifier) @_const declarator: (pointer_declarator declarator: (field_identifier) @name)) @definition.constant (#eq? @_static "static") (#match? @_const "^const"))
+((field_declaration (storage_class_specifier) @_static (type_qualifier) @_const declarator: (array_declarator declarator: (field_identifier) @name)) @definition.constant (#eq? @_static "static") (#match? @_const "^const"))
 (namespace_definition name: (namespace_identifier) @name) @definition.module
 (type_definition declarator: (type_identifier) @name) @definition.type
 (type_definition declarator: (pointer_declarator declarator: (type_identifier) @name)) @definition.type

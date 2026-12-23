@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 240;
+pub const RESOLVE_VERSION: u32 = 241;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2669,6 +2669,10 @@ impl<'a> Index<'a> {
         {
             return Some(found);
         }
+        // Ruby `self.class::MAX`.
+        if qualifier == "self.class" && self.file_type(file) == Some(FileType::Ruby) {
+            return Some(self.enclosing_members(file, scope, name));
+        }
         if self.file_type(file) == Some(FileType::Python)
             && let Some(found) =
                 imports.and_then(|imports| self.python_qualified(imports, qualifier, name))
@@ -3005,10 +3009,12 @@ impl<'a> Index<'a> {
             let julia_builtin = local_reference.filter(|&index| {
                 file_type == Some(FileType::Julia) && facts.is_julia_builtin_call(index)
             });
-            let python_shadowed = file_type == Some(FileType::Python)
-                && local_reference.and_then(|index| {
+            let python_shadowed = (file_type == Some(FileType::Python))
+                .then_some(local_reference)
+                .flatten()
+                .and_then(|index| {
                     facts.source_identity(SourceIdentityKind::PythonShadowedImport, index)
-                }) == Some("shadowed");
+                });
             let python_fallback = (file_type == Some(FileType::Python))
                 .then(|| {
                     local_reference.and_then(|index| {
@@ -3022,7 +3028,7 @@ impl<'a> Index<'a> {
                 .map(|identity| self.python_callable_import_fallback(facts, imports, identity));
             let python_import = if python_fallback.is_some() {
                 python_fallback
-            } else if python_shadowed {
+            } else if let Some(shadowed) = python_shadowed {
                 let receiver_bound = reference
                     .qualifier
                     .as_deref()
@@ -3031,7 +3037,11 @@ impl<'a> Index<'a> {
                         self.binding(file, reference.scope, head, reference.line, reference.byte)
                             .is_some()
                     });
-                (!receiver_bound).then_some(Outcome::Ambiguous)
+                (!receiver_bound).then_some(if shadowed == "local" {
+                    Outcome::External
+                } else {
+                    Outcome::Ambiguous
+                })
             } else {
                 (file_type == Some(FileType::Python)
                     && source_identity != Some("python-list-global"))
@@ -6402,8 +6412,9 @@ impl<'a> Index<'a> {
                 return Receiver::External;
             }
             Some((supers, Confidence::Exact))
-        } else if let Some(binding) =
-            self.binding(file, scope, head, reference.line, reference.byte)
+        } else if let Some(binding) = self
+            .binding(file, scope, head, reference.line, reference.byte)
+            .or_else(|| self.member_binding(file, scope, head))
         {
             #[cfg(feature = "lang-typescript")]
             if binding
@@ -7190,6 +7201,34 @@ impl<'a> Index<'a> {
             }
         }
         best.map(|(binding, _)| binding)
+    }
+
+    /// Type of the constant or variable `name` around `scope`: `val store = Store()` in an object
+    /// binds the name inside its own symbol. No local, so it never hides a declaration.
+    fn member_binding(&self, file: u32, scope: Option<u32>, name: &str) -> Option<&'a Binding> {
+        let facts = self.facts(file)?;
+        let (_, own) = self
+            .named_symbols(file, facts, name)
+            .filter(|(_, symbol)| {
+                matches!(symbol.kind(), SymKind::Var | SymKind::Const) && *symbol.name == *name
+            })
+            .filter_map(|(local, symbol)| {
+                let parent = symbol.parent;
+                let rank = match parent {
+                    None => usize::MAX,
+                    Some(parent) => scope_chain(facts, scope).position(|local| local == parent)?,
+                };
+                Some((rank, local))
+            })
+            .min()?;
+        let symbol = &facts.symbols[own];
+        let first = facts
+            .bindings
+            .partition_point(|binding| binding.line < symbol.line);
+        facts.bindings[first..]
+            .iter()
+            .take_while(|binding| binding.line <= symbol.end_line)
+            .find(|binding| binding.scope == Some(own as u32) && *binding.name == *name)
     }
 
     fn kotlin_receiver_binding(

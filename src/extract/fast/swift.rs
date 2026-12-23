@@ -2645,6 +2645,17 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_property(&mut self, start_idx: usize, ctx: Ctx) -> Bail<()> {
+        // `@static let` is an attribute.
+        let is_static = matches!(ctx, Ctx::TypeBody | Ctx::EnumBody)
+            && (start_idx..self.pos).any(|at| {
+                (self.word_is(at, "static") || self.word_is(at, "class"))
+                    && !(at > start_idx && self.punct_is(at - 1, b'@'))
+            });
+        let kind = if is_static && self.word_is(self.pos, "let") {
+            SymKind::Const
+        } else {
+            SymKind::Var
+        };
         self.pos += 1; // `var` / `let`
         let mut name_idx: Option<usize> = None;
         if self.pos < self.sig.len()
@@ -2688,8 +2699,7 @@ impl<'a> Skim<'a> {
         if self.punct_is(self.pos, b',') {
             return Err(());
         }
-        if ctx == Ctx::File
-            && self.hash_if_depth == 0
+        if (is_static || (ctx == Ctx::File && self.hash_if_depth == 0))
             && let Some(name_idx) = name_idx
         {
             let start_byte = self.byte_of(start_idx);
@@ -2698,7 +2708,7 @@ impl<'a> Skim<'a> {
                 start: start_byte,
                 end,
                 name: self.text_of(name_idx).to_owned(),
-                kind: SymKind::Var,
+                kind,
                 name_byte: self.byte_of(name_idx),
                 body_start: None,
                 doc: self.doc_for(start_byte, start_idx),
