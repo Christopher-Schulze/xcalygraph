@@ -1,7 +1,7 @@
 //! A function nested in a method body is a local function, not a method: calls to it
 //! resolve lexically (the glob.rs:1042 shape: unique same-file nested fn).
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

@@ -105,6 +105,17 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
     reused = cargo("build", "--locked", "-v", guarded=True)
     assert "Fresh silphscope" in reused.stderr
 
+    # An ordinary build in the shared target may leave artifacts of a source that is gone again.
+    other_time = source.stat().st_mtime_ns
+    source.write_text(first)
+    cargo("build", "--locked")
+    source.write_text(other)
+    os.utime(source, ns=(other_time, other_time))
+    stale_again = cargo("build", "--locked", "-v")
+    assert "Fresh silphscope" in stale_again.stderr and binary_output() == "FIRST dependency"
+    cargo("build", "--locked", guarded=True)
+    assert binary_output() == "OTHER dependency"
+
     failed = subprocess.run(["bash", str(root / "scripts/utils/verification-source.sh"),
                              "bash", "-c", "exit 7"], cwd=root, env=environment, capture_output=True, text=True)
     assert failed.returncode == 7

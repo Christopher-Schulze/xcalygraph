@@ -1,0 +1,7 @@
+# Builds and tests leave half of an eight-core machine to other work; a build that floods every core
+# is no faster once the machine runs out of memory. An explicit variable or flag wins.
+[build]
+jobs = 4
+
+[env]
+RUST_TEST_THREADS = "4"

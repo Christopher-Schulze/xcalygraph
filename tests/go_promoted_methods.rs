@@ -2,7 +2,7 @@
 //! shallower depth shadows deeper methods, same-depth ambiguity resolves to
 //! nothing, and promoted methods satisfy interfaces.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

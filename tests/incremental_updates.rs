@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-mod support;
+use crate::support;
 
 type TestResult = io::Result<()>;
 

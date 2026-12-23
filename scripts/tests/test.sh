@@ -32,9 +32,17 @@ work="$(mktemp -d "${REPO_ROOT}/.cache/test-gate.XXXXXXXX")"
 readonly work
 trap 'rm -rf -- "${work}"' EXIT
 mkdir "${work}/home" "${work}/temporary"
+# A test runs `go test`; without the host's cache it would compile the standard library each time.
+if command -v go >/dev/null; then
+  GOCACHE="$(go env GOCACHE)"
+  export GOCACHE
+fi
 export HOME="${work}/home" TMPDIR="${work}/temporary" XDG_CONFIG_HOME="${work}/home/config"
 export RUSTUP_HOME="${TOOLCHAIN_HOME}" CARGO_HOME="${PACKAGE_HOME}"
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 RUSTFLAGS="-Dwarnings"
+# Warnings fail the gate without changing the compiler flags: other flags would build every
+# dependency a second time.
+unset RUSTFLAGS
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 CARGO_BUILD_WARNINGS=deny
 
 required_tools=(cargo git python3)
 [[ "${mode}" == product ]] || required_tools+=(graphify shellcheck hyperfine jq rg rsync)
@@ -56,11 +64,12 @@ CARGO_BUILD_BUILD_DIR="${CARGO_TARGET_DIR}"
 export CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
 bash "${REPO_ROOT}/scripts/utils/verification-source.sh" \
   bash "${REPO_ROOT}/scripts/tests/test-execution.sh" "${work}" "${mode}"
-# The verification build stays, so the next gate compiles only what changed; a green gate removes it
-# when less than 8 GiB of disk are free.
-free_kib="$(df -Pk "${CARGO_TARGET_DIR}" | awk 'NR == 2 { print $4 }')"
-if (( free_kib < 8 * 1024 * 1024 )); then
-  case "${CARGO_TARGET_DIR}" in
-    */.silphscope-verification/*) rm -rf -- "${CARGO_TARGET_DIR}" ;;
-  esac
-fi
+# The build stays for the next gate and for ordinary work. Below 8 GiB of free disk a green gate
+# first removes the incremental state, which costs seconds to rebuild, then the whole build.
+short_of_disk() {
+  local free_kib
+  free_kib="$(df -Pk "${REPO_ROOT}" | awk 'NR == 2 { print $4 }')"
+  (( free_kib < 8 * 1024 * 1024 ))
+}
+if short_of_disk; then rm -rf -- "${CARGO_TARGET_DIR}"/*/incremental; fi
+if short_of_disk; then cargo clean --locked --target-dir "${CARGO_TARGET_DIR}"; fi

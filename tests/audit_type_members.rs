@@ -1,6 +1,6 @@
 //! An exported type is used when another file uses one of its members.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

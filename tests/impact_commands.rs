@@ -1,6 +1,6 @@
 //! End-to-end checks that `impact` emits runnable test commands from the query root.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;
@@ -130,6 +130,14 @@ fn decode_text_escapes(text: &str) -> io::Result<String> {
 
 fn execute(root: &Path, fixture: &Path, command: &str) -> io::Result<Output> {
     let mut shell = support::command("sh", fixture);
+    // The build cache of the host: with one below the fixture home `go test` compiles the standard
+    // library again.
+    let cache = std::process::Command::new("go")
+        .args(["env", "GOCACHE"])
+        .output()?;
+    if cache.status.success() {
+        shell.env("GOCACHE", String::from_utf8_lossy(&cache.stdout).trim());
+    }
     shell.arg("-c").arg(command).current_dir(root).output()
 }
 

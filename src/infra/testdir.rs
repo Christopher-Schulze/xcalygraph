@@ -62,6 +62,7 @@ impl Drop for TestDir {
 
 #[cfg(test)]
 mod tests {
+    #[allow(dead_code)]
     mod support {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
     }

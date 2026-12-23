@@ -60,10 +60,6 @@ fn dump_edges() -> Result<(), std::io::Error> {
     (root / "src/guard-input.txt").write_text("before\n")
 
     runner_source = (repo / "scripts/benchmarks/compare-depth.sh").read_text()
-    release_command = "cargo test -q --release --locked dump_edges -- --ignored >/dev/null"
-    debug_command = "cargo test -q --locked dump_edges -- --ignored >/dev/null"
-    assert runner_source.count(release_command) == 1
-    runner_source = runner_source.replace(release_command, debug_command, 1)
     (root / "scripts/benchmarks/compare-depth.sh").write_text(runner_source)
     for name in ("output-writer.sh",):
         shutil.copyfile(repo / "scripts/benchmarks" / name, root / "scripts/benchmarks" / name)
@@ -77,7 +73,7 @@ fn dump_edges() -> Result<(), std::io::Error> {
     environment.update(HOME=str(home), TMPDIR=str(temporary_directory), XDG_CONFIG_HOME=str(home / "config"),
                        CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
-                       CARGO_NET_OFFLINE="true", RUSTFLAGS="-Dwarnings",
+                       CARGO_NET_OFFLINE="true", CARGO_BUILD_WARNINGS="deny",
                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     subprocess.run(["git", "init", "-q", "-b", "main", str(root)], env=environment, check=True)
     subprocess.run(["git", "-C", str(root), "add", "."], env=environment, check=True)
@@ -116,7 +112,7 @@ fn dump_edges() -> Result<(), std::io::Error> {
         "depth runner reused stale dump_edges output after a same-mtime source edit"
 
     identity = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
-    target = root / "target/.silphscope-verification" / identity
+    target = root / "target"
     assert (target / ".silphscope-verification-owner").read_text() == \
         "silphscope-verification-v1\n" + identity + "\n"
     assert (target / ".silphscope-verification-source").read_text().splitlines()[-1].startswith("ok ")

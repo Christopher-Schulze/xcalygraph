@@ -7,6 +7,12 @@ description = "Agent Context Intelligence: dense, agent-readable code graphs and
 license = "MIT"
 repository = "https://github.com/Christopher-Schulze/xcalygraph"
 publish = false
+autotests = false
+
+# One program for all end-to-end tests: one link instead of one per file.
+[[test]]
+name = "end_to_end"
+path = "tests/end_to_end.rs"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -125,10 +131,16 @@ strip = true
 lto = "fat"
 codegen-units = 1
 
-# Disk: line numbers for our own panics only, no incremental store.
+# Release code without the slow link step, for tuning and the instruction guard.
+[profile.tuning]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
+
+# Disk: line numbers for our own panics only.
 [profile.dev]
 debug = "line-tables-only"
-incremental = false
 
 [profile.dev.build-override]
 opt-level = 3
@@ -137,3 +149,55 @@ opt-level = 3
 [profile.dev.package."*"]
 debug = false
 opt-level = 2
+
+# Expensive to optimize and idle in almost every test.
+[profile.dev.package.encoding_rs]
+opt-level = 0
+
+[profile.dev.package.lopdf]
+opt-level = 0
+
+[profile.dev.package.nom]
+opt-level = 0
+
+[profile.dev.package.office_oxide]
+opt-level = 0
+
+[profile.dev.package.quick-xml]
+opt-level = 0
+
+[profile.dev.package.ring]
+opt-level = 0
+
+[profile.dev.package.rustls]
+opt-level = 0
+
+[profile.dev.package.rustls-webpki]
+opt-level = 0
+
+[profile.dev.package.tar]
+opt-level = 0
+
+[profile.dev.package.ureq]
+opt-level = 0
+
+[profile.dev.package.ureq-proto]
+opt-level = 0
+
+[profile.dev.package.yaml-rust2]
+opt-level = 0
+
+[profile.dev.package.zip]
+opt-level = 0
+
+[profile.dev.package.syn]
+opt-level = 0
+
+[profile.dev.package.serde_derive]
+opt-level = 0
+
+[profile.dev.package.thiserror-impl]
+opt-level = 0
+
+[profile.dev.package.bytemuck_derive]
+opt-level = 0

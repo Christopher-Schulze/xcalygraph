@@ -1,6 +1,6 @@
 //! Go fields take precedence over promoted methods with the same name.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

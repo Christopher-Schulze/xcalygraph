@@ -1,6 +1,6 @@
 //! A declared type proves a receiver only when it names one value type.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

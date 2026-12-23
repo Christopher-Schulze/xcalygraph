@@ -2,7 +2,7 @@
 //! after an earlier write, a later write in a loop) has no proven type: its calls are inferred.
 //! Straight-line writes keep the last value exact.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

@@ -57,7 +57,7 @@ cp "${QUESTIONS}" "${WORK}/questions.tsv"
 cd "${REPO_ROOT}"
 
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
-BINARY="$(RUSTFLAGS="-Dwarnings" cargo build --locked --bin silphscope --message-format=json -q \
+BINARY="$(CARGO_BUILD_WARNINGS=deny cargo build --locked --bin silphscope --message-format=json -q \
   | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh")"
 readonly BINARY
 snapshot="$(env HOME="${WORK}/home" bash scripts/utils/prepare-corpus.sh "${ROOT}" "${REPO_ROOT}/.cache/corpus-snapshots")"
@@ -84,7 +84,7 @@ PYTHON
 printf 'test-profile-package-opt-level\t%s\n' "${OPT_LEVEL}" >> "${WORK}/identity.tsv"
 test_profile_args=(--config "profile.test.package.silphscope.opt-level=${OPT_LEVEL}")
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
-env HOME="${WORK}/home" RUSTUP_HOME="${RUSTUP_DIR}" CARGO_HOME="${CARGO_DIR}" RUSTFLAGS="-Dwarnings" \
+env HOME="${WORK}/home" RUSTUP_HOME="${RUSTUP_DIR}" CARGO_HOME="${CARGO_DIR}" CARGO_BUILD_WARNINGS=deny \
   SILPHSCOPE_BENCH_STORE="${stores[0]}" SILPHSCOPE_BENCH_QUESTIONS="${WORK}/questions.tsv" \
   SILPHSCOPE_BENCH_SAMPLES="${SAMPLES}" cargo test -v "${test_profile_args[@]}" --locked --bin silphscope \
   --message-format=json measure_query_compute -- --ignored --nocapture 2> "${WORK}/cargo.log" \

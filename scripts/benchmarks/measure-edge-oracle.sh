@@ -108,10 +108,8 @@ if [[ "${1:-}" == --sites ]]; then
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
   ( cd "${REPO_ROOT}" && cargo build --locked --bin silphscope )
   site_binary="${CARGO_TARGET_DIR}/debug/silphscope"
-  profile=(--profile dev)
 else
   site_binary=""
-  profile=(--release)
 fi
 
 mkdir -p "${REPO_ROOT}/.cache/edge-oracle"
@@ -142,7 +140,7 @@ for corpus in "$@"; do
     fi
     export SILPHSCOPE_DUMP_RESOLVED="${WORK}/${corpus}.resolved.tsv"
     SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${WORK}/${corpus}.edges.tsv" \
-      cargo test -q "${profile[@]}" --locked --bin silphscope resolve::tests::precision_tools::dump_edges -- --ignored --exact >/dev/null
+      cargo test -q --locked --bin silphscope resolve::tests::precision_tools::dump_edges -- --ignored --exact >/dev/null
   )
   index_corpus "${language}" "${copy}" "${WORK}/${corpus}.scip" > "${WORK}/${corpus}.index.log" 2>&1 || {
     echo "measure-edge-oracle.sh: ${corpus}: indexer failed; see ${WORK}/${corpus}.index.log" >&2

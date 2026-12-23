@@ -1,6 +1,6 @@
 //! An import reaches the declaration behind the export lines of the modules between them.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

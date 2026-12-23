@@ -1,6 +1,6 @@
 //! Real CLI output must obey byte budgets and retain actionable test commands.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

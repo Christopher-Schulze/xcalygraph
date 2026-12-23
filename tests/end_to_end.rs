@@ -1,0 +1,64 @@
+//! Every end-to-end test of the binary, in one test program: it links once and runs all of them on
+//! one set of test threads.
+
+mod support;
+
+mod analysis_coverage;
+mod audit_type_members;
+mod bash_options;
+mod budget_boundaries;
+mod callback_values;
+mod cli;
+mod commonjs_calls;
+mod contract_handlers;
+mod declared_names;
+mod declared_types;
+mod filesystem_coverage;
+mod former_name;
+mod go_field_shadow;
+mod go_multiple_fields;
+mod go_promoted_methods;
+mod go_reads;
+mod impact_commands;
+mod incremental_updates;
+mod index_corruption;
+mod java_multiple_fields;
+mod module_exports;
+mod office_documents;
+mod proof_chains;
+mod reassigned_receivers;
+mod receiver_types;
+mod review_regressions;
+mod rust_enum_variant_bindings;
+mod rust_long_chains;
+mod rust_name_resolution;
+mod rust_nested_fn_method;
+mod rust_test_entrypoints;
+mod search_diversity;
+mod signature_identity;
+mod type_members;
+mod typescript_aliases;
+mod typescript_keys;
+mod value_reads;
+
+/// Cargo no longer finds a new file here by itself, so a forgotten one would never run.
+#[test]
+fn every_test_file_is_part_of_this_program() -> std::io::Result<()> {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let own = std::fs::read_to_string(directory.join("end_to_end.rs"))?;
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if path.extension().is_some_and(|extension| extension == "rs") && name != "end_to_end" {
+            assert!(
+                own.lines().any(|line| line == format!("mod {name};")),
+                "tests/{name}.rs is missing in tests/end_to_end.rs"
+            );
+        }
+    }
+    Ok(())
+}

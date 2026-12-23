@@ -1,6 +1,6 @@
 //! Rust macro invocations and function calls occupy separate source namespaces.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

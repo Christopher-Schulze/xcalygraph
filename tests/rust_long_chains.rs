@@ -1,7 +1,7 @@
 //! Receiver chains longer than the qualifier text budget still resolve: extraction records
 //! the chain steps instead of clipped source text.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

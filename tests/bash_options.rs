@@ -1,6 +1,6 @@
 //! End-to-end Bash dispatch, source visibility, option facts and trap handlers.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

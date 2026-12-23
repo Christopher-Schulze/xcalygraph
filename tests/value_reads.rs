@@ -1,7 +1,7 @@
 //! A constant is used wherever an expression reads it, and never where a local, a parameter, a
 //! pattern or an argument name is spelled like it. One pass serves both extraction paths.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

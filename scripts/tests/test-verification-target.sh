@@ -86,6 +86,17 @@ with tempfile.TemporaryDirectory(prefix="verification-target.", dir=repo / ".cac
                                 capture_output=True, text=True, check=True)
         assert result.stdout.strip() == expected
 
+    # Without another target the checkout's own one serves, also when an ordinary build made it.
+    own_environment = {key: value for key, value in environment.items()
+                       if key not in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")}
+    own, own_helper = project("own")
+    subprocess.run(["cargo", "build", "--locked"], cwd=own, env=own_environment, capture_output=True, check=True)
+    for _ in range(2):
+        selected = resolve(own, own_helper, own_environment)
+        assert selected.stdout.strip() == str(own.resolve() / "target"), selected.stderr
+    assert (own / "target/.silphscope-verification-owner").is_file()
+    assert (own / "target/debug/checkout-fixture").is_file()
+
     blocked, blocked_helper = project("blocked")
     digest = hashlib.sha256(os.fsencode(blocked.resolve())).hexdigest()
     occupied = shared / ".silphscope-verification" / digest

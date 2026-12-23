@@ -8,7 +8,6 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Creates a new, exclusively owned test directory `<repo>/.cache/<label>-<pid>-<n>`; refuses a
 /// symlinked `.cache` and never reuses an existing directory.
-#[allow(dead_code)]
 pub fn exclusive_dir(label: &str) -> io::Result<PathBuf> {
     let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache");
     std::fs::create_dir_all(&cache)?;
@@ -30,7 +29,6 @@ pub fn exclusive_dir(label: &str) -> io::Result<PathBuf> {
 /// Puts an executable copy of `source` at `target`, for a test that starts it. A separate process
 /// writes it: a file this process holds open for writing leaks into a child another test thread
 /// forks at that moment, and Linux then refuses to start the program ("Text file busy").
-#[allow(dead_code)]
 pub fn place_program(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let output = Command::new("/bin/cp").arg(source).arg(target).output()?;
@@ -64,6 +62,8 @@ pub fn command(program: impl AsRef<OsStr>, fixture: &Path) -> Command {
         .env("XDG_CONFIG_HOME", fixture.join("config"))
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        // Fixtures are tiny and several tests run at once; a worker per core each only adds load.
+        .env("RAYON_NUM_THREADS", "2")
         .env("CARGO_TARGET_DIR", fixture.join("cargo-target"));
     command
 }
@@ -72,7 +72,6 @@ pub fn command(program: impl AsRef<OsStr>, fixture: &Path) -> Command {
 /// fingerprint eligibility. Keep both captures in the recent-entry window
 /// even if a process stalls. The rule file participates in the listing but
 /// excludes only itself, leaving every source file and its timestamps intact.
-#[allow(dead_code)]
 pub fn pin_fingerprint_window(root: &Path) -> io::Result<()> {
     if cfg!(target_os = "macos") {
         let path = root.join(".silphscopeignore");

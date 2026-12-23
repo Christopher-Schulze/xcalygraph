@@ -2,7 +2,8 @@
 # Fail when extraction or resolution cost grows faster than linearly with the input; the gate runs
 # this so a rescan per reference, import or file cannot pass unnoticed (the instruction guard sees
 # only its blessed corpus). Per case one generated tree at size N and 4N: linear work retires about
-# 4x the instructions, a quadratic pass about 16x; above MAX_RATIO the check fails.
+# 4x the instructions, a quadratic pass about 16x; above MAX_RATIO the check fails. Builds run on
+# one thread: idle workers spin and would add a load-dependent share.
 # Usage: scripts/benchmarks/check-scaling.sh BINARY
 # Where /usr/bin/time reports no retired instructions (Linux), it says so and passes.
 set -euo pipefail
@@ -108,7 +109,7 @@ PYTHON
 measure() {
   rm -rf -- "${work}/index"
   local count answer
-  count="$(SILPHSCOPE_INDEX_DIR="${work}/index" /usr/bin/time -l "${binary}" index -C "$1" 2>&1 >/dev/null |
+  count="$(RAYON_NUM_THREADS=1 SILPHSCOPE_INDEX_DIR="${work}/index" /usr/bin/time -l "${binary}" index -C "$1" 2>&1 >/dev/null |
     awk '/instructions retired/ { print $1 }')" || return
   if [[ "$1" == "${work}"/rust-chains-* ]]; then
     answer="$(SILPHSCOPE_INDEX_DIR="${work}/index" "${binary}" show run --json --all --read-only -C "$1")" || return

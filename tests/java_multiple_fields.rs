@@ -1,6 +1,6 @@
 //! Each name in a Java field declaration retains its declared type.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

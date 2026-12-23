@@ -1,6 +1,6 @@
 //! Rust test discovery must distinguish runnable tests from their helpers.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

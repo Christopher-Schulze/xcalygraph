@@ -1,6 +1,6 @@
 //! End-to-end field-list encoding, persistence and budget checks.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

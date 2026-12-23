@@ -1,7 +1,7 @@
 //! Calls and value uses reach their declaration through the type of the receiver: inherited over
 //! several levels, behind an alias, returned by a call or bound by a dynamic import.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Select an owned Cargo target unique to this checkout for verification.
+# Select an owned Cargo target unique to this checkout for verification: the checkout's own target/,
+# shared with ordinary builds so nothing compiles twice, or a directory of its own below a target
+# that lies elsewhere.
 # Usage: scripts/utils/verification-target.sh [--coverage-target|--coverage-build]
 set -euo pipefail
 if (( $# )) && ! { (( $# == 1 )) && [[ "$1" == --coverage-target || "$1" == --coverage-build ]]; }; then
@@ -34,7 +36,10 @@ try:
         if not base:
             raise ValueError("empty coverage directory")
     base = Path(base).resolve()
-    if base.name == identity and base.parent.name == category:
+    own = not sys.argv[2] and base == root / "target"
+    if own:
+        namespace, target = root, base
+    elif base.name == identity and base.parent.name == category:
         namespace, target = base.parent, base
     else:
         namespace, target = base / category, base / category / identity
@@ -54,9 +59,12 @@ try:
         raise ValueError("verification target ownership is unverified")
     marker = target / (category + "-owner")
     expected = (category[1:] + "-v1\n" + identity + "\n").encode()
+    # Ordinary builds and "cargo clean" create and remove the target of the checkout without a marker.
+    if own and not os.path.lexists(marker):
+        created = True
     if created:
-        with (target / "CACHEDIR.TAG").open("xb") as stream:
-            stream.write(b"Signature: 8a477f597d28d172789f06886806bc55\n")
+        if not os.path.lexists(target / "CACHEDIR.TAG"):
+            (target / "CACHEDIR.TAG").write_bytes(b"Signature: 8a477f597d28d172789f06886806bc55\n")
         with marker.open("xb") as stream:
             stream.write(expected)
     else:

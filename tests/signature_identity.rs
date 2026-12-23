@@ -1,6 +1,6 @@
 //! Diff identity must use complete, source-backed declarations rather than display signatures.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

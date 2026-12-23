@@ -203,7 +203,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
     old_build = (
         'build_binary() {\n'
         '  bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"\n'
-        '  RUSTFLAGS="-Dwarnings" cargo build --release --locked --bin silphscope --message-format=json -q \\\n'
+        '  CARGO_BUILD_WARNINGS=deny cargo build --release --locked --bin silphscope --message-format=json -q \\\n'
         '    | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh"\n'
         '}\n'
     )
@@ -238,7 +238,7 @@ with tempfile.TemporaryDirectory(prefix="benchmark-output-writer.", dir=repo / "
     cargo_command = (
         '  env CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-${HOME}/.rustup}" \\\n'
         '    HOME="${BENCHMARK_HOME}" SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${ours}" \\\n'
-        '    cargo test -q --release --locked dump_edges -- --ignored >/dev/null'
+        '    cargo test -q --locked dump_edges -- --ignored >/dev/null'
     )
     assert original_depth.count(cargo_command) == 1
     depth_source = original_depth.replace(cargo_command, '  : > "${ours}"', 1)

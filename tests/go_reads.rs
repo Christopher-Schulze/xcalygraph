@@ -1,7 +1,7 @@
 //! Package constants, variables and generic functions of Go are found wherever an expression
 //! reads or calls them, and a local of the same name hides them.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

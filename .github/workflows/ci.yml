@@ -28,7 +28,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: gate-dependencies-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml') }}
-          restore-keys: gate-dependencies-${{ runner.os }}-
+          key: gate-dependencies-v2-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml') }}
+          restore-keys: gate-dependencies-v2-${{ runner.os }}-
       - name: Gate
         run: scripts/tests/test.sh

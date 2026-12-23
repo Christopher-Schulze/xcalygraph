@@ -60,7 +60,7 @@ ours="${WORK}/edges.tsv"
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh"
   env CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-${HOME}/.rustup}" \
     HOME="${BENCHMARK_HOME}" SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${ours}" \
-    cargo test -q --release --locked dump_edges -- --ignored >/dev/null
+    cargo test -q --locked dump_edges -- --ignored >/dev/null
 )
 
 python3 -I - "${copy}/graphify-out/graph.json" "${ours}" "${SAMPLES}" <<'PYTHON'

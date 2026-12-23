@@ -1,7 +1,7 @@
 //! Incomplete analysis stays visible: answers that rest on absence name the files not analyzed,
 //! healthy repositories stay silent and one bad file never costs the other files' answers.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

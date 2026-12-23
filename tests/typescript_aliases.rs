@@ -1,6 +1,6 @@
 //! Path aliases resolve inside the project of the importing file, as `tsc` selects them.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

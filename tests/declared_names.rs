@@ -1,6 +1,6 @@
 //! Every name of a declaration is a symbol with its own line, and a use of the name leads to it.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

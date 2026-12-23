@@ -1,6 +1,6 @@
 //! `find` shows the edges that join its leading hits when no hit leads clearly.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

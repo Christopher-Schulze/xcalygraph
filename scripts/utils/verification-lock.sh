@@ -18,8 +18,9 @@ try:
     identity = hashlib.sha256(os.fsencode(root)).hexdigest()
     target = Path(os.environ["CARGO_TARGET_DIR"])
     descriptor = int(os.environ["SILPHSCOPE_VERIFICATION_FD"])
-    if (descriptor < 100 or not target.is_absolute() or target.name != identity
-            or target.parent.name != ".silphscope-verification" or target.is_symlink()
+    owned = target == root / "target" or (
+        target.name == identity and target.parent.name == ".silphscope-verification")
+    if (descriptor < 100 or not target.is_absolute() or not owned or target.is_symlink()
             or target.parent.is_symlink() or Path(os.environ["CARGO_BUILD_BUILD_DIR"]) != target):
         raise ValueError("invalid verification target")
     marker = target / ".silphscope-verification-owner"

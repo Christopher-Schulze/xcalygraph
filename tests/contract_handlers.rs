@@ -3,7 +3,7 @@
 //! `resolve<Field>` function requires resolver evidence (an owner or a
 //! resolver-named file). Exact-name OpenAPI links stay as they are.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

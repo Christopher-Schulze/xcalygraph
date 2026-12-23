@@ -1,6 +1,6 @@
 //! Source-proven CommonJS callable exports, with ambiguity and scope controls.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

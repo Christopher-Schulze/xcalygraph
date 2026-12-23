@@ -1,6 +1,6 @@
 //! False facts and false absences found by source review, one reproduction each.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

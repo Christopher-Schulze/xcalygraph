@@ -1,7 +1,7 @@
 //! Calls on enum-variant field bindings resolve through the declared variant field
 //! type: `Tool::Hammer(h) => h.hit()` reaches `Hammer::hit`, never a same-named decoy.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

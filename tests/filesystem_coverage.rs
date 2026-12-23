@@ -1,6 +1,6 @@
 //! Filesystem exploration must preserve source and configuration evidence.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

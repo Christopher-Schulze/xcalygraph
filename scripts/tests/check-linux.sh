@@ -11,7 +11,7 @@ for tool in cargo-zigbuild zig; do
   command -v "${tool}" >/dev/null || { echo "check-linux.sh: ${tool} is required" >&2; exit 1; }
 done
 readonly TARGET="x86_64-unknown-linux-gnu"
-export RUSTFLAGS="-Dwarnings"
+export CARGO_BUILD_WARNINGS=deny
 bash scripts/utils/check-build-space.sh --profile debug
 cargo-zigbuild clippy --locked --all-targets --target "${TARGET}" -- -D warnings
 for features in "" lang-bash lang-javascript lang-typescript; do

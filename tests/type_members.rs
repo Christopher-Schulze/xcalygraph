@@ -1,6 +1,6 @@
 //! Whoever uses a member of a type uses the type: `show TYPE` and `impact TYPE` name them.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

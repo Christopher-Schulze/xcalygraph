@@ -17,9 +17,8 @@ readonly ROOTS="$1" BASELINE="$2" OUTPUT="$3"
 
 cd "${REPO_ROOT}"
 bash scripts/utils/check-build-space.sh
-# Facts do not depend on link-time optimization; the guard keeps its quick build.
-producer="$(CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-  cargo test --locked --release --no-run --bin silphscope --message-format=json 2>/dev/null |
+# Facts do not depend on the profile, so the test build of everyday work serves.
+producer="$(cargo test --locked --no-run --bin silphscope --message-format=json 2>/dev/null |
   jq -r 'select(.reason == "compiler-artifact" and .target.name == "silphscope" and .executable != null
     and (.target.kind | index("bin")) and .profile.test) | .executable' | tail -n 1)"
 [[ -x "${producer}" ]] || { echo "compare-edge-dumps.sh: no test binary" >&2; exit 1; }

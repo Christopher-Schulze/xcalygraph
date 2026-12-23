@@ -1,7 +1,7 @@
 //! Transition from the former name: what the updater of release 0.2.0 triggers, what `install`
 //! removes and what it must leave alone (`src/infra/former_name.rs`).
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

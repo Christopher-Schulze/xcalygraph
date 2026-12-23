@@ -1,6 +1,6 @@
 //! A natural-language question can name distinct operations in the same file.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

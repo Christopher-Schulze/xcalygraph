@@ -1,6 +1,6 @@
 //! End-to-end checks of the binary: stdout, stderr and exit codes.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;
@@ -1522,6 +1522,9 @@ fn release_packaging_preserves_foreign_files_and_rejects_conflicts() -> TestResu
 
     let dir = TempDir::new("release-packaging")?;
     let script = release_builder_fixture(&dir)?;
+    // Packaging copies whatever program it gets; compressing the debug build would take seconds.
+    let program = dir.0.join("program");
+    fs::write(&program, (0..=255).collect::<Vec<u8>>().repeat(16))?;
     let stage = dir.0.join("stage with spaces");
     let dist = dir.0.join("dist with spaces");
     fs::create_dir(&stage)?;
@@ -1536,7 +1539,7 @@ fn release_packaging_preserves_foreign_files_and_rejects_conflicts() -> TestResu
             .arg(&script)
             .arg(staging)
             .arg(name)
-            .arg(BINARY)
+            .arg(&program)
             .arg(destination)
             .env("CARGO_NET_OFFLINE", "true")
             .env("HOME", dir.0.join("home"))
@@ -1583,7 +1586,7 @@ fn release_packaging_preserves_foreign_files_and_rejects_conflicts() -> TestResu
     assert!(
         support::command("cmp", &dir.0)
             .arg("-s")
-            .arg(BINARY)
+            .arg(&program)
             .arg(packaged.join("silphscope"))
             .status()?
             .success()

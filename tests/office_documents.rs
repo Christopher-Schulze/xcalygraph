@@ -1,6 +1,6 @@
 //! Real application exports must be searchable through the installed command surface.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

@@ -37,8 +37,9 @@ def source_environment():
     return environment
 
 target = Path(os.environ["CARGO_TARGET_DIR"])
-if (not target.is_absolute() or target.name != identity or target.parent.name != ".silphscope-verification"
-        or target.is_symlink() or target.parent.is_symlink()
+own = target == root / "target"
+if (not target.is_absolute() or target.is_symlink() or target.parent.is_symlink()
+        or not own and (target.name != identity or target.parent.name != ".silphscope-verification")
         or Path(os.environ["CARGO_BUILD_BUILD_DIR"]) != target):
     raise SystemExit("verification-source.sh: target ownership or build directory is invalid")
 marker = target / ".silphscope-verification-owner"
@@ -134,13 +135,32 @@ def snapshot():
     build = {Path(name) for name in ("build.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")}
     return {"source": hash_paths(paths), "root": root_package, "packages": packages, "build": hash_paths(build)}
 
+def fingerprints(package):
+    # Cargo's record per built unit of the package. An ordinary build in the shared target leaves
+    # other records or later times than the last verified command did.
+    found = {}
+    for profile in PROFILES:
+        for directory in (target / profile / ".fingerprint").glob(package + "-*"):
+            found[f"{profile}/{directory.name}"] = sorted(
+                [item.name, item.stat().st_mtime_ns] for item in directory.iterdir())
+    return found
+
+def verified_fingerprints():
+    try:
+        recorded = json.loads(artifacts_path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    return recorded if isinstance(recorded, dict) else {}
+
 def append(stream, record):
     stream.seek(0, os.SEEK_END)
     stream.write(record + b"\n")
     stream.flush()
     os.fsync(stream.fileno())
 
+PROFILES = ("debug", "tuning", "release")
 state_path = target / ".silphscope-verification-source"
+artifacts_path = target / ".silphscope-verification-artifacts"
 flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
 try:
     descriptor = os.open(state_path, flags | os.O_CREAT | os.O_EXCL, 0o600)
@@ -184,25 +204,30 @@ with os.fdopen(descriptor, "r+b") as state:
         if not data.endswith(b"\n"):
             append(state, b"")
         append(state, b"start " + encoded)
-        if not reusable:
+        old_packages = previous["packages"] if previous is not None else {}
+        changed = [package for package, digest in current["packages"].items()
+                   if old_packages.get(package) != digest]
+        # Without its fingerprints Cargo compiles the root package again, whatever the file times
+        # say; rustc compares contents and reuses the incremental state of what did not change.
+        # The build script compiles whole grammars and names every file it reads, so it runs again
+        # only for a change of its own source, the dependencies or the toolchain. A unit another
+        # build wrote since the last verified command is never trusted.
+        keep_build = previous is not None and not changed and previous["build"] == current["build"]
+        verified = verified_fingerprints()
+        stale = []
+        for name, record in fingerprints(current["root"]).items():
+            built = any("build-script" in item for item, _ in record)
+            if verified.get(name) != record or not (reusable or keep_build and built):
+                stale.append(name)
+        if stale or not reusable:
             print("verification-source.sh: invalidating project artifacts", file=sys.stderr, flush=True)
-            old_packages = previous["packages"] if previous is not None else {}
-            changed = [package for package, digest in current["packages"].items()
-                       if old_packages.get(package) != digest]
-            # Without its fingerprints Cargo compiles the root package again, whatever the file times
-            # say; rustc compares contents and reuses the incremental state of what did not change.
-            # The build script compiles whole grammars and names every file it reads, so it runs again
-            # only for a change of its own source, the dependencies or the toolchain.
-            keep_build = previous is not None and not changed and previous["build"] == current["build"]
-            for profile in ("debug", "release"):
-                for fingerprint in (target / profile / ".fingerprint").glob(current["root"] + "-*"):
-                    built = any("build-script" in item.name for item in fingerprint.iterdir())
-                    if not (keep_build and built):
-                        shutil.rmtree(fingerprint)
-            if changed:
-                arguments = [part for package in changed for part in ("--package", package)]
-                subprocess.run(["cargo", "clean", "--locked", *arguments],
-                               cwd=root, env=source_environment(), check=True, pass_fds=(state.fileno(),))
+        for name in stale:
+            profile, directory = name.split("/")
+            shutil.rmtree(target / profile / ".fingerprint" / directory)
+        if changed:
+            arguments = [part for package in changed for part in ("--package", package)]
+            subprocess.run(["cargo", "clean", "--locked", *arguments],
+                           cwd=root, env=source_environment(), check=True, pass_fds=(state.fileno(),))
         child_env = source_environment()
         child_env.pop("SILPHSCOPE_VERIFICATION_FD", None)
         child_fd = state.fileno()
@@ -218,6 +243,8 @@ with os.fdopen(descriptor, "r+b") as state:
             raise SystemExit(result.returncode if result.returncode > 0 else 128 - result.returncode)
         if snapshot() != current:
             raise ValueError("verification inputs changed during the gate")
+        artifacts_path.unlink(missing_ok=True)
+        artifacts_path.write_text(json.dumps(fingerprints(current["root"]), sort_keys=True))
         append(state, b"ok " + encoded)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print("verification-source.sh: " + str(error), file=sys.stderr)

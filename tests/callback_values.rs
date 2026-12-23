@@ -1,6 +1,6 @@
 //! Callback values at module scope remain uses, without fabricated invocation edges.
 
-mod support;
+use crate::support;
 
 use std::error::Error;
 use std::fs;

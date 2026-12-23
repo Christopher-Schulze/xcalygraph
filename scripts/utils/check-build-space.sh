@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check the root, Cargo target and intermediate filesystems before a build.
-# Usage: scripts/utils/check-build-space.sh [--profile debug|release] [MIN_BUILD_KIB]
+# Usage: scripts/utils/check-build-space.sh [--profile debug|tuning|release] [MIN_BUILD_KIB]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && printf '%s.' "$PWD")"
@@ -10,7 +10,7 @@ readonly MIN_FREE_KIB=$((2 * 1024 * 1024))
 readonly REBUILD_KIB=$((1024 * 1024))
 
 usage() {
-  echo "usage: check-build-space.sh [--profile debug|release] [MIN_BUILD_KIB]" >&2
+  echo "usage: check-build-space.sh [--profile debug|tuning|release] [MIN_BUILD_KIB]" >&2
   exit 2
 }
 
@@ -19,7 +19,7 @@ clean_args=(--locked --package silphscope)
 if [[ "${1:-}" == --profile ]]; then
   case "${2:-}" in
     debug) clean_args+=(--profile dev) ;;
-    release) clean_args+=(--profile release) ;;
+    tuning | release) clean_args+=(--profile "$2") ;;
     *) usage ;;
   esac
   profile="$2"
