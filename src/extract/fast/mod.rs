@@ -753,7 +753,7 @@ mod tests {
         ),
         (
             "x.d.ts",
-            "declare function ambientFn(x: number): string;\ndeclare const ambientConst: number;\ninterface Declared { m(): void }\ndeclare class DeclClass { constructor(); method(): void }\n",
+            "declare function ambientFn(x: number): string;\ndeclare const ambientConst: number;\n/** Doc. */\ndeclare let one: A, two: B<C>;\ndeclare var host: { run(): void };\nexport declare const api: Api;\nexport declare var older: Api | null;\ndeclare namespace Space { const inner: A }\nfunction f() { declare const none: A }\ninterface Declared { m(): void }\ndeclare class DeclClass { constructor(); method(): void }\n",
         ),
         (
             "x.tsx",
@@ -1024,6 +1024,10 @@ mod tests {
         (
             "x.ts",
             "export type Hall<T extends { a: 1 } = { a: 1 }> = {\n  readonly row: Row\n  side?: Side<T>, many: Maybe<Row>[]; open(): void; run: (a: A) => B; [key: string]: unknown\n  deep: { row: Row\n    b: B }\n} & Base & { deep: D; plain: { label: string } };\nexport type Split =\n  | { kind: 1; row: Row }\n  | { kind: 2; row: Decoy };\nexport type Wire = Bus<{ close: () => void }>; type Bare = Pick<{ a: A }, 'a'> & X; type Fn = { (a: A): B; new (a: A): C };\nexport class Box { constructor(readonly row: Row, override side: Side, private readonly both: Maybe<Row>, plain: Row) {} field: Maybe<Row> = new Row(); one: Many<Row> = make() }\nfunction f({ side: { row }, many: [first, { deep }] }: Hall, { a = 1, b: { c } = d }: X): Side<A> { const { side: { row: r }, ...rest } = host.x; return r }\nconst g = ({ side: { row } }: Hall) => row.go(); const h = (x: { row: Row; n: number }[], y: Maybe<Row>): Maybe<Row> => y;\nexport const wire = make() as Wire; export const many: Many<Row> = make(); declare const amb: Stat; const set = new Set(rows); const kept = (host.row ??= new Row()); const both = c ? new Row<A>() : new api.Side(1); type = 3; x.type = 4;",
+        ),
+        (
+            "x.ts",
+            "import { Kind, api } from './k';\nconst T = { a: 1 }; enum E { A }\nexport interface Api { open: typeof open; far: typeof ns.open; odd: typeof open[]; q?: typeof open }\nfunction f(k: any) { switch (k) { case Kind.NAME: return 1; case E.A: return T.a } if (k === Kind.B && Kind . C || Kind?.D || Kind.\n E) return Kind.F.g; Kind.h(); new Kind.I(); Kind.j = 1; Kind.K++; `${Kind.L}`; delete Kind.M; Kind.N`x`; Kind.ét; Kind/**/.O; return { [Kind.Q]: Kind.R, ...api.s } }\nclass H extends Kind.Base<Kind.P> { t: Tracker = new Full(); readonly r: Tracker = new Full(); u: A | null = new Full(); v: any = new Full(); w: Part<X> = new Full(); static readonly x: Tracker = new Full(); y: Full = new Full() }\nlet a: Tracker = new Full(); const b: Tracker = new Full(), c: Tracker = make(), d: any = make(); let e: A | B = new A(); let g: Tracker = await make();",
         ),
         (
             "x.ts",

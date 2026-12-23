@@ -251,17 +251,42 @@ impl Index<'_> {
             return None;
         };
         // `const store = new Store()` is as certain as the class it names.
+        let symbols = match imports.names.get(head) {
+            Some(Target::Symbols(symbols)) => symbols.clone(),
+            Some(_) => Ids::new(),
+            None => self.own_symbols(file, head),
+        };
         let constructed = steps.is_empty()
-            && matches!(imports.names.get(head), Some(Target::Symbols(symbols)) if symbols
+            && !symbols.is_empty()
+            && symbols
                 .iter()
                 .filter_map(|symbol| self.returns.get(symbol)?.strip_prefix(facts::VALUE_PREFIX))
-                .all(|value| value.starts_with("new ") && value.matches("()").count() == 1));
+                .all(|value| value.starts_with("new ") && value.matches("()").count() == 1);
         let confidence = if constructed {
             Confidence::Exact
         } else {
             Confidence::Inferred
         };
         Some((types, confidence))
+    }
+
+    /// The function or class that a field `name: typeof open` of the type holds.
+    pub(super) fn typeof_field(&self, owner: u32, name: &str) -> Option<u32> {
+        let (part, declared) = self
+            .declaring_types(owner)
+            .into_iter()
+            .find_map(|part| Some((part, *self.field_types.get(&(part, name))?)))?;
+        let named = declared.strip_prefix(facts::TYPEOF_PREFIX)?;
+        let file = self.symbols[part as usize].file;
+        let symbols = match self.file_imports.get(file as usize)?.names.get(named) {
+            Some(Target::Symbols(symbols)) => symbols.clone(),
+            Some(_) => return None,
+            None => self.own_symbols(file, named),
+        };
+        match symbols.as_slice() {
+            &[symbol] => Some(symbol),
+            _ => None,
+        }
     }
 
     pub(super) fn is_ecmascript(&self, file: u32) -> bool {

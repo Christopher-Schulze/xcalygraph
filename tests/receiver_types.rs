@@ -2031,6 +2031,166 @@ fn everyday_types_are_followed_to_the_type_they_name() -> TestResult {
     Ok(())
 }
 
+/// A namespace that a file passes on leads to the module behind it.
+#[test]
+fn a_passed_on_namespace_leads_to_its_module() -> TestResult {
+    let root = support::exclusive_dir("receiver-namespaces")?;
+    write(
+        &root,
+        &[
+            (
+                "parts.ts",
+                "export const NAME = 'n'\nexport type NAME = typeof NAME\n\
+                 export interface Elem { go(): void }\nexport function make(): Elem { return null! }\n",
+            ),
+            (
+                "decoy.ts",
+                "export const NAME = 1\nexport interface Elem { go(): void }\nexport function make() {}\n",
+            ),
+            (
+                "kinds.ts",
+                "export * as Kind from './parts'\nexport type Kind = string\n",
+            ),
+            (
+                "index.ts",
+                "export { Kind } from './kinds'\nexport * from './tree'\n",
+            ),
+            (
+                "tree.ts",
+                "import type * as ast from './parts'\nexport type { ast }\nexport type { ast as tree }\n",
+            ),
+        ],
+    )?;
+    let (value, named) = ("NAME parts.ts:1", "NAME parts.ts:2");
+    let (go, make) = ("go parts.ts:3", "make parts.ts:4");
+    for (body, wanted) in [
+        ("return Kind.NAME", value),
+        ("return k === Kind.NAME", value),
+        ("switch (k) { case Kind.NAME: return 1 }", value),
+        ("return { [Kind.NAME]: 1 }", value),
+        ("const x: Kind.NAME = k", named),
+        ("Kind.make()", make),
+        ("Kind.make().go()", go),
+        ("const x: ast.Elem = k; x.go()", go),
+        ("const x: tree.Elem = k; x.go()", go),
+    ] {
+        let source = format!(
+            "import {{ Kind, ast, tree }} from './index'\nexport function taken(k: any) {{\n  {body}\n}}\n"
+        );
+        write(&root, &[("use.ts", &source)])?;
+        let other = if wanted == value { named } else { value };
+        assert_members(&root, "taken", &[wanted], &[other, "decoy.ts"])
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    for source in [
+        "import { Kind } from './index'\nexport function taken(Kind: any) { return 1 === Kind.NAME }\n",
+        "import { Kind } from './index'\nexport function taken() { return 1 === Kind.gone }\n",
+        "import { lost } from './index'\nexport function taken() { return 1 === lost.NAME }\n",
+    ] {
+        write(&root, &[("use.ts", source)])?;
+        assert_members(&root, "taken", &[], &["NAME", "decoy.ts"])
+            .map_err(|error| format!("{source}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// `declare const api: Api` is a symbol of its type, `open: typeof open` holds the function.
+#[test]
+fn ambient_constants_and_held_functions_are_followed() -> TestResult {
+    let root = support::exclusive_dir("receiver-ambient")?;
+    write(
+        &root,
+        &[(
+            "api.d.ts",
+            "export function open(): Row\nexport function shut(): void\nexport interface Row { go(): void }\n\
+             export class Fault { fix(): void }\n\
+             export interface Api { row: Row; copy(): Api; open: typeof open; shut: typeof shut; Fault: typeof Fault; odd: typeof Gone.shut }\n\
+             declare const api: Api\nexport declare let host: Api\nexport default api\n",
+        )],
+    )?;
+    let near = "import type { Row } from './api'\nclass Decoy { go() {} shut() {} open() {} fix() {} }\n\
+                declare var row: Row\nconst built: Decoy = make()\n";
+    let (go, decoy) = ("go api.d.ts:3", "use.ts:3");
+    for (body, wanted) in [
+        ("api.row.go()", go),
+        ("host.row.go()", go),
+        ("api.copy().row.go()", go),
+        ("row.go()", go),
+        ("api.shut()", "shut api.d.ts:2"),
+        ("api.open().go()", go),
+        ("const r = api.open(); r.go()", go),
+        ("new api.Fault()", "Fault api.d.ts:4"),
+        ("return api.Fault", "Fault api.d.ts:4"),
+    ] {
+        let source = format!(
+            "import api, {{ host }} from './api'\n{near}export function taken() {{\n  {body}\n}}\n"
+        );
+        write(&root, &[("use.ts", &source)])?;
+        assert_members(&root, "taken", &[wanted], &[decoy])
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    for body in [
+        "api.odd()",
+        "const api = other(); api.shut()",
+        "for (const host of n) host.shut()",
+    ] {
+        let source = format!(
+            "import api, {{ host }} from './api'\n{near}export function taken(n: any) {{\n  {body}\n}}\n"
+        );
+        write(&root, &[("use.ts", &source)])?;
+        assert_members(&root, "taken", &[], &["shut api.d.ts"])
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// `disk: Store = new Disk()` may hold any other store later, a constant never does.
+#[test]
+fn a_written_type_wins_where_the_value_may_change() -> TestResult {
+    let root = support::exclusive_dir("receiver-assignable")?;
+    let types = "export interface Store { open(): void }\nexport class Disk implements Store { open() {} }\n\
+                 export class Net implements Store { open() {} }\nexport function pick(): Disk { return new Disk() }\n\
+                 export class Host { kept: Store = new Disk(); either: Store | null = new Disk(); readonly fixed: Store = new Disk(); own: Disk = new Disk(); loose: any = new Disk() }\n";
+    write(&root, &[("store.ts", types)])?;
+    let (store, disk, net) = ("open store.ts:1", "open store.ts:2", "open store.ts:3");
+    for (body, wanted, unwanted) in [
+        ("h.kept.open()", &[store, disk, net][..], &[][..]),
+        ("h.either?.open()", &[store, disk, net], &[]),
+        ("h.fixed.open()", &[disk], &[store, net]),
+        ("h.own.open()", &[disk], &[store, net]),
+        ("h.loose.open()", &[disk], &[store, net]),
+        (
+            "let s: Store = new Disk(); s.open()",
+            &[store, disk, net],
+            &[],
+        ),
+        (
+            "const s: Store = new Disk(); s.open()",
+            &[disk],
+            &[store, net],
+        ),
+        (
+            "const s: Store = pick(); s.open()",
+            &[store, disk, net],
+            &[],
+        ),
+        ("const s = pick(); s.open()", &[disk], &[store, net]),
+        (
+            "let s: unknown = new Disk(); s.open()",
+            &[disk],
+            &[store, net],
+        ),
+    ] {
+        let source = format!(
+            "import {{ Host, Store, Disk, pick }} from './store'\nexport function taken(h: Host) {{\n  {body}\n}}\n"
+        );
+        write(&root, &[("use.ts", &source)])?;
+        assert_members(&root, "taken", wanted, unwanted)
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}
+
 /// What comes out of a container has the type the container holds, never one of its own members.
 #[test]
 fn a_container_gives_the_type_it_holds() -> TestResult {

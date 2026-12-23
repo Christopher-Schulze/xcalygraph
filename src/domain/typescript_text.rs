@@ -360,15 +360,49 @@ const CONSTRUCTED: [&str; 4] = ["Array", "Set", "Map", "WeakMap"];
 
 /// Whether `const stores: Map<string, Store> = new Map()` keeps its annotation: a standard
 /// container built without type arguments does not say what it holds, a call (empty here) says
-/// less than any annotation with arguments.
+/// less than any annotation that names a type. What is `fixed` never holds anything but the
+/// constructed value; `store: Store = new DiskStore()` may hold every other store later.
 #[cfg(feature = "lang-typescript")]
-pub fn annotation_says_more(declared: &str, constructed: &str) -> bool {
-    !constructed.starts_with(crate::domain::facts::FULL_TYPE_PREFIX)
-        && (declared
-            .strip_prefix(crate::domain::facts::FULL_TYPE_PREFIX)
-            .is_some_and(|kept| constructed.is_empty() || container(kept).is_some())
-            || !declared.is_empty() && CONSTRUCTED.contains(&constructed))
+pub fn annotation_says_more(declared: &str, constructed: &str, fixed: bool) -> bool {
+    use crate::domain::facts::{FULL_TYPE_PREFIX, TYPESCRIPT_UNION_FIELD_TYPE_PREFIX};
+    if constructed.starts_with(FULL_TYPE_PREFIX) {
+        return false;
+    }
+    let kept = declared.strip_prefix(FULL_TYPE_PREFIX);
+    if kept.is_some_and(|kept| constructed.is_empty() || container(kept).is_some())
+        || !declared.is_empty() && CONSTRUCTED.contains(&constructed)
+    {
+        return true;
+    }
+    if let Some(arms) = declared.strip_prefix(TYPESCRIPT_UNION_FIELD_TYPE_PREFIX) {
+        return !fixed && !constructed.is_empty() && arms.split('|').all(|arm| arm != constructed);
+    }
+    plain_name(kept.unwrap_or(declared)).is_some_and(|name| {
+        !VAGUE.contains(&name) && (constructed.is_empty() || !fixed && name != constructed)
+    })
 }
+
+/// Names that say nothing about the members of a value, or say it about their argument.
+#[cfg(feature = "lang-typescript")]
+const VAGUE: [&str; 17] = [
+    "any",
+    "unknown",
+    "object",
+    "Object",
+    "string",
+    "number",
+    "boolean",
+    "void",
+    "Readonly",
+    "Partial",
+    "Required",
+    "Pick",
+    "Omit",
+    "NonNullable",
+    "InstanceType",
+    "ReturnType",
+    "Awaited",
+];
 
 /// The type of `new Map<string, Store>()`, read from the constructor's name of `length` bytes on.
 #[cfg(feature = "lang-typescript")]

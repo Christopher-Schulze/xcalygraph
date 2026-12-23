@@ -427,7 +427,7 @@ fn an_exported_object_leads_to_its_functions() -> TestResult {
         (
             "object-namespace",
             "import * as all from './api'\nfunction main() { return all.api.put() }\n",
-            "> api.put api.ts:1",
+            "> api.put api.ts:1\n> api :1 uses",
         ),
         (
             "object-default",

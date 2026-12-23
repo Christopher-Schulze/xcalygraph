@@ -978,6 +978,8 @@ struct VarScope {
     var: bool,
     /// Directly in the program, exported or not.
     top: bool,
+    /// `declare const api: Api`.
+    ambient: bool,
     /// Directly in a block: its simple names are locals.
     local: bool,
 }
@@ -2390,7 +2392,8 @@ impl<'a> Skim<'a> {
         let scope = VarScope {
             fixed: self.text(&keyword) == "const",
             var: self.text(&keyword) == "var",
-            top: direct && !ambient && self.at_program(),
+            top: direct && self.at_program(),
+            ambient,
             local: direct
                 && self.wrappers.is_empty()
                 && self.frames[self.current_frame()].kind == FrameKind::StatementBlock,
@@ -2606,12 +2609,12 @@ impl<'a> Skim<'a> {
         let written = written.filter(|(type_name, call)| {
             type_info.as_ref().is_none_or(|info| {
                 let text = self.slice(info.start, info.end);
-                match typescript_text::kept_type(text) {
-                    Some(container) => {
-                        !call && !typescript_text::annotation_says_more(&container, type_name)
-                    }
-                    None => *call || !typescript_text::annotation_says_more(text, type_name),
-                }
+                let kept = typescript_text::kept_type(text);
+                !typescript_text::annotation_says_more(
+                    kept.as_deref().unwrap_or(text),
+                    if *call { "" } else { type_name },
+                    scope.fixed,
+                )
             })
         });
         if written.is_some() || type_info.is_some() {
@@ -2636,10 +2639,10 @@ impl<'a> Skim<'a> {
                 in_loop: self.loop_depth > 0,
             });
         }
-        if scope.top && (!scope.var || !self.is_ts && function) {
+        if scope.top && (!scope.var || scope.ambient || !self.is_ts && function) {
             self.record_value_return(start, value.as_ref());
             let def = RawDef {
-                export_wrapper: !self.wrappers.is_empty(),
+                export_wrapper: self.wrappers.len() > usize::from(scope.ambient),
                 value_body: value.as_ref().and_then(function_body),
                 ..self.raw_def(
                     if function {
@@ -5615,6 +5618,7 @@ impl<'a> Skim<'a> {
         }
         let start = self.peek_code().ok_or(())?.start as usize;
         let mut is_abstract = false;
+        let mut fixed = false;
         while let Some(
             word @ ("static" | "public" | "private" | "protected" | "readonly" | "abstract"
             | "override" | "async" | "get" | "set" | "declare" | "accessor"),
@@ -5622,6 +5626,7 @@ impl<'a> Skim<'a> {
             && self.modifier_ahead()
         {
             is_abstract |= word == "abstract";
+            fixed |= word == "readonly";
             self.next_code()?;
             if self.at_word(word) && self.modifier_ahead() {
                 return Err(());
@@ -5732,7 +5737,7 @@ impl<'a> Skim<'a> {
             {
                 let constructed = self.constructed_type(*ctor_start, *ctor_end);
                 if !type_name.as_deref().is_some_and(|declared| {
-                    typescript_text::annotation_says_more(declared, &constructed)
+                    typescript_text::annotation_says_more(declared, &constructed, fixed)
                 }) {
                     type_name = Some(constructed);
                 }
@@ -6485,6 +6490,7 @@ impl<'a> Skim<'a> {
             fixed,
             var,
             top: false,
+            ambient: false,
             local: false,
         };
         self.parse_declarator(scope, Some((start, pattern)))?;
@@ -7501,6 +7507,23 @@ impl<'a> Skim<'a> {
         let module_values = typescript::module_values(&self.imports, symbols);
         for &(start, end, frame) in &self.names {
             let name = self.slice(start as usize, end as usize);
+            // `case Kind.FIELD`: the member is read as well.
+            if module_values.contains(name)
+                && let Some(range) = typescript::read_member(self.src.as_bytes(), end as usize)
+                && let std::collections::hash_map::Entry::Vacant(entry) = merged.entry(range.start)
+            {
+                order.push(range.start);
+                entry.insert(RawRef {
+                    kind: RefKind::Value,
+                    name: self.slice(range.start, range.end).to_owned(),
+                    qualifier: Some(name.to_owned()),
+                    byte: range.start,
+                    line: self.line_at(range.start),
+                    arity: NO_ARITY,
+                    frame: frame as usize,
+                    identity: None,
+                });
+            }
             if module_values.contains(name)
                 && let std::collections::hash_map::Entry::Vacant(entry) =
                     merged.entry(start as usize)

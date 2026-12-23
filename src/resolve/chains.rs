@@ -500,6 +500,13 @@ impl Index<'_> {
             if self.file_type(file) != Some(FileType::TypeScript) {
                 return None;
             }
+            if let Some(function) = self.typeof_field(part, name) {
+                let result = *self.returns.get(&function)?;
+                let file = self.symbols[function as usize].file;
+                return self
+                    .resolve_result_type(file, None, result)
+                    .map(|(types, _)| types);
+            }
             let (called, _) = self.resolve_type(file, None, None, declared)?;
             let &[interface] = called.as_slice() else {
                 return None;

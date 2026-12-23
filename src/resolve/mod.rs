@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 235;
+pub const RESOLVE_VERSION: u32 = 236;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -260,6 +260,8 @@ struct Imports {
     /// Rust enums whose variants a glob opens (`use Color::*`), by line; 0 for a glob that
     /// another module passes on.
     rust_variants: Vec<RustUseLine>,
+    /// Modules behind `export * as Kind` where a type `Kind` has the name in `names`.
+    js_namespaces: Option<Box<HashMap<String, u32>>>,
     bash: Option<Box<bash::Sources>>,
 }
 
@@ -827,6 +829,18 @@ impl<'a> Index<'a> {
         if js_like && !wants_type && candidates.iter().any(|&symbol| is_value(symbol)) {
             candidates.retain(|symbol| is_value(*symbol));
         }
+    }
+
+    /// Leaves of `const NAME` and `type NAME` behind `Kind.NAME` the one the place asks for.
+    fn retain_named(&self, file: u32, kind: RefKind, found: &mut Ids) {
+        if found.len() < 2 || !self.is_ecmascript(file) {
+            return;
+        }
+        let is_type = |symbol: &u32| self.symbols[*symbol as usize].kind.is_type();
+        if kind == RefKind::Type && found.iter().any(is_type) {
+            found.retain(|symbol| is_type(symbol));
+        }
+        self.retain_values(true, kind == RefKind::Type, found);
     }
 
     #[cfg(feature = "lang-typescript")]
@@ -2755,6 +2769,12 @@ impl<'a> Index<'a> {
                     }
                     if found.is_empty() {
                         found = self.commonjs_member(file, qualifier, name);
+                    }
+                    if found.is_empty()
+                        && let Some(spaces) = &imports.js_namespaces
+                        && let Some(&space) = spaces.get(qualifier)
+                    {
+                        found = self.js_exported(space, name);
                     }
                     (!found.is_empty()).then_some(found)
                 }
@@ -5332,16 +5352,26 @@ impl<'a> Index<'a> {
                     )
                 };
                 match qualified {
-                    Some(found) => select(found, Confidence::Exact),
+                    Some(mut found) => {
+                        self.retain_named(file, reference.kind, &mut found);
+                        select(found, Confidence::Exact)
+                    }
                     // A declared receiver or an inferred result of a call or property chain.
                     None if qualifier.split('.').all(is_identifier) => {
                         let chain: Vec<&str> = qualifier.split('.').collect();
                         match self.receiver_type(file, imports, reference, &chain) {
                             Receiver::Known(types, confidence) => {
-                                let found = types
+                                let mut found: Ids = types
                                     .iter()
                                     .flat_map(|&t| self.members(t, &reference.name))
                                     .collect();
+                                if found.is_empty() && self.is_ecmascript(file) {
+                                    found.extend(
+                                        types
+                                            .iter()
+                                            .find_map(|&t| self.typeof_field(t, &reference.name)),
+                                    );
+                                }
                                 if confidence == Confidence::Inferred {
                                     return select(found, confidence);
                                 }
@@ -5541,6 +5571,10 @@ impl<'a> Index<'a> {
         if plain_head
             && head != "this"
             && reference.kind == RefKind::Call
+            && !imports
+                .js_namespaces
+                .as_ref()
+                .is_some_and(|spaces| spaces.contains_key(head))
             && matches!(
                 self.file_type(file),
                 Some(FileType::JavaScript | FileType::TypeScript)
@@ -5589,9 +5623,10 @@ impl<'a> Index<'a> {
                 Some(Target::Module(_) | Target::External(_))
             );
         if ((plain_head && !rust_receiver) || python_path || (rust && qualifier.contains("::")))
-            && let Some(found) =
+            && let Some(mut found) =
                 self.qualified_symbols(file, Some(imports), reference.scope, &path, name)
         {
+            self.retain_named(file, reference.kind, &mut found);
             let found = match found.len() {
                 2.. if rust => self
                     .rust_impl_by_argument(qualifier, &found)
@@ -5992,6 +6027,12 @@ impl<'a> Index<'a> {
                         }
                     }
                 }
+                if targets.is_empty() && self.is_ecmascript(file) {
+                    let held = types
+                        .iter()
+                        .find_map(|&owner| self.typeof_field(owner, name));
+                    targets.extend(held.map(|symbol| (symbol, Confidence::Exact)));
+                }
                 targets.sort_unstable();
                 targets.dedup_by_key(|(member, _)| *member);
                 if !targets.is_empty() {
@@ -6378,9 +6419,14 @@ impl<'a> Index<'a> {
                     self.constant_types(file, imports, head, &chain[1..])
                 // Code may add a member at run time: without one the value proves nothing.
                 && (reference.kind != RefKind::Call
-                    || types
-                        .iter()
-                        .any(|&owner| !self.members(owner, &reference.name).is_empty()))
+                    || reference
+                        .qualifier
+                        .as_deref()
+                        .is_some_and(|whole| !whole.split('.').eq(chain.iter().copied()))
+                    || types.iter().any(|&owner| {
+                        !self.members(owner, &reference.name).is_empty()
+                            || self.typeof_field(owner, &reference.name).is_some()
+                    }))
             {
                 return Receiver::Known(types, confidence);
             }

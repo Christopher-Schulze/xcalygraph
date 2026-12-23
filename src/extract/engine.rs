@@ -1703,11 +1703,10 @@ fn collect(
                     } else if let Some(node) = get("binding.ctor") {
                         // A constructor call fixes the type as firmly as a declaration.
                         let constructed = constructed_type(path, node, source);
-                        if !entry
-                            .type_name
-                            .as_deref()
-                            .is_some_and(|declared| annotation_kept(path, declared, &constructed))
-                        {
+                        if !entry.type_name.as_deref().is_some_and(|declared| {
+                            let fixed = is_fixed(primary_node);
+                            annotation_kept(path, declared, &constructed, fixed)
+                        }) {
                             entry.type_name = Some(constructed.into());
                         }
                         entry.declared = true;
@@ -1739,7 +1738,7 @@ fn collect(
                         && !entry
                             .type_name
                             .as_deref()
-                            .is_some_and(|declared| annotation_kept(path, declared, ""))
+                            .is_some_and(|declared| annotation_kept(path, declared, "", false))
                     {
                         entry.type_name = match (path.ends_with(".py"), primary_node.kind()) {
                             #[cfg(feature = "lang-python")]
@@ -1935,7 +1934,8 @@ fn collect(
                             && super::bindings::javascript(path)
                     }) {
                         let constructed = constructed_type(path, node, source);
-                        if !annotation_kept(path, &entry.type_name, &constructed) {
+                        let fixed = is_fixed(primary_node);
+                        if !annotation_kept(path, &entry.type_name, &constructed, fixed) {
                             entry.type_name = constructed;
                         }
                     } else if let Some(node) = get("field.type") {
@@ -2048,10 +2048,32 @@ fn collect(
             );
         }
         for (node, name) in read_names {
-            if (escaped || known.contains(name.as_str()))
-                && let std::collections::hash_map::Entry::Vacant(entry) = refs.entry(node.id())
-                && super::lang::typescript::names_value(node)
+            if !(escaped || known.contains(name.as_str())) || refs.contains_key(&node.id()) {
+                continue;
+            }
+            if !super::lang::typescript::names_value(node) {
+                continue;
+            }
+            // `case Kind.FIELD`: the member is read as well.
+            if let Some(range) = super::lang::typescript::read_member(source, node.end_byte())
+                && let Some(member) = node.parent().and_then(|parent| {
+                    let member = parent.child_by_field_name("property")?;
+                    (member.byte_range() == range).then_some(member)
+                })
+                && let std::collections::hash_map::Entry::Vacant(entry) = refs.entry(member.id())
             {
+                entry.insert(RawRef {
+                    kind: Some(RefKind::Value),
+                    name: text(member).into(),
+                    qualifier: Some(name),
+                    position: member.start_byte(),
+                    line: row(member),
+                    arity: facts::NO_ARITY,
+                    named: true,
+                    ..RawRef::default()
+                });
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = refs.entry(node.id()) {
                 entry.insert(RawRef {
                     kind: Some(RefKind::Value),
                     name,
@@ -3222,6 +3244,11 @@ fn assemble(assembly: Assembly) -> Parsed {
                 .parent()
                 .into_iter()
                 .chain(node.parent().and_then(|parent| parent.parent()))
+                // `export declare const api: Api` has one wrapper more.
+                .map(|ancestor| match ancestor.kind() {
+                    "ambient_declaration" => ancestor.parent().unwrap_or(ancestor),
+                    _ => ancestor,
+                })
                 .any(|ancestor| ancestor.kind() == "export_statement"),
         };
         let exported = (hooks.exported)(&definition);
@@ -3480,9 +3507,9 @@ fn assemble(assembly: Assembly) -> Parsed {
             let kind = raw.kind?;
             #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
             if raw.named
-                && !module_values
-                    .as_ref()
-                    .is_some_and(|names| names.contains(raw.name.as_str()))
+                && !module_values.as_ref().is_some_and(|names| {
+                    names.contains(raw.qualifier.as_deref().unwrap_or(raw.name.as_str()))
+                })
             {
                 return None;
             }
@@ -4611,15 +4638,27 @@ fn julia_arguments(arguments: Node, source: &[u8]) -> Vec<(u8, String)> {
 }
 
 /// Whether `const stores: Map<string, Store> = new Map()` keeps its annotation.
-fn annotation_kept(path: &str, declared: &str, constructed: &str) -> bool {
+fn annotation_kept(path: &str, declared: &str, constructed: &str, fixed: bool) -> bool {
     #[cfg(feature = "lang-typescript")]
     return super::bindings::javascript(path)
-        && crate::domain::typescript_text::annotation_says_more(declared, constructed);
+        && crate::domain::typescript_text::annotation_says_more(declared, constructed, fixed);
     #[cfg(not(feature = "lang-typescript"))]
     {
-        let _ = (path, declared, constructed);
+        let _ = (path, declared, constructed, fixed);
         false
     }
+}
+
+/// Whether the variable or field of a TypeScript declaration is `const` or `readonly`.
+fn is_fixed(node: Node) -> bool {
+    let holder = match node.kind() {
+        "variable_declarator" => node.parent().unwrap_or(node),
+        _ => node,
+    };
+    let mut walker = holder.walk();
+    holder
+        .children(&mut walker)
+        .any(|child| matches!(child.kind(), "const" | "readonly"))
 }
 
 /// Type of `new Store()`, in TypeScript a standard container with its type arguments.

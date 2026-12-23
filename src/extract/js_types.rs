@@ -591,7 +591,9 @@ impl<'s> Reader<'s, '_> {
                         }
                     }
                     names.module = open.is_empty();
-                    let constant = (text == "const")
+                    // `declare let host: Host` keeps its type whatever is assigned.
+                    let ambient = self.before(at).is_some_and(|at| self.text(at) == "declare");
+                    let constant = (text == "const" || ambient && matches!(text, "let" | "var"))
                         .then(|| self.constant_value(at, &names))
                         .flatten();
                     names.module = false;

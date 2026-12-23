@@ -762,6 +762,9 @@ impl JsTables {
     }
 }
 
+/// Re-exports followed one after the other.
+const DEEPEST: usize = 8;
+
 impl Index<'_> {
     /// A default object is a value, not the namespace of every local in the module.
     pub(super) fn js_default_member(
@@ -1177,10 +1180,24 @@ impl Index<'_> {
                     name => {
                         let found = self.exported(target, name);
                         imported_type_only = only_types(&found);
+                        if imported_type_only
+                            && let Some(&symbol) = found.first()
+                            && let home = self.module_of(self.symbols[symbol as usize].file)
+                            && let Some(space) = self.exported_namespace(home, name, DEEPEST - 1)
+                        {
+                            imports
+                                .js_namespaces
+                                .get_or_insert_with(|| Box::new(HashMap::default()))
+                                .insert(local.to_string(), space);
+                        }
                         if !found.is_empty() {
                             imports
                                 .names
                                 .insert(local.to_string(), Target::Symbols(found));
+                        } else if let Some(space) = self.exported_namespace(target, name, 0) {
+                            imports
+                                .names
+                                .insert(local.to_string(), Target::Module(space));
                         }
                     }
                 }
@@ -1427,6 +1444,57 @@ impl Index<'_> {
         self.exported_at(module, name, 0, true)
     }
 
+    /// The module that `name` of a module stands for: `export * as name from "./kinds"` and
+    /// `import * as name from "./kinds"; export { name }`, also passed on by further modules.
+    fn exported_namespace(&self, module: u32, name: &str, depth: usize) -> Option<u32> {
+        if depth >= DEEPEST {
+            return None;
+        }
+        self.modules.files_of(module).iter().find_map(|&file| {
+            let surface = self.input.surfaces[file as usize].as_ref()?;
+            let written = |reexport: bool, wanted: &str| {
+                surface
+                    .imports
+                    .iter()
+                    .filter(|import| import.reexport == reexport)
+                    .find_map(|import| {
+                        let local = |name: &Name| import.alias.unwrap_or(*name);
+                        let found = import
+                            .names
+                            .iter()
+                            .find(|name| local(name).as_str() == wanted)?;
+                        Some((import, found.as_str()))
+                    })
+            };
+            let follow = |spec: &str, original: &str| {
+                let target = self.js_module(file, spec)?;
+                match original {
+                    "*" => Some(target),
+                    original => self.exported_namespace(target, original, depth + 1),
+                }
+            };
+            if let Some((import, original)) = written(true, name) {
+                if !import.spec.is_empty() {
+                    return follow(&import.spec, original);
+                }
+                let (import, original) = written(false, original)?;
+                return follow(&import.spec, original);
+            }
+            surface
+                .imports
+                .iter()
+                .filter(|import| {
+                    import.reexport
+                        && import.alias.is_none()
+                        && import.names.iter().any(|name| name == "*")
+                })
+                .find_map(|import| {
+                    let target = self.js_module(file, &import.spec)?;
+                    self.exported_namespace(target, name, depth + 1)
+                })
+        })
+    }
+
     pub(super) fn js_exported(&self, module: u32, name: &str) -> Ids {
         self.exported_at(module, name, 0, true)
     }
@@ -1437,7 +1505,7 @@ impl Index<'_> {
         if !own.is_empty() {
             return own;
         }
-        if depth >= 8 {
+        if depth >= DEEPEST {
             return if declarations {
                 self.js_declaration_module(module)
                     .map_or_else(Ids::new, |declaration| {

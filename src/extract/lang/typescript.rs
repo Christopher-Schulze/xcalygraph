@@ -647,6 +647,12 @@ pub(in crate::extract) fn field_type(text: &str, optional: bool) -> String {
             )
         });
     }
+    // `isCancel: typeof isCancel` holds the function itself.
+    if let Some(named) = value.strip_prefix("typeof ")
+        && typescript_text::plain_name(named).is_some_and(|name| name == named)
+    {
+        return format!("{}{named}", crate::domain::facts::TYPEOF_PREFIX);
+    }
     if typescript_text::plain_name(value).is_none() {
         return String::new();
     }
@@ -2473,6 +2479,21 @@ pub(in crate::extract) fn module_values<'a>(
         .map(Name::as_str)
         .chain(declared.map(|symbol| symbol.name.as_str()))
         .collect()
+}
+
+/// Where the member stands that is read right behind the name that ends at `end`: `Kind.FIELD`.
+pub(in crate::extract) fn read_member(source: &[u8], end: usize) -> Option<std::ops::Range<usize>> {
+    let word = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$');
+    let rest = source.get(end..)?.strip_prefix(b".")?;
+    let length = rest.iter().take_while(|byte| word(byte)).count();
+    let whole = rest
+        .get(length)
+        .is_none_or(|byte| byte.is_ascii() && *byte != b'\\');
+    (whole
+        && rest
+            .first()
+            .is_some_and(|byte| word(byte) && !byte.is_ascii_digit()))
+    .then(|| end + 1..end + 1 + length)
 }
 
 /// Whether an identifier of the syntax tree is read in an expression or a type query: no declared
