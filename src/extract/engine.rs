@@ -1662,7 +1662,7 @@ fn collect(
                         let type_text = text(node);
                         #[cfg(feature = "lang-typescript")]
                         let kept = super::bindings::javascript(path)
-                            .then(|| crate::domain::typescript_text::kept_container(type_text))
+                            .then(|| crate::domain::typescript_text::kept_type(type_text))
                             .flatten();
                         #[cfg(not(feature = "lang-typescript"))]
                         let kept: Option<String> = None;
@@ -5660,7 +5660,7 @@ pub fn result_type(path: &str, text: &str) -> String {
             .strip_prefix("Promise<")
             .and_then(|inner| inner.strip_suffix('>'))
             .unwrap_or(&text);
-        if let Some(container) = crate::domain::typescript_text::kept_container(settled) {
+        if let Some(container) = crate::domain::typescript_text::kept_type(settled) {
             return container;
         }
     }

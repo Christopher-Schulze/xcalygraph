@@ -1944,6 +1944,93 @@ fn a_called_field_gives_the_result_of_its_interface() -> TestResult {
     Ok(())
 }
 
+/// Aliases with arguments, object types and nested patterns say as much as a plain name.
+#[test]
+fn everyday_types_are_followed_to_the_type_they_name() -> TestResult {
+    let root = support::exclusive_dir("receiver-everyday")?;
+    write(
+        &root,
+        &[(
+            "hall.ts",
+            "export class Row { go() {} }\nexport class Decoy { go() {} }\nexport interface Bus<T extends object> { go(): void }\n\
+             export type Maybe<T> = null | undefined | T\nexport type Many<T> = T[]\nexport type Either<T> = T | Foreign\n\
+             export type Wire = Bus<{ close: () => void }>\nexport class Side { row!: Row }\n\
+             export type Hall = { row: Row; side?: Side; maybe: Maybe<Row>\n  many: Many<Row>; wire: Wire, open(): void } & { deep: { row: Row } }\n\
+             export type Split = { kind: 1; row: Row } | { kind: 2; row: Decoy }\n\
+             export const wire = make() as Wire\nexport const many: Many<Row> = make()\n\
+             export class Box { constructor(readonly row: Row) {}\n  boxed() { this.row.go() } }\n",
+        )],
+    )?;
+    let (row, decoy, bus) = ("go hall.ts:1", "go hall.ts:2", "go hall.ts:3");
+    let taken = |parameters: &str, body: &str| {
+        format!(
+            "import {{ Row, Decoy, wire, many }} from \"./hall\"\n\
+             import type {{ Hall, Side, Maybe, Many, Either, Wire, Split }} from \"./hall\"\n\
+             export function taken({parameters}) {{\n  {body}\n}}\n"
+        )
+    };
+    let hall = "x: Hall, n: number";
+    for (parameters, body, wanted, unwanted) in [
+        (hall, "x.row.go()", row, decoy),
+        (hall, "x.side?.row.go()", row, decoy),
+        (hall, "x.maybe?.go()", row, decoy),
+        (hall, "x.many[0].go()", row, decoy),
+        (hall, "x.wire.go()", bus, row),
+        (hall, "x.deep.row.go()", row, decoy),
+        (hall, "const { deep: { row } } = x; row.go()", row, decoy),
+        (hall, "const { side: { row: r } } = x; r.go()", row, decoy),
+        ("{ side: { row } }: Hall", "row.go()", row, decoy),
+        ("x: Maybe<Row>", "if (x) x.go()", row, decoy),
+        ("x: Many<Row>", "for (const r of x) r.go()", row, decoy),
+        ("x: { row: Row }", "x.row.go()", row, decoy),
+        ("x: { row: Row }[]", "x[0].row.go()", row, decoy),
+        ("x: Readonly<Row>", "x.go()", row, decoy),
+        (hall, "wire.go()", bus, row),
+        (hall, "many[0].go()", row, decoy),
+        (hall, "const r = n ? new Row() : null; r?.go()", row, decoy),
+        (hall, "(n ? x.row : new Row()).go()", row, decoy),
+        (hall, "const r = (x.row ??= new Row()); r.go()", row, decoy),
+        (hall, "(x.maybe ??= new Row()).go()", row, decoy),
+        (
+            "x: Set<Row>",
+            "const y = new Set(x); for (const r of y) r.go()",
+            row,
+            decoy,
+        ),
+        (
+            "x: string | Row",
+            "const r = typeof x === \"string\" ? new Row() : x; r.go()",
+            row,
+            decoy,
+        ),
+    ] {
+        write(&root, &[("use.ts", &taken(parameters, body))])?;
+        assert_members(&root, "taken", &[wanted], &[unwanted])
+            .map_err(|error| format!("{parameters}: {body}: {error}"))?;
+    }
+    assert_members(&root, "boxed", &[row], &[decoy])?;
+    for (parameters, body) in [
+        // Another library may own one arm, or the name stands for something else here.
+        ("x: Either<Row>", "x.go()"),
+        ("x: Split", "x.row.go()"),
+        (hall, "x.deep.go()"),
+        (hall, "x.open.go()"),
+        (hall, "x.many.go()"),
+        (hall, "const { side: { row } = other } = x; row.go()"),
+        (
+            hall,
+            "const run = ({ side: { row } }: Hall) => row; row.go()",
+        ),
+        (hall, "(n ? x.row : n).go()"),
+        ("x: Maybe<Foreign>", "x.go()"),
+    ] {
+        write(&root, &[("use.ts", &taken(parameters, body))])?;
+        assert_members(&root, "taken", &[], &[row, decoy, bus])
+            .map_err(|error| format!("{parameters}: {body}: {error}"))?;
+    }
+    Ok(())
+}
+
 /// What comes out of a container has the type the container holds, never one of its own members.
 #[test]
 fn a_container_gives_the_type_it_holds() -> TestResult {

@@ -72,6 +72,12 @@ struct Alias {
     end: u32,
 }
 
+struct Member<'s> {
+    name: usize,
+    declared: &'s str,
+    optional: bool,
+}
+
 /// What the tokens of a file declare.
 #[derive(Default)]
 struct Declared<'s> {
@@ -83,6 +89,8 @@ struct Declared<'s> {
     parts: Vec<(Alias, u32)>,
     /// Braces of object literals and the types written for them.
     objects: Vec<(usize, &'s str)>,
+    /// Name, type and `?` of the members of `type Host = { store?: Store }`.
+    members: Vec<Member<'s>>,
 }
 
 /// What a name means at the place that is read.
@@ -155,6 +163,35 @@ struct Function<'s> {
     declared: Option<&'s str>,
     /// Byte behind the body; zero for an expression.
     end: usize,
+}
+
+fn member_type(member: &Member<'_>) -> String {
+    #[cfg(feature = "lang-typescript")]
+    return super::lang::typescript::field_type(member.declared, member.optional);
+    #[cfg(not(feature = "lang-typescript"))]
+    {
+        let _ = member.optional;
+        member.declared.to_owned()
+    }
+}
+
+/// A written type as a constant of the module keeps it.
+fn module_type(declared: &str) -> Option<String> {
+    #[cfg(feature = "lang-typescript")]
+    return typescript_text::kept_type(declared).or_else(|| {
+        let name = typescript_text::plain_name(declared)?;
+        Some(format!("{}{name}", facts::FULL_TYPE_PREFIX))
+    });
+    #[cfg(not(feature = "lang-typescript"))]
+    {
+        let _ = declared;
+        None
+    }
+}
+
+/// Whether a pattern inside a pattern takes `taken` out of `value`.
+fn is_nested(taken: &str, value: &str) -> bool {
+    taken[value.len()..].matches('.').count() > 1
 }
 
 /// Whether the file may hold what this module reads.
@@ -256,26 +293,25 @@ pub(super) fn read(
 ) -> Stated {
     let mut stated = Stated::default();
     let typed = super::bindings::javascript(path) && !is_javascript(path);
-    if path.ends_with(".d.ts")
-        || !typed
-            && (!is_javascript(path)
-                || !holds(
-                    source,
-                    &[
-                        "return ",
-                        "=> ",
-                        "= new ",
-                        "@param",
-                        "@return",
-                        "@type",
-                        "prototype",
-                        "inherits",
-                        ".bind(",
-                        ".call(",
-                        ".apply(",
-                        "typeof ",
-                    ],
-                ))
+    if !typed
+        && (!is_javascript(path)
+            || !holds(
+                source,
+                &[
+                    "return ",
+                    "=> ",
+                    "= new ",
+                    "@param",
+                    "@return",
+                    "@type",
+                    "prototype",
+                    "inherits",
+                    ".bind(",
+                    ".call(",
+                    ".apply(",
+                    "typeof ",
+                ],
+            ))
     {
         return stated;
     }
@@ -328,6 +364,13 @@ pub(super) fn read(
             declared: true,
         });
     }
+    stated.fields.extend(declared.members.iter().map(|member| {
+        (
+            reader.tokens[member.name].start as usize,
+            reader.text(member.name).to_owned(),
+            member_type(member),
+        )
+    }));
     if typed {
         return stated;
     }
@@ -380,6 +423,7 @@ impl<'s> Reader<'s, '_> {
         let mut aliases: Vec<Alias> = Vec::new();
         let mut parts: Vec<(Alias, u32)> = Vec::new();
         let mut objects: Vec<(usize, &'s str)> = Vec::new();
+        let mut members: Vec<Member<'s>> = Vec::new();
         // The open bracket each of them stands in, innermost last.
         let mut inside: Vec<(usize, usize)> = Vec::new();
         // Open brackets and the function whose body a brace opens.
@@ -462,6 +506,7 @@ impl<'s> Reader<'s, '_> {
                             annotated = declared.filter(|_| !control);
                             if !control {
                                 self.bind(opener + 1..at, &mut names);
+                                parts.extend(self.nested_parameters(opener, at, declared));
                             }
                         }
                     }
@@ -480,6 +525,7 @@ impl<'s> Reader<'s, '_> {
                 "for" if self.typed && self.before(at).is_none_or(|at| self.text(at) != ".") => {
                     parts.extend(self.loop_parts(at).unwrap_or_default());
                 }
+                "type" if self.typed => members.extend(self.alias_members(at)),
                 "return" => {
                     if let Some(&body) = names.bodies.last()
                         && self.before(at).is_none_or(|at| self.text(at) != ".")
@@ -589,6 +635,7 @@ impl<'s> Reader<'s, '_> {
                 aliases,
                 parts,
                 objects,
+                members,
             }
         } else {
             Default::default()
@@ -603,6 +650,125 @@ impl<'s> Reader<'s, '_> {
             last = self.before(last - 1)?;
         }
         self.span(first, last)
+    }
+
+    /// The members of the object types that `type Host = { store: Store } & Base` writes out. A
+    /// name with two types belongs to none.
+    fn alias_members(&self, keyword: usize) -> Vec<Member<'s>> {
+        let mut members: Vec<Member<'s>> = Vec::new();
+        let name = self.after(keyword);
+        let mut at = self.after(name);
+        let mut angles = 0_usize;
+        while angles > 0 || self.text(at) == "<" {
+            match self.text(at) {
+                "<" => angles += 1,
+                ">" if self.text(at - 1) != "=" => angles -= 1,
+                "(" | "[" | "{" => at = self.closing(at).unwrap_or(self.tokens.len()),
+                "" | ";" => return members,
+                _ => {}
+            }
+            at = self.after(at);
+        }
+        if self.text(at) != "=" || self.tokens[name].kind != Tok::Word {
+            return members;
+        }
+        let mut part = self.after(at);
+        while matches!(self.text(part), "|" | "&") {
+            part = self.after(part);
+        }
+        while let Some((_, end)) = self.written_part(part) {
+            let last = self.before(end).unwrap_or(part);
+            if self.text(part) == "{" && self.closing(part) == Some(last) {
+                self.object_members(part, last, &mut members);
+            }
+            if !matches!(self.text(end), "|" | "&") {
+                break;
+            }
+            part = self.after(end);
+        }
+        // The one type of each name, taken by its first member.
+        let mut types: FastMap<&str, Option<&str>> = FastMap::default();
+        for member in &members {
+            types
+                .entry(self.text(member.name))
+                .and_modify(|known| *known = known.filter(|known| *known == member.declared))
+                .or_insert(Some(member.declared));
+        }
+        members.retain(|member| {
+            types
+                .get_mut(self.text(member.name))
+                .and_then(Option::take)
+                .is_some()
+        });
+        members
+    }
+
+    /// One part of `A | B` or `A & B` from `first` on and the token behind it.
+    fn written_part(&self, first: usize) -> Option<(usize, usize)> {
+        let mut angles = 0_usize;
+        let mut last = first;
+        let mut at = first;
+        loop {
+            match self.text(at) {
+                "" if at > first => break,
+                "" => return None,
+                "=" if self.text(at + 1) == ">" => at += 1,
+                "|" | "&" | "," | ")" | "]" | "}" | "=" | ";" if angles == 0 => break,
+                "<" => angles += 1,
+                ">" => angles = angles.checked_sub(1)?,
+                "(" | "[" | "{" => at = self.closing(at)?,
+                _ => {}
+            }
+            last = at;
+            at = self.after(at);
+            if angles == 0 && self.ends(at, last) {
+                break;
+            }
+        }
+        (at > first).then_some((last, at))
+    }
+
+    /// The typed members between the braces of an object type.
+    fn object_members(&self, open: usize, close: usize, members: &mut Vec<Member<'s>>) {
+        let mut at = self.after(open);
+        while at < close {
+            if self.text(at) == "readonly" && !matches!(self.text(self.after(at)), ":" | "?") {
+                at = self.after(at);
+            }
+            let name = at;
+            let mut sign = self.after(name);
+            let optional = self.text(sign) == "?";
+            if optional {
+                sign = self.after(sign);
+            }
+            at = sign;
+            if self.text(sign) == ":"
+                && self.tokens[name].kind == Tok::Word
+                && let Some((declared, end)) = self.written_type(self.after(sign))
+            {
+                members.push(Member {
+                    name,
+                    declared,
+                    optional,
+                });
+                at = end;
+            }
+            // The rest of a member without a plain type, and its separator.
+            let mut last = self.before(at).unwrap_or(at);
+            while at < close
+                && !matches!(self.text(at), ";" | ",")
+                && !(at > name && self.ends(at, last) && self.text(last) != ":")
+            {
+                last = match self.text(at) {
+                    "(" | "[" | "{" => self.closing(at).unwrap_or(close),
+                    _ => at,
+                };
+                at = self.after(last);
+            }
+            if matches!(self.text(at), ";" | ",") {
+                at = self.after(at);
+            }
+        }
     }
 
     /// The type of `{ .. } satisfies Store` and `{ .. } as Store`.
@@ -776,8 +942,9 @@ impl<'s> Reader<'s, '_> {
     /// of `const [store, disk] = open()`. Every other call is a binding of its own.
     fn taken_out(&self, keyword: usize) -> Vec<(usize, String)> {
         let first = self.after(keyword);
+        let object = self.text(first) == "{";
         let last = match self.text(first) {
-            "[" => self.closing(first).unwrap_or(first),
+            "[" | "{" if self.typed => self.closing(first).unwrap_or(first),
             _ => first,
         };
         let sign = self.after(last);
@@ -804,10 +971,68 @@ impl<'s> Reader<'s, '_> {
             || !value.ends_with(')')
             || LISTED.iter().any(|name| value.starts_with(name));
         if own && self.ends(self.after(end), end) {
-            self.pattern_names(first, last, &value)
+            let mut names = self.pattern_names(first, last, &value);
+            if object {
+                names.retain(|(_, taken)| is_nested(taken, &value));
+            }
+            names
         } else {
             Vec::new()
         }
+    }
+
+    /// The names that patterns inside the pattern of a typed parameter bind:
+    /// `({ scope: { context } }: Node) => {`. The queries read the outer pattern.
+    fn nested_parameters(
+        &self,
+        open: usize,
+        close: usize,
+        declared: Option<usize>,
+    ) -> Vec<(Alias, u32)> {
+        let mut found: Vec<(usize, String)> = Vec::new();
+        if !self.typed {
+            return Vec::new();
+        }
+        let mut at = self.after(open);
+        while at < close {
+            if self.text(at) == "{"
+                && let Some((last, written)) = self.destructured_parameter(at)
+            {
+                let value = format!("(_ as {written})");
+                let mut names = self.pattern_names(at, last, &value);
+                names.retain(|(_, taken)| is_nested(taken, &value));
+                found.extend(names);
+            }
+            at = match self.text(at) {
+                "(" | "[" | "{" => self.closing(at).map_or(close, |end| self.after(end)),
+                _ => self.after(at),
+            };
+        }
+        if found.is_empty() {
+            return Vec::new();
+        }
+        let next = self.after(close);
+        let body = declared.unwrap_or(if self.arrow(next) {
+            self.after(next + 1)
+        } else {
+            next
+        });
+        let last = match self.text(body) {
+            "{" => self.closing(body),
+            _ => Some(self.statement_end(body)),
+        };
+        let visible = self
+            .tokens
+            .get(body)
+            .zip(last.and_then(|last| self.tokens.get(last)))
+            .map(|(first, last)| (first.start, last.end));
+        let Some((start, end)) = visible else {
+            return Vec::new();
+        };
+        found
+            .into_iter()
+            .map(|(name, value)| (Alias { name, value, end }, start))
+            .collect()
     }
 
     /// `stores.get(id) || (store as Store)`, `small ? disk : this.store!` as `a || b`, or one
@@ -862,7 +1087,18 @@ impl<'s> Reader<'s, '_> {
             (Some(value), last)
         };
         let word = self.after(last);
-        if self.text(word) == "as" {
+        // `this.store ??= new Store()` gives either side, `this.store = open()` the right one.
+        let sign = self.text(word);
+        let kept =
+            matches!(sign, "?" | "|") && self.text(word + 1) == sign && self.text(word + 2) == "=";
+        if kept || sign == "=" && !matches!(self.text(word + 1), "=" | ">") {
+            let (assigned, last) =
+                self.written_operand(self.after(if kept { word + 2 } else { word }))?;
+            let sides = value.filter(|_| kept).into_iter().chain(assigned);
+            let text = sides.collect::<Vec<_>>().join(" || ");
+            return Some(((!text.is_empty()).then_some(text), last));
+        }
+        if sign == "as" {
             let (declared, _) = self.written_type(self.after(word))?;
             if declared != "const" {
                 value = Some(format!("(_ as {declared})"));
@@ -924,7 +1160,7 @@ impl<'s> Reader<'s, '_> {
     }
 
     /// The names a pattern binds, each as the part of `value` it takes: `[id, store]`,
-    /// `{ store, disk: local }`. Nested patterns and default values bind nothing here.
+    /// `{ store, disk: local }`, `{ host: { disk } }`. Default values bind nothing here.
     fn pattern_names(&self, first: usize, last: usize, value: &str) -> Vec<(usize, String)> {
         let list = match self.text(first) {
             "[" => true,
@@ -942,20 +1178,23 @@ impl<'s> Reader<'s, '_> {
                     _ => self.after(end),
                 };
             }
-            let part = if list {
-                (self.after(at) == end)
-                    .then(|| (at, format!("{}{position}", facts::STEP_TUPLE_PART)))
-            } else if self.after(at) == end {
-                Some((at, self.text(at).to_owned()))
+            let (name, step) = if list {
+                (at, format!("{}{position}", facts::STEP_TUPLE_PART))
+            } else if self.text(self.after(at)) == ":" {
+                (self.after(self.after(at)), self.text(at).to_owned())
             } else {
-                let name = self.after(self.after(at));
-                (self.text(self.after(at)) == ":" && self.after(name) == end)
-                    .then(|| (name, self.text(at).to_owned()))
+                (at, self.text(at).to_owned())
             };
-            if let Some((name, step)) = part
-                && self.tokens[name].kind == Tok::Word
-            {
-                names.push((name, format!("{value}.{step}")));
+            let part = format!("{value}.{step}");
+            if part.len() > LONGEST_VALUE {
+                return names;
+            }
+            if matches!(self.text(name), "{" | "[") {
+                if let Some(close) = self.closing(name).filter(|&close| self.after(close) == end) {
+                    names.extend(self.pattern_names(name, close, &part));
+                }
+            } else if self.after(name) == end && self.tokens[name].kind == Tok::Word {
+                names.push((name, part));
             }
             position += 1;
             at = if end < last { self.after(end) } else { last };
@@ -982,6 +1221,34 @@ impl<'s> Reader<'s, '_> {
         }
     }
 
+    /// `new Store<string>(path)` as a value of that type, `new Set(stores)` as the list of what
+    /// `stores` holds, and its last token.
+    fn written_construction(&self, at: usize) -> Option<(String, usize)> {
+        let name = self.after(at);
+        let mut last = name;
+        while self.text(self.after(last)) == "." {
+            last = self.after(self.after(last));
+        }
+        if self.tokens.get(last)?.kind != Tok::Word || NO_VALUE.contains(&self.text(name)) {
+            return None;
+        }
+        let close = self.arguments(last);
+        let open = self.after(last);
+        if let Some(close) = close
+            && self.typed
+            && self.text(name) == "Set"
+            && self.text(open) == "("
+            && let Some((value, end)) = self.written_value(self.after(open))
+            && self.after(end) == close
+        {
+            return Some((format!("Array.from({value})"), close));
+        }
+        Some((
+            format!("(_ as {})", self.span(name, last)?),
+            close.unwrap_or(last),
+        ))
+    }
+
     /// A chain of members, indexes and calls as the resolver steps through it, and its last token:
     /// `this.stores![name]?.open(path)` is `this.stores[].open()`.
     fn written_value(&self, at: usize) -> Option<(String, usize)> {
@@ -997,6 +1264,8 @@ impl<'s> Reader<'s, '_> {
                 .then_some(at + 4)?;
             let (value, last) = self.written_value(first)?;
             (self.after(last) == close).then(|| (format!("Array.from({value})"), close))?
+        } else if word == "new" {
+            self.written_construction(at)?
         } else if self.tokens.get(at)?.kind == Tok::Word && !NO_VALUE.contains(&word) {
             (word.to_owned(), at)
         } else {
@@ -1072,13 +1341,28 @@ impl<'s> Reader<'s, '_> {
             }
             let end = self.tokens.get(last)?.end as usize;
             let written = &self.source[self.tokens.get(value)?.start as usize..end];
-            let plain = self.text(self.after(last)) == "=" && is_path(written);
-            return plain.then(|| (name, value, format!("new {written}()")));
+            // `declare const store: Store;` has no value.
+            let next = self.after(last);
+            if (self.text(next) == "=" || self.ends(next, last)) && is_path(written) {
+                return Some((name, value, format!("new {written}()")));
+            }
+            let (declared, _) = self.written_type(value).filter(|_| names.module)?;
+            return Some((name, value, module_type(declared)?));
         }
         if self.text(sign) != "=" {
             return None;
         }
-        Some((name, value, self.value(value, names)?))
+        if let Some(known) = self.value(value, names) {
+            return Some((name, value, known));
+        }
+        // `const store = open() as Store<string>`
+        let cast = (self.typed && names.module)
+            .then(|| self.written_operand(value))
+            .flatten()
+            .filter(|(_, last)| self.ends(self.after(*last), *last))?;
+        let cast = cast.0?;
+        let declared = cast.strip_prefix("(_ as ")?.strip_suffix(')')?;
+        Some((name, value, module_type(declared)?))
     }
 
     /// What `=> value` at `arrow` gives back; a brace opens a body instead.
@@ -1511,7 +1795,11 @@ impl<'s> Reader<'s, '_> {
             bindings.push(Binding {
                 scope: Some(scope),
                 name: String::new().into(),
-                type_name: format!("{}{value}", facts::VALUE_PREFIX).into(),
+                type_name: if value.starts_with(facts::FULL_TYPE_PREFIX) {
+                    value.into()
+                } else {
+                    format!("{}{value}", facts::VALUE_PREFIX).into()
+                },
                 line,
                 visibility: None,
                 value_byte: facts::NO_BYTE,

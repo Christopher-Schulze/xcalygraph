@@ -233,6 +233,8 @@ pub enum Container<'t> {
     /// `Record<K, V>` and `{ [key: K]: V }`.
     Record(&'t str, &'t str),
     Tuple(Vec<&'t str>),
+    /// `{ store: Store }` as written.
+    Object(&'t str),
 }
 
 /// Reads a written type as a standard container, null alternatives left out.
@@ -259,6 +261,10 @@ pub fn container(text: &str) -> Option<Container<'_>> {
     }
     if let Some(body) = value.strip_prefix('{') {
         let member = body.strip_suffix('}')?.trim();
+        if !member.starts_with('[') && !member.starts_with("readonly [") {
+            return (top_level(value, b'}').next() == Some(value.len() - 1))
+                .then_some(Container::Object(value));
+        }
         let member = member.strip_prefix("readonly ").unwrap_or(member);
         let member = member.trim_end_matches([';', ',']);
         let close = top_level(member, b']').next()?;
@@ -300,20 +306,52 @@ fn unwrapped(text: &str) -> &str {
     }
 }
 
-/// Longest container type a fact keeps with what it holds.
+/// The text with a `;` at each line end that separates two members of an object type.
 #[cfg(feature = "lang-typescript")]
-const LONGEST_CONTAINER: usize = 240;
+fn separated(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('{') || !text.contains('\n') {
+        return text.into();
+    }
+    let mut joined = String::with_capacity(text.len());
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let goes_on = joined.is_empty()
+            || joined.ends_with([';', ',', '{', '(', '[', '<', '|', '&', ':', '=', '?'])
+            || joined.ends_with("=>")
+            || line.starts_with(['|', '&', '}', ')', ']', '>', '?', ':', '=']);
+        joined.push_str(if goes_on { " " } else { "; " });
+        joined.push_str(line);
+    }
+    joined.into()
+}
 
-/// A written container as the facts keep it, because its name alone says nothing.
+/// Longest type a fact keeps with its arguments.
 #[cfg(feature = "lang-typescript")]
-pub fn kept_container(text: &str) -> Option<String> {
-    if !text.contains(['[', '<']) {
+const LONGEST_KEPT: usize = 240;
+
+/// A written type as the facts keep it because its name alone does not say everything: a container
+/// and `Maybe<Store>`, which may be an alias of its argument.
+#[cfg(feature = "lang-typescript")]
+pub fn kept_type(text: &str) -> Option<String> {
+    if !text.contains(['[', '<', '{']) {
         return None;
     }
-    let text = crate::domain::facts::normalize_space(&without_comments(text));
-    container(&text)?;
-    let kept = arms(&text).first().map(|value| unwrapped(value))?;
-    (kept.len() <= LONGEST_CONTAINER)
+    let text = crate::domain::facts::normalize_space(&separated(&without_comments(text)));
+    let arms = arms(&text);
+    let kept = unwrapped(arms.first()?);
+    let applied = || {
+        arms.len() == 1
+            && kept.ends_with('>')
+            && plain_name(kept).is_some_and(|name| !matches!(name, "Promise" | "PromiseLike"))
+    };
+    // `{ label: string }` leads to no type of the project.
+    let says_nothing = kept.starts_with('{')
+        && !kept
+            .split(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$')))
+            .any(|word| word.starts_with(char::is_uppercase));
+    if says_nothing || container(&text).is_none() && !applied() {
+        return None;
+    }
+    (kept.len() <= LONGEST_KEPT)
         .then(|| format!("{}{kept}", crate::domain::facts::FULL_TYPE_PREFIX))
 }
 
@@ -321,11 +359,14 @@ pub fn kept_container(text: &str) -> Option<String> {
 const CONSTRUCTED: [&str; 4] = ["Array", "Set", "Map", "WeakMap"];
 
 /// Whether `const stores: Map<string, Store> = new Map()` keeps its annotation: a standard
-/// container built without type arguments does not say what it holds.
+/// container built without type arguments does not say what it holds, a call (empty here) says
+/// less than any annotation with arguments.
 #[cfg(feature = "lang-typescript")]
 pub fn annotation_says_more(declared: &str, constructed: &str) -> bool {
     !constructed.starts_with(crate::domain::facts::FULL_TYPE_PREFIX)
-        && (declared.starts_with(crate::domain::facts::FULL_TYPE_PREFIX)
+        && (declared
+            .strip_prefix(crate::domain::facts::FULL_TYPE_PREFIX)
+            .is_some_and(|kept| constructed.is_empty() || container(kept).is_some())
             || !declared.is_empty() && CONSTRUCTED.contains(&constructed))
 }
 
@@ -337,7 +378,52 @@ pub fn constructed_container(constructor: &str, length: usize) -> Option<String>
     }
     let arguments = constructor[length..].strip_prefix('<')?;
     let (_, end) = type_parameter_names(arguments)?;
-    kept_container(&constructor[..length + 1 + end + 1])
+    kept_type(&constructor[..length + 1 + end + 1])
+}
+
+/// The expressions whose value `a || b`, `a ?? b`, `test ? a : b` and `a ??= b` can give, the
+/// right side of `a = b`, or the expression itself.
+#[cfg(feature = "lang-typescript")]
+pub fn alternatives(expression: &str) -> Vec<&str> {
+    let bytes = expression.as_bytes();
+    let is = |at: usize, byte: u8| bytes.get(at) == Some(&byte);
+    let assigned = top_level(expression, b'=').find(|&at| {
+        !is(at + 1, b'=') && at > 0 && !matches!(bytes[at - 1], b'=' | b'!' | b'<' | b'>')
+    });
+    if let Some(at) = assigned {
+        let mut sides = alternatives(expression[at + 1..].trim());
+        if matches!(bytes[at - 1], b'?' | b'|') {
+            sides.insert(0, expression[..at - 2].trim());
+        }
+        return sides;
+    }
+    let test = top_level(expression, b'?')
+        .find(|&at| !is(at + 1, b'.') && !is(at + 1, b'?') && !is(at.wrapping_sub(1), b'?'));
+    if let Some(test) = test {
+        let arms = &expression[test + 1..];
+        let Some(colon) = top_level(arms, b':').next() else {
+            return vec![expression];
+        };
+        let mut sides = alternatives(arms[..colon].trim());
+        sides.extend(alternatives(arms[colon + 1..].trim()));
+        return sides;
+    }
+    split(expression, b'|')
+        .into_iter()
+        .flat_map(|side| {
+            let marks: Vec<usize> = top_level(side, b'?')
+                .filter(|&at| side.as_bytes().get(at + 1) == Some(&b'?'))
+                .collect();
+            let mut start = 0;
+            let mut sides = Vec::new();
+            for mark in marks {
+                sides.push(side[start..mark].trim());
+                start = mark + 2;
+            }
+            sides.push(side[start..].trim());
+            sides
+        })
+        .collect()
 }
 
 /// Start of the type in `value as Type`.
@@ -350,10 +436,94 @@ pub fn cast(expression: &str) -> Option<usize> {
     Some(at + WORD.len())
 }
 
+/// An alias declaration up to its first object type. One that is the last argument of a type
+/// leaves the type whole: `type Watcher = Emitter<{..}>`.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub fn alias_header(declaration: &str) -> String {
+    let text = declaration.trim_end_matches([';', ' ']);
+    // `type A = | B | C` over several lines.
+    if let Some((name, value)) = text.split_once("= |") {
+        return alias_header(&format!("{name}={value}"));
+    }
+    let Some(open) = text.find('{') else {
+        return text.to_owned();
+    };
+    let head = &text[..open];
+    let closing = text.len() - text.trim_end_matches('>').len();
+    let whole = closing > 0
+        && text[..text.len() - closing].trim_end().ends_with('}')
+        && alias_value(&format!("{head}{}", ">".repeat(closing)))
+            .and_then(plain_name)
+            .is_some();
+    if whole {
+        format!("{head}{{..}}{}", ">".repeat(closing))
+    } else {
+        head.trim_end().trim_end_matches('=').trim_end().to_owned()
+    }
+}
+
 /// What `type A = B` writes behind the sign.
 pub fn alias_value(declaration: &str) -> Option<&str> {
     let equals = top_level(declaration, b'=').next()?;
     Some(declaration[equals + 1..].trim().trim_end_matches(';'))
+}
+
+/// What `Maybe<Store>` stands for under `type Maybe<T> = null | undefined | T`: `null | undefined
+/// | Store`. Only for declarations that name nothing but their parameters and standard types, so
+/// that the result means the same where the alias is used.
+#[cfg(feature = "lang-typescript")]
+pub fn applied_alias(declaration: &str, application: &str) -> Option<String> {
+    const STANDARD: [&str; 21] = [
+        "null",
+        "undefined",
+        "readonly",
+        "Promise",
+        "Array",
+        "ReadonlyArray",
+        "Set",
+        "ReadonlySet",
+        "Iterable",
+        "IterableIterator",
+        "AsyncIterable",
+        "Map",
+        "ReadonlyMap",
+        "WeakMap",
+        "Record",
+        "string",
+        "number",
+        "Readonly",
+        "Partial",
+        "Required",
+        "NonNullable",
+    ];
+    let (_, arguments) = application.split_once('<')?;
+    let arguments = split(arguments.strip_suffix('>')?, b',');
+    let (head, parameters) = declaration.split_once('<')?;
+    let (parameters, _) = type_parameter_names(parameters)?;
+    let value = alias_value(declaration)?;
+    if head.contains('=') || value.contains(['{', '"', '\'', '`', '?', '.', '(', '=']) {
+        return None;
+    }
+    let mut applied = String::new();
+    let separates = |ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$'));
+    for part in value.split_inclusive(separates) {
+        let word = part.trim_end_matches(separates);
+        let behind = &part[word.len()..];
+        match parameters.iter().position(|name| *name == word) {
+            Some(position) => {
+                let argument = arguments.get(position)?;
+                if behind == "[" && argument.contains(['|', '&']) {
+                    applied.push_str(&format!("({argument})"));
+                } else {
+                    applied.push_str(argument);
+                }
+            }
+            None if word.is_empty() || STANDARD.contains(&word) => applied.push_str(word),
+            None => return None,
+        }
+        applied.push_str(behind);
+    }
+    Some(applied)
 }
 
 /// The arms of a union of named types, as `A|B`.

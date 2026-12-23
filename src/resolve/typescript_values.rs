@@ -24,6 +24,10 @@ enum Held<'a> {
     Container(Written<'a>),
 }
 
+const PRIMITIVES: [&str; 7] = [
+    "string", "number", "boolean", "bigint", "symbol", "true", "false",
+];
+
 /// Functions of the standard library that turn a container into a list of its parts.
 const LISTED: [(&str, &str); 4] = [
     ("Object.values", "values"),
@@ -89,6 +93,9 @@ fn part(text: &str, step: Step<'_>) -> Option<String> {
             (Container::Record(_, value), name, false) if !name.starts_with('#') => {
                 value.to_owned()
             }
+            (Container::Object(object), name, false) => {
+                typescript_text::member_type(object, name)?.to_owned()
+            }
             _ => return None,
         },
     )
@@ -136,17 +143,39 @@ impl<'a> Index<'a> {
             });
             return (!shadowed).then_some(Held::Container(Written { text, file, scope }));
         }
+        if let Some(text) = self.applied_alias(file, scope, &text) {
+            let _guard = DepthGuard::enter()?;
+            let text = text.into();
+            return self.held(Written { text, file, scope });
+        }
         let arms = text
             .strip_prefix(facts::TYPESCRIPT_UNION_FIELD_TYPE_PREFIX)
             .unwrap_or(&text);
         let mut types = Ids::new();
         for arm in typescript_text::arms(arms) {
+            // `string | Store`: only the store has members of the project.
+            if PRIMITIVES.contains(&arm) {
+                continue;
+            }
             let name = typescript_text::plain_name(arm)?;
             types.extend(self.resolve_type(file, None, scope, name)?.0);
         }
         types.sort_unstable();
         types.dedup();
         (!types.is_empty()).then(|| self.held_types(types))
+    }
+
+    /// What `Maybe<Store>` stands for when an alias of its arguments has that name.
+    fn applied_alias(&self, file: u32, scope: Option<u32>, text: &str) -> Option<String> {
+        let name = typescript_text::plain_name(text).filter(|_| text.ends_with('>'))?;
+        let (types, _) = self.resolve_type(file, None, scope, name)?;
+        let &[alias] = types.as_slice() else {
+            return None;
+        };
+        let alias = &self.symbols[alias as usize];
+        (alias.kind == SymKind::Alias)
+            .then(|| typescript_text::applied_alias(&alias.signature, text))
+            .flatten()
     }
 
     /// `import { Map } from "immutable"` hides the standard one.
@@ -258,6 +287,14 @@ impl<'a> Index<'a> {
         ) {
             return self.held_by_binding(file, imports, reference.scope, binding);
         }
+        if let Some((constant, written)) = self.written_constant(file, imports, step.name) {
+            let file = self.symbols[constant as usize].file;
+            return self.held(Written {
+                text: written.to_owned().into(),
+                file,
+                scope: Some(constant - self.base[file as usize]),
+            });
+        }
         match self.receiver_type(file, imports, reference, &[step.name]) {
             Receiver::Known(types, _) => Some(self.held_types(types)),
             _ => None,
@@ -327,8 +364,8 @@ impl<'a> Index<'a> {
         let _guard = DepthGuard::enter()?;
         let expression = expression.trim();
         // `stores.get(id) || fallback`: every alternative counts.
-        let alternatives = typescript_text::split(expression, b'|');
-        if alternatives.len() > 1 {
+        let alternatives = typescript_text::alternatives(expression);
+        if alternatives != [expression] {
             let mut types = Ids::new();
             for alternative in alternatives {
                 match self.held_expression(file, imports, reference, alternative)? {
@@ -340,20 +377,28 @@ impl<'a> Index<'a> {
             types.dedup();
             return Some(Held::Types(types));
         }
-        // `(this.store as Disk).open()`: the cast names the type.
         if expression.starts_with('(')
             && let Some(close) = chains::closing(expression.as_bytes(), 0, b'(', b')')
-            && let Some(at) = typescript_text::cast(&expression[1..close])
         {
-            let text = expression[1..close][at..].to_owned().into();
-            let scope = reference.scope;
-            let mut held = self.held(Written { text, file, scope })?;
-            // The cast stands for the head of the chain.
-            let chain = format!("cast{}", &expression[close + 1..]);
-            for step in chains::indexed_steps(&chain)?.into_iter().skip(1) {
-                held = self.held_step(held, step)?;
+            let inner = &expression[1..close];
+            let head = if let Some(at) = typescript_text::cast(inner) {
+                // `(this.store as Disk).open()`: the cast names the type.
+                let (text, scope) = (inner[at..].to_owned().into(), reference.scope);
+                Some(self.held(Written { text, file, scope })?)
+            } else if typescript_text::alternatives(inner) != [inner] {
+                // `(small ? disk : tape).open()`
+                Some(self.held_expression(file, imports, reference, inner)?)
+            } else {
+                None
+            };
+            if let Some(mut held) = head {
+                // The bracket stands for the head of the chain.
+                let chain = format!("head{}", &expression[close + 1..]);
+                for step in chains::indexed_steps(&chain)?.into_iter().skip(1) {
+                    held = self.held_step(held, step)?;
+                }
+                return Some(held);
             }
-            return Some(held);
         }
         let steps = chains::indexed_steps(expression)?;
         // `Object.values(this.stores)`
@@ -447,6 +492,27 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// Types of `fields` read one after the other from `owner`, whose first field is a container.
+    pub(super) fn held_fields(&self, owner: u32, fields: &[&str]) -> Option<Ids> {
+        let recorded = *self.field_types.get(&(owner, *fields.first()?))?;
+        let container = recorded.strip_prefix(facts::FULL_TYPE_PREFIX)?;
+        typescript_text::container(container)?;
+        let mut held = Held::Types(smallvec::smallvec![owner]);
+        for name in fields {
+            let step = Step {
+                name,
+                call: false,
+                tries: 0,
+                callback: "",
+            };
+            held = self.held_step(held, step)?;
+        }
+        match held {
+            Held::Types(types) => Some(types),
+            Held::Container(_) => None,
+        }
+    }
+
     /// Type of the parameter `position` of a callback that a container calls with its parts.
     pub(super) fn contained_parameter(
         &self,
@@ -476,16 +542,26 @@ impl<'a> Index<'a> {
         }
     }
 
-    /// Whether a recorded type is a standard container, whose members are not those of its parts.
-    pub(super) fn is_container(&self, file: u32, scope: Option<u32>, recorded: &str) -> bool {
-        self.is_ecmascript(file)
-            && matches!(
-                self.held(Written {
-                    text: recorded.to_owned().into(),
-                    file,
-                    scope,
-                }),
-                Some(Held::Container(_))
-            )
+    /// Types of a type recorded with its arguments when they are not those of its name: none for a
+    /// standard container, whose members are not those of its parts, and `Store` for
+    /// `Maybe<Store>`.
+    pub(super) fn kept_type(&self, file: u32, scope: Option<u32>, recorded: &str) -> Option<Ids> {
+        if !self.is_ecmascript(file) {
+            return None;
+        }
+        let held = self.held(Written {
+            text: recorded.to_owned().into(),
+            file,
+            scope,
+        });
+        match held? {
+            Held::Container(_) => Some(Ids::new()),
+            Held::Types(types) => {
+                let text = recorded.strip_prefix(facts::FULL_TYPE_PREFIX)?;
+                (typescript_text::unwrapped_utility(text).is_some()
+                    || self.applied_alias(file, scope, text).is_some())
+                .then_some(types)
+            }
+        }
     }
 }

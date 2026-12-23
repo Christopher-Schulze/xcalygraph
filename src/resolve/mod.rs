@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 234;
+pub const RESOLVE_VERSION: u32 = 235;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1936,14 +1936,15 @@ impl<'a> Index<'a> {
         if let Some(documented) = name.strip_prefix(facts::JSDOC_TYPE_PREFIX) {
             return self.documented_type(file, imports, scope, documented);
         }
-        // A container kept with its arguments is found by its own name.
+        // A type kept with its arguments is found by its own name.
         let container = name
             .strip_prefix(facts::FULL_TYPE_PREFIX)
             .map(crate::extract::engine::type_name);
-        // The members of a standard container are not those of what it holds.
         #[cfg(feature = "lang-typescript")]
-        if container.is_some() && self.is_container(file, scope, name) {
-            return None;
+        if container.is_some()
+            && let Some(types) = self.kept_type(file, scope, name)
+        {
+            return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
         let name = container.as_deref().unwrap_or(name);
         // Forward declarations (Pascal `TCore = class;`, C `struct s;` prototypes) stand for the
@@ -6511,6 +6512,14 @@ impl<'a> Index<'a> {
                     owner_file = augmentation_file;
                 }
             }
+            // `host.stores: { open: Store }`: the written type leads on.
+            #[cfg(feature = "lang-typescript")]
+            if concrete.is_none()
+                && field_index + 1 < fields.len()
+                && let Some(types) = self.held_fields(type_symbol, &fields[field_index..])
+            {
+                return Receiver::Known(types, Confidence::Inferred);
+            }
             let same_file_cfamily = cfamily::is_cfamily(self.file_type(owner_file))
                 && self.symbols[type_symbol as usize].file == owner_file;
             let field_scope = ((self.file_type(owner_file) == Some(FileType::TypeScript)
@@ -8544,6 +8553,10 @@ fn typescript_generic_parameter_may_shadow(symbol: &facts::Symbol, name: &str) -
     };
     let mut rest = signature[position + symbol.name.len()..].trim_start();
     if let Some(after) = rest.strip_prefix('=') {
+        // The parameters of an alias stand before the sign.
+        if symbol.kind() == SymKind::Alias {
+            return false;
+        }
         let after = after.trim_start();
         rest = after
             .strip_prefix("async")

@@ -121,7 +121,7 @@
 (interface_declaration body: (interface_body (property_signature name: (property_identifier) @field.name type: (type_annotation (_) @field.type)) @field))
 (interface_declaration body: (interface_body (property_signature name: [(string) (number)] @field.name @field.literal) @field))
 (interface_declaration body: (interface_body (property_signature name: [(string) (number)] @field.name @field.literal type: (type_annotation (_) @field.type)) @field))
-(required_parameter (accessibility_modifier) pattern: (identifier) @field.name type: (type_annotation (_) @field.type)) @field
+(required_parameter [(accessibility_modifier) (override_modifier) "readonly"] pattern: (identifier) @field.name type: (type_annotation (_) @field.type)) @field
 (assignment_expression
   left: (member_expression object: (this) property: (property_identifier) @field.name)
   right: (new_expression constructor: (_) @field.type)) @field

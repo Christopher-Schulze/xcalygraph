@@ -126,16 +126,39 @@ impl Index<'_> {
                 (self.js_exported(module, step.name), step)
             }
             Some(Target::Module(_)) => return Err(ChainFailure::Unknown),
-            None => {
-                let mut own = self.module_symbol(self.module_of(file), head.name, None);
-                own.retain(|id| self.symbols[*id as usize].file == file);
-                (own, head)
-            }
+            None => (self.own_symbols(file, head.name), head),
         };
         let &[symbol] = symbols.as_slice() else {
             return Err(ChainFailure::Unknown);
         };
         self.symbol_value(symbol, step.call)
+    }
+
+    fn own_symbols(&self, file: u32, name: &str) -> Ids {
+        let mut own = self.module_symbol(self.module_of(file), name, None);
+        own.retain(|id| self.symbols[*id as usize].file == file);
+        own
+    }
+
+    /// The constant `name` of the file or its imports and the type written for it.
+    #[cfg(feature = "lang-typescript")]
+    pub(super) fn written_constant(
+        &self,
+        file: u32,
+        imports: &Imports,
+        name: &str,
+    ) -> Option<(u32, &str)> {
+        let symbols = match imports.names.get(name) {
+            Some(Target::Symbols(symbols)) => symbols.clone(),
+            Some(_) => return None,
+            None => self.own_symbols(file, name),
+        };
+        let &[symbol] = symbols.as_slice() else {
+            return None;
+        };
+        let written = *self.returns.get(&symbol)?;
+        let constant = !self.symbols[symbol as usize].kind.is_callable();
+        (constant && written.starts_with(facts::FULL_TYPE_PREFIX)).then_some((symbol, written))
     }
 
     /// What a constant holds, a called function gives back or a named class offers.

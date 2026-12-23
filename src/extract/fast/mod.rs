@@ -1023,6 +1023,10 @@ mod tests {
         ),
         (
             "x.ts",
+            "export type Hall<T extends { a: 1 } = { a: 1 }> = {\n  readonly row: Row\n  side?: Side<T>, many: Maybe<Row>[]; open(): void; run: (a: A) => B; [key: string]: unknown\n  deep: { row: Row\n    b: B }\n} & Base & { deep: D; plain: { label: string } };\nexport type Split =\n  | { kind: 1; row: Row }\n  | { kind: 2; row: Decoy };\nexport type Wire = Bus<{ close: () => void }>; type Bare = Pick<{ a: A }, 'a'> & X; type Fn = { (a: A): B; new (a: A): C };\nexport class Box { constructor(readonly row: Row, override side: Side, private readonly both: Maybe<Row>, plain: Row) {} field: Maybe<Row> = new Row(); one: Many<Row> = make() }\nfunction f({ side: { row }, many: [first, { deep }] }: Hall, { a = 1, b: { c } = d }: X): Side<A> { const { side: { row: r }, ...rest } = host.x; return r }\nconst g = ({ side: { row } }: Hall) => row.go(); const h = (x: { row: Row; n: number }[], y: Maybe<Row>): Maybe<Row> => y;\nexport const wire = make() as Wire; export const many: Many<Row> = make(); declare const amb: Stat; const set = new Set(rows); const kept = (host.row ??= new Row()); const both = c ? new Row<A>() : new api.Side(1); type = 3; x.type = 4;",
+        ),
+        (
+            "x.ts",
             "export function made(): Promise<Store<A, B>> { return { get(id) { return id }, async put() {}, get size() { return 1 }, \"find\": (a) => a, count: 3, text: \"x\", on: null, pick, ...rest, [key]: f, deep: { a } } }\nconst named: Store = { get: noop, put: function () {} }; let typed: (a: A) => B = { x: y }; const plain: Map<string, A> = { a: b }\nconst cast = { get() {} } as unknown as Store, judged = { put() {} } satisfies Store; const lit = { a: 1 } as const\nclass Hall { run(): Store { const inner = () => { return { a() {} } }; return { get: () => 1 } } }\nconst either = all.get(id) || (other as Store<A>), third = small ? disk : this.store!; const maybe = all.get(id) ?? null\nconst wide = all.get(id) as Row | undefined\nconst asi = all.get(id) || other\nconst three = a ? b : c ? d : e; const bits = a | b; \n",
         ),
         (

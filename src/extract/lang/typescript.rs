@@ -623,7 +623,7 @@ pub(in crate::extract) fn field_type(text: &str, optional: bool) -> String {
         FULL_TYPE_PREFIX, TYPESCRIPT_ABSENT_ARM, TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX,
         TYPESCRIPT_UNION_FIELD_TYPE_PREFIX, normalize_space,
     };
-    if let Some(container) = typescript_text::kept_container(text) {
+    if let Some(container) = typescript_text::kept_type(text) {
         return container;
     }
     let text = normalize_space(&typescript_text::without_comments(text));
@@ -690,13 +690,25 @@ pub(in crate::extract) fn is_optional_field(node: tree_sitter::Node) -> bool {
         )
 }
 
-/// The result every call signature of an interface declares.
+/// The result every call signature of an interface declares; the name of results that differ in
+/// their arguments only.
 #[cfg(feature = "lang-typescript")]
 pub(in crate::extract) fn agreed_result(
     mut results: impl Iterator<Item = String>,
 ) -> Option<String> {
+    use crate::domain::facts::FULL_TYPE_PREFIX;
     let first = results.next().filter(|result| !result.is_empty())?;
-    results.all(|result| result == first).then_some(first)
+    let name = |result: &str| {
+        result
+            .strip_prefix(FULL_TYPE_PREFIX)
+            .map_or_else(|| result.to_owned(), crate::extract::engine::type_name)
+    };
+    let mut same = true;
+    let agreed = results.all(|result| {
+        same &= result == first;
+        same || name(&result) == name(&first)
+    });
+    agreed.then(|| if same { first } else { name(&first) })
 }
 
 /// Normalize escaped names in the dotted receiver chains accepted by the resolver.
@@ -2326,6 +2338,14 @@ pub(in crate::extract) fn header(head: &str, value: Option<&str>, kind: SymKind)
     );
     let first_line = |text: &str| -> usize { text.find(['{', '\n']).unwrap_or(text.len()) };
     let (head, value) = match value {
+        // `type Watcher = Emitter<{ close: () => void }>` names a type behind its first brace.
+        Some("") if kind == SymKind::Alias => {
+            let text =
+                crate::domain::facts::normalize_space(&typescript_text::without_comments(head));
+            return tidy_brackets(&typescript_text::alias_header(&text))
+                .trim_end()
+                .to_owned();
+        }
         // No function: the header is the first line of the declaration.
         Some("") => (&head[..first_line(head)], ""),
         Some(value) => (head, &value[..first_line(value)]),

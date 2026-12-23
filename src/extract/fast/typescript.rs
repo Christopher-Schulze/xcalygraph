@@ -962,7 +962,8 @@ struct ParamInfo {
     /// Plain, required identifier parameter.
     name: Option<Token>,
     type_info: Option<TypeInfo>,
-    has_accessibility: bool,
+    /// `private store: Store`, `readonly store: Store`: a field of its class.
+    is_field: bool,
     start: usize,
     /// Simple identifier parameter without a type: candidate of the finish_call callback rule.
     simple_untyped: bool,
@@ -2605,7 +2606,7 @@ impl<'a> Skim<'a> {
         let written = written.filter(|(type_name, call)| {
             type_info.as_ref().is_none_or(|info| {
                 let text = self.slice(info.start, info.end);
-                match typescript_text::kept_container(text) {
+                match typescript_text::kept_type(text) {
                     Some(container) => {
                         !call && !typescript_text::annotation_says_more(&container, type_name)
                     }
@@ -2879,12 +2880,12 @@ impl<'a> Skim<'a> {
         while self.eat_punct(b'@') {
             self.nested(|skim| skim.parse_postfix(true, None))?;
         }
-        let mut has_accessibility = false;
-        while let Some(word @ ("public" | "private" | "protected" | "readonly" | "override")) =
+        let mut is_field = false;
+        while let Some("public" | "private" | "protected" | "readonly" | "override") =
             self.peek_word()
             && self.peek2_is_word()
         {
-            has_accessibility |= !matches!(word, "readonly" | "override");
+            is_field = true;
             self.next_code()?;
         }
         // `this` parameters are TypeScript syntax; in JavaScript the word is never
@@ -2943,7 +2944,7 @@ impl<'a> Skim<'a> {
         Ok(ParamInfo {
             name: name.filter(|_| !optional),
             type_info,
-            has_accessibility,
+            is_field,
             start,
             simple_untyped,
             complex,
@@ -3562,7 +3563,7 @@ impl<'a> Skim<'a> {
     /// Final typed-binding text: a container with what it holds, else `declared_type`, else the
     /// composite union/intersection identity.
     fn resolved_binding_type(&self, info: &TypeInfo) -> String {
-        if let Some(container) = typescript_text::kept_container(self.slice(info.start, info.end)) {
+        if let Some(container) = typescript_text::kept_type(self.slice(info.start, info.end)) {
             return container;
         }
         engine::declared_type(self.path, self.slice(info.start, info.end))
@@ -5651,7 +5652,7 @@ impl<'a> Skim<'a> {
             let tail = self.parse_method_tail(start, false)?;
             for param in &tail.params {
                 if let (true, Some(name), Some(info)) =
-                    (param.has_accessibility, param.name, &param.type_info)
+                    (param.is_field, param.name, &param.type_info)
                 {
                     self.fields.push(RawField {
                         name: Some(FieldName::Text(self.text(&name).to_owned())),
