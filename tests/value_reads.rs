@@ -295,6 +295,101 @@ const LANGUAGES: &[Language] = &[
             "return new limit;",
         ],
     },
+    Language {
+        file: "a.ml",
+        source: "let limit = 5\nlet table = [|1|]\nlet taken xs n =\n  BODY\n",
+        reads: &[
+            "n > limit",
+            "n * limit + 1",
+            "match n with x when x = limit -> 1 | _ -> 2",
+            "for i = 0 to limit do use i done",
+            "table.(limit)",
+            "use ~limit n",
+            "{ limit; size = n }",
+        ],
+        others: &[
+            "let limit = n in table.(limit)",
+            "let (a, limit) = f () in table.(limit)",
+            "List.map (fun limit -> table.(limit)) xs",
+            "match n with limit -> table.(limit)",
+            "match n with Some limit -> table.(limit) | None -> 0",
+            "match xs with { limit; _ } -> table.(limit)",
+            "for limit = 0 to n do use table.(limit) done",
+            "use ~limit:5 n",
+            "xs.limit",
+            "{ limit = 5 }",
+        ],
+    },
+    Language {
+        file: "a.pas",
+        source: "unit A;\ninterface\nconst limit = 5;\nvar table: array[0..9] of Integer;\nimplementation\nprocedure taken(xs: TRow; n: Integer);\nBODY\nend;\nend.\n",
+        reads: &[
+            "begin if n > LIMIT then use(1);",
+            "var i: Integer; begin i := n * Limit + 1;",
+            "begin case n of limit: use(1); end;",
+            "var i: Integer; begin for i := 0 to limit do use(i);",
+            "begin use(table[limit]);",
+            "begin SetLength(table, limit);",
+            "var t: array[0..limit] of Integer; begin use(t);",
+        ],
+        others: &[
+            "var limit: Integer; begin use(table[limit]);",
+            "var a, Limit: Integer; begin use(table[LIMIT]);",
+            "begin use(xs.limit);",
+            "begin var limit := n; use(table[limit]);",
+        ],
+    },
+    Language {
+        file: "A.vb",
+        source: "Module A\n Const limit As Integer = 5\n Function taken(xs As Row, n As Integer) As Integer\n  BODY\n  Return 0\n End Function\nEnd Module\n",
+        reads: &[
+            "If n > LIMIT Then Return 1",
+            "Dim x = n * Limit + 1",
+            "For i = 0 To limit\n   G(i)\n  Next",
+            "While n < limit\n   n += 1\n  End While",
+            "Return limit",
+        ],
+        others: &[
+            "Dim limit = n\n  Return G(limit)",
+            "Dim LIMIT As Integer = 3\n  Return limit + 1",
+            "For Each limit In xs\n   G(limit)\n  Next",
+            "Return xs.limit",
+            "G(limit:=5)",
+        ],
+    },
+    Language {
+        file: "a.m",
+        source: "#import <Foundation/Foundation.h>\nstatic const int limit = 5;\nstatic int table[9];\nint taken(NSArray *xs, int n) {\n  BODY\n  return 0;\n}\n",
+        reads: &[
+            "if (n > limit) return 1;",
+            "switch (n) { case limit: return 1; }",
+            "for (int i = 0; i < limit; i++) use(i);",
+            "return table[limit];",
+            "int y[limit];",
+            "[self run:(n + limit) * 2];",
+        ],
+        others: &[
+            "int limit = n; return table[limit];",
+            "int a = 1, *limit = xs; return table[*limit];",
+            "for (id limit in xs) { use(table[limit]); }",
+            "[xs map:^(int limit) { return table[limit]; }];",
+            "return xs.limit;",
+            "return [xs limit];",
+            "return xs->limit;",
+        ],
+    },
+    Language {
+        file: "a.lisp",
+        source: "(defconstant limit 5)\n(defun taken (xs n)\n  BODY)\n",
+        reads: &[
+            "(> n limit)",
+            "(+ (* n LIMIT) 1)",
+            "(dotimes (i limit) (use i))",
+            "(aref xs limit)",
+            "(make-array limit)",
+        ],
+        others: &["(use 'limit)", "(use :limit 5)", "(use #'limit)"],
+    },
 ];
 
 /// Statements whose `show` answer is not `expected` about a use of `limit`.
@@ -586,6 +681,55 @@ fn a_python_local_hides_the_definition_of_the_file() -> TestResult {
         .collect();
     found.sort_unstable();
     assert_eq!(found, ["changed", "real"], "{card}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn an_ocaml_name_leads_to_the_definition_above_it() -> TestResult {
+    let root = support::exclusive_dir("ocaml-order")?;
+    let tree = root.join("tree");
+    fs::create_dir_all(&tree)?;
+    fs::write(
+        tree.join("a.ml"),
+        "let row = 1\nlet early = use row\nlet row = row + 1\nlet late = use row\nmodule Raw = struct\n  let row = 3\n  let inner = use row\nend\nlet last = use row\n",
+    )?;
+    for (name, line) in [("early", 1), ("late", 3), ("inner", 6), ("last", 3)] {
+        let output = support::command(BINARY, &root)
+            .args(["show", name, "-C"])
+            .arg(&tree)
+            .output()?;
+        let text = String::from_utf8(output.stdout)?;
+        let uses: Vec<&str> = text.lines().filter(|line| line.starts_with("> ")).collect();
+        assert_eq!(uses.len(), 1, "{name}: {text}");
+        assert!(uses[0].contains(&format!(":{line} uses")), "{name}: {text}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn a_type_argument_in_visual_basic_declares_nothing() -> TestResult {
+    let root = support::exclusive_dir("vb-type-argument")?;
+    let tree = root.join("tree");
+    fs::create_dir_all(&tree)?;
+    fs::write(
+        tree.join("Row.vb"),
+        "Public Class Row\n Public Sub Open()\n End Sub\nEnd Class\n",
+    )?;
+    fs::write(
+        tree.join("A.vb"),
+        "Public Class A : Implements ITaker(Of Page), ITaker(Of Row)\n Private Function Taken(n As Integer) As (Date, List(Of Row))\n  Return Json.Read(Of Row)(n)\n End Function\nEnd Class\n",
+    )?;
+    let output = support::command(BINARY, &root)
+        .args(["show", "Taken", "-C"])
+        .arg(&tree)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(
+        text.lines().any(|line| line.starts_with("> Row Row.vb:1")),
+        "{text}"
+    );
     fs::remove_dir_all(root)?;
     Ok(())
 }

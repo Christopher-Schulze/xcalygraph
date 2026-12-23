@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 241;
+pub const RESOLVE_VERSION: u32 = 242;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -5150,6 +5150,25 @@ impl<'a> Index<'a> {
                     }
                 });
             }
+            // An OCaml definition is visible behind itself, inside itself only with `rec` or `and`.
+            if count > 1 && self.file_type(file) == Some(FileType::OCaml) {
+                let visible = |id: u32| {
+                    let symbol = &self.symbols[id as usize];
+                    let recursive = || {
+                        symbol.signature.starts_with("let rec ")
+                            || symbol.signature.starts_with("and ")
+                    };
+                    symbol.line < reference.line && !chain.contains(&(id - base)) || recursive()
+                };
+                let nearest = found
+                    .iter()
+                    .copied()
+                    .filter(|&(_, id)| visible(id))
+                    .max_by_key(|&(_, id)| self.symbols[id as usize].line);
+                if let Some((_, id)) = nearest {
+                    return exact(id);
+                }
+            }
             if let Some((best_depth, id)) = best {
                 if count == 1 {
                     let hidden = wants_type
@@ -5161,18 +5180,15 @@ impl<'a> Index<'a> {
                         exact(id)
                     };
                 }
-                // A local Python definition shadows module globals, including redefinitions.
-                if self.file_type(file) == Some(FileType::Python) && best_depth > 0 {
-                    return if found
-                        .iter()
-                        .filter(|(depth, _)| *depth == best_depth)
-                        .count()
-                        == 1
-                    {
-                        exact(id)
-                    } else {
-                        Outcome::Ambiguous
-                    };
+                // A definition of an inner scope hides those outside.
+                if best_depth > 0 {
+                    let inner = found.iter().filter(|(depth, _)| *depth == best_depth);
+                    if inner.count() == 1 {
+                        return exact(id);
+                    }
+                    if self.file_type(file) == Some(FileType::Python) {
+                        return Outcome::Ambiguous;
+                    }
                 }
                 // Rust: same-named items at the same depth are `cfg` variants; each is a target.
                 if self.file_type(file) == Some(FileType::Rust) {

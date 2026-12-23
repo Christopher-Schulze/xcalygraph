@@ -6559,7 +6559,7 @@ mod tests {
         let (pack, language, query) =
             crate::extract::lang::lookup_for_source(FileType::C, path, Some(&masked))
                 .expect("C pack");
-        let post_parse = Some(crate::extract::sql::post_parse as engine::PostParse);
+        let post_parse = [crate::extract::sql::post_parse as engine::PostParse];
         engine::extract_with_post_parse(
             &language,
             query,
@@ -6567,7 +6567,7 @@ mod tests {
             path,
             &masked,
             false,
-            post_parse,
+            &post_parse,
         )
     }
 
@@ -6889,7 +6889,7 @@ mod tests {
         let (pack, language, query) =
             crate::extract::lang::lookup_for_source(FileType::Cpp, path, Some(&masked))
                 .expect("Cpp pack");
-        let post_parse = Some(crate::extract::sql::post_parse as engine::PostParse);
+        let post_parse = [crate::extract::sql::post_parse as engine::PostParse];
         engine::extract_with_post_parse(
             &language,
             query,
@@ -6897,7 +6897,7 @@ mod tests {
             path,
             &masked,
             false,
-            post_parse,
+            &post_parse,
         )
     }
 

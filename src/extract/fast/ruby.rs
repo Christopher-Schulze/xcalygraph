@@ -3476,7 +3476,7 @@ mod differential_oracle {
         let (pack, language, query) =
             crate::extract::lang::lookup_for_source(FileType::Ruby, path, Some(source))
                 .expect("Ruby pack");
-        let post_parse = Some(crate::extract::sql::post_parse as engine::PostParse);
+        let post_parse = [crate::extract::sql::post_parse as engine::PostParse];
         engine::extract_with_post_parse(
             &language,
             query,
@@ -3484,7 +3484,7 @@ mod differential_oracle {
             path,
             source,
             false,
-            post_parse,
+            &post_parse,
         )
     }
 

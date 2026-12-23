@@ -358,7 +358,7 @@ mod tests {
         let (pack, language, query) =
             super::super::lang::lookup_for_source(FileType::Go, path, Some(source))
                 .expect("Go pack");
-        let post_parse = Some(super::super::sql::post_parse as engine::PostParse);
+        let post_parse = [super::super::sql::post_parse as engine::PostParse];
         engine::extract_with_post_parse(
             &language,
             query,
@@ -366,7 +366,7 @@ mod tests {
             path,
             source,
             false,
-            post_parse,
+            &post_parse,
         )
     }
 
@@ -1127,7 +1127,7 @@ mod tests {
             path,
             source,
             false,
-            Some(super::super::sql::post_parse),
+            &[super::super::sql::post_parse],
         )
     }
 
@@ -1772,7 +1772,7 @@ mod tests_python {
         let (pack, language, query) =
             super::super::lang::lookup_for_source(FileType::Python, path, Some(source))
                 .expect("Python pack");
-        let post_parse = Some(super::super::sql::post_parse as engine::PostParse);
+        let post_parse = [super::super::sql::post_parse as engine::PostParse];
         engine::extract_with_post_parse(
             &language,
             query,
@@ -1780,7 +1780,7 @@ mod tests_python {
             path,
             source,
             false,
-            post_parse,
+            &post_parse,
         )
     }
 
@@ -2311,7 +2311,7 @@ mod tests_rust {
         let (pack, language, query) =
             super::super::lang::lookup_for_source(FileType::Rust, path, Some(source))
                 .expect("Rust pack");
-        engine::extract_with_post_parse(&language, query, &pack.hooks, path, source, false, None)
+        engine::extract_with_post_parse(&language, query, &pack.hooks, path, source, false, &[])
     }
 
     /// Ok(true) identical, Ok(false) bail, Err(first difference).

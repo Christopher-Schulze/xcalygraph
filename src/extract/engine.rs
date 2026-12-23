@@ -483,7 +483,7 @@ pub fn extract(
         path,
         source,
         capture_identities,
-        None,
+        &[],
     )
 }
 
@@ -494,7 +494,7 @@ pub fn extract_with_post_parse(
     path: &str,
     source: &[u8],
     capture_identities: bool,
-    post_parse: Option<PostParse>,
+    post_parse: &[PostParse],
 ) -> Parsed {
     PARSER.with(|parser| {
         let mut parser = parser.borrow_mut();
@@ -533,7 +533,7 @@ pub fn extract_with_post_parse(
                 };
                 let root = tree.root_node();
                 let mut parsed = collect(query, hooks, path, source, root, capture_identities);
-                if let Some(post_parse) = post_parse {
+                for post_parse in post_parse {
                     post_parse(source, root, &mut parsed, capture_identities);
                 }
                 parsed

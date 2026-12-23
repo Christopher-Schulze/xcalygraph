@@ -2299,7 +2299,7 @@ mod tests {
             path,
             source,
             false,
-            Some(post),
+            &[post],
         ))
     }
 

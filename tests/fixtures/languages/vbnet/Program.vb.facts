@@ -10,7 +10,6 @@ ref 9 Call Find qualifier=repository scope=Main args=1
 ref 9 Type Row qualifier=- scope=Main
 ref 10 Call GetEnvironmentVariable qualifier=Environment scope=Main args=1
 ref 11 Call Report qualifier=- scope=Main args=1
-ref 11 Value row qualifier=- scope=Main
 ref 14 Type Row qualifier=- scope=Report
 ref 15 Call WriteLine qualifier=Console scope=Report args=1
 bind 8 "repository": Repo declared scope=Main

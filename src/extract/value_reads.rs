@@ -3,11 +3,10 @@
 //! of a file serves both extraction paths. The resolver decides which constant a word names; this
 //! pass keeps out every word that may be something else.
 
+use super::constant_reads::{Found, Reader, Role, is_constant_name};
 use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok, Token};
-use crate::domain::facts::{
-    Facts, NO_ARITY, NO_BYTE, Ref, RefKind, SourceIdentity, SourceIdentityKind, SymKind,
-};
+use crate::domain::facts::Facts;
 use crate::domain::filetype::FileType;
 use crate::domain::hash::FastSet;
 
@@ -114,100 +113,19 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
     };
     words.bound = words.patterns();
     let found = reads(&words, spans, facts);
-    remove(&found.wrong, facts);
-    facts.refs.extend(found.refs);
-}
-
-/// Removes the value references at these bytes; identities follow the moved references.
-fn remove(wrong: &FastSet<u32>, facts: &mut Facts) {
-    let mut kept = 0;
-    let mut places: Vec<Option<u32>> = Vec::with_capacity(facts.refs.len());
-    facts.refs.retain(|reference| {
-        let keep = reference.kind != RefKind::Value
-            || reference.qualifier.is_some()
-            || !wrong.contains(&reference.byte);
-        places.push(keep.then_some(kept));
-        kept += u32::from(keep);
-        keep
-    });
-    if places.len() == facts.refs.len() {
-        return;
-    }
-    if let Some(identities) = facts.source_identities.take() {
-        let moved: Vec<SourceIdentity> = identities
-            .into_vec()
-            .into_iter()
-            .filter_map(|mut identity| {
-                if identity.kind == SourceIdentityKind::Reference {
-                    identity.index = places.get(identity.index as usize).copied().flatten()?;
-                }
-                Some(identity)
-            })
-            .collect();
-        facts.source_identities = Some(moved.into_boxed_slice());
-    }
-}
-
-#[derive(Default)]
-struct Found {
-    refs: Vec<Ref>,
-    /// Bytes of words that name a local or a label.
-    wrong: FastSet<u32>,
+    found.apply(facts);
 }
 
 fn reads(words: &Words<'_>, spans: &Spans, facts: &Facts) -> Found {
     let file_type = words.file_type;
-    let values: FastSet<&str> = facts
-        .symbols
-        .iter()
-        .filter(|symbol| matches!(symbol.kind(), SymKind::Var | SymKind::Const))
-        .map(|symbol| symbol.name.as_str())
-        .collect();
-    let imported: FastSet<&str> = facts
-        .imports
-        .iter()
-        .flat_map(|import| import.names.iter().map(|name| name.as_str()))
-        // `Row.of(1)`: the import of a type; its member carries the evidence.
-        .filter(|name| !name.starts_with(|ch: char| ch.is_ascii_uppercase()))
-        .collect();
-    let mut captured: FastSet<&str> = FastSet::default();
-    let mut taken: FastSet<(u32, &str)> = FastSet::default();
-    let mut seen: FastSet<(Option<u32>, &str)> = FastSet::default();
-    for reference in &facts.refs {
-        let name = reference.name.as_str();
-        let value = reference.kind == RefKind::Value && reference.qualifier.is_none();
-        if value {
-            captured.insert(name);
-        }
-        // A grammar reads the constant in `array<int, LIMIT>` as a type.
-        if reference.kind != RefKind::Type || !values.contains(name) {
-            taken.insert((reference.byte, name));
-        }
-    }
-    let defined: FastSet<(u32, &str)> = facts
-        .symbols
-        .iter()
-        .map(|symbol| (symbol.line, symbol.name.as_str()))
-        .collect();
-    let scopes = Scopes::new(spans);
-    let mut hidden: FastSet<(Option<u32>, &str)> = facts
-        .bindings
-        .iter()
-        .filter(|binding| !defined.contains(&(binding.line, binding.name.as_str())))
-        .map(|binding| (binding.scope, binding.name.as_str()))
-        .collect();
+    let mut reader = Reader::new(spans, facts);
     let import_lines: FastSet<u32> = facts.imports.iter().map(|import| import.line).collect();
-    let candidate =
-        |word: &str| values.contains(word) || imported.contains(word) || is_constant_name(word);
     let mark = match file_type {
         FileType::CSharp => Some('{'),
         FileType::Dart | FileType::Groovy | FileType::Scala | FileType::Kotlin => Some('$'),
         _ => None,
     };
     let php = file_type == FileType::Php;
-    let mut found = Found::default();
-    let mut reads: Vec<(usize, &str, u32)> = Vec::new();
-    let mut members: FastSet<(Option<u32>, &str, &str)> = FastSet::default();
     let mut directive = 0;
     let mut enumerators = 0;
     for (index, token) in words.tokens.iter().enumerate() {
@@ -219,24 +137,20 @@ fn reads(words: &Words<'_>, spans: &Spans, facts: &Facts) -> Found {
             && matches!(token.kind, Tok::Str | Tok::RawStr | Tok::Rune)
         {
             if mark == '$' || words.before(index) == "$" {
-                let names = inserted_names(word, mark)
-                    .into_iter()
-                    .filter(|(_, name)| candidate(name));
-                reads.extend(names.map(|(at, name)| (token.start as usize + at, name, token.line)));
+                for (at, name) in inserted_names(word, mark) {
+                    if reader.candidate(name) {
+                        let start = token.start + at as u32;
+                        reader.note(Role::Read, start, name, token.line);
+                    }
+                }
             }
             continue;
         }
         if let Some(owner) = words.owner(index)
-            && (!matches!(owner, "this" | "self") || php || candidate(word))
+            && (!matches!(owner, "this" | "self") || php || reader.candidate(word))
             && !import_lines.contains(&token.line)
-            && !(taken.contains(&(token.start, word)))
+            && reader.member(owner, word, token.start, token.line)
         {
-            let scope = scopes.at(token.start as usize);
-            if members.insert((scope, owner, word)) {
-                found
-                    .refs
-                    .push(value(word, Some(owner), scope, token.line, token.start));
-            }
             continue;
         }
         if file_type == FileType::Swift && word == "case" {
@@ -245,73 +159,23 @@ fn reads(words: &Words<'_>, spans: &Spans, facts: &Facts) -> Found {
         // `0..limit` is one number to the lexer.
         if token.kind == Tok::Number
             && let Some((low, name)) = word.split_once("..")
-            && candidate(name)
+            && reader.candidate(name)
         {
-            let at = token.start as usize + low.len() + 2;
-            reads.push((at, name, token.line));
+            let start = token.start + low.len() as u32 + 2;
+            reader.note(Role::Read, start, name, token.line);
             continue;
         }
         if token.kind != Tok::Word
             || (token.start as usize) < directive
             || index < enumerators
             || import_lines.contains(&token.line)
-            || !(candidate(word) || captured.contains(word))
+            || !reader.matters(word)
         {
             continue;
         }
-        match words.role(index) {
-            Role::Declared => {
-                if !defined.contains(&(token.line, word)) {
-                    hidden.insert((scopes.at(token.start as usize), word));
-                    found.wrong.insert(token.start);
-                }
-            }
-            Role::Label => {
-                found.wrong.insert(token.start);
-            }
-            Role::Read => reads.push((token.start as usize, word, token.line)),
-            Role::Other => {}
-        }
+        reader.note(words.role(index), token.start, word, token.line);
     }
-    reads.retain(|&(start, name, _)| {
-        let local = scopes.hides(&hidden, start, name);
-        if local && let Ok(byte) = u32::try_from(start) {
-            found.wrong.insert(byte);
-        }
-        !local && candidate(name)
-    });
-    for reference in &facts.refs {
-        if reference.kind == RefKind::Value
-            && reference.qualifier.is_none()
-            && !found.wrong.contains(&reference.byte)
-        {
-            seen.insert((reference.scope, reference.name.as_str()));
-        }
-    }
-    for (start, name, line) in reads {
-        let byte = u32::try_from(start).unwrap_or(NO_BYTE);
-        let scope = scopes.at(start);
-        if taken.contains(&(byte, name))
-            || defined.contains(&(line, name))
-            || !seen.insert((scope, name))
-        {
-            continue;
-        }
-        found.refs.push(value(name, None, scope, line, byte));
-    }
-    found
-}
-
-fn value(name: &str, owner: Option<&str>, scope: Option<u32>, line: u32, byte: u32) -> Ref {
-    Ref {
-        kind: RefKind::Value,
-        name: name.into(),
-        qualifier: owner.map(Into::into),
-        scope,
-        line,
-        byte,
-        arity: NO_ARITY,
-    }
+    reader.finish(facts, true)
 }
 
 /// The tokens of a PHP file without `#` comments and without the text outside `<?php .. ?>`.
@@ -338,63 +202,6 @@ fn php_code(text: &str, tokens: Vec<Token>) -> Vec<Token> {
             !outside
         })
         .collect()
-}
-
-/// The symbols around a byte, innermost first.
-struct Scopes<'s> {
-    spans: &'s Spans,
-    around: Vec<Option<u32>>,
-}
-
-impl<'s> Scopes<'s> {
-    fn new(spans: &'s Spans) -> Self {
-        let mut around: Vec<Option<u32>> = Vec::with_capacity(spans.len());
-        for (index, &(start, _)) in spans.iter().enumerate() {
-            let mut outer = index
-                .checked_sub(1)
-                .and_then(|last| u32::try_from(last).ok());
-            while let Some(symbol) = outer
-                && spans[symbol as usize].1 <= start
-            {
-                outer = around[symbol as usize];
-            }
-            around.push(outer);
-        }
-        Scopes { spans, around }
-    }
-
-    fn at(&self, byte: usize) -> Option<u32> {
-        let behind = self.spans.partition_point(|&(start, _)| start <= byte);
-        let mut symbol = behind
-            .checked_sub(1)
-            .and_then(|last| u32::try_from(last).ok());
-        while let Some(index) = symbol
-            && self.spans[index as usize].1 <= byte
-        {
-            symbol = self.around[index as usize];
-        }
-        symbol
-    }
-
-    fn hides(&self, hidden: &FastSet<(Option<u32>, &str)>, byte: usize, name: &str) -> bool {
-        let mut scope = self.at(byte);
-        while let Some(index) = scope {
-            if hidden.contains(&(scope, name)) {
-                return true;
-            }
-            scope = self.around[index as usize];
-        }
-        hidden.contains(&(None, name))
-    }
-}
-
-/// `MAX_SIZE`, `LIMIT`: written like a constant, so it may come from another file.
-fn is_constant_name(word: &str) -> bool {
-    word.len() > 1
-        && word.starts_with(|ch: char| ch.is_ascii_uppercase())
-        && word
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 /// Names that a string inserts: `"$LIMIT"`, `"${LIMIT}"`, `$"{LIMIT}"` in C#.
@@ -430,14 +237,6 @@ fn directive_end(text: &str, start: usize) -> usize {
         }
     }
     text.len()
-}
-
-enum Role {
-    Read,
-    Declared,
-    /// The name of an argument or of a field that is set.
-    Label,
-    Other,
 }
 
 struct Words<'s> {

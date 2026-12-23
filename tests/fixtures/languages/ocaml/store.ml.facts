@@ -8,11 +8,9 @@ sym 12-12 fn c_open parent=- owner= pub flags=0 sig="external c_open : string ->
 import 1 "Util" names= alias=- reexport=false
 ref 3 Type int qualifier=- scope=t
 ref 3 Type list qualifier=- scope=t
-ref 4 Value id qualifier=- scope=find
 ref 4 Call nth qualifier=List scope=find
 ref 7 Call find qualifier=Repo scope=open_store
 ref 8 Call helper qualifier=- scope=open_store
-ref 8 Value r qualifier=- scope=open_store
 ref 9 Call getenv qualifier=Sys scope=open_store
 ref 11 Value helper qualifier=- scope=apply
 ref 11 Call map qualifier=List scope=apply
