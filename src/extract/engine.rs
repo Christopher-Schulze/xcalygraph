@@ -4403,7 +4403,11 @@ fn normalize_captured_name(path: &str, node: Node, name: &str) -> Option<Name> {
     if super::lang::typescript::is_typescript_path(path) && node.kind() == "property_identifier" {
         return super::lang::typescript::normalize_identifier_name(name).map(Name::from);
     }
-    let _ = (path, node);
+    // `$script:Cache = 1` defines `Cache`; `$row.Name = 1` defines nothing.
+    if node.kind() == "left_assignment_expression" {
+        return super::tree_reads::powershell_variable(name).map(Name::new);
+    }
+    let _ = path;
     Some(Name::new(name))
 }
 

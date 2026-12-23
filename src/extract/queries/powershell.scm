@@ -27,3 +27,12 @@
 (type_literal (type_spec (type_name (type_identifier) @name))) @reference.type
 
 ((variable) @env.name @env (#match? @env.name "^\\$(?i)env:"))
+
+; Variables of a script or module: a literal, or the scope written out (`$script:Cache = ..`).
+(program (statement_list (pipeline (assignment_expression
+  (left_assignment_expression) @name
+  value: (_) @_value) @definition.variable))
+  (#match? @_value "^([0-9\"'@]|-[0-9]|\\$(?i)(true|false)$)"))
+(program (statement_list (pipeline (assignment_expression
+  (left_assignment_expression) @name) @definition.variable))
+  (#match? @name "^\\$(?i)(script|global):"))

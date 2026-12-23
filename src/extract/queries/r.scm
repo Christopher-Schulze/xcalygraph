@@ -21,3 +21,13 @@
   function: (identifier) @_getenv
   arguments: (arguments . (argument value: (string (string_content) @env.name)))
   (#eq? @_getenv "Sys.getenv")) @env
+
+; Constants of a file: a literal, `c(..)`, `list(..)` or a name in capitals (`LIMIT <- 5`).
+(program (binary_operator lhs: (identifier) @name operator: ["<-" "="]
+  rhs: [(float) (integer) (complex) (string) (true) (false) (unary_operator)]) @definition.constant)
+(program (binary_operator lhs: (identifier) @name operator: ["<-" "="]
+  rhs: (call function: (identifier) @_build)) @definition.constant
+  (#any-of? @_build "c" "list"))
+(program (binary_operator lhs: (identifier) @name operator: ["<-" "="]
+  rhs: [(call) (binary_operator) (identifier) (subset) (subset2) (extract_operator)]) @definition.constant
+  (#match? @name "^[A-Z][A-Z0-9_.]+$"))

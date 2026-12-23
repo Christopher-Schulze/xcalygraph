@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 242;
+pub const RESOLVE_VERSION: u32 = 243;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3975,6 +3975,13 @@ impl<'a> Index<'a> {
             if record.kind == SymKind::Heading {
                 return false;
             }
+            // `local text = ".."` is a name of its file only.
+            if record.kind == SymKind::Const
+                && !record.exported
+                && self.file_type(record.file) == Some(FileType::Lua)
+            {
+                return false;
+            }
             if !unqualified {
                 let qualified = record.qualified.replace("::", ".");
                 if qualified != normalized && !graph::has_qualified_suffix(&qualified, &normalized)
@@ -4796,11 +4803,11 @@ impl<'a> Index<'a> {
                 let Some(id) = self.base[file as usize].checked_add(index) else {
                     continue;
                 };
-                if !self
-                    .symbols
-                    .get(id as usize)
-                    .is_some_and(|sym| sym.file == file && sym.kind.is_callable())
-                {
+                if !self.symbols.get(id as usize).is_some_and(|sym| {
+                    sym.file == file
+                        && (sym.kind.is_callable()
+                            || reference.kind == RefKind::Value && sym.kind == SymKind::Const)
+                }) {
                     continue;
                 }
                 pick(&[id], confidence)
@@ -4927,6 +4934,7 @@ impl<'a> Index<'a> {
             }
             if self.file_type(file) == Some(FileType::Lua)
                 && candidate.file == file
+                && !matches!(candidate.kind, SymKind::Const | SymKind::Var)
                 && (!candidate.exported
                     || candidate.signature.starts_with("local ")
                     || lua_owner(&candidate.signature, &candidate.name).is_some())

@@ -22,3 +22,16 @@
   subroutine: (identifier) @_getenv
   (argument_list . (string_literal) @env.name)
   (#match? @_getenv "^(?i)get_environment_variable$")) @env
+
+; Constants and variables of a module; the later pattern decides the kind.
+; `procedure :: load` declares no variable.
+(module (variable_declaration type: [(intrinsic_type) (derived_type)] declarator: (init_declarator left: (identifier) @name) @definition.variable))
+(module (variable_declaration type: [(intrinsic_type) (derived_type)] declarator: (identifier) @name @definition.variable))
+(module (variable_declaration type: [(intrinsic_type) (derived_type)] declarator: (sized_declarator . (identifier) @name) @definition.variable))
+([(module (variable_declaration
+    attribute: (type_qualifier) @_parameter
+    declarator: (init_declarator left: (identifier) @name) @definition.constant))
+  (program (variable_declaration
+    attribute: (type_qualifier) @_parameter
+    declarator: (init_declarator left: (identifier) @name) @definition.constant))]
+  (#match? @_parameter "^(?i)parameter$"))

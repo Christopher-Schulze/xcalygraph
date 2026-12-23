@@ -16,18 +16,32 @@ pub(super) fn hook(file_type: FileType) -> Option<PostParse> {
         FileType::VbNet => add::<{ FileType::VbNet as u8 }>,
         FileType::ObjC => add::<{ FileType::ObjC as u8 }>,
         FileType::Lisp => add::<{ FileType::Lisp as u8 }>,
+        FileType::Lua => add::<{ FileType::Lua as u8 }>,
+        FileType::Zig => add::<{ FileType::Zig as u8 }>,
+        FileType::R => add::<{ FileType::R as u8 }>,
+        FileType::Fortran => add::<{ FileType::Fortran as u8 }>,
+        FileType::PowerShell => add::<{ FileType::PowerShell as u8 }>,
         _ => return None,
     };
     Some(hook)
 }
 
 /// A name in the tree with the part it plays in its parent.
-struct Place<'t> {
+struct Place<'t, 'a> {
     node: Node<'t>,
     kind: &'t str,
+    text: &'a str,
     parent: Node<'t>,
     parent_kind: &'t str,
     field: &'t str,
+    /// From the root down to the parent.
+    ancestors: &'a [Node<'t>],
+}
+
+impl Place<'_, '_> {
+    fn inside(&self, kind: &str) -> bool {
+        self.ancestors.iter().any(|node| node.kind() == kind)
+    }
 }
 
 enum Use {
@@ -48,7 +62,11 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
         return;
     }
     let is = |file_type: FileType| FILE_TYPE == file_type as u8;
-    let folds_case = is(FileType::Pascal) || is(FileType::VbNet) || is(FileType::Lisp);
+    let folds_case = is(FileType::Pascal)
+        || is(FileType::VbNet)
+        || is(FileType::Lisp)
+        || is(FileType::Fortran)
+        || is(FileType::PowerShell);
     let role: fn(&Place) -> Use = if is(FileType::OCaml) {
         ocaml
     } else if is(FileType::Pascal) {
@@ -57,6 +75,16 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
         vbnet
     } else if is(FileType::ObjC) {
         objc
+    } else if is(FileType::Lua) {
+        lua
+    } else if is(FileType::Zig) {
+        zig
+    } else if is(FileType::R) {
+        r
+    } else if is(FileType::Fortran) {
+        fortran
+    } else if is(FileType::PowerShell) {
+        powershell
     } else {
         lisp
     };
@@ -78,6 +106,17 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
             && let Some(&parent) = ancestors.last()
         {
             let mut word = &text[node.byte_range()];
+            let mut start = node.start_byte();
+            if is(FileType::PowerShell) {
+                // The grammar takes `0..$limit` for the name of a command.
+                if node.kind() == "command_name"
+                    && let Some((low, high)) = word.split_once("..")
+                {
+                    start += low.len() + 2;
+                    word = high;
+                }
+                word = powershell_variable(word).unwrap_or_default();
+            }
             if !spellings.is_empty()
                 && let Some(spelling) = spellings.get(&word.to_ascii_lowercase())
             {
@@ -87,11 +126,13 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
                 let place = Place {
                     node,
                     kind: node.kind(),
+                    text: &text[node.byte_range()],
                     parent,
                     parent_kind: parent.kind(),
                     field: cursor.field_name().unwrap_or_default(),
+                    ancestors: &ancestors,
                 };
-                let start = node.start_byte() as u32;
+                let start = start as u32;
                 let line = node.start_position().row as u32 + 1;
                 match role(&place) {
                     Use::Name(role) => reader.note(role, start, word, line),
@@ -236,4 +277,186 @@ fn lisp(place: &Place) -> Use {
         ("sym_lit", _) => READ,
         _ => OTHER,
     }
+}
+
+/// Names no declarations: the scopes of `lang::lua` judge every read afterwards.
+fn lua(place: &Place) -> Use {
+    // `self` is the receiver of a method, which no parameter list names.
+    if place.kind != "identifier" || place.text == "self" {
+        return OTHER;
+    }
+    match (place.parent_kind, place.field) {
+        ("variable_list", _) => {
+            let around = |level: usize| {
+                let index = place.ancestors.len().checked_sub(level);
+                index.map(|index| place.ancestors[index].kind())
+            };
+            match (around(2), around(3)) {
+                (Some("variable_declaration" | "for_generic_clause"), _)
+                | (Some("assignment_statement"), Some("variable_declaration")) => OTHER,
+                _ => READ,
+            }
+        }
+        ("parameters", _) | ("for_numeric_clause", "name") => OTHER,
+        // `{ limit = 1 }` names a field, `{ [limit] = 1 }` reads its name.
+        ("field", "name")
+            if place
+                .node
+                .prev_sibling()
+                .is_none_or(|open| open.kind() != "[") =>
+        {
+            OTHER
+        }
+        ("dot_index_expression", "field") | ("method_index_expression", "method") => OTHER,
+        // `function Row:open()` adds to the table, `Row.open()` is an edge to the function.
+        ("dot_index_expression" | "method_index_expression", _)
+            if place
+                .ancestors
+                .iter()
+                .rev()
+                .find(|around| {
+                    !matches!(
+                        around.kind(),
+                        "dot_index_expression" | "method_index_expression"
+                    )
+                })
+                .is_some_and(|around| {
+                    matches!(around.kind(), "function_declaration" | "function_call")
+                }) =>
+        {
+            OTHER
+        }
+        ("function_declaration" | "function_call", "name") => OTHER,
+        ("goto_statement" | "label_statement" | "attribute" | "ERROR", _) => OTHER,
+        _ => READ,
+    }
+}
+
+fn zig(place: &Place) -> Use {
+    if place.kind != "identifier" {
+        return OTHER;
+    }
+    match (place.parent_kind, place.field) {
+        // `limit += 1;` is a `variable_declaration` as well.
+        ("variable_declaration", _)
+            if place
+                .node
+                .prev_sibling()
+                .is_some_and(|word| matches!(word.kind(), "const" | "var")) =>
+        {
+            DECLARED
+        }
+        ("parameter", "name") | ("payload", _) => DECLARED,
+        ("field_expression", "member") => member(place, "object", "identifier"),
+        ("container_field" | "function_declaration", "name") | ("call_expression", "function") => {
+            OTHER
+        }
+        ("error_set_declaration" | "error_type" | "test_declaration", _)
+        | ("block_label" | "break_label" | "ERROR", _) => OTHER,
+        _ => READ,
+    }
+}
+
+fn r(place: &Place) -> Use {
+    if place.kind != "identifier" {
+        return OTHER;
+    }
+    match (place.parent_kind, place.field) {
+        ("binary_operator", field) => {
+            let operator = place.parent.child_by_field_name("operator");
+            match (field, operator.map_or("", |operator| operator.kind())) {
+                ("lhs", "<-" | "=") | ("rhs", "->") if place.inside("function_definition") => {
+                    DECLARED
+                }
+                // Another assignment outside functions keeps the variable of the file.
+                ("lhs", "<-" | "=") | ("rhs", "->") => OTHER,
+                _ => READ,
+            }
+        }
+        ("parameter", "name") | ("for_statement", "variable") => DECLARED,
+        ("argument", "name") | ("call", "function") => OTHER,
+        ("extract_operator" | "namespace_operator", "rhs") | ("ERROR", _) => OTHER,
+        _ => READ,
+    }
+}
+
+fn fortran(place: &Place) -> Use {
+    if place.kind != "identifier" {
+        return OTHER;
+    }
+    let leads = place.node.prev_named_sibling().is_none();
+    // `real(rk)` and `character(kind=ck)` spell a type, `character(limit)` reads a length.
+    let spells_type = || {
+        let named = place.parent.child_by_field_name("name");
+        let is_character = |node: &Node| {
+            let word = node.child(0).map(|word| word.kind());
+            word.is_some_and(|word| word.eq_ignore_ascii_case("character"))
+        };
+        match named {
+            Some(name) => name.byte_range().len() == "kind".len(),
+            None => !place
+                .ancestors
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(is_character),
+        }
+    };
+    match (place.parent_kind, place.field) {
+        ("kind" | "keyword_argument", _) if place.inside("kind") && spells_type() => OTHER,
+        (_, "declarator") | ("init_declarator", "left") => DECLARED,
+        ("sized_declarator", _) if leads => DECLARED,
+        ("parameters" | "function_result", _) => DECLARED,
+        ("call_expression", _) if leads => OTHER,
+        ("keyword_argument", "name") | ("subroutine_call", "subroutine") => OTHER,
+        ("included_items" | "use_alias" | "private_statement" | "public_statement", _)
+        | ("base_type_specifier" | "ERROR", _) => OTHER,
+        _ => READ,
+    }
+}
+
+fn powershell(place: &Place) -> Use {
+    if !matches!(place.kind, "variable" | "braced_variable" | "command_name") {
+        return OTHER;
+    }
+    if matches!(place.parent_kind, "script_parameter" | "foreach_statement") {
+        return DECLARED;
+    }
+    // Every level of precedence is a node: an assigned variable stands alone below all of them.
+    let assigned = place
+        .ancestors
+        .iter()
+        .rev()
+        .take_while(|node| node.end_byte() == place.node.end_byte())
+        .any(|node| node.kind() == "left_assignment_expression");
+    // `$script:limit = 1` in a function writes the variable of the file.
+    if assigned && !place.text.contains(':') && place.inside("script_block") {
+        DECLARED
+    } else {
+        READ
+    }
+}
+
+/// The name of `$limit`, `${limit}`, `@limit` and `$script:limit`.
+pub(super) fn powershell_variable(text: &str) -> Option<&str> {
+    let name = text.rsplit_once(']').map_or(text, |(_, name)| name).trim();
+    let name = name.strip_prefix(['$', '@'])?;
+    let name = name
+        .strip_prefix('{')
+        .and_then(|name| name.strip_suffix('}'))
+        .unwrap_or(name);
+    let name = match name.split_once(':') {
+        Some((scope, name))
+            if scope.eq_ignore_ascii_case("script") || scope.eq_ignore_ascii_case("global") =>
+        {
+            name
+        }
+        Some(_) => return None,
+        None => name,
+    };
+    let is_name = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    is_name.then_some(name)
 }

@@ -67,3 +67,17 @@
 (parameter name: (identifier) @binding.name type: (_) @binding.type
   (#not-match? @binding.type "Self|@This")) @binding
 (container_field name: (identifier) @field.name type: (_) @field.type) @field
+
+; Values of a file and of a container (`pub const limit = 5;`); a name such as `Row` holds a type.
+(source_file (variable_declaration "const" (identifier) @name
+  [(integer) (float) (string) (multiline_string) (character) (boolean) (struct_initializer)
+   (anonymous_struct_initializer) (unary_expression) (binary_expression) (call_expression)
+   (if_expression)] . ";" .) @definition.constant
+  (#not-match? @name "^[A-Z].*[a-z]"))
+(source_file (variable_declaration "var" (identifier) @name) @definition.variable)
+(struct_declaration (variable_declaration "const" (identifier) @name
+  [(integer) (float) (string) (multiline_string) (character) (boolean) (struct_initializer)
+   (anonymous_struct_initializer) (unary_expression) (binary_expression) (call_expression)
+   (if_expression)] . ";" .) @definition.constant
+  (#not-match? @name "^[A-Z].*[a-z]"))
+(struct_declaration (variable_declaration "var" (identifier) @name) @definition.variable)

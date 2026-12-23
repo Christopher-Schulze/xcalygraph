@@ -70,6 +70,7 @@ pub fn scope_bindings(
     if facts.refs.is_empty() && returned.is_none() {
         return;
     }
+    facts.refs.sort_by_key(|reference| reference.byte);
     let mut pass = Scopes {
         source,
         refs: &mut facts.refs,
@@ -488,6 +489,14 @@ impl<'a> Scopes<'a> {
         }
     }
 
+    /// The constant whose declaration starts here, in the form that names a local function.
+    fn constant(&self, start: usize) -> Option<Name> {
+        let index = self.spans.partition_point(|&(first, _)| first < start);
+        let symbol = self.symbols.get(index)?;
+        (self.spans.get(index)?.0 == start && symbol.kind() == facts::SymKind::Const)
+            .then(|| Name::from(format!("#{index}")))
+    }
+
     fn assignment(&mut self, node: tree_sitter::Node, local: bool) {
         self.advance(node.end_byte());
         let assignment = if local {
@@ -552,7 +561,12 @@ impl<'a> Scopes<'a> {
             if !local && !matches!(self.active.get(name), Some(Some(_))) {
                 continue;
             }
-            let alias = value.map(|v| self.alias(v)).unwrap_or_default();
+            let constant = (local && self.closures.is_empty())
+                .then(|| self.constant(node.start_byte()))
+                .flatten();
+            let alias = constant
+                .or_else(|| value.map(|v| self.alias(v)))
+                .unwrap_or_default();
             pending.push((name, alias));
         }
         for (name, value) in pending {

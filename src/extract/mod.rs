@@ -89,7 +89,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 282;
+const EXTRACTION_VERSION: u32 = 283;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -288,11 +288,12 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             if pack.file_type == FileType::Bash {
                 post_parse.push(lang::bash::post_parse);
             }
+            // Before the scopes of Lua, which also judge the reads found here.
+            post_parse.extend(tree_reads::hook(pack.file_type));
             #[cfg(feature = "lang-lua")]
             if pack.file_type == FileType::Lua {
                 post_parse.push(lang::lua::scope_bindings);
             }
-            post_parse.extend(tree_reads::hook(pack.file_type));
             if capture_sql {
                 post_parse.push(sql::post_parse);
             }

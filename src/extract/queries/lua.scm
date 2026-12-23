@@ -24,3 +24,17 @@
 
 ; Identifiers used as values: arguments.
 (arguments (identifier) @name @reference.value)
+
+; Constants of a file: a literal, a filled table or a name in capitals (`local LIMIT = 5`).
+((variable_declaration (assignment_statement
+  (variable_list . (identifier) @name . (attribute)? .)
+  (expression_list . [(number) (string) (true) (false) (unary_expression) (table_constructor (field))] .))) @definition.constant @_top
+  (#parent? @_top "chunk"))
+((variable_declaration (assignment_statement
+  (variable_list . (identifier) @name . (attribute)? .)
+  (expression_list . [(binary_expression) (parenthesized_expression)] .))) @definition.constant @_top
+  (#parent? @_top "chunk") (#match? @name "^[A-Z][A-Z0-9_]+$"))
+((assignment_statement
+  (variable_list . (identifier) @name .)
+  (expression_list . [(number) (string) (true) (false) (unary_expression) (table_constructor (field))] .)) @definition.variable @_top
+  (#parent? @_top "chunk"))
