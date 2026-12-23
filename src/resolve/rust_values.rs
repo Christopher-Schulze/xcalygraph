@@ -895,7 +895,7 @@ impl Index<'_> {
             return Outcome::External;
         }
         let called = || {
-            let steps = chains::rust_receiver_steps(reference.qualifier.as_deref()?)?;
+            let steps = chains::indexed_steps(reference.qualifier.as_deref()?)?;
             let value = self.rust_chain(file, imports, reference, &steps).ok()?;
             if let Some(method) = self.rust_applied_target(&value, name) {
                 return Some(pick(&[method], Confidence::Inferred));

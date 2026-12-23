@@ -181,7 +181,7 @@ pub fn intersected(text: &str) -> Vec<&str> {
     split(text, b'&')
 }
 
-fn split(text: &str, separator: u8) -> Vec<&str> {
+pub fn split(text: &str, separator: u8) -> Vec<&str> {
     let mut start = 0;
     let mut parts = Vec::new();
     for end in top_level(text, separator).chain(std::iter::once(text.len())) {
@@ -216,6 +216,138 @@ pub fn plain_names<'t>(parts: &[&'t str]) -> Option<Vec<&'t str>> {
         .flatten()
 }
 
+/// A standard container and the types of what it holds.
+#[cfg(feature = "lang-typescript")]
+pub enum Container<'t> {
+    /// `T[]`, `Array<T>`, `Set<T>` and what else gives one `T` after the other.
+    List(&'t str),
+    Map(&'t str, &'t str),
+    /// `Record<K, V>` and `{ [key: K]: V }`.
+    Record(&'t str, &'t str),
+    Tuple(Vec<&'t str>),
+}
+
+/// Reads a written type as a standard container, null alternatives left out.
+#[cfg(feature = "lang-typescript")]
+pub fn container(text: &str) -> Option<Container<'_>> {
+    let arms = arms(text);
+    let [value] = arms.as_slice() else {
+        return None;
+    };
+    let value = unwrapped(value);
+    if let Some(element) = value.strip_suffix("[]") {
+        let element = element.trim_end();
+        let inner = unwrapped(element);
+        // `() => Store[]` and `keyof Store[]` are no lists.
+        let whole = inner.len() < element.len()
+            || plain_name(inner).is_some()
+            || container(inner).is_some();
+        return whole.then_some(Container::List(inner));
+    }
+    if let Some(body) = value.strip_prefix('[') {
+        let body = body.strip_suffix(']')?;
+        return (top_level(value, b']').next() == Some(value.len() - 1))
+            .then(|| Container::Tuple(split(body, b',')));
+    }
+    if let Some(body) = value.strip_prefix('{') {
+        let member = body.strip_suffix('}')?.trim();
+        let member = member.strip_prefix("readonly ").unwrap_or(member);
+        let member = member.trim_end_matches([';', ',']);
+        let close = top_level(member, b']').next()?;
+        let key = member.get(1..close)?.split_once(':')?.1.trim();
+        let held = member[close + 1..].trim_start().strip_prefix(':')?.trim();
+        let single = member.starts_with('[')
+            && b";,\n"
+                .iter()
+                .all(|&end| top_level(held, end).next().is_none());
+        return single.then_some(Container::Record(key, held));
+    }
+    let (name, rest) = value.split_once('<')?;
+    let arguments = split(rest.strip_suffix('>')?, b',');
+    match (name.trim_end(), arguments.as_slice()) {
+        (
+            "Array" | "ReadonlyArray" | "Set" | "ReadonlySet" | "Iterable" | "IterableIterator"
+            | "AsyncIterable" | "Generator" | "AsyncGenerator",
+            [element, ..],
+        ) => Some(Container::List(element)),
+        ("Map" | "ReadonlyMap" | "WeakMap", [key, held]) => Some(Container::Map(key, held)),
+        ("Record", [key, held]) => Some(Container::Record(key, held)),
+        _ => None,
+    }
+}
+
+/// `(readonly T)` without the parentheses and the modifier.
+#[cfg(feature = "lang-typescript")]
+fn unwrapped(text: &str) -> &str {
+    let mut text = text.trim();
+    loop {
+        let inner = text.strip_prefix("readonly ").or_else(|| {
+            (text.starts_with('(') && top_level(text, b')').next() == Some(text.len() - 1))
+                .then(|| &text[1..text.len() - 1])
+        });
+        match inner {
+            Some(inner) => text = inner.trim(),
+            None => return text,
+        }
+    }
+}
+
+/// Longest container type a fact keeps with what it holds.
+#[cfg(feature = "lang-typescript")]
+const LONGEST_CONTAINER: usize = 240;
+
+/// A written container as the facts keep it, because its name alone says nothing.
+#[cfg(feature = "lang-typescript")]
+pub fn kept_container(text: &str) -> Option<String> {
+    if !text.contains(['[', '<']) {
+        return None;
+    }
+    let text = crate::domain::facts::normalize_space(&without_comments(text));
+    container(&text)?;
+    let kept = arms(&text).first().map(|value| unwrapped(value))?;
+    (kept.len() <= LONGEST_CONTAINER)
+        .then(|| format!("{}{kept}", crate::domain::facts::FULL_TYPE_PREFIX))
+}
+
+#[cfg(feature = "lang-typescript")]
+const CONSTRUCTED: [&str; 4] = ["Array", "Set", "Map", "WeakMap"];
+
+/// Whether `const stores: Map<string, Store> = new Map()` keeps its annotation: a standard
+/// container built without type arguments does not say what it holds.
+#[cfg(feature = "lang-typescript")]
+pub fn annotation_says_more(declared: &str, constructed: &str) -> bool {
+    !constructed.starts_with(crate::domain::facts::FULL_TYPE_PREFIX)
+        && (declared.starts_with(crate::domain::facts::FULL_TYPE_PREFIX)
+            || !declared.is_empty() && CONSTRUCTED.contains(&constructed))
+}
+
+/// The type of `new Map<string, Store>()`, read from the constructor's name of `length` bytes on.
+#[cfg(feature = "lang-typescript")]
+pub fn constructed_container(constructor: &str, length: usize) -> Option<String> {
+    if !CONSTRUCTED.contains(&&constructor[..length]) {
+        return None;
+    }
+    let arguments = constructor[length..].strip_prefix('<')?;
+    let (_, end) = type_parameter_names(arguments)?;
+    kept_container(&constructor[..length + 1 + end + 1])
+}
+
+/// Start of the type in `value as Type`.
+#[cfg(feature = "lang-typescript")]
+pub fn cast(expression: &str) -> Option<usize> {
+    const WORD: &str = " as ";
+    let at = top_level(expression, b' ')
+        .filter(|&at| expression[at..].starts_with(WORD))
+        .last()?;
+    Some(at + WORD.len())
+}
+
+/// What `type A = B` writes behind the sign.
+pub fn alias_value(declaration: &str) -> Option<&str> {
+    let equals = top_level(declaration, b'=').next()?;
+    Some(declaration[equals + 1..].trim().trim_end_matches(';'))
+}
+
 /// The arms of a union of named types, as `A|B`.
 pub fn arm_names(arms: &[&str]) -> Option<String> {
     plain_names(arms).map(|names| names.join("|"))
@@ -223,9 +355,8 @@ pub fn arm_names(arms: &[&str]) -> Option<String> {
 
 /// The arms of `type A = B | C<D>`.
 pub fn union_alias(declaration: &str) -> Option<String> {
-    let equals = top_level(declaration, b'=').next()?;
-    let value = crate::domain::facts::normalize_space(&declaration[equals + 1..]);
-    arm_names(&arms(value.trim_end_matches(';')))
+    let value = crate::domain::facts::normalize_space(alias_value(declaration)?);
+    arm_names(&arms(&value))
 }
 
 /// Type parameters of `interface Route<T, E extends Env = Env>`: `T` and `E`, none without a

@@ -12,7 +12,7 @@ pub(super) struct Step<'a> {
     pub call: bool,
     pub tries: usize,
     /// Arguments of a Rust call whose callback gives the result its type or, as `::<T>`, the type
-    /// the call names for it; empty for any other.
+    /// the call names for it; the text of an index; empty for any other.
     pub callback: &'a str,
 }
 
@@ -90,9 +90,9 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<Steps<'_>> {
     split_steps(qualifier, false)
 }
 
-/// `receiver_steps` of a Rust expression, where `rows[0].cells` steps into an element and
+/// `receiver_steps` of an expression where `rows[0].cells` steps into an element and
 /// `rows[1..]` stays what `rows` is.
-pub(super) fn rust_receiver_steps(qualifier: &str) -> Option<Steps<'_>> {
+pub(super) fn indexed_steps(qualifier: &str) -> Option<Steps<'_>> {
     split_steps(qualifier, true)
 }
 
@@ -209,11 +209,12 @@ fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
         }
         while indexes && bytes.get(position) == Some(&b'[') {
             let close = closing(bytes, position, b'[', b']')?;
-            let element = !is_range(&bytes[position + 1..close]);
+            let index = text[position + 1..close].trim();
+            let element = !is_range(index.as_bytes());
             position = close + 1;
             let mut tries = 0;
-            while bytes.get(position) == Some(&b'?') {
-                tries += 1;
+            while matches!(bytes.get(position), Some(b'?' | b'!')) {
+                tries += usize::from(bytes[position] == b'?');
                 position += 1;
             }
             if element {
@@ -221,7 +222,7 @@ fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
                     name: crate::domain::facts::STEP_INDEX,
                     call: false,
                     tries,
-                    callback: "",
+                    callback: index,
                 });
             } else if let Some(previous) = steps.last_mut() {
                 previous.tries += tries;

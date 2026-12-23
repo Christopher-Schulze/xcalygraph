@@ -110,27 +110,8 @@ pub(super) fn javascript(path: &str) -> bool {
     .any(|candidate| extension.eq_ignore_ascii_case(candidate))
 }
 
-/// Element type of a declared ECMAScript array or standard iterable annotation. Nested containers
-/// stay unknown: the normalized name could not tell the element from its own element.
-pub(super) fn declared_element<'tree>(
-    path: &str,
-    annotation: Node<'tree>,
-    source: &[u8],
-) -> Option<Node<'tree>> {
-    if path.ends_with(".rs") {
-        return rust_element(annotation, source);
-    }
-    if !javascript(path) {
-        return None;
-    }
-    let element = container_element(annotation, source)?;
-    container_element(element, source)
-        .is_none()
-        .then_some(element)
-}
-
 /// Element of a Rust slice, array or proven standard `Vec`, behind references.
-fn rust_element<'tree>(node: Node<'tree>, source: &[u8]) -> Option<Node<'tree>> {
+pub(super) fn rust_element<'tree>(node: Node<'tree>, source: &[u8]) -> Option<Node<'tree>> {
     match node.kind() {
         "reference_type" => rust_element(node.child_by_field_name("type")?, source),
         "array_type" => node.child_by_field_name("element"),
@@ -205,51 +186,4 @@ fn rust_name_shadowed(node: Node<'_>, name: &str, source: &[u8]) -> bool {
         current = scope.parent();
     }
     false
-}
-
-fn container_element<'tree>(node: Node<'tree>, source: &[u8]) -> Option<Node<'tree>> {
-    match node.kind() {
-        "readonly_type" => container_element(node.named_child(0)?, source),
-        "array_type" => node.named_child(0),
-        "generic_type" => {
-            let name = node.child_by_field_name("name")?.utf8_text(source).ok()?;
-            if file_declares(node, name, source) {
-                return None;
-            }
-            matches!(
-                name,
-                "Array" | "ReadonlyArray" | "Set" | "ReadonlySet" | "Iterable" | "IterableIterator"
-            )
-            .then(|| node.child_by_field_name("type_arguments")?.named_child(0))
-            .flatten()
-        }
-        _ => None,
-    }
-}
-
-/// A class, interface, type or import of `name` in this file shadows the standard container.
-fn file_declares(node: Node<'_>, name: &str, source: &[u8]) -> bool {
-    let mut root = node;
-    while let Some(parent) = root.parent() {
-        root = parent;
-    }
-    let names = |item: Node<'_>| {
-        item.child_by_field_name("name")
-            .and_then(|found| found.utf8_text(source).ok())
-            == Some(name)
-    };
-    let mut walker = root.walk();
-    root.named_children(&mut walker)
-        .any(|item| match item.kind() {
-            "import_statement" => item.utf8_text(source).is_ok_and(|text| {
-                text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
-                    .any(|word| word == name)
-            }),
-            "export_statement" => item.child_by_field_name("declaration").is_some_and(names),
-            "class_declaration"
-            | "abstract_class_declaration"
-            | "interface_declaration"
-            | "type_alias_declaration" => names(item),
-            _ => false,
-        })
 }

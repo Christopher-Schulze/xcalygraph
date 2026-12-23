@@ -613,16 +613,19 @@ pub(in crate::extract) fn normalize_identifier_name(name: &str) -> Option<String
     identifier.is_match(&decoded).then_some(decoded)
 }
 
-/// Type of a field, `null` and `undefined` left out: `Left | Right` and `Left & Right` keep their
-/// plain names, `Route<this>` its plain arguments, a call of the field may give one. Empty for
-/// arrays, functions and every other shape that names no type. A union that `optional` or a null
-/// arm lets be absent says so with a last arm.
+/// Type of a field, `null` and `undefined` left out: containers keep what they hold,
+/// `Left | Right` and `Left & Right` their plain names, `Route<this>` its plain arguments, a call
+/// of the field may give one. Empty for functions and every other shape that names no type. A
+/// union that `optional` or a null arm lets be absent says so with a last arm.
 #[cfg(feature = "lang-typescript")]
 pub(in crate::extract) fn field_type(text: &str, optional: bool) -> String {
     use crate::domain::facts::{
         FULL_TYPE_PREFIX, TYPESCRIPT_ABSENT_ARM, TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX,
         TYPESCRIPT_UNION_FIELD_TYPE_PREFIX, normalize_space,
     };
+    if let Some(container) = typescript_text::kept_container(text) {
+        return container;
+    }
     let text = normalize_space(&typescript_text::without_comments(text));
     let arms = typescript_text::arms(&text);
     let [value] = arms.as_slice() else {

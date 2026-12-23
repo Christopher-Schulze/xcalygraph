@@ -23,6 +23,8 @@ mod surface;
 mod typescript;
 #[cfg(feature = "lang-typescript")]
 mod typescript_groups;
+#[cfg(feature = "lang-typescript")]
+mod typescript_values;
 mod values;
 
 use crate::domain::name::Name;
@@ -51,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 231;
+pub const RESOLVE_VERSION: u32 = 232;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1938,6 +1940,11 @@ impl<'a> Index<'a> {
         let container = name
             .strip_prefix(facts::FULL_TYPE_PREFIX)
             .map(crate::extract::engine::type_name);
+        // The members of a standard container are not those of what it holds.
+        #[cfg(feature = "lang-typescript")]
+        if container.is_some() && self.is_container(file, scope, name) {
+            return None;
+        }
         let name = container.as_deref().unwrap_or(name);
         // Forward declarations (Pascal `TCore = class;`, C `struct s;` prototypes) stand for the
         // definition next to them.
@@ -4353,7 +4360,17 @@ impl<'a> Index<'a> {
         }
         let outcome = match reference.qualifier.as_deref() {
             None => self.resolve_plain(file, imports, reference, wants_type, false),
-            Some(qualifier) => self.resolve_qualified(file, imports, reference, qualifier),
+            Some(qualifier) => {
+                let outcome = self.resolve_qualified(file, imports, reference, qualifier);
+                #[cfg(feature = "lang-typescript")]
+                let outcome = match outcome {
+                    Outcome::External | Outcome::Unresolved | Outcome::Ambiguous => self
+                        .contained_member(file, imports, reference, qualifier)
+                        .unwrap_or(outcome),
+                    _ => outcome,
+                };
+                outcome
+            }
         };
         if self.file_type(file) == Some(FileType::Cpp)
             && reference.kind == RefKind::Call
@@ -5704,7 +5721,7 @@ impl<'a> Index<'a> {
         // 5b. Receiver chain through calls and getters (`Builder::new().depth(1).build()`).
         if !go
             && let Some(steps) = if rust {
-                chains::rust_receiver_steps(qualifier)
+                chains::indexed_steps(qualifier)
             } else {
                 chains::receiver_steps(qualifier)
             }
@@ -5793,7 +5810,7 @@ impl<'a> Index<'a> {
                 .map(|binding| binding.type_name.as_ref());
             if let Receiver::External = receiver {
                 if rust
-                    && let Some(steps) = chains::rust_receiver_steps(qualifier)
+                    && let Some(steps) = chains::indexed_steps(qualifier)
                     && let Some(member) = self.rust_foreign_member(file, imports, reference, &steps)
                 {
                     return member;
@@ -6599,6 +6616,12 @@ impl<'a> Index<'a> {
                 .map(|(types, _)| (types, Confidence::Inferred));
         }
         let reference = receiver_call(&steps.join("."), scope, binding.line, binding.value_byte);
+        #[cfg(feature = "lang-typescript")]
+        if arg == 0
+            && let Some(types) = self.contained_parameter(file, imports, &reference, callee, param)
+        {
+            return Some((types, Confidence::Inferred));
+        }
         let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &reference) else {
             return None;
         };
@@ -6646,6 +6669,8 @@ impl<'a> Index<'a> {
     ) -> BoundType {
         let follow = || {
             let found = self.binding_type(file, imports, scope, binding);
+            #[cfg(feature = "lang-typescript")]
+            let found = found.or_else(|| self.contained_binding(file, imports, scope, binding));
             let outside = found.is_none()
                 && chains::call_binding(&binding.type_name).is_some_and(|(callee, _)| {
                     let (line, byte) = (binding.line, binding.value_byte);
@@ -6726,19 +6751,10 @@ impl<'a> Index<'a> {
             if std::ptr::eq(source, binding) {
                 return None;
             }
-            // ECMAScript iterables need a declared element type: a plain value is not its element.
-            if matches!(
-                self.file_type(file),
-                Some(
-                    FileType::JavaScript
-                        | FileType::TypeScript
-                        | FileType::Vue
-                        | FileType::Svelte
-                        | FileType::Astro
-                )
-            ) {
-                let element = source.type_name.strip_prefix("elements:")?;
-                return self.resolve_type(file, Some(imports), scope, element);
+            // An ECMAScript iterable needs a declared element type (`contained_binding`): a plain
+            // value is not its element.
+            if self.is_ecmascript(file) {
+                return None;
             }
             if let Some(element) = source.type_name.strip_prefix("elements:") {
                 return self.resolve_type(file, Some(imports), scope, element);

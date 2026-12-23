@@ -32,6 +32,14 @@ const NO_VALUE: [&str; 16] = [
     "return",
 ];
 
+/// Functions whose argument is the container they list.
+const LISTED: [&str; 4] = [
+    "Object.values",
+    "Object.entries",
+    "Object.keys",
+    "Array.from",
+];
+
 /// Longest recorded value; members of an object behind it are left out.
 const LONGEST_VALUE: usize = 320;
 
@@ -56,9 +64,9 @@ struct Local {
 }
 
 /// `const disk = host.disk`: another name for a value.
-struct Alias<'s> {
+struct Alias {
     name: usize,
-    value: &'s str,
+    value: String,
     /// The byte behind the bracket it stands in; zero outside of every bracket.
     end: u32,
 }
@@ -69,7 +77,9 @@ struct Declared<'s> {
     functions: Vec<Function<'s>>,
     /// Name and value of the constants of the module.
     constants: Vec<(usize, String)>,
-    aliases: Vec<Alias<'s>>,
+    aliases: Vec<Alias>,
+    /// Names a loop or an array pattern binds, with their visible bytes.
+    parts: Vec<(Alias, u32)>,
 }
 
 /// What a name means at the place that is read.
@@ -254,8 +264,10 @@ pub(super) fn read(
             "@type",
             "prototype",
             "inherits",
+            " of ",
         ],
-    ) || !typed && !is_javascript(path)
+    ) && !(typed && holds(source, &["const "]))
+        || !typed && !is_javascript(path)
         || path.ends_with(".d.ts")
     {
         return stated;
@@ -291,6 +303,18 @@ pub(super) fn read(
             type_name: format!("{}{}", facts::TYPEOF_PREFIX, alias.value).into(),
             line: token.line,
             visibility: (alias.end > 0).then_some(token.start..alias.end),
+            value_byte: token.start,
+            declared: true,
+        });
+    }
+    for (part, start) in declared.parts {
+        let token = reader.tokens[part.name];
+        stated.bindings.push(Binding {
+            scope: scope_of(token.start as usize),
+            name: reader.text(part.name).into(),
+            type_name: format!("{}{}", facts::TYPEOF_PREFIX, part.value).into(),
+            line: token.line,
+            visibility: Some(start..part.end),
             value_byte: token.start,
             declared: true,
         });
@@ -344,7 +368,8 @@ impl<'s> Reader<'s, '_> {
     fn declarations(&self) -> Declared<'s> {
         let mut functions: Vec<Function<'s>> = Vec::new();
         let mut constants = Vec::new();
-        let mut aliases: Vec<Alias<'s>> = Vec::new();
+        let mut aliases: Vec<Alias> = Vec::new();
+        let mut parts: Vec<(Alias, u32)> = Vec::new();
         // The open bracket each of them stands in, innermost last.
         let mut inside: Vec<(usize, usize)> = Vec::new();
         // Open brackets and the function whose body a brace opens.
@@ -436,6 +461,9 @@ impl<'s> Reader<'s, '_> {
                     }
                     continue;
                 }
+                "for" if self.typed && self.before(at).is_none_or(|at| self.text(at) != ".") => {
+                    parts.extend(self.loop_parts(at).unwrap_or_default());
+                }
                 "return" => {
                     if let Some(&body) = names.bodies.last()
                         && self.before(at).is_none_or(|at| self.text(at) != ".")
@@ -471,15 +499,19 @@ impl<'s> Reader<'s, '_> {
                 "const" | "let" | "var" | "function" | "class"
                     if self.before(at).is_none_or(|at| self.text(at) != ".") =>
                 {
-                    if text == "const"
-                        && let Some((name, value)) = self.alias(at)
-                    {
-                        inside.extend(open.last().map(|open| (open.0, aliases.len())));
-                        aliases.push(Alias {
-                            name,
-                            value,
-                            end: 0,
-                        });
+                    if text == "const" {
+                        let named = match self.alias(at) {
+                            Some((name, value)) => vec![(name, value.to_owned())],
+                            None => self.taken_out(at),
+                        };
+                        for (name, value) in named {
+                            inside.extend(open.last().map(|open| (open.0, aliases.len())));
+                            aliases.push(Alias {
+                                name,
+                                value,
+                                end: 0,
+                            });
+                        }
                     }
                     names.module = open.is_empty();
                     let constant = (text == "const")
@@ -524,6 +556,7 @@ impl<'s> Reader<'s, '_> {
                 functions,
                 constants,
                 aliases,
+                parts,
             }
         } else {
             Default::default()
@@ -647,6 +680,212 @@ impl<'s> Reader<'s, '_> {
         let end = self.tokens.get(last)?.end as usize;
         let value = &self.source[self.tokens[first].start as usize..end];
         (self.ends(self.after(last), last) && is_path(value)).then_some((name, value))
+    }
+
+    /// Names and values of `const name = stores[0]`, `this.store!` or `Object.values(stores)` and
+    /// of `const [store, disk] = open()`. Every other call is a binding of its own.
+    fn taken_out(&self, keyword: usize) -> Vec<(usize, String)> {
+        let first = self.after(keyword);
+        let last = match self.text(first) {
+            "[" => self.closing(first).unwrap_or(first),
+            _ => first,
+        };
+        let sign = self.after(last);
+        if !self.typed
+            || self.text(sign) != "="
+            || last == first && self.tokens.get(first).is_none_or(|it| it.kind != Tok::Word)
+        {
+            return Vec::new();
+        }
+        let Some((value, end)) = self.written_value(self.after(sign)) else {
+            return Vec::new();
+        };
+        let own = last != first
+            || !value.ends_with(')')
+            || LISTED.iter().any(|name| value.starts_with(name));
+        if own && self.ends(self.after(end), end) {
+            self.pattern_names(first, last, &value)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The names of `for (const [id, store] of stores)` with what each of them takes out.
+    fn loop_parts(&self, keyword: usize) -> Option<Vec<(Alias, u32)>> {
+        let mut open = self.after(keyword);
+        if self.text(open) == "await" {
+            open = self.after(open);
+        }
+        let declaration = self.after(open);
+        if self.text(open) != "(" || !matches!(self.text(declaration), "const" | "let") {
+            return None;
+        }
+        let pattern = self.after(declaration);
+        let last = match self.text(pattern) {
+            "[" | "{" => self.closing(pattern)?,
+            _ => pattern,
+        };
+        let sign = self.after(last);
+        if self.text(sign) != "of" {
+            return None;
+        }
+        let first = self.after(sign);
+        let (value, end) = self.written_value(first)?;
+        let close = self.after(end);
+        // `for (const store of stores)` is a binding of the queries.
+        if self.text(close) != ")" || pattern == last && first == end {
+            return None;
+        }
+        let body = self.after(close);
+        let end = if self.text(body) == "{" {
+            self.closing(body)?
+        } else {
+            self.statement_end(body)
+        };
+        let visible = (self.tokens.get(body)?.start, self.tokens.get(end)?.end);
+        let item = format!("{value}.{}", facts::STEP_ITEM);
+        Some(
+            self.pattern_names(pattern, last, &item)
+                .into_iter()
+                .map(|(name, value)| {
+                    let end = visible.1;
+                    (Alias { name, value, end }, visible.0)
+                })
+                .collect(),
+        )
+    }
+
+    /// The names a pattern binds, each as the part of `value` it takes: `[id, store]`,
+    /// `{ store, disk: local }`. Nested patterns and default values bind nothing here.
+    fn pattern_names(&self, first: usize, last: usize, value: &str) -> Vec<(usize, String)> {
+        let list = match self.text(first) {
+            "[" => true,
+            "{" => false,
+            _ => return vec![(first, value.to_owned())],
+        };
+        let mut names = Vec::new();
+        let mut position = 0;
+        let mut at = self.after(first);
+        while at < last {
+            let mut end = at;
+            while end < last && self.text(end) != "," {
+                end = match self.text(end) {
+                    "(" | "[" | "{" => self.closing(end).map_or(last, |close| self.after(close)),
+                    _ => self.after(end),
+                };
+            }
+            let part = if list {
+                (self.after(at) == end)
+                    .then(|| (at, format!("{}{position}", facts::STEP_TUPLE_PART)))
+            } else if self.after(at) == end {
+                Some((at, self.text(at).to_owned()))
+            } else {
+                let name = self.after(self.after(at));
+                (self.text(self.after(at)) == ":" && self.after(name) == end)
+                    .then(|| (name, self.text(at).to_owned()))
+            };
+            if let Some((name, step)) = part
+                && self.tokens[name].kind == Tok::Word
+            {
+                names.push((name, format!("{value}.{step}")));
+            }
+            position += 1;
+            at = if end < last { self.after(end) } else { last };
+        }
+        names
+    }
+
+    /// Last token of the statement at `at`.
+    fn statement_end(&self, mut at: usize) -> usize {
+        loop {
+            let next = self.after(at);
+            match self.text(at) {
+                ";" | "" => return at.min(self.tokens.len() - 1),
+                "(" | "[" | "{" => match self.closing(at) {
+                    Some(close) => at = close,
+                    None => return at,
+                },
+                _ if self.ends(next, at) || matches!(self.text(next), ")" | "]") => return at,
+                _ => at = next,
+            }
+            if self.ends(self.after(at), at) {
+                return at;
+            }
+        }
+    }
+
+    /// A chain of members, indexes and calls as the resolver steps through it, and its last token:
+    /// `this.stores![name]?.open(path)` is `this.stores[].open()`.
+    fn written_value(&self, at: usize) -> Option<(String, usize)> {
+        let word = self.text(at);
+        if word == "await" {
+            return self.written_value(self.after(at));
+        }
+        // `[...stores]` lists what `stores` holds.
+        let (mut text, mut last) = if word == "[" {
+            let close = self.closing(at)?;
+            let first = (at + 1..=at + 3)
+                .all(|dot| self.text(dot) == ".")
+                .then_some(at + 4)?;
+            let (value, last) = self.written_value(first)?;
+            (self.after(last) == close).then(|| (format!("Array.from({value})"), close))?
+        } else if self.tokens.get(at)?.kind == Tok::Word && !NO_VALUE.contains(&word) {
+            (word.to_owned(), at)
+        } else {
+            return None;
+        };
+        loop {
+            let next = self.after(last);
+            match self.text(next) {
+                "." => {
+                    last = self.after(next);
+                    text.push('.');
+                    if self.text(last) == "#" {
+                        text.push('#');
+                        last = self.after(last);
+                    }
+                    if self.tokens.get(last)?.kind != Tok::Word {
+                        return None;
+                    }
+                    text.push_str(self.text(last));
+                }
+                "!" if self.text(self.after(next)) != "=" => last = next,
+                "?" if self.text(next + 1) == "." => {
+                    last = next;
+                    if matches!(self.text(next + 2), "[" | "(") {
+                        last = next + 1;
+                    }
+                }
+                "[" => {
+                    let close = self.closing(next)?;
+                    let index = self.after(next);
+                    let number = self.after(index) == close
+                        && self.text(index).bytes().all(|byte| byte.is_ascii_digit());
+                    text.push('[');
+                    text.push_str(if number { self.text(index) } else { "" });
+                    text.push(']');
+                    last = close;
+                }
+                "(" | "<" => {
+                    let Some(close) = self.arguments(last) else {
+                        break;
+                    };
+                    let listed = LISTED.contains(&text.as_str());
+                    let first = self.after(self.after(last));
+                    text.push('(');
+                    if listed {
+                        text.push_str(&self.written_value(first)?.0);
+                    }
+                    text.push(')');
+                    last = close;
+                }
+                _ => break,
+            }
+            if text.len() > LONGEST_VALUE {
+                return None;
+            }
+        }
+        Some((text, last))
     }
 
     /// Name, first token and text of the value in `const name = value`.

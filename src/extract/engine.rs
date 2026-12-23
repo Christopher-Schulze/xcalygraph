@@ -1707,7 +1707,15 @@ fn collect(
                             && primary_node.child_by_field_name("type").is_some())
                     }) {
                         let type_text = text(node);
-                        entry.type_name = Some(if node.kind() == "typeof_specifier" {
+                        #[cfg(feature = "lang-typescript")]
+                        let kept = super::bindings::javascript(path)
+                            .then(|| crate::domain::typescript_text::kept_container(type_text))
+                            .flatten();
+                        #[cfg(not(feature = "lang-typescript"))]
+                        let kept: Option<String> = None;
+                        entry.type_name = Some(if let Some(container) = kept {
+                            container.into()
+                        } else if node.kind() == "typeof_specifier" {
                             // Objective-C `__typeof__(self) weakSelf`: the binding takes the
                             // type of the argument expression (resolved during resolution).
                             let argument = node
@@ -1717,8 +1725,10 @@ fn collect(
                             format!("{}{argument}", facts::TYPEOF_PREFIX).into()
                         } else if path.ends_with(".jl") {
                             facts::normalize_space(type_text).into()
-                        } else if let Some(element) =
-                            super::bindings::declared_element(path, node, source)
+                        } else if let Some(element) = path
+                            .ends_with(".rs")
+                            .then(|| super::bindings::rust_element(node, source))
+                            .flatten()
                         {
                             match declared_type(path, text(element)) {
                                 Some(element) if !element.starts_with("elements:") => {
@@ -1739,7 +1749,14 @@ fn collect(
                         }
                     } else if let Some(node) = get("binding.ctor") {
                         // A constructor call fixes the type as firmly as a declaration.
-                        entry.type_name = Some(type_name(text(node)).into());
+                        let constructed = constructed_type(path, node, source);
+                        if !entry
+                            .type_name
+                            .as_deref()
+                            .is_some_and(|declared| annotation_kept(path, declared, &constructed))
+                        {
+                            entry.type_name = Some(constructed.into());
+                        }
                         entry.declared = true;
                     } else if let Some(node) = get("binding.range") {
                         entry.type_name = Some(format!("range:{}", text(node)).into());
@@ -1766,6 +1783,10 @@ fn collect(
                         );
                     } else if let Some(node) = get("binding.call")
                         && (!path.ends_with(".rs") || !entry.declared)
+                        && !entry
+                            .type_name
+                            .as_deref()
+                            .is_some_and(|declared| annotation_kept(path, declared, ""))
                     {
                         entry.type_name = match (path.ends_with(".py"), primary_node.kind()) {
                             #[cfg(feature = "lang-python")]
@@ -1955,7 +1976,16 @@ fn collect(
                                 .map(|name| FieldName::Text(name.to_string()));
                         }
                     }
-                    if let Some(node) = get("field.type") {
+                    if let Some(node) = get("field.type").filter(|node| {
+                        node.parent()
+                            .is_some_and(|parent| parent.kind() == "new_expression")
+                            && super::bindings::javascript(path)
+                    }) {
+                        let constructed = constructed_type(path, node, source);
+                        if !annotation_kept(path, &entry.type_name, &constructed) {
+                            entry.type_name = constructed;
+                        }
+                    } else if let Some(node) = get("field.type") {
                         #[cfg(feature = "lang-typescript")]
                         {
                             entry.type_name = if super::lang::typescript::is_typescript_path(path) {
@@ -4664,6 +4694,38 @@ fn julia_arguments(arguments: Node, source: &[u8]) -> Vec<(u8, String)> {
     result
 }
 
+/// Whether `const stores: Map<string, Store> = new Map()` keeps its annotation.
+fn annotation_kept(path: &str, declared: &str, constructed: &str) -> bool {
+    #[cfg(feature = "lang-typescript")]
+    return super::bindings::javascript(path)
+        && crate::domain::typescript_text::annotation_says_more(declared, constructed);
+    #[cfg(not(feature = "lang-typescript"))]
+    {
+        let _ = (path, declared, constructed);
+        false
+    }
+}
+
+/// Type of `new Store()`, in TypeScript a standard container with its type arguments.
+fn constructed_type(path: &str, constructor: Node, source: &[u8]) -> String {
+    let name = constructor.utf8_text(source).unwrap_or_default();
+    #[cfg(feature = "lang-typescript")]
+    if super::bindings::javascript(path)
+        && let Some(container) = constructor
+            .parent()
+            .and_then(|call| source.get(constructor.start_byte()..call.end_byte()))
+            .and_then(|call| std::str::from_utf8(call).ok())
+            .and_then(|call| {
+                crate::domain::typescript_text::constructed_container(call, name.len())
+            })
+    {
+        return container;
+    }
+    #[cfg(not(feature = "lang-typescript"))]
+    let _ = path;
+    type_name(name)
+}
+
 /// What an alias stands for beyond its header: the parameters of a function type or the arms of
 /// a union.
 pub(super) fn alias_identity(declaration: &str) -> Option<String> {
@@ -5676,6 +5738,16 @@ fn composite_type_identity(path: &str, text: &str) -> Option<String> {
 /// Type a call result binds: like [`declared_type`], with `Result` and `Option` unwrapped.
 pub fn result_type(path: &str, text: &str) -> String {
     let mut text = facts::normalize_space(text);
+    #[cfg(feature = "lang-typescript")]
+    if super::lang::typescript::is_typescript_path(path) {
+        let settled = text
+            .strip_prefix("Promise<")
+            .and_then(|inner| inner.strip_suffix('>'))
+            .unwrap_or(&text);
+        if let Some(container) = crate::domain::typescript_text::kept_container(settled) {
+            return container;
+        }
+    }
     // `Page | Promise<Page> | null`: one type, whether awaited or not.
     #[cfg(feature = "lang-typescript")]
     if super::lang::typescript::is_typescript_path(path) {

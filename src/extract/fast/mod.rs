@@ -1009,6 +1009,14 @@ mod tests {
             "x.ts",
             "let router: Router<string>;\nrouter = make();\nrouter.add(1);\nlet some: A | B;\nsome = make();\nsome.go();\nlet any: any;\nany = new C();\nany.go();\n",
         ),
+        (
+            "x.ts",
+            "export class Hall {\n  rows: Row[] = []; #held?: readonly Row[]; byName = new Map<string, Row>(); shelf: Map<string, Row[]> = new Map(); named: Rows = new Map(); base: Row = new Low();\n  index: { [name: string]: Row } = {}; pair: [string, Row | null] = null; calls: (() => Row)[] = []; both: Array<Row> | Set<Row>;\n  constructor(private readonly kept: Set<Row>, all: ReadonlyArray<Row>) {}\n  list(): Row[] { return this.rows }\n  async later(): Promise<Map<string, Row>> { return this.byName }\n}\n",
+        ),
+        (
+            "x.ts",
+            "function loops(all: Map<string, Row>, x: unknown) {\n  for (const [name, row] of all) row.go()\n  for (const { key, held: other, ...rest } of this.rows) { other.go() }\n  for (const row of all.values()) { row.go() }\n  for (let row of [...all.keys()]) row.go(); for (const a of b) a.go()\n  for await (const [[deep], b = 1, , last] of open()) last.go()\n  const first = this.rows[0]; const [left, , right] = first.pair(); const held = this.held!\n  const values = Object.values(all), more = 1; const { a } = b; const list = Array.from(all.keys())\n  const local = new Map<string, Row>(); const typed: Map<string, Row> = new Map(); const named: Rows = new Map(); const less: Row[] = open(); const bare = new Set()\n  const cast = x as Row; const some = this.rows[first.at]?.kids; let row = this.rows[1]\n  if (a) for (const [k] of all) k.go()\n  else for (const [k] of all) { k.go() } \n}\n",
+        ),
     ];
 
     /// Text the grammar reads differently from the language; the skim leaves it to the engine.

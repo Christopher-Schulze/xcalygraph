@@ -1,0 +1,467 @@
+//! What TypeScript containers hold: `this.tries[0].insert()`, `chunks.get(id)!.render()`,
+//! `for (const [id, chunk] of chunks)`. A container keeps its written type; each step reads the
+//! part of the text it leads to. Such edges are inferred, except in a loop over a declared list.
+
+use super::chains::{self, Step};
+use super::{
+    Binding, Confidence, Cow, DepthGuard, Ids, Imports, Index, Outcome, Receiver, Ref, facts,
+    receiver_call,
+};
+use crate::domain::facts::SymKind;
+use crate::domain::typescript_text::{self, Container};
+
+/// A type as written in a file.
+#[derive(Clone)]
+struct Written<'a> {
+    text: Cow<'a, str>,
+    file: u32,
+    scope: Option<u32>,
+}
+
+/// What an expression has reached.
+enum Held<'a> {
+    Types(Ids),
+    Container(Written<'a>),
+}
+
+/// Functions of the standard library that turn a container into a list of its parts.
+const LISTED: [(&str, &str); 4] = [
+    ("Object.values", "values"),
+    ("Object.entries", "entries"),
+    ("Object.keys", "keys"),
+    ("Array.from", "slice"),
+];
+
+/// The written type of what one step of a container leads to.
+fn part(text: &str, step: Step<'_>) -> Option<String> {
+    let list = |element: &str| format!("({element})[]");
+    // `[name: string, store?: Store, ...rest: Disk[]]`
+    let tuple = |parts: &[&str], position: usize| {
+        let (part, rest) = match parts.get(position) {
+            Some(part) if !part.starts_with("...") => (*part, false),
+            _ => (parts.last()?.strip_prefix("...")?, true),
+        };
+        let part = typescript_text::split(part, b':').pop()?;
+        match typescript_text::container(part) {
+            Some(Container::List(element)) if rest => Some(element.to_owned()),
+            _ => (!rest).then(|| part.trim_end_matches('?').to_owned()),
+        }
+    };
+    if let Some(position) = step.name.strip_prefix(facts::STEP_TUPLE_PART) {
+        return match typescript_text::container(text)? {
+            Container::Tuple(parts) => tuple(&parts, position.parse().ok()?),
+            Container::List(element) => Some(element.to_owned()),
+            _ => None,
+        };
+    }
+    Some(
+        match (typescript_text::container(text)?, step.name, step.call) {
+            (Container::List(element), facts::STEP_INDEX | facts::STEP_ITEM, _)
+            | (Container::List(element), "at" | "find" | "findLast" | "pop" | "shift", true) => {
+                element.to_owned()
+            }
+            (
+                Container::List(_),
+                "filter" | "slice" | "concat" | "reverse" | "sort" | "splice" | "toSorted"
+                | "toReversed" | "toSpliced" | "values",
+                true,
+            ) => text.to_owned(),
+            (Container::List(element), "entries", true) => list(&format!("[number, {element}]")),
+            (Container::Tuple(parts), facts::STEP_INDEX | facts::STEP_ITEM, _) => {
+                match step.callback.parse() {
+                    Ok(position) => tuple(&parts, position)?,
+                    Err(_) => {
+                        let parts: Option<Vec<String>> = (0..parts.len())
+                            .map(|position| tuple(&parts, position))
+                            .collect();
+                        parts?.join(" | ")
+                    }
+                }
+            }
+            (Container::Map(_, value), "get", true)
+            | (Container::Record(_, value), facts::STEP_INDEX, _) => value.to_owned(),
+            (Container::Map(key, value), facts::STEP_ITEM, _) => format!("[{key}, {value}]"),
+            (Container::Map(key, value) | Container::Record(key, value), "entries", true) => {
+                list(&format!("[{key}, {value}]"))
+            }
+            (Container::Map(_, value) | Container::Record(_, value), "values", true) => list(value),
+            (Container::Map(key, _) | Container::Record(key, _), "keys", true) => list(key),
+            (Container::Record(_, value), name, false) if !name.starts_with('#') => {
+                value.to_owned()
+            }
+            _ => return None,
+        },
+    )
+}
+
+/// The part a callback of `method` receives as parameter `position`.
+fn received<'t>(text: &'t str, method: &str, position: usize) -> Option<&'t str> {
+    match (typescript_text::container(text)?, method, position) {
+        (
+            Container::List(element),
+            "forEach" | "map" | "filter" | "some" | "every" | "find" | "findIndex" | "findLast"
+            | "findLastIndex" | "flatMap",
+            0,
+        )
+        | (Container::List(element), "sort" | "toSorted", 0 | 1)
+        | (Container::List(element), "reduce" | "reduceRight", 1) => Some(element),
+        (Container::Map(_, value), "forEach", 0) => Some(value),
+        (Container::Map(key, _), "forEach", 1) => Some(key),
+        _ => None,
+    }
+}
+
+impl<'a> Index<'a> {
+    /// What a type written in the project stands for; `None` unless each alternative is a type of
+    /// the project or the whole is a standard container.
+    fn held(&self, written: Written<'a>) -> Option<Held<'a>> {
+        let Written { text, file, scope } = written;
+        let text = match text.strip_prefix(facts::FULL_TYPE_PREFIX) {
+            Some(full) => Cow::Owned(full.to_owned()),
+            None => text,
+        };
+        if typescript_text::container(&text).is_some() {
+            let name = text.split_once('<').map(|(name, _)| name.trim());
+            let shadowed = name.is_some_and(|name| {
+                typescript_text::plain_name(name).is_some()
+                    && (self.imports_name(file, name)
+                        || self.resolve_type(file, None, scope, name).is_some())
+            });
+            return (!shadowed).then_some(Held::Container(Written { text, file, scope }));
+        }
+        let arms = text
+            .strip_prefix(facts::TYPESCRIPT_UNION_FIELD_TYPE_PREFIX)
+            .unwrap_or(&text);
+        let mut types = Ids::new();
+        for arm in typescript_text::arms(arms) {
+            let name = typescript_text::plain_name(arm)?;
+            types.extend(self.resolve_type(file, None, scope, name)?.0);
+        }
+        types.sort_unstable();
+        types.dedup();
+        (!types.is_empty()).then(|| self.held_types(types))
+    }
+
+    /// `import { Map } from "immutable"` hides the standard one.
+    fn imports_name(&self, file: u32, name: &str) -> bool {
+        self.facts(file).is_some_and(|facts| {
+            facts.imports.iter().any(|import| match &import.alias {
+                Some(alias) => **alias == *name,
+                None => import.names.iter().any(|imported| **imported == *name),
+            })
+        })
+    }
+
+    /// Types, or the container that `type Stores = Map<string, Store>` names.
+    fn held_types(&self, types: Ids) -> Held<'a> {
+        if let &[alias] = types.as_slice()
+            && self.symbols[alias as usize].kind == SymKind::Alias
+            && let Some(text) =
+                typescript_text::alias_value(&self.symbols[alias as usize].signature)
+            && typescript_text::container(text).is_some()
+        {
+            let file = self.symbols[alias as usize].file;
+            return Held::Container(Written {
+                text: text.to_owned().into(),
+                file,
+                scope: Some(alias - self.base[file as usize]),
+            });
+        }
+        Held::Types(types)
+    }
+
+    fn held_step(&self, held: Held<'a>, step: Step<'_>) -> Option<Held<'a>> {
+        let types = match held {
+            Held::Types(types) => types,
+            Held::Container(Written { text, file, scope }) => {
+                let text = part(&text, step)?.into();
+                return self.held(Written { text, file, scope });
+            }
+        };
+        let types = match self.alias_arms(&types) {
+            Some(arms) => arms.into_iter().flatten().collect(),
+            None => types,
+        };
+        let declared = types.iter().find_map(|&part| {
+            if !step.call {
+                let field = self.declaring_types(part).into_iter().find_map(|owner| {
+                    let declared = *self.field_types.get(&(owner, step.name))?;
+                    Some((owner, declared))
+                });
+                if let Some((owner, declared)) = field {
+                    let file = self.symbols[owner as usize].file;
+                    return self.held(Written {
+                        text: declared.into(),
+                        file,
+                        scope: Some(owner - self.base[file as usize]),
+                    });
+                }
+            }
+            let member = *self.members(part, step.name).first()?;
+            let result = *self.returns.get(&member)?;
+            let file = self.symbols[member as usize].file;
+            if self.returns_receiver(file, result) || result.starts_with(facts::VALUE_PREFIX) {
+                return None;
+            }
+            self.held(Written {
+                text: result.into(),
+                file,
+                scope: Some(member - self.base[file as usize]),
+            })
+        });
+        declared.or_else(|| self.advance_chain(&types, step).ok().map(Held::Types))
+    }
+
+    /// What a name or call at the start of an expression gives.
+    fn held_head(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        step: Step<'_>,
+    ) -> Option<Held<'a>> {
+        if step.call {
+            let call = receiver_call(step.name, reference.scope, reference.line, reference.byte);
+            let Outcome::Targets(callees, _) = self.resolve_ref(file, imports, &call) else {
+                return None;
+            };
+            let &(callee, _) = callees.first()?;
+            if self.symbols[callee as usize].kind.is_type() {
+                return Some(Held::Types(smallvec::smallvec![callee]));
+            }
+            let result = *self.returns.get(&callee)?;
+            let file = self.symbols[callee as usize].file;
+            let scope = Some(callee - self.base[file as usize]);
+            if result.starts_with(facts::VALUE_PREFIX) {
+                let (types, _) = self.resolve_result_type(file, scope, result)?;
+                return Some(Held::Types(types));
+            }
+            return self.held(Written {
+                text: result.into(),
+                file,
+                scope,
+            });
+        }
+        if let Some(binding) = self.binding(
+            file,
+            reference.scope,
+            step.name,
+            reference.line,
+            reference.byte,
+        ) {
+            return self.held_by_binding(file, imports, reference.scope, binding);
+        }
+        match self.receiver_type(file, imports, reference, &[step.name]) {
+            Receiver::Known(types, _) => Some(self.held_types(types)),
+            _ => None,
+        }
+    }
+
+    fn held_by_binding(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &'a Binding,
+    ) -> Option<Held<'a>> {
+        let type_name: &'a str = &binding.type_name;
+        if type_name.starts_with(facts::FULL_TYPE_PREFIX) {
+            return self.held(Written {
+                text: type_name.into(),
+                file,
+                scope,
+            });
+        }
+        if let Some((types, _)) = self.bound_type(file, imports, scope, binding).flatten() {
+            return Some(self.held_types(types));
+        }
+        self.held_by_value(file, imports, scope, binding)
+    }
+
+    /// What the expression behind a binding without a declared type gives.
+    fn held_by_value(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+    ) -> Option<Held<'a>> {
+        let type_name: &str = &binding.type_name;
+        let reference = receiver_call("", scope, binding.line, binding.value_byte);
+        if let Some(collection) = type_name.strip_prefix("range:") {
+            let held = self.held_expression(file, imports, &reference, collection)?;
+            return self.held_step(
+                held,
+                Step {
+                    name: facts::STEP_ITEM,
+                    call: false,
+                    tries: 0,
+                    callback: "",
+                },
+            );
+        }
+        if let Some(expression) = type_name.strip_prefix(facts::TYPEOF_PREFIX) {
+            return self.held_expression(file, imports, &reference, expression);
+        }
+        let call = type_name.strip_prefix("await:").unwrap_or(type_name);
+        chains::call_binding(call)?;
+        self.held_expression(file, imports, &reference, call)
+    }
+
+    fn held_expression(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        expression: &str,
+    ) -> Option<Held<'a>> {
+        let _guard = DepthGuard::enter()?;
+        let expression = expression.trim();
+        // `(this.store as Disk).open()`: the cast names the type.
+        if expression.starts_with('(')
+            && let Some(close) = chains::closing(expression.as_bytes(), 0, b'(', b')')
+            && let Some(at) = typescript_text::cast(&expression[1..close])
+        {
+            let text = expression[1..close][at..].to_owned().into();
+            let scope = reference.scope;
+            let mut held = self.held(Written { text, file, scope })?;
+            // The cast stands for the head of the chain.
+            let chain = format!("cast{}", &expression[close + 1..]);
+            for step in chains::indexed_steps(&chain)?.into_iter().skip(1) {
+                held = self.held_step(held, step)?;
+            }
+            return Some(held);
+        }
+        let steps = chains::indexed_steps(expression)?;
+        // `Object.values(this.stores)`
+        let listed = LISTED.iter().find(|(function, _)| {
+            expression
+                .strip_prefix(function)
+                .is_some_and(|rest| rest.starts_with('('))
+        });
+        let (mut held, rest) = if let Some((function, method)) = listed
+            && self
+                .binding(
+                    file,
+                    reference.scope,
+                    function.split_once('.')?.0,
+                    reference.line,
+                    reference.byte,
+                )
+                .is_none()
+        {
+            let close = chains::closing(expression.as_bytes(), function.len(), b'(', b')')?;
+            let inner = &expression[function.len() + 1..close];
+            let held = self.held_expression(file, imports, reference, inner)?;
+            let list = Step {
+                name: method,
+                call: true,
+                tries: 0,
+                callback: "",
+            };
+            (self.held_step(held, list)?, steps.get(2..)?)
+        } else {
+            let (first, rest) = steps.split_first()?;
+            (self.held_head(file, imports, reference, *first)?, rest)
+        };
+        for step in rest {
+            held = self.held_step(held, *step)?;
+        }
+        Some(held)
+    }
+
+    fn holds_containers(&self, file: u32) -> bool {
+        self.file_type(file) != Some(crate::domain::filetype::FileType::JavaScript)
+            && self.is_ecmascript(file)
+    }
+
+    /// Types of a variable whose value comes out of a container; exact for the one type that a
+    /// declared container gives a loop.
+    pub(super) fn contained_binding(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+    ) -> Option<(Ids, Confidence)> {
+        if !self.holds_containers(file) {
+            return None;
+        }
+        let Held::Types(types) = self.held_by_value(file, imports, scope, binding)? else {
+            return None;
+        };
+        let declared = types.len() == 1
+            && binding
+                .type_name
+                .strip_prefix("range:")
+                .and_then(|list| self.binding(file, scope, list, binding.line, binding.value_byte))
+                .is_some_and(|list| {
+                    list.declared && list.type_name.starts_with(facts::FULL_TYPE_PREFIX)
+                });
+        let confidence = if declared {
+            Confidence::Exact
+        } else {
+            Confidence::Inferred
+        };
+        Some((types, confidence))
+    }
+
+    /// Members `name` of a receiver that comes out of a container.
+    pub(super) fn contained_member(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        qualifier: &str,
+    ) -> Option<Outcome> {
+        if !self.holds_containers(file) || !qualifier.contains(['.', '[', '(']) {
+            return None;
+        }
+        match self.held_expression(file, imports, reference, qualifier)? {
+            Held::Types(types) => self.chain_targets(&types, &reference.name),
+            Held::Container(_) => None,
+        }
+    }
+
+    /// Type of the parameter `position` of a callback that a container calls with its parts.
+    pub(super) fn contained_parameter(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        callee: &str,
+        position: usize,
+    ) -> Option<Ids> {
+        if !self.holds_containers(file) {
+            return None;
+        }
+        let steps = chains::tagged_steps(callee)?;
+        let (method, receiver) = steps.split_last()?;
+        let (first, rest) = receiver.split_first()?;
+        let mut held = self.held_head(file, imports, reference, *first)?;
+        for step in rest {
+            held = self.held_step(held, *step)?;
+        }
+        let Held::Container(Written { text, file, scope }) = held else {
+            return None;
+        };
+        let text = received(&text, method.name, position)?.to_owned().into();
+        match self.held(Written { text, file, scope })? {
+            Held::Types(types) => Some(types),
+            Held::Container(_) => None,
+        }
+    }
+
+    /// Whether a recorded type is a standard container, whose members are not those of its parts.
+    pub(super) fn is_container(&self, file: u32, scope: Option<u32>, recorded: &str) -> bool {
+        self.is_ecmascript(file)
+            && matches!(
+                self.held(Written {
+                    text: recorded.to_owned().into(),
+                    file,
+                    scope,
+                }),
+                Some(Held::Container(_))
+            )
+    }
+}

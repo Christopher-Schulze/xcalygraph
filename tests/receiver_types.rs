@@ -1935,3 +1935,88 @@ fn a_called_field_gives_the_result_of_its_interface() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// What comes out of a container has the type the container holds, never one of its own members.
+#[test]
+fn a_container_gives_the_type_it_holds() -> TestResult {
+    let root = support::exclusive_dir("receiver-containers")?;
+    write(
+        &root,
+        &[(
+            "hall.ts",
+            "export class Row { go() {} }\nexport class Decoy { go() {} }\nexport type Rows = Map<string, Row>\n\
+             export class Hall {\n  rows: Row[] = []\n  byName = new Map<string, Row>()\n  shelf: Record<string, Row[]> = {}\n  pairs: [Decoy, Row][] = []\n  named: Rows = new Map()\n  item: unknown\n\
+             \u{20} list(): Row[] { return this.rows }\n}\n",
+        )],
+    )?;
+    let (row, decoy) = ("go hall.ts:1", "go hall.ts:2");
+    for (body, wanted, unwanted) in [
+        ("x.rows[0].go()", row, decoy),
+        ("const r = x.rows[n]; r.go()", row, decoy),
+        ("x.byName.get(n)!.go()", row, decoy),
+        ("x.shelf[n][0].go()", row, decoy),
+        ("x.named.get(n)?.go()", row, decoy),
+        ("x.list().filter((r) => r)[0].go()", row, decoy),
+        ("x.rows.forEach((r) => r.go())", row, decoy),
+        ("for (const [name, r] of x.byName) r.go()", row, decoy),
+        ("for (const [d, r] of x.pairs) { r.go() }", row, decoy),
+        ("for (const [d, r] of x.pairs) { d.go() }", decoy, row),
+        (
+            "for (const r of Object.values(x.shelf)) r[0].go()",
+            row,
+            decoy,
+        ),
+        (
+            "const all = [...x.byName.values()]; all[1].go()",
+            row,
+            decoy,
+        ),
+        ("(x.item as Row).go()", row, decoy),
+        ("(x.item as Decoy[])[0].go()", decoy, row),
+    ] {
+        write(&root, &[("use.ts", &container_use(body))])?;
+        assert_members(&root, "taken", &[wanted], &[unwanted])
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    for body in [
+        "x.rows.go()",
+        "x.byName.go()",
+        "for (const [name, r] of x.byName) name.go()",
+        "for (const [name, r] of x.byName) {}\n  r.go()",
+        "(x.rows[0] as any).go()",
+        "(x.rows[0] as Foreign).go()",
+        "x.rows.map((r) => 1)[0].go()",
+        "x.byName.forEach((r, name) => name.go())",
+    ] {
+        write(&root, &[("use.ts", &container_use(body))])?;
+        assert_members(&root, "taken", &[], &["go hall.ts"])
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    // A class of the project named like the standard one holds what its own methods say.
+    write(
+        &root,
+        &[(
+            "use.ts",
+            "import { Row, Decoy } from './hall'\nclass Map<K, V> { get(name: string): Decoy { throw 1 } }\n\
+             export function taken(x: Map<string, Row>) { x.get('a').go() }\n",
+        )],
+    )?;
+    assert_members(&root, "taken", &[decoy], &[row])?;
+    for import in ["{ Set }", "{ OrderedSet as Set }", "Set"] {
+        let source = format!(
+            "import {import} from 'elsewhere'\nimport {{ Row }} from './hall'\n\
+             export function taken(x: Set<Row>) {{ for (const r of x) r.go() }}\n"
+        );
+        write(&root, &[("use.ts", &source)])?;
+        assert_members(&root, "taken", &[], &["go hall.ts"])
+            .map_err(|error| format!("{import}: {error}"))?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn container_use(body: &str) -> String {
+    format!(
+        "import {{ Hall, Row, Decoy }} from './hall'\nexport function taken(x: Hall, n: any) {{\n  {body}\n}}\n"
+    )
+}

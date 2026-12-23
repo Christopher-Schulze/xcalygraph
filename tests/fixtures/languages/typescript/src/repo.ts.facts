@@ -18,4 +18,4 @@ bind 3 "id": string declared scope=get
 bind 12 "": Row declared scope=get
 bind 12 "id": string declared scope=get
 bind 17 "": Repo declared scope=openRepo
-fields MemoryRepo rows:Map
+fields MemoryRepo rows:type:Map<string, Row>

@@ -440,8 +440,6 @@ struct RawDef {
     body_start: Option<usize>,
     /// `module.exports = function name()` source identity applies.
     module_exports_fn: bool,
-    /// Below `declare`.
-    ambient: bool,
     /// Function declaration directly in a block or the program (definitions map).
     direct: bool,
     /// Body of the function a variable, field or member is bound to.
@@ -898,10 +896,6 @@ struct TypeInfo {
     predefined: bool,
     /// `(name: Type) => Result`.
     function: bool,
-    /// Element of `X[]`, `Array<X>` and the other standard iterables.
-    element: Option<Box<TypeInfo>>,
-    /// Generic container name (`Array`, `Set`, ...) for shadowing checks.
-    container_name: Option<String>,
 }
 
 /// One call argument; `string` when it is exactly one string literal.
@@ -1422,7 +1416,6 @@ impl<'a> Skim<'a> {
             node_kind,
             test_declaration: false,
             export_wrapper: false,
-            ambient: false,
             direct: false,
             anchor_start: start,
             body_start: None,
@@ -1450,7 +1443,6 @@ impl<'a> Skim<'a> {
     ) -> RawDef {
         RawDef {
             export_wrapper: self.wrappers.len() > usize::from(ambient),
-            ambient,
             anchor_start: self.wrapper_anchor(span.0),
             ..self.raw_def(kind, self.text(&name), span, name.start as usize, node_kind)
         }
@@ -2604,7 +2596,7 @@ impl<'a> Skim<'a> {
                     ..
                 }),
                 _,
-            ) => Some((engine::type_name(self.slice(*ctor_start, *ctor_end)), false)),
+            ) => Some((self.constructed_type(*ctor_start, *ctor_end), false)),
             (
                 _,
                 Some(Shape::Call {
@@ -2619,6 +2611,17 @@ impl<'a> Skim<'a> {
             }
             _ => None,
         };
+        let written = written.filter(|(type_name, call)| {
+            type_info.as_ref().is_none_or(|info| {
+                let text = self.slice(info.start, info.end);
+                match typescript_text::kept_container(text) {
+                    Some(container) => {
+                        !call && !typescript_text::annotation_says_more(&container, type_name)
+                    }
+                    None => *call || !typescript_text::annotation_says_more(text, type_name),
+                }
+            })
+        });
         if written.is_some() || type_info.is_some() {
             self.bindings.push(RawBind {
                 name: self.text(&name).to_owned(),
@@ -3134,12 +3137,8 @@ impl<'a> Skim<'a> {
             }
             Some("readonly") => {
                 self.next_code()?;
-                let inner = self.parse_type_postfix()?;
-                return Ok(TypeInfo {
-                    element: inner.element,
-                    container_name: inner.container_name,
-                    ..self.plain_type(start)
-                });
+                self.parse_type_postfix()?;
+                return Ok(self.plain_type(start));
             }
             _ => {}
         }
@@ -3147,10 +3146,7 @@ impl<'a> Skim<'a> {
         while self.at_punct(b'[') && !self.newline_before_next() {
             self.next_code()?;
             if self.eat_punct(b']') {
-                info = TypeInfo {
-                    element: Some(Box::new(info)),
-                    ..self.plain_type(start)
-                };
+                info = self.plain_type(start);
             } else {
                 self.parse_type()?;
                 self.expect_punct(b']')?;
@@ -3167,8 +3163,6 @@ impl<'a> Skim<'a> {
             single_ident: None,
             predefined: false,
             function: false,
-            element: None,
-            container_name: None,
         }
     }
 
@@ -3491,17 +3485,9 @@ impl<'a> Skim<'a> {
                 ..self.plain_type(start)
             });
         }
-        let arguments = self.parse_type_arguments()?;
-        let container = single.filter(|name| {
-            matches!(
-                *name,
-                "Array" | "ReadonlyArray" | "Set" | "ReadonlySet" | "Iterable" | "IterableIterator"
-            )
-        });
+        self.parse_type_arguments()?;
         Ok(TypeInfo {
             single_ident: single.map(str::to_owned),
-            element: container.and_then(|_| arguments.into_iter().next().map(Box::new)),
-            container_name: container.map(str::to_owned),
             ..self.plain_type(start)
         })
     }
@@ -3596,56 +3582,21 @@ impl<'a> Skim<'a> {
         }
     }
 
-    /// Final typed-binding text (`bindings::declared_element` first, then
-    /// `declared_type`, then the composite union/intersection identity).
+    /// Final typed-binding text: a container with what it holds, else `declared_type`, else the
+    /// composite union/intersection identity.
     fn resolved_binding_type(&self, info: &TypeInfo) -> String {
-        if let Some(element) = self.container_element(info)
-            && self.container_element(element).is_none()
-        {
-            return match engine::declared_type(self.path, self.slice(element.start, element.end)) {
-                Some(element) if !element.starts_with("elements:") => {
-                    format!("elements:{element}")
-                }
-                _ => facts::PATTERN_BINDING.to_owned(),
-            };
+        if let Some(container) = typescript_text::kept_container(self.slice(info.start, info.end)) {
+            return container;
         }
         engine::declared_type(self.path, self.slice(info.start, info.end))
             .or_else(|| composite_identity(self.slice(info.start, info.end)))
             .unwrap_or_else(|| facts::PATTERN_BINDING.to_owned())
     }
 
-    fn container_element<'t>(&self, info: &'t TypeInfo) -> Option<&'t TypeInfo> {
-        let element = info.element.as_deref()?;
-        let shadowed = info
-            .container_name
-            .as_deref()
-            .is_some_and(|name| self.file_declares(name));
-        (!shadowed).then_some(element)
-    }
-
-    /// `bindings::file_declares`: a root type, exported declaration or import of `name`.
-    fn file_declares(&self, name: &str) -> bool {
-        self.defs.iter().any(|def| {
-            def.name == name
-                && def.frame == 0
-                && !def.ambient
-                && match def.node_kind {
-                    "class_declaration"
-                    | "abstract_class_declaration"
-                    | "interface_declaration"
-                    | "type_alias_declaration" => true,
-                    "function_declaration"
-                    | "generator_function_declaration"
-                    | "function_signature"
-                    | "enum_declaration"
-                    | "internal_module" => def.export_wrapper,
-                    _ => false,
-                }
-        }) || self.import_statements.iter().any(|&(start, end)| {
-            self.slice(start, end)
-                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
-                .any(|word| word == name)
-        })
+    /// Type of `new Store()`, a standard container with its type arguments.
+    fn constructed_type(&self, start: usize, end: usize) -> String {
+        typescript_text::constructed_container(&self.src[start..], end - start)
+            .unwrap_or_else(|| engine::type_name(self.slice(start, end)))
     }
 
     /// Field type text: the TS identity form (union/intersection prefixes)
@@ -3859,10 +3810,7 @@ impl<'a> Skim<'a> {
                         ctor_start,
                         ctor_end,
                         ..
-                    } => Some((
-                        Some(engine::type_name(self.slice(*ctor_start, *ctor_end))),
-                        false,
-                    )),
+                    } => Some((Some(self.constructed_type(*ctor_start, *ctor_end)), false)),
                     Shape::Call {
                         func_start,
                         func_end,
@@ -3912,7 +3860,7 @@ impl<'a> Skim<'a> {
                     self.fields.push(RawField {
                         name: Some(FieldName::Text(name.clone())),
                         position: *start,
-                        type_name: engine::type_name(self.slice(*ctor_start, *ctor_end)),
+                        type_name: self.constructed_type(*ctor_start, *ctor_end),
                     });
                 }
             }
@@ -5804,7 +5752,12 @@ impl<'a> Skim<'a> {
                     ..
                 }) = &value
             {
-                type_name = Some(engine::type_name(self.slice(*ctor_start, *ctor_end)));
+                let constructed = self.constructed_type(*ctor_start, *ctor_end);
+                if !type_name.as_deref().is_some_and(|declared| {
+                    typescript_text::annotation_says_more(declared, &constructed)
+                }) {
+                    type_name = Some(constructed);
+                }
             }
             if let Some(type_name) = type_name {
                 self.fields.push(RawField {
