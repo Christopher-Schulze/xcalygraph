@@ -58,6 +58,30 @@ pub(super) fn write_inbound_note(
     }
 }
 
+/// The members of a type and of the types nested in it, sorted. Whoever uses one uses the type.
+pub(super) fn members_within(index: &Index, owner: u32) -> Vec<u32> {
+    let is_type =
+        |node: u32| matches!(index.node(node), Node::Symbol(symbol) if symbol.kind().is_type());
+    let mut found: Vec<u32> = Vec::new();
+    if !is_type(owner) {
+        return found;
+    }
+    let mut seen: std::collections::HashSet<u32> = index.derived.interface_parts(owner).collect();
+    let mut open: Vec<u32> = seen.iter().copied().collect();
+    while let Some(node) = open.pop() {
+        for member in index.derived.members(node) {
+            if seen.insert(member) {
+                found.push(member);
+                if is_type(member) {
+                    open.push(member);
+                }
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
 /// Check every physical declaration. Parsing cannot prove the absence of dynamic dispatch.
 fn inbound_note(
     index: &Index,
@@ -69,7 +93,8 @@ fn inbound_note(
     let mut unknown_language = false;
     let mut exported = false;
     let mut ambiguous = None;
-    for node in nodes {
+    let nodes: std::collections::BTreeSet<u32> = nodes.collect();
+    for &node in &nodes {
         match index.file_of(node).file_type() {
             Some(language) => families[language.family() as usize] = true,
             None => unknown_language = true,
@@ -77,7 +102,9 @@ fn inbound_note(
         if has_tests {
             continue;
         }
-        if !index.derived.incoming(node).is_empty() {
+        // Uses among the targets themselves, such as recursion, are no use by others.
+        let used = |edge: &EdgeRecord| !nodes.contains(&edge.node);
+        if index.derived.incoming(node).iter().any(used) {
             return Some("! incoming edges omitted, absence unproven".to_owned());
         }
         if let Node::Symbol(symbol) = index.node(node) {

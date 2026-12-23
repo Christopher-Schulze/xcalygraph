@@ -39,7 +39,8 @@ struct Target {
     /// `sig` for an exported signature change, `new` for a symbol absent at the revision,
     /// `new N` for a new file with N symbols.
     note: String,
-    /// Further BFS seeds summarized by this line (the symbols of a new file).
+    /// Further BFS seeds summarized by this line (the symbols of a new file, the members of a
+    /// named type).
     seeds: Vec<u32>,
 }
 
@@ -214,7 +215,7 @@ pub fn render_names(
         .map(|node| Target {
             node,
             note: String::new(),
-            seeds: Vec::new(),
+            seeds: super::members_within(index, node),
         })
         .collect();
     render(index, filter, &targets, DiffOutput::default(), options)

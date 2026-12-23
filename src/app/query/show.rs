@@ -119,6 +119,7 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
         cap,
         Direction::In,
     );
+    let used_through_members = member_users(index, filter, &mut writer, node, cap);
     traverse(
         index,
         filter,
@@ -134,12 +135,15 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
     if options.all {
         direct_sites(index, filter, &mut writer, node);
     }
-    if !has_subtypes && !has_incoming && tests.is_empty() {
+    if !has_subtypes && !has_incoming && !used_through_members && tests.is_empty() {
         super::write_inbound_note(
             index,
             filter,
             &mut writer,
-            index.derived.interface_parts(node),
+            index
+                .derived
+                .interface_parts(node)
+                .chain(super::members_within(index, node)),
             false,
         );
     }
@@ -155,6 +159,92 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
         );
     }
     writer.finish()
+}
+
+/// Users and tests outside the type that reach it only through a member:
+/// `<m USER PATH:LINE MEMBER`. Returns whether any member has one.
+fn member_users(
+    index: &Index,
+    filter: &Filter,
+    writer: &mut Writer,
+    node: u32,
+    cap: usize,
+) -> bool {
+    let members = super::members_within(index, node);
+    let mut seen: HashSet<u32> = index
+        .derived
+        .interface_parts(node)
+        .chain(members.iter().copied())
+        .collect();
+    let direct: Vec<u32> = index
+        .derived
+        .interface_parts(node)
+        .flat_map(|part| index.derived.incoming(part))
+        .filter(|edge| INCOMING.contains(&edge.kind()))
+        .map(|edge| edge.node)
+        .collect();
+    let mut users: Vec<(&EdgeRecord, u32)> = Vec::new();
+    for &member in &members {
+        for edge in index.derived.incoming(member) {
+            let uses = edge.kind() == EdgeKind::Tests || INCOMING.contains(&edge.kind());
+            if uses
+                && filter.edge(edge)
+                && filter.node(index, edge.node)
+                && !seen.contains(&edge.node)
+            {
+                users.push((edge, member));
+            }
+        }
+    }
+    let used = !users.is_empty();
+    seen.extend(direct);
+    users.sort_by(|(a, _), (b, _)| {
+        rank_of(index, b.node)
+            .total_cmp(&rank_of(index, a.node))
+            .then(a.node.cmp(&b.node))
+            .then(b.is_exact().cmp(&a.is_exact()))
+            .then(kind_order(a.kind()).cmp(&kind_order(b.kind())))
+            .then(a.line.cmp(&b.line))
+    });
+    users.retain(|(edge, _)| seen.insert(edge.node));
+    for (shown, (edge, member)) in users.iter().enumerate() {
+        if shown >= cap {
+            writer.skip(users.len() - shown);
+            break;
+        }
+        let path = index.path_of(edge.node);
+        let label = index.label(edge.node);
+        let name = match index.node(*member) {
+            Node::Symbol(symbol) => index.string(symbol.name),
+            Node::File(_) => continue,
+        };
+        let marker = if path == label {
+            "<m".to_owned()
+        } else {
+            format!("<m {}", index.short_label(edge.node))
+        };
+        let inferred = if edge.is_exact() { "" } else { "?" };
+        writer.location_line(
+            &marker,
+            path,
+            edge.line,
+            &format!(" {name}{inferred}"),
+            &[
+                ("t", Value::Str("edge")),
+                ("rel", Value::Str("in")),
+                ("kind", Value::Str(edge.kind().id())),
+                ("name", Value::Str(&label)),
+                ("path", Value::Str(path)),
+                ("line", Value::Int(u64::from(edge.line))),
+                ("member", Value::Str(name)),
+                (
+                    "conf",
+                    Value::Str(if edge.is_exact() { "exact" } else { "inferred" }),
+                ),
+            ],
+        );
+    }
+    used
 }
 
 fn callers<'a>(

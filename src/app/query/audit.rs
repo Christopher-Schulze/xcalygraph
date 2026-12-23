@@ -449,9 +449,7 @@ fn has_entry_member(index: &Index, owner: u32) -> bool {
 
 /// Whether a member of the type `owner` has an incoming edge from outside the type.
 fn members_used_outside(index: &Index, owner: u32) -> bool {
-    let mut members: Vec<u32> = index.derived.members(owner).collect();
-    members.sort_unstable();
-    members.dedup();
+    let members = super::members_within(index, owner);
     members.iter().any(|&member| {
         index
             .derived
