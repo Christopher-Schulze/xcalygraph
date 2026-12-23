@@ -4090,7 +4090,7 @@ fn assemble(assembly: Assembly) -> Parsed {
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     facts_bindings.extend(stated.bindings);
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-    refs.extend(stated.inherits);
+    refs.extend(stated.refs);
     if !locals.is_empty() && super::bindings::javascript(path) {
         js_hiding_locals(
             &facts_imports,

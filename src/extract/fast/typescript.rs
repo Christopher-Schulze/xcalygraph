@@ -7395,7 +7395,7 @@ impl<'a> Skim<'a> {
             &final_refs,
             stated.bindings,
         );
-        final_refs.extend(stated.inherits);
+        final_refs.extend(stated.refs);
         if let Some((_, object)) = self.default_object.take()
             && let Some(identity) = object.identity()
         {

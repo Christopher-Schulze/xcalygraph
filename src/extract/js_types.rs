@@ -214,8 +214,8 @@ pub(super) struct Stated {
     pub bindings: Vec<Binding>,
     /// Position, name and type of a field of the enclosing class.
     pub fields: Vec<(usize, String, String)>,
-    /// `util.inherits(Truck, Car)` and assignments of a prototype.
-    pub inherits: Vec<Ref>,
+    /// `util.inherits(Truck, Car)`, assignments of a prototype and members read as values.
+    pub refs: Vec<Ref>,
 }
 
 /// The function that `this` of a field outside a class belongs to: `function Store() {}` for its
@@ -253,22 +253,26 @@ pub(super) fn read(
 ) -> Stated {
     let mut stated = Stated::default();
     let typed = super::bindings::javascript(path) && !is_javascript(path);
-    if !holds(
-        source,
-        &[
-            "return ",
-            "=> ",
-            "= new ",
-            "@param",
-            "@return",
-            "@type",
-            "prototype",
-            "inherits",
-            " of ",
-        ],
-    ) && !(typed && holds(source, &["const "]))
-        || !typed && !is_javascript(path)
-        || path.ends_with(".d.ts")
+    if path.ends_with(".d.ts")
+        || !typed
+            && (!is_javascript(path)
+                || !holds(
+                    source,
+                    &[
+                        "return ",
+                        "=> ",
+                        "= new ",
+                        "@param",
+                        "@return",
+                        "@type",
+                        "prototype",
+                        "inherits",
+                        ".bind(",
+                        ".call(",
+                        ".apply(",
+                        "typeof ",
+                    ],
+                ))
     {
         return stated;
     }
@@ -288,6 +292,7 @@ pub(super) fn read(
         tokens,
         typed,
     };
+    reader.member_reads(scope_of, &mut stated.refs);
     let declared = reader.declarations();
     for function in &declared.functions {
         reader.state(function, symbols, scope_of, &mut stated);
@@ -323,7 +328,7 @@ pub(super) fn read(
         return stated;
     }
     reader.documented_fields(&mut stated.fields);
-    reader.inherits(symbols, &mut stated.inherits);
+    reader.inherits(symbols, &mut stated.refs);
     stated
 }
 
@@ -1410,6 +1415,188 @@ impl<'s> Reader<'s, '_> {
                 byte: end.start,
                 arity: facts::NO_ARITY,
             });
+        }
+    }
+
+    /// Members that are read without a call: `this.open.bind(this)`, `typeof store.open`,
+    /// `Store.prototype.open = open`, `const { open } = store`, `({ open }: Store) => ..`.
+    fn member_reads(&self, scope_of: &dyn Fn(usize) -> Option<u32>, found: &mut Vec<Ref>) {
+        let mut read = |name: usize, qualifier: String| {
+            let token = self.tokens[name];
+            let text = self.text(name).trim_matches(['"', '\'']);
+            let private = name > 0 && self.text(name - 1) == "#";
+            found.push(Ref {
+                kind: RefKind::Value,
+                name: if private {
+                    format!("#{text}").into()
+                } else {
+                    text.into()
+                },
+                qualifier: Some(qualifier.into()),
+                scope: scope_of(token.start as usize),
+                line: token.line,
+                byte: token.start,
+                arity: facts::NO_ARITY,
+            });
+        };
+        for (at, token) in self.tokens.iter().enumerate() {
+            if self.text(at) == "{" && self.typed {
+                if let Some((close, declared)) = self.destructured_parameter(at) {
+                    self.pattern_reads(at, close, &format!("(_ as {declared})"), &mut read);
+                }
+                continue;
+            }
+            if token.kind != Tok::Word {
+                continue;
+            }
+            if self.typed && matches!(self.text(at), "const" | "let" | "var") {
+                let open = self.after(at);
+                if self.text(open) == "{"
+                    && let Some(close) = self.closing(open)
+                    && self.text(self.after(close)) == "="
+                    && let Some((value, last)) = self.written_value(self.after(self.after(close)))
+                    && self.ends(self.after(last), last)
+                    // `$props()` and the other runes of Svelte are no code of the project.
+                    && !value.starts_with('$')
+                {
+                    self.pattern_reads(open, close, &value, &mut read);
+                }
+                continue;
+            }
+            if !matches!(self.text(at + 1), "." | "?" | "!" | "[")
+                || at > 0 && self.text(at - 1) == "."
+            {
+                continue;
+            }
+            let (names, next) = self.member_path(at);
+            let [.., owner, last] = names.as_slice() else {
+                continue;
+            };
+            let bound = matches!(self.text(*last), "bind" | "call" | "apply")
+                && self.text(next) == "("
+                && names.len() > 2;
+            let tested = at > 0
+                && self.text(at - 1) == "typeof"
+                && !matches!(self.text(next), "(" | "[" | "<" | ".");
+            let assigned = self.typed
+                && self.text(next) == "="
+                && !matches!(self.text(next + 1), "=" | ">")
+                && (self.text(*owner) == "prototype"
+                    || matches!(self.text(self.after(next)), "(" | "function" | "async"));
+            let member = if bound {
+                names.len() - 2
+            } else if tested || assigned {
+                names.len() - 1
+            } else {
+                continue;
+            };
+            let mut qualifier = String::new();
+            for &name in &names[..member] {
+                if self.text(name) == "prototype" {
+                    continue;
+                }
+                if !qualifier.is_empty() {
+                    qualifier.push('.');
+                }
+                if name > 0 && self.text(name - 1) == "#" {
+                    qualifier.push('#');
+                }
+                qualifier.push_str(self.text(name));
+            }
+            if qualifier.len() <= LONGEST_VALUE {
+                read(names[member], qualifier);
+            }
+        }
+    }
+
+    /// The names of `store.disk?.open` or `store["open"]` from `at` on and the token behind them.
+    fn member_path(&self, at: usize) -> (Vec<usize>, usize) {
+        let mut names = vec![at];
+        let mut next = self.after(at);
+        loop {
+            let mut dot = next;
+            while matches!(self.text(dot), "?" | "!") {
+                dot = self.after(dot);
+            }
+            let name = match self.text(dot) {
+                "." => match self.after(dot) {
+                    name if self.text(name) == "#" => self.after(name),
+                    name => name,
+                },
+                "[" if self.text(dot + 2) == "]" && self.text(dot + 1).starts_with(['"', '\'']) => {
+                    names.push(dot + 1);
+                    next = self.after(dot + 2);
+                    continue;
+                }
+                _ => return (names, next),
+            };
+            if self.tokens.get(name).is_none_or(|it| it.kind != Tok::Word) {
+                return (names, next);
+            }
+            names.push(name);
+            next = self.after(name);
+        }
+    }
+
+    /// End and written type of the parameter `{ open }: Store` whose pattern starts at `open`.
+    fn destructured_parameter(&self, open: usize) -> Option<(usize, &'s str)> {
+        if !matches!(self.text(self.before(open)?), "(" | ",") {
+            return None;
+        }
+        let close = self.closing(open)?;
+        let colon = self.after(close);
+        let first = self.after(colon);
+        if self.text(colon) != ":" || self.text(first) == "{" {
+            return None;
+        }
+        let mut angles = 0usize;
+        let mut last = colon;
+        let mut at = first;
+        loop {
+            match self.text(at) {
+                "" => return None,
+                "," | ")" | "=" if angles == 0 => break,
+                "<" => angles += 1,
+                ">" => angles = angles.checked_sub(1)?,
+                "(" | "[" | "{" => at = self.closing(at)?,
+                _ => {}
+            }
+            last = at;
+            at = self.after(at);
+        }
+        let start = self.tokens.get(first)?.start as usize;
+        let declared = self.source.get(start..self.tokens[last].end as usize)?;
+        (!declared.is_empty() && declared.len() <= LONGEST_VALUE).then_some((close, declared))
+    }
+
+    /// The members an object pattern takes out of `value`, nested patterns included.
+    fn pattern_reads(
+        &self,
+        open: usize,
+        close: usize,
+        value: &str,
+        read: &mut impl FnMut(usize, String),
+    ) {
+        let mut at = self.after(open);
+        while at < close {
+            if self.tokens[at].kind == Tok::Word {
+                read(at, value.to_owned());
+                let inner = self.after(self.after(at));
+                if self.text(self.after(at)) == ":"
+                    && self.text(inner) == "{"
+                    && value.len() <= LONGEST_VALUE
+                    && let Some(end) = self.closing(inner)
+                {
+                    self.pattern_reads(inner, end, &format!("{value}.{}", self.text(at)), read);
+                }
+            }
+            while at < close && self.text(at) != "," {
+                at = match self.text(at) {
+                    "(" | "[" | "{" => self.closing(at).map_or(close, |end| self.after(end)),
+                    _ => self.after(at),
+                };
+            }
+            at = self.after(at);
         }
     }
 

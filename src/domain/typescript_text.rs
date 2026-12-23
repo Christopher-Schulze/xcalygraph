@@ -29,6 +29,14 @@ pub fn alias_targets(signature: &str) -> Vec<&str> {
     targets
 }
 
+/// `Store` of `Readonly<Store>` and the other utility types that keep members.
+#[cfg(feature = "lang-typescript")]
+pub fn unwrapped_utility(text: &str) -> Option<&str> {
+    let (name, rest) = text.split_once('<')?;
+    TRANSPARENT.contains(&name).then_some(())?;
+    split(rest.strip_suffix('>')?, b',').first().copied()
+}
+
 fn named(text: &str) -> Option<&str> {
     let (name, arguments) = match text.split_once('<') {
         Some((name, rest)) => (name.trim_end(), Some(rest.strip_suffix('>')?)),

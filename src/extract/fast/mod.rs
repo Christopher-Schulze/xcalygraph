@@ -1017,6 +1017,10 @@ mod tests {
             "x.ts",
             "function loops(all: Map<string, Row>, x: unknown) {\n  for (const [name, row] of all) row.go()\n  for (const { key, held: other, ...rest } of this.rows) { other.go() }\n  for (const row of all.values()) { row.go() }\n  for (let row of [...all.keys()]) row.go(); for (const a of b) a.go()\n  for await (const [[deep], b = 1, , last] of open()) last.go()\n  const first = this.rows[0]; const [left, , right] = first.pair(); const held = this.held!\n  const values = Object.values(all), more = 1; const { a } = b; const list = Array.from(all.keys())\n  const local = new Map<string, Row>(); const typed: Map<string, Row> = new Map(); const named: Rows = new Map(); const less: Row[] = open(); const bare = new Set()\n  const cast = x as Row; const some = this.rows[first.at]?.kids; let row = this.rows[1]\n  if (a) for (const [k] of all) k.go()\n  else for (const [k] of all) { k.go() } \n}\n",
         ),
+        (
+            "x.ts",
+            "class Hall { #lit() {} open() {}\n  wire() { this.open = this.open.bind(this); this.#lit.call(this); this[\"open\"].apply(this, []); this.side?.open.bind(this) }\n}\nHall.prototype.open = noop; Hall.prototype.shut = function () {}; hall[\"~find\"] = async () => {}; hall.count = 1; hall.a == b\nif (typeof hall.open === \"function\" && typeof hall.open() === \"x\") { type T = typeof hall.open }\nconst { open, side: { shut, ...rest }, lamp = 1, \"quoted\": q, [key]: k } = this.halls[0], { more } = hall\nfunction taken({ open, side: { shut } }: Readonly<Hall>, { a }: { a: B }, { b }: Map<string, () => void> = {}, [c]: D) {}\nconst arrow = ({ open }: Hall): void => call({ open }, { a: 1 }); x ? { a } : b\n",
+        ),
     ];
 
     /// Text the grammar reads differently from the language; the skim leaves it to the engine.

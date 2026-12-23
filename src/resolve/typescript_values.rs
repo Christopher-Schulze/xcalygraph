@@ -120,6 +120,10 @@ impl<'a> Index<'a> {
             Some(full) => Cow::Owned(full.to_owned()),
             None => text,
         };
+        if let Some(inner) = typescript_text::unwrapped_utility(&text) {
+            let text = inner.to_owned().into();
+            return self.held(Written { text, file, scope });
+        }
         if typescript_text::container(&text).is_some() {
             let name = text.split_once('<').map(|(name, _)| name.trim());
             let shadowed = name.is_some_and(|name| {

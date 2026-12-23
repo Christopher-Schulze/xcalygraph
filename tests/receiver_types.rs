@@ -1131,9 +1131,17 @@ export function plain() { hone() }
         assert_members(&root, caller, turn, decoy)?;
     }
     for caller in ["hidden", "rewritten", "defaulted", "foreign"] {
-        assert_members(&root, caller, &[], turn)?;
-        assert_members(&root, caller, &[], &["turn :2", "spin lib.ts:1"])?;
-        assert_members(&root, caller, &[], decoy)?;
+        // Taking `turn` out of the object uses it; the call behind it reaches something else.
+        let taken = if caller == "foreign" { &[][..] } else { turn };
+        assert_members(&root, caller, taken, decoy)?;
+        assert_members(&root, caller, &[], &["spin lib.ts:1"])?;
+        let output = support::command(BINARY, &root)
+            .args(["show", caller, "-C"])
+            .arg(&root)
+            .output()?;
+        let shown = String::from_utf8(output.stdout)?;
+        let mut members = shown.lines().filter(|line| line.contains("> Host.turn "));
+        assert!(members.all(|line| line.contains(" uses")), "{shown}");
     }
     assert_members(&root, "inner", &["spin use.ts:3"], disk)?;
     fs::remove_dir_all(root)?;
@@ -2019,4 +2027,60 @@ fn container_use(body: &str) -> String {
     format!(
         "import {{ Hall, Row, Decoy }} from './hall'\nexport function taken(x: Hall, n: any) {{\n  {body}\n}}\n"
     )
+}
+
+/// A method that is bound, tested, replaced or taken out of an object is used there.
+#[test]
+fn a_method_read_as_a_value_is_used() -> TestResult {
+    let root = support::exclusive_dir("receiver-method-reads")?;
+    write(
+        &root,
+        &[(
+            "hall.ts",
+            "export class Side { halt() {} }\nexport class Hall { side: Side = new Side(); any: any\n  open() {}\n  shut() {}\n}\n\
+             export class Decoy { open() {} halt() {} }\nexport class Low extends Hall {}\n",
+        )],
+    )?;
+    let (open, halt) = ("open hall.ts:3", "halt hall.ts:1");
+    for (source, wanted) in [
+        ("function taken(x: Hall) { return x.open.bind(x) }", open),
+        ("function taken(x: Hall) { x.side.halt.call(x) }", halt),
+        (
+            "function taken(x: Hall) { return typeof x.open === 'function' }",
+            open,
+        ),
+        ("function taken(x: Hall) { x.open = () => {} }", open),
+        ("function taken(x: any) { Low.prototype.open = x }", open),
+        (
+            "function taken(x: Hall) { const { side: { halt } } = x }",
+            halt,
+        ),
+        (
+            "function taken(n: number, { open: a }: Readonly<Hall>) {}",
+            open,
+        ),
+        ("function taken({ side: { halt } }: Hall) {}", halt),
+        ("function taken(x: any) { return (x as Hall).open }", open),
+    ] {
+        write(&root, &[("use.ts", &method_read(source))])?;
+        assert_members(&root, "taken", &[wanted], &["hall.ts:6"])
+            .map_err(|error| format!("{source}: {error}"))?;
+    }
+    for source in [
+        "function taken(x: Hall) { x.any.open.bind(x) }",
+        "function taken(x: any) { const { open } = x; return typeof x.halt }",
+        "function taken({ open }: Foreign) { return { open } }",
+        "function taken(x: Hall, open: any) { return call({ open }) }",
+        "function taken(x: Hall) { x.open == null }",
+    ] {
+        write(&root, &[("use.ts", &method_read(source))])?;
+        assert_members(&root, "taken", &[], &["open hall.ts", "halt hall.ts"])
+            .map_err(|error| format!("{source}: {error}"))?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn method_read(source: &str) -> String {
+    format!("import {{ Hall, Low }} from './hall'\nexport {source}\n")
 }
