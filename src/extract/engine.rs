@@ -3496,10 +3496,11 @@ fn assemble(assembly: Assembly) -> Parsed {
         ))
     });
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-    let module_values = refs
-        .values()
-        .any(|raw| raw.named)
-        .then(|| super::lang::typescript::module_values(&facts_imports, &symbols));
+    let module_values = refs.values().any(|raw| raw.named).then(|| {
+        let imported = super::lang::typescript::imported_values(&facts_imports);
+        let known = super::lang::typescript::module_values(&imported, &symbols);
+        (imported, known)
+    });
     let mut facts_refs: Vec<AssembledRef> = refs
         .into_iter()
         .filter(|(name_node, _)| !def_name_nodes.contains(name_node))
@@ -3507,8 +3508,11 @@ fn assemble(assembly: Assembly) -> Parsed {
             let kind = raw.kind?;
             #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
             if raw.named
-                && !module_values.as_ref().is_some_and(|names| {
-                    names.contains(raw.qualifier.as_deref().unwrap_or(raw.name.as_str()))
+                && !module_values.as_ref().is_some_and(|(imported, known)| {
+                    match raw.qualifier.as_deref() {
+                        Some(head) => imported.contains(head),
+                        None => known.contains(raw.name.as_str()),
+                    }
                 })
             {
                 return None;

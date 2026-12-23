@@ -7504,11 +7504,12 @@ impl<'a> Skim<'a> {
                 }
             }
         }
-        let module_values = typescript::module_values(&self.imports, symbols);
+        let imported = typescript::imported_values(&self.imports);
+        let module_values = typescript::module_values(&imported, symbols);
         for &(start, end, frame) in &self.names {
             let name = self.slice(start as usize, end as usize);
             // `case Kind.FIELD`: the member is read as well.
-            if module_values.contains(name)
+            if imported.contains(name)
                 && let Some(range) = typescript::read_member(self.src.as_bytes(), end as usize)
                 && let std::collections::hash_map::Entry::Vacant(entry) = merged.entry(range.start)
             {

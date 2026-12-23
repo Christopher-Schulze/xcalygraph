@@ -2456,19 +2456,24 @@ pub(in crate::extract) fn last_operand(
     }
 }
 
-/// Names that stand for an import or a declaration of the file in an expression.
+/// Names that stand for an import in an expression.
+pub(in crate::extract) fn imported_values(imports: &[Import]) -> FastSet<&str> {
+    imports
+        .iter()
+        .filter(|import| !import.reexport)
+        .flat_map(|import| match &import.alias {
+            Some(alias) => std::slice::from_ref(alias),
+            None => import.names.as_slice(),
+        })
+        .map(Name::as_str)
+        .collect()
+}
+
+/// `imported` and the names that stand for a declaration of the file in an expression.
 pub(in crate::extract) fn module_values<'a>(
-    imports: &'a [Import],
+    imported: &FastSet<&'a str>,
     symbols: &'a [Symbol],
 ) -> FastSet<&'a str> {
-    let imported =
-        imports
-            .iter()
-            .filter(|import| !import.reexport)
-            .flat_map(|import| match &import.alias {
-                Some(alias) => std::slice::from_ref(alias),
-                None => import.names.as_slice(),
-            });
     let declared = symbols.iter().filter(|symbol| {
         !matches!(
             symbol.kind,
@@ -2476,7 +2481,8 @@ pub(in crate::extract) fn module_values<'a>(
         )
     });
     imported
-        .map(Name::as_str)
+        .iter()
+        .copied()
         .chain(declared.map(|symbol| symbol.name.as_str()))
         .collect()
 }
