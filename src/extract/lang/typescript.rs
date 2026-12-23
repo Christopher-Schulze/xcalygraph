@@ -1947,11 +1947,70 @@ fn flags(definition: &Definition, _context: &FileContext) -> u8 {
     }
 }
 
-fn exported(definition: &Definition) -> bool {
-    // The query captures shorthand pattern names only inside a top-level export statement.
-    if definition.node_kind == "shorthand_property_identifier_pattern" {
+/// The names that a pattern declares: `first` and `second` of `{ first, other: [second] = [] }`.
+pub(in crate::extract) fn pattern_names<'tree>(
+    pattern: tree_sitter::Node<'tree>,
+    names: &mut Vec<tree_sitter::Node<'tree>>,
+) {
+    match pattern.kind() {
+        "identifier" | "shorthand_property_identifier_pattern" => names.push(pattern),
+        "object_pattern" | "array_pattern" | "rest_pattern" => {
+            let mut cursor = pattern.walk();
+            for part in pattern.named_children(&mut cursor) {
+                pattern_names(part, names);
+            }
+        }
+        "pair_pattern" | "object_assignment_pattern" | "assignment_pattern" => {
+            let field = if pattern.kind() == "pair_pattern" {
+                "value"
+            } else {
+                "left"
+            };
+            if let Some(part) = pattern.child_by_field_name(field) {
+                pattern_names(part, names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The declarator around a name inside a pattern.
+pub(in crate::extract) fn pattern_declarator(name: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let mut node = name.parent()?;
+    while node.kind().ends_with("_pattern") {
+        node = node.parent()?;
+    }
+    (node.kind() == "variable_declarator").then_some(node)
+}
+
+/// `export const { a } = load()`
+pub(in crate::extract) fn is_exported(declarator: tree_sitter::Node) -> bool {
+    let statement = declarator.parent().and_then(|list| list.parent());
+    statement.is_some_and(|statement| statement.kind() == "export_statement")
+}
+
+/// Whether a pattern takes its names out of this value without declaring anything:
+/// `require('x')` and `await import('x')` import them, `$props()`, `defineProps()` and
+/// `Astro.props` are the parameters of a component.
+pub(in crate::extract) fn gives_foreign_names(value: &str) -> bool {
+    let value = value.trim_start_matches('(');
+    if value == "Astro.props" {
         return true;
     }
+    let called = |name: &str, value: &str| {
+        value
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.trim_start().starts_with(['(', '<']))
+    };
+    match value.strip_prefix("await") {
+        Some(awaited) => called("import", awaited.trim_start()),
+        None => ["require", "$props", "defineProps"]
+            .iter()
+            .any(|name| called(name, value)),
+    }
+}
+
+fn exported(definition: &Definition) -> bool {
     // `exports.f = function`, `app.f = function`: reachable through the object.
     if definition.export_wrapper || definition.node_kind == "assignment_expression" {
         return true;
@@ -2473,6 +2532,11 @@ pub(in crate::extract) fn member_owners<'a>(
         .iter()
         .filter(|symbol| matches!(symbol.kind, Some(SymKind::Enum | SymKind::Class)))
         .map(|symbol| symbol.name.as_str());
+    imported_names(imports).chain(declared).collect()
+}
+
+/// The names under which a file knows what it imports.
+pub(in crate::extract) fn imported_names(imports: &[Import]) -> impl Iterator<Item = &str> {
     imports
         .iter()
         .filter(|import| !import.reexport)
@@ -2480,9 +2544,7 @@ pub(in crate::extract) fn member_owners<'a>(
             Some(alias) => std::slice::from_ref(alias),
             None => import.names.as_slice(),
         })
-        .map(Name::as_str)
-        .chain(declared)
-        .collect()
+        .map(|name| name.as_str())
 }
 
 /// `owners` and the names that stand for a declaration of the file in an expression.

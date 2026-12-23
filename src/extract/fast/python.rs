@@ -2902,24 +2902,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Kind of the symbol that an assignment to `target` declares: a module variable or a class
-    /// constant such as `MAX = 5`.
-    fn value_kind(&self, ctx: Ctx, target: u32) -> Option<SymKind> {
-        let target = self.exprs[target as usize];
-        if target.kind != EK::Ident {
-            return None;
-        }
-        let constant = || {
-            let name = self.tok_text(target.tok as usize).as_bytes();
-            name.len() > 1
-                && name[0].is_ascii_uppercase()
-                && name
-                    .iter()
-                    .all(|byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+    /// Kind and name of the symbol that an assignment to `target` declares: a module variable or
+    /// a class constant such as `MAX = 5`.
+    fn declared_value(&self, ctx: Ctx, target: u32) -> Option<(SymKind, String)> {
+        let kind = match ctx {
+            Ctx::Module => SymKind::Var,
+            Ctx::ClassBody => SymKind::Const,
+            _ => return None,
         };
-        match ctx {
-            Ctx::Module => Some(SymKind::Var),
-            Ctx::ClassBody if constant() => Some(SymKind::Const),
+        let name = |id: u32| {
+            let expr = self.exprs[id as usize];
+            let name = (expr.kind == EK::Ident).then(|| self.tok_text(expr.tok as usize))?;
+            (kind == SymKind::Var || crate::extract::constant_reads::is_constant_name(name))
+                .then(|| (kind, name.to_owned()))
+        };
+        match self.exprs[target as usize].kind {
+            EK::Ident => name(target),
+            // `A, B = 1, 2`: `declared_names` takes the names apart.
+            EK::Tuple | EK::List => self.children_of(target).into_iter().rev().find_map(name),
             _ => None,
         }
     }
@@ -3469,12 +3469,11 @@ impl<'a> Parser<'a> {
         }
         self.walk_assignment_rhs(rhs)?;
         // Module-level variable definition from the outermost assignment.
-        if let Some(kind) = self.value_kind(ctx, targets[0]) {
+        if let Some((kind, name)) = self.declared_value(ctx, targets[0]) {
             self.tick()?;
-            let target_expr = self.exprs[targets[0] as usize];
             let (start, _) = self.expr_range(targets[0]);
             self.defs.push(RawDef {
-                name: self.tok_text(target_expr.tok as usize).to_owned(),
+                name,
                 kind,
                 start,
                 line_byte: start,
@@ -3779,10 +3778,10 @@ impl<'a> Parser<'a> {
             end: t_end,
             lambda_param: false,
         });
-        if let Some(kind) = self.value_kind(ctx, target) {
+        if let Some((kind, name)) = self.declared_value(ctx, target) {
             self.tick()?;
             self.defs.push(RawDef {
-                name: self.tok_text(target_expr.tok as usize).to_owned(),
+                name,
                 kind,
                 start: t_start,
                 line_byte: t_start,
@@ -6421,6 +6420,9 @@ impl<'a> Parser<'a> {
                 end as usize,
             );
         }
+        let (spans, facts) = (&parsed.spans, &mut parsed.facts);
+        let python = crate::domain::filetype::FileType::Python;
+        crate::extract::declared_names::add(python, self.src, spans, facts);
         if parsed.facts.symbols.is_empty() && parsed.facts.imports.is_empty() {
             return;
         }

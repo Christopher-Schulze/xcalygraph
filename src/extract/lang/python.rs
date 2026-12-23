@@ -143,6 +143,9 @@ pub(in crate::extract) fn post_parse(
             );
         }
     }
+    // Every judgement below asks which names the file declares.
+    let (spans, facts) = (&parsed.spans, &mut parsed.facts);
+    crate::extract::declared_names::add(FileType::Python, source, spans, facts);
     if parsed.facts.symbols.is_empty() && parsed.facts.imports.is_empty() {
         return;
     }

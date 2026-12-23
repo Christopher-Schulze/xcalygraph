@@ -7,6 +7,8 @@
 (singleton_method name: (_) @name) @definition.method
 ((assignment left: (constant) @name) @definition.constant (#parent? @definition.constant "program"))
 ((assignment left: (constant) @name) @definition.constant (#parent? @definition.constant "body_statement"))
+((assignment left: (left_assignment_list (constant) @name)) @definition.constant (#parent? @definition.constant "program"))
+((assignment left: (left_assignment_list (constant) @name)) @definition.constant (#parent? @definition.constant "body_statement"))
 
 (class superclass: (superclass (constant) @name)) @reference.inherit
 (class superclass: (superclass (scope_resolution scope: (_) @qualifier name: (constant) @name))) @reference.inherit

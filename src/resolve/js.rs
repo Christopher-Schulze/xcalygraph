@@ -1835,7 +1835,7 @@ mod tests {
         let root = TestDir::new("javascript-runtime-symbols")?;
         root.write(
             "api.js",
-            "export function execute() {}\nfunction factory() { return { contract() {} }; }\nconst { contract } = factory();\nexport { contract };\n",
+            "export function execute() {}\nfunction factory() { return { contract() {} }; }\nvar { contract } = factory();\nexport { contract };\n",
         )?;
         root.write("api.jsx", "export function execute() {}\n")?;
         root.write(

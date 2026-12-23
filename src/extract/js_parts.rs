@@ -2,7 +2,7 @@
 //! `host.disk`, so `disk` has its type and `disk()` calls it.
 
 use crate::domain::facts::{self, Ref, RefKind};
-use crate::domain::hash::FastMap;
+use crate::domain::hash::{FastMap, FastSet};
 use std::ops::Range;
 
 /// One `key` or `key: name` of an object pattern without a default value.
@@ -179,7 +179,7 @@ impl Part {
 pub(super) struct Bound<'n> {
     pub name: &'n str,
     pub position: usize,
-    /// It is a symbol of its own, which its calls reach.
+    /// It is a symbol, which its calls reach.
     pub symbol: bool,
 }
 
@@ -190,6 +190,8 @@ const NESTED_PATTERNS: usize = 32;
 pub(super) struct Calls<'a> {
     /// By name, in the order in which they become visible.
     parts: FastMap<&'a str, Vec<(Range<usize>, &'a Part)>>,
+    /// Places of the parts that are symbols: their calls reach them when the owner is unknown.
+    symbols: FastSet<usize>,
 }
 
 impl<'a> Calls<'a> {
@@ -207,56 +209,57 @@ impl<'a> Calls<'a> {
         let mut taken: Vec<usize> = parts.iter().map(|part| part.position).collect();
         taken.sort_unstable();
         let mut others: FastMap<&str, Vec<usize>> = FastMap::default();
+        let mut symbols: FastSet<usize> = FastSet::default();
         for other in bound {
-            if let Some((&name, _)) = named.get_key_value(other.name)
-                && (other.symbol || taken.binary_search(&other.position).is_err())
-            {
+            if taken.binary_search(&other.position).is_ok() {
+                if other.symbol {
+                    symbols.insert(other.position);
+                }
+            } else if let Some((&name, _)) = named.get_key_value(other.name) {
                 others.entry(name).or_default().push(other.position);
             }
         }
         for (name, parts) in &mut named {
             if let Some(positions) = others.get_mut(name) {
                 positions.sort_unstable();
-                parts.retain(|(visible, part)| {
+                parts.retain(|(visible, _)| {
                     let after = positions.partition_point(|&position| position < visible.start);
-                    positions.binary_search(&part.position).is_err()
-                        && positions
-                            .get(after)
-                            .is_none_or(|&position| position >= visible.end)
+                    positions
+                        .get(after)
+                        .is_none_or(|&position| position >= visible.end)
                 });
             }
             parts.sort_by_key(|(visible, _)| visible.start);
         }
-        Self { parts: named }
+        Self {
+            parts: named,
+            symbols,
+        }
     }
 
-    /// Turn `spin()` into `host.spin()` for `const { spin } = host`.
-    pub(super) fn qualify(&self, reference: &mut Ref, position: usize) -> bool {
+    /// Turn `spin()` into `host.spin()` for `const { spin } = host`; the identity of the reference.
+    pub(super) fn qualify(&self, reference: &mut Ref, position: usize) -> Option<String> {
         if reference.kind != RefKind::Call || reference.qualifier.is_some() {
-            return false;
+            return None;
         }
-        let Some(parts) = self.parts.get(reference.name.as_str()) else {
-            return false;
-        };
+        let parts = self.parts.get(reference.name.as_str())?;
         let after = parts.partition_point(|(visible, _)| visible.start <= position);
         let nearest = parts[..after]
             .iter()
             .rev()
             .take(NESTED_PATTERNS)
             .find(|(visible, _)| position < visible.end);
-        let Some((
-            _,
-            Part {
-                key,
-                owner: Owner::Named(owner),
-                ..
-            },
-        )) = nearest
-        else {
-            return false;
+        let (_, part) = nearest?;
+        let Owner::Named(owner) = &part.owner else {
+            return None;
         };
-        reference.name = key.as_str().into();
+        let identity = if self.symbols.contains(&part.position) {
+            format!("{}{}", facts::JS_PART_SYMBOL_IDENTITY, part.name)
+        } else {
+            facts::JS_PART_IDENTITY.to_owned()
+        };
+        reference.name = part.key.as_str().into();
         reference.qualifier = Some(owner.as_str().into());
-        true
+        Some(identity)
     }
 }

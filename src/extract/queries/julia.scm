@@ -31,6 +31,7 @@
 (abstract_definition (type_head (identifier) @name)) @definition.interface
 (abstract_definition (type_head (binary_expression . (identifier) @name))) @definition.interface
 (const_statement (assignment . (identifier) @name)) @definition.constant
+(const_statement (assignment . [(open_tuple (identifier) @name) (tuple_expression (identifier) @name)])) @definition.constant
 
 ; One import per module (`using A, B`).
 (using_statement [(identifier) (scoped_identifier)] @import.path @import)

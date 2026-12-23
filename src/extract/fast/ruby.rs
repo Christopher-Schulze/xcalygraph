@@ -258,6 +258,13 @@ struct RawDef {
     first_in_body: bool,
 }
 
+fn constant_of(shape: Shape) -> Option<(usize, String)> {
+    match shape {
+        Shape::Constant { byte, name } => Some((byte, name)),
+        _ => None,
+    }
+}
+
 struct BodyMeta {
     kind: BodyKind,
     count: usize,
@@ -1615,6 +1622,8 @@ impl<'a> Skim<'a> {
             }
             let start = left.start;
             let sig = left.sig;
+            // `declared_names` takes the names apart.
+            let mut constant = constant_of(left.shape);
             loop {
                 if !self.punct(b',') {
                     break;
@@ -1630,6 +1639,7 @@ impl<'a> Skim<'a> {
                 if !valid(&item.shape) {
                     return Err(());
                 }
+                constant = constant_of(item.shape).or(constant);
             }
             let Some((len, compound)) = self.assignment_op() else {
                 return Err(());
@@ -1655,11 +1665,15 @@ impl<'a> Skim<'a> {
             } else if !first_splat {
                 self.finish_expr(Ctx::AssignRight, &first_rhs);
             }
+            let const_def = constant.map(|(byte, name)| {
+                let doc = self.doc_for(sig);
+                self.push_def(start, end, name, SymKind::Const, byte, None, doc)
+            });
             return Ok(Expr {
                 start,
                 end,
                 sig,
-                shape: Shape::Assign { const_def: None },
+                shape: Shape::Assign { const_def },
             });
         }
         if let Some((len, compound)) = self.assignment_op() {

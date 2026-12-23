@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 244;
+pub const RESOLVE_VERSION: u32 = 245;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4548,6 +4548,25 @@ impl<'a> Index<'a> {
                 None => self.resolve_plain(file, imports, reference, false, false),
                 Some(qualifier) => self.resolve_qualified(file, imports, reference, qualifier),
             };
+        }
+        if let Some(name) = identity.strip_prefix(facts::JS_PART_SYMBOL_IDENTITY) {
+            let part = facts::JS_PART_IDENTITY;
+            let outcome = self.resolve_source_identity(file, imports, reference, part);
+            if matches!(outcome, Outcome::Targets(..)) {
+                return outcome;
+            }
+            // Nothing is known about the owner, so the call reaches the declared name.
+            let named = self.by_name.get(name).into_iter().flatten();
+            let declared = named.copied().find(|&id| {
+                let symbol = &self.symbols[id as usize];
+                symbol.file == file && symbol.parent == u32::MAX && symbol.kind == SymKind::Const
+            });
+            return declared.map_or(outcome, |id| {
+                Outcome::Targets(
+                    smallvec::smallvec![(id, Confidence::Exact)],
+                    Confidence::Exact,
+                )
+            });
         }
         if identity == facts::JS_PART_IDENTITY {
             let Some(owner) = reference.qualifier.as_deref() else {

@@ -5,8 +5,20 @@
 use super::engine::Spans;
 #[cfg(any(
     feature = "lang-bash",
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-csharp",
+    feature = "lang-dart",
     feature = "lang-elixir",
-    feature = "lang-erlang"
+    feature = "lang-erlang",
+    feature = "lang-groovy",
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-objc",
+    feature = "lang-php",
+    feature = "lang-scala",
+    feature = "lang-swift",
+    feature = "lang-vbnet"
 ))]
 use crate::domain::facts::{self, Symbol};
 use crate::domain::facts::{
@@ -14,12 +26,13 @@ use crate::domain::facts::{
 };
 use crate::domain::hash::FastSet;
 
-/// Removes the value references at these bytes; identities follow the moved references.
-fn remove(wrong: &FastSet<u32>, facts: &mut Facts) {
+/// Removes the unqualified references of these kinds at these bytes; identities follow the moved
+/// references.
+pub(super) fn remove(wrong: &FastSet<u32>, kinds: &[RefKind], facts: &mut Facts) {
     let mut kept = 0;
     let mut places: Vec<Option<u32>> = Vec::with_capacity(facts.refs.len());
     facts.refs.retain(|reference| {
-        let keep = reference.kind != RefKind::Value
+        let keep = !kinds.contains(&reference.kind)
             || reference.qualifier.is_some()
             || !wrong.contains(&reference.byte);
         places.push(keep.then_some(kept));
@@ -53,7 +66,7 @@ pub(super) struct Found {
 
 impl Found {
     pub(super) fn apply(self, facts: &mut Facts) {
-        remove(&self.wrong, facts);
+        remove(&self.wrong, &[RefKind::Value], facts);
         facts.refs.extend(self.refs);
     }
 }
@@ -206,12 +219,24 @@ impl<'s> Reader<'s> {
     }
 }
 
-/// A constant or variable whose declaration is one line, with the comment above it.
 #[cfg(any(
     feature = "lang-bash",
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-csharp",
+    feature = "lang-dart",
     feature = "lang-elixir",
-    feature = "lang-erlang"
+    feature = "lang-erlang",
+    feature = "lang-groovy",
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-objc",
+    feature = "lang-php",
+    feature = "lang-scala",
+    feature = "lang-swift",
+    feature = "lang-vbnet"
 ))]
+/// A constant or variable whose declaration is one line, with the comment above it.
 pub(super) fn line_symbol(
     text: &str,
     kind: SymKind,

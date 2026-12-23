@@ -38,3 +38,8 @@
   (variable_list . (identifier) @name .)
   (expression_list . [(number) (string) (true) (false) (unary_expression) (table_constructor (field))] .)) @definition.variable @_top
   (#parent? @_top "chunk"))
+; `local LOW, HIGH = 1, 9`
+((variable_declaration (assignment_statement
+  (variable_list (identifier) (identifier) @name)
+  (expression_list . [(number) (string) (true) (false) (unary_expression) (table_constructor (field))] [(number) (string) (true) (false) (unary_expression) (table_constructor (field))] .))) @definition.constant @_top
+  (#parent? @_top "chunk"))

@@ -2,7 +2,8 @@
 
 ((lexical_declaration (variable_declarator name: (identifier) @name) @definition.constant) @_top (#parent? @_top "program"))
 ((export_statement (lexical_declaration (variable_declarator name: (identifier) @name) @definition.constant)) @_top (#parent? @_top "program"))
-((export_statement (lexical_declaration (variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @name @definition.constant)))) @_top (#parent? @_top "program"))
+((lexical_declaration (variable_declarator name: [(object_pattern) (array_pattern)] @name @definition.constant)) @_top (#parent? @_top "program"))
+((export_statement (lexical_declaration (variable_declarator name: [(object_pattern) (array_pattern)] @name @definition.constant))) @_top (#parent? @_top "program"))
 (function_declaration name: (identifier) @name) @definition.function
 ; Bound at engine collection to `it`, `test` and direct `it.each`, with a decoded string title.
 (call_expression

@@ -1275,6 +1275,29 @@ fn collect(
                     }
                 }
             }
+            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+            if matches!(primary_node.kind(), "object_pattern" | "array_pattern")
+                && is_javascript_path(path)
+            {
+                let declarator = primary_node.parent();
+                let value = declarator.and_then(|node| node.child_by_field_name("value"));
+                if value
+                    .is_some_and(|value| super::lang::typescript::gives_foreign_names(text(value)))
+                    && !declarator.is_some_and(super::lang::typescript::is_exported)
+                {
+                    continue;
+                }
+                let mut names = Vec::new();
+                super::lang::typescript::pattern_names(primary_node, &mut names);
+                for name in names {
+                    let entry = defs.entry(name.id()).or_default();
+                    entry.node = Some(name);
+                    entry.kind = def_kind(kind);
+                    entry.name = text(name).into();
+                    entry.name_node = name.id();
+                }
+                continue;
+            }
             let entry = defs.entry(key).or_default();
             entry.node = Some(primary_node);
             entry.kind = def_kind(kind);
@@ -3124,6 +3147,39 @@ fn assemble(assembly: Assembly) -> Parsed {
         .chain(test_definitions)
         .filter(|def| def.node.is_some())
         .collect();
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    if is_javascript_path(path) {
+        // `const { kindOf } = utils` with `import utils`: the names come from the module.
+        let owner = |def: &RawDef| {
+            let node = def.node?;
+            let declarator = super::lang::typescript::pattern_declarator(node)?;
+            if super::lang::typescript::is_exported(declarator) {
+                return None;
+            }
+            match super::js_parts::part(path, node, source)?.owner {
+                super::js_parts::Owner::Named(owner) => Some(owner),
+                super::js_parts::Owner::Object(_) => None,
+            }
+        };
+        if defs.iter().any(|def| owner(def).is_some()) {
+            let imports: Vec<Import> = imports
+                .values()
+                .flat_map(|raw| match (raw.tree, &hooks.expand_import) {
+                    (Some(tree), ImportExpansion::Tree(expand)) => {
+                        expand(tree, source, raw.line, raw.reexport)
+                    }
+                    _ => vec![Import {
+                        alias: raw.alias.as_deref().map(Into::into),
+                        names: raw.names.iter().map(|name| name.as_str().into()).collect(),
+                        ..Import::default()
+                    }],
+                })
+                .collect();
+            let imported: HashSet<&str> =
+                super::lang::typescript::imported_names(&imports).collect();
+            defs.retain(|def| !owner(def).is_some_and(|owner| imported.contains(owner.as_str())));
+        }
+    }
     defs.sort_by_key(|def| {
         def.node.map_or((0, 0), |node| {
             (node.start_byte(), usize::MAX - node.end_byte())
@@ -3239,6 +3295,10 @@ fn assemble(assembly: Assembly) -> Parsed {
         };
         let node_text = declared.map_or_else(|| text(node), |(signature, _)| signature);
         let inherited = parent.map_or(0, |p| symbols[p].flags & facts::FLAG_TEST);
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        let declaration = super::lang::typescript::pattern_declarator(node).unwrap_or(node);
+        #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+        let declaration = node;
         let definition = Definition {
             node_kind: node.kind(),
             kind,
@@ -3249,10 +3309,10 @@ fn assemble(assembly: Assembly) -> Parsed {
             inherited,
             parent: parent.map(|p| (symbols[p].kind(), symbols[p].exported)),
             in_trait_impl: enclosing_impl.is_some_and(|(_, _, trait_name)| trait_name.is_some()),
-            export_wrapper: node
+            export_wrapper: declaration
                 .parent()
                 .into_iter()
-                .chain(node.parent().and_then(|parent| parent.parent()))
+                .chain(declaration.parent().and_then(|parent| parent.parent()))
                 // `export declare const api: Api` has one wrapper more.
                 .map(|ancestor| match ancestor.kind() {
                     "ambient_declaration" => ancestor.parent().unwrap_or(ancestor),
@@ -3836,9 +3896,8 @@ fn assemble(assembly: Assembly) -> Parsed {
         };
         facts_refs.retain_mut(|entry| {
             #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-            if calls.qualify(&mut entry.reference, entry.position) {
-                let identity = || facts::JS_PART_IDENTITY.to_owned();
-                entry.identity.get_or_insert_with(identity);
+            if let Some(identity) = calls.qualify(&mut entry.reference, entry.position) {
+                entry.identity.get_or_insert(identity);
                 return true;
             }
             let reference = &entry.reference;
@@ -4405,7 +4464,9 @@ fn normalize_captured_name(path: &str, node: Node, name: &str) -> Option<Name> {
     }
     // `$script:Cache = 1` defines `Cache`; `$row.Name = 1` defines nothing.
     if node.kind() == "left_assignment_expression" {
-        return super::tree_reads::powershell_variable(name).map(Name::new);
+        // `$low, $high = 1, 9`: `declared_names` takes the names apart.
+        return super::tree_reads::powershell_variable(name.rsplit(',').next()?.trim())
+            .map(Name::new);
     }
     let _ = path;
     Some(Name::new(name))

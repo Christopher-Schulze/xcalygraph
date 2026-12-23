@@ -1,0 +1,308 @@
+//! The further names of `const A = 1, B = 2` and `val (a, b) = pair()`, found in the words of the
+//! declaration. Each name has its own value, line and signature.
+
+use super::constant_reads::{Scopes, line_symbol};
+use super::engine::Spans;
+use super::fast::lexer::Tok;
+#[cfg(any(feature = "lang-objc", feature = "lang-vbnet"))]
+use super::fast::lexer::{Lexer, Token};
+use super::value_reads::Words;
+use crate::domain::facts::{self, Facts, SymKind, Symbol};
+use crate::domain::filetype::FileType;
+
+/// The same for languages whose files are not read as words: only declarations are.
+#[cfg(any(feature = "lang-objc", feature = "lang-vbnet"))]
+pub(super) fn add_from_declarations(
+    file_type: FileType,
+    text: &str,
+    spans: &Spans,
+    facts: &mut Facts,
+) {
+    let mut parts = Vec::new();
+    for index in 0..facts.symbols.len().min(spans.len()) {
+        let symbol = &facts.symbols[index];
+        if !matches!(symbol.kind(), SymKind::Const | SymKind::Var) {
+            continue;
+        }
+        let (start, end) = spans[index];
+        let Some(declaration) = text.get(start..end).filter(|text| text.contains(',')) else {
+            continue;
+        };
+        let line = symbol.line;
+        let tokens: Vec<Token> = Lexer::new(declaration.as_bytes())
+            .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
+            .collect();
+        let words = Words {
+            text: declaration,
+            tokens: &tokens,
+            file_type,
+            bound: Vec::new(),
+        };
+        let mut names = words.declared((0, declaration.len()));
+        for name in &mut names {
+            name.start += start as u32;
+            name.end += start as u32;
+            name.line += line - 1;
+        }
+        split(text, spans, index, &names, facts, &mut parts);
+    }
+    assign(&parts, facts);
+}
+
+/// The bytes of a declared name with its value, and the symbols of the declaration and the name.
+pub(super) struct Part {
+    start: u32,
+    end: u32,
+    declaration: u32,
+    symbol: u32,
+}
+
+/// Adds the symbols. The parts tell [`assign`] whose value a reference belongs to.
+pub(super) fn add(words: &Words<'_>, spans: &Spans, facts: &mut Facts) -> Vec<Part> {
+    let mut parts = Vec::new();
+    for index in 0..facts.symbols.len().min(spans.len()) {
+        if matches!(facts.symbols[index].kind(), SymKind::Const | SymKind::Var) {
+            let names = words.declared(spans[index]);
+            split(words.text, spans, index, &names, facts, &mut parts);
+        }
+    }
+    let patterns = words.taken_apart(spans, facts);
+    facts.symbols.extend(patterns);
+    parts
+}
+
+/// Gives every name of a declaration its own symbol with its own value.
+fn split(
+    text: &str,
+    spans: &Spans,
+    index: usize,
+    names: &[Name],
+    facts: &mut Facts,
+    parts: &mut Vec<Part>,
+) {
+    let symbol = facts.symbols[index].clone();
+    if names.len() < 2 || !names.iter().any(|name| name.word == symbol.name.as_str()) {
+        return;
+    }
+    let head = &text[spans[index].0..names[0].start as usize];
+    for name in names {
+        let value = text[name.start as usize..name.end as usize].trim_end();
+        let written = format!("{head}{}", value.trim_end_matches(';'));
+        let lines = value.bytes().filter(|&byte| byte == b'\n').count() as u32;
+        let named = Symbol {
+            name: name.word.into(),
+            line: name.line,
+            end_line: name.line + lines,
+            signature: facts::clip_space(&written, 160).into(),
+            ..symbol.clone()
+        };
+        if name.word == symbol.name.as_str() {
+            facts.symbols[index] = named;
+            continue;
+        }
+        parts.push(Part {
+            start: name.start,
+            end: name.end,
+            declaration: index as u32,
+            symbol: facts.symbols.len() as u32,
+        });
+        facts.symbols.push(named);
+    }
+}
+
+/// `a = f(), b = g()`: `f` belongs to `a`.
+pub(super) fn assign(parts: &[Part], facts: &mut Facts) {
+    for reference in &mut facts.refs {
+        let behind = parts.partition_point(|part| part.start <= reference.byte);
+        let owner = behind
+            .checked_sub(1)
+            .map(|part| &parts[part])
+            .filter(|part| reference.scope == Some(part.declaration) && reference.byte < part.end);
+        if let Some(part) = owner {
+            reference.scope = Some(part.symbol);
+        }
+    }
+}
+
+struct Name<'s> {
+    word: &'s str,
+    start: u32,
+    end: u32,
+    line: u32,
+}
+
+impl<'s> Words<'s> {
+    /// The token behind the type arguments that open at `index`, if `<` opens some.
+    fn behind_arguments(&self, index: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for next in index..self.tokens.len() {
+            match self.at(next) {
+                "<" => depth += 1,
+                ">" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(next + 1);
+                    }
+                }
+                "," | "." | "?" | "[" | "]" | "&" | "*" | ":" => {}
+                _ if self.tokens[next].kind == Tok::Word => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The names of the declaration at these bytes, which holds one name per `,` outside brackets.
+    fn declared(&self, (start, end): (usize, usize)) -> Vec<Name<'s>> {
+        let first = self
+            .tokens
+            .partition_point(|token| (token.start as usize) < start);
+        let last = self
+            .tokens
+            .partition_point(|token| (token.start as usize) < end);
+        let mut names: Vec<Name<'s>> = Vec::new();
+        let mut depth = 0usize;
+        let mut named = false;
+        let mut index = first;
+        while index < last {
+            match self.at(index) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "<" => {
+                    if let Some(next) = self.behind_arguments(index) {
+                        index = next;
+                        continue;
+                    }
+                }
+                "," if depth == 0 => {
+                    if !named {
+                        return Vec::new();
+                    }
+                    if let Some(name) = names.last_mut() {
+                        name.end = self.tokens[index].start;
+                    }
+                    named = false;
+                }
+                word if depth == 0
+                    && !named
+                    && index > first
+                    && self.tokens[index].kind == Tok::Word
+                    && (index + 1 == last
+                        || self.assigns(index + 1)
+                        || matches!(self.at(index + 1), "," | ";" | "[" | ":")
+                        || self.file_type == FileType::VbNet
+                            && self.at(index + 1).eq_ignore_ascii_case("as")) =>
+                {
+                    named = true;
+                    names.push(Name {
+                        word,
+                        start: self.tokens[index].start,
+                        end: end as u32,
+                        line: self.tokens[index].line,
+                    });
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        names
+    }
+
+    /// Variables of a file or of a Scala object that a pattern names: no capture knows them.
+    fn taken_apart(&self, spans: &Spans, facts: &Facts) -> Vec<Symbol> {
+        let mut found = Vec::new();
+        if !matches!(
+            self.file_type,
+            FileType::Kotlin | FileType::Scala | FileType::Swift
+        ) {
+            return found;
+        }
+        let scala = self.file_type == FileType::Scala;
+        let scopes = Scopes::new(spans);
+        let mut depth = 0usize;
+        for (index, token) in self.tokens.iter().enumerate() {
+            match self.at(index) {
+                "{" => depth += 1,
+                "}" => depth = depth.saturating_sub(1),
+                "val" | "var" | "let" => {}
+                _ => continue,
+            }
+            if token.kind != Tok::Word {
+                continue;
+            }
+            let scope = scopes.at(token.start as usize);
+            let object = scope.is_some_and(|scope| {
+                let symbol = &facts.symbols[scope as usize];
+                scala && symbol.signature.contains("object ")
+            });
+            if scope.is_some() && !object {
+                continue;
+            }
+            let names = self.pattern_names(index + 1);
+            let outer = match scope {
+                Some(scope) if !names.is_empty() => self.depth_at(spans[scope as usize].0) + 1,
+                _ => 0,
+            };
+            if depth > outer {
+                continue;
+            }
+            let kind = if object { SymKind::Const } else { SymKind::Var };
+            for name in names {
+                let start = self.tokens[name].start as usize;
+                let line = self.tokens[name].line;
+                let symbol = line_symbol(self.text, kind, self.at(name), start, line, '/');
+                found.push(Symbol {
+                    parent: scope,
+                    exported: !symbol.signature.contains("private "),
+                    ..symbol
+                });
+            }
+        }
+        found
+    }
+
+    fn depth_at(&self, byte: usize) -> usize {
+        let before = self
+            .tokens
+            .partition_point(|token| (token.start as usize) < byte);
+        (0..before).fold(0, |depth: usize, index| match self.at(index) {
+            "{" => depth + 1,
+            "}" => depth.saturating_sub(1),
+            _ => depth,
+        })
+    }
+
+    /// `(a, b) =`, `Row(a, b) =` and `a, b =` behind `val`.
+    fn pattern_names(&self, first: usize) -> Vec<usize> {
+        let mut names = Vec::new();
+        let mut depth = 0usize;
+        for index in first..self.tokens.len() {
+            let word = self.at(index);
+            if depth == 0 && !self.continues(index) {
+                return Vec::new();
+            }
+            match word {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                "=" if depth == 0 => break,
+                "," | ":" | "." | "_" | "[" | "]" => {}
+                _ if self.tokens[index].kind != Tok::Word => return Vec::new(),
+                _ => {
+                    let opens = index == first || matches!(self.before(index), "(" | ",");
+                    let closes = matches!(self.at(index + 1), "," | ")" | ":")
+                        || depth == 0 && self.at(index + 1) == "=";
+                    // A capital name in a Scala pattern is a value to compare with.
+                    let binds = word.starts_with(|ch: char| ch.is_lowercase());
+                    if opens && closes && (binds || self.file_type != FileType::Scala) {
+                        names.push(index);
+                    }
+                }
+            }
+        }
+        // `val a = 1` is a declaration that the parsers know.
+        if names.len() == 1 && names[0] == first {
+            names.clear();
+        }
+        names
+    }
+}

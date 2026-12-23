@@ -490,11 +490,21 @@ impl<'a> Scopes<'a> {
     }
 
     /// The constant whose declaration starts here, in the form that names a local function.
-    fn constant(&self, start: usize) -> Option<Name> {
+    fn constant(&self, start: usize, name: &str) -> Option<Name> {
         let index = self.spans.partition_point(|&(first, _)| first < start);
         let symbol = self.symbols.get(index)?;
-        (self.spans.get(index)?.0 == start && symbol.kind() == facts::SymKind::Const)
-            .then(|| Name::from(format!("#{index}")))
+        if self.spans.get(index)?.0 != start || symbol.kind() != facts::SymKind::Const {
+            return None;
+        }
+        // The further names of `local LOW, HIGH = 1, 9` stand behind all other symbols.
+        let further = self.spans.len()..self.symbols.len();
+        std::iter::once(index)
+            .chain(further)
+            .find(|&index| {
+                let other = &self.symbols[index];
+                *other.name == *name && other.end_line == symbol.end_line
+            })
+            .map(|index| Name::from(format!("#{index}")))
     }
 
     fn assignment(&mut self, node: tree_sitter::Node, local: bool) {
@@ -562,7 +572,7 @@ impl<'a> Scopes<'a> {
                 continue;
             }
             let constant = (local && self.closures.is_empty())
-                .then(|| self.constant(node.start_byte()))
+                .then(|| self.constant(node.start_byte(), name))
                 .flatten();
             let alias = constant
                 .or_else(|| value.map(|v| self.alias(v)))

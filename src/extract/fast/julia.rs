@@ -2929,7 +2929,8 @@ impl<'a> JSkim<'a> {
         let start = token.start;
         self.pos += 1;
         let first = self.parse_expression(false)?;
-        if !first.assignment {
+        // `const (a, b) = ..` is left to the grammar.
+        if !first.assignment || self.text[first.start..].starts_with('(') {
             return Err(());
         }
         let mut end = first.end;

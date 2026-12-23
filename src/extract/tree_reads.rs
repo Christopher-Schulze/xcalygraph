@@ -88,6 +88,18 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
     } else {
         lisp
     };
+    let (spans, facts) = (&parsed.spans, &mut parsed.facts);
+    for language in [FileType::OCaml, FileType::Lua, FileType::PowerShell] {
+        if is(language) {
+            super::declared_names::add(language, source, spans, facts);
+        }
+    }
+    #[cfg(any(feature = "lang-objc", feature = "lang-vbnet"))]
+    for language in [FileType::VbNet, FileType::ObjC] {
+        if is(language) {
+            super::declared_parts::add_from_declarations(language, text, spans, facts);
+        }
+    }
     let facts = &parsed.facts;
     // A read takes the spelling of its declaration in languages that ignore case.
     let spellings: FastMap<String, &str> = facts

@@ -369,6 +369,8 @@ pub const GO_RANGE_PREFIX: &str = "range:";
 pub const GO_RANGE_FIRST_PREFIX: &str = "range-first:";
 /// Identity of a call `spin()` that `const { spin } = host` turned into `host.spin()`.
 pub const JS_PART_IDENTITY: &str = "js:part";
+/// The same for a name that is also a symbol of its file, followed by that name.
+pub const JS_PART_SYMBOL_IDENTITY: &str = "js:part:";
 /// A binding takes the type of an expression (Objective-C `__typeof__`, Go field selection,
 /// name taken out of a JavaScript object).
 pub const TYPEOF_PREFIX: &str = "typeof:";

@@ -37,13 +37,15 @@ pub mod kotlin;
     feature = "lang-java",
     feature = "lang-javascript",
     feature = "lang-kotlin",
+    feature = "lang-objc",
     feature = "lang-php",
     feature = "lang-python",
     feature = "lang-ruby",
     feature = "lang-rust",
     feature = "lang-scala",
     feature = "lang-swift",
-    feature = "lang-typescript"
+    feature = "lang-typescript",
+    feature = "lang-vbnet"
 ))]
 pub mod lexer;
 #[cfg(feature = "lang-php")]

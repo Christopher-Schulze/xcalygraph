@@ -478,8 +478,6 @@ struct PatternOut {
     idents: Vec<PatIdent>,
     /// Set when the pattern is exactly one identifier.
     name: Option<Token>,
-    /// Shorthand elements without default of the outermost object pattern.
-    shorthands: Vec<Token>,
     /// Elements `key` and `key: name` without default of the outermost object pattern.
     members: Vec<(Token, Option<Token>)>,
 }
@@ -2291,7 +2289,6 @@ impl<'a> Skim<'a> {
                 kind: PatKind::Simple,
             }],
             name: Some(name),
-            shorthands: Vec::new(),
             members: Vec::new(),
         })
     }
@@ -2358,7 +2355,6 @@ impl<'a> Skim<'a> {
                 if self.eat_punct(b'=') {
                     self.bracketed(Self::parse_assignment_expr)?;
                 } else if depth == 0 {
-                    pattern.shorthands.push(name);
                     pattern.members.push((name, None));
                 }
             }
@@ -2470,6 +2466,8 @@ impl<'a> Skim<'a> {
             let value_start = self.peek_code().ok_or(())?.start as usize;
             self.declarator_value = value_start;
             let value = self.nested(Self::parse_assignment_expr)?;
+            // A declarator inside the value has set its own.
+            self.declarator_value = value_start;
             if !pattern.members.is_empty() {
                 let vis = Vis::Ancestor(self.last_end, self.current_frame());
                 let value = Some((value_start, self.last_end));
@@ -2519,18 +2517,16 @@ impl<'a> Skim<'a> {
             if let Some(Shape::Object { pair_methods }) = &value {
                 self.record_pairs(pair_methods);
             }
-            if !scope.var && !self.wrappers.is_empty() {
-                for name in &pattern.shorthands {
-                    let byte = name.start as usize;
+            if !scope.var
+                && pattern.name.is_none()
+                && (!self.wrappers.is_empty()
+                    || !typescript::gives_foreign_names(self.slice(self.declarator_value, end)))
+            {
+                for name in &pattern.idents {
+                    let range = (name.byte, name.byte + name.name.len());
                     let def = RawDef {
-                        export_wrapper: false,
-                        ..self.raw_def(
-                            SymKind::Const,
-                            self.text(name),
-                            (byte, name.end as usize),
-                            byte,
-                            "shorthand_property_identifier_pattern",
-                        )
+                        export_wrapper: !self.wrappers.is_empty(),
+                        ..self.raw_def(SymKind::Const, &name.name, range, name.byte, "identifier")
                     };
                     self.defs.push(def);
                 }
@@ -6880,6 +6876,24 @@ impl<'a> Skim<'a> {
         self.dynamic_names.append(&mut self.modules.names);
         let modules = &self.modules;
         self.defs.retain(|def| !modules.binds(def.name_byte));
+        // `const { kindOf } = utils` with `import utils`: the names come from the module.
+        let owned = self.parts.iter().filter(|part| part.local);
+        let owned: Vec<(&str, &RawPart)> = owned
+            .filter_map(|part| match &part.owner {
+                Owner::Named(owner) => Some((owner.as_str(), part)),
+                Owner::Object(_) => None,
+            })
+            .collect();
+        if !owned.is_empty() {
+            let imported: HashSet<&str> = typescript::imported_names(&self.imports).collect();
+            let foreign: HashSet<usize> = owned
+                .iter()
+                .filter(|(owner, _)| imported.contains(owner))
+                .flat_map(|(_, part)| part.names.iter().map(|(_, name)| name.start as usize))
+                .collect();
+            self.defs
+                .retain(|def| def.export_wrapper || !foreign.contains(&def.name_byte));
+        }
         // Rewritten callback candidates join the bindings; the rest never had a type.
         let rewritten = std::mem::take(&mut self.callback_candidates);
         self.bindings.extend(
@@ -7706,9 +7720,8 @@ impl<'a> Skim<'a> {
             }
         }
         refs.retain_mut(|entry| {
-            if calls.qualify(&mut entry.reference, entry.position) {
-                let identity = || facts::JS_PART_IDENTITY.to_owned();
-                entry.identity.get_or_insert_with(identity);
+            if let Some(identity) = calls.qualify(&mut entry.reference, entry.position) {
+                entry.identity.get_or_insert(identity);
                 return true;
             }
             let reference = &entry.reference;

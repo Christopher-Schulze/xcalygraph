@@ -4,6 +4,7 @@
 //! pass keeps out every word that may be something else.
 
 use super::constant_reads::{Found, Reader, Role, is_constant_name};
+use super::declared_parts;
 use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok, Token};
 use crate::domain::facts::Facts;
@@ -112,8 +113,10 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
         bound: Vec::new(),
     };
     words.bound = words.patterns();
+    let parts = declared_parts::add(&words, spans, facts);
     let found = reads(&words, spans, facts);
     found.apply(facts);
+    declared_parts::assign(&parts, facts);
 }
 
 fn reads(words: &Words<'_>, spans: &Spans, facts: &Facts) -> Found {
@@ -239,27 +242,27 @@ fn directive_end(text: &str, start: usize) -> usize {
     text.len()
 }
 
-struct Words<'s> {
-    text: &'s str,
-    tokens: &'s [Token],
-    file_type: FileType,
+pub(super) struct Words<'s> {
+    pub(super) text: &'s str,
+    pub(super) tokens: &'s [Token],
+    pub(super) file_type: FileType,
     /// Token ranges whose plain names are declared: `(a, b) ->`, `val (a, b) =`; sorted.
-    bound: Vec<(usize, usize)>,
+    pub(super) bound: Vec<(usize, usize)>,
 }
 
 impl<'s> Words<'s> {
-    fn at(&self, index: usize) -> &'s str {
+    pub(super) fn at(&self, index: usize) -> &'s str {
         self.tokens.get(index).map_or("", |token| {
             &self.text[token.start as usize..token.end as usize]
         })
     }
 
-    fn before(&self, index: usize) -> &'s str {
+    pub(super) fn before(&self, index: usize) -> &'s str {
         index.checked_sub(1).map_or("", |before| self.at(before))
     }
 
     /// Whether the token follows another one on its line.
-    fn continues(&self, index: usize) -> bool {
+    pub(super) fn continues(&self, index: usize) -> bool {
         index > 0 && self.tokens[index - 1].line == self.tokens[index].line
     }
 
@@ -275,7 +278,7 @@ impl<'s> Words<'s> {
         self.operator(index, "->") || self.operator(index, "=>")
     }
 
-    fn assigns(&self, index: usize) -> bool {
+    pub(super) fn assigns(&self, index: usize) -> bool {
         self.at(index).starts_with('=') && !self.operator(index, "==") && !self.arrow(index)
     }
 
