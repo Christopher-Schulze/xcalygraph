@@ -83,25 +83,25 @@ pub(super) fn without_type_arguments(qualifier: &str) -> Cow<'_, str> {
     Cow::Owned(path)
 }
 
-/// Line, type and single type argument of an `impl` header.
+/// Line, type and first type argument of an `impl` header.
 pub(super) type ImplHeader = (u32, Name, Option<Name>);
 
-/// Types named outside every item: the headers of `impl` blocks. One with several names behind its
-/// type stays without an argument.
+/// Types named outside every item: the headers of `impl` blocks.
 pub(super) fn impl_headers(references: &[Ref]) -> Vec<ImplHeader> {
     let types = |known: &&Ref| known.kind == RefKind::Type && known.scope.is_none();
-    references
-        .iter()
-        .enumerate()
-        .filter(|(_, owner)| types(owner))
-        .map(|(at, owner)| {
-            let mut rest = references[at + 1..]
+    let mut headers = Vec::new();
+    // References of one line are ordered by name: the argument is the next one in the source.
+    for line in references.chunk_by(|left, right| left.line == right.line) {
+        for owner in line.iter().filter(types) {
+            let argument = line
                 .iter()
-                .take_while(|next| next.line == owner.line);
-            let argument = rest.next().filter(types).filter(|_| rest.next().is_none());
-            (owner.line, owner.name, argument.map(|known| known.name))
-        })
-        .collect()
+                .filter(|next| next.byte > owner.byte)
+                .min_by_key(|next| next.byte)
+                .filter(types);
+            headers.push((owner.line, owner.name, argument.map(|known| known.name)));
+        }
+    }
+    headers
 }
 
 impl<'a> Index<'a> {
@@ -438,6 +438,24 @@ impl<'a> Index<'a> {
         })
     }
 
+    /// Whether a method of `impl<M: Matcher> Trait for &M` in `file` shows that the parameter `M`
+    /// stands for types with a trait of the project only.
+    pub(super) fn rust_bounded_by_project(
+        &self,
+        file: u32,
+        imports: &Imports,
+        parameter: &str,
+    ) -> bool {
+        self.facts(file).is_some_and(|facts| {
+            facts.symbols.iter().enumerate().any(|(local, symbol)| {
+                *symbol.owner == *parameter
+                    && self
+                        .rust_generic_bound_types(file, imports, Some(local as u32), parameter)
+                        .is_some_and(|traits| !traits.is_empty())
+            })
+        })
+    }
+
     /// Method `name` that a trait of the project adds to a type of another crate. Only a trait in
     /// scope can add one; `receiver` is the written type of the value, when known.
     pub(super) fn rust_extension(
@@ -494,18 +512,9 @@ impl<'a> Index<'a> {
         if foreign.is_empty()
             && let &[method] = declared.as_slice()
         {
-            // Without an `impl` of its own the method is a default one: another method of the trait
-            // shows that a foreign type has it.
+            // Without an `impl` of its own the method is a default one.
             let owner = self.symbols[method as usize].parent;
-            let extends = (owner + 1..self.symbols.len() as u32)
-                .take_while(|&member| self.symbols[member as usize].parent == owner)
-                .filter_map(|member| {
-                    self.by_name
-                        .get(self.symbols[member as usize].name.as_str())
-                })
-                .flatten()
-                .any(on_foreign_type);
-            if extends {
+            if self.rust_extension_traits.contains(&owner) {
                 foreign.push(method);
             }
         }
@@ -528,6 +537,11 @@ impl<'a> Index<'a> {
     pub(super) fn rust_impl_by_argument(&self, qualifier: &str, methods: &[u32]) -> Option<u32> {
         let (_, arguments) = qualifier.split_once("::<")?;
         let wanted = crate::extract::engine::type_name(arguments.strip_suffix('>')?);
+        self.rust_applied_member(methods, &wanted)
+    }
+
+    /// The one of `methods` whose `impl` block names `argument` for the type.
+    pub(super) fn rust_applied_member(&self, methods: &[u32], argument: &str) -> Option<u32> {
         let mut matching = methods.iter().copied().filter(|&method| {
             let symbol = &self.symbols[method as usize];
             self.rust_impl_arguments
@@ -540,8 +554,8 @@ impl<'a> Index<'a> {
                         .rev()
                         .find(|(_, known, _)| known.as_str() == owner)
                 })
-                .and_then(|(.., argument)| argument.as_ref())
-                .is_some_and(|argument| argument.as_str() == wanted)
+                .and_then(|(.., known)| known.as_ref())
+                .is_some_and(|known| known.as_str() == argument)
         });
         matching.next().filter(|_| matching.next().is_none())
     }

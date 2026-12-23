@@ -415,6 +415,101 @@ pub fn updated_struct<'t>(path: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
     (!owner.utf8_text(source).ok()?.starts_with("::")).then_some(owner)
 }
 
+/// Chain of the first branch of an `if` or `match` whose value is one: `match found { Some(x) => x,
+/// None => return }` continues the chain of `found`.
+fn branch_chain(value: Node, source: &[u8]) -> Option<String> {
+    if value.kind() == "match_expression" {
+        let body = value.child_by_field_name("body")?;
+        let mut walker = body.walk();
+        return body
+            .named_children(&mut walker)
+            .filter(|arm| arm.kind() == "match_arm")
+            .find_map(|arm| {
+                // The guard behind the pattern binds nothing.
+                let pattern = arm.child_by_field_name("pattern")?.named_child(0);
+                branch_value(pattern, arm.child_by_field_name("value")?, source)
+            });
+    }
+    let mut branch = value;
+    while branch.kind() == "if_expression" {
+        let condition = branch.child_by_field_name("condition");
+        let consequence = branch.child_by_field_name("consequence")?;
+        if let Some(chain) = branch_value(condition, consequence, source) {
+            return Some(chain);
+        }
+        let alternative = branch.child_by_field_name("alternative")?;
+        let mut walker = alternative.walk();
+        branch = alternative
+            .named_children(&mut walker)
+            .find(|child| !child.is_extra())?;
+    }
+    (branch.kind() == "block")
+        .then(|| branch_value(None, branch, source))
+        .flatten()
+}
+
+fn branch_value(pattern: Option<Node>, value: Node, source: &[u8]) -> Option<String> {
+    let value = if value.kind() == "block" {
+        let mut walker = value.walk();
+        let mut inner = value
+            .named_children(&mut walker)
+            .filter(|child| !child.is_extra());
+        inner.next().filter(|_| inner.next().is_none())?
+    } else {
+        value
+    };
+    let chain = crate::extract::engine::rust_value_chain(value, source)?;
+    let (name, rest) = branch_head(&chain)?;
+    let Some(pattern) = pattern.filter(|_| !name.is_empty()) else {
+        return Some(chain);
+    };
+    let mut named = false;
+    let mut bound = None;
+    let mut open = vec![pattern];
+    while let Some(node) = open.pop() {
+        if node.child_count() > 0 {
+            let mut walker = node.walk();
+            open.extend(node.children(&mut walker));
+        } else if node.utf8_text(source) == Ok(name) {
+            named = true;
+            // The last one is what the value sees; the walk meets it first.
+            if bound.is_none() {
+                bound = match pattern_source(node, source) {
+                    PatternSource::Unknown => None,
+                    found => Some(found),
+                };
+            }
+        }
+    }
+    match bound {
+        // `found => found.name()` renames the value.
+        Some(PatternSource::Chain(bound)) => continued(&bound, rest),
+        Some(_) => None,
+        None => (!named).then_some(chain),
+    }
+}
+
+/// Name of the variable a branch value starts with, empty for any other start, and the steps
+/// behind it. `Some(x)` and `None` name no type of their own.
+pub fn branch_head(chain: &str) -> Option<(&str, &str)> {
+    let steps = chain.strip_prefix(CHAIN_QUALIFIER_PREFIX)?;
+    let head = steps.split([',', '?']).next()?;
+    if matches!(head, "Some()" | "Ok()" | "Err()" | "None") {
+        return None;
+    }
+    if head == "self" || head.contains(['(', ':']) {
+        return Some(("", steps));
+    }
+    Some(steps.split_at(head.len()))
+}
+
+/// The chain of a variable with the steps of the value that starts with it.
+pub fn continued(bound: &str, rest: &str) -> Option<String> {
+    bound
+        .starts_with(CHAIN_QUALIFIER_PREFIX)
+        .then(|| format!("{bound}{rest}"))
+}
+
 /// The only expression of `unsafe { .. }`.
 fn unsafe_value(block: Node) -> Option<Node> {
     let mut walker = block.walk();
@@ -431,9 +526,9 @@ fn unsafe_value(block: Node) -> Option<Node> {
 /// Recorded chain of the value a `let` or `for` gives its plain variable.
 pub fn value_binding(statement: Node, value: Node, source: &[u8]) -> Option<String> {
     if statement.kind() != "for_expression" && control_flow_value(value) {
-        // A control-flow value joins its arms: no single chain names its type,
-        // but the value is not evidence of anything external either.
-        return Some(PATTERN_BINDING.to_owned());
+        // Every branch of a control-flow value has its type. Without a readable one the value is
+        // no evidence of anything external either.
+        return Some(branch_chain(value, source).unwrap_or_else(|| PATTERN_BINDING.to_owned()));
     }
     if value.kind() == "unsafe_block" {
         return crate::extract::engine::rust_value_chain(unsafe_value(value)?, source)
@@ -474,6 +569,14 @@ enum PatternSource {
 
 /// Walks from a pattern name to the value its pattern takes apart, collecting the steps between.
 fn pattern_source(name: Node, source: &[u8]) -> PatternSource {
+    // `None => ..` and `FIRST => ..` name a value instead of binding one.
+    if name
+        .parent()
+        .is_some_and(|parent| parent.kind() == "match_pattern")
+        && source[name.start_byte()].is_ascii_uppercase()
+    {
+        return PatternSource::Unknown;
+    }
     let mut steps: Vec<String> = Vec::new();
     let mut known = true;
     let mut node = name;
@@ -543,8 +646,15 @@ fn pattern_source(name: Node, source: &[u8]) -> PatternSource {
             }
         };
         if let Some(value) = value {
+            let chain = || {
+                crate::extract::engine::rust_value_chain(value, source).or_else(|| {
+                    (parent.kind() == "let_declaration")
+                        .then(|| branch_chain(value, source))
+                        .flatten()
+                })
+            };
             return known
-                .then(|| crate::extract::engine::rust_value_chain(value, source))
+                .then(chain)
                 .flatten()
                 .and_then(|chain| join_steps(chain, &steps))
                 .map_or(PatternSource::Local, PatternSource::Chain);
@@ -620,7 +730,12 @@ fn closure_parameter_chain(parameters: Node, element: Node, source: &[u8]) -> Op
     }
     let argument = pattern_position(arguments, closure, None)?;
     let position = pattern_position(parameters, element, None)?;
-    let chain = crate::extract::engine::rust_value_chain(call, source)?;
+    let mut chain = crate::extract::engine::rust_value_chain(call, source)?;
+    // The closure itself says nothing about its parameter.
+    let open = chain.rfind(',').map_or(0, |last| last + 1);
+    let open = open + chain[open..].find('(')? + 1;
+    chain.truncate(open);
+    chain.push(')');
     Some(closure_binding(&chain, argument, position))
 }
 

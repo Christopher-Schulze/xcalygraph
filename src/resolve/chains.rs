@@ -2,7 +2,7 @@
 //! flows through declared return and field types; every such edge is inferred.
 
 use super::Ids;
-use super::rust_values::RustValue;
+use super::rust_values::{RustValue, Site};
 use super::*;
 
 /// One step of a receiver expression.
@@ -11,6 +11,9 @@ pub(super) struct Step<'a> {
     pub name: &'a str,
     pub call: bool,
     pub tries: usize,
+    /// Arguments of a Rust call whose callback gives the result its type or, as `::<T>`, the type
+    /// the call names for it; empty for any other.
+    pub callback: &'a str,
 }
 
 #[derive(Clone, Copy)]
@@ -26,13 +29,19 @@ pub(super) enum ChainState {
     Rust(RustValue),
 }
 
-fn linked_qualifier(qualifier: &str) -> Option<(u32, usize, &str)> {
+/// Byte, try operators and callback of the call a linked receiver ends with, and the fields
+/// behind it.
+fn linked_qualifier(qualifier: &str) -> Option<(u32, usize, &str, &str)> {
     let payload = qualifier
         .strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)?
         .strip_prefix('@')?;
     let (link, fields) = payload.split_once(',').unwrap_or((payload, ""));
     let (byte, tries) = link.split_once(':')?;
-    Some((byte.parse().ok()?, tries.parse().ok()?, fields))
+    let (tries, callback) = tries
+        .strip_suffix(')')
+        .and_then(|call| call.split_once('('))
+        .unwrap_or((tries, ""));
+    Some((byte.parse().ok()?, tries.parse().ok()?, callback, fields))
 }
 
 /// Steps of a tagged chain qualifier payload: head-first `name`, `name()` and trailing `?`
@@ -42,13 +51,19 @@ pub(super) fn tagged_steps(payload: &str) -> Option<smallvec::SmallVec<[Step<'_>
     for part in payload.split(',') {
         let name = part.trim_end_matches('?');
         let tries = part.len() - name.len();
-        let (name, call) = name
-            .strip_suffix("()")
-            .map_or((name, false), |base| (base, true));
+        let (name, call, callback) = name
+            .strip_suffix(')')
+            .and_then(|call| call.split_once('('))
+            .map_or((name, false, ""), |(name, callback)| (name, true, callback));
         if name.is_empty() {
             return None;
         }
-        steps.push(Step { name, call, tries });
+        steps.push(Step {
+            name,
+            call,
+            tries,
+            callback,
+        });
     }
     (!steps.is_empty()).then_some(steps)
 }
@@ -71,7 +86,9 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step
     if bytes.first() == Some(&b'(') {
         let close = closing(bytes, 0, b'(', b')')?;
         let inner = text[1..close].trim();
-        steps = receiver_steps(inner.strip_prefix("await ").unwrap_or(inner))?;
+        let place = inner.trim_start_matches(['*', '&']);
+        let place = place.strip_prefix("mut ").unwrap_or(place);
+        steps = receiver_steps(place.strip_prefix("await ").unwrap_or(place))?;
         position = close + 1;
         position += usize::from(matches!(bytes.get(position), Some(b'?' | b'!')));
         match bytes.get(position) {
@@ -102,8 +119,12 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step
             return None;
         }
         let name = &text[start..position];
+        let mut turbofish = "";
+        let mut callback = "";
         if bytes[position..].starts_with(b"::<") {
-            position = closing(bytes, position + 2, b'<', b'>')? + 1;
+            let close = closing(bytes, position + 2, b'<', b'>')?;
+            turbofish = &text[position..=close];
+            position = close + 1;
         }
         // `new Hono<Env>()`: type arguments of a call.
         if bytes.get(position) == Some(&b'<')
@@ -114,7 +135,14 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step
         }
         let call = bytes.get(position) == Some(&b'(');
         if call {
-            position = closing(bytes, position, b'(', b')')? + 1;
+            let close = closing(bytes, position, b'(', b')')?;
+            let arguments = &text[position + 1..close];
+            if crate::domain::rust_text::named_result(name, turbofish, arguments).is_some() {
+                callback = turbofish;
+            } else if crate::domain::rust_text::takes_callback(name) {
+                callback = arguments;
+            }
+            position = close + 1;
         }
         let mut tries = 0;
         while matches!(bytes.get(position), Some(b'?' | b'!')) {
@@ -127,7 +155,12 @@ pub(super) fn receiver_steps(qualifier: &str) -> Option<smallvec::SmallVec<[Step
             position += 1;
         }
         if name != "await" {
-            steps.push(Step { name, call, tries });
+            steps.push(Step {
+                name,
+                call,
+                tries,
+                callback,
+            });
         } else if let Some(previous) = steps.last_mut() {
             previous.tries += tries;
         }
@@ -292,14 +325,17 @@ impl Index<'_> {
         self.chain_types(self.chain_state(file, imports, reference, steps))
     }
 
-    fn chain_types(&self, state: Result<ChainState, ChainFailure>) -> Result<Ids, ChainFailure> {
+    pub(super) fn chain_types(
+        &self,
+        state: Result<ChainState, ChainFailure>,
+    ) -> Result<Ids, ChainFailure> {
         match state? {
             ChainState::Types(types) => Ok(types),
             ChainState::Rust(value) => self.rust_project_types(Ok(value)),
         }
     }
 
-    fn chain_state(
+    pub(super) fn chain_state(
         &self,
         file: u32,
         imports: &Imports,
@@ -410,7 +446,7 @@ impl Index<'_> {
             .map(|reference| (reference.byte, reference))
             .collect();
         links.sort_unstable_by_key(|(reference, _)| reference.byte);
-        for (reference, (previous, tries, fields)) in links {
+        for (reference, (previous, tries, callback, fields)) in links {
             let state = (|| {
                 let parent = anchors
                     .get(&previous)
@@ -436,14 +472,15 @@ impl Index<'_> {
                         name: parent.name.as_str(),
                         call: true,
                         tries,
+                        callback,
                     },
-                    (file, reference.scope),
+                    Site::of(file, reference),
                 )?;
                 if fields.is_empty() {
                     return Ok(ChainState::Rust(value));
                 }
                 let steps = tagged_steps(fields).ok_or(ChainFailure::Unknown)?;
-                self.rust_steps(value, &steps, (file, reference.scope))
+                self.rust_steps(value, &steps, Site::of(file, reference))
                     .map(ChainState::Rust)
             })();
             states.insert(reference.byte, state);
@@ -451,11 +488,27 @@ impl Index<'_> {
         states
     }
 
+    /// The method of `impl Builder<Ready>` for a value written as `Builder<Ready>`.
+    pub(super) fn applied_outcome(&self, state: &ChainState, name: &str) -> Option<Outcome> {
+        let ChainState::Rust(value) = state else {
+            return None;
+        };
+        let method = self.rust_applied_target(value, name)?;
+        Some(pick(&[method], Confidence::Inferred))
+    }
+
     pub(super) fn linked_chain_outcome(
         &self,
         state: &Result<ChainState, ChainFailure>,
         name: &str,
     ) -> Option<Outcome> {
+        if let Some(outcome) = state
+            .as_ref()
+            .ok()
+            .and_then(|state| self.applied_outcome(state, name))
+        {
+            return Some(outcome);
+        }
         match self.chain_types(state.clone()) {
             Ok(types) => self.chain_targets(&types, name),
             Err(ChainFailure::External) => Some(Outcome::External),

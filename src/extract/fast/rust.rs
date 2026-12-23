@@ -265,6 +265,14 @@ enum Atom {
     Other,
 }
 
+/// One branch of the `if` or `match` that starts at the token `host`: the tokens of its pattern or
+/// condition and of its value.
+struct Branch {
+    host: usize,
+    pattern: (usize, usize),
+    value: (usize, usize),
+}
+
 struct FieldInfo {
     recv_first: usize,
     recv_last: usize,
@@ -325,6 +333,8 @@ struct Parser<'a> {
     pattern_steps: Vec<Option<String>>,
     /// Names bound by the patterns of the open statements.
     leaves: Vec<PatternLeaf>,
+    /// Branches read so far inside the value of the innermost `let`.
+    branches: Vec<Branch>,
     /// Receiver start, opening parenthesis and argument slot of a method callback.
     closure_host: Option<(usize, usize, usize)>,
 }
@@ -377,6 +387,7 @@ impl<'a> Parser<'a> {
             suppress_or_pattern: false,
             pattern_steps: Vec::new(),
             leaves: Vec::new(),
+            branches: Vec::new(),
             closure_host: None,
             impl_stack: Vec::new(),
             item_macros: Vec::new(),
@@ -1104,6 +1115,11 @@ impl<'a> Parser<'a> {
             "{}@{byte}:{tries}",
             crate::domain::facts::CHAIN_QUALIFIER_PREFIX
         );
+        if let Some(callback) = self.callback(name_tok, lparen, close) {
+            link.push('(');
+            link.push_str(&callback);
+            link.push(')');
+        }
         for (name, ft) in fields.into_iter().rev() {
             link.push(',');
             link.push_str(&name);
@@ -1189,6 +1205,27 @@ impl<'a> Parser<'a> {
         self.borrowed_chain(start, end)
     }
 
+    /// Engine `branch_chain` of one branch; `bindings` is where the names of the value start.
+    fn branch_chain(&self, branch: &Branch, bindings: usize) -> Option<String> {
+        let start = self.next_code(branch.value.0)?;
+        let head = self.tok_text(start);
+        if is_hard_keyword(head) && !matches!(head, "crate" | "self" | "super" | "Self") {
+            return None;
+        }
+        let chain = self.value_chain(start, branch.value.1)?;
+        let (name, rest) = crate::extract::lang::rust::branch_head(&chain)?;
+        let (first, last) = branch.pattern;
+        if !(first..last).any(|tok| self.is_word(tok, name)) {
+            return Some(chain);
+        }
+        let (from, to) = (self.byte_of(first), self.byte_of(last));
+        let bound = self.bindings[bindings..]
+            .iter()
+            .rev()
+            .find(|binding| binding.name == name && (from..to).contains(&binding.position));
+        crate::extract::lang::rust::continued(bound?.range_type.as_deref()?, rest)
+    }
+
     fn borrowed_chain(&self, mut start: usize, end: usize) -> Option<String> {
         while self.is_punct(start, b'&') {
             start = self.next_code(start + 1)?;
@@ -1204,6 +1241,25 @@ impl<'a> Parser<'a> {
             return None;
         }
         self.tagged_chain_of(start, end, 1, crate::domain::facts::VALUE_CHAIN_STEPS)
+    }
+
+    /// Engine `rust_callback` of the member call `name(..)`.
+    fn callback(&self, name: usize, open: usize, close: usize) -> Option<String> {
+        let arguments = self.text_of(self.end_of(open), self.byte_of(close));
+        if self.strip_turbofish(open) != open
+            && let Some(last) = self.prev_code(open)
+            && let Some(named) = crate::domain::rust_text::named_result(
+                self.tok_text(name),
+                self.text_of(self.end_of(name), self.end_of(last)),
+                arguments,
+            )
+        {
+            return Some(named);
+        }
+        if !crate::domain::rust_text::takes_callback(self.tok_text(name)) {
+            return None;
+        }
+        crate::domain::rust_text::callback_shape(arguments)
     }
 
     /// Engine `tagged_chain` over the receiver token range `[start, end)`.
@@ -1241,12 +1297,13 @@ impl<'a> Parser<'a> {
 
     fn tagged_chain_of(
         &self,
-        start: usize,
+        mut start: usize,
         end: usize,
         shortest: usize,
         longest: usize,
     ) -> Option<String> {
         let mut steps: Vec<(String, bool, usize)> = Vec::new();
+        let mut callbacks: smallvec::SmallVec<[(usize, String); 1]> = smallvec::SmallVec::new();
         let mut tries = 0usize;
         let mut pos = end;
         'steps: loop {
@@ -1279,6 +1336,18 @@ impl<'a> Parser<'a> {
             }
             if self.is_punct(last, b')') {
                 let lparen = self.match_paren_back(last, start)?;
+                if lparen == start {
+                    // `(*x).name()`: the steps go on behind the place.
+                    start = self.next_code(start + 1)?;
+                    while self.is_punct(start, b'*') || self.is_punct(start, b'&') {
+                        start = self.next_code(start + 1)?;
+                        if self.is_word(start, "mut") {
+                            start = self.next_code(start + 1)?;
+                        }
+                    }
+                    pos = last;
+                    continue;
+                }
                 let fend = self.strip_turbofish(lparen);
                 let name_tok = self.prev_code(fend)?;
                 let member = self.is_member_tok(name_tok)
@@ -1286,6 +1355,9 @@ impl<'a> Parser<'a> {
                         .prev_code(name_tok)
                         .is_some_and(|d| self.is_punct(d, b'.'));
                 if member {
+                    if let Some(callback) = self.callback(name_tok, lparen, last) {
+                        callbacks.push((steps.len(), callback));
+                    }
                     steps.push((self.tok_text(name_tok).to_owned(), true, tries));
                     tries = 0;
                     pos = self.prev_code(name_tok)?;
@@ -1309,13 +1381,17 @@ impl<'a> Parser<'a> {
             return None;
         }
         let mut tagged = String::from(crate::domain::facts::CHAIN_QUALIFIER_PREFIX);
-        for (index, (name, call, ft)) in steps.iter().rev().enumerate() {
-            if index > 0 {
+        for (index, (name, call, ft)) in steps.iter().enumerate().rev() {
+            if index + 1 < steps.len() {
                 tagged.push(',');
             }
             tagged.push_str(name);
             if *call {
-                tagged.push_str("()");
+                tagged.push('(');
+                if let Some((_, callback)) = callbacks.iter().find(|(at, _)| *at == index) {
+                    tagged.push_str(callback);
+                }
+                tagged.push(')');
             }
             for _ in 0..*ft {
                 tagged.push('?');
@@ -2163,16 +2239,17 @@ impl<'a> Parser<'a> {
                 if let Some((left_tok, left_name)) = plain_left {
                     self.bump()?;
                     self.bump()?;
-                    if !is_primitive(&left_name) {
+                    let named = !is_primitive(&left_name);
+                    if named {
                         self.emit_type(left_tok, None);
                     }
                     let bounds = self.parse_bounds()?;
                     for bound in &bounds {
                         match &mut sink {
-                            WhereSink::Collect(pending) => {
+                            WhereSink::Collect(pending) if named => {
                                 pending.push((bound.clone(), Some(left_name.clone())));
                             }
-                            WhereSink::Discard => {}
+                            WhereSink::Collect(_) | WhereSink::Discard => {}
                         }
                     }
                 } else {
@@ -2193,6 +2270,17 @@ impl<'a> Parser<'a> {
                 continue;
             }
             break;
+        }
+        Some(())
+    }
+
+    /// The `where` clause of a type or trait, whose bounds hold for its fields and methods.
+    fn parse_bounding_where(&mut self) -> Option<()> {
+        let mut bounds = Vec::new();
+        self.parse_where(WhereSink::Collect(&mut bounds))?;
+        for (bound, qualifier) in bounds {
+            let position = self.bound_position(&bound);
+            self.emit_implement_bound(&bound, qualifier, position);
         }
         Some(())
     }
@@ -4763,19 +4851,35 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_if(&mut self) -> Option<(Atom, usize, usize)> {
+        let first = self.peek()?;
+        self.parse_if_of(first)
+    }
+
+    /// An `if` or, behind `else`, a further branch of the `if` that starts at `host`.
+    fn parse_if_of(&mut self, host: usize) -> Option<(Atom, usize, usize)> {
         let first = self.bump()?;
         let frame = self.push_frame(FKind::IfExpr, self.byte_of(first));
         self.parse_condition_chain()?;
-        let (_, close) = self.parse_block_expr()?;
+        let (open, close) = self.parse_block_expr()?;
+        self.branches.push(Branch {
+            host,
+            pattern: (first, open),
+            value: (open + 1, close),
+        });
         self.frames[frame].limit_end = self.end_of(close);
         let mut end = close + 1;
         if self.peek_word("else") {
             self.bump()?;
             if self.peek_word("if") {
-                let (_, _, e) = self.parse_if()?;
+                let (_, _, e) = self.parse_if_of(host)?;
                 end = e;
             } else {
-                let (_, c) = self.parse_block_expr()?;
+                let (open, c) = self.parse_block_expr()?;
+                self.branches.push(Branch {
+                    host,
+                    pattern: (open, open),
+                    value: (open + 1, c),
+                });
                 end = c + 1;
             }
         }
@@ -4817,14 +4921,19 @@ impl<'a> Parser<'a> {
                 self.bump()?;
             }
             let leaves = self.leaves.len();
-            let plain = self
+            // `None => ..` and `FIRST => ..` name a value instead of binding one.
+            let named = self
                 .parse_pattern(Some(scrutinee_text.clone()))?
                 .plain_ident
-                .is_some();
-            if plain {
+                .is_some_and(|only| {
+                    self.tok_text(only)
+                        .starts_with(|ch: char| ch.is_ascii_uppercase())
+                });
+            if named {
                 self.leaves.truncate(leaves);
             }
             self.bind_leaves(leaves, scrutinee_chain.as_deref());
+            let pattern_end = self.peek()?;
             if self.peek_word("if") {
                 self.bump()?;
                 self.parse_expr(0, false)?;
@@ -4832,6 +4941,16 @@ impl<'a> Parser<'a> {
             self.expect_punct(b'=')?;
             self.expect_punct(b'>')?;
             let (body, body_first, body_end) = self.parse_expr(0, false)?;
+            let block = matches!(body, Atom::BlockLike) && self.is_punct(body_first, b'{');
+            self.branches.push(Branch {
+                host: first,
+                pattern: (arm_start, pattern_end),
+                value: if block {
+                    (body_first + 1, body_end - 1)
+                } else {
+                    (body_first, body_end)
+                },
+            });
             if let Atom::Path {
                 segs, turbo: false, ..
             } = &body
@@ -5081,15 +5200,24 @@ impl<'a> Parser<'a> {
         }
         let mut value_atom: Option<Atom> = None;
         let mut value_chain = None;
+        let mut branch_chain = None;
         let mut end_tok = let_tok;
         if self.peek_is_punct(b'=') {
             self.bump()?;
+            let (bindings, branches) = (self.bindings.len(), self.branches.len());
             let (atom, value_start, value_end) = self.parse_expr(0, false)?;
             let unsafe_block =
                 self.is_word(value_start, "unsafe") && matches!(atom, Atom::BlockLike);
             if typed.is_none() && (pattern.plain_ident.is_some() || self.leaves.len() > leaves) {
                 value_chain = self.value_chain(value_start, value_end);
+                if matches!(atom, Atom::BlockLike) {
+                    branch_chain = self.branches[branches..]
+                        .iter()
+                        .filter(|branch| branch.host == value_start)
+                        .find_map(|branch| self.branch_chain(branch, bindings));
+                }
             }
+            self.branches.truncate(branches);
             if unsafe_block && pattern.plain_ident.is_some() && typed.is_none() {
                 let open = self.next_code(value_start + 1)?;
                 let first = self.next_code(open + 1)?;
@@ -5098,7 +5226,7 @@ impl<'a> Parser<'a> {
                     .flatten()
                     .filter(|chain| chain.contains('('));
             } else if pattern.plain_ident.is_none() {
-                self.bind_leaves(leaves, value_chain.as_deref());
+                self.bind_leaves(leaves, value_chain.as_deref().or(branch_chain.as_deref()));
             } else {
                 // A call alone is recorded as a call result, a path names an item.
                 value_chain = value_chain.filter(|chain| {
@@ -5110,9 +5238,9 @@ impl<'a> Parser<'a> {
                 && typed.is_none()
                 && matches!(self.tok_text(value_start), "if" | "match")
             {
-                // A control-flow value joins its arms: no single chain names its type,
-                // but the value is not evidence of anything external either.
-                value_chain = Some(PATTERN_BINDING.to_owned());
+                // Every branch of a control-flow value has its type. Without a readable one the
+                // value is no evidence of anything external either.
+                value_chain = Some(branch_chain.unwrap_or_else(|| PATTERN_BINDING.to_owned()));
             }
             if let Atom::Path { segs, turbo, .. } = &atom
                 && !turbo
@@ -5726,8 +5854,8 @@ impl<'a> Parser<'a> {
         let declared_name = self.tok_text(name_tok).to_owned();
         self.record_declared(&declared_name);
         let params = self.parse_generic_params()?;
-        self.emit_param_implements(&params, false);
-        self.parse_where(WhereSink::Discard)?;
+        self.emit_param_implements(&params, true);
+        self.parse_bounding_where()?;
         let (body_start, end) = if self.peek_is_punct(b';') {
             let semi = self.bump()?;
             (None, self.end_of(semi))
@@ -5762,6 +5890,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_punct(b')')?;
+            self.parse_bounding_where()?;
             let semi = self.expect_punct(b';')?;
             (Some(self.byte_of(open)), self.end_of(semi))
         } else if self.peek_is_punct(b'{') {
@@ -5797,8 +5926,8 @@ impl<'a> Parser<'a> {
         let declared_name = self.tok_text(name_tok).to_owned();
         self.record_declared(&declared_name);
         let params = self.parse_generic_params()?;
-        self.emit_param_implements(&params, false);
-        self.parse_where(WhereSink::Discard)?;
+        self.emit_param_implements(&params, true);
+        self.parse_bounding_where()?;
         let open = self.expect_punct(b'{')?;
         let body_start = self.byte_of(open);
         loop {
@@ -5893,7 +6022,7 @@ impl<'a> Parser<'a> {
         let trait_name = self.tok_text(name_tok).to_owned();
         self.record_declared(&trait_name);
         let params = self.parse_generic_params()?;
-        self.emit_param_implements(&params, false);
+        self.emit_param_implements(&params, true);
         if self.peek_is_punct(b':') && self.peek2().is_none_or(|next| !self.is_punct(next, b':')) {
             self.bump()?;
             let bounds = self.parse_bounds()?;
@@ -5901,7 +6030,7 @@ impl<'a> Parser<'a> {
                 self.emit_inherit_bound(bound);
             }
         }
-        self.parse_where(WhereSink::Discard)?;
+        self.parse_bounding_where()?;
         let open = self.expect_punct(b'{')?;
         let body_start = self.byte_of(open);
         let frame = self.push_frame(FKind::DeclList, body_start);

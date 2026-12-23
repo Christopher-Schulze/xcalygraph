@@ -56,6 +56,7 @@ fn steps(text: &str) -> impl Iterator<Item = Step<'_>> {
             name,
             call: name.len() < step.len(),
             tries: 0,
+            callback: "",
         }
     })
 }
@@ -217,6 +218,7 @@ impl Index<'_> {
             name,
             call: false,
             tries: 0,
+            callback: "",
         };
         let mut rest = steps.iter().copied().map(step);
         let start = self
@@ -282,6 +284,7 @@ impl Index<'_> {
             name,
             call,
             tries: 0,
+            callback: "",
         };
         let mut steps = vec![step(callee, true)];
         steps.extend(members.iter().map(|&name| step(name, false)));

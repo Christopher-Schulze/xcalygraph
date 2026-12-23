@@ -11,6 +11,9 @@ use super::*;
 pub(super) enum RustValue {
     /// Declared types of the project.
     Project(Ids),
+    /// A generic type of the project whose `impl` blocks differ by argument, and the name of its
+    /// argument: `Builder<Ready>`.
+    Applied { types: Ids, argument: String },
     /// Type as written in `file`, read from `scope`; `Self` there is the type `this`.
     Written {
         text: String,
@@ -23,6 +26,26 @@ pub(super) enum RustValue {
     /// A value of a generic type of another crate (`Response<Body>`) and its only project
     /// argument; `reached` behind a call or field, which can only lead there or out of the root.
     Foreign { argument: Ids, reached: bool },
+}
+
+/// The expression whose value is read: its file, scope and place.
+#[derive(Clone, Copy)]
+pub(super) struct Site {
+    file: u32,
+    scope: Option<u32>,
+    line: u32,
+    byte: u32,
+}
+
+impl Site {
+    pub(super) fn of(file: u32, reference: &Ref) -> Self {
+        Self {
+            file,
+            scope: reference.scope,
+            line: reference.line,
+            byte: reference.byte,
+        }
+    }
 }
 
 /// Binding of a file by index, and the scope that reads it.
@@ -39,6 +62,9 @@ pub(super) fn start_file() {
     KNOWN_VALUES.with_borrow_mut(HashMap::clear);
 }
 
+/// Marks resolved types inside a written one: `Option<#12>`.
+const KNOWN_TYPES: char = '#';
+
 #[derive(Clone, Copy, PartialEq)]
 enum Container {
     Wrapper,
@@ -52,6 +78,10 @@ enum Container {
     /// What `lock()` gives: a guard, inside a `Result` or not, depending on the crate.
     Guard,
     Weak,
+    /// A cell that is filled once.
+    Once,
+    /// The receiving end of a channel or thread.
+    Received,
 }
 
 /// Splits `text` at commas outside any bracket.
@@ -87,7 +117,17 @@ pub(super) fn pointee(text: &str) -> &str {
         if let Some((head, inner)) = rest.split_once('<')
             && matches!(
                 head.rsplit("::").next(),
-                Some("Box" | "Arc" | "Rc" | "Pin" | "Cow")
+                Some(
+                    "Box"
+                        | "Arc"
+                        | "Rc"
+                        | "Pin"
+                        | "Cow"
+                        | "NonNull"
+                        | "LazyLock"
+                        | "LazyCell"
+                        | "ManuallyDrop"
+                )
             )
             && let Some(inner) = inner.strip_suffix('>')
             && let Some(first) = arguments(inner).next()
@@ -141,8 +181,10 @@ fn container(text: &str) -> Option<(Container, Vec<&str>)> {
         "Mutex" | "RwLock" => Container::Lock,
         "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" => Container::Guard,
         "Weak" => Container::Weak,
-        "HashSet" | "BTreeSet" | "FxHashSet" => Container::Set,
-        "HashMap" | "BTreeMap" | "FxHashMap" => Container::Map,
+        "OnceCell" | "OnceLock" => Container::Once,
+        "Receiver" | "JoinHandle" => Container::Received,
+        "HashSet" | "BTreeSet" | "FxHashSet" | "IndexSet" => Container::Set,
+        "HashMap" | "BTreeMap" | "FxHashMap" | "IndexMap" => Container::Map,
         "Iterator" | "IntoIterator" | "DoubleEndedIterator" | "ExactSizeIterator" => {
             for part in &mut parts {
                 *part = part.strip_prefix("Item")?.trim().strip_prefix('=')?.trim();
@@ -224,7 +266,10 @@ fn method_result(kind: Container, parts: &[&str], method: &str) -> Option<String
                     iterator(&format!("({first}, {value})"))
                 }
                 "get_key_value" | "first_key_value" | "last_key_value" | "pop_first"
-                | "pop_last" | "remove_entry" => option(&format!("({first}, {value})")),
+                | "pop_last" | "remove_entry" | "get_index" | "get_index_mut" | "first"
+                | "first_mut" | "last" | "last_mut" | "pop" => {
+                    option(&format!("({first}, {value})"))
+                }
                 "clone" | "as_ref" | "as_mut" | "to_owned" => {
                     Some(format!("HashMap<{first}, {value}>"))
                 }
@@ -259,6 +304,19 @@ fn method_result(kind: Container, parts: &[&str], method: &str) -> Option<String
             "clone" => Some(format!("Weak<{first}>")),
             _ => None,
         },
+        Container::Once => match method {
+            "get" | "get_mut" | "take" | "into_inner" => option(first),
+            "get_or_init" => Some(first.to_owned()),
+            "get_or_try_init" => Some(format!("Result<{first}>")),
+            _ => None,
+        },
+        Container::Received => match method {
+            "recv" | "try_recv" | "recv_timeout" | "blocking_recv" | "join" => {
+                Some(format!("Result<{first}>"))
+            }
+            "iter" | "try_iter" | "into_iter" => iterator(first),
+            _ => None,
+        },
         Container::Tuple => match method {
             "clone" | "to_owned" => Some(format!("({})", parts.join(", "))),
             _ => None,
@@ -271,7 +329,7 @@ fn item(text: &str) -> Option<String> {
     let (kind, parts) = container(text)?;
     match kind {
         Container::Map => Some(format!("({}, {})", parts.first()?, parts.get(1)?)),
-        Container::Tuple | Container::Lock | Container::Weak => None,
+        Container::Tuple | Container::Lock | Container::Weak | Container::Once => None,
         _ => Some((*parts.first()?).to_owned()),
     }
 }
@@ -410,6 +468,10 @@ impl Index<'_> {
     ) -> Result<RustValue, ChainFailure> {
         let text = text.strip_prefix(facts::FULL_TYPE_PREFIX).unwrap_or(text);
         let bare = pointee(text);
+        if let Some(known) = bare.strip_prefix(KNOWN_TYPES) {
+            let types: Option<Ids> = known.split('+').map(|id| id.parse().ok()).collect();
+            return types.map(RustValue::Project).ok_or(ChainFailure::Unknown);
+        }
         if let Some(this) = this
             && bare == "Self"
         {
@@ -482,6 +544,17 @@ impl Index<'_> {
                     this: this.cloned(),
                 });
             }
+            if let &[symbol] = types.as_slice()
+                && let Some(inner) = bare
+                    .split_once('<')
+                    .and_then(|(_, inner)| inner.strip_suffix('>'))
+                && let record = &self.symbols[symbol as usize]
+                && self.rust_specialized.contains(&(record.file, record.name))
+                && let Some(argument) = arguments(inner).next()
+            {
+                let argument = crate::extract::engine::type_name(argument);
+                return Ok(RustValue::Applied { types, argument });
+            }
             return Ok(RustValue::Project(types));
         }
         let mut project = bare
@@ -490,7 +563,7 @@ impl Index<'_> {
             .into_iter()
             .flat_map(arguments)
             .filter_map(|argument| {
-                let name = crate::extract::engine::type_name(argument);
+                let name = crate::extract::engine::type_name(pointee(argument));
                 self.resolve_type(file, None, scope, &name)
             });
         match (project.next(), project.next()) {
@@ -580,12 +653,11 @@ impl Index<'_> {
     }
 
     /// Follows the steps behind the first one; a closure parameter reads the call before it.
-    /// `site` is the file and scope of the expression.
     pub(super) fn rust_steps(
         &self,
         mut value: RustValue,
         steps: &[Step<'_>],
-        site: (u32, Option<u32>),
+        site: Site,
     ) -> Result<RustValue, ChainFailure> {
         let mut rest = steps;
         while let Some((step, tail)) = rest.split_first() {
@@ -595,9 +667,16 @@ impl Index<'_> {
                 let (argument, index) = index.split_once(':').unwrap_or(("0", index));
                 let argument = argument.parse().map_err(|_| ChainFailure::Unknown)?;
                 let index = index.parse().map_err(|_| ChainFailure::Unknown)?;
-                value = self.rust_part(&value, |kind, parts| {
-                    closure_parameter(kind, parts, step.name, argument, index)
-                })?;
+                value = match value {
+                    // `table.find(|entry| ..)` hands over what the table holds.
+                    RustValue::Foreign { argument, .. } => RustValue::Foreign {
+                        argument,
+                        reached: true,
+                    },
+                    _ => self.rust_part(&value, |kind, parts| {
+                        closure_parameter(kind, parts, step.name, argument, index)
+                    })?,
+                };
                 rest = &tail[1..];
                 continue;
             }
@@ -621,7 +700,9 @@ impl Index<'_> {
                 this,
             } => (text, file, scope, this),
             RustValue::Foreign { .. } => return Err(ChainFailure::External),
-            RustValue::Project(_) | RustValue::Standard => return Err(ChainFailure::Unknown),
+            RustValue::Project(_) | RustValue::Applied { .. } | RustValue::Standard => {
+                return Err(ChainFailure::Unknown);
+            }
         };
         let (kind, parts) = container(text).ok_or(ChainFailure::Unknown)?;
         let text = part(kind, &parts).ok_or(ChainFailure::Unknown)?;
@@ -653,17 +734,194 @@ impl Index<'_> {
         })
     }
 
+    /// The result of `value.map(Object::as_dict)` or `value.and_then(|o| o.dict().ok())`, whose
+    /// type is what the callback gives back.
+    fn rust_callback(&self, value: &RustValue, step: Step<'_>, site: Site) -> Option<RustValue> {
+        if step.callback.is_empty() || step.callback.starts_with("::<") {
+            return None;
+        }
+        let item;
+        let (kind, parts) = match value {
+            RustValue::Written { text, .. } => container(text)?,
+            RustValue::Project(types) if self.rust_adapts(types, step.name) => {
+                item = self.rust_custom_item(types)?.0;
+                (Container::Iterator, vec![item])
+            }
+            _ => return None,
+        };
+        if !matches!(kind, Container::Wrapper | Container::Iterator) {
+            return None;
+        }
+        let _guard = DepthGuard::enter()?;
+        let shape = crate::domain::rust_text::callback_shape(step.callback)?;
+        let imports = self.file_imports.get(site.file as usize)?;
+        let given = || {
+            let argument = usize::from(matches!(step.name, "map_or" | "map_or_else"));
+            let text = closure_parameter(kind, &parts, step.name, argument, 0)?;
+            match value {
+                RustValue::Written {
+                    file, scope, this, ..
+                } => self.rust_value(&text, *file, *scope, this.as_ref()),
+                RustValue::Project(types) => self.rust_item(types),
+                _ => return None,
+            }
+            .ok()
+        };
+        let result = match shape.strip_prefix('|') {
+            Some(closure) => {
+                let (parameter, body) = closure.split_once('|')?;
+                let steps = chains::receiver_steps(body)?;
+                let (head, rest) = steps.split_first()?;
+                if head.name == parameter && !head.call {
+                    let given = (0..head.tries)
+                        .try_fold(given()?, |value, _| self.rust_unwrapped(&value))
+                        .ok()?;
+                    self.rust_steps(given, rest, site)
+                } else {
+                    let reference = receiver_call("", site.scope, site.line, site.byte);
+                    self.rust_chain(site.file, imports, &reference, &steps)
+                }
+                .ok()?
+            }
+            None if matches!(shape.as_str(), "Some" | "Ok") => {
+                self.rust_held(given()?, "Option<", ">", site)?
+            }
+            None => self
+                .rust_call(
+                    site.file,
+                    imports,
+                    site.scope,
+                    (site.line, site.byte),
+                    &shape,
+                )
+                .ok()?,
+        };
+        match (kind, step.name) {
+            (_, "map_or" | "map_or_else" | "find_map") | (Container::Wrapper, "and_then") => {
+                Some(result)
+            }
+            (Container::Wrapper, "map") => self.rust_held(result, "Option<", ">", site),
+            (Container::Iterator, "map") => self.rust_held(result, "Iterator<Item = ", ">", site),
+            (Container::Iterator, "filter_map" | "map_while" | "flat_map") => {
+                let item = Step {
+                    name: facts::STEP_ITEM,
+                    call: false,
+                    tries: 0,
+                    callback: "",
+                };
+                let result = self.rust_step(result, item, site).ok()?;
+                self.rust_held(result, "Iterator<Item = ", ">", site)
+            }
+            _ => None,
+        }
+    }
+
+    /// The result of `extensions.get::<Limits>()`, whose type the call names itself. The value it
+    /// is called on only tells what `_` stands for.
+    fn rust_named_result(
+        &self,
+        value: &RustValue,
+        step: Step<'_>,
+        site: Site,
+    ) -> Option<RustValue> {
+        let named = step.callback.strip_prefix("::<")?.strip_suffix('>')?;
+        let text = match step.name {
+            "collect" => {
+                if let RustValue::Written {
+                    text,
+                    file,
+                    scope,
+                    this,
+                } = value
+                    && named.ends_with("<_>")
+                    && let Some((Container::Iterator, parts)) = container(text)
+                {
+                    let text = named.replace("<_>", &format!("<{}>", parts.first()?));
+                    return self.rust_value(&text, *file, *scope, this.as_ref()).ok();
+                }
+                named.to_owned()
+            }
+            "sum" | "product" => named.to_owned(),
+            "parse" | "downcast" => format!("Result<{named}>"),
+            "get" | "get_mut" | "remove" | "insert" | "downcast_ref" | "downcast_mut" => {
+                format!("Option<{named}>")
+            }
+            _ => return None,
+        };
+        let this = self.owner_type(site.file, site.scope);
+        self.rust_value(&text, site.file, site.scope, this.as_ref())
+            .ok()
+    }
+
+    /// The method `name` of a finished value whose type has one for each argument.
+    pub(super) fn rust_applied_target(&self, value: &RustValue, name: &str) -> Option<u32> {
+        let RustValue::Applied { types, argument } = value else {
+            return None;
+        };
+        let &[owner] = types.as_slice() else {
+            return None;
+        };
+        self.rust_applied_member(&self.members(owner, name), argument)
+    }
+
+    /// Whether a project iterator leaves `name` to the standard trait.
+    fn rust_adapts(&self, types: &Ids, name: &str) -> bool {
+        types
+            .iter()
+            .all(|&owner| self.members(owner, name).is_empty())
+    }
+
+    /// `value` as the argument of a standard container.
+    fn rust_held(
+        &self,
+        value: RustValue,
+        open: &str,
+        close: &str,
+        site: Site,
+    ) -> Option<RustValue> {
+        match value {
+            RustValue::Project(types) | RustValue::Applied { types, .. } => {
+                let types: Vec<String> = types.iter().map(u32::to_string).collect();
+                Some(RustValue::Written {
+                    text: format!("{open}{KNOWN_TYPES}{}{close}", types.join("+")),
+                    file: site.file,
+                    scope: site.scope,
+                    this: None,
+                })
+            }
+            RustValue::Written {
+                text,
+                file,
+                scope,
+                this,
+            } => Some(RustValue::Written {
+                text: format!("{open}{}{close}", pointee(&text)),
+                file,
+                scope,
+                this,
+            }),
+            RustValue::Standard | RustValue::Foreign { .. } => None,
+        }
+    }
+
     pub(super) fn rust_step(
         &self,
         value: RustValue,
         step: Step<'_>,
-        site: (u32, Option<u32>),
+        site: Site,
     ) -> Result<RustValue, ChainFailure> {
-        if let RustValue::Foreign { argument, .. } = &value
-            && !step.name.starts_with('#')
+        let (value, argument) = match value {
+            RustValue::Applied { types, argument } => (RustValue::Project(types), Some(argument)),
+            value => (value, None),
+        };
+        if !matches!(&value, RustValue::Project(types) if !self.rust_adapts(types, step.name))
+            && let Some(named) = self.rust_named_result(&value, step, site)
         {
+            return (0..step.tries).try_fold(named, |value, _| self.rust_unwrapped(&value));
+        }
+        if let RustValue::Foreign { argument, .. } = value {
             return Ok(RustValue::Foreign {
-                argument: argument.clone(),
+                argument,
                 reached: true,
             });
         }
@@ -675,6 +933,9 @@ impl Index<'_> {
         } else {
             self.rust_guarded(value)?
         };
+        if let Some(mapped) = self.rust_callback(&value, step, site) {
+            return (0..step.tries).try_fold(mapped, |value, _| self.rust_unwrapped(&value));
+        }
         let mut value = if let Some(position) = step.name.strip_prefix(facts::STEP_TUPLE_PART) {
             self.rust_tuple_part(&value, position)?
         } else if !step.call && step.name.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -687,11 +948,10 @@ impl Index<'_> {
                 RustValue::Project(types) => self.rust_item(types)?,
                 RustValue::Written { .. } => self.rust_part(&value, |kind, parts| match kind {
                     Container::Map => Some(format!("({}, {})", parts.first()?, parts.get(1)?)),
-                    Container::Tuple | Container::Lock | Container::Weak => None,
+                    Container::Tuple | Container::Lock | Container::Weak | Container::Once => None,
                     _ => parts.first().map(|part| (*part).to_owned()),
                 })?,
-                RustValue::Standard => return Err(ChainFailure::Unknown),
-                RustValue::Foreign { .. } => return Err(ChainFailure::External),
+                _ => return Err(ChainFailure::Unknown),
             }
         } else if step.name == facts::STEP_INDEX {
             self.rust_part(&value, |kind, parts| match kind {
@@ -703,10 +963,10 @@ impl Index<'_> {
             self.rust_unwrapped(&value)?
         } else {
             match &value {
-                RustValue::Project(types) if step.call => self.rust_method(types, step.name)?,
+                RustValue::Project(types) if step.call => {
+                    self.rust_method(types, step.name, argument)?
+                }
                 RustValue::Project(types) => self.rust_field(types, step.name, site)?,
-                RustValue::Standard => return Err(ChainFailure::Unknown),
-                RustValue::Foreign { .. } => return Err(ChainFailure::External),
                 RustValue::Written { .. } if !step.call => return Err(ChainFailure::External),
                 RustValue::Written {
                     text,
@@ -720,6 +980,7 @@ impl Index<'_> {
                         None => RustValue::Standard,
                     }
                 }
+                _ => return Err(ChainFailure::Unknown),
             }
         };
         for _ in 0..step.tries {
@@ -773,12 +1034,7 @@ impl Index<'_> {
         })
     }
 
-    fn rust_field(
-        &self,
-        types: &Ids,
-        name: &str,
-        (site, site_scope): (u32, Option<u32>),
-    ) -> Result<RustValue, ChainFailure> {
+    fn rust_field(&self, types: &Ids, name: &str, site: Site) -> Result<RustValue, ChainFailure> {
         let (owner, declared) = types
             .iter()
             .find_map(|&owner| Some((owner, *self.field_types.get(&(owner, name))?)))
@@ -788,24 +1044,87 @@ impl Index<'_> {
         let value = self.rust_value(declared, file, scope, Some(types));
         // `impl<M: Matcher> Core<M>` bounds the parameter that the type leaves open.
         if matches!(value, Err(ChainFailure::External))
-            && let Some(bound) = self.rust_owner_bound(site, site_scope, pointee(declared))
+            && let Some(bound) = self.rust_owner_bound(site.file, site.scope, pointee(declared))
             && !bound.is_empty()
             && self
-                .owner_type(site, site_scope)
+                .owner_type(site.file, site.scope)
                 .is_some_and(|owners| owners.contains(&owner))
         {
             return Ok(RustValue::Project(bound));
         }
+        // `impl<T: Matcher> Core<T>` bounds what `struct Core<M>` calls `M`: only the one bounded
+        // parameter around the expression can have the method.
+        if matches!(value, Err(ChainFailure::External))
+            && let Some(scope) = site.scope
+            && self
+                .rust_generic_parameters
+                .get(&(file, owner - self.base[file as usize]))
+                .is_some_and(|names| names.iter().any(|name| **name == *pointee(declared)))
+            && self
+                .owner_type(site.file, site.scope)
+                .is_some_and(|owners| owners.contains(&owner))
+        {
+            let names = self.rust_generic_parameters.get(&(site.file, scope));
+            let mut bounds = names
+                .into_iter()
+                .flatten()
+                .filter_map(|name| self.rust_owner_bound(site.file, site.scope, name))
+                .filter(|bound| !bound.is_empty());
+            if let (Some(bound), None) = (bounds.next(), bounds.next()) {
+                return Ok(RustValue::Project(bound));
+            }
+        }
         value
     }
 
-    fn rust_method(&self, types: &Ids, name: &str) -> Result<RustValue, ChainFailure> {
-        let member = types
+    fn rust_method(
+        &self,
+        types: &Ids,
+        name: &str,
+        argument: Option<String>,
+    ) -> Result<RustValue, ChainFailure> {
+        let members = types
             .iter()
-            .find_map(|&owner| self.members(owner, name).first().copied());
+            .map(|&owner| self.members(owner, name))
+            .find(|members| !members.is_empty())
+            .unwrap_or_default();
+        let kept = |types: &Ids, argument: Option<String>| match argument {
+            Some(argument) => RustValue::Applied {
+                types: types.clone(),
+                argument,
+            },
+            None => RustValue::Project(types.clone()),
+        };
+        let member = match members.as_slice() {
+            [] => None,
+            &[only] => Some(only),
+            several => {
+                // `impl Builder<Ready>` and `impl Builder<Open>` can give different results.
+                let result = |member: &u32| self.returns.get(member);
+                let chosen = argument
+                    .as_deref()
+                    .and_then(|argument| self.rust_applied_member(several, argument));
+                if chosen.is_none()
+                    && several
+                        .iter()
+                        .any(|other| result(other) != result(&several[0]))
+                {
+                    return Err(ChainFailure::Unknown);
+                }
+                chosen.or(Some(several[0]))
+            }
+        };
         match member {
+            Some(member)
+                if self
+                    .returns
+                    .get(&member)
+                    .is_some_and(|text| pointee(text) == "Self") =>
+            {
+                Ok(kept(types, argument))
+            }
             Some(member) => self.rust_declared_result(member, Some(types)),
-            None if keeps_type(name) => Ok(RustValue::Project(types.clone())),
+            None if keeps_type(name) => Ok(kept(types, argument)),
             None => {
                 // Standard iterator adapters and consumers on a custom project iterator
                 // keep its associated `Item` type.
@@ -952,6 +1271,7 @@ impl Index<'_> {
                 name: collection,
                 call: false,
                 tries: 0,
+                callback: "",
             };
             let item = Step {
                 name: facts::STEP_ITEM,
@@ -960,7 +1280,7 @@ impl Index<'_> {
             return self.rust_step(
                 self.rust_head(file, imports, &reference, head)?,
                 item,
-                (file, scope),
+                Site::of(file, &reference),
             );
         }
         if recorded.starts_with(facts::CHAIN_QUALIFIER_PREFIX) {
@@ -972,6 +1292,7 @@ impl Index<'_> {
                 name: callee,
                 call: true,
                 tries,
+                callback: "",
             };
             return self.rust_head(file, imports, &reference, call);
         }
@@ -993,22 +1314,30 @@ impl Index<'_> {
         steps: &[Step<'_>],
     ) -> Result<RustValue, ChainFailure> {
         let (first, rest) = steps.split_first().ok_or(ChainFailure::Unknown)?;
-        let site = (file, reference.scope);
+        let site = Site::of(file, reference);
         let direct = self
             .rust_head(file, imports, reference, *first)
             .and_then(|head| self.rust_steps(head, rest, site));
-        if direct.is_ok() {
+        if direct
+            .as_ref()
+            .is_ok_and(|value| !matches!(value, RustValue::Foreign { reached: true, .. }))
+        {
             return direct;
         }
         // `Request::get(url).body(())?.with_agent(&agent)`: behind values of other crates, an
-        // extension method of the project returns to a known type.
+        // extension method of the project and a type the call names return to a known type.
         rest.iter()
             .enumerate()
             .rev()
             .filter(|(_, step)| step.call)
             .find_map(|(at, step)| {
-                let method = self.rust_extension(file, imports, step.name, None)?;
-                let mut value = self.rust_declared_result(method, None).ok()?;
+                let mut value = match self.rust_named_result(&RustValue::Standard, *step, site) {
+                    Some(named) => named,
+                    None => {
+                        let method = self.rust_extension(file, imports, step.name, None)?;
+                        self.rust_declared_result(method, None).ok()?
+                    }
+                };
                 for _ in 0..step.tries {
                     value = self.rust_unwrapped(&value).ok()?;
                 }
@@ -1071,7 +1400,7 @@ impl Index<'_> {
     }
 
     /// Declared type of a `const` or `static` of this module or an import.
-    fn rust_constant(
+    pub(super) fn rust_constant(
         &self,
         file: u32,
         imports: &Imports,
@@ -1111,7 +1440,7 @@ impl Index<'_> {
         value: Result<RustValue, ChainFailure>,
     ) -> Result<Ids, ChainFailure> {
         match self.rust_guarded(value?)? {
-            RustValue::Project(types) => Ok(types),
+            RustValue::Project(types) | RustValue::Applied { types, .. } => Ok(types),
             RustValue::Written { .. } | RustValue::Standard | RustValue::Foreign { .. } => {
                 Err(ChainFailure::External)
             }

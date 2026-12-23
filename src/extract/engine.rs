@@ -750,6 +750,27 @@ fn agreeing_callee(node: Node, source: &[u8]) -> Option<String> {
     (first == second).then_some(first)
 }
 
+/// What gives the Rust member call `call` of `method` the type of its result: the type it names
+/// or its callback.
+fn rust_callback(call: Node, method: Node, source: &[u8]) -> Option<String> {
+    let function = call.child_by_field_name("function")?;
+    let arguments = call.child_by_field_name("arguments")?;
+    let arguments = arguments.utf8_text(source).ok()?;
+    let arguments = arguments.strip_prefix('(')?.strip_suffix(')')?;
+    let turbofish = source.get(method.end_byte()..function.end_byte())?;
+    let method = method.utf8_text(source).ok()?;
+    if function.kind() == "generic_function"
+        && let Ok(turbofish) = std::str::from_utf8(turbofish)
+        && let Some(named) = crate::domain::rust_text::named_result(method, turbofish, arguments)
+    {
+        return Some(named);
+    }
+    if !crate::domain::rust_text::takes_callback(method) {
+        return None;
+    }
+    crate::domain::rust_text::callback_shape(arguments)
+}
+
 /// Share a long Rust receiver with its preceding method reference. Field accesses and try
 /// operators between the references belong to this link.
 fn rust_chain_link(mut node: Node, source: &[u8]) -> Option<String> {
@@ -794,6 +815,11 @@ fn rust_chain_link(mut node: Node, source: &[u8]) -> Option<String> {
     }
     let byte = field.start_byte();
     let mut link = format!("{}@{byte}:{tries}", facts::CHAIN_QUALIFIER_PREFIX);
+    if let Some(callback) = rust_callback(node, field, source) {
+        link.push('(');
+        link.push_str(&callback);
+        link.push(')');
+    }
     for (name, tries) in fields.into_iter().rev() {
         link.push(',');
         link.push_str(name);
@@ -826,6 +852,7 @@ pub(super) fn rust_value_chain(value: Node, source: &[u8]) -> Option<String> {
             | "try_expression"
             | "await_expression"
             | "index_expression"
+            | "parenthesized_expression"
     ) {
         return None;
     }
@@ -843,6 +870,7 @@ fn tagged_chain_of(
     let rust = path.ends_with(".rs");
     // (name, call, tries), tail first.
     let mut steps: Vec<(String, bool, usize)> = Vec::new();
+    let mut callbacks: smallvec::SmallVec<[(usize, String); 1]> = smallvec::SmallVec::new();
     let mut tries = 0usize;
     let mut node = qualifier;
     loop {
@@ -857,6 +885,9 @@ fn tagged_chain_of(
             }
             if function.kind() == kinds.member {
                 let member = function.child_by_field_name(kinds.name)?;
+                if rust && let Some(callback) = rust_callback(node, member, source) {
+                    callbacks.push((steps.len(), callback));
+                }
                 steps.push((
                     member.utf8_text(source).unwrap_or_default().into(),
                     true,
@@ -886,6 +917,17 @@ fn tagged_chain_of(
             node = node.named_child(0)?;
         } else if rust && kind == "await_expression" {
             node = node.named_child(0)?;
+        } else if rust && kind == "parenthesized_expression" {
+            // `(*x).name()`: the steps go on behind the place.
+            node = node.named_child(0)?;
+            while node.kind() == "reference_expression"
+                || node.kind() == "unary_expression"
+                    && node.child(0).is_some_and(|sign| sign.kind() == "*")
+            {
+                node = node
+                    .child_by_field_name("value")
+                    .or_else(|| node.named_child(0))?;
+            }
         } else if rust && kind == "index_expression" {
             // `x[0]` is an element of `x`, `x[1..]` is `x` again.
             if node
@@ -909,13 +951,17 @@ fn tagged_chain_of(
         return None;
     }
     let mut tagged = String::from(facts::CHAIN_QUALIFIER_PREFIX);
-    for (index, (name, call, tries)) in steps.iter().rev().enumerate() {
-        if index > 0 {
+    for (index, (name, call, tries)) in steps.iter().enumerate().rev() {
+        if index + 1 < steps.len() {
             tagged.push(',');
         }
         tagged.push_str(name);
         if *call {
-            tagged.push_str("()");
+            tagged.push('(');
+            if let Some((_, callback)) = callbacks.iter().find(|(at, _)| *at == index) {
+                tagged.push_str(callback);
+            }
+            tagged.push(')');
         }
         for _ in 0..*tries {
             tagged.push('?');
@@ -5332,8 +5378,19 @@ pub fn type_name(text: &str) -> String {
 }
 
 /// Owning wrappers of the Rust standard library, transparent in the types of values.
-pub const RUST_WRAPPERS: [&str; 8] = [
-    "Box", "Arc", "Rc", "RefCell", "Mutex", "RwLock", "Pin", "Cow",
+pub const RUST_WRAPPERS: [&str; 12] = [
+    "Box",
+    "Arc",
+    "Rc",
+    "RefCell",
+    "Mutex",
+    "RwLock",
+    "Pin",
+    "Cow",
+    "NonNull",
+    "LazyLock",
+    "LazyCell",
+    "ManuallyDrop",
 ];
 
 /// Name of the type a Rust `impl` block extends: `impl Trait for Box<T>` extends the wrapper.
@@ -5456,8 +5513,9 @@ fn composite_type_identity(_: &str, _: &str) -> Option<String> {
     None
 }
 
-/// Whether a Rust type keeps its arguments: a tuple, slice, array, standard container or owned
-/// trait object (`Box<dyn Transport>`, which an `impl Transport for Box<T>` answers for).
+/// Whether a Rust type keeps its arguments: a tuple, slice, array, standard container, generic type
+/// with a named argument (`Table<Entry>`, not `Table<T>`) or owned trait object (`Box<dyn
+/// Transport>`, which an `impl Transport for Box<T>` answers for).
 fn full_rust_type(text: &str) -> bool {
     if text.len() > facts::QUALIFIER_TEXT_BUDGET * 2 {
         return false;
@@ -5487,8 +5545,11 @@ fn full_rust_type(text: &str) -> bool {
     if let Some(tuple) = rest.strip_prefix('(') {
         return tuple.contains(',');
     }
-    rest.split_once('<').is_some_and(|(head, _)| {
+    rest.split_once('<').is_some_and(|(head, inner)| {
         facts::RUST_CONTAINERS.contains(&head.rsplit("::").next().unwrap_or(head))
+            || inner
+                .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                .any(|word| word.len() > 1 && word.starts_with(|ch: char| ch.is_ascii_uppercase()))
     })
 }
 

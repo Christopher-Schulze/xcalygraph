@@ -51,7 +51,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 227;
+pub const RESOLVE_VERSION: u32 = 228;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -114,6 +114,11 @@ struct Index<'a> {
     rust_generic_parameters: HashMap<(u32, u32), Vec<Box<str>>>,
     /// Line, type and single type argument of the `impl` headers of a Rust file.
     rust_impl_arguments: HashMap<u32, Vec<rust::ImplHeader>>,
+    /// Types with an `impl` block for one argument: `impl Builder<Ready>`.
+    rust_specialized: HashSet<(u32, Name)>,
+    /// Traits that a type of another crate or every type with a bound has: `impl Ext for File`,
+    /// `impl<R: Read> Ext for R`.
+    rust_extension_traits: HashSet<u32>,
     /// Source-backed trait bounds for Rust function type parameters.
     rust_generic_bounds: HashMap<(u32, u32), Vec<RustGenericBound>>,
     /// The `#[path]` reference of a Rust `mod` declaration, by file and symbol.
@@ -473,6 +478,7 @@ impl<'a> Index<'a> {
             HashMap::default();
         let mut rust_path_refs: HashMap<(u32, u32), u32> = HashMap::default();
         let mut rust_impl_arguments = HashMap::default();
+        let mut rust_specialized = HashSet::default();
         for (file, surface) in input.surfaces.iter().enumerate() {
             if input.files[file].file_type != Some(FileType::Rust) {
                 continue;
@@ -481,7 +487,14 @@ impl<'a> Index<'a> {
                 continue;
             }
             let references = lock(&input.refs[file]);
-            rust_impl_arguments.insert(file as u32, rust::impl_headers(&references));
+            let headers = rust::impl_headers(&references);
+            rust_specialized.extend(
+                headers
+                    .iter()
+                    .filter(|(.., argument)| argument.is_some())
+                    .map(|(_, owner, _)| (file as u32, *owner)),
+            );
+            rust_impl_arguments.insert(file as u32, headers);
             for (index, reference) in references.iter().enumerate() {
                 let Some(scope) = reference.scope else {
                     continue;
@@ -759,6 +772,8 @@ impl<'a> Index<'a> {
             types: HashMap::default(),
             rust_generic_parameters,
             rust_impl_arguments,
+            rust_specialized,
+            rust_extension_traits: HashSet::default(),
             rust_generic_bounds,
             rust_path_refs,
             rust_suite_roots: HashMap::default(),
@@ -5681,7 +5696,15 @@ impl<'a> Index<'a> {
             && (rust || steps.len() > 1)
             && (steps.iter().any(|step| step.call) || rust && steps[0].name.contains("::"))
         {
-            match self.chain_type(file, imports, reference, &steps) {
+            let state = self.chain_state(file, imports, reference, &steps);
+            if let Some(outcome) = state
+                .as_ref()
+                .ok()
+                .and_then(|state| self.applied_outcome(state, name))
+            {
+                return outcome;
+            }
+            match self.chain_types(state) {
                 Ok(types) => {
                     if let Some(outcome) = self.chain_targets(&types, name) {
                         return outcome;
@@ -6270,7 +6293,14 @@ impl<'a> Index<'a> {
             Some((smallvec::smallvec![owner], Confidence::Inferred))
         });
         let Some((mut types, mut confidence)) = start else {
-            return Receiver::Unknown;
+            // `static LIMITS: LazyLock<Limits>` has the members of its declared type.
+            let constant = self.file_type(file) == Some(FileType::Rust)
+                && self.rust_constant(file, imports, head).is_some();
+            return if constant {
+                self.rust_plain_receiver(file, imports, reference, chain)
+            } else {
+                Receiver::Unknown
+            };
         };
         for (field_index, field) in chain[1..].iter().enumerate() {
             #[cfg(not(feature = "lang-typescript"))]
@@ -6422,24 +6452,36 @@ impl<'a> Index<'a> {
                     confidence = confidence.max(next_confidence);
                 }
                 None if self.file_type(file) == Some(FileType::Rust) => {
-                    let steps: Vec<chains::Step> = chain
-                        .iter()
-                        .map(|&name| chains::Step {
-                            name,
-                            call: false,
-                            tries: 0,
-                        })
-                        .collect();
-                    let value = self.rust_chain(file, imports, reference, &steps);
-                    return match self.rust_project_types(value) {
-                        Ok(types) => Receiver::Known(types, Confidence::Inferred),
-                        Err(_) => Receiver::External,
-                    };
+                    return self.rust_plain_receiver(file, imports, reference, chain);
                 }
                 None => return Receiver::External,
             }
         }
         Receiver::Known(types, confidence)
+    }
+
+    /// Receiver `head.field.field` of Rust read through containers and constants.
+    fn rust_plain_receiver(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        chain: &[&str],
+    ) -> Receiver {
+        let steps: Vec<chains::Step> = chain
+            .iter()
+            .map(|&name| chains::Step {
+                name,
+                call: false,
+                tries: 0,
+                callback: "",
+            })
+            .collect();
+        let value = self.rust_chain(file, imports, reference, &steps);
+        match self.rust_project_types(value) {
+            Ok(types) => Receiver::Known(types, Confidence::Inferred),
+            Err(_) => Receiver::External,
+        }
     }
 
     /// Type of an untyped callback parameter from the callee's declared signature:
@@ -7193,7 +7235,8 @@ impl<'a> Index<'a> {
     /// sets satisfying interfaces (inferred).
     fn link_implementations(&mut self) {
         rust::start_file();
-        let (pairs, inherited) = self.implementation_candidates();
+        let (pairs, inherited, extending) = self.implementation_candidates();
+        self.rust_extension_traits = extending;
         self.store_implementations(pairs, inherited);
         // Structural pairs run after the declared supertypes are stored: Go interface
         // satisfaction follows promoted members through the embedding (`go.rs`).
@@ -7213,10 +7256,11 @@ impl<'a> Index<'a> {
 
     /// Implementation pairs (emitted as `implements` edges) and declared supertypes (`inherits`
     /// edges come from the references themselves); both feed member lookup and dispatch.
-    fn implementation_candidates(&self) -> (Vec<Pair>, Vec<Pair>) {
+    fn implementation_candidates(&self) -> (Vec<Pair>, Vec<Pair>, HashSet<u32>) {
         let imports = &self.file_imports;
         let mut inherited: Vec<(u32, u32, Confidence, u32)> = Vec::new();
         let mut pairs: Vec<(u32, u32, Confidence, u32)> = Vec::new();
+        let mut extending = HashSet::default();
         for (file, surface) in self.input.surfaces.iter().enumerate() {
             if surface.is_none() {
                 continue;
@@ -7250,14 +7294,21 @@ impl<'a> Index<'a> {
                     }
                     continue;
                 };
-                let Some((types, _)) =
-                    self.resolve_type(file, Some(&imports[file as usize]), None, qualifier)
-                else {
-                    continue;
-                };
+                let types = self.resolve_type(file, Some(&imports[file as usize]), None, qualifier);
                 let Some((traits, confidence)) =
                     self.resolve_type(file, Some(&imports[file as usize]), None, &reference.name)
                 else {
+                    continue;
+                };
+                // A name that only some type of the project shares says nothing about `R`.
+                if self.file_type(file) == Some(FileType::Rust)
+                    && confidence == Confidence::Exact
+                    && !matches!(types, Some((_, Confidence::Exact)))
+                    && !self.rust_bounded_by_project(file, &imports[file as usize], qualifier)
+                {
+                    extending.extend(traits.iter().copied());
+                }
+                let Some((types, _)) = types else {
                     continue;
                 };
                 for &type_symbol in &types {
@@ -7293,7 +7344,7 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        (pairs, inherited)
+        (pairs, inherited, extending)
     }
 
     fn store_implementations(

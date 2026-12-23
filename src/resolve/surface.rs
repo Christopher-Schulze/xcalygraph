@@ -311,14 +311,14 @@ mod tests {
 
         let header = |argument: &str| {
             let mut facts = base();
-            facts.refs = ["Builder", argument]
-                .map(|name| Ref {
+            facts.refs = [(5, "Builder"), (13, argument)]
+                .map(|(byte, name)| Ref {
                     kind: RefKind::Type,
                     scope: None,
                     name: Name::new(name),
                     qualifier: None,
                     line: 9,
-                    byte: 0,
+                    byte,
                     arity: 0,
                 })
                 .to_vec();

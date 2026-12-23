@@ -316,14 +316,15 @@ pub const PYTEST_FIXTURE: &str = "%";
 
 /// Internal qualifier tag for member-call chains that exceed [`QUALIFIER_TEXT_BUDGET`].
 /// The payload is head-first steps joined by `,`: `name`, `name()` for calls and trailing
-/// `?` per try operator. A Rust payload starting with `@byte:tries` shares a preceding
-/// method reference and appends any intervening field steps.
+/// `?` per try operator. A Rust call that takes its result type from a callback or names it keeps
+/// that: `map(Object::name)`, `get(::<Limits>)`. A Rust payload starting with `@byte:tries` shares
+/// a preceding method reference and appends any intervening field steps.
 pub const CHAIN_QUALIFIER_PREFIX: &str = "silphscope:chain:";
 /// Longest value chain recorded for a Rust variable.
 #[cfg(feature = "lang-rust")]
 pub const VALUE_CHAIN_STEPS: usize = 16;
 /// Standard Rust types whose values are reached through their arguments.
-pub const RUST_CONTAINERS: [&str; 24] = [
+pub const RUST_CONTAINERS: [&str; 30] = [
     "Option",
     "Result",
     "Vec",
@@ -337,6 +338,8 @@ pub const RUST_CONTAINERS: [&str; 24] = [
     "BTreeMap",
     "FxHashMap",
     "FxHashSet",
+    "IndexMap",
+    "IndexSet",
     "Iterator",
     "IntoIterator",
     "DoubleEndedIterator",
@@ -348,6 +351,10 @@ pub const RUST_CONTAINERS: [&str; 24] = [
     "RwLockReadGuard",
     "RwLockWriteGuard",
     "Weak",
+    "OnceCell",
+    "OnceLock",
+    "Receiver",
+    "JoinHandle",
 ];
 /// Marks a declared Rust type kept with its arguments, because a standard container or tuple
 /// says nothing without them (`type:Option<Store>`).

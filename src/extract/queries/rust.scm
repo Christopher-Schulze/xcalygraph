@@ -52,6 +52,50 @@
   (type_item type_parameters: (type_parameters
     (type_parameter name: (type_identifier) @name) @reference.implement))
 ]
+[
+  (struct_item type_parameters: (type_parameters
+    (type_parameter
+      name: (type_identifier) @qualifier
+      bounds: (trait_bounds [(type_identifier) (scoped_type_identifier) (generic_type)] @name)
+        @reference.implement)))
+  (union_item type_parameters: (type_parameters
+    (type_parameter
+      name: (type_identifier) @qualifier
+      bounds: (trait_bounds [(type_identifier) (scoped_type_identifier) (generic_type)] @name)
+        @reference.implement)))
+  (enum_item type_parameters: (type_parameters
+    (type_parameter
+      name: (type_identifier) @qualifier
+      bounds: (trait_bounds [(type_identifier) (scoped_type_identifier) (generic_type)] @name)
+        @reference.implement)))
+  (trait_item type_parameters: (type_parameters
+    (type_parameter
+      name: (type_identifier) @qualifier
+      bounds: (trait_bounds [(type_identifier) (scoped_type_identifier) (generic_type)] @name)
+        @reference.implement)))
+]
+[
+  (struct_item (where_clause
+    (where_predicate
+      left: (type_identifier) @qualifier
+      bounds: (trait_bounds [(type_identifier) (scoped_type_identifier) (generic_type)] @name)
+        @reference.implement)))
+  (union_item (where_clause
+    (where_predicate
+      left: (type_identifier) @qualifier
+      bounds: (trait_bounds [(type_identifier) (scoped_type_identifier) (generic_type)] @name)
+        @reference.implement)))
+  (enum_item (where_clause
+    (where_predicate
+      left: (type_identifier) @qualifier
+      bounds: (trait_bounds [(type_identifier) (scoped_type_identifier) (generic_type)] @name)
+        @reference.implement)))
+  (trait_item (where_clause
+    (where_predicate
+      left: (type_identifier) @qualifier
+      bounds: (trait_bounds [(type_identifier) (scoped_type_identifier) (generic_type)] @name)
+        @reference.implement)))
+]
 (function_item
   (where_clause
     (where_predicate
@@ -168,6 +212,19 @@
   (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
 ])
 (reference_pattern (identifier) @binding.name @binding.leaf @binding)
+(match_pattern !condition . [
+  (identifier) @binding.name @binding.leaf @binding
+  (ref_pattern (identifier) @binding.name @binding.leaf @binding)
+  (mut_pattern (identifier) @binding.name @binding.leaf @binding)
+  (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
+])
+; The guard of `_ if ready` is no pattern: something has to stand before it.
+(match_pattern . [
+  (identifier) @binding.name @binding.leaf @binding
+  (ref_pattern (identifier) @binding.name @binding.leaf @binding)
+  (mut_pattern (identifier) @binding.name @binding.leaf @binding)
+  (ref_pattern (mut_pattern (identifier) @binding.name @binding.leaf @binding))
+] condition: (_))
 (closure_parameters [
   (identifier) @binding.name @binding.leaf @binding
   (ref_pattern (identifier) @binding.name @binding.leaf @binding)

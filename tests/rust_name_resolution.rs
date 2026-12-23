@@ -1354,3 +1354,342 @@ extern "C" fn linked() {}
     assert_eq!(dead, "p::unused src/lib.rs:7\n", "{text}");
     Ok(())
 }
+
+#[test]
+fn rust_callbacks_give_the_next_step_its_type() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-callbacks",
+        &[(
+            "src/lib.rs",
+            "pub struct Table;
+impl Table {
+    pub fn find(&self, key: &[u8]) -> Result<&Node, ()> { todo!() }
+    pub fn seal(&self) {}
+}
+pub struct Node;
+impl Node {
+    pub fn table(&self) -> Result<&Table, ()> { todo!() }
+    pub fn seal(&self) {}
+    pub fn size(&self) -> usize { 0 }
+}
+pub fn open() -> Option<Node> { todo!() }
+pub fn all() -> Vec<Node> { todo!() }
+pub fn path() { let table = open().ok_or(()).and_then(Node::table).unwrap(); table.seal(); }
+pub fn closure(table: &Table) {
+    if let Some(inner) = table.find(b\"a,)\").and_then(|node| node.table()).ok() { inner.seal(); }
+}
+pub fn listed() { for table in all().iter().filter_map(|node| node.table().ok()) { table.seal(); } }
+pub fn mapped() { all().iter().map(Node::table).next().unwrap().unwrap().seal(); }
+pub fn long(table: &Table) {
+    table.find(b\"a key that is long enough\").and_then(Node::table).and_then(|table| table.find(b\"other\")).unwrap().seal();
+}
+pub fn fallback(table: Option<Node>) { table.map_or(Err(()), |node| node.table()).unwrap().seal(); }
+pub fn unknown() { open().map(|node| { node.size() }).unwrap().seal(); }
+pub fn number() { open().map(|node| node.size() + 1).unwrap().seal(); }
+",
+        )],
+    )?;
+    let table: &[&str] = &["Table::seal"];
+    let node: &[&str] = &["Node::seal"];
+    assert_outgoing(
+        &root,
+        &[
+            ("path", table, node),
+            ("closure", table, node),
+            ("listed", table, node),
+            ("mapped", table, node),
+            ("long", node, table),
+            ("fallback", table, node),
+            ("unknown", &["open"], &["Table::seal", "Node::seal"]),
+            ("number", &["open"], &["Table::seal", "Node::seal"]),
+        ],
+    )
+}
+
+#[test]
+fn rust_branches_give_a_variable_its_type() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-branches",
+        &[(
+            "src/lib.rs",
+            "pub struct Table;
+impl Table { pub fn seal(&self) {} pub fn node(&self) -> Node { todo!() } }
+pub struct Node;
+impl Node { pub fn seal(&self) {} pub fn table(&self) -> Result<Table, ()> { todo!() } }
+pub fn matched(node: &Node) {
+    let table = match node.table() { Ok(table) => table, Err(_) => return };
+    table.seal();
+}
+pub fn second(node: &Node, plain: bool) {
+    let inner = if plain { return } else { node.table().unwrap() };
+    inner.seal();
+}
+pub fn renamed(node: &Node) {
+    let value = match node.table() { Err(_) => return, Ok(node) => node.node() };
+    value.seal();
+}
+pub fn bound(value: &Table) {
+    let found = match value.node() { value => value.seal() };
+    found.seal();
+}
+pub fn wrapped(node: &Node, plain: bool) {
+    let found = if plain { Some(node) } else { None };
+    found.seal();
+}
+pub fn place(node: *const Node) { unsafe { (*node).table().unwrap().seal(); } }
+",
+        )],
+    )?;
+    let table: &[&str] = &["Table::seal"];
+    let node: &[&str] = &["Node::seal"];
+    assert_outgoing(
+        &root,
+        &[
+            ("matched", table, node),
+            ("second", table, node),
+            ("renamed", node, table),
+            ("bound", &["Table::node", "Node::seal"], &["Table::seal"]),
+            ("wrapped", &[], &["Table::seal", "Node::seal"]),
+            ("place", table, node),
+        ],
+    )
+}
+
+#[test]
+fn rust_traits_for_every_bounded_type_reach_foreign_and_generic_values()
+-> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-blanket",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod ext;\npub mod user;\npub mod other;\n",
+            ),
+            (
+                "src/ext.rs",
+                "use std::io::Read;
+pub trait ReadExt: Read { fn read_word(&mut self) -> u16 { 0 } }
+impl<R: Read> ReadExt for R {}
+pub trait OwnExt { fn read_page(&mut self) -> u16 { 0 } }
+pub struct Local;
+impl OwnExt for Local {}
+",
+            ),
+            (
+                "src/user.rs",
+                "use crate::ext::{OwnExt, ReadExt};
+use std::io::Read;
+pub fn generic<R: Read>(reader: &mut R) { reader.read_word(); }
+pub fn foreign(mut file: std::fs::File) { file.read_word(); }
+pub fn own<R: Read>(reader: &mut R) { reader.read_page(); }
+",
+            ),
+            (
+                "src/other.rs",
+                "pub trait Host { type R; }
+impl Host for u8 { type R = u8; }
+pub fn hidden(mut file: std::fs::File) { file.read_word(); }
+",
+            ),
+        ],
+    )?;
+    let word: &[&str] = &["ReadExt::read_word"];
+    assert_outgoing(
+        &root,
+        &[
+            ("generic", word, &[]),
+            ("foreign", word, &[]),
+            ("own", &[], &["OwnExt::read_page"]),
+            ("hidden", &[], word),
+        ],
+    )
+}
+
+#[test]
+fn rust_indexed_collections_and_raw_pointers_lead_to_their_values() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-indexed",
+        &[(
+            "src/lib.rs",
+            "use indexmap::IndexMap;
+use std::ptr::NonNull;
+pub struct Name;
+impl Name { pub fn seal(&self) {} }
+pub struct Entry;
+impl Entry { pub fn seal(&self) {} }
+pub struct Files { files: IndexMap<Name, Entry>, last: NonNull<Entry> }
+impl Files {
+    pub fn values(&self) { for file in self.files.values() { file.seal(); } }
+    pub fn placed(&self) { let (_, file) = self.files.get_index(0).unwrap(); file.seal(); }
+    pub fn numbered(&self) { let file = &self.files[0]; file.seal(); }
+    pub fn pointed(&mut self) { unsafe { self.last.as_mut().seal(); } }
+    pub fn keys(&self) { for name in self.files.keys() { name.seal(); } }
+}
+",
+        )],
+    )?;
+    let entry: &[&str] = &["Entry::seal"];
+    let name: &[&str] = &["Name::seal"];
+    assert_outgoing(
+        &root,
+        &[
+            ("values", entry, name),
+            ("placed", entry, name),
+            ("numbered", entry, name),
+            ("pointed", entry, name),
+            ("keys", name, entry),
+        ],
+    )
+}
+
+#[test]
+fn rust_bounds_of_a_type_and_its_impl_type_the_generic_fields() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-type-bounds",
+        &[(
+            "src/lib.rs",
+            "pub mod sealed { pub trait Extra { fn seal(&self) {} } }
+pub trait Plain { fn seal(&self) {} }
+pub struct Options<'a, T: sealed::Extra> { extra: T, name: &'a str }
+pub struct Clause<T> where T: Plain { plain: T }
+pub struct Finder<Direction> { direction: Direction }
+pub struct Pair<A, B> { first: A, second: B }
+pub fn declared<T: sealed::Extra>(options: Options<'_, T>) { options.extra.seal(); }
+pub fn clause<T: Plain>(options: Clause<T>) { options.plain.seal(); }
+impl<T: Plain> Finder<T> { pub fn found(&self) { self.direction.seal(); } }
+impl<A: Plain, B: sealed::Extra> Pair<A, B> { pub fn either(&self) { self.first.seal(); } }
+",
+        )],
+    )?;
+    let extra: &[&str] = &["sealed::Extra::seal"];
+    let plain: &[&str] = &["Plain::seal"];
+    assert_outgoing(
+        &root,
+        &[
+            ("declared", extra, plain),
+            ("clause", plain, extra),
+            ("found", plain, extra),
+            ("either", &[], extra),
+        ],
+    )
+}
+
+#[test]
+fn rust_results_a_call_names_lead_to_their_type() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-named-results",
+        &[(
+            "src/lib.rs",
+            "use std::sync::{mpsc::Receiver, LazyLock, OnceLock};
+pub struct Limit;
+impl Limit { pub fn seal(&self) {} }
+pub struct Other;
+impl Other { pub fn seal(&self) {} }
+pub struct Level(pub Limit);
+static LIMIT: LazyLock<Limit> = LazyLock::new(|| Limit);
+pub fn extension(request: http::Request<()>) {
+    let level = request.extensions().get::<Level>().cloned().unwrap();
+    level.0.seal();
+}
+pub fn parsed(text: &str) { text.parse::<Limit>().unwrap().seal(); }
+pub fn collected(request: http::Request<()>) {
+    for limit in request.names().collect::<Vec<Limit>>() { limit.seal(); }
+}
+pub fn keyed(limits: http::Limits) { limits.get::<Limit>(1).unwrap().seal(); }
+pub fn valued(limits: std::collections::HashMap<Other, Limit>, key: Other) {
+    limits.get::<Other>(&key).unwrap().seal();
+}
+pub fn unnamed(text: &str) { text.parse::<_>().unwrap().seal(); }
+pub fn unrelated(text: http::Text) { text.convert::<Limit>().seal(); }
+pub fn once(cell: OnceLock<Limit>) { cell.get().unwrap().seal(); }
+pub fn received(limits: Receiver<Limit>) { limits.recv().unwrap().seal(); }
+pub fn lazy() { LIMIT.seal(); }
+",
+        )],
+    )?;
+    let limit: &[&str] = &["Limit::seal"];
+    let other: &[&str] = &["Other::seal"];
+    assert_outgoing(
+        &root,
+        &[
+            ("extension", limit, other),
+            ("parsed", limit, other),
+            ("collected", limit, other),
+            ("keyed", &[], limit),
+            ("valued", limit, other),
+            ("unnamed", &[], limit),
+            ("unrelated", &[], limit),
+            ("once", limit, other),
+            ("received", limit, other),
+            ("lazy", limit, other),
+        ],
+    )
+}
+
+#[test]
+fn rust_impl_blocks_for_one_argument_give_its_result() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-applied",
+        &[(
+            "src/lib.rs",
+            "pub struct Open;
+pub struct Ready;
+pub struct Config;
+impl Config { pub fn seal(&self) {} }
+pub struct Request;
+impl Request { pub fn seal(&self) {} }
+pub struct Builder<S>(S);
+impl<S> Builder<S> { pub fn set(self) -> Self { self } }
+impl Builder<Open> { pub fn build(self) -> Config { Config } }
+impl Builder<Ready> { pub fn build(self) -> Request { Request } }
+pub fn start() -> Builder<Open> { Builder(Open) }
+pub fn finish() -> Builder<Ready> { Builder(Ready) }
+pub fn opened() { start().set().build().seal(); }
+pub fn readied() { let request = finish().set().build(); request.seal(); }
+pub fn unknown<S>(builder: Builder<S>) { builder.build().seal(); }
+",
+        )],
+    )?;
+    let config: &[&str] = &["Config::seal"];
+    let request: &[&str] = &["Request::seal"];
+    assert_outgoing(
+        &root,
+        &[
+            ("opened", config, request),
+            ("readied", request, config),
+            ("unknown", &[], config),
+            ("unknown", &[], request),
+        ],
+    )
+}
+
+#[test]
+fn rust_foreign_collections_hand_over_the_project_type_they_name() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-foreign-collection",
+        &[(
+            "src/lib.rs",
+            "use hashbrown::HashTable;
+use std::ptr::NonNull;
+pub struct Node;
+impl Node { pub fn seal(&self) -> u8 { 0 } }
+pub struct Other;
+impl Other { pub fn seal(&self) -> u8 { 0 } }
+pub struct Lone;
+impl Lone { pub fn key_ref(&self) -> u8 { 0 } }
+pub struct Tables { nodes: HashTable<NonNull<Node>>, bytes: HashTable<u8> }
+impl Tables {
+    pub fn named(&self) { self.nodes.find(1, |node| (*node).as_ref().seal() == 1); }
+    pub fn bytes(&self) { self.bytes.find(1, |byte| (*byte).as_ref().key_ref() == 1); }
+}
+",
+        )],
+    )?;
+    assert_outgoing(
+        &root,
+        &[
+            ("named", &["Node::seal"], &["Other::seal"]),
+            ("bytes", &[], &["Lone::key_ref"]),
+        ],
+    )
+}
