@@ -114,7 +114,6 @@ pub fn extract(
         envs: Vec::new(),
         locals: Vec::new(),
         parts: Vec::new(),
-        literal_impls: Vec::new(),
         returns: Vec::new(),
         matches: 0,
         is_ts,
@@ -623,12 +622,6 @@ struct RawPart {
     fixed: bool,
 }
 
-struct LiteralImpl {
-    method_start: usize,
-    decl_start: usize,
-    iface: String,
-}
-
 struct Skim<'a> {
     path: &'a str,
     src: &'a str,
@@ -670,7 +663,6 @@ struct Skim<'a> {
     envs: Vec<RawEnv>,
     locals: Vec<Local>,
     parts: Vec<RawPart>,
-    literal_impls: Vec<LiteralImpl>,
     returns: Vec<(usize, String)>,
     matches: usize,
     is_ts: bool,
@@ -929,7 +921,6 @@ struct Snapshot {
     envs: usize,
     locals: usize,
     parts: usize,
-    literal_impls: usize,
     returns: usize,
     frames: usize,
     frame_stack: usize,
@@ -2663,18 +2654,6 @@ impl<'a> Skim<'a> {
             };
             self.defs.push(def);
         }
-        // Literal implementations: `const x: Handler = { m() {} }`.
-        if let (Some(info), Some(Shape::Object { pair_methods })) = (&type_info, &value)
-            && let Some(iface) = &info.single_ident
-        {
-            for method in pair_methods.iter().filter(|method| !method.overridable) {
-                self.literal_impls.push(LiteralImpl {
-                    method_start: method.start,
-                    decl_start: start,
-                    iface: iface.clone(),
-                });
-            }
-        }
         Ok(())
     }
 
@@ -2988,7 +2967,6 @@ impl<'a> Skim<'a> {
             envs: self.envs.len(),
             locals: self.locals.len(),
             parts: self.parts.len(),
-            literal_impls: self.literal_impls.len(),
             returns: self.returns.len(),
             frames: self.frames.len(),
             frame_stack: self.frame_stack.len(),
@@ -3033,7 +3011,6 @@ impl<'a> Skim<'a> {
         self.envs.truncate(snap.envs);
         self.locals.truncate(snap.locals);
         self.parts.truncate(snap.parts);
-        self.literal_impls.truncate(snap.literal_impls);
         self.returns.truncate(snap.returns);
         self.frames.truncate(snap.frames);
         self.frame_stack.truncate(snap.frame_stack);
@@ -7257,40 +7234,7 @@ impl<'a> Skim<'a> {
         }
         // References: priority merge per name node, builtins, locals.
         let parts = self.bind_parts();
-        let refs = self.assemble_refs(&defs, &symbols, &scope_of, hooks, &parts);
-        // Literal implementations become ImplementLiteral references.
-        let mut refs = refs;
-        for literal in &self.literal_impls {
-            let Some(method) = scope_of(literal.method_start) else {
-                continue;
-            };
-            let Some(owner) = symbols[method as usize].parent else {
-                continue;
-            };
-            if symbols[method as usize].kind() != SymKind::Method
-                || !matches!(
-                    symbols[owner as usize].kind(),
-                    SymKind::Const | SymKind::Var
-                )
-                || ranges[method as usize].0 != literal.method_start
-                || ranges[owner as usize].0 != literal.decl_start
-            {
-                continue;
-            }
-            refs.push(AssembledRef {
-                reference: Ref {
-                    kind: RefKind::ImplementLiteral,
-                    name: literal.iface.clone().into(),
-                    qualifier: None,
-                    scope: Some(method),
-                    line: self.line_at(literal.method_start),
-                    byte: u32::try_from(literal.method_start).unwrap_or(facts::NO_BYTE),
-                    arity: NO_ARITY,
-                },
-                identity: None,
-                position: literal.method_start,
-            });
-        }
+        let mut refs = self.assemble_refs(&defs, &symbols, &scope_of, hooks, &parts);
         refs.sort_by(|a, b| {
             (
                 a.reference.line,

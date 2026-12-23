@@ -1064,7 +1064,6 @@ fn collect(
     let mut test_definitions: Vec<RawDef> = Vec::new();
     let mut setup_suites: FastMap<usize, RawDef> = FastMap::default();
     let mut impls: Vec<(Node, String, Option<String>)> = Vec::new();
-    let mut literal_impls: Vec<(Node, Node, String)> = Vec::new();
     let mut refs: FastMap<usize, RawRef> = FastMap::default();
     #[cfg(feature = "lang-typescript")]
     let mut alias_parameters: FastMap<&str, Vec<std::ops::Range<usize>>> = FastMap::default();
@@ -1597,52 +1596,6 @@ fn collect(
                             && entry.2.is_none()
                         {
                             entry.2 = tr;
-                        }
-                    }
-                }
-                "literal" => {
-                    // Methods of an interface-annotated object literal; resolve links each
-                    // method to the same-named interface member (implements edge, dispatch).
-                    if let Some(iface_node) = get("literal.iface")
-                        && let Some(object) = primary_node
-                            .child_by_field_name("value")
-                            .filter(|node| node.kind() == "object")
-                    {
-                        let mut cursor = object.walk();
-                        let children: Vec<_> = object.named_children(&mut cursor).collect();
-                        for child in children.into_iter().rev() {
-                            // An unknown key or a later spread may override an earlier method.
-                            if child.kind() == "spread_element"
-                                || child
-                                    .child_by_field_name("key")
-                                    .or_else(|| child.child_by_field_name("name"))
-                                    .is_some_and(|key| key.kind() == "computed_property_name")
-                            {
-                                break;
-                            }
-                            let (key, is_method) = match child.kind() {
-                                "pair" => (
-                                    child.child_by_field_name("key"),
-                                    child.child_by_field_name("value").is_some_and(|value| {
-                                        matches!(
-                                            value.kind(),
-                                            "arrow_function" | "function_expression"
-                                        )
-                                    }),
-                                ),
-                                "method_definition" => (child.child_by_field_name("name"), true),
-                                _ => (None, false),
-                            };
-                            if !is_method {
-                                continue;
-                            }
-                            if key.is_some_and(|key| key.kind() == "property_identifier") {
-                                literal_impls.push((
-                                    child,
-                                    primary_node,
-                                    text(iface_node).to_owned(),
-                                ));
-                            }
                         }
                     }
                 }
@@ -2427,7 +2380,6 @@ fn collect(
         defs,
         test_definitions,
         impls,
-        literal_impls,
         refs,
         imports,
         bindings,
@@ -3081,7 +3033,6 @@ struct Assembly<'a, 'tree> {
     defs: FastMap<usize, RawDef<'tree>>,
     test_definitions: Vec<RawDef<'tree>>,
     impls: Vec<(Node<'tree>, String, Option<String>)>,
-    literal_impls: Vec<(Node<'tree>, Node<'tree>, String)>,
     refs: FastMap<usize, RawRef>,
     imports: FastMap<usize, RawImport<'tree>>,
     bindings: FastMap<usize, RawBinding>,
@@ -3115,7 +3066,6 @@ fn assemble(assembly: Assembly) -> Parsed {
         defs,
         test_definitions,
         impls,
-        literal_impls,
         refs,
         imports,
         mut bindings,
@@ -3870,40 +3820,6 @@ fn assemble(assembly: Assembly) -> Parsed {
                 node_id: impl_node.id(),
             });
         }
-    }
-    for (method_node, declaration, iface) in &literal_impls {
-        let Some(method) = scope_of(method_node.start_byte()) else {
-            continue;
-        };
-        let Some(owner) = symbols[method as usize].parent else {
-            continue;
-        };
-        if symbols[method as usize].kind() != SymKind::Method
-            || !matches!(
-                symbols[owner as usize].kind(),
-                SymKind::Const | SymKind::Var
-            )
-            || ranges[method as usize].0 != method_node.start_byte()
-            || ranges[owner as usize].0 != declaration.start_byte()
-        {
-            continue;
-        }
-        facts_refs.push(AssembledRef {
-            reference: Ref {
-                kind: RefKind::ImplementLiteral,
-                name: Name::new(iface),
-                qualifier: None,
-                scope: Some(method),
-                line: row(*method_node),
-                byte: u32::try_from(method_node.start_byte()).unwrap_or(facts::NO_BYTE),
-                arity: facts::NO_ARITY,
-            },
-            identity: None,
-            julia_builtin: false,
-            arguments: Vec::new(),
-            position: method_node.start_byte(),
-            node_id: method_node.id(),
-        });
     }
     // Lua can shadow or restore a name repeatedly within a single function.
     // Keep every use until its binding is known. The scope walk consumes byte order.

@@ -53,7 +53,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 233;
+pub const RESOLVE_VERSION: u32 = 234;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -5377,7 +5377,7 @@ impl<'a> Index<'a> {
             }
             // `serve({ fetch: app.fetch })` with an inferred receiver names one member.
             Outcome::Targets(targets, confidence)
-                if targets.len() == 1
+                if (targets.len() == 1 || self.are_overloads(&targets))
                     && reference.qualifier.is_some()
                     && matches!(
                         self.file_type(file),
@@ -5388,6 +5388,23 @@ impl<'a> Index<'a> {
             }
             _ => Outcome::Unresolved,
         }
+    }
+
+    /// Whether the targets are the overloads of one method; a getter and its setter are two.
+    fn are_overloads(&self, targets: &[(u32, Confidence)]) -> bool {
+        let owner = |id: u32| {
+            let symbol = &self.symbols[id as usize];
+            (symbol.file, symbol.parent)
+        };
+        let setter = |id: u32| {
+            let symbol = &self.symbols[id as usize];
+            let head = symbol.signature.split('(').next().unwrap_or_default();
+            head.split_whitespace().rev().nth(1) == Some("set")
+        };
+        targets.split_first().is_some_and(|(first, rest)| {
+            rest.iter().all(|other| owner(other.0) == owner(first.0))
+                && !targets.iter().any(|target| setter(target.0))
+        })
     }
 
     /// Steps 3, 5 and 6 for a qualified reference or member call.
@@ -7481,8 +7498,8 @@ impl<'a> Index<'a> {
         self.implementation_pairs = pairs;
     }
 
-    /// Methods of interface-annotated object literals (`const h: Handler = { close() {} }`):
-    /// each method implements the same-named interface member (exact edge) and serves as a
+    /// Methods of object literals written for a type (`const h: Handler = { close() {} }`):
+    /// each method implements the same-named member (exact edge) and serves as a
     /// dispatch target for calls through the interface.
     fn literal_implementation_pairs(&self) -> (Vec<Pair>, HashMap<u32, Ids>) {
         let mut pairs: Vec<Pair> = Vec::new();
@@ -7501,16 +7518,13 @@ impl<'a> Index<'a> {
                 };
                 let method = self.base[file as usize] + scope;
                 let symbol = &self.symbols[method as usize];
-                let declaration = symbol.parent - self.base[file as usize];
+                let declaration = symbol.parent.checked_sub(self.base[file as usize]);
                 let Some((traits, confidence)) =
-                    self.resolve_type(file, None, Some(declaration), &reference.name)
+                    self.resolve_type(file, None, declaration, &reference.name)
                 else {
                     continue;
                 };
                 for &trait_symbol in &traits {
-                    if self.symbols[trait_symbol as usize].kind != SymKind::Iface {
-                        continue;
-                    }
                     let members = self.members(trait_symbol, &symbol.name);
                     if members.is_empty() {
                         continue;

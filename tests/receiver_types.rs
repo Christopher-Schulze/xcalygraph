@@ -1980,6 +1980,17 @@ fn a_container_gives_the_type_it_holds() -> TestResult {
             decoy,
         ),
         ("(x.item as Row).go()", row, decoy),
+        (
+            "const r = x.byName.get(n) || (n as Decoy); r.go()",
+            decoy,
+            "other",
+        ),
+        ("const r = n ? x.byName.get(n)! : null; r.go()", row, decoy),
+        (
+            "const r = x.byName.get(n) as Row | undefined; r.go()",
+            row,
+            decoy,
+        ),
         ("(x.item as Decoy[])[0].go()", decoy, row),
     ] {
         write(&root, &[("use.ts", &container_use(body))])?;
@@ -1994,6 +2005,7 @@ fn a_container_gives_the_type_it_holds() -> TestResult {
         "(x.rows[0] as any).go()",
         "(x.rows[0] as Foreign).go()",
         "x.rows.map((r) => 1)[0].go()",
+        "const r = x.byName.get(n) || n; r.go()",
         "x.byName.forEach((r, name) => name.go())",
     ] {
         write(&root, &[("use.ts", &container_use(body))])?;
@@ -2061,6 +2073,21 @@ fn a_method_read_as_a_value_is_used() -> TestResult {
         ),
         ("function taken({ side: { halt } }: Hall) {}", halt),
         ("function taken(x: any) { return (x as Hall).open }", open),
+        (
+            "function taken(x: any) { const y = (x as Hall).open || x }",
+            open,
+        ),
+        ("function taken(x: Hall | Low) { const y = x.open }", open),
+        ("function taken(x: Parameters<Hall['open']>) {}", open),
+        (
+            "function taken(): Hall { return { open: async () => {} } }",
+            open,
+        ),
+        ("function taken(): Hall { return { open: noop } }", open),
+        (
+            "async function taken(): Promise<Hall> { return { open: noop } }",
+            open,
+        ),
     ] {
         write(&root, &[("use.ts", &method_read(source))])?;
         assert_members(&root, "taken", &[wanted], &["hall.ts:6"])
@@ -2072,6 +2099,10 @@ fn a_method_read_as_a_value_is_used() -> TestResult {
         "function taken({ open }: Foreign) { return { open } }",
         "function taken(x: Hall, open: any) { return call({ open }) }",
         "function taken(x: Hall) { x.open == null }",
+        "function taken(): Foreign { return { open: noop } }",
+        "function taken(): Hall { return each(() => { return { open: noop } }) }",
+        "function taken(): Hall { return { side: { open: noop } } }",
+        "function taken(): Hall { return { open: null } }",
     ] {
         write(&root, &[("use.ts", &method_read(source))])?;
         assert_members(&root, "taken", &[], &["open hall.ts", "halt hall.ts"])

@@ -125,7 +125,10 @@ impl<'a> Index<'a> {
             return self.held(Written { text, file, scope });
         }
         if typescript_text::container(&text).is_some() {
-            let name = text.split_once('<').map(|(name, _)| name.trim());
+            let name = text
+                .ends_with('>')
+                .then(|| text.split_once('<').map(|(name, _)| name.trim()))
+                .flatten();
             let shadowed = name.is_some_and(|name| {
                 typescript_text::plain_name(name).is_some()
                     && (self.imports_name(file, name)
@@ -269,7 +272,9 @@ impl<'a> Index<'a> {
         binding: &'a Binding,
     ) -> Option<Held<'a>> {
         let type_name: &'a str = &binding.type_name;
-        if type_name.starts_with(facts::FULL_TYPE_PREFIX) {
+        if type_name.starts_with(facts::FULL_TYPE_PREFIX)
+            || type_name.starts_with(facts::TYPESCRIPT_UNION_FIELD_TYPE_PREFIX)
+        {
             return self.held(Written {
                 text: type_name.into(),
                 file,
@@ -321,6 +326,20 @@ impl<'a> Index<'a> {
     ) -> Option<Held<'a>> {
         let _guard = DepthGuard::enter()?;
         let expression = expression.trim();
+        // `stores.get(id) || fallback`: every alternative counts.
+        let alternatives = typescript_text::split(expression, b'|');
+        if alternatives.len() > 1 {
+            let mut types = Ids::new();
+            for alternative in alternatives {
+                match self.held_expression(file, imports, reference, alternative)? {
+                    Held::Types(found) => types.extend(found),
+                    Held::Container(_) => return None,
+                }
+            }
+            types.sort_unstable();
+            types.dedup();
+            return Some(Held::Types(types));
+        }
         // `(this.store as Disk).open()`: the cast names the type.
         if expression.starts_with('(')
             && let Some(close) = chains::closing(expression.as_bytes(), 0, b'(', b')')
@@ -418,7 +437,8 @@ impl<'a> Index<'a> {
         reference: &Ref,
         qualifier: &str,
     ) -> Option<Outcome> {
-        if !self.holds_containers(file) || !qualifier.contains(['.', '[', '(']) {
+        let read = reference.kind == facts::RefKind::Value;
+        if !self.holds_containers(file) || !read && !qualifier.contains(['.', '[', '(']) {
             return None;
         }
         match self.held_expression(file, imports, reference, qualifier)? {

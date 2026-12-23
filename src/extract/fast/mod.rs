@@ -1021,6 +1021,14 @@ mod tests {
             "x.ts",
             "class Hall { #lit() {} open() {}\n  wire() { this.open = this.open.bind(this); this.#lit.call(this); this[\"open\"].apply(this, []); this.side?.open.bind(this) }\n}\nHall.prototype.open = noop; Hall.prototype.shut = function () {}; hall[\"~find\"] = async () => {}; hall.count = 1; hall.a == b\nif (typeof hall.open === \"function\" && typeof hall.open() === \"x\") { type T = typeof hall.open }\nconst { open, side: { shut, ...rest }, lamp = 1, \"quoted\": q, [key]: k } = this.halls[0], { more } = hall\nfunction taken({ open, side: { shut } }: Readonly<Hall>, { a }: { a: B }, { b }: Map<string, () => void> = {}, [c]: D) {}\nconst arrow = ({ open }: Hall): void => call({ open }, { a: 1 }); x ? { a } : b\n",
         ),
+        (
+            "x.ts",
+            "export function made(): Promise<Store<A, B>> { return { get(id) { return id }, async put() {}, get size() { return 1 }, \"find\": (a) => a, count: 3, text: \"x\", on: null, pick, ...rest, [key]: f, deep: { a } } }\nconst named: Store = { get: noop, put: function () {} }; let typed: (a: A) => B = { x: y }; const plain: Map<string, A> = { a: b }\nconst cast = { get() {} } as unknown as Store, judged = { put() {} } satisfies Store; const lit = { a: 1 } as const\nclass Hall { run(): Store { const inner = () => { return { a() {} } }; return { get: () => 1 } } }\nconst either = all.get(id) || (other as Store<A>), third = small ? disk : this.store!; const maybe = all.get(id) ?? null\nconst wide = all.get(id) as Row | undefined\nconst asi = all.get(id) || other\nconst three = a ? b : c ? d : e; const bits = a | b; \n",
+        ),
+        (
+            "x.ts",
+            "type On = Parameters<Hall[\"open\"]>; const read = (x as Hall).open || (y as Hall)?.shut; f(z as Hall)\n",
+        ),
     ];
 
     /// Text the grammar reads differently from the language; the skim leaves it to the engine.
