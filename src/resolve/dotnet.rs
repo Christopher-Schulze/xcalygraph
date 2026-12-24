@@ -5,7 +5,7 @@
 
 use super::Ids;
 use super::{Imports, Index, Outcome, Target};
-use crate::domain::facts::{Facts, SymKind};
+use crate::domain::facts::{self, Binding, Facts, Ref, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
 
@@ -15,6 +15,69 @@ const PLATFORM: [&str; 3] = ["System", "Microsoft", "Windows"];
 /// Module key of a .NET namespace.
 pub(super) fn namespace_key(namespace: &str) -> String {
     format!("net:{namespace}")
+}
+
+/// `Row` of `provider.GetService<Row>()`.
+fn generic_result(receiver: &str) -> Option<&str> {
+    let open = receiver.rfind(">(")?;
+    let closed = super::chains::closing(receiver.as_bytes(), open + 1, b'(', b')')?;
+    if closed + 1 != receiver.len() {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let start = receiver[..=open]
+        .char_indices()
+        .rev()
+        .find_map(|(at, ch)| {
+            match ch {
+                '>' => depth += 1,
+                '<' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(at)
+        })?;
+    let name = receiver[..start].rsplit('.').next()?;
+    let class = &receiver[start + 1..open];
+    (crate::domain::dotnet_text::gives_its_type(name) && super::split_list(class).len() == 1)
+        .then(|| class.split('<').next())?
+}
+
+/// `Store` of `static void Save(this a.Store<T> store)`.
+fn extended_type(signature: &str) -> Option<&str> {
+    let (_, rest) = signature.split_once("(this ")?;
+    rest.split([' ', '<', '?']).next()?.rsplit('.').next()
+}
+
+/// The type of the parameter of a lambda that a method takes as its argument `argument`.
+fn lambda_type<'t>(
+    signature: &'t str,
+    name: &str,
+    argument: usize,
+    parameter: usize,
+) -> Option<&'t str> {
+    let open = signature
+        .match_indices(name)
+        .map(|(at, _)| at + name.len())
+        .find(|&at| signature[at..].starts_with(['(', '<']))?;
+    let open = open + signature[open..].find('(')?;
+    let close = super::chains::closing(signature.as_bytes(), open, b'(', b')')?;
+    let parameters = super::split_list(&signature[open + 1..close]);
+    // `this Store store` stands in front of the dot.
+    let extension = parameters.first()?.starts_with("this ");
+    let taken = parameters.get(argument + usize::from(extension))?;
+    let taken = taken.strip_prefix("Expression<").unwrap_or(taken);
+    let (function, rest) = taken.split_once('<')?;
+    let types = super::split_list(
+        &rest[..super::chains::closing(format!("<{rest}").as_bytes(), 0, b'<', b'>')?
+            .checked_sub(1)?],
+    );
+    let count = match function {
+        "Action" | "Predicate" => types.len(),
+        // The last one is the result.
+        "Func" => types.len().checked_sub(1)?,
+        _ => return None,
+    };
+    (parameter < count).then(|| types[parameter].split('<').next())?
 }
 
 impl Index<'_> {
@@ -28,11 +91,18 @@ impl Index<'_> {
             }
             prefix = parent;
         }
-        let file_type = self.file_type(file);
-        let global = self
-            .global_usings
-            .iter()
-            .filter(|(source, _)| self.file_type(*source) == file_type);
+        // The global namespace is visible everywhere.
+        if let Some(module) = self
+            .modules
+            .get(&namespace_key(""))
+            .filter(|_| !own.is_empty())
+        {
+            imports.globs.push(module);
+        }
+        let global = self.global_usings.iter().filter(|(source, _)| {
+            self.dotnet_projects
+                .shares_usings(self.input, *source, file)
+        });
         let usings = facts
             .imports
             .iter()
@@ -62,7 +132,8 @@ impl Index<'_> {
             return;
         }
         if name == "*" {
-            match self.modules.get(&namespace_key(spec)) {
+            // `using Internal;` inside `namespace Shop.Pipeline` is `Shop.Internal`.
+            match self.namespace(file, spec) {
                 Some(module) => {
                     imports.globs.push(module);
                     imports.modules.push(module);
@@ -101,6 +172,222 @@ impl Index<'_> {
                 self.dotnet_external(spec, imports);
             }
         }
+    }
+
+    /// The classes of `using static Shop.Rows`, whose members need no qualifier.
+    pub(super) fn static_usings(&self, file: u32) -> Vec<u32> {
+        let Some(facts) = self.facts(file) else {
+            return Vec::new();
+        };
+        facts
+            .imports
+            .iter()
+            .filter_map(|import| import.spec.strip_prefix("static:"))
+            .filter_map(|class| self.resolve_type(file, None, None, class))
+            .flat_map(|(types, _)| types)
+            .collect()
+    }
+
+    /// The namespace `written` as a file sees it: `Web.Store` in `Shop.Tests` is `Shop.Web.Store`.
+    pub(super) fn namespace(&self, file: u32, written: &str) -> Option<u32> {
+        let file_type = self.file_type(file);
+        let get = |name: &str| {
+            self.modules
+                .get(&super::jvm::namespace_key(file_type, name))
+        };
+        if let Some(module) = get(written) {
+            return Some(module);
+        }
+        if !super::jvm::is_dotnet(file_type) {
+            return None;
+        }
+        let own = self.facts(file)?.package.as_deref()?;
+        let mut outer = own;
+        loop {
+            if let Some(module) = get(&format!("{outer}.{written}")) {
+                return Some(module);
+            }
+            outer = outer.rsplit_once('.')?.0;
+        }
+    }
+
+    /// The parameter `x` of `services.AddStore(x => x.Open())`: the callee declares
+    /// `Action<StoreOptions>`. Overloads that take a function there have to agree.
+    pub(super) fn csharp_lambda_parameter(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+    ) -> Option<(Ids, Confidence)> {
+        let payload = binding
+            .type_name
+            .strip_prefix(facts::CHAIN_QUALIFIER_PREFIX)?;
+        let (callee, places) =
+            payload.rsplit_once(&format!(",{}", facts::STEP_CLOSURE_PARAMETER))?;
+        let (argument, parameter) = places.split_once('x')?;
+        let (argument, parameter): (usize, usize) =
+            (argument.parse().ok()?, parameter.parse().ok()?);
+        let call = super::receiver_call(
+            &callee.replace(',', "."),
+            scope,
+            binding.line,
+            binding.value_byte,
+        );
+        let Outcome::Targets(targets, _) = self.resolve_ref(file, imports, &call) else {
+            return None;
+        };
+        let mut found: Option<Ids> = None;
+        for (target, _) in targets {
+            let symbol = &self.symbols[target as usize];
+            let Some(taken) = lambda_type(&symbol.signature, &symbol.name, argument, parameter)
+            else {
+                continue;
+            };
+            let own = target - self.base[symbol.file as usize];
+            let (types, _) = self.resolve_type(symbol.file, None, Some(own), taken)?;
+            if found.as_ref().is_some_and(|known| *known != types) {
+                return None;
+            }
+            found = Some(types);
+        }
+        Some((found?, Confidence::Inferred))
+    }
+
+    /// Whether a class declares a method of that name: a receiver of unknown type may have it.
+    pub(super) fn instance_method_named(&self, name: &str) -> bool {
+        self.by_name.get(name).into_iter().flatten().any(|&method| {
+            let symbol = &self.symbols[method as usize];
+            symbol.kind == SymKind::Method
+                && !symbol.signature.contains("(this ")
+                && self.file_type(symbol.file) == Some(FileType::CSharp)
+        })
+    }
+
+    /// The extension methods `name` whose `this` parameter takes one of the types.
+    pub(super) fn extensions_of(&self, types: &[u32], name: &str) -> Ids {
+        if types.iter().any(|&symbol| {
+            self.file_type(self.symbols[symbol as usize].file) != Some(FileType::CSharp)
+        }) {
+            return Ids::new();
+        }
+        let mut above: Vec<u32> = types.to_vec();
+        let mut at = 0;
+        while at < above.len() {
+            for &parent in self.supertypes.get(&above[at]).into_iter().flatten() {
+                if !above.contains(&parent) {
+                    above.push(parent);
+                }
+            }
+            at += 1;
+        }
+        self.by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&method| {
+                let symbol = &self.symbols[method as usize];
+                symbol.kind == SymKind::Method
+                    && extended_type(&symbol.signature).is_some_and(|extended| {
+                        above
+                            .iter()
+                            .any(|&class| self.symbols[class as usize].name.as_str() == extended)
+                    })
+            })
+            .collect()
+    }
+
+    /// The class that a receiver states itself: `((Row)x)`, `(x as Row)`,
+    /// `provider.GetService<Row>()` and the full name of a class.
+    pub(super) fn stated_receiver(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        receiver: &str,
+    ) -> Option<(Ids, Confidence)> {
+        let file_type = self.file_type(file);
+        let resolve = |name: &str| self.resolve_type(file, Some(imports), reference.scope, name);
+        if !matches!(file_type, Some(FileType::Java | FileType::CSharp)) {
+            return None;
+        }
+        if let Some(class) = super::cast_type(receiver) {
+            return resolve(class);
+        }
+        if file_type != Some(FileType::CSharp) {
+            return None;
+        }
+        if let Some((_, class)) = receiver
+            .strip_prefix('(')
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|inner| inner.rsplit_once(" as "))
+        {
+            return resolve(class.split('<').next()?.trim());
+        }
+        if let Some(class) = generic_result(receiver) {
+            return resolve(class).map(|(types, _)| (types, Confidence::Inferred));
+        }
+        // `provider.GetService<IStore>().Load(1)`: the steps go on from the stated class.
+        let ends = receiver
+            .match_indices(">(")
+            .filter_map(|(at, _)| super::chains::closing(receiver.as_bytes(), at + 1, b'(', b')'))
+            .chain(
+                receiver
+                    .starts_with('(')
+                    .then(|| super::chains::closing(receiver.as_bytes(), 0, b'(', b')'))
+                    .flatten(),
+            );
+        for end in ends {
+            let (head, rest) = receiver.split_at(end + 1);
+            let rest = rest.trim_start_matches(['?', '!', ' ']);
+            if let Some(rest) = rest.strip_prefix('.')
+                && let Some(class) = super::cast_type(head).or_else(|| generic_result(head))
+                && let Some(steps) = super::chains::receiver_steps(rest)
+            {
+                let (types, _) = resolve(class)?;
+                let types = steps
+                    .iter()
+                    .try_fold(types, |types, step| self.advance_chain(&types, *step))
+                    .ok()?;
+                return Some((types, Confidence::Inferred));
+            }
+        }
+        // `Logger.Write(x)` with a property `Logger` beside a class of that name.
+        if super::is_identifier(receiver)
+            && self
+                .binding(
+                    file,
+                    reference.scope,
+                    receiver,
+                    reference.line,
+                    reference.byte,
+                )
+                .is_none()
+            && let Some(Some((types, confidence))) =
+                self.enclosing_field_type(file, reference.scope, receiver)
+            && types
+                .iter()
+                .any(|&class| !self.members(class, &reference.name).is_empty())
+        {
+            return Some((types, confidence));
+        }
+        let path: Vec<&str> = receiver.split('.').collect();
+        let upper = |part: &&str| part.starts_with(|ch: char| ch.is_ascii_uppercase());
+        let class = path.len() > 1
+            && path.iter().all(|part| super::is_identifier(part))
+            && path.first().is_some_and(upper)
+            && path.last().is_some_and(upper)
+            && self
+                .binding(
+                    file,
+                    reference.scope,
+                    path[0],
+                    reference.line,
+                    reference.byte,
+                )
+                .is_none();
+        class.then(|| resolve(receiver)).flatten()
     }
 
     /// A namespace outside the root: platform namespaces are dropped, others are external
@@ -144,6 +431,7 @@ impl Index<'_> {
                         || imports.modules.contains(&module))
             })
             .collect();
+        let mut proven = false;
         if let Some(receiver) = receiver {
             let receiver = receiver
                 .split('<')
@@ -155,19 +443,18 @@ impl Index<'_> {
                 .copied()
                 .filter(|&candidate| {
                     let signature = &self.symbols[candidate as usize].signature;
-                    signature
-                        .split_once("(this ")
-                        .map(|(_, rest)| rest.split([' ', '<', '?']).next().unwrap_or_default())
-                        .is_some_and(|declared| declared.rsplit('.').next() == Some(receiver))
+                    extended_type(signature) == Some(receiver)
                 })
                 .collect();
-            if !matching.is_empty() {
+            proven = !matching.is_empty();
+            if proven {
                 candidates = matching;
             }
         }
         candidates.sort_unstable();
         candidates.dedup();
-        let confidence = if candidates.len() == 1 {
+        let own = !proven && self.instance_method_named(name);
+        let confidence = if candidates.len() == 1 && !own {
             Confidence::Exact
         } else {
             Confidence::Inferred

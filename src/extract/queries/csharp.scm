@@ -12,6 +12,7 @@
 (enum_member_declaration name: (identifier) @name) @definition.constant
 (method_declaration name: (identifier) @name) @definition.method
 (constructor_declaration name: (identifier) @name) @definition.method
+(local_function_statement name: (identifier) @name) @definition.function
 (field_declaration
   (modifier) @_const
   (variable_declaration (variable_declarator name: (identifier) @name))
@@ -39,6 +40,14 @@
   function: (member_access_expression expression: [(_) "this" "base"] @qualifier name: (identifier) @name)) @reference.call
 (invocation_expression
   function: (member_access_expression expression: [(_) "this" "base"] @qualifier name: (generic_name (identifier) @name))) @reference.call
+(invocation_expression
+  function: (conditional_access_expression
+    condition: (_) @qualifier
+    (member_binding_expression name: (identifier) @name))) @reference.call
+(invocation_expression
+  function: (conditional_access_expression
+    condition: (_) @qualifier
+    (member_binding_expression name: (generic_name (identifier) @name)))) @reference.call
 (object_creation_expression type: (identifier) @name) @reference.call
 (object_creation_expression type: (generic_name (identifier) @name)) @reference.call
 (object_creation_expression type: (qualified_name qualifier: (_) @qualifier name: (identifier) @name)) @reference.call

@@ -5,13 +5,15 @@ mod bindings;
 mod build_manifests;
 #[cfg(feature = "lang-c")]
 mod c_specifiers;
-#[cfg(feature = "lang-java")]
-mod call_arguments;
+#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+pub mod call_arguments;
 mod config;
 mod constant_reads;
 mod contracts;
 #[cfg(feature = "lang-cpp")]
 mod cpp_types;
+#[cfg(feature = "lang-csharp")]
+mod csharp_values;
 mod css;
 mod declared_names;
 #[cfg(any(
@@ -82,6 +84,13 @@ mod marked_constants;
 mod markup;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod narrowing;
+#[cfg(any(
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-csharp",
+    feature = "lang-objc"
+))]
+mod preprocessor;
 mod prose;
 #[cfg(feature = "lang-python")]
 pub mod python_types;
@@ -126,7 +135,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 297;
+const EXTRACTION_VERSION: u32 = 298;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -592,9 +601,13 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     if record.file_type == Some(FileType::Python) && facts.coverage == Coverage::Complete {
         python_types::add(content, &spans, &mut facts);
     }
-    #[cfg(feature = "lang-java")]
-    if record.file_type == Some(FileType::Java) {
-        call_arguments::add(&String::from_utf8_lossy(content), &mut facts);
+    #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+    if let Some(file_type @ (FileType::Java | FileType::CSharp)) = record.file_type {
+        call_arguments::add(file_type, &String::from_utf8_lossy(content), &mut facts);
+    }
+    #[cfg(feature = "lang-csharp")]
+    if record.file_type == Some(FileType::CSharp) {
+        csharp_values::add(&String::from_utf8_lossy(content), &spans, &mut facts);
     }
     #[cfg(feature = "lang-kotlin")]
     if record.file_type == Some(FileType::Kotlin) {
@@ -777,6 +790,12 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         match manifest::parse_with_project_scope(name, &text) {
             Some((manifest, scope_identity)) => {
                 facts.manifest = Some(manifest);
+                if [".csproj", ".vbproj"]
+                    .iter()
+                    .any(|suffix| record.path.ends_with(suffix))
+                {
+                    facts.imports.extend(build_manifests::dotnet_usings(&text));
+                }
                 if let Some(identity) = scope_identity {
                     push_identity(&mut facts, identity);
                 }

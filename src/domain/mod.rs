@@ -3,6 +3,7 @@
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
 pub mod c_parameters;
 pub mod corpus;
+pub mod dotnet_text;
 pub mod facts;
 pub mod filetype;
 pub mod go_text;

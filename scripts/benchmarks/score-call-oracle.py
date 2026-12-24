@@ -1,0 +1,81 @@
+"""Score emitted call edges against the calls a compiler binds.
+Usage: score-call-oracle.py WORK CORPUS SUFFIX...
+  Reads CORPUS.calls.tsv, CORPUS.methods.tsv and CORPUS.edges.tsv in WORK; SUFFIX names the source
+  files that count. Writes CORPUS.incorrect.tsv and CORPUS.missed.tsv, the summary to stdout.
+Used by measure-javac-oracle.sh and measure-roslyn-oracle.sh."""
+
+import collections
+import sys
+
+work, corpus = sys.argv[1:3]
+suffixes = tuple(sys.argv[3:])
+
+
+def rows(kind):
+    with open(f"{work}/{corpus}.{kind}.tsv", encoding="utf-8") as lines:
+        return [line.rstrip("\n").split("\t") for line in lines]
+
+
+# (file, line, name) of a call -> targets (file, first line, last line).
+calls = collections.defaultdict(set)
+for form, source, line, target, first, last, name in rows("calls"):
+    # `this(...)` and `super(...)` are the relation of a class to itself and its parent.
+    if form == "chain":
+        continue
+    calls[(source, int(line), name)].add((target, int(first), int(last)))
+overridden = collections.defaultdict(set)
+for target, first, last, name, over in rows("methods"):
+    for place in filter(None, over.split(";")):
+        path, start, end = place.rsplit(":", 2)
+        overridden[(target, int(first), int(last), name)].add((path, int(start), int(end)))
+
+
+def names(place, target, line):
+    return place[0] == target and place[1] <= line <= place[2]
+
+
+counts = collections.Counter()
+incorrect = []
+reached = collections.defaultdict(set)
+for edge in rows("edges"):
+    kind, confidence, source, line, target, target_line, name = edge[:7]
+    if kind not in ("calls", "tests", "uses"):
+        continue
+    line, target_line = int(line), int(target_line)
+    reached[(source, name)].add((target, target_line))
+    if kind == "uses" or not source.endswith(suffixes):
+        continue
+    label = "exact" if confidence == "1" else "inferred"
+    stated = calls.get((source, line, name))
+    if not stated:
+        counts[label, "unknown"] += 1
+    elif any(names(place, target, target_line) for place in stated):
+        counts[label, "correct"] += 1
+    else:
+        # A method that overrides the stated one may run.
+        dispatch = any(
+            method == name and names((path, first, last), target, target_line) and stated & over
+            for (path, first, last, method), over in overridden.items())
+        # Another method of that name in the same file: the overload was not told apart.
+        overload = not dispatch and any(place[0] == target for place in stated)
+        counts[label, "dispatch" if dispatch else "overload" if overload else "incorrect"] += 1
+        if not dispatch:
+            incorrect.append(("overload" if overload else "wrong", label, source, line, name, f"{target}:{target_line}", sorted(stated)[0]))
+# A partial class has several declarations: any of them counts.
+pairs = {(source, name, tuple(sorted(places))) for (source, _, name), places in calls.items()}
+missed = sorted((source, name, places) for source, name, places in pairs
+                if not any(names(place, *found) for found in reached[(source, name)] for place in places))
+with open(f"{work}/{corpus}.incorrect.tsv", "w", encoding="utf-8") as out:
+    out.writelines("\t".join(map(str, row)) + "\n" for row in incorrect)
+with open(f"{work}/{corpus}.missed.tsv", "w", encoding="utf-8") as out:
+    sites = collections.defaultdict(list)
+    for (source, line, name), places in calls.items():
+        sites[(source, name, tuple(sorted(places)))].append(line)
+    out.writelines(f"{s}\t{n}\t{p[0][0]}:{p[0][1]}\t{','.join(map(str, sorted(sites[(s, n, p)])[:6]))}\n" for s, n, p in missed)
+total = len(pairs)
+print(f"{corpus}: pairs {total}, found {total - len(missed)} ({(total - len(missed)) * 100 / max(total, 1):.1f}%), missed {len(missed)}")
+for label in ("exact", "inferred"):
+    values = {verdict: counts[label, verdict] for verdict in ("correct", "dispatch", "overload", "incorrect", "unknown")}
+    judged = values["correct"] + values["dispatch"] + values["overload"] + values["incorrect"]
+    share = (values["correct"] + values["dispatch"]) * 100 / max(judged, 1)
+    print(f"  {label}: " + ", ".join(f"{key} {value}" for key, value in values.items()) + f", precision {share:.1f}%")

@@ -531,8 +531,13 @@ pub fn extract_with_post_parse(
                 } else {
                     tree
                 };
-                #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
-                let tree = first_branches(&mut parser, parse_source, &tree).unwrap_or(tree);
+                #[cfg(any(
+                    feature = "lang-c",
+                    feature = "lang-cpp",
+                    feature = "lang-csharp",
+                    feature = "lang-objc"
+                ))]
+                let tree = first_branches(&mut parser, path, parse_source, &tree).unwrap_or(tree);
                 let root = tree.root_node();
                 let mut parsed = collect(query, hooks, path, source, root, capture_identities);
                 for post_parse in post_parse {
@@ -545,25 +550,45 @@ pub fn extract_with_post_parse(
     })
 }
 
-/// Reads a C-family file with the first branch of each condition alone, where an `#if` that cuts
-/// through a statement (`#else` in front of an `else`) costs more than the other branches hold.
-#[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+/// Reads a C-family or C# file with the first branch of each condition alone, where an `#if` that
+/// cuts through a statement (`#else` in front of an `else`) costs more than the other branches hold.
+#[cfg(any(
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-csharp",
+    feature = "lang-objc"
+))]
 fn first_branches(
     parser: &mut Parser,
+    path: &str,
     source: &[u8],
     tree: &tree_sitter::Tree,
 ) -> Option<tree_sitter::Tree> {
     let root = tree.root_node();
-    if !root.has_error() || !is_c_family(root) {
+    // A file that breaks early has an error for a root, whatever its language.
+    let extension = path.rsplit('.').next().unwrap_or_default();
+    let csharp = extension == "cs";
+    let c_family = matches!(
+        extension,
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "m" | "mm"
+    );
+    if !root.has_error() || !csharp && !c_family && !is_c_family(root) {
         return None;
     }
-    let (single, dropped) = super::lang::c::first_branches(source)?;
+    let (single, dropped) = super::preprocessor::first_branches(source, csharp)?;
     let again = parser.parse(&single, None)?;
-    (unread(again.root_node()) + dropped < unread(root)).then_some(again)
+    // The error of a cut interface is only its head, yet none of its members has an owner then.
+    let whole = csharp && !again.root_node().has_error();
+    (whole || unread(again.root_node()) + dropped < unread(root)).then_some(again)
 }
 
 /// Bytes of a tree inside syntax errors.
-#[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+#[cfg(any(
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-csharp",
+    feature = "lang-objc"
+))]
 fn unread(node: Node) -> usize {
     if node.is_error() || node.is_missing() {
         return node.byte_range().len().max(1);
@@ -3418,7 +3443,23 @@ fn assemble(assembly: Assembly) -> Parsed {
         } else {
             written
         };
-        let signature = facts::clip(&compact_parameters(&written, &def.name, 160), 160);
+        #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+        let typed = path.ends_with(".java") || path.ends_with(".cs");
+        #[cfg(not(any(feature = "lang-java", feature = "lang-csharp")))]
+        let typed = false;
+        let written = if typed {
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            {
+                compact_types(&written, &def.name, 160)
+            }
+            #[cfg(not(any(feature = "lang-java", feature = "lang-csharp")))]
+            {
+                written
+            }
+        } else {
+            compact_parameters(&written, &def.name, 160)
+        };
+        let signature = facts::clip(&written, 160);
         if capture_identities {
             identities.push(
                 def.last_clause
@@ -6170,8 +6211,35 @@ fn signature_identity_with_exclusion(
 /// its label and name (`for _`, `columns = …`), so the parameter count and the defaults survive
 /// clipping. Shorter signatures stay as written.
 pub(in crate::extract) fn compact_parameters(signature: &str, name: &str, max: usize) -> String {
+    compact_signature(signature, name, max, name_of_parameter)
+}
+
+/// The same for languages that tell overloads apart by types: each parameter shrinks to its type.
+#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+pub(in crate::extract) fn compact_types(signature: &str, name: &str, max: usize) -> String {
+    let typed = compact_signature(signature, name, max, type_of_parameter);
+    if typed.chars().count() <= max {
+        return typed;
+    }
+    compact_signature(signature, name, max, |parameter| {
+        let typed = type_of_parameter(parameter);
+        match (typed.find('<'), typed.rfind('>')) {
+            (Some(open), Some(close)) if open < close => {
+                format!("{}{}", &typed[..open], &typed[close + 1..])
+            }
+            _ => typed,
+        }
+    })
+}
+
+fn compact_signature(
+    signature: &str,
+    name: &str,
+    max: usize,
+    shrink: fn(&str) -> String,
+) -> String {
     // Annotations go first: `@SuppressWarnings({"unchecked"})` tells less than a parameter type.
-    let plain = (signature.len() > max && signature.starts_with('@'))
+    let plain = (signature.len() > max && signature.starts_with(['@', '[']))
         .then(|| without_annotations(signature));
     let signature = plain.unwrap_or(signature);
     if signature.chars().count() <= max {
@@ -6195,13 +6263,74 @@ pub(in crate::extract) fn compact_parameters(signature: &str, name: &str, max: u
     let Some(open) = rest.find('(').map(|offset| name_end + offset) else {
         return signature.to_owned();
     };
-    compact_list(signature, open)
+    shrink_list(signature, open, shrink)
 }
 
-/// `signature` with the parameters behind the bracket at `open` shrunk to labels and names.
+/// `label name` of `label name: Type = value` and `name` of `Type name = value`.
+fn name_of_parameter(parameter: &str) -> String {
+    let head = match top_level_byte(parameter, b':') {
+        // `label name: Type` (Swift, Kotlin, TypeScript, Python, Rust).
+        Some(colon) => parameter[..colon].trim(),
+        // `Type name` (Java, C#, C, C++): the last word.
+        None => {
+            let before_default = top_level_byte(parameter, b'=')
+                .map_or(parameter, |equals| parameter[..equals].trim());
+            before_default
+                .rsplit(|ch: char| ch.is_whitespace() || ch == '*' || ch == '&')
+                .next()
+                .unwrap_or(before_default)
+        }
+    };
+    with_default(parameter, head)
+}
+
+/// `Type` of `@Named("a") final Type name` and `[Caller] Type name = value`.
+#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+fn type_of_parameter(parameter: &str) -> String {
+    let written = without_annotations(parameter);
+    let written = top_level_byte(written, b'=').map_or(written, |equals| written[..equals].trim());
+    let written = written.strip_prefix("final ").unwrap_or(written);
+    let mut depth = 0_i32;
+    let name = written.char_indices().rev().find(|&(_, ch)| {
+        match ch {
+            '>' | ']' | ')' => depth += 1,
+            '<' | '[' | '(' => depth -= 1,
+            _ => {}
+        }
+        depth == 0 && ch.is_whitespace()
+    });
+    with_default(
+        parameter,
+        name.map_or(written, |(at, _)| written[..at].trim_end()),
+    )
+}
+
+fn with_default(parameter: &str, head: &str) -> String {
+    if top_level_byte(parameter, b'=').is_some() {
+        format!("{head} = …")
+    } else {
+        head.to_owned()
+    }
+}
+
 /// The signature behind the annotations or decorators in front of it.
 fn without_annotations(signature: &str) -> &str {
     let mut rest = signature;
+    // `[Obsolete("x")] public void Run()` in C#.
+    while rest.starts_with('[') {
+        let mut depth = 0_usize;
+        let Some(end) = rest.find(|ch| {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        }) else {
+            return rest;
+        };
+        rest = rest[end + 1..].trim_start();
+    }
     while let Some(annotation) = rest.strip_prefix('@') {
         let name = annotation
             .find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.' | ':')))
@@ -6231,7 +6360,13 @@ fn without_annotations(signature: &str) -> &str {
     if rest.is_empty() { signature } else { rest }
 }
 
+/// `signature` with the parameters behind the bracket at `open` shrunk to labels and names.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 pub(in crate::extract) fn compact_list(signature: &str, open: usize) -> String {
+    shrink_list(signature, open, name_of_parameter)
+}
+
+fn shrink_list(signature: &str, open: usize, shrink: fn(&str) -> String) -> String {
     let mut depth = 0i32;
     let mut close = None;
     let mut cuts = vec![open + 1];
@@ -6269,29 +6404,9 @@ pub(in crate::extract) fn compact_list(signature: &str, open: usize) -> String {
     cuts.push(close + 1);
     let parameters: Vec<String> = cuts
         .windows(2)
-        .map(|pair| {
-            let parameter = signature[pair[0]..pair[1] - 1].trim();
-            let has_default = top_level_byte(parameter, b'=').is_some();
-            let head = match top_level_byte(parameter, b':') {
-                // `label name: Type` (Swift, Kotlin, TypeScript, Python, Rust).
-                Some(colon) => parameter[..colon].trim(),
-                // `Type name` (Java, C#, C, C++): the last word.
-                None => {
-                    let before_default = top_level_byte(parameter, b'=')
-                        .map_or(parameter, |equals| parameter[..equals].trim());
-                    before_default
-                        .rsplit(|ch: char| ch.is_whitespace() || ch == '*' || ch == '&')
-                        .next()
-                        .unwrap_or(before_default)
-                }
-            };
-            if has_default {
-                format!("{head} = …")
-            } else {
-                head.to_owned()
-            }
-        })
+        .map(|pair| signature[pair[0]..pair[1] - 1].trim())
         .filter(|parameter| !parameter.is_empty())
+        .map(shrink)
         .collect();
     format!(
         "{}{}{}",
@@ -6520,8 +6635,20 @@ mod tests {
         );
         let java = "public static <T> List<T> merge(final Map<String, List<T>> left, final Map<String, List<T>> right, Comparator<? super T> comparator, int limit = 10)";
         assert_eq!(
-            compact_parameters(java, "merge", 80),
-            "public static <T> List<T> merge(left, right, comparator, limit = …)"
+            compact_types(java, "merge", 120),
+            "public static <T> List<T> merge(Map<String, List<T>>, Map<String, List<T>>, Comparator<? super T>, int = …)"
+        );
+        assert_eq!(
+            compact_types(java, "merge", 80),
+            "public static <T> List<T> merge(Map, Map, Comparator, int = …)"
+        );
+        assert_eq!(
+            compact_types(
+                "static void Of(this Row row, [Caller] string? name = null)",
+                "Of",
+                20
+            ),
+            "static void Of(this Row, string? = …)"
         );
         // String defaults with commas or brackets stay one parameter.
         let defaults = "public func render<T>(_ value: T, separator: String = \", \", open: String = \"(\", terminator: String = \"\\n\") -> String where T: CustomStringConvertible, T: Sendable";
@@ -6533,10 +6660,14 @@ mod tests {
         assert_eq!(compact_parameters("fn f(a: u8)", "f", 160), "fn f(a: u8)");
         let annotated = "@SuppressWarnings({\"a (\", \"b\"}) @Nullable public <T> T of(Reader in, Type type) throws IOException";
         assert_eq!(
-            compact_parameters(annotated, "of", 80),
-            "public <T> T of(Reader in, Type type) throws IOException"
+            compact_types(annotated, "of", 50),
+            "public <T> T of(Reader, Type) throws IOException"
         );
         assert_eq!(without_annotations("@interface Row"), "@interface Row");
+        assert_eq!(
+            without_annotations("[A(\"x\")] [B] void Run()"),
+            "void Run()"
+        );
     }
 
     #[test]

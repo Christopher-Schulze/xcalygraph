@@ -14,8 +14,8 @@ ref 11 Type Repo qualifier=- scope=UsersController
 ref 16 Type HttpGet qualifier=- scope=Get
 ref 19 Call Find qualifier=repository scope=Get args=1
 ref 20 Call Label qualifier=row scope=Get args=0
-ref 25 Call MemoryRepository qualifier=- scope=Main args=0
-ref 25 Call UsersController qualifier=- scope=Main args=1
+ref 25 Call MemoryRepository qualifier=silphscope:new scope=Main args=0
+ref 25 Call UsersController qualifier=silphscope:new scope=Main args=1
 ref 26 Call GetEnvironmentVariable qualifier=Environment scope=Main args=1
 ref 27 Call Get qualifier=controller scope=Main args=1
 ref 27 Call WriteLine qualifier=Console scope=Main args=1
@@ -26,5 +26,6 @@ bind 19 "row": Row declared scope=Get
 bind 23 "": void declared scope=Main
 bind 23 "args": string declared scope=Main
 bind 25 "controller": UsersController declared scope=Main
+bind 26 "url": Environment.GetEnvironmentVariable() inferred scope=Main
 fields UsersController repository:Repo
 env 26 APP_URL access=read scope=Main

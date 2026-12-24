@@ -366,7 +366,11 @@ impl Index<'_> {
     /// The declared result type of a member named `name` of one of `types`, in its own file.
     pub(super) fn member_result(&self, types: &[u32], name: &str) -> Option<Ids> {
         types.iter().find_map(|&type_symbol| {
-            let member = *self.members(type_symbol, name).first()?;
+            let member = self
+                .members(type_symbol, name)
+                .first()
+                .or(self.extensions_of(&[type_symbol], name).first())
+                .copied()?;
             let result = *self.returns.get(&member)?;
             let file = self.symbols[member as usize].file;
             if self.returns_receiver(file, result) {
@@ -650,6 +654,14 @@ impl Index<'_> {
                 )
             })
             .collect();
+        if targets.is_empty() {
+            let extensions = self.extensions_of(types, name);
+            targets.extend(
+                extensions
+                    .iter()
+                    .map(|&method| (method, Confidence::Inferred)),
+            );
+        }
         targets.sort_unstable();
         targets.dedup_by_key(|(member, _)| *member);
         (!targets.is_empty()).then_some(Outcome::Targets(targets, Confidence::Inferred))

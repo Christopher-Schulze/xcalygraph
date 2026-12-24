@@ -3265,3 +3265,106 @@ fn java_bodies_constants_and_inherited_classes_reach_their_methods() -> TestResu
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// C# names whose type stands in no declaration, and overloads by the types of the arguments.
+#[test]
+fn csharp_values_and_overloads_reach_their_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-csharp-values")?;
+    write(
+        &root,
+        &[(
+            "Shop.cs",
+            "namespace Shop.Data;\npublic interface IStore { Row Load(int id); }\npublic class Row {\n  public void Sell(string name) {}\n  public void Sell(int count) {}\n  public void Sell(Row other) {}\n}\npublic class Cell { public void Sell(string name) {} public Row Load(int id) { return null; } }\npublic class Options { public void Use(string name) {} }\npublic class Table { public Row Row() { return null; } }\npublic static class Setup {\n  public static Row AddShop(this Table table, Action<Options> configure) { return null; }\n}\n",
+        )],
+    )?;
+    for (parameters, body, expected) in [
+        ("object o", "((Row)o).Sell(1);", "Sell Shop.cs:5"),
+        ("object o", "(o as Row)?.Sell(\"a\");", "Sell Shop.cs:4"),
+        ("object o", "var r = (Row)o; r.Sell(r);", "Sell Shop.cs:6"),
+        (
+            "Provider p",
+            "var s = p.GetRequiredService<IStore>(); s.Load(1);",
+            "Load Shop.cs:2",
+        ),
+        (
+            "Provider p",
+            "p.GetService<IStore>().Load(1).Sell($\"a\");",
+            "Sell Shop.cs:4",
+        ),
+        (
+            "IEnumerable<Row> rows",
+            "foreach (var r in rows) { r.Sell(nameof(r)); }",
+            "Sell Shop.cs:4",
+        ),
+        (
+            "List<Row> rows",
+            "var r = rows.First(x => x.Ok); r.Sell(2);",
+            "Sell Shop.cs:5",
+        ),
+        ("Table t", "t.AddShop(o => o.Use(\"a\"));", "Use Shop.cs:9"),
+        ("Table t", "t.AddShop(o => { }).Sell(3);", "Sell Shop.cs:5"),
+        (
+            "Table t",
+            "var r = new Data.Row(); r?.Sell(1);",
+            "Sell Shop.cs:5",
+        ),
+        ("Table t", "void Inner() {} Inner();", "Inner Web/Use.cs:3"),
+    ] {
+        let source = format!(
+            "namespace Shop.Web;\nusing Data;\nclass Use {{ void Run({parameters}) {{ {body} }} }}\n"
+        );
+        write(&root, &[("Web/Use.cs", &source)])?;
+        let name = expected.split(' ').next().unwrap_or_default();
+        let mut found = targets(&root, "Use.Run")?;
+        found.retain(|target| target.starts_with(&format!("{name} ")));
+        for target in &mut found {
+            *target = target.trim_end_matches('?').to_owned();
+        }
+        assert_eq!(found, [expected], "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A .NET project sees only the projects it references: test projects repeat their helpers.
+#[test]
+fn dotnet_projects_see_what_they_reference() -> TestResult {
+    let root = support::exclusive_dir("receiver-dotnet-projects")?;
+    let helper = "namespace Shop.Tests.Support;\nstatic class Some { public static int Row() { return 1; } }\n";
+    let project = |references: &str| {
+        format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup>{references}</ItemGroup></Project>\n"
+        )
+    };
+    let uses =
+        "namespace Shop.Tests;\nclass RowTests { void Run() { Some.Row(); Store.Open(); } }\n";
+    let store = "namespace Shop;\nclass Store { public static void Open() {} }\n";
+    write(
+        &root,
+        &[
+            (
+                "a/A.Tests.csproj",
+                &project("<Using Include=\"Shop.Tests.Support\" />"),
+            ),
+            ("a/Some.cs", helper),
+            ("a/RowTests.cs", uses),
+            ("b/B.Tests.csproj", &project("")),
+            ("b/Some.cs", helper),
+            ("src/Shop.csproj", &project("")),
+            ("src/Store.cs", store),
+        ],
+    )?;
+    assert_eq!(
+        targets(&root, "RowTests.Run")?,
+        ["Row a/Some.cs:2", "Open src/Store.cs:2?"],
+        "nothing references the project of the store"
+    );
+    let reference = "<ProjectReference Include=\"..\\src\\Shop.csproj\" /><Using Include=\"Shop.Tests.Support\" />";
+    write(&root, &[("a/A.Tests.csproj", &project(reference))])?;
+    assert_eq!(
+        targets(&root, "RowTests.Run")?,
+        ["Row a/Some.cs:2", "Open src/Store.cs:2"]
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

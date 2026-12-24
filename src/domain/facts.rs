@@ -287,6 +287,9 @@ pub const MACRO_CALL_ARGUMENT: &str = "silphscope:macro-call-argument";
 /// Prefix of qualifier payloads carrying bare identifier arguments of a call in a macro body.
 pub const MACRO_BODY_ARGUMENTS: &str = "silphscope:macro-body-arguments:";
 
+/// Qualifier of a C# call that creates an object: `new Row(1)` names a class.
+pub const CONSTRUCTED: &str = "silphscope:new";
+
 /// Binding type of a name bound by a destructuring pattern: its value exists, its type is unknown.
 pub const PATTERN_BINDING: &str = "pattern:";
 /// Binding type of an untyped ECMAScript local that hides an import or outer variable.

@@ -1,7 +1,8 @@
-//! The form of the arguments of Java calls: what the text alone tells about their types. The
+//! The form of the arguments of Java and C# calls: what the text alone tells about their types. The
 //! resolver tells overloads apart by them (`crate::resolve::overloads`).
 
 use crate::domain::facts::{Facts, NO_BYTE, RefKind, SourceIdentity, SourceIdentityKind};
+use crate::domain::filetype::FileType;
 use crate::domain::hash::FastSet;
 
 /// More arguments than any overload needs to be told apart.
@@ -11,7 +12,12 @@ const ARGUMENTS: usize = 8;
 /// argument: `=String` for a known type (`=?[]` for some array), `@row.name()` for a path of
 /// variables, fields and calls, `null`, `->` for a lambda or method reference and `?` for
 /// anything else.
-pub(super) fn add(source: &str, facts: &mut Facts) {
+pub(super) fn add(file_type: FileType, source: &str, facts: &mut Facts) {
+    let form = if file_type == FileType::CSharp {
+        csharp_form
+    } else {
+        form
+    };
     let mut lines = String::new();
     let arrays = array_names(source);
     for reference in &facts.refs {
@@ -24,7 +30,7 @@ pub(super) fn add(source: &str, facts: &mut Facts) {
         let Some(mut forms) = source
             .get(reference.byte as usize..)
             .and_then(|rest| opening(rest, &reference.name))
-            .and_then(arguments)
+            .and_then(|rest| arguments(rest, form))
         else {
             continue;
         };
@@ -159,7 +165,7 @@ fn string(text: &str) -> Option<usize> {
 }
 
 /// The forms of the arguments up to the closing parenthesis.
-fn arguments(text: &str) -> Option<Vec<String>> {
+fn arguments(text: &str, form: fn(&str) -> String) -> Option<Vec<String>> {
     let bytes = text.as_bytes();
     let mut forms = Vec::new();
     let mut start = 0;
@@ -290,6 +296,93 @@ fn path(text: &str) -> Option<String> {
         }
         rest = rest.strip_prefix('.')?.trim_start();
         path.push('.');
+    }
+}
+
+/// The forms that C# writes differently, in the words of [`form`].
+fn csharp_form(argument: &str) -> String {
+    let text = argument.trim();
+    let first = &text[..text.find(|ch| !is_word(ch)).unwrap_or(text.len())];
+    let rest = text[first.len()..].trim_start();
+    let known = |name: &str| format!("={name}");
+    // `name: value` may stand for any parameter, `out row` passes no value.
+    if rest.starts_with(':') && !rest.starts_with("::")
+        || matches!(first, "out" | "ref" | "in" | "await" | "switch" | "from")
+    {
+        return "?".to_owned();
+    }
+    if first == "delegate" {
+        return "->".to_owned();
+    }
+    if let Some(arrow) = text.find("=>") {
+        let head = text[..arrow]
+            .trim()
+            .trim_start_matches("static ")
+            .trim_start_matches("async ")
+            .trim();
+        let list = head.starts_with('(') && brackets(head) == Some(head.len());
+        if list || !head.is_empty() && head.chars().all(is_word) {
+            return "->".to_owned();
+        }
+        return "?".to_owned();
+    }
+    if text.contains("??") || text.contains(" is ") || text.contains('!') {
+        return "?".to_owned();
+    }
+    if text.starts_with("$\"") || text.starts_with("@\"") || text.starts_with("$@\"") {
+        return known("String");
+    }
+    if first == "nameof" && rest.starts_with('(') && brackets(rest) == Some(rest.len()) {
+        return known("String");
+    }
+    if first == "typeof" && rest.starts_with('(') && brackets(rest) == Some(rest.len()) {
+        return known("Type");
+    }
+    if let Some((_, written)) = text.rsplit_once(" as ") {
+        let name = written.split('<').next().unwrap_or_default().trim();
+        return if name.chars().all(|ch| is_word(ch) || ch == '.') {
+            known(csharp_type(name.rsplit('.').next().unwrap_or(name)))
+        } else {
+            "?".to_owned()
+        };
+    }
+    if first == "new" && !rest.starts_with(is_word) {
+        return "?".to_owned();
+    }
+    if first == "new"
+        && let Some(open) = text.find('{')
+        && !text[..open].contains('(')
+    {
+        // `new Row { Name = "a" }`
+        return form(&format!("{}()", text[..open].trim_end()));
+    }
+    if text.starts_with(|ch: char| ch.is_ascii_digit())
+        && text.ends_with(['m', 'M', 'u', 'U'])
+        && !text.starts_with("0x")
+    {
+        return known(if text.ends_with(['m', 'M']) {
+            "decimal"
+        } else {
+            "uint"
+        });
+    }
+    let form = form(text);
+    match form.strip_prefix('=') {
+        Some("Class") => known("Type"),
+        Some(name) => known(csharp_type(name)),
+        None if form.ends_with("GetType()") => known("Type"),
+        None => form,
+    }
+}
+
+/// The keywords of C# for types in the words that Java and C# share here.
+pub(crate) fn csharp_type(name: &str) -> &str {
+    match name {
+        "string" => "String",
+        "object" | "dynamic" => "Object",
+        "bool" => "boolean",
+        "sbyte" => "byte",
+        _ => name,
     }
 }
 
@@ -440,6 +533,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn csharp_arguments_tell_their_type() {
+        for (call, expected) in [
+            (
+                "f(typeof(Row), nameof(a.B), a.GetType())",
+                "=Type,=String,=Type",
+            ),
+            (
+                "f(x => x.Go(), async (a, b) => { }, delegate { })",
+                "->,->,->",
+            ),
+            (
+                "f($\"{a}\", 1.5m, true, (string)a)",
+                "=String,=decimal,=boolean,=String",
+            ),
+            (
+                "f(new Row { Name = 1 }, new Row<A>(1), new(), new[] { 1 })",
+                "=Row,=Row,?,?",
+            ),
+            ("f(name: 1, out var a, ref b, await c)", "?,?,?,?"),
+            ("f(a as b.Row<C>, a ?? b, !a, a.b)", "=Row,?,?,@a.b"),
+        ] {
+            let forms = opening(call, "f")
+                .and_then(|text| arguments(text, csharp_form))
+                .unwrap_or_default();
+            assert_eq!(forms.join(","), expected, "{call}");
+        }
+    }
+
+    #[test]
     fn arguments_tell_their_type() {
         for (call, expected) in [
             (
@@ -474,13 +596,15 @@ mod tests {
             ),
             ("f(\"\"\"\n a, b\n \"\"\")", "=String"),
         ] {
-            let forms = opening(call, "f").and_then(arguments).unwrap_or_default();
+            let forms = opening(call, "f")
+                .and_then(|text| arguments(text, form))
+                .unwrap_or_default();
             assert_eq!(forms.join(","), expected, "{call}");
         }
         assert_eq!(opening("a.of(x).f <T> (y)", "f"), Some("y)"));
         let call = "f(new A<B>(\"x\", '\\'') { }, (C) d, e -> { g(); })";
         for end in 0..call.len() {
-            let _ = opening(&call[..end], "f").and_then(arguments);
+            let _ = opening(&call[..end], "f").and_then(|text| arguments(text, csharp_form));
         }
     }
 }

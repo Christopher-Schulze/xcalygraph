@@ -8,6 +8,7 @@ mod chains;
 mod cpp_values;
 pub mod derive;
 mod dotnet;
+mod dotnet_projects;
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
 mod function_pointers;
 mod go;
@@ -20,7 +21,7 @@ mod julia;
 mod jvm;
 mod known;
 pub mod modules;
-#[cfg(feature = "lang-java")]
+#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
 mod overloads;
 mod python;
 mod python_types;
@@ -64,7 +65,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 254;
+pub const RESOLVE_VERSION: u32 = 255;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -119,6 +120,7 @@ struct Index<'a> {
     /// Import environment per file, for resolving names written in other files.
     file_imports: Vec<Imports>,
     js_tables: js::JsTables,
+    dotnet_projects: dotnet_projects::DotnetProjects,
     #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
     function_pointers: function_pointers::FunctionPointers,
     /// Root-relative path -> file index.
@@ -770,6 +772,7 @@ impl<'a> Index<'a> {
             literal_pairs: Vec::new(),
             file_imports: Vec::new(),
             js_tables: js::tables(input.files, input.surfaces),
+            dotnet_projects: dotnet_projects::DotnetProjects::new(input),
             #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
             function_pointers: function_pointers::FunctionPointers::default(),
             python_import_sources,
@@ -903,7 +906,9 @@ impl<'a> Index<'a> {
         for (file, surface) in input.surfaces.iter().enumerate() {
             let Some(surface) = surface else { continue };
             let record_type = input.files[file].file_type;
-            if jvm::is_dotnet(input.files[file].file_type) {
+            if jvm::is_dotnet(input.files[file].file_type)
+                || dotnet_projects::is_project(&input.files[file].path)
+            {
                 self.global_usings.extend(
                     surface
                         .imports
@@ -1687,7 +1692,11 @@ impl<'a> Index<'a> {
                         })
             })
             .collect();
-        if found.len() > 1 {
+        // .NET projects say which of several they see (`retain_seen`).
+        let dotnet = found.first().is_some_and(|&symbol| {
+            jvm::is_dotnet(self.file_type(self.symbols[symbol as usize].file))
+        });
+        if found.len() > 1 && !dotnet {
             let non_test: Ids = found
                 .iter()
                 .copied()
@@ -1912,7 +1921,13 @@ impl<'a> Index<'a> {
                 .unwrap_or_default();
             let mut found: Ids = parts
                 .iter()
-                .filter(|&&part| self.symbols[part as usize].parent == NONE || part == type_symbol)
+                .filter(|&&part| {
+                    part == type_symbol
+                        || self.symbols[part as usize].parent == NONE
+                            && self
+                                .dotnet_projects
+                                .same(symbol.file, self.symbols[part as usize].file)
+                })
                 .flat_map(|&part| self.declared_members(part, name))
                 .collect();
             if found.is_empty() {
@@ -2020,6 +2035,9 @@ impl<'a> Index<'a> {
                 if types.iter().any(declared) && !types.iter().all(declared) {
                     types.retain(|s| !declared(s));
                 }
+                if types.len() > 1 && jvm::is_dotnet(self.file_type(file)) {
+                    self.retain_seen(file, &mut types);
+                }
                 (types, confidence)
             })
     }
@@ -2049,6 +2067,7 @@ impl<'a> Index<'a> {
             .map(|local| base + local)
             .filter(|&symbol| self.symbols[symbol as usize].kind.is_type())
             .collect();
+        above.extend(self.static_usings(file));
         let mut at = 0;
         while at < above.len() {
             let class = above[at];
@@ -2766,9 +2785,7 @@ impl<'a> Index<'a> {
         }
         if jvm::is_class_based(self.file_type(file))
             && imports.is_none_or(|imports| !imports.names.contains_key(qualifier))
-            && let Some(module) = self
-                .modules
-                .get(&jvm::namespace_key(self.file_type(file), qualifier))
+            && let Some(module) = self.namespace(file, qualifier)
         {
             // A package of the root (`com.example.Type`, Scala `os.read`).
             let found = self.module_symbol(module, name, None);
@@ -2987,7 +3004,7 @@ impl<'a> Index<'a> {
         // load for every ref of this file (TASK 223 profile).
         let file_type = self.input.files[file as usize].file_type;
         let _memory = FileMemory::start();
-        #[cfg(feature = "lang-java")]
+        #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
         let call_arguments = overloads::call_arguments(facts);
         let styled = facts
             .imports
@@ -3368,6 +3385,40 @@ impl<'a> Index<'a> {
                     }
                 }
             }
+            // `new Shop.Row(1)` names the class, not its constructor.
+            if reference.kind == RefKind::Call
+                && jvm::is_dotnet(file_type)
+                && let Outcome::Targets(targets, _) = &mut outcome
+            {
+                for (target, _) in targets.iter_mut() {
+                    let parent = self
+                        .symbols
+                        .get(*target as usize)
+                        .map_or(NONE, |s| s.parent);
+                    if parent != NONE
+                        && self.symbols[parent as usize].name == reference.name
+                        && self.symbols[parent as usize].kind.is_type()
+                    {
+                        *target = parent;
+                    }
+                }
+                targets.dedup_by_key(|(target, _)| *target);
+            }
+            // `new Tests.PipelineTests.Logger()`: namespaces and classes around a nested class.
+            if reference.kind == RefKind::Call
+                && jvm::is_dotnet(file_type)
+                && matches!(outcome, Outcome::External | Outcome::Unresolved)
+                && let Some(qualifier) = reference.qualifier.as_deref()
+                && qualifier.split('.').all(is_identifier)
+                && let Some((types, confidence)) = self.resolve_type(
+                    file,
+                    Some(imports),
+                    reference.scope,
+                    &format!("{qualifier}.{}", reference.name),
+                )
+            {
+                outcome = pick(&types, confidence);
+            }
             // `new Stopped()` of a nested class that a class above declares.
             if reference.kind == RefKind::Call
                 && reference.qualifier.is_none()
@@ -3387,8 +3438,11 @@ impl<'a> Index<'a> {
                     outcome = member;
                 }
             }
-            #[cfg(feature = "lang-java")]
-            if file_type == Some(FileType::Java)
+            if jvm::is_dotnet(file_type) {
+                outcome = self.seen_targets(file, outcome);
+            }
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            if matches!(file_type, Some(FileType::Java | FileType::CSharp))
                 && reference.kind == RefKind::Call
                 && reference.arity != facts::NO_ARITY
                 && let Outcome::Targets(targets, _) = &mut outcome
@@ -3403,7 +3457,7 @@ impl<'a> Index<'a> {
             {
                 *target = inherited;
             }
-            #[cfg(feature = "lang-java")]
+            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
             if reference.kind == RefKind::Call
                 && let Outcome::Targets(targets, confidence) = &outcome
                 && targets.len() > 1
@@ -4727,6 +4781,21 @@ impl<'a> Index<'a> {
     }
 
     fn resolve_ref(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
+        if reference.qualifier.as_deref() == Some(facts::CONSTRUCTED)
+            && jvm::is_dotnet(self.file_type(file))
+        {
+            return self
+                .resolve_type(file, Some(imports), reference.scope, &reference.name)
+                .map_or(Outcome::External, |(types, confidence)| {
+                    // Any part stands for a `partial` class.
+                    let place = |symbol: u32| {
+                        let symbol = &self.symbols[symbol as usize];
+                        (self.module_of(symbol.file), symbol.parent)
+                    };
+                    let parts = types.iter().all(|&part| place(part) == place(types[0]));
+                    pick(if parts { &types[..1] } else { &types }, confidence)
+                });
+        }
         let wants_type = reference.kind == RefKind::Type;
         if wants_type
             && reference.qualifier.is_none()
@@ -6133,6 +6202,16 @@ impl<'a> Index<'a> {
             }
             return pick_members(self, static_methods, confidence, reference.arity);
         }
+        // `((Row) value).name()`: the receiver states its class.
+        let stated = self
+            .stated_receiver(file, imports, reference, qualifier)
+            .map(|(types, confidence)| Receiver::Known(types, confidence));
+        if stated.is_none()
+            && self.file_type(file) == Some(FileType::Java)
+            && cast_type(qualifier).is_some()
+        {
+            return Outcome::External;
+        }
         // `x.f()` and `x::f()` share their qualifier in Rust: a visible local `x` whose type
         // declares `f` is the receiver, whatever module or import has its name.
         let rust_local = rust
@@ -6160,7 +6239,8 @@ impl<'a> Index<'a> {
                 imports.names.get(head),
                 Some(Target::Module(_) | Target::External(_))
             );
-        if ((plain_head && !rust_receiver) || python_path || (rust && qualifier.contains("::")))
+        if stated.is_none()
+            && ((plain_head && !rust_receiver) || python_path || (rust && qualifier.contains("::")))
             && let Some(mut found) =
                 self.qualified_symbols(file, Some(imports), reference.scope, &path, name)
         {
@@ -6181,6 +6261,7 @@ impl<'a> Index<'a> {
         }
         if plain_head
             && !rust_local
+            && stated.is_none()
             && let Some(Target::External(_) | Target::Module(_)) = imports.names.get(head)
         {
             return Outcome::External;
@@ -6247,26 +6328,11 @@ impl<'a> Index<'a> {
                 None => Outcome::External,
             };
         }
-        // `((Row) value).name()` in Java: the cast names the class.
-        if self.file_type(file) == Some(FileType::Java)
-            && let Some(class) = cast_type(qualifier)
-        {
-            return match self.resolve_type(file, Some(imports), reference.scope, class) {
-                Some((types, _)) => {
-                    let members: Ids = types.iter().flat_map(|&t| self.members(t, name)).collect();
-                    if members.is_empty() {
-                        Outcome::External
-                    } else {
-                        pick_members(self, members, Confidence::Exact, reference.arity)
-                    }
-                }
-                None => Outcome::External,
-            };
-        }
         // 5a. Receiver that is itself a call (`Service().run()`, `open(x).read()`): the result
         // type of the call, inferred unless `new` names it.
         if !rust
             && !go
+            && stated.is_none()
             && let Some(callee) = call_receiver(qualifier)
         {
             if self.call_result_is_external(
@@ -6334,6 +6400,7 @@ impl<'a> Index<'a> {
         }
         // 5b. Receiver chain through calls and getters (`Builder::new().depth(1).build()`).
         if !go
+            && stated.is_none()
             && let Some(steps) = if rust {
                 chains::indexed_steps(qualifier)
             } else {
@@ -6385,12 +6452,15 @@ impl<'a> Index<'a> {
             rust && !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
         };
         if go
+            || stated.is_some()
             || is_identifier(head)
                 && chain[1..]
                     .iter()
                     .all(|segment| is_identifier(segment) || tuple_field(segment))
         {
-            let receiver = if go {
+            let receiver = if let Some(stated) = stated {
+                stated
+            } else if go {
                 self.go_receiver(file, imports, reference, qualifier)
             } else {
                 self.receiver_type(file, imports, reference, &chain)
@@ -7444,6 +7514,9 @@ impl<'a> Index<'a> {
                 self.typescript_callback_parameter(file, imports, scope, binding)
             {
                 return Some(types);
+            }
+            if self.file_type(file) == Some(FileType::CSharp) {
+                return self.csharp_lambda_parameter(file, imports, scope, binding);
             }
             return self
                 .rust_project_types(self.rust_binding(file, imports, scope, binding))
@@ -8894,6 +8967,34 @@ fn kotlin_receiver_type(receiver: &str) -> Option<&str> {
         .split_once(" as ")?;
     let name = written.trim_start_matches('?').trim().split('<').next()?;
     (!value.contains(['(', '{']) && !written.contains(" as ") && plain(name)).then_some(name)
+}
+
+/// Splits at commas outside brackets and strings.
+fn split_list(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0_i32, 0);
+    let mut quote = None;
+    for (at, ch) in text.char_indices() {
+        if quote.is_some() {
+            if quote == Some(ch) && !text[..at].ends_with('\\') {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(text[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[start..].trim());
+    parts.retain(|part| !part.is_empty());
+    parts
 }
 
 /// `Row` of the receiver `((Row<A>) value)`.

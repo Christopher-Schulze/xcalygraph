@@ -4167,10 +4167,8 @@ impl Skim<'_> {
                 joined = format!("{prefix}{header}");
                 &joined
             };
-            let signature = facts::clip(
-                &engine::compact_parameters(signature_input, &def.name, 160),
-                160,
-            );
+            let signature =
+                facts::clip(&engine::compact_types(signature_input, &def.name, 160), 160);
             symbols.push(Symbol {
                 kind: Some(kind),
                 name: def.name.into(),

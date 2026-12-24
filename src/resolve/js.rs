@@ -1774,7 +1774,7 @@ fn join(dir: &str, path: &str) -> String {
 }
 
 /// A path relative to the indexed root, rejecting paths whose meaning depends on outside files.
-fn normalize_in_root(dir: &str, path: &str) -> Option<String> {
+pub(super) fn normalize_in_root(dir: &str, path: &str) -> Option<String> {
     if path.starts_with('/') || path.contains(['\\', '\0']) {
         return None;
     }

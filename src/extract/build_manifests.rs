@@ -2,7 +2,7 @@
 //! (`docs/documentation.md`, Facts, manifest): module name, dependencies, members and declared entrypoints. Line and
 //! tag scanners, no build tool evaluation: values computed by build scripts are skipped.
 
-use crate::domain::facts::Manifest;
+use crate::domain::facts::{Import, Manifest};
 
 /// `pyproject.toml`: `[project]` name, `dependencies`, optional dependencies and
 /// `[project.scripts]` (`tool = "pkg.cli:main"` names `pkg/cli.py`, also under `src/`); Poetry
@@ -252,6 +252,32 @@ pub fn dotnet_project(name: &str, text: &str) -> Manifest {
         manifest.entrypoints.push(program.to_owned());
     }
     manifest
+}
+
+/// Namespaces that a project file makes visible in all its files: `<Using Include="A.B" />` in
+/// C# projects, `<Import Include="A.B" />` in those of VB.NET.
+pub fn dotnet_usings(text: &str) -> Vec<Import> {
+    ["Using", "Import"]
+        .iter()
+        .flat_map(|tag| elements(text, tag))
+        .filter(|element| attribute(element, "Alias").is_none())
+        .filter_map(|element| {
+            let written = attribute(&element, "Include")?;
+            let member = attribute(&element, "Static").is_some_and(|value| value == "true");
+            Some(Import {
+                spec: if member {
+                    format!("static:{written}")
+                } else {
+                    written
+                }
+                .into(),
+                names: vec!["*".into()],
+                line: 1,
+                reexport: true,
+                ..Import::default()
+            })
+        })
+        .collect()
 }
 
 /// `.sln` (`Project("{type}") = "Name", "path\to\x.csproj", ...`) and `.slnx`
