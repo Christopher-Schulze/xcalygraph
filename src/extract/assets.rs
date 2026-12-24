@@ -5,6 +5,8 @@
 use crate::domain::facts::{
     self, AssetMeta, Facts, NO_ARITY, Ref, RefKind, SymKind, Symbol, TextSegment,
 };
+use crate::domain::hash::FastSet;
+use crate::domain::name::Name;
 
 /// SVG ids kept per file.
 const SVG_IDS: usize = 200;
@@ -328,10 +330,17 @@ const REFERENCED_EXTENSIONS: [&str; 22] = [
 /// as path references of the innermost enclosing symbol; the resolver keeps those naming an
 /// existing file of the root.
 pub fn literal_paths(text: &str, facts: &mut Facts) {
+    // Import and include specifiers are `imports` edges already.
+    let imported: FastSet<u32> = facts.imports.iter().map(|import| import.line).collect();
+    let mut known: FastSet<(Option<u32>, Name)> = facts
+        .refs
+        .iter()
+        .filter(|reference| reference.kind == RefKind::Path)
+        .map(|reference| (reference.scope, reference.name))
+        .collect();
     for (index, line) in text.lines().enumerate() {
         let number = index as u32 + 1;
-        // Import and include specifiers are `imports` edges already.
-        if facts.imports.iter().any(|import| import.line == number) {
+        if imported.contains(&number) {
             continue;
         }
         let mut path_literal = |literal: &str| {
@@ -343,12 +352,7 @@ pub fn literal_paths(text: &str, facts: &mut Facts) {
                 .iter()
                 .rposition(|symbol| symbol.line <= number && number <= symbol.end_line)
                 .map(|position| position as u32);
-            let duplicate = facts.refs.iter().any(|reference| {
-                reference.kind == RefKind::Path
-                    && reference.scope == scope
-                    && reference.name == literal
-            });
-            if !duplicate {
+            if known.insert((scope, literal.into())) {
                 facts.refs.push(Ref {
                     kind: RefKind::Path,
                     name: literal.into(),

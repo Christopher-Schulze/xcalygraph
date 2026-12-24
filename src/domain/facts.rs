@@ -239,6 +239,11 @@ impl<'a> TableName<'a> {
     }
 }
 
+/// Qualifiers of Terraform addresses in another directory: `var.cidr` that an argument of the module
+/// with this source sets, `output.id` that this module block returns.
+pub const MODULE_ARGUMENT: &str = "silphscope:module-argument:";
+pub const MODULE_RESULT: &str = "silphscope:module-result:";
+
 /// Qualifier of an R call through a generic function: `UseMethod("format")`.
 pub const R_DISPATCH: &str = "silphscope:r-dispatch";
 

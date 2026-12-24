@@ -51,6 +51,7 @@ mod rust_values;
 mod solidity;
 mod surface;
 mod swift_values;
+mod terraform;
 #[cfg(feature = "lang-typescript")]
 mod typescript;
 #[cfg(feature = "lang-typescript")]
@@ -87,7 +88,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 275;
+pub const RESOLVE_VERSION: u32 = 276;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -191,6 +192,8 @@ struct Index<'a> {
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
     robot: std::sync::OnceLock<robot::Robot>,
+    /// The local module that a `module` block of a file calls.
+    terraform_calls: std::sync::OnceLock<HashMap<(u32, &'a str), u32>>,
     r_generics: std::sync::OnceLock<r::RGenerics<'a>>,
     #[cfg(feature = "lang-fortran")]
     fortran: std::sync::OnceLock<fortran::Fortran<'a>>,
@@ -863,6 +866,7 @@ impl<'a> Index<'a> {
             by_module: HashMap::default(),
             ruby: std::sync::OnceLock::new(),
             robot: std::sync::OnceLock::new(),
+            terraform_calls: std::sync::OnceLock::new(),
             r_generics: std::sync::OnceLock::new(),
             #[cfg(feature = "lang-fortran")]
             fortran: std::sync::OnceLock::new(),
@@ -1711,27 +1715,6 @@ impl<'a> Index<'a> {
             None => self.file_by_path(file, spec),
         };
         target.filter(|&target| target != file)
-    }
-
-    /// Local `module` sources: the module directory's files are imported.
-    fn terraform_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
-        let dir = modules::parent_dir(&self.input.files[file as usize].path);
-        for import in &facts.imports {
-            let target = normalize_path(&if dir.is_empty() {
-                import.spec.to_string()
-            } else {
-                format!("{dir}/{}", import.spec)
-            });
-            let Some(module) = self.modules.get(&format!("dir:{target}")) else {
-                continue;
-            };
-            imports.modules.push(module);
-            for (other, &other_module) in self.modules.file_module.iter().enumerate() {
-                if other_module == module && other as u32 != file {
-                    imports.files.push((file, other as u32));
-                }
-            }
-        }
     }
 
     /// Package name of a Go module: the declared `package` of its non-test files.
@@ -4523,6 +4506,17 @@ impl<'a> Index<'a> {
         if let Some((path, fragment)) = target.split_once('#') {
             return self.resolve_anchor(file, path, fragment);
         }
+        if self.file_type(file) == Some(FileType::Terraform)
+            && let Some(own) = target.strip_prefix("./")
+        {
+            // `${path.module}/user-data.sh` lies in the directory of the module or nowhere.
+            return self
+                .terraform_path(file, own)
+                .and_then(|path| self.path_index.get(path.as_str()).copied())
+                .map_or(Outcome::Unresolved, |found| {
+                    exact(self.symbols.len() as u32 + found)
+                });
+        }
         let target = strip_line_suffix(target);
         let found = self
             .file_by_path(file, target)
@@ -6433,8 +6427,7 @@ impl<'a> Index<'a> {
         // Terraform addresses (`var.x`, `module.m`, `aws_s3_bucket.logs`) name blocks of the
         // module directory.
         if self.file_type(file) == Some(FileType::Terraform) {
-            let found = self.module_symbol(self.module_of(file), &reference.name, None);
-            return pick(&found, Confidence::Exact);
+            return self.terraform_value(file, reference);
         }
         if reference.qualifier.is_none()
             && self
