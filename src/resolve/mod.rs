@@ -34,6 +34,8 @@ pub mod modules;
     feature = "lang-groovy"
 ))]
 mod overloads;
+#[cfg(feature = "lang-pascal")]
+mod pascal;
 mod python;
 mod python_types;
 mod r;
@@ -79,7 +81,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 269;
+pub const RESOLVE_VERSION: u32 = 270;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -185,6 +187,8 @@ struct Index<'a> {
     r_generics: std::sync::OnceLock<r::RGenerics<'a>>,
     #[cfg(feature = "lang-fortran")]
     fortran: std::sync::OnceLock<fortran::Fortran<'a>>,
+    #[cfg(feature = "lang-pascal")]
+    pascal: std::sync::OnceLock<pascal::Pascal<'a>>,
     #[cfg(feature = "lang-julia")]
     julia: std::sync::OnceLock<julia_methods::JuliaModules<'a>>,
     #[cfg(feature = "lang-cpp")]
@@ -845,6 +849,8 @@ impl<'a> Index<'a> {
             r_generics: std::sync::OnceLock::new(),
             #[cfg(feature = "lang-fortran")]
             fortran: std::sync::OnceLock::new(),
+            #[cfg(feature = "lang-pascal")]
+            pascal: std::sync::OnceLock::new(),
             #[cfg(feature = "lang-julia")]
             julia: std::sync::OnceLock::new(),
             rust_reexporting: HashMap::default(),
@@ -3160,7 +3166,8 @@ impl<'a> Index<'a> {
             feature = "lang-scala",
             feature = "lang-groovy",
             feature = "lang-julia",
-            feature = "lang-fortran"
+            feature = "lang-fortran",
+            feature = "lang-pascal"
         ))]
         let call_arguments = facts.call_arguments();
         let styled = facts
@@ -3730,6 +3737,14 @@ impl<'a> Index<'a> {
                     .or_else(|| (file_type == Some(FileType::Kotlin)).then_some(""))
                 && let Some(chosen) =
                     self.matching_overloads(file, imports, reference, forms, targets, *confidence)
+            {
+                outcome = chosen;
+            }
+            #[cfg(feature = "lang-pascal")]
+            if file_type == Some(FileType::Pascal)
+                && matches!(reference.kind, RefKind::Call | RefKind::Value)
+                && let Some(line) = call_arguments.get(&reference.byte)
+                && let Some(chosen) = self.pascal_call(file, reference, line, &outcome)
             {
                 outcome = chosen;
             }

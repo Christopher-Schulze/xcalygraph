@@ -566,6 +566,8 @@ pub enum SourceIdentityKind {
     /// File-level lines of the types, bindings, interfaces and procedure arguments of a Fortran
     /// file (`src/extract/fortran_values.rs`).
     FortranDeclarations,
+    /// The same for a Pascal unit (`src/extract/pascal_values.rs`).
+    PascalDeclarations,
 }
 
 impl SourceIdentityKind {
@@ -634,6 +636,7 @@ impl SourceIdentityKind {
             value if value == Self::CppLocals as u8 => Some(Self::CppLocals),
             value if value == Self::CallArguments as u8 => Some(Self::CallArguments),
             value if value == Self::FortranDeclarations as u8 => Some(Self::FortranDeclarations),
+            value if value == Self::PascalDeclarations as u8 => Some(Self::PascalDeclarations),
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }
@@ -1272,7 +1275,8 @@ impl Facts {
         feature = "lang-scala",
         feature = "lang-groovy",
         feature = "lang-julia",
-        feature = "lang-fortran"
+        feature = "lang-fortran",
+        feature = "lang-pascal"
     ))]
     pub fn call_arguments(&self) -> crate::domain::hash::FastMap<u32, &str> {
         self.source_identity(SourceIdentityKind::CallArguments, 0)

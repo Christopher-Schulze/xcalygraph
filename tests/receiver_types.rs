@@ -4169,3 +4169,59 @@ fn fortran_calls_pick_the_specific_procedure() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Pascal: overloads by type, methods of the parent, helpers, nested types, functions without
+/// parentheses, and names that a unit does not see.
+#[test]
+fn pascal_calls_pick_the_routine() -> TestResult {
+    let root = support::exclusive_dir("receiver-pascal")?;
+    write(
+        &root,
+        &[
+            (
+                "Rows.pas",
+                "unit Rows;\ninterface\ntype\n  TColor = (Red, Green);\n  TBytes = array of Byte;\n  TBase = class\n    constructor Create(N: Integer);\n    procedure Clear; virtual;\n  end;\n  TRow = class(TBase)\n  strict private type\n    TCell = record\n      function Copy: TCell;\n    end;\n  private\n    FCell: TCell;\n    FName: string;\n  public\n    procedure Add(N: Integer); overload;\n    procedure Add(const S: string); overload;\n    procedure Add(C: TColor); overload;\n    procedure Add(const B: TBytes); overload;\n    procedure Clear; override;\n    function Next: TRow;\n    property Name: string read FName;\n  end;\n  TRows = array of TRow;\n  TNames = record helper for string\n    function Short: string;\n  end;\nprocedure Load(N: Integer);\nimplementation\nconstructor TBase.Create(N: Integer);\nbegin\nend;\nprocedure TBase.Clear;\nbegin\nend;\nfunction TRow.TCell.Copy: TCell;\nbegin\nend;\nprocedure TRow.Add(N: Integer);\nbegin\nend;\nprocedure TRow.Add(const S: string);\nbegin\nend;\nprocedure TRow.Add(C: TColor);\nbegin\nend;\nprocedure TRow.Add(const B: TBytes);\nbegin\nend;\nprocedure TRow.Clear;\nbegin\n  inherited Clear;\n  FCell.Copy;\nend;\nfunction TRow.Next: TRow;\nbegin\nend;\nfunction TNames.Short: string;\nbegin\nend;\nprocedure Load(N: Integer);\nbegin\nend;\nend.\n",
+            ),
+            (
+                "Hidden.pas",
+                "unit Hidden;\ninterface\nprocedure Secret;\nprocedure Load(N: Integer);\nimplementation\nprocedure Secret;\nbegin\nend;\nprocedure Load(N: Integer);\nbegin\nend;\nend.\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        ("R.Add(1);", &["Add Rows.pas:42"][..]),
+        ("R.Add('text');", &["Add Rows.pas:45"]),
+        ("R.Add(TColor.Red);", &["Add Rows.pas:48"]),
+        ("R.Add(B);", &["Add Rows.pas:51"]),
+        ("R.Add(R.Name);", &["Add Rows.pas:45"]),
+        (
+            "All[0].Next.Clear;",
+            &["Clear Rows.pas:54", "Next Rows.pas:59"],
+        ),
+        ("if R.Next = nil then Exit;", &["Next Rows.pas:59"]),
+        ("R := TRow.Create(1);", &["Create Rows.pas:33"]),
+        ("S.Short;", &["Short Rows.pas:62"]),
+        ("Load(1);", &["Load Rows.pas:65"]),
+        ("Rows.Load(1);", &["Load Rows.pas:65"]),
+        ("Load(R.Name.Length);", &["Load Rows.pas:65"]),
+        ("S := R.Name;", &[]),
+    ] {
+        let source = format!(
+            "unit Use;\ninterface\nuses Rows;\nimplementation\nprocedure Run(R: TRow; B: TBytes);\nvar\n  All: TRows;\n  S: string;\nbegin\n  {body}\nend;\nend.\n"
+        );
+        write(&root, &[("Use.pas", &source)])?;
+        let mut found: Vec<String> = targets(&root, "Run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| !target.starts_with('T'))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    let mut inside = targets(&root, "TRow.Clear")?;
+    inside.sort();
+    assert_eq!(inside, ["Clear Rows.pas:36", "Copy Rows.pas:39"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

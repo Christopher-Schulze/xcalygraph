@@ -15,6 +15,8 @@
 (defProc header: (declProc name: (identifier) @name)) @definition.function
 (defProc header: (declProc name: (genericDot lhs: (identifier) @owner rhs: (identifier) @name))) @definition.method
 (defProc header: (declProc name: (genericDot lhs: (genericTpl entity: (identifier) @owner) rhs: (identifier) @name))) @definition.method
+; `function TShop.TRow.Load` of a type inside a type.
+(defProc header: (declProc name: (genericDot lhs: (genericDot rhs: (identifier) @owner) rhs: (identifier) @name))) @definition.method
 (declConsts (declConst name: (identifier) @name)) @definition.constant
 (declClass parent: (typeref (identifier) @name)) @reference.inherit
 (declClass parent: (typeref (typerefTpl entity: (identifier) @name))) @reference.inherit
@@ -38,6 +40,19 @@
 (exprBinary [lhs: (identifier) rhs: (identifier)] @name @reference.value)
 (if condition: (identifier) @name @reference.value)
 (assignment rhs: (exprDot lhs: (_) @qualifier rhs: (identifier) @name)) @reference.call
+; A function without parentheses inside an expression: `Load(Config.Name)`, `not Row.Next`.
+(_ [
+  (exprArgs (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
+  (exprBinary (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
+  (exprUnary (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
+  (exprParens (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
+  (exprDot lhs: (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
+])
+(if condition: (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
+(while condition: (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
+(inherited (kInherited) @qualifier (identifier) @name) @reference.call
+(exprUnary operand: (identifier) @name @reference.value)
+(exprDot lhs: (identifier) @name @reference.value)
 (typerefTpl entity: (identifier) @name) @reference.type
 ; `TList<T>.Create`: the generic type qualifies the call.
 (statement (exprDot lhs: (exprTpl entity: (identifier) @qualifier) rhs: (identifier) @name)) @reference.call

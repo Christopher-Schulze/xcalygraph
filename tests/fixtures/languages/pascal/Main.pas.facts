@@ -9,9 +9,11 @@ ref 8 Inherit TForm qualifier=- scope=TMainForm args=0
 ref 10 Type TRepo qualifier=- scope=TMainForm
 ref 12 Type TObject qualifier=- scope=OpenButtonClick
 ref 18 Type TObject qualifier=- scope=OpenButtonClick
+ref 20 Value FRows qualifier=- scope=OpenButtonClick
 ref 20 Call Load qualifier=FRows scope=OpenButtonClick args=1
 ref 21 Call Refresh qualifier=- scope=OpenButtonClick
 ref 26 Call Count qualifier=FRows scope=Refresh
+ref 26 Value FRows qualifier=- scope=Refresh
 bind 12 "Sender": TObject declared scope=OpenButtonClick
 bind 18 "Sender": TObject declared scope=OpenButtonClick
 fields TMainForm FRows:TRepo

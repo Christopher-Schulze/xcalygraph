@@ -20,6 +20,52 @@ fn language(_path: &str) -> tree_sitter::Language {
     tree_sitter_pascal::LANGUAGE.into()
 }
 
+/// What the grammar does not know, rewritten in place with the same length: `class sealed` and a
+/// routine whose body up to `end` stands in an included file. Nothing if there is none.
+pub fn mask(source: &[u8]) -> Option<Vec<u8>> {
+    let mut masked = None;
+    let word = |at: usize| {
+        source
+            .get(at)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    };
+    let starts = |at: usize, text: &[u8]| {
+        source
+            .get(at..at + text.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(text))
+    };
+    let blank = |mut at: usize| {
+        while source.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        at
+    };
+    for at in memchr::memchr2_iter(b's', b'S', source) {
+        if !starts(at, b"sealed") || word(at + 6) || at == 0 || word(at - 1) {
+            continue;
+        }
+        let before = source[..at].trim_ascii_end();
+        if before.len() < at && before.to_ascii_lowercase().ends_with(b"class") {
+            masked.get_or_insert_with(|| source.to_vec())[at..at + 6].fill(b' ');
+        }
+    }
+    for at in memchr::memchr_iter(b'{', source) {
+        if !starts(at, b"{$i ") || source[..at].trim_ascii_end().last() != Some(&b';') {
+            continue;
+        }
+        let Some(close) = memchr::memchr(b'}', &source[at..]).map(|close| at + close) else {
+            break;
+        };
+        let behind = blank(close + 1);
+        if close > at + 5 && starts(behind, b"end") && !word(behind + 3) {
+            let masked = masked.get_or_insert_with(|| source.to_vec());
+            masked[at..=close].fill(b' ');
+            masked[at..at + 5].copy_from_slice(b"begin");
+        }
+    }
+    masked
+}
+
 pub static PACK: Pack = Pack {
     suffixes: &[],
     file_type: FileType::Pascal,
@@ -192,6 +238,26 @@ pub fn form(path: &str, text: &str) -> Facts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_words_are_masked_in_place() {
+        for (source, expected) in [
+            ("T = class sealed(B)", "T = class       (B)"),
+            ("sealed: Integer;", "sealed: Integer;"),
+            (
+                "procedure P;\n{$I a.inc}\nend;",
+                "procedure P;\nbegin     \nend;",
+            ),
+            (
+                "procedure P;\n{$I a.inc}\nbegin end;",
+                "procedure P;\n{$I a.inc}\nbegin end;",
+            ),
+            ("x := 1;\n{$I ", "x := 1;\n{$I "),
+        ] {
+            let masked = mask(source.as_bytes()).unwrap_or_else(|| source.as_bytes().to_vec());
+            assert_eq!(String::from_utf8_lossy(&masked), expected);
+        }
+    }
 
     #[test]
     fn forms_components_and_handlers() {

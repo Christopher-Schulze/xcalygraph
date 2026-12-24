@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use super::{Filter, Index, Node};
 use crate::app::error::AppError;
+use crate::domain::filetype::FileType;
 use crate::domain::graph::{has_qualified_suffix, path_segment};
 use crate::infra::store::derived::SymbolRecord;
 
@@ -132,7 +133,37 @@ fn prefer_definitions(index: &Index, found: Vec<u32>) -> Vec<u32> {
         .copied()
         .filter(|&node| matches!(index.node(node), Node::Symbol(symbol) if symbol.flags & crate::domain::facts::FLAG_TEST == 0))
         .collect();
-    if primary.is_empty() { found } else { primary }
+    let mut kept = if primary.is_empty() { found } else { primary };
+    // `procedure Clear;` in a class and `procedure TRow.Clear` below it are one routine.
+    let paired: Vec<(bool, String)> = kept
+        .iter()
+        .map(|&node| match index.node(node) {
+            Node::Symbol(symbol) if index.file_of(node).file_type() == Some(FileType::Pascal) => {
+                let declared = symbol.flags & crate::domain::facts::FLAG_DECLARATION != 0;
+                let qualified = index.qualified(symbol);
+                let mut parts = qualified.rsplit('.');
+                let name = parts.next().unwrap_or_default();
+                (
+                    declared,
+                    format!("{}.{name}", parts.next().unwrap_or_default()),
+                )
+            }
+            _ => (false, String::new()),
+        })
+        .collect();
+    let count = |declared: bool, name: &str| {
+        paired
+            .iter()
+            .filter(|(other, qualified)| *other == declared && qualified == name)
+            .count()
+    };
+    let mut entries = paired.iter();
+    kept.retain(|_| {
+        entries.next().is_none_or(|(declared, name)| {
+            !*declared || name.is_empty() || count(true, name) > count(false, name)
+        })
+    });
+    kept
 }
 
 fn file_index(index: &Index, path: &str) -> Option<u32> {
