@@ -1,4 +1,4 @@
-//! The form of the arguments of Java and C# calls: what the text alone tells about their types. The
+//! The form of the arguments of a call in Java, C#, Kotlin, Scala and Groovy: what the text alone tells about their types. The
 //! resolver tells overloads apart by them (`crate::resolve::overloads`).
 
 use crate::domain::facts::{Facts, NO_BYTE, RefKind, SourceIdentity, SourceIdentityKind};
@@ -11,29 +11,48 @@ const ARGUMENTS: usize = 8;
 /// Adds one file-level identity with a line `byte<TAB>form,form` per call that has a telling
 /// argument: `=String` for a known type (`=?[]` for some array), `@row.name()` for a path of
 /// variables, fields and calls, `null`, `->` for a lambda or method reference and `?` for
-/// anything else.
+/// anything else. `name:` in front of a form is the parameter that a named argument picks.
 pub(super) fn add(file_type: FileType, source: &str, facts: &mut Facts) {
-    let form = if file_type == FileType::CSharp {
-        csharp_form
-    } else {
-        form
+    let form = match file_type {
+        FileType::CSharp => csharp_form,
+        FileType::Kotlin | FileType::Scala | FileType::Groovy => kotlin_form,
+        _ => form,
     };
+    // `rows.each(1) { row -> }` passes the lambda behind the brackets as the last argument.
+    let trailing = matches!(file_type, FileType::Kotlin | FileType::Groovy);
     let mut lines = String::new();
     let arrays = array_names(source);
-    for reference in &facts.refs {
+    for reference in &mut facts.refs {
         if reference.kind != RefKind::Call
             || reference.byte == NO_BYTE
-            || !(1..=ARGUMENTS).contains(&usize::from(reference.arity))
+            || usize::from(reference.arity) > ARGUMENTS
         {
             continue;
         }
-        let Some(mut forms) = source
-            .get(reference.byte as usize..)
-            .and_then(|rest| opening(rest, &reference.name))
-            .and_then(|rest| arguments(rest, form))
-        else {
+        let rest = source.get(reference.byte as usize..);
+        // Neither the body of `class Own : Row(1) {` nor the next line is an argument.
+        if trailing
+            && !reference.name.starts_with(char::is_uppercase)
+            && rest
+                .and_then(|rest| opening(rest, &reference.name))
+                .is_some_and(takes_block)
+        {
+            reference.arity += 1;
+        }
+        if reference.arity == 0 {
             continue;
+        }
+        let forms = rest
+            .and_then(|rest| opening(rest, &reference.name))
+            .and_then(|rest| arguments(rest, form));
+        let mut forms = match forms {
+            Some(forms) => forms,
+            None if trailing && reference.arity == 1 => vec!["->".to_owned()],
+            None => continue,
         };
+        if trailing && forms.len() + 1 == usize::from(reference.arity) {
+            forms.push("->".to_owned());
+        }
         for form in &mut forms {
             // Bindings keep the element type of an array only.
             let name = form
@@ -160,6 +179,32 @@ fn string(text: &str) -> Option<usize> {
             _ => {}
         }
         at += 1;
+    }
+    None
+}
+
+/// Whether a block follows the arguments on the same line: `rows.fold(1) { a, b -> a }`.
+fn takes_block(inside: &str) -> bool {
+    let Some(end) = group_end(inside) else {
+        return false;
+    };
+    inside[end..]
+        .trim_start_matches([' ', '\t'])
+        .starts_with('{')
+}
+
+/// The end of the text whose opening parenthesis stands in front of it.
+fn group_end(inside: &str) -> Option<usize> {
+    let bytes = inside.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        at += match bytes[at] {
+            b')' => return Some(at + 1),
+            b'"' | b'\'' => string(&inside[at..])?,
+            b'(' | b'[' | b'{' => brackets(&inside[at..])?,
+            b'/' if bytes.get(at + 1) == Some(&b'/') => memchr::memchr(b'\n', &bytes[at..])?,
+            _ => 1,
+        };
     }
     None
 }
@@ -296,6 +341,133 @@ fn path(text: &str) -> Option<String> {
         }
         rest = rest.strip_prefix('.')?.trim_start();
         path.push('.');
+    }
+}
+
+/// The forms that Kotlin, Scala and Groovy write differently, in the words of [`form`].
+pub(crate) fn kotlin_form(argument: &str) -> String {
+    let text = argument.trim().trim_end_matches("!!").trim_end();
+    let first = &text[..text.find(|ch| !is_word(ch)).unwrap_or(text.len())];
+    let rest = text[first.len()..].trim_start();
+    let known = |name: &str| format!("={name}");
+    // `name = value`, and `name: value` of Groovy, which fills a map.
+    if let Some(value) = rest.strip_prefix('=')
+        && !first.is_empty()
+        && !value.starts_with(['=', '>'])
+    {
+        return format!("{first}:{}", kotlin_form(value));
+    }
+    if rest.starts_with(':') && !rest.starts_with("::")
+        || matches!(
+            first,
+            "if" | "when" | "try" | "object" | "return" | "throw" | "match" | "await"
+        )
+    {
+        return "?".to_owned();
+    }
+    if text.starts_with('{') || first == "fun" || text.contains("=>") {
+        return "->".to_owned();
+    }
+    if let Some((_, written)) = text.rsplit_once(" as ") {
+        let name = written.split(['<', '[']).next().unwrap_or_default().trim();
+        let name = name.trim_end_matches('?');
+        return if !name.is_empty() && name.chars().all(|ch| is_word(ch) || ch == '.') {
+            known(jvm_type(name.rsplit('.').next().unwrap_or(name)))
+        } else {
+            "?".to_owned()
+        };
+    }
+    let quoted = ["\"", "s\"", "f\"", "'"]
+        .iter()
+        .any(|mark| text.starts_with(mark));
+    if quoted {
+        let one = text.ends_with(['"', '\'']) && !text[1..text.len().max(2) - 1].contains("\" ");
+        let trimmed = text.ends_with(".trimIndent()")
+            || text.ends_with(".trimMargin()")
+            || text.ends_with(".stripMargin");
+        return if one && !text.contains(['?', '=']) || trimmed && text.starts_with("\"\"\"") {
+            // `'a'` is a character except in Groovy, where nothing takes one.
+            if text.starts_with('\'') && text.chars().count() == 3 {
+                known("char")
+            } else {
+                known("String")
+            }
+        } else {
+            "?".to_owned()
+        };
+    }
+    // `Row::class`, `Row::class.java`, `Row::class.asTypeName()`
+    if let Some((class, behind)) = text.split_once("::class") {
+        if class.contains(|ch: char| !(is_word(ch) || ch == '.')) {
+            return "?".to_owned();
+        }
+        let (kind, steps) = match behind
+            .strip_prefix(".javaObjectType")
+            .or_else(|| behind.strip_prefix(".java"))
+        {
+            Some(steps) if !steps.starts_with(is_word) => ("Class", steps),
+            _ => ("KClass", behind),
+        };
+        return match steps.trim_start().strip_prefix('.') {
+            None if steps.trim().is_empty() => known(kind),
+            Some(steps) => {
+                path(steps.trim_start()).map_or("?".to_owned(), |steps| format!("@{kind}.{steps}"))
+            }
+            None => "?".to_owned(),
+        };
+    }
+    if first == "classOf" && rest.starts_with('[') && brackets(rest) == Some(rest.len()) {
+        return known("Class");
+    }
+    if text.contains("::") {
+        return "->".to_owned();
+    }
+    if text.contains("?:")
+        || text.contains("?.")
+        || text.contains(" is ")
+        || text.contains(['!', '*'])
+    {
+        return "?".to_owned();
+    }
+    let collection = match first {
+        "listOf" | "mutableListOf" | "emptyList" | "listOfNotNull" | "arrayListOf" => "List",
+        "setOf" | "mutableSetOf" | "emptySet" | "hashSetOf" | "linkedSetOf" => "Set",
+        "mapOf" | "mutableMapOf" | "emptyMap" | "hashMapOf" | "linkedMapOf" => "Map",
+        _ => "",
+    };
+    if !collection.is_empty() {
+        let behind = if rest.starts_with('<') {
+            group(rest).map_or("", |end| &rest[end..])
+        } else {
+            rest
+        };
+        let whole = behind.starts_with('(') && brackets(behind) == Some(behind.len());
+        return if whole {
+            known(collection)
+        } else {
+            "?".to_owned()
+        };
+    }
+    if text.ends_with("joinToString()") {
+        return known("String");
+    }
+    form(text)
+}
+
+/// The basic types of Kotlin, Scala and Groovy in the words that all languages share here.
+pub(crate) fn jvm_type(name: &str) -> &str {
+    match name {
+        "Int" => "int",
+        "Long" => "long",
+        "Short" => "short",
+        "Byte" => "byte",
+        "Char" => "char",
+        "Float" => "float",
+        "Double" => "double",
+        "Boolean" => "boolean",
+        "Any" | "AnyRef" => "Object",
+        "Seq" => "List",
+        _ => name,
     }
 }
 
@@ -558,6 +730,36 @@ mod tests {
                 .and_then(|text| arguments(text, csharp_form))
                 .unwrap_or_default();
             assert_eq!(forms.join(","), expected, "{call}");
+        }
+    }
+
+    #[test]
+    fn kotlin_arguments_tell_their_type() {
+        for (call, expected) in [
+            (
+                "f(Row::class, a.Row::class.java, Row::class.asTypeName(), Row::name)",
+                "=KClass,=Class,@KClass.asTypeName(),->",
+            ),
+            (
+                "f(\"a $b\", name = \"x\", rows = listOf(1, 2), { it }, 5)",
+                "=String,name:=String,rows:=List,->,=int",
+            ),
+            ("f(a as Row<B>, a ?: b, a?.c, *d, a!!)", "=Row,?,?,?,@a"),
+            ("f(Row(1), a == b, x = y == z)", "@Row(),?,x:?"),
+            (
+                "f(classOf[Row], x => x + 1, s\"$a\", a = 1)",
+                "=Class,->,=String,a:=int",
+            ),
+        ] {
+            let forms = opening(call, "f")
+                .and_then(|text| arguments(text, kotlin_form))
+                .unwrap_or_default();
+            assert_eq!(forms.join(","), expected, "{call}");
+        }
+        let call = "f(a = \"x\", B::class.c(), { d -> e }, listOf<F>(1), g as H?)";
+        for end in 0..call.len() {
+            let _ = opening(&call[..end], "f").and_then(|text| arguments(text, kotlin_form));
+            let _ = kotlin_form(&call[end..]);
         }
     }
 

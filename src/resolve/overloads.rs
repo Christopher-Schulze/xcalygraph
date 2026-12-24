@@ -1,4 +1,4 @@
-//! Which overloads a Java or C# call can mean by its arguments (`SourceIdentityKind::CallArguments`).
+//! Which overloads a call of Java, C#, Kotlin, Scala or Groovy can mean by its arguments (`SourceIdentityKind::CallArguments`).
 //! An overload leaves when one argument cannot be passed to its parameter by the rules of the
 //! language; what the text does not tell leaves nobody out.
 
@@ -7,7 +7,7 @@ use crate::domain::facts::{self, Facts, Ref, SourceIdentityKind, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
 use crate::domain::hash::FastMap;
-use crate::extract::call_arguments::csharp_type;
+use crate::extract::call_arguments::{csharp_type, jvm_type, kotlin_form};
 
 /// Forms of the arguments per byte of the call.
 pub(super) type CallArguments<'f> = FastMap<u32, &'f str>;
@@ -123,14 +123,22 @@ impl Index<'_> {
         targets: &Targets,
         confidence: Confidence,
     ) -> Option<Outcome> {
+        let forms: Vec<&str> = forms.split(',').filter(|form| !form.is_empty()).collect();
+        let names: Vec<Option<&str>> = forms.iter().map(|form| named(form).0).collect();
         let arguments: Vec<Argument<'_>> = forms
-            .split(',')
-            .map(|form| self.argument(file, imports, reference, form))
-            .collect();
-        if arguments
             .iter()
-            .all(|argument| *argument == Argument::Unknown)
-        {
+            .map(|form| self.argument(file, imports, reference, named(form).1))
+            .collect();
+        let receiver_form = (self.file_type(file) == Some(FileType::Kotlin))
+            .then(|| reference.qualifier.as_deref().map(kotlin_form))
+            .flatten()
+            .unwrap_or_default();
+        let receiver = self.argument(file, imports, reference, &receiver_form);
+        let telling = arguments
+            .iter()
+            .chain([&receiver])
+            .any(|argument| *argument != Argument::Unknown);
+        if !telling && names.iter().all(Option::is_none) {
             return None;
         }
         let owner = |symbol: u32| {
@@ -151,8 +159,16 @@ impl Index<'_> {
             let fitting: Vec<(u32, Vec<Fit<'_>>)> = group
                 .iter()
                 .filter(|&&symbol| self.takes(symbol, reference.arity))
+                .filter(|&&symbol| {
+                    extended(&self.symbols[symbol as usize].signature, &reference.name).is_none_or(
+                        |parameter| {
+                            self.passes(file, imports, reference, &receiver, parameter, symbol, &[])
+                                .is_some()
+                        },
+                    )
+                })
                 .filter_map(|&symbol| {
-                    self.fit(file, imports, reference, &arguments, symbol)
+                    self.fit(file, imports, reference, &arguments, &names, symbol)
                         .map(|fit| (symbol, fit))
                 })
                 .collect();
@@ -222,7 +238,11 @@ impl Index<'_> {
 
     /// Whether a method takes this many arguments.
     pub(super) fn takes(&self, symbol: u32, arity: u8) -> bool {
-        if self.file_type(self.symbols[symbol as usize].file) == Some(FileType::CSharp) {
+        let counted = matches!(
+            self.file_type(self.symbols[symbol as usize].file),
+            Some(FileType::CSharp | FileType::Kotlin | FileType::Scala | FileType::Groovy)
+        );
+        if counted {
             let symbol = &self.symbols[symbol as usize];
             // `store.Save(1)` of `Save(this Store store, int id)`
             let extension = symbol.signature.contains("(this ");
@@ -272,7 +292,7 @@ impl Index<'_> {
             self.takes(symbol, reference.arity)
                 && (arguments.is_empty()
                     || self
-                        .fit(file, imports, reference, &arguments, symbol)
+                        .fit(file, imports, reference, &arguments, &[], symbol)
                         .is_some())
         };
         let class = self.symbols[symbol as usize].parent;
@@ -319,16 +339,46 @@ impl Index<'_> {
             };
         };
         let own = self.enclosing_type(file, reference.scope);
+        let kotlin = matches!(
+            self.file_type(file),
+            Some(FileType::Kotlin | FileType::Scala | FileType::Groovy)
+        );
         let mut parts = path.split('.');
         let first = parts.next().unwrap_or_default();
         let mut found = if first == "this" {
             own.map(|class| self.symbols[class as usize].name.as_str())
-        } else if first.ends_with("()") {
+        } else if let Some(called) = first.strip_suffix("()") {
             own.and_then(|class| self.part_type(class, first))
+                // `Row(1)`
+                .or_else(|| {
+                    let class = kotlin && called.starts_with(char::is_uppercase);
+                    (class && self.types_by_name.contains_key(called)).then_some(called)
+                })
+                .or_else(|| kotlin.then(|| self.function_result("", called)).flatten())
+        } else if kotlin && matches!(first, "KClass" | "Class") {
+            Some(first)
         } else {
             self.binding(file, reference.scope, first, reference.line, reference.byte)
                 .filter(|binding| binding.declared)
                 .map(|binding| binding.type_name.as_str())
+                // `val row = Row(1)`
+                .or_else(|| {
+                    let binding = kotlin
+                        .then(|| {
+                            self.binding(
+                                file,
+                                reference.scope,
+                                first,
+                                reference.line,
+                                reference.byte,
+                            )
+                        })
+                        .flatten()?;
+                    let (types, _) = self.binding_type(file, imports, reference.scope, binding)?;
+                    let name = self.symbols[*types.first()? as usize].name.as_str();
+                    let same = |&class: &u32| self.symbols[class as usize].name.as_str() == name;
+                    types.iter().all(same).then_some(name)
+                })
                 .or_else(|| self.field_type(own?, first))
                 // `Color.RED`, `Rows.of(1)`
                 .or_else(|| self.types_by_name.get(first).map(|_| first))
@@ -338,20 +388,55 @@ impl Index<'_> {
                 })
         };
         for part in parts {
-            found = found.and_then(
-                |name| match self.types_by_name.get(simple(name))?.as_slice() {
-                    [only] => self.part_type(*only, part),
+            found = found.and_then(|name| {
+                match self
+                    .types_by_name
+                    .get(simple(name))
+                    .map(|ids| ids.as_slice())
+                {
+                    Some([only]) => self.part_type(*only, part).or_else(|| {
+                        let called = part.strip_suffix("()").filter(|_| kotlin)?;
+                        self.function_result(simple(name), called)
+                    }),
+                    None if kotlin => self.function_result(simple(name), part.strip_suffix("()")?),
                     _ => None,
-                },
-            );
+                }
+            });
         }
         match found.map(simple) {
             Some(name) if !name.is_empty() && !is_variable(name) => {
                 let csharp = self.file_type(file) == Some(FileType::CSharp);
-                Argument::Type(if csharp { csharp_type(name) } else { name })
+                Argument::Type(if csharp {
+                    csharp_type(name)
+                } else if kotlin {
+                    jvm_type(name)
+                } else {
+                    name
+                })
             }
             _ => Argument::Unknown,
         }
+    }
+
+    /// The result that all Kotlin functions `name` outside of a class share, or all that extend the
+    /// type `receiver`: `ClassName` of `fun KClass<*>.asClassName(): ClassName`.
+    fn function_result(&self, receiver: &str, name: &str) -> Option<&str> {
+        let mut results = self
+            .by_name
+            .get(name)?
+            .iter()
+            .filter(|&&function| {
+                let symbol = &self.symbols[function as usize];
+                symbol.kind.is_callable()
+                    && self.file_type(symbol.file) == Some(FileType::Kotlin)
+                    && match extended(&symbol.signature, name) {
+                        Some(extended) => extended == receiver,
+                        None => receiver.is_empty() && symbol.parent == NONE,
+                    }
+            })
+            .map(|function| self.returns.get(function).copied());
+        let first = results.next()??;
+        results.all(|result| result == Some(first)).then_some(first)
     }
 
     /// The type of `name` or `name()` of a class: a field, a constant of an enum, or the result
@@ -421,11 +506,23 @@ impl Index<'_> {
         imports: &Imports,
         reference: &Ref,
         arguments: &[Argument<'_>],
+        names: &[Option<&str>],
         symbol: u32,
     ) -> Option<Vec<Fit<'_>>> {
         let candidate = &self.symbols[symbol as usize];
         let csharp = self.file_type(candidate.file) == Some(FileType::CSharp);
-        let parameters = if csharp {
+        let colon = matches!(
+            self.file_type(candidate.file),
+            Some(FileType::Kotlin | FileType::Scala)
+        );
+        let stated = colon
+            .then(|| colon_parameters(&candidate.signature, &candidate.name))
+            .flatten();
+        let parameters = if colon {
+            stated
+                .as_ref()
+                .map(|list| list.iter().map(|&(_, written)| written).collect())
+        } else if csharp {
             csharp_parameters(&candidate.signature, &candidate.name).map(|mut list| {
                 // `store.Load(1)` of `Load(this Store store, int id)`
                 let through_class = reference.qualifier.as_deref().is_some_and(|qualifier| {
@@ -453,6 +550,8 @@ impl Index<'_> {
         };
         let mut variables = if csharp {
             Vec::new()
+        } else if colon {
+            colon_variables(&candidate.signature)
         } else {
             type_variables(&candidate.signature)
         };
@@ -469,11 +568,21 @@ impl Index<'_> {
                 file, imports, reference, argument, parameter, symbol, &variables,
             )
         };
+        if arguments.is_empty() {
+            return Some(Vec::new());
+        }
         let last = *parameters.last()?;
+        let place = |at: usize| match names.get(at).copied().flatten() {
+            // `f(name = x)` needs a parameter of that name.
+            Some(name) => stated.as_ref().map_or(Some(usize::MAX), |list| {
+                list.iter().position(|&(known, _)| known == name)
+            }),
+            None => Some(at),
+        };
         arguments
             .iter()
             .enumerate()
-            .map(|(at, argument)| match parameters.get(at) {
+            .map(|(at, argument)| match parameters.get(place(at)?) {
                 Some(parameter) if !parameter.ends_with("...") => {
                     Some((passes(argument, parameter)?, *parameter))
                 }
@@ -519,6 +628,7 @@ impl Index<'_> {
                 let value = primitive(parameter).is_some()
                     || FINAL.contains(&parameter)
                     || parameter == "Object"
+                    || matches!(parameter, "List" | "Set" | "Map" | "Collection" | "KClass")
                     || parameter.ends_with("[]");
                 // A lambda is no value of a class of the project.
                 let class = !value && !open && {
@@ -540,6 +650,13 @@ impl Index<'_> {
         };
         if given == parameter {
             return Some(SAME);
+        }
+        // `(Row) -> Unit` takes no value, a cut signature shows no type.
+        if parameter == "Function" {
+            return (given == "Object").then_some(POSSIBLE);
+        }
+        if parameter == "?" {
+            return Some(POSSIBLE);
         }
         if parameter == "Object" || open {
             return Some(POSSIBLE);
@@ -618,7 +735,10 @@ impl Index<'_> {
                 .get(&class)
                 .map_or(&[][..], |ids| ids.as_slice());
             let symbol = &self.symbols[class as usize];
-            let stated = if self.file_type(symbol.file) == Some(FileType::CSharp) {
+            let stated = if matches!(
+                self.file_type(symbol.file),
+                Some(FileType::CSharp | FileType::Kotlin)
+            ) {
                 csharp_parents(&symbol.signature)
             } else {
                 stated_parents(&symbol.signature)
@@ -640,6 +760,108 @@ impl Index<'_> {
         // `class Row extends ArrayList` may be any interface of the platform.
         (wanted.is_none() && platform).then_some(POSSIBLE)
     }
+}
+
+/// The parameter a form is for and the form itself: `name:=String`.
+fn named(form: &str) -> (Option<&str>, &str) {
+    match form.split_once(':') {
+        Some((name, form)) => (Some(name), form),
+        None => (None, form),
+    }
+}
+
+/// `KClass` of `fun KClass<*>.asTypeName()`, the type that a Kotlin function extends.
+fn extended<'t>(signature: &'t str, name: &str) -> Option<&'t str> {
+    let head = &signature[..signature.find(&format!(".{name}("))?];
+    let (_, written) = head.split_once("fun ")?;
+    let mut written = written.trim_start();
+    if written.starts_with('<') {
+        let close = super::chains::closing(written.as_bytes(), 0, b'<', b'>')?;
+        written = written[close + 1..].trim_start();
+    }
+    let end = written.find(['<', '?', ' ']).unwrap_or(written.len());
+    Some(jvm_type(simple(&written[..end])))
+}
+
+/// The names and types of the parameters of a Kotlin or Scala function in the words of Java,
+/// `String...` for a variable number, `Function` for `(Row) -> Unit`; `None` for a signature that
+/// was cut.
+fn colon_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<(&'t str, &'t str)>> {
+    let open = signature
+        .match_indices(name)
+        .map(|(at, _)| at + name.len())
+        .find(|&at| signature[at..].starts_with(['(', '[']))?;
+    let open = open + signature[open..].find('(')?;
+    let close = super::chains::closing(signature.as_bytes(), open, b'(', b')')?;
+    split_colon(&signature[open + 1..close])
+        .into_iter()
+        .map(|parameter| {
+            let Some((name, written)) = parameter.split_once(':') else {
+                // A long signature keeps the names alone.
+                return Some((parameter.split_whitespace().next_back()?, "?"));
+            };
+            let list = name.split_whitespace().any(|word| word == "vararg");
+            let name = name.split_whitespace().next_back()?;
+            let written = written.split(" = ").next()?.trim();
+            let list = list || written.ends_with('*') && !written.ends_with("<*");
+            if written.contains("->") || written.contains("=>") {
+                return Some((name, if list { "?..." } else { "Function" }));
+            }
+            let end = written
+                .find(['<', '[', '?', '*', ' '])
+                .unwrap_or(written.len());
+            let class = jvm_type(simple(&written[..end]));
+            if !list {
+                return Some((name, class));
+            }
+            Some((
+                name,
+                match class {
+                    "String" => "String...",
+                    "Object" => "Object...",
+                    _ => "?...",
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The parts between top-level commas; the arrow of `(Row) -> Unit` closes no bracket.
+fn split_colon(list: &str) -> Vec<&str> {
+    let (mut depth, mut start, mut before) = (0_i32, 0, ' ');
+    let mut parts = Vec::new();
+    for (at, ch) in list.char_indices() {
+        match ch {
+            '(' | '<' | '[' | '{' => depth += 1,
+            '>' if matches!(before, '-' | '=') => {}
+            ')' | '>' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(list[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+        before = ch;
+    }
+    parts.push(list[start..].trim());
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// The type parameters of `fun <T : Row> of(...)` and `def of[T](...)`.
+fn colon_variables(signature: &str) -> Vec<&str> {
+    let text = match (signature.split_once("fun <"), signature.split_once("def ")) {
+        (Some((_, rest)), _) => rest,
+        (None, Some((_, rest))) => match rest.split_once('[') {
+            Some((name, rest)) if !name.contains('(') => rest,
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    split_list(text.split(['>', ']']).next().unwrap_or_default())
+        .into_iter()
+        .filter_map(|part| part.split([':', ' ', '<']).find(|word| !word.is_empty()))
+        .collect()
 }
 
 /// `T`, `E1`: a type parameter, not a class.
@@ -924,6 +1146,40 @@ mod tests {
             csharp_parents("public class A<T> : b.B<T>, IC where T : D"),
             ["B", "IC"]
         );
+    }
+
+    #[test]
+    fn kotlin_signatures_name_their_parameters() {
+        for (signature, expected) in [
+            (
+                "public fun of(a: Int, b: KClass<*>, c: a.Row? = null, vararg d: Any): Row",
+                Some(vec![
+                    ("a", "int"),
+                    ("b", "KClass"),
+                    ("c", "Row"),
+                    ("d", "Object..."),
+                ]),
+            ),
+            (
+                "fun <T : Any> List<T>.of(block: (T) -> Unit, rows: Map<String, Row>)",
+                Some(vec![("block", "Function"), ("rows", "Map")]),
+            ),
+            (
+                "def of[T](a: T, b: String*)",
+                Some(vec![("a", "T"), ("b", "String...")]),
+            ),
+            (
+                "fun of(name, vararg rest)",
+                Some(vec![("name", "?"), ("rest", "?")]),
+            ),
+            ("fun of(a: Int, b", None),
+        ] {
+            assert_eq!(colon_parameters(signature, "of"), expected, "{signature}");
+        }
+        assert_eq!(colon_variables("fun <T : Any, R> of(a: T)"), ["T", "R"]);
+        assert_eq!(extended("fun KClass<*>.of(a: Int)", "of"), Some("KClass"));
+        assert_eq!(extended("fun <T> a.Row<T>.of()", "of"), Some("Row"));
+        assert_eq!(extended("fun of()", "of"), None);
     }
 
     #[test]

@@ -22,7 +22,13 @@ mod julia;
 mod jvm;
 mod known;
 pub mod modules;
-#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-kotlin",
+    feature = "lang-scala",
+    feature = "lang-groovy"
+))]
 mod overloads;
 mod python;
 mod python_types;
@@ -68,7 +74,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 263;
+pub const RESOLVE_VERSION: u32 = 264;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3113,7 +3119,13 @@ impl<'a> Index<'a> {
         // load for every ref of this file (TASK 223 profile).
         let file_type = self.input.files[file as usize].file_type;
         let _memory = FileMemory::start();
-        #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+        #[cfg(any(
+            feature = "lang-java",
+            feature = "lang-csharp",
+            feature = "lang-kotlin",
+            feature = "lang-scala",
+            feature = "lang-groovy"
+        ))]
         let call_arguments = overloads::call_arguments(facts);
         let styled = facts
             .imports
@@ -3628,7 +3640,13 @@ impl<'a> Index<'a> {
             if jvm::is_dotnet(file_type) {
                 outcome = self.seen_targets(file, outcome);
             }
-            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            #[cfg(any(
+                feature = "lang-java",
+                feature = "lang-csharp",
+                feature = "lang-kotlin",
+                feature = "lang-scala",
+                feature = "lang-groovy"
+            ))]
             if matches!(file_type, Some(FileType::Java | FileType::CSharp))
                 && reference.kind == RefKind::Call
                 && reference.arity != facts::NO_ARITY
@@ -3644,11 +3662,21 @@ impl<'a> Index<'a> {
             {
                 *target = inherited;
             }
-            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+            #[cfg(any(
+                feature = "lang-java",
+                feature = "lang-csharp",
+                feature = "lang-kotlin",
+                feature = "lang-scala",
+                feature = "lang-groovy"
+            ))]
             if reference.kind == RefKind::Call
                 && let Outcome::Targets(targets, confidence) = &outcome
                 && targets.len() > 1
-                && let Some(forms) = call_arguments.get(&reference.byte)
+                && let Some(forms) = call_arguments
+                    .get(&reference.byte)
+                    .copied()
+                    // `Row::class.asTypeName()`: the receiver tells extensions apart.
+                    .or_else(|| (file_type == Some(FileType::Kotlin)).then_some(""))
                 && let Some(chosen) =
                     self.matching_overloads(file, imports, reference, forms, targets, *confidence)
             {

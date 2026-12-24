@@ -3874,3 +3874,76 @@ fn php_values_reach_their_methods() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Kotlin, Scala and Groovy: the types and the names of the arguments choose one overload.
+#[test]
+fn arguments_choose_the_overload_in_other_jvm_languages() -> TestResult {
+    let root = support::exclusive_dir("receiver-jvm-overloads")?;
+    write(
+        &root,
+        &[(
+            "src/Spec.kt",
+            "package shop\nimport kotlin.reflect.KClass\nopen class TypeName\nclass ClassName(val name: String) : TypeName()\nfun KClass<*>.asClassName(): ClassName = ClassName(\"a\")\nclass Spec {\n  fun returns(type: TypeName, doc: Int = 1): Spec = this\n  fun returns(type: KClass<*>): Spec = this\n  fun returns(type: KClass<*>, doc: String, vararg rest: Any): Spec = this\n  fun tag(key: String, rows: List<String>): Spec = this\n  fun tag(key: String, block: (Int) -> Unit): Spec = this\n  fun size(a: Int): Spec = this\n  fun size(b: Int, c: Int = 2): Spec = this\n}\n",
+        )],
+    )?;
+    for (body, expected) in [
+        (
+            "spec.returns(ClassName(\"b\"))",
+            &["returns src/Spec.kt:7"][..],
+        ),
+        ("spec.returns(String::class)", &["returns src/Spec.kt:8"]),
+        (
+            "spec.returns(String::class, \"doc\", 1)",
+            &["returns src/Spec.kt:9"],
+        ),
+        (
+            "spec.returns(String::class.asClassName())",
+            &["returns src/Spec.kt:7"],
+        ),
+        (
+            "val name = ClassName(\"c\")\n  spec.returns(name)",
+            &["returns src/Spec.kt:7"],
+        ),
+        ("spec.tag(\"a\") { it }", &["tag src/Spec.kt:11"]),
+        ("spec.tag(\"a\", listOf(\"b\"))", &["tag src/Spec.kt:10"]),
+        ("spec.size(b = 1)", &["size src/Spec.kt:13"]),
+        (
+            "spec.size(unknown())",
+            &["size src/Spec.kt:12?", "size src/Spec.kt:13?"],
+        ),
+    ] {
+        let source = format!("package shop\nfun run(spec: Spec) {{\n  {body}\n}}\n");
+        write(&root, &[("src/Use.kt", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .filter(|target| target.starts_with(['r', 't', 's']))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    write(
+        &root,
+        &[
+            (
+                "other/Row.scala",
+                "package depot\nclass Row {\n  def sell(a: Int): Row = this\n  def sell(a: String, b: String*): Row = this\n}\nobject Use {\n  def runs(row: Row): Row = row.sell(\"a\", \"b\")\n  def walks(row: Row): Row = row.sell(1)\n}\n",
+            ),
+            (
+                "groovy/Cell.groovy",
+                "package cells\nclass Cell {\n  Cell put(String a) { this }\n  Cell put(List a) { this }\n  Cell keeps() { this.put('ab') }\n}\n",
+            ),
+        ],
+    )?;
+    for (caller, expected) in [
+        ("runs", "sell other/Row.scala:4"),
+        ("walks", "sell other/Row.scala:3"),
+        ("keeps", "put groovy/Cell.groovy:3"),
+    ] {
+        let mut found = targets(&root, caller)?;
+        found.retain(|target| target.starts_with(['s', 'p']));
+        assert_eq!(found, [expected], "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

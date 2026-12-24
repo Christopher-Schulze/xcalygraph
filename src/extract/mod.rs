@@ -5,7 +5,13 @@ mod bindings;
 mod build_manifests;
 #[cfg(feature = "lang-c")]
 mod c_specifiers;
-#[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-kotlin",
+    feature = "lang-scala",
+    feature = "lang-groovy"
+))]
 pub mod call_arguments;
 mod config;
 mod constant_reads;
@@ -155,7 +161,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 306;
+const EXTRACTION_VERSION: u32 = 307;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -636,8 +642,21 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     if record.file_type == Some(FileType::Python) && facts.coverage == Coverage::Complete {
         python_types::add(content, &spans, &mut facts);
     }
-    #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
-    if let Some(file_type @ (FileType::Java | FileType::CSharp)) = record.file_type {
+    #[cfg(any(
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-kotlin",
+        feature = "lang-scala",
+        feature = "lang-groovy"
+    ))]
+    if let Some(
+        file_type @ (FileType::Java
+        | FileType::CSharp
+        | FileType::Kotlin
+        | FileType::Scala
+        | FileType::Groovy),
+    ) = record.file_type
+    {
         call_arguments::add(file_type, &String::from_utf8_lossy(content), &mut facts);
     }
     #[cfg(feature = "lang-csharp")]
