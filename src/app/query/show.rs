@@ -613,6 +613,18 @@ pub fn neighbours(index: &Index, filter: &Filter, writer: &mut Writer, node: u32
         Some(node),
         CARD_INDENT,
     );
+    for edge in incoming.iter().filter(|edge| is_route(index, edge.node)) {
+        let callers = edges(index, filter, index.derived.incoming(edge.node), &INCOMING);
+        relation(
+            index,
+            writer,
+            ("<", "in"),
+            &callers,
+            cap,
+            Some(edge.node),
+            CARD_INDENT + 1,
+        );
+    }
     let outgoing = edges(index, filter, index.derived.outgoing(node), &OUTGOING);
     relation(
         index,
@@ -623,6 +635,14 @@ pub fn neighbours(index: &Index, filter: &Filter, writer: &mut Writer, node: u32
         None,
         CARD_INDENT,
     );
+}
+
+/// A route of a framework (`POST /api/posts`) stands for its handler: whoever uses it, uses the
+/// handler.
+fn is_route(index: &Index, node: u32) -> bool {
+    matches!(index.node(node), Node::Symbol(symbol)
+        if symbol.kind() == crate::domain::facts::SymKind::Op
+            && index.label(node).contains(" /"))
 }
 
 fn relation(
@@ -786,10 +806,11 @@ fn traverse(
     let node = index.derived.interface_canonical(node);
     let mut seen: HashSet<u32> = HashSet::from([node]);
     let mut written = 0usize;
-    let mut stack: Vec<(u32, usize)> = vec![(node, 0)];
+    // Node, indentation and hops; a route is no hop of its own.
+    let mut stack: Vec<(u32, usize, usize)> = vec![(node, 0, 0)];
     let mut pending_total = 0usize;
-    while let Some((current, level)) = stack.pop() {
-        if level >= depth.max(1) {
+    while let Some((current, level, hops)) = stack.pop() {
+        if hops >= depth.max(1) {
             continue;
         }
         let found: Vec<_> = index
@@ -832,7 +853,8 @@ fn traverse(
             children.push(target);
         }
         for child in children.into_iter().rev() {
-            stack.push((child, level + 1));
+            let hop = usize::from(direction == Direction::Out || !is_route(index, child));
+            stack.push((child, level + 1, hops + hop));
         }
     }
     writer.skip(pending_total);

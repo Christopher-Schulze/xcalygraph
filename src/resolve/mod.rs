@@ -20,6 +20,7 @@ mod known;
 pub mod modules;
 mod python;
 mod python_types;
+mod routes;
 mod rust;
 mod rust_values;
 mod surface;
@@ -59,7 +60,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 249;
+pub const RESOLVE_VERSION: u32 = 250;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -86,6 +87,8 @@ struct Index<'a> {
     /// First global symbol id of each file.
     base: Vec<u32>,
     symbols: Vec<GraphSymbol>,
+    /// The file-based routes, per application.
+    applications: Vec<routes::Application<'a>>,
     /// Physical interface declaration to the first declaration of its verified group.
     interface_canonical: HashMap<u32, u32>,
     /// `.d.ts` function declaration to its unique, source-identity-matched implementation.
@@ -743,8 +746,10 @@ impl<'a> Index<'a> {
                 });
             }
         }
+        let applications = routes::applications(input);
         let mut index = Self {
             input,
+            applications,
             modules,
             base,
             symbols,
@@ -3067,7 +3072,13 @@ impl<'a> Index<'a> {
                 .then(|| self.python_import_reference(file, facts, imports, reference))
                 .flatten()
             };
-            let mut outcome = if file_type == Some(FileType::Lua)
+            let mut outcome = if let Some(purpose) = reference
+                .qualifier
+                .as_deref()
+                .and_then(|qualifier| qualifier.strip_prefix(facts::ROUTE_USE))
+            {
+                self.route_use(file, reference, purpose)
+            } else if file_type == Some(FileType::Lua)
                 && let Some(alias) = reference
                     .qualifier
                     .as_deref()

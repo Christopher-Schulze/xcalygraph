@@ -15,6 +15,7 @@ mod declared_names;
 mod declared_types;
 mod filesystem_coverage;
 mod former_name;
+mod framework_routes;
 mod go_field_shadow;
 mod go_multiple_fields;
 mod go_promoted_methods;

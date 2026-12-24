@@ -32,6 +32,7 @@ Each entry names the evidence that moves it into the spec.
 | MCP server | an agent host that cannot run CLI commands, or an evaluation showing better results than CLI plus skill |
 | Query daemon / resident memory index | freshness or startup cost misses the latency targets on reference corpora |
 | Leiden communities, surprising cross-community edges | evaluation shows module structure insufficient for orientation questions |
+| Query keys as relations (`invalidateQueries({ queryKey: ["posts"] })` to the queries under that key) | a project that writes the keys literally; bulletproof-react, the only one of 48 with such keys, shares them through functions that the graph already follows |
 | Multi-repository graph | an owner workflow that needs cross-repository queries |
 | Audio and video transcription, image OCR and captioning | a local engine without runtime dependencies plus an evaluation showing agent value |
 | Live database schema introspection | an owner workflow where schema files in the tree are insufficient |

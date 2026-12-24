@@ -1494,6 +1494,14 @@ fn render(
         }
         for &node in &frontier {
             let chain_exact = exact_of[&node];
+            // `authConfig.registerFn` that nobody calls by name: whoever gets the object may.
+            if let Some(object) = passed_object(index, node)
+                && let std::collections::hash_map::Entry::Vacant(slot) = depth_of.entry(object)
+            {
+                slot.insert(depth);
+                exact_of.insert(object, false);
+                layer.push(object);
+            }
             for edge in index.derived.incoming(node) {
                 if incomplete_current.contains(index.path_of(edge.node)) {
                     continue;
@@ -1890,6 +1898,22 @@ fn more(writer: &mut Writer, count: usize, what: &str) {
     ) {
         writer.skip(count.saturating_sub(1));
     }
+}
+
+/// The object constant around a member without users of its own.
+fn passed_object(index: &Index, node: u32) -> Option<u32> {
+    let Node::Symbol(member) = index.node(node) else {
+        return None;
+    };
+    let incoming = index.derived.incoming(node);
+    let used = incoming.iter().any(|edge| AFFECTING.contains(&edge.kind()));
+    if member.parent == u32::MAX || used {
+        return None;
+    }
+    let Node::Symbol(object) = index.node(member.parent) else {
+        return None;
+    };
+    matches!(object.kind(), SymKind::Const | SymKind::Var).then_some(member.parent)
 }
 
 fn is_test(index: &Index, node: u32) -> bool {

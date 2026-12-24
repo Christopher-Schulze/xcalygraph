@@ -296,8 +296,35 @@ fn top_level(symbols: &[Symbol], name: &str) -> Option<u32> {
         .and_then(|index| u32::try_from(index).ok())
 }
 
-/// Reads the types that `path` states in comments and bodies.
+/// Reads the types that `path` states in comments and bodies, and the routes it names.
 pub(super) fn read(
+    path: &str,
+    source: &[u8],
+    tokens: Option<&[Token]>,
+    symbols: &[Symbol],
+    scope_of: &dyn Fn(usize) -> Option<u32>,
+) -> Stated {
+    let text = std::str::from_utf8(source).unwrap_or_default();
+    let names_path = (is_javascript(path) || super::bindings::javascript(path))
+        && super::route_uses::names_path(text);
+    let lexed: Vec<Token>;
+    let tokens = match tokens {
+        None if names_path => {
+            lexed = Lexer::new_ts(source).collect();
+            Some(lexed.as_slice())
+        }
+        tokens => tokens,
+    };
+    let mut stated = types(path, source, tokens, symbols, scope_of);
+    if names_path && let Some(tokens) = tokens {
+        let scope_of = |token: &Token| scope_of(token.start as usize);
+        let uses = super::route_uses::find(text, tokens, &scope_of);
+        stated.refs.extend(uses);
+    }
+    stated
+}
+
+fn types(
     path: &str,
     source: &[u8],
     tokens: Option<&[Token]>,

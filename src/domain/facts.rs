@@ -457,6 +457,10 @@ pub const TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX: &str = "typescript_intersec
 #[cfg(feature = "lang-cpp")]
 pub const CPP_INITIALIZER: &str = "::initializer";
 
+/// Qualifier of a path that names a route (`/api/posts/*`), followed by its purpose: a method,
+/// `page` or nothing, with `?` where only a convention tells it.
+pub const ROUTE_USE: &str = "silphscope:route:";
+
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]

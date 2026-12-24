@@ -66,6 +66,8 @@ mod html;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod js_parts;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+mod js_patterns;
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod js_types;
 pub mod json;
 pub mod lang;
@@ -83,7 +85,9 @@ pub mod python_types;
 mod query_cost;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod require;
-mod routes;
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+mod route_uses;
+pub(crate) mod routes;
 mod sections;
 pub mod sfc;
 mod sql;
@@ -117,7 +121,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 291;
+const EXTRACTION_VERSION: u32 = 292;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -635,11 +639,16 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     {
         marked_constants::add(file_type, content, &spans, &mut facts);
     }
-    if matches!(
+    let is_script = matches!(
         record.file_type,
         Some(FileType::TypeScript | FileType::JavaScript)
-    ) && matches!(record.role, Role::Src | Role::Gen)
-    {
+    );
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    if is_script && record.role != Role::Gen {
+        let text = String::from_utf8_lossy(content);
+        js_patterns::add(&text, &mut facts);
+    }
+    if is_script && matches!(record.role, Role::Src | Role::Gen) {
         let text = String::from_utf8_lossy(content);
         routes::add(&record.path, &text, None, &mut facts);
         css::class_usages(&record.path, &text, &mut facts);

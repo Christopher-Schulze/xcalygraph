@@ -138,6 +138,8 @@ pub fn extract(record: &FileRecord, content: &[u8], capture_identities: bool) ->
             }
         }
     }
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    super::route_uses::add(&text, component, &mut facts);
     super::routes::add(&record.path, &text, Some(component), &mut facts);
     if capture_identities {
         identities.resize(facts.symbols.len(), None);

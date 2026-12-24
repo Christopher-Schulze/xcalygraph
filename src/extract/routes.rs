@@ -8,7 +8,7 @@
 
 use crate::domain::facts::{Facts, NO_ARITY, Ref, RefKind, SymKind, Symbol};
 
-const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const SCRIPT_EXTENSIONS: [&str; 6] = ["ts", "tsx", "js", "jsx", "mjs", "mts"];
 /// Next.js App Router files that render a route segment, and metadata files (`robots.ts`).
 const APP_FILES: [&str; 15] = [
@@ -212,6 +212,23 @@ fn classify(path: &str) -> Option<(String, Handlers)> {
         Handlers::Default("page")
     };
     Some((route, handlers))
+}
+
+/// Folder of the application that a route file belongs to, with a trailing `/`; empty for the
+/// project root.
+pub fn application(path: &str) -> Option<&str> {
+    let dirs: Vec<&str> = path.split('/').collect();
+    let dirs = &dirs[..dirs.len() - 1];
+    let start = ["routes", "app", "pages"]
+        .iter()
+        .filter_map(|name| framework_root(dirs, name))
+        .min()?;
+    let start = if start > 0 && dirs[start - 1] == "src" {
+        start - 1
+    } else {
+        start
+    };
+    Some(&path[..dirs[..start].iter().map(|dir| dir.len() + 1).sum()])
 }
 
 /// Whether an App Router file named like a generic component (`loading`, `not-found`, `icon`)

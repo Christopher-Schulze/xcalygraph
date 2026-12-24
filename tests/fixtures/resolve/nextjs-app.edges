@@ -26,4 +26,5 @@ src/lib/products.createProduct -uses-> src/lib/products.Product @14
 src/lib/products.getProduct -uses-> src/lib/products.Product @6
 src/lib/products.listProducts -calls-> src/lib/products.getProduct @11
 src/lib/products.listProducts -uses-> src/lib/products.Product @10
+src/middleware.config -uses?-> page /products/[id] @5
 src/pages/api/legacy.handler -calls-> src/lib/products.listProducts @4
