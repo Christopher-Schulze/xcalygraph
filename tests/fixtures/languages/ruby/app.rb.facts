@@ -14,4 +14,7 @@ ref 8 Call find qualifier=repository scope=run args=1
 ref 8 Call report qualifier=- scope=run args=2
 ref 16 Call new qualifier=Struct scope=Row args=1
 bind 5 "repository": Store::MemoryRepository declared scope=run
+bind 4 "": report() declared scope=run
+bind 11 "": puts() declared scope=report
+bind 7 "url": ENV.fetch() inferred scope=run
 env 7 APP_URL access=read scope=run

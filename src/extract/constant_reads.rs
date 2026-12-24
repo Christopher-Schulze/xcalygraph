@@ -16,6 +16,7 @@ use super::engine::Spans;
     feature = "lang-kotlin",
     feature = "lang-objc",
     feature = "lang-php",
+    feature = "lang-ruby",
     feature = "lang-scala",
     feature = "lang-swift",
     feature = "lang-zig"
@@ -232,6 +233,7 @@ impl<'s> Reader<'s> {
     feature = "lang-kotlin",
     feature = "lang-objc",
     feature = "lang-php",
+    feature = "lang-ruby",
     feature = "lang-scala",
     feature = "lang-swift",
     feature = "lang-zig"

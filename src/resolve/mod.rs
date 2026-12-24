@@ -27,6 +27,7 @@ mod overloads;
 mod python;
 mod python_types;
 mod routes;
+mod ruby;
 mod rust;
 mod rust_values;
 mod surface;
@@ -67,7 +68,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 260;
+pub const RESOLVE_VERSION: u32 = 261;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -169,6 +170,7 @@ struct Index<'a> {
     python_exports: Mutex<PythonExports>,
     /// What each Python file states about its values, read when a receiver needs it.
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
+    ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
     #[cfg(feature = "lang-cpp")]
     cpp_files: Vec<std::sync::OnceLock<cpp_values::CppFile<'a>>>,
     /// Implementations of abstract types and supertypes of concrete ones.
@@ -485,6 +487,7 @@ impl<'a> Index<'a> {
     #[cfg(feature = "lang-typescript")]
     fn rebuild_tables_and_imports(&mut self) {
         self.by_module.clear();
+        self.ruby = std::sync::OnceLock::new();
         self.rust_reexporting.clear();
         self.methods.clear();
         self.types.clear();
@@ -822,6 +825,7 @@ impl<'a> Index<'a> {
                 })
                 .collect(),
             by_module: HashMap::default(),
+            ruby: std::sync::OnceLock::new(),
             rust_reexporting: HashMap::default(),
             methods: HashMap::default(),
             types: HashMap::default(),
@@ -1759,6 +1763,9 @@ impl<'a> Index<'a> {
 
     /// Methods and associated items `name` of a type, including those of its supertypes.
     fn members(&self, type_symbol: u32, name: &str) -> Ids {
+        if self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Ruby) {
+            return self.ruby_members(type_symbol, name);
+        }
         let mut found = self.members_beside_aliases(type_symbol, name);
         if found.is_empty() {
             found = self.alias_members(type_symbol, name);
@@ -2099,6 +2106,11 @@ impl<'a> Index<'a> {
             return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
         let name = container.as_deref().unwrap_or(name);
+        if self.file_type(file) == Some(FileType::Ruby)
+            && let Some(found) = self.ruby_constant(file, scope, name)
+        {
+            return Some((found, Confidence::Exact));
+        }
         if self.file_type(file) == Some(FileType::Zig)
             && let Some(mut found) = self.zig_type(file, scope, name)
         {
@@ -3573,6 +3585,13 @@ impl<'a> Index<'a> {
             {
                 outcome = self.beam_call(file, imports, reference, outcome);
             }
+            if file_type == Some(FileType::Ruby)
+                && reference.qualifier.is_none()
+                && matches!(reference.kind, RefKind::Call | RefKind::Value)
+                && self.ruby_bare_call(file, reference).is_none()
+            {
+                outcome = self.ruby_guess(file, outcome);
+            }
             if file_type == Some(FileType::Dart) {
                 outcome = self.dart_private(file, &reference.name, outcome);
             }
@@ -4886,6 +4905,11 @@ impl<'a> Index<'a> {
     }
 
     fn resolve_supertype(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
+        if self.file_type(file) == Some(FileType::Ruby)
+            && let Some(outcome) = self.ruby_class_call(file, reference)
+        {
+            return outcome;
+        }
         let name = match &reference.qualifier {
             Some(qualifier) if self.file_type(file) == Some(FileType::Rust) => {
                 format!("{qualifier}::{}", reference.name)
@@ -4950,6 +4974,13 @@ impl<'a> Index<'a> {
             } else {
                 pick_members(self, found, Confidence::Exact, reference.arity)
             };
+        }
+        if self.file_type(file) == Some(FileType::Ruby)
+            && let Some(outcome) = self
+                .ruby_class_call(file, reference)
+                .or_else(|| self.ruby_bare_call(file, reference))
+        {
+            return outcome;
         }
         // Zig `httpz.Request.init(x)`, from file to file to the type.
         if self.file_type(file) == Some(FileType::Zig)
@@ -6100,6 +6131,11 @@ impl<'a> Index<'a> {
         {
             return Outcome::External;
         }
+        if self.file_type(file) == Some(FileType::Ruby)
+            && let Some(outcome) = self.ruby_bare_call(file, reference)
+        {
+            return outcome;
+        }
         let select = |mut found: Ids, confidence| {
             let python = self.file_type(file) == Some(FileType::Python);
             if python || confidence == Confidence::Inferred {
@@ -6641,7 +6677,9 @@ impl<'a> Index<'a> {
         };
         if go
             || stated.is_some()
-            || is_identifier(head)
+            || (is_identifier(head)
+                || head.strip_prefix('@').is_some_and(is_identifier)
+                    && self.file_type(file) == Some(FileType::Ruby))
                 && chain[1..]
                     .iter()
                     .all(|segment| is_identifier(segment) || tuple_field(segment))
@@ -6939,6 +6977,14 @@ impl<'a> Index<'a> {
         {
             return self.beam_overloads(candidates, arity);
         }
+        let ruby = candidates.first().is_some_and(|&first| {
+            self.file_type(self.symbols[first as usize].file) == Some(FileType::Ruby)
+        });
+        let taking = ruby.then(|| self.ruby_taking(candidates, arity));
+        let (candidates, arity) = match &taking {
+            Some(taking) => (taking.as_slice(), facts::NO_ARITY),
+            None => (candidates, arity),
+        };
         // C-family declarations and verified TypeScript declaration pairs defer to definitions;
         // unpaired TypeScript declaration files stay distinct.
         let preferred = prefer_definitions(self, candidates);
@@ -6987,6 +7033,13 @@ impl<'a> Index<'a> {
                 .is_some_and(|path| self.rust_external_path(file, imports, path))
         {
             return true;
+        }
+        if self.file_type(file) == Some(FileType::Ruby)
+            && callee
+                .strip_suffix(".new")
+                .is_some_and(|class| self.ruby_constant(file, scope, class).is_some())
+        {
+            return false;
         }
         let Some(_guard) = DepthGuard::enter() else {
             return false;
@@ -7043,6 +7096,35 @@ impl<'a> Index<'a> {
     ) -> Receiver {
         if self.file_type(file) == Some(FileType::Go) {
             return self.go_receiver(file, imports, reference, &chain.join("."));
+        }
+        // Ruby `app.call` where `app` is a method and no local.
+        if self.file_type(file) == Some(FileType::Ruby)
+            && chain[0].starts_with(|ch: char| ch.is_ascii_lowercase() || ch == '_')
+            && !matches!(chain[0], "self" | "super")
+            && self
+                .binding(
+                    file,
+                    reference.scope,
+                    chain[0],
+                    reference.line,
+                    reference.byte,
+                )
+                .is_none()
+        {
+            let steps: smallvec::SmallVec<[chains::Step<'_>; 4]> = chain
+                .iter()
+                .enumerate()
+                .map(|(at, name)| chains::Step {
+                    name,
+                    call: at == 0,
+                    tries: 0,
+                    callback: "",
+                })
+                .collect();
+            return match self.chain_type(file, imports, reference, &steps) {
+                Ok(types) => Receiver::Known(types, Confidence::Inferred),
+                Err(_) => Receiver::Unknown,
+            };
         }
         let scope = reference.scope;
         let head = chain[0];
@@ -7718,6 +7800,18 @@ impl<'a> Index<'a> {
             return self
                 .rust_project_types(self.rust_binding(file, imports, scope, binding))
                 .ok()
+                .map(|types| (types, Confidence::Inferred));
+        }
+        // Ruby `Rack::MockRequest.new()` is one.
+        if self.file_type(file) == Some(FileType::Ruby)
+            && let Some(class) = binding.type_name.strip_suffix(".new()")
+            && let Some(types) = self.ruby_constant(file, scope, class)
+        {
+            return Some((types, confidence));
+        }
+        if let Some(call) = binding.type_name.strip_prefix(facts::YIELD_PREFIX) {
+            return self
+                .ruby_yielded(file, imports, scope, binding, call.strip_suffix("()")?)
                 .map(|types| (types, Confidence::Inferred));
         }
         let awaited = binding.type_name.strip_prefix("await:");
@@ -8528,6 +8622,7 @@ impl<'a> Index<'a> {
         self.by_name = HashMap::default();
         self.types_by_name = HashMap::default();
         self.by_module = HashMap::default();
+        self.ruby = std::sync::OnceLock::new();
         self.types = HashMap::default();
         self.file_imports = Vec::new();
         let symbol_count = self.symbols.len() as u32;
@@ -9684,10 +9779,11 @@ fn scope_chain(facts: &Facts, scope: Option<u32>) -> impl Iterator<Item = u32> {
 
 /// Splits `pkg.Name` or `a::b::Name` at the last separator.
 fn split_qualified(name: &str) -> Option<(&str, &str)> {
-    if let Some((qualifier, last)) = name.rsplit_once("::") {
-        return Some((qualifier, last));
+    match name.rsplit_once("::") {
+        // `Rack::MockRequest.new().get` ends at the dot.
+        Some((qualifier, last)) if !last.contains('.') => Some((qualifier, last)),
+        _ => name.rsplit_once('.'),
     }
-    name.rsplit_once('.')
 }
 
 fn is_identifier(text: &str) -> bool {
@@ -10002,7 +10098,7 @@ fn names_superclass(language: FileType, word: &str) -> bool {
     use FileType::*;
     match language {
         JavaScript | TypeScript | Vue | Svelte | Astro | Java | Kotlin | Scala | Groovy | Swift
-        | Dart => word == "super",
+        | Dart | Ruby => word == "super",
         CSharp => word == "base",
         VbNet => word.eq_ignore_ascii_case("MyBase"),
         Php => word == "parent",

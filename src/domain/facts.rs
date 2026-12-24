@@ -388,6 +388,8 @@ pub const JS_PART_SYMBOL_IDENTITY: &str = "js:part:";
 /// A binding takes the type of an expression (Objective-C `__typeof__`, Go field selection,
 /// name taken out of a JavaScript object).
 pub const TYPEOF_PREFIX: &str = "typeof:";
+/// What a Ruby method hands to the block of its call: `yield:store.open()`.
+pub const YIELD_PREFIX: &str = "yield:";
 /// What a test of an ECMAScript name says about its type: `is isDisk` for `isDisk(x)`,
 /// `is x.isDisk()`, `assertis assertDisk`, `of Disk` for `instanceof`, `eq kind 'disk'|'tape'`
 /// for a member. A leading `!` marks a failed test, ` || ` joins alternatives.

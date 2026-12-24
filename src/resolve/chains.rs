@@ -149,6 +149,7 @@ fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
             match bytes[position] {
                 byte if byte.is_ascii_alphanumeric()
                     || matches!(byte, b'_' | b'#' | b'$')
+                    || byte == b'@' && position == start
                     || byte >= 0x80 =>
                 {
                     position += 1;
@@ -356,6 +357,8 @@ impl Index<'_> {
             let (result, _) = self.rust_result(file, scope, result);
             let result = crate::extract::engine::type_name(result);
             self.resolve_type(file, None, scope, &result)
+        } else if self.file_type(file) == Some(FileType::Ruby) {
+            self.ruby_result(file, scope, result)
         } else if self.file_type(file) == Some(FileType::Python)
             && !result.split('.').all(is_identifier)
         {
@@ -364,6 +367,32 @@ impl Index<'_> {
         } else {
             self.resolve_type(file, None, scope, result)
         }
+    }
+
+    /// The last expression of a Ruby method, read at the end of the method.
+    pub(super) fn ruby_result(
+        &self,
+        file: u32,
+        scope: Option<u32>,
+        result: &str,
+    ) -> Option<(Ids, Confidence)> {
+        let imports = self.file_imports.get(file as usize)?;
+        let method = self.facts(file)?.symbols.get(scope? as usize)?;
+        if result == "self" {
+            return self
+                .owner_type(file, scope)
+                .map(|types| (types, Confidence::Inferred));
+        }
+        let binding = Binding {
+            scope,
+            name: String::new().into(),
+            type_name: result.into(),
+            line: method.end_line,
+            visibility: None,
+            value_byte: facts::NO_BYTE,
+            declared: false,
+        };
+        self.binding_type(file, imports, scope, &binding)
     }
 
     /// The declared result type of a member named `name` of one of `types`, in its own file.
@@ -487,6 +516,15 @@ impl Index<'_> {
             })
             .flatten()
             .or_else(|| self.member_result(types, step.name))
+            .or_else(|| {
+                // Ruby `Row.new` is a row.
+                (step.name == "new"
+                    && types.iter().all(|&part| {
+                        let part = &self.symbols[part as usize];
+                        part.kind.is_type() && self.file_type(part.file) == Some(FileType::Ruby)
+                    }))
+                .then(|| types.clone())
+            })
             .or_else(|| {
                 step.call
                     .then(|| self.called_field(types, step.name))

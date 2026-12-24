@@ -3723,3 +3723,70 @@ fn an_erlang_library_header_is_followed() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Ruby: values carry the class of `new` through methods, instance variables and blocks; constants
+/// follow the modules around them; an opened class is one class.
+#[test]
+fn ruby_values_reach_their_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-ruby-values")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/row.rb",
+                "module Shop\n  class Row\n    module Helpers\n      def low; end\n    end\n    include Shop::Row::Helpers\n    def initialize(a)\n    end\n    def sell(a, *b); end\n    def pos=(a); end\n    def GET; end\n  end\nend\n",
+            ),
+            (
+                "lib/other.rb",
+                "module Shop\n  class Other\n    module Helpers\n      def low; end\n    end\n    def sell(a); end\n    def GET; end\n    def store; end\n    def pos=(a); end\n  end\nend\n",
+            ),
+            (
+                "lib/store.rb",
+                "module Shop\n  class Store\n    def initialize\n      @row = Row.new(1)\n    end\n    def load(a)\n      Row.new(a)\n    ensure\n      a.close\n    end\n    def get(a) load(a) end\n    def each_row\n      yield Row.new(1)\n    end\n    def keep\n      @row.sell(1)\n    end\n    private\n    def check(a); end\n  end\nend\n",
+            ),
+            (
+                "lib/store_more.rb",
+                "module Shop\n  class Store\n    def more\n      check(1)\n    end\n    def sell(a)\n      super\n    end\n  end\nend\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        (
+            "Shop::Store.new.get(1).sell 1, 2",
+            &["get lib/store.rb:11", "sell lib/row.rb:9"][..],
+        ),
+        (
+            "row = Shop::Store.new.\n    load(1)\n  row.low",
+            &["load lib/store.rb:6", "low lib/row.rb:4"],
+        ),
+        (
+            "store = Shop::Store.new\n  store.each_row { |row| row.sell(1) }",
+            &["each_row lib/store.rb:12", "sell lib/row.rb:9"],
+        ),
+        (
+            "store = Shop::Store.new\n  store.each_row do |row|\n    row.pos += 1\n  end",
+            &["each_row lib/store.rb:12", "pos= lib/row.rb:10"],
+        ),
+        ("row = Shop::Row.new(1)\n  row.GET", &["GET lib/row.rb:11"]),
+        (
+            "Shop::Store.new.send(:check, 1)",
+            &["check lib/store.rb:19"],
+        ),
+    ] {
+        let source = format!("def run\n  {body}\nend\n");
+        write(&root, &[("lib/use.rb", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| !target.starts_with("Row ") && !target.starts_with("Store "))
+            .filter(|target| !target.starts_with("Shop "))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    assert_eq!(targets(&root, "keep")?, ["sell lib/row.rb:9?"]);
+    assert_eq!(targets(&root, "more")?, ["check lib/store.rb:19"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

@@ -104,6 +104,8 @@ mod require;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod route_uses;
 pub(crate) mod routes;
+#[cfg(feature = "lang-ruby")]
+mod ruby_values;
 mod sections;
 pub mod sfc;
 mod sql;
@@ -116,6 +118,7 @@ mod terms;
 #[cfg(any(
     feature = "lang-csharp",
     feature = "lang-dart",
+    feature = "lang-ruby",
     feature = "lang-swift",
     feature = "lang-zig"
 ))]
@@ -149,7 +152,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 303;
+const EXTRACTION_VERSION: u32 = 304;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -637,6 +640,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     #[cfg(feature = "lang-csharp")]
     if record.file_type == Some(FileType::CSharp) {
         csharp_values::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+    }
+    #[cfg(feature = "lang-ruby")]
+    if record.file_type == Some(FileType::Ruby) {
+        ruby_values::add(&String::from_utf8_lossy(content), &spans, &mut facts);
     }
     #[cfg(feature = "lang-zig")]
     if record.file_type == Some(FileType::Zig) {

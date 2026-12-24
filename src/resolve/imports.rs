@@ -7,6 +7,17 @@ impl<'a> Index<'a> {
     /// `require` and `require_relative`: `.rb` files relative to the file, the root and `lib/`;
     /// gems outside the root are external.
     pub(super) fn ruby_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
+        // `include Helpers` outside of a class: its methods are callable in the whole file.
+        for reference in &facts.refs {
+            if reference.kind == RefKind::Implement
+                && reference.scope.is_none()
+                && let Some(modules) = self.ruby_constant(file, None, &reference.name)
+            {
+                for module in modules {
+                    self.import_members(file, module, imports);
+                }
+            }
+        }
         for import in &facts.imports {
             let spec = import.spec.trim_end_matches(".rb");
             let target = [format!("{spec}.rb"), format!("lib/{spec}.rb")]
