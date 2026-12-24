@@ -117,7 +117,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 290;
+const EXTRACTION_VERSION: u32 = 291;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -152,7 +152,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             &mut parsed.facts,
         );
         if record.role == Role::Src {
-            terms::add(content, &mut parsed.facts, &parsed.spans);
+            terms::add(content, &mut parsed.facts, &parsed.spans, true);
         }
         parsed.facts.lines = count_lines(content);
         return parsed;
@@ -734,7 +734,11 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             .file_type
             .is_some_and(|file_type| file_type.is_code())
     {
-        terms::add(content, &mut facts, &spans);
+        let hash_comments = !matches!(
+            record.file_type,
+            Some(FileType::C | FileType::Cpp | FileType::ObjC | FileType::CSharp | FileType::Swift)
+        );
+        terms::add(content, &mut facts, &spans, hash_comments);
     }
     facts.lines = count_lines(content);
     if record.role == Role::Manifest

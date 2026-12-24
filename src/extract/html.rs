@@ -37,7 +37,7 @@ pub(super) fn extract(
                 script_source,
                 capture_identities,
             );
-            super::terms::add(script_source, &mut script.facts, &script.spans);
+            super::terms::add(script_source, &mut script.facts, &script.spans, true);
             merge_script(
                 &mut parsed,
                 script,

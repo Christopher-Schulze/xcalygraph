@@ -80,7 +80,10 @@ const KEYWORDS: [&str; 51] = [
 /// range of the leading symbols (the engine's); later symbols span their whole lines. Ownership
 /// is by bytes, so one-line and minified symbols keep their own words and never take a
 /// neighbor's.
-pub fn add(content: &[u8], facts: &mut Facts, spans: &[(usize, usize)]) {
+///
+/// `hash_comments`: whether a `#` can open a comment; in C or Swift it opens a directive, whose
+/// words belong to no declaration below it.
+pub fn add(content: &[u8], facts: &mut Facts, spans: &[(usize, usize)], hash_comments: bool) {
     let starts = line_starts(content);
     let line_start = |line: u32| starts.get(line.saturating_sub(1) as usize).copied();
     let line_end = |line: u32| {
@@ -100,7 +103,7 @@ pub fn add(content: &[u8], facts: &mut Facts, spans: &[(usize, usize)]) {
                 )
             });
             // The doc comment directly above belongs to the symbol.
-            let first = leading_comment_start(content, &starts, symbol.line);
+            let first = leading_comment_start(content, &starts, symbol.line, hash_comments);
             let start = if first < symbol.line {
                 line_start(first).map_or(start, |comment| comment.min(start))
             } else {
@@ -762,7 +765,7 @@ fn blank(text: &mut [u8], start: usize, end: usize) {
 
 /// First line of the comment and annotation block directly above `line` (`///`, `/** */`,
 /// `#`, `--`, `@Decorator`), else `line`: the full doc comment counts for the symbol.
-fn leading_comment_start(content: &[u8], starts: &[usize], line: u32) -> u32 {
+fn leading_comment_start(content: &[u8], starts: &[usize], line: u32, hash_comments: bool) -> u32 {
     let mut first = line;
     while first > 1 {
         let Some(text) = line_text(content, starts, first - 1) else {
@@ -772,7 +775,7 @@ fn leading_comment_start(content: &[u8], starts: &[usize], line: u32) -> u32 {
         let comment = [&b"//"[..], b"/*", b"*", b"#", b"--", b"@"]
             .iter()
             .any(|marker| trimmed.starts_with(marker));
-        if !comment {
+        if !comment || !hash_comments && trimmed.starts_with(b"#") {
             break;
         }
         first -= 1;
@@ -869,7 +872,7 @@ mod tests {
         let initial = function_facts(ranges.len());
         let expected = legacy_add(content, &initial, &ranges);
         let mut actual = initial;
-        add(content, &mut actual, &ranges);
+        add(content, &mut actual, &ranges, true);
 
         assert_eq!(actual, expected);
         assert_eq!(actual.symbols[4].terms, "".into());
@@ -907,7 +910,7 @@ mod tests {
 
         let expected = legacy_add(content, &initial, &ranges);
         let mut actual = initial;
-        add(content, &mut actual, &ranges);
+        add(content, &mut actual, &ranges, true);
         assert_eq!(actual, expected);
     }
 
@@ -935,7 +938,7 @@ mod tests {
             ],
             ..Facts::default()
         };
-        add(content, &mut facts, &[]);
+        add(content, &mut facts, &[], true);
         assert_eq!(facts.symbols[0].terms, ("session ttl").into());
         assert_eq!(facts.symbols[1].terms, ("save cooky set jwt token").into());
         assert_eq!(facts.terms, "");
@@ -955,7 +958,7 @@ mod tests {
             ..Facts::default()
         };
 
-        add(content.as_bytes(), &mut facts, &[]);
+        add(content.as_bytes(), &mut facts, &[], true);
 
         for token in
             search::tokenize("öffne über cache mietÜbersicht RückgabeWert Prüfe Zustand 中")
@@ -1165,12 +1168,30 @@ const ordinary = "className=\"literal-violet-500\"";
             }],
             ..Facts::default()
         };
-        add(content, &mut facts, &[]);
+        add(content, &mut facts, &[], true);
         assert_eq!(
             facts.symbols[0].terms,
             ("compos middlewar into one handler").into()
         );
         assert_eq!(facts.terms, "setup app");
+    }
+
+    #[test]
+    fn directives_above_a_symbol_are_not_its_words() {
+        let content = b"#include <network.h>\n#define LIMIT queue\nint run(void);\n";
+        let mut facts = Facts {
+            symbols: vec![Symbol {
+                kind: Some(SymKind::Fn),
+                name: "run".to_owned().into(),
+                line: 3,
+                end_line: 3,
+                ..Symbol::default()
+            }],
+            ..Facts::default()
+        };
+        add(content, &mut facts, &[], false);
+        assert_eq!(facts.symbols[0].terms, "int run void".into());
+        assert!(facts.terms.contains("network"));
     }
 
     #[test]
@@ -1186,7 +1207,7 @@ const ordinary = "className=\"literal-violet-500\"";
             }],
             ..Facts::default()
         };
-        add(content, &mut facts, &[]);
+        add(content, &mut facts, &[], true);
         // A one-line symbol owns its line; URLs stay skipped.
         assert_eq!(facts.symbols[0].terms, "base".into());
         assert_eq!(facts.terms, "api interceptor use notify");

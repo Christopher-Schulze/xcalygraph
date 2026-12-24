@@ -7,6 +7,7 @@ use crate::domain::facts::{
     MACRO_BODY_PARAMETER, MACRO_CALL_ARGUMENT, NO_ARITY, Ref, RefKind, SymKind,
 };
 use crate::domain::filetype::FileType;
+use crate::domain::hash::{FastMap, FastSet};
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 
 #[cfg(feature = "lang-c")]
@@ -337,7 +338,14 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
     let lines: Vec<&str> = text.lines().collect();
     let mut active = Some(true);
     let mut conditionals: Vec<ConditionalFrame> = Vec::new();
-    let mut defined: Vec<String> = Vec::new();
+    let mut defined: FastSet<String> = FastSet::default();
+    // The first macro of each line.
+    let mut macros: FastMap<u32, usize> = FastMap::default();
+    for (at, symbol) in facts.symbols.iter().enumerate() {
+        if symbol.kind() == SymKind::Macro {
+            macros.entry(symbol.line).or_insert(at);
+        }
+    }
     let mut index = 0;
     while index < lines.len() {
         let start = index;
@@ -367,11 +375,11 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
                             "if" => eval_c_condition(strip_c_comment(argument), &defined),
                             "ifdef" => {
                                 let name = argument.split_whitespace().next().unwrap_or("");
-                                Some(defined.iter().any(|defined| defined == name))
+                                Some(defined.contains(name))
                             }
                             "ifndef" => {
                                 let name = argument.split_whitespace().next().unwrap_or("");
-                                Some(!defined.iter().any(|defined| defined == name))
+                                Some(!defined.contains(name))
                             }
                             _ => None,
                         }
@@ -444,7 +452,7 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
                 "undef" => {
                     if active == Some(true) {
                         let name = argument.split_whitespace().next().unwrap_or("");
-                        defined.retain(|defined| defined != name);
+                        defined.remove(name);
                     }
                     continue;
                 }
@@ -455,17 +463,13 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
             continue;
         }
         let number = start as u32 + 1;
-        let Some(scope) = facts
-            .symbols
-            .iter()
-            .position(|symbol| symbol.kind() == SymKind::Macro && symbol.line == number)
-        else {
+        let Some(&scope) = macros.get(&number) else {
             continue;
         };
         let name = facts.symbols[scope].name;
         let expand_calls = active == Some(true);
-        if expand_calls && !defined.iter().any(|defined| defined.as_str() == &*name) {
-            defined.push(name.to_string());
+        if expand_calls {
+            defined.insert(name.to_string());
         }
         // Skip `#define NAME(params)`: identifiers after the parameter list are the body.
         let after_name = body.split_once(name.as_ref()).map_or("", |(_, rest)| rest);
@@ -559,27 +563,43 @@ pub fn macro_references(source: &[u8], facts: &mut Facts) {
 
 /// Bare identifier arguments passed to calls, retained for macro parameter substitution.
 pub fn macro_call_argument_references(source: &[u8], facts: &mut Facts) {
+    let known: FastSet<&str> = facts
+        .symbols
+        .iter()
+        .filter(|symbol| {
+            symbol.kind().is_type()
+                || (symbol.kind().is_callable() && symbol.kind() != SymKind::Macro)
+        })
+        .map(|symbol| symbol.name.as_ref())
+        .collect();
+    let mut bindings: FastMap<&str, Vec<(u32, Option<u32>)>> = FastMap::default();
+    for binding in &facts.bindings {
+        let places = bindings.entry(binding.name.as_ref()).or_default();
+        places.push((binding.line, binding.scope));
+    }
+    let mut refs = Vec::new();
+    let mut last = None;
     for (call_byte, line, callee, args) in
         crate::extract::fast::c::call_identifier_arguments(source)
     {
-        if facts.symbols.iter().any(|symbol| {
-            symbol.name.as_ref() == callee.as_str()
-                && (symbol.kind().is_type()
-                    || (symbol.kind().is_callable() && symbol.kind() != SymKind::Macro))
-        }) {
+        if known.contains(callee.as_str()) {
             continue;
         }
-        let scope = cpp_operator_scope(facts, line);
+        let scope = match last {
+            Some((at, scope)) if at == line => scope,
+            _ => cpp_operator_scope(facts, line),
+        };
+        last = Some((line, scope));
         for (position, arg) in args {
-            let bound = facts.bindings.iter().any(|binding| {
-                binding.name.as_ref() == arg.as_str()
-                    && binding.line <= line
-                    && (binding.scope == scope || binding.scope.is_none())
+            let bound = bindings.get(arg.as_str()).is_some_and(|places| {
+                places
+                    .iter()
+                    .any(|&(at, place)| at <= line && (place == scope || place.is_none()))
             });
             if bound {
                 continue;
             }
-            facts.refs.push(Ref {
+            refs.push(Ref {
                 kind: RefKind::Call,
                 name: arg.into(),
                 qualifier: Some(MACRO_CALL_ARGUMENT.into()),
@@ -590,6 +610,7 @@ pub fn macro_call_argument_references(source: &[u8], facts: &mut Facts) {
             });
         }
     }
+    facts.refs.extend(refs);
 }
 
 /// Payload for a direct macro-body call: comma-separated `position:value` entries for
@@ -670,7 +691,7 @@ fn strip_c_comment(argument: &str) -> &str {
         .map_or(without_block, |start| without_block[..start].trim_end())
 }
 
-fn eval_c_condition(expression: &str, defined: &[String]) -> Option<bool> {
+fn eval_c_condition(expression: &str, defined: &FastSet<String>) -> Option<bool> {
     let expression = strip_outer_parens(expression.trim());
     if expression.is_empty() {
         return None;
@@ -710,7 +731,7 @@ fn eval_c_condition(expression: &str, defined: &[String]) -> Option<bool> {
             rest
         };
         if !name.is_empty() && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
-            return Some(defined.iter().any(|defined| defined == name));
+            return Some(defined.contains(name));
         }
         return None;
     }
