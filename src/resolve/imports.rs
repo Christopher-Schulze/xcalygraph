@@ -179,35 +179,87 @@ impl<'a> Index<'a> {
     /// Modules outside the root are external.
     pub(super) fn elixir_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
-            let spec = import.spec.as_str();
-            let modules = self.elixir_modules(spec, file);
-            if modules.is_empty() {
-                imports
-                    .externals
-                    .push(spec.split('.').next().unwrap_or(spec).to_owned());
-                continue;
-            }
-            for &module in &modules {
-                let target = self.symbols[module as usize].file;
-                if target != file && !imports.files.contains(&(file, target)) {
-                    imports.files.push((file, target));
-                }
-                imports.modules.push(self.module_of(target));
-            }
-            if import.alias.is_some() {
-                let local = spec.rsplit('.').next().unwrap_or(spec).to_owned();
-                imports.names.insert(local, Target::Symbols(modules));
-            } else {
-                imports.globs.extend(
-                    modules
-                        .iter()
-                        .map(|&module| self.module_of(self.symbols[module as usize].file)),
-                );
-                // `import Plug.Conn`: the module's functions are callable unqualified.
-                if import.names.is_empty() {
-                    for &module in &modules {
-                        self.import_members(file, module, imports);
+            self.elixir_import(file, import, imports);
+        }
+        // `use Store` runs a function or macro of `Store` that writes imports into this module.
+        let mut used: Vec<&facts::Import> = facts
+            .imports
+            .iter()
+            .filter(|import| import.reexport)
+            .collect();
+        let mut next = 0;
+        while let Some(&import) = used.get(next) {
+            next += 1;
+            for module in self.elixir_modules(&import.spec, file) {
+                let Some(brings) = self.facts(self.symbols[module as usize].file) else {
+                    continue;
+                };
+                for brought in &brings.imports {
+                    let written = brings.symbols.iter().any(|symbol| {
+                        symbol.kind().is_callable()
+                            && (symbol.line..=symbol.end_line).contains(&brought.line)
+                    });
+                    let known = used.iter().any(|known| known.spec == brought.spec);
+                    if !written || known && brought.reexport {
+                        continue;
                     }
+                    self.elixir_brought(file, brought, imports);
+                    if brought.reexport {
+                        used.push(brought);
+                    }
+                }
+            }
+        }
+    }
+
+    /// An import that a macro writes: names only, the file itself does not name the module.
+    fn elixir_brought(&self, file: u32, import: &facts::Import, imports: &mut Imports) {
+        let modules = self.elixir_modules(&import.spec, file);
+        if modules.is_empty() {
+            return;
+        }
+        if let Some(alias) = &import.alias {
+            let local = alias.rsplit('.').next().unwrap_or(alias).to_owned();
+            imports
+                .names
+                .entry(local)
+                .or_insert(Target::Symbols(modules));
+        } else {
+            for module in modules {
+                self.import_members(file, module, imports);
+            }
+        }
+    }
+
+    fn elixir_import(&self, file: u32, import: &facts::Import, imports: &mut Imports) {
+        let spec = import.spec.as_str();
+        let modules = self.elixir_modules(spec, file);
+        if modules.is_empty() {
+            imports
+                .externals
+                .push(spec.split('.').next().unwrap_or(spec).to_owned());
+            return;
+        }
+        for &module in &modules {
+            let target = self.symbols[module as usize].file;
+            if target != file && !imports.files.contains(&(file, target)) {
+                imports.files.push((file, target));
+            }
+            imports.modules.push(self.module_of(target));
+        }
+        if let Some(alias) = &import.alias {
+            let local = alias.rsplit('.').next().unwrap_or(alias).to_owned();
+            imports.names.insert(local, Target::Symbols(modules));
+        } else {
+            imports.globs.extend(
+                modules
+                    .iter()
+                    .map(|&module| self.module_of(self.symbols[module as usize].file)),
+            );
+            // `import Plug.Conn`: the module's functions are callable unqualified.
+            if import.names.is_empty() {
+                for &module in &modules {
+                    self.import_members(file, module, imports);
                 }
             }
         }
@@ -222,7 +274,44 @@ impl<'a> Index<'a> {
         ]
         .iter()
         .find_map(|candidate| self.file_by_path(file, candidate))
+        .or_else(|| self.erlang_library_file(file, name))
         .filter(|&target| target != file)
+    }
+
+    /// `store/include/row.hrl` of the application `store`, which a directory above the file is or
+    /// holds.
+    fn erlang_library_file(&self, file: u32, name: &str) -> Option<u32> {
+        let (application, rest) = name.split_once('/')?;
+        let mut dir = modules::parent_dir(&self.input.files[file as usize].path);
+        loop {
+            let inside = |path: String| {
+                if dir.is_empty() {
+                    path
+                } else {
+                    format!("{dir}/{path}")
+                }
+            };
+            let is_application = [
+                format!("src/{application}.app.src"),
+                format!("ebin/{application}.app"),
+            ]
+            .into_iter()
+            .any(|path| self.path_index.contains_key(inside(path).as_str()));
+            let found = [
+                inside(if is_application {
+                    rest.to_owned()
+                } else {
+                    name.to_owned()
+                }),
+                inside(format!("apps/{name}")),
+            ]
+            .iter()
+            .find_map(|path| self.path_index.get(path.as_str()).copied());
+            if found.is_some() || dir.is_empty() {
+                return found;
+            }
+            dir = modules::parent_dir(dir);
+        }
     }
 
     /// `?LIMIT`: the macro of the file, else of the headers it includes, nearest first.

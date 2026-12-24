@@ -2,6 +2,7 @@
 //! Resolution, steps 1 to 8). Pure; recomputed from cached facts on every change (D6).
 
 mod bash;
+mod beam;
 mod cfamily;
 mod chains;
 #[cfg(feature = "lang-cpp")]
@@ -66,7 +67,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 259;
+pub const RESOLVE_VERSION: u32 = 260;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1554,7 +1555,17 @@ impl<'a> Index<'a> {
                 if imports.names.contains_key(qualifier) {
                     return None;
                 }
-                let modules = self.elixir_modules(qualifier, file);
+                // `Conn.Utils.token(x)` behind `alias Plug.Conn`
+                let full = qualifier.split_once('.').and_then(|(first, rest)| {
+                    let Some(Target::Symbols(modules)) = imports.names.get(first) else {
+                        return None;
+                    };
+                    Some(format!(
+                        "{}.{rest}",
+                        self.elixir_full_name(*modules.first()?)
+                    ))
+                });
+                let modules = self.elixir_modules(full.as_deref().unwrap_or(qualifier), file);
                 if modules.is_empty() {
                     return Some(Outcome::External);
                 }
@@ -3556,6 +3567,11 @@ impl<'a> Index<'a> {
                         outcome = pick_members(self, found, confidence, reference.arity);
                     }
                 }
+            }
+            if reference.kind == RefKind::Call
+                && matches!(file_type, Some(FileType::Elixir | FileType::Erlang))
+            {
+                outcome = self.beam_call(file, imports, reference, outcome);
             }
             if file_type == Some(FileType::Dart) {
                 outcome = self.dart_private(file, &reference.name, outcome);
@@ -6917,6 +6933,12 @@ impl<'a> Index<'a> {
     /// otherwise the accepting candidates (all when none accepts) are inferred, since argument
     /// types decide, which names alone cannot.
     fn overloads(&self, candidates: &[u32], arity: u8) -> (Ids, Confidence) {
+        if candidates
+            .first()
+            .is_some_and(|&first| self.is_beam(self.symbols[first as usize].file))
+        {
+            return self.beam_overloads(candidates, arity);
+        }
         // C-family declarations and verified TypeScript declaration pairs defer to definitions;
         // unpaired TypeScript declaration files stay distinct.
         let preferred = prefer_definitions(self, candidates);

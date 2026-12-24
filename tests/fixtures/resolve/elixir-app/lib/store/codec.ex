@@ -4,7 +4,7 @@ defmodule Store.Codec do
   import Store.Repo
 
   def load(id) do
-    id |> get() |> derive()
+    id |> get(1) |> derive()
   end
 
   defp derive(row), do: row

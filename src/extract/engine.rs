@@ -3441,6 +3441,11 @@ fn assemble(assembly: Assembly) -> Parsed {
                     .flatten();
                 #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
                 let header = None;
+                #[cfg(any(feature = "lang-elixir", feature = "lang-erlang"))]
+                let header = header.or_else(|| {
+                    let elixir = path.ends_with(".ex") || path.ends_with(".exs");
+                    (elixir || node.kind() == "fun_decl").then(|| clause_head(node_text, elixir))
+                });
                 let header = header.unwrap_or_else(|| signature(node, source, kind));
                 format!("{prefix}{header}")
             }
@@ -4676,11 +4681,7 @@ fn merge_clauses(defs: Vec<RawDef<'_>>) -> Vec<RawDef<'_>> {
             && matches!(node.kind(), "call" | "fun_decl")
             && previous.name == def.name
             && previous.kind == def.kind
-            && previous
-                .last_clause
-                .or(previous.node)
-                .and_then(|last| last.next_named_sibling())
-                == Some(node)
+            && previous.last_clause.or(previous.node).and_then(next_clause) == Some(node)
             && previous.node.and_then(clause_parameters) == clause_parameters(node)
         {
             previous.last_clause = Some(node);
@@ -4689,6 +4690,15 @@ fn merge_clauses(defs: Vec<RawDef<'_>>) -> Vec<RawDef<'_>> {
         merged.push(def);
     }
     merged
+}
+
+/// What follows a clause, comments aside.
+fn next_clause(node: Node<'_>) -> Option<Node<'_>> {
+    let mut next = node.next_named_sibling();
+    while let Some(comment) = next.filter(|node| node.kind() == "comment") {
+        next = comment.next_named_sibling();
+    }
+    next
 }
 
 /// Parameter count of an Elixir definition call (`def name(a, b) when ...`) or an Erlang
@@ -6043,6 +6053,67 @@ fn rust_scoped_value_is_covered_elsewhere(node: Node) -> bool {
             _ => return false,
         }
     }
+}
+
+/// The head of an Elixir or Erlang definition: up to `do`, `, do:` or `->` outside of brackets and
+/// literals, else to the end of its line.
+#[cfg(any(feature = "lang-elixir", feature = "lang-erlang"))]
+pub(in crate::extract) fn clause_head(text: &str, elixir: bool) -> String {
+    let bytes = text.as_bytes();
+    let (mut depth, mut at) = (0_usize, 0);
+    let word = |at: usize| {
+        bytes
+            .get(at)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    };
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'"' | b'\'' => {
+                at += 1;
+                while let Some(&inner) = bytes.get(at) {
+                    if inner == byte {
+                        break;
+                    }
+                    at += if inner == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'?' if elixir && (at == 0 || !word(at - 1)) => at += 1,
+            b'$' if !elixir => at += 1,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'-' if !elixir && depth == 0 && bytes.get(at + 1) == Some(&b'>') => break,
+            b',' if elixir && depth == 0 && text[at + 1..].trim_start().starts_with("do:") => break,
+            b'd' if elixir
+                && depth == 0
+                && at > 0
+                && !word(at - 1)
+                && text[at..].starts_with("do")
+                && !word(at + 2)
+                && bytes.get(at + 2) != Some(&b':') =>
+            {
+                break;
+            }
+            b'\n'
+                if elixir
+                    && depth == 0
+                    && !text[at..].trim_start().starts_with("when ")
+                    && !text[at..].trim_start().starts_with("do")
+                    && !text[..at].trim_end().ends_with(',') =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    let end = text
+        .char_indices()
+        .map(|(start, _)| start)
+        .find(|&start| start >= at)
+        .unwrap_or(text.len());
+    tidy_brackets(&facts::normalize_space(&text[..end]))
+        .trim()
+        .to_owned()
 }
 
 fn signature(node: Node, source: &[u8], kind: SymKind) -> String {

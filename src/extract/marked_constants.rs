@@ -1,10 +1,12 @@
 //! Constants whose every read carries a mark: module attributes of Elixir (`@limit`) and macros
 //! of Erlang (`?LIMIT`). The mark needs no parser, so one pass over the bytes serves both
-//! extraction paths; no local can hide such a name.
+//! extraction paths; no local can hide such a name. The pass also reads what both languages write
+//! with a mark or a fixed word: functions as values (`&load/1`, `fun load/1`), the arguments of a
+//! piped call and `-include_lib`.
 
 use super::constant_reads::{Scopes, line_symbol, value};
 use super::engine::Spans;
-use crate::domain::facts::{self, Facts, RefKind, SymKind, Symbol};
+use crate::domain::facts::{self, Facts, Import, RefKind, SymKind, Symbol};
 use crate::domain::filetype::FileType;
 use crate::domain::hash::FastSet;
 
@@ -66,6 +68,10 @@ enum Role {
     Reads,
     /// `@doc`, `@spec`.
     Reserved,
+    /// `&Store.load/1`, `fun store:load/1` with this number of arguments.
+    Function(u8),
+    /// `-include_lib("store/include/row.hrl")`
+    Includes,
 }
 
 /// A marked name and its first byte.
@@ -99,6 +105,10 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
         '#'
     };
     let scopes = Scopes::new(spans);
+    if file_type == FileType::Elixir {
+        piped(text, facts);
+        renamed(text, facts);
+    }
     let mut defined: FastSet<(Option<u32>, &str)> = FastSet::default();
     let mut seen: FastSet<(Option<u32>, &str)> = FastSet::default();
     let mut lines = Lines {
@@ -112,6 +122,22 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
         }
         let line = lines.at(mark.start);
         let scope = scopes.at(mark.start);
+        if let Role::Function(arity) = mark.role {
+            let byte = u32::try_from(mark.start).unwrap_or(facts::NO_BYTE);
+            let mut call = value(mark.name, qualifier(text, mark.start), scope, line, byte);
+            call.kind = RefKind::Call;
+            call.arity = arity;
+            facts.refs.push(call);
+            continue;
+        }
+        if mark.role == Role::Includes {
+            facts.imports.push(Import {
+                spec: mark.name.into(),
+                line,
+                ..Import::default()
+            });
+            continue;
+        }
         let is_callable = |scope: u32| {
             let symbol = facts.symbols.get(scope as usize);
             symbol.is_some_and(|symbol| symbol.kind().is_callable())
@@ -140,6 +166,196 @@ pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut
             facts.refs.push(value(mark.name, None, scope, line, byte));
         }
     }
+}
+
+/// `Store.Repo` of `&Store.Repo.load/1`, `store` of `fun store:load/1`.
+fn qualifier(text: &str, name: usize) -> Option<&str> {
+    let before = text[..name].strip_suffix(['.', ':'])?;
+    let start = before
+        .rfind(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '.')
+        .map_or(0, |end| end + 1);
+    before.get(start..).filter(|path| !path.is_empty())
+}
+
+/// `name/2` at `at`, or `path.name/2` with `join` between the names: the byte of the name, the name
+/// and the number.
+fn counted(text: &str, mut at: usize, join: u8) -> Option<(usize, &str, u8)> {
+    let bytes = text.as_bytes();
+    loop {
+        let mut name = name_at(text, at);
+        if name.is_empty() {
+            return None;
+        }
+        if join == b'.' && matches!(bytes.get(at + name.len()), Some(b'?' | b'!')) {
+            name = &text[at..at + name.len() + 1];
+        }
+        let behind = at + name.len();
+        match bytes.get(behind) {
+            Some(b'/') => {
+                let digits = name_at(text, behind + 1);
+                return Some((at, name, digits.parse().ok()?));
+            }
+            Some(&byte) if byte == join => at = behind + 1,
+            _ => return None,
+        }
+    }
+}
+
+/// `row |> save(1)` passes two arguments; the parsers leave the number of such calls open.
+fn piped(text: &str, facts: &mut Facts) {
+    let bytes = text.as_bytes();
+    for reference in &mut facts.refs {
+        let start = reference.byte as usize;
+        if reference.kind != RefKind::Call || !text.is_char_boundary(start) {
+            continue;
+        }
+        if reference.arity != facts::NO_ARITY {
+            // `embeds_one :row, Row do` passes the block as well.
+            let line = text[..start].rfind('\n').map_or(0, |end| end + 1);
+            let end = memchr::memchr(b'\n', &bytes[start..]).map_or(text.len(), |end| start + end);
+            if text[line..start].trim().is_empty() && text[start..end].trim_end().ends_with(" do") {
+                reference.arity = reference.arity.saturating_add(1).min(facts::NO_ARITY - 1);
+            }
+            continue;
+        }
+        let path = text[..start]
+            .trim_end_matches(|ch: char| ch.is_alphanumeric() || ch == '.' || ch == '_');
+        let into = path.trim_end().ends_with("|>");
+        let behind = start + reference.name.len();
+        let given = match bytes.get(behind) {
+            Some(b'(') => arguments(bytes, behind),
+            _ if into => {
+                let rest = text
+                    .get(behind..)
+                    .unwrap_or_default()
+                    .trim_start_matches([' ', '\t']);
+                (rest.is_empty() || rest.starts_with(['\n', '\r', ')', ',', ']', '}', '|', '#']))
+                    .then_some(0)
+            }
+            _ => None,
+        };
+        if let Some(given) = given {
+            reference.arity = given.saturating_add(u8::from(into));
+        }
+    }
+}
+
+/// `alias Store.Repo, as: Rows` and `require Store.Repo, as: Rows` bind `Rows`; what `use Store`
+/// brings along comes from the functions of `Store`.
+fn renamed(text: &str, facts: &mut Facts) {
+    if facts.imports.is_empty() {
+        return;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    for import in &mut facts.imports {
+        let first = (import.line as usize).saturating_sub(1);
+        let word = lines.get(first).map_or("", |line| line.trim_start());
+        import.reexport = word.starts_with("use ");
+        if !word.starts_with("alias ") && !word.starts_with("require ") {
+            continue;
+        }
+        let name = lines.iter().skip(first).take(2).find_map(|line| {
+            let (_, name) = line.split_once("as: ")?;
+            let name = name_at(name.trim_start(), 0);
+            name.starts_with(|ch: char| ch.is_ascii_uppercase())
+                .then_some((line, name))
+        });
+        let own = lines
+            .get(first)
+            .is_some_and(|line| line.trim_end().ends_with(','));
+        if let Some((line, name)) = name
+            && (own || std::ptr::eq(*line, lines[first]))
+        {
+            import.alias = Some(name.into());
+        }
+    }
+}
+
+/// The number of arguments in the brackets at `open`; none in front of a `do` block, which is one
+/// more.
+fn arguments(bytes: &[u8], open: usize) -> Option<u8> {
+    let (mut depth, mut bits, mut commas) = (0_usize, 0_usize, 0_u8);
+    let (mut blocks, mut filled, mut at) = (0_usize, false, open);
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'(' | b'[' | b'{' => {
+                filled |= depth > 0;
+                depth += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let rest = bytes[at + 1..].trim_ascii_start();
+                    return (!rest.starts_with(b"do ") && !rest.starts_with(b"do\n"))
+                        .then_some(if filled { commas.saturating_add(1) } else { 0 });
+                }
+            }
+            b'<' if bytes.get(at + 1) == Some(&b'<') => {
+                bits += 1;
+                filled = true;
+                at += 1;
+            }
+            b'>' if bits > 0 && bytes.get(at + 1) == Some(&b'>') => {
+                bits -= 1;
+                at += 1;
+            }
+            b',' if depth == 1 && bits == 0 && blocks == 0 => commas = commas.saturating_add(1),
+            b'"' | b'\'' => {
+                filled = true;
+                let triple = bytes[at..].starts_with(&[byte; 3]);
+                let close = &bytes[at..at + if triple { 3 } else { 1 }];
+                at = literal_end(bytes, at + close.len(), close, true, None);
+                continue;
+            }
+            b'?' if !is_word(bytes[at - 1]) => {
+                filled = true;
+                at += if bytes.get(at + 1) == Some(&b'\\') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'~' if bytes.get(at + 1).is_some_and(u8::is_ascii_alphabetic) => {
+                filled = true;
+                at += 1;
+                while bytes.get(at).is_some_and(u8::is_ascii_alphanumeric) {
+                    at += 1;
+                }
+                let close = match bytes.get(at) {
+                    Some(b'(') => b')',
+                    Some(b'[') => b']',
+                    Some(b'{') => b'}',
+                    Some(b'<') => b'>',
+                    Some(&quote) => quote,
+                    None => return None,
+                };
+                at = literal_end(bytes, at + 1, &[close], true, None);
+                continue;
+            }
+            // `fn a, b -> .. end` and `do .. end`
+            _ if is_word(byte) => {
+                filled = true;
+                let start = at;
+                while bytes.get(at).is_some_and(|&byte| is_word(byte)) {
+                    at += 1;
+                }
+                let key = bytes.get(at) == Some(&b':') || matches!(bytes[start - 1], b':' | b'.');
+                match &bytes[start..at] {
+                    b"fn" | b"do" if !key => blocks += 1,
+                    b"end" if !key => blocks = blocks.saturating_sub(1),
+                    _ => {}
+                }
+                continue;
+            }
+            b'#' => {
+                at = memchr::memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |line| at + line);
+                continue;
+            }
+            _ => filled |= !byte.is_ascii_whitespace(),
+        }
+        at += 1;
+    }
+    None
 }
 
 struct Lines<'s> {
@@ -284,6 +500,20 @@ fn elixir(text: &str) -> Vec<Mark<'_>> {
                         2
                     };
                 }
+                b'&' if bytes.get(at + 1) != Some(&b'&') => {
+                    at += 1;
+                    while bytes.get(at) == Some(&b' ') {
+                        at += 1;
+                    }
+                    if let Some((start, name, arity)) = counted(text, at, b'.') {
+                        marks.push(Mark {
+                            start,
+                            name,
+                            role: Role::Function(arity),
+                        });
+                        at = start + name.len();
+                    }
+                }
                 b'@' => {
                     let name = name_at(text, at + 1);
                     if name.starts_with(|ch: char| ch.is_ascii_lowercase() || ch == '_') {
@@ -366,8 +596,40 @@ fn erlang(text: &str) -> Vec<Mark<'_>> {
                 at += 1 + name.len();
                 continue;
             }
+            b'f' if text[at..].starts_with("fun ") && (at == 0 || !is_word(bytes[at - 1])) => {
+                let begin = at
+                    + 4
+                    + bytes[at + 4..]
+                        .iter()
+                        .take_while(|&&byte| byte == b' ')
+                        .count();
+                if let Some((start, name, arity)) = counted(text, begin, b':')
+                    && name.starts_with(|ch: char| ch.is_ascii_lowercase())
+                {
+                    marks.push(Mark {
+                        start,
+                        name,
+                        role: Role::Function(arity),
+                    });
+                }
+                at = begin;
+                line_start = false;
+                continue;
+            }
             b'-' if line_start => {
                 let rest = text[at + 1..].trim_start_matches(' ');
+                if let Some(path) = rest
+                    .strip_prefix("include_lib")
+                    .and_then(|rest| rest.trim_start().strip_prefix('('))
+                    .and_then(|rest| rest.trim_start().strip_prefix('"'))
+                    && let Some(end) = path.find(['"', '\n'])
+                {
+                    marks.push(Mark {
+                        start: text.len() - path.len(),
+                        name: &path[..end],
+                        role: Role::Includes,
+                    });
+                }
                 let name = rest
                     .strip_prefix("define")
                     .and_then(|rest| rest.trim_start_matches(' ').strip_prefix('('))

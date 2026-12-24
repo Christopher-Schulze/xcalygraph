@@ -2309,9 +2309,10 @@ impl<'a> Skim<'a> {
                     && previous.kind == def.kind
                     && previous.param_count == def.param_count
                     && previous.end <= def.start
-                    && self.text[previous.end..def.start]
-                        .bytes()
-                        .all(|b| b.is_ascii_whitespace())
+                    && self.text[previous.end..def.start].lines().all(|line| {
+                        let line = line.trim_start();
+                        line.is_empty() || line.starts_with('#')
+                    })
             });
             if can_merge {
                 if let Some(previous) = merged.last_mut() {
@@ -2386,12 +2387,7 @@ impl<'a> Skim<'a> {
             let exported = (self.hooks.exported)(&definition);
             let flags = (self.hooks.flags)(&definition, &context) | inherited;
             let prefix = (self.hooks.signature_prefix)(kind, node_text);
-            let raw = node_text.split(['{', '\n']).next().unwrap_or_default();
-            let tidy = engine::tidy_brackets(&crate::domain::facts::normalize_space(raw));
-            let trimmed = tidy
-                .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
-                .trim_end_matches(" =")
-                .to_owned();
+            let trimmed = engine::clause_head(node_text, true);
             let signature = crate::domain::facts::clip(
                 &engine::compact_parameters(&format!("{prefix}{trimmed}"), &def.name, 160),
                 160,

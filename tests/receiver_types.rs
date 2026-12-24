@@ -3639,3 +3639,87 @@ fn a_remapped_zig_module_reaches_its_new_root() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Elixir and Erlang: a function is its name and its number of arguments, wherever it is called,
+/// piped into, captured or brought along by `use`.
+#[test]
+fn beam_calls_reach_the_function_with_their_arguments() -> TestResult {
+    let root = support::exclusive_dir("receiver-beam")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/store.ex",
+                "defmodule Shop.Store do\n  defmacro __using__(_) do\n    quote do\n      import Shop.Tools\n    end\n  end\n  def save(<<?,, rest::binary>>), do: rest\n  def save(%{id: id} = row, opts), do: {id, row, opts}\n  # Without options.\n  def save(row, nil), do: row\n  def save(row, a, b), do: {row, a, b}\n  defp hide(row), do: row\nend\ndefmodule Shop.Tools do\n  def tool(row), do: row\n  def save(row), do: row\nend\n",
+            ),
+            (
+                "src/bank.erl",
+                "-module(bank).\n-export([pay/1, pay/2, all/1]).\npay(<<$,, Rest/binary>>) -> Rest.\npay(Req=#{id := Id}, N) -> {Req, Id, N};\n%% Nothing to pay.\npay(_, 0) -> ok.\nall(L) -> lists:foreach(fun pay/1, L), lists:foldl(fun bank:pay/2, 0, L).\nboth(R) -> pay(R, \"),\").\n",
+            ),
+        ],
+    )?;
+    let run = |name: &str| -> Result<Vec<String>, Box<dyn Error>> {
+        let mut found: Vec<String> = targets(&root, name)?
+            .into_iter()
+            .filter(|target| !target.starts_with(|ch: char| ch.is_ascii_uppercase()))
+            .collect();
+        found.sort();
+        found.dedup();
+        Ok(found)
+    };
+    for (head, body, expected) in [
+        (
+            "alias Shop.Store",
+            "row |> Store.save(1)",
+            &["save lib/store.ex:8"][..],
+        ),
+        (
+            "alias Shop.Store, as: S",
+            "S.save(~s(a, b), fn a, b -> {a, b} end, [1, 2])",
+            &["save lib/store.ex:11"],
+        ),
+        (
+            "alias Shop.Store",
+            "Enum.map(row, &Store.save/1)",
+            &["save lib/store.ex:7"],
+        ),
+        ("alias Shop.Store", "Store.hide(row)", &[]),
+        ("use Shop.Store", "tool(row)", &["tool lib/store.ex:15"]),
+        ("import Shop.Tools", "save(row)", &["save lib/store.ex:16"]),
+        ("import Shop.Tools", "save(row, 1, 2, 3)", &[]),
+    ] {
+        let source =
+            format!("defmodule Shop.Use do\n  {head}\n  def run(row) do\n    {body}\n  end\nend\n");
+        write(&root, &[("lib/use.ex", &source)])?;
+        assert_eq!(run("Shop.Use.run")?, expected, "{head}: {body}");
+    }
+    assert_eq!(run("all")?, ["pay src/bank.erl:3", "pay src/bank.erl:4"]);
+    assert_eq!(run("both")?, ["pay src/bank.erl:4"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// `-include_lib` names the application first, which is the directory of the project.
+#[test]
+fn an_erlang_library_header_is_followed() -> TestResult {
+    let root = support::exclusive_dir("receiver-erlang-library")?;
+    write(
+        &root,
+        &[
+            ("src/shop.app.src", "{application, shop, []}.\n"),
+            ("include/row.hrl", "-define(LIMIT, 5).\n"),
+            (
+                "src/a.erl",
+                "-module(a).\n-include_lib(\"shop/include/row.hrl\").\nrun() -> ?LIMIT.\n",
+            ),
+            (
+                "src/b.erl",
+                "-module(b).\n-include_lib(\"other/include/row.hrl\").\nstop() -> ?LIMIT.\n",
+            ),
+        ],
+    )?;
+    assert_eq!(targets(&root, "run")?, ["LIMIT include/row.hrl:1"]);
+    assert!(targets(&root, "stop")?.is_empty());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

@@ -1507,18 +1507,7 @@ impl<'a> Skim<'a> {
         let Some(last) = self.defs.last() else {
             return false;
         };
-        if last.kind != SymKind::Fn || last.name != self.txt(name_idx) || last.params != params {
-            return false;
-        }
-        // A comment between the clauses is a named sibling in the grammar
-        // and breaks the engine clause merge.
-        let from = self.tok(term).end;
-        let to = self.tok(name_idx).start;
-        !self.tokens.iter().any(|token| {
-            matches!(token.kind, Tok::LineComment | Tok::BlockComment)
-                && token.start >= from
-                && token.end <= to
-        })
+        last.kind == SymKind::Fn && last.name == self.txt(name_idx) && last.params == params
     }
 
     /// The glued `->` sig index of the clause head at `name_idx`.
@@ -2626,18 +2615,17 @@ impl<'a> Skim<'a> {
             let exported = (hooks.exported)(&definition);
             let flags = (hooks.flags)(&definition, &context);
             let prefix = (hooks.signature_prefix)(def.kind, node_text);
-            let header_text = self.src.get(def.start..def.sig_end).unwrap_or_default();
-            let upto = header_text
-                .as_bytes()
-                .iter()
-                .position(|&byte| byte == b'{' || byte == b'\n')
-                .unwrap_or(header_text.len());
-            let raw = &header_text[..upto];
-            let trimmed = engine::tidy_brackets(&facts::normalize_space(raw))
-                .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
-                .trim_end_matches(" =")
-                .trim_end()
-                .to_owned();
+            let trimmed = if def.kind == SymKind::Fn {
+                engine::clause_head(node_text, false)
+            } else {
+                let header_text = self.src.get(def.start..def.sig_end).unwrap_or_default();
+                let raw = header_text.split(['{', '\n']).next().unwrap_or_default();
+                engine::tidy_brackets(&facts::normalize_space(raw))
+                    .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
+                    .trim_end_matches(" =")
+                    .trim_end()
+                    .to_owned()
+            };
             let signature = facts::clip(
                 &engine::compact_parameters(&format!("{prefix}{trimmed}"), &def.name, 160),
                 160,
