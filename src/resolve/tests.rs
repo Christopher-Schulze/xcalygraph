@@ -17,10 +17,21 @@ use crate::extract::extract;
 use sha2::{Digest, Sha256};
 
 mod binding_scope;
+mod occurrences;
 mod precision_tools;
 mod source_sites;
 
+thread_local! {
+    /// The resolved edges of the next build on this thread, before they are grouped.
+    static RESOLVED: std::cell::RefCell<Option<Vec<Edge>>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(super) fn record_resolved(graph: &Graph, edges: &[Edge]) {
+    RESOLVED.with_borrow_mut(|kept| {
+        if let Some(kept) = kept {
+            kept.extend_from_slice(edges);
+        }
+    });
     if let Some(path) = std::env::var_os("SILPHSCOPE_DUMP_RESOLVED") {
         let result = precision_tools::write_edges(graph, edges, Path::new(&path));
         assert!(result.is_ok(), "resolved edge dump failed: {result:?}");

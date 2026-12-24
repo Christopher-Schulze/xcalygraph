@@ -2188,6 +2188,41 @@ fn show_all_filters_each_site_and_keeps_clean_file_occurrences() -> TestResult {
     Ok(())
 }
 
+/// A caller that uses a symbol on several lines names them, so an edit misses none.
+#[test]
+fn a_relation_names_the_further_lines_of_its_use() -> TestResult {
+    let dir = TempDir::new("show-repeated-lines")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    dir.write(
+        "repo/app.py",
+        "def step():\n    return 1\n\ndef once():\n    return step()\n\n\
+         def twice():\n    step(); step()\n    return step()\n\n\
+         def often():\n    step()\n    step()\n    step()\n    step()\n    step()\n    step()\n",
+    )?;
+    let card = |extra: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let mut args = vec!["show", "step"];
+        args.extend_from_slice(extra);
+        let output = run_in(&root, &index, &args)?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let text = card(&[])?;
+    let lines: Vec<&str> = text.lines().filter(|line| line.starts_with('<')).collect();
+    assert_eq!(
+        lines,
+        ["< once app.py:5", "< twice :8,9", "< often :12,13,14,15+2"],
+        "{text}"
+    );
+    let json = card(&["--json"])?;
+    assert!(
+        json.contains("\"line\":12,") && json.contains("\"also\":[13,14,15],\"more\":2"),
+        "{json}"
+    );
+    assert_eq!(json.matches("\"also\"").count(), 2, "{json}");
+    Ok(())
+}
+
 #[test]
 fn show_indirect_test_confidence_includes_the_caller_edge() -> TestResult {
     let dir = TempDir::new("show-test-confidence")?;

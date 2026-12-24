@@ -55,7 +55,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 246;
+pub const RESOLVE_VERSION: u32 = 247;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2904,8 +2904,9 @@ impl<'a> Index<'a> {
         // load for every ref of this file (TASK 223 profile).
         let file_type = self.input.files[file as usize].file_type;
         let _memory = FileMemory::start();
+        // Method chains of other languages are followed by the same rules.
+        rust_values::start_file();
         if file_type == Some(FileType::Rust) {
-            rust_values::start_file();
             rust::start_file();
         }
         if !is_document {

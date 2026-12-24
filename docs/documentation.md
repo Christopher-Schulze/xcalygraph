@@ -419,6 +419,8 @@ An agent goes from `find` (ranked hits) over `show` (one card) to reading the so
 
 For test links in `show` and the verification card in `find`, JSON `rel=test` with `kind=tests` reports the number of hops in `n`. Direct (`t`) has 1. Through one caller (`t2`) has 2. Earlier binaries reported 1 for both. Regenerate old answers before scoring directness. The compact card recommends each test once, preferring an exact path and then a direct path. In `show --all`, `@2` (JSON `via`) gives the test's invocation of an intervening caller. Match its target to the owner of the caller's `@` call into the selected node by path, declaration and name. Each site has its own confidence. Only a pair of exact sites supports an exact route. Truncation can leave a route incomplete. A test in `impact` without a hop count is a reachable candidate. None of these links proves execution or an assertion.
 
+A `<` or `t` line of `show` and `find` names the first line of the use and up to three further ones of the same certainty (`< mergeConfig lib/core/mergeConfig.js:216,217,218,225+1?`); `+N` counts the lines left out, those of the other certainty included. JSON writes them as `also` and `more`. The number of relations, their order and the section limits do not change.
+
 With `show NAME --all`, each `@ OWNER path:line+BYTE kind TARGET target_path:target_line` identifies a resolved use by or of the selected node. The line is one-based. The optional byte is a zero-based offset into the source file, including line endings. A `?` on the kind marks that occurrence as inferred, even when another exact occurrence exists. JSON `site` records carry `owner`, `owner_line`, `path`, `line`, optional `byte`, `role` (the relation kind), `target`, `target_path`, `target_line` and `conf`. One dispatch can have several targets. Equal locations without distinct offsets cannot establish multiplicity. Nested shell loads retain their enclosing owner. Synthetic file dependencies without a loading position have no site. Use `--exact` to exclude inferred sites and increase `-b` if truncated.
 
 `impact`:
@@ -556,6 +558,7 @@ JSON Lines (`--json`), one object per line, absent fields omitted:
 | `conf` | string | `exact` or `inferred` |
 | `score` | float | ranking score of the leading hits (`find`) |
 | `n` | int | record-specific count or depth |
+| `also`, `more` | int[], int | `edge`: further lines of the same use, and how many are left out |
 | `symbols`, `files`, `commits` | int | symbol, file or commit count |
 | `status`, `other_path` | string | audit drift status; second path in a coupling pair |
 | `runs`, `handlers`, `members` | string[] | task targets, API handlers, cycle or layer members |

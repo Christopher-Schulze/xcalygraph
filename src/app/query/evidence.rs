@@ -443,6 +443,7 @@ fn bundles<'a>(index: &'a Index, filter: &Filter, query: &'a str, hits: &[Hit]) 
                             edge: test,
                             caller,
                             exact,
+                            ..
                         },
                         outer,
                         setup,

@@ -18,7 +18,8 @@ struct EdgeDisplay<'a> {
     depth: usize,
     /// Visual nesting, independent of graph distance for test links.
     indent: usize,
-    site: bool,
+    /// The used node when the line of the use is written; a declaration line otherwise.
+    used: Option<u32>,
     exact: bool,
 }
 
@@ -98,14 +99,22 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
                 distinct.push(edge);
             }
         }
-        relation(index, &mut writer, ("^", "sup"), &distinct, cap, false, 0);
+        relation(index, &mut writer, ("^", "sup"), &distinct, cap, None, 0);
         let subtypes = edges(
             index,
             filter,
             index.derived.incoming(node),
             &[EdgeKind::Inherits, EdgeKind::Implements],
         );
-        relation(index, &mut writer, ("v", "sub"), &subtypes, cap, true, 0);
+        relation(
+            index,
+            &mut writer,
+            ("v", "sub"),
+            &subtypes,
+            cap,
+            Some(node),
+            0,
+        );
         !subtypes.is_empty()
     } else {
         false
@@ -588,7 +597,7 @@ pub fn neighbours(index: &Index, filter: &Filter, writer: &mut Writer, node: u32
         ("<", "in"),
         &incoming,
         cap,
-        true,
+        Some(node),
         CARD_INDENT,
     );
     let outgoing = edges(index, filter, index.derived.outgoing(node), &OUTGOING);
@@ -598,7 +607,7 @@ pub fn neighbours(index: &Index, filter: &Filter, writer: &mut Writer, node: u32
         (">", "out"),
         &outgoing,
         cap,
-        false,
+        None,
         CARD_INDENT,
     );
 }
@@ -609,7 +618,7 @@ fn relation(
     (marker, rel): (&str, &str),
     list: &[&EdgeRecord],
     cap: usize,
-    site: bool,
+    used: Option<u32>,
     indent: usize,
 ) {
     let mut positions: HashMap<(u32, EdgeKind), usize> = HashMap::new();
@@ -647,7 +656,7 @@ fn relation(
                 relation: rel,
                 depth: 0,
                 indent,
-                site,
+                used,
                 exact: edge.is_exact(),
             },
         );
@@ -661,11 +670,14 @@ fn write_edge(
     display: EdgeDisplay<'_>,
 ) -> bool {
     let path = index.path_of(edge.node);
-    let line = if display.site {
-        edge.line
-    } else {
-        index.line_of(edge.node)
+    let line = match display.used {
+        Some(_) => edge.line,
+        None => index.line_of(edge.node),
     };
+    let (repeats, more) = display
+        .used
+        .map(|used| repeated_lines(index, edge, used))
+        .unwrap_or_default();
     let label = index.label(edge.node);
     let inferred = if display.exact { "" } else { "?" };
     let indent = "  ".repeat(display.indent);
@@ -684,25 +696,57 @@ fn write_edge(
             index.short_label(edge.node)
         )
     };
-    writer.location_line(
-        &prefix,
-        path,
-        line,
-        &format!("{kind}{inferred}"),
-        &[
-            ("t", Value::Str("edge")),
-            ("rel", Value::Str(display.relation)),
-            ("kind", Value::Str(edge.kind().id())),
-            ("name", Value::Str(&label)),
-            ("path", Value::Str(path)),
-            ("line", Value::Int(u64::from(line))),
-            (
-                "conf",
-                Value::Str(if display.exact { "exact" } else { "inferred" }),
-            ),
-            ("n", Value::Int(display.depth as u64 + 1)),
-        ],
-    )
+    let mut suffix = String::new();
+    for line in &repeats {
+        suffix.push_str(&format!(",{line}"));
+    }
+    if more > 0 {
+        suffix.push_str(&format!("+{more}"));
+    }
+    let mut record = vec![
+        ("t", Value::Str("edge")),
+        ("rel", Value::Str(display.relation)),
+        ("kind", Value::Str(edge.kind().id())),
+        ("name", Value::Str(&label)),
+        ("path", Value::Str(path)),
+        ("line", Value::Int(u64::from(line))),
+        (
+            "conf",
+            Value::Str(if display.exact { "exact" } else { "inferred" }),
+        ),
+        ("n", Value::Int(display.depth as u64 + 1)),
+    ];
+    if !repeats.is_empty() {
+        record.push(("also", Value::Ints(&repeats)));
+    }
+    if more > 0 {
+        record.push(("more", Value::Int(more as u64)));
+    }
+    let suffix = format!("{suffix}{kind}{inferred}");
+    writer.location_line(&prefix, path, line, &suffix, &record)
+}
+
+/// Further lines on which `edge.node` uses `used` with the certainty of the written line, and the
+/// number of those left out or known with another certainty.
+fn repeated_lines(index: &Index, edge: &EdgeRecord, used: u32) -> (Vec<u64>, usize) {
+    const SHOWN: usize = 3;
+    let mut lines: Vec<(u32, bool)> = Vec::new();
+    index
+        .derived
+        .visit_occurrences(edge.node, used, edge, |site| {
+            let exact = site.confidence == crate::domain::graph::Confidence::Exact;
+            if site.line != edge.line {
+                lines.push((site.line, exact == edge.is_exact()));
+            }
+        });
+    // One line can hold a use of either certainty; the written one counts.
+    lines.sort_unstable_by_key(|&(line, same)| (line, !same));
+    lines.dedup_by_key(|&mut (line, _)| line);
+    let total = lines.len();
+    let same = lines.into_iter().filter(|&(_, same)| same);
+    let shown: Vec<u64> = same.take(SHOWN).map(|(line, _)| u64::from(line)).collect();
+    let more = total - shown.len();
+    (shown, more)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -743,11 +787,12 @@ fn traverse(
                     Direction::In => index.derived.incoming(part),
                     Direction::Out => index.derived.outgoing(part),
                 };
-                edges(index, filter, list, kinds)
+                let list = edges(index, filter, list, kinds);
+                list.into_iter().map(move |edge| (part, edge))
             })
             .collect();
         let mut children = Vec::new();
-        for edge in found {
+        for (part, edge) in found {
             let target = index.derived.interface_canonical(edge.node);
             if !seen.insert(target) {
                 continue;
@@ -765,7 +810,7 @@ fn traverse(
                     relation: rel,
                     depth: level,
                     indent: level,
-                    site: direction == Direction::In,
+                    used: (direction == Direction::In).then_some(part),
                     exact: edge.is_exact(),
                 },
             );
@@ -782,6 +827,8 @@ fn traverse(
 
 pub(super) struct TestLink<'a> {
     pub edge: &'a EdgeRecord,
+    /// The symbol the test uses: the asked one or its caller.
+    pub used: u32,
     pub caller: Option<&'a EdgeRecord>,
     pub exact: bool,
 }
@@ -797,6 +844,7 @@ pub(super) fn tests_of<'a>(index: &'a Index, filter: &Filter, node: u32) -> Vec<
             if edge.is_exact() && !found[position].exact {
                 found[position] = TestLink {
                     edge,
+                    used: node,
                     caller: None,
                     exact: true,
                 };
@@ -805,6 +853,7 @@ pub(super) fn tests_of<'a>(index: &'a Index, filter: &Filter, node: u32) -> Vec<
             positions.insert(edge.node, found.len());
             found.push(TestLink {
                 edge,
+                used: node,
                 caller: None,
                 exact: edge.is_exact(),
             });
@@ -821,6 +870,7 @@ pub(super) fn tests_of<'a>(index: &'a Index, filter: &Filter, node: u32) -> Vec<
                     if exact && !found[position].exact {
                         found[position] = TestLink {
                             edge,
+                            used: caller.node,
                             caller: Some(caller),
                             exact,
                         };
@@ -829,6 +879,7 @@ pub(super) fn tests_of<'a>(index: &'a Index, filter: &Filter, node: u32) -> Vec<
                     positions.insert(edge.node, found.len());
                     found.push(TestLink {
                         edge,
+                        used: caller.node,
                         caller: Some(caller),
                         exact,
                     });
@@ -861,7 +912,7 @@ fn write_tests(
                 relation: "test",
                 depth: usize::from(test.caller.is_some()),
                 indent,
-                site: true,
+                used: Some(test.used),
                 exact: test.exact,
             },
         );

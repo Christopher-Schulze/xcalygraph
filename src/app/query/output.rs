@@ -21,6 +21,7 @@ pub enum Value<'a> {
     Str(&'a str),
     Int(u64),
     Float(f32),
+    Ints(&'a [u64]),
     Strings(&'a [String]),
     Objects(&'a [Vec<(&'a str, Value<'a>)>]),
 }
@@ -304,6 +305,10 @@ pub fn json_object(fields: &[(&str, Value)]) -> String {
             Value::Str(text) => json_string(text),
             Value::Int(number) => number.to_string(),
             Value::Float(number) => format!("{:.3}", number),
+            Value::Ints(numbers) => {
+                let numbers: Vec<String> = numbers.iter().map(u64::to_string).collect();
+                format!("[{}]", numbers.join(","))
+            }
             Value::Strings(values) => {
                 let mut rendered = String::from("[");
                 for (position, value) in values.iter().enumerate() {
