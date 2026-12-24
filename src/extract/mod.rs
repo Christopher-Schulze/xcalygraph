@@ -135,7 +135,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 298;
+const EXTRACTION_VERSION: u32 = 299;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -346,217 +346,232 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         .file_type
         .filter(|_| !toc)
         .and_then(|file_type| lang::lookup_for_source(file_type, &record.path, Some(content)));
-    let parsed_with_grammar = grammar.is_some();
-    let parsed = grammar
-        .map(|(pack, language, query)| {
-            let mut post_parse: smallvec::SmallVec<[engine::PostParse; 3]> =
-                smallvec::SmallVec::new();
-            #[cfg(feature = "lang-bash")]
-            if pack.file_type == FileType::Bash {
-                post_parse.push(lang::bash::post_parse);
-            }
-            // Before the scopes of Lua, which also judge the reads found here.
-            post_parse.extend(tree_reads::hook(pack.file_type));
-            #[cfg(feature = "lang-lua")]
-            if pack.file_type == FileType::Lua {
-                post_parse.push(lang::lua::scope_bindings);
-            }
-            if capture_sql {
-                post_parse.push(sql::post_parse);
-            }
-            // Fast extractors (TASK 227) skim the token stream and must produce byte-identical
-            // facts or bail; a bail runs the engine path below unchanged.
-            #[cfg(feature = "lang-go")]
-            if pack.file_type == FileType::Go
-                && let Some(parsed) = fast::go::extract(
+    #[cfg(feature = "lang-vbnet")]
+    let own = (record.file_type == Some(FileType::VbNet)).then(|| {
+        let hooks = &lang::vbnet::HOOKS;
+        fast::vbnet::extract(
+            &record.path,
+            content,
+            capture_identities,
+            capture_sql,
+            hooks,
+        )
+    });
+    #[cfg(not(feature = "lang-vbnet"))]
+    let own: Option<engine::Parsed> = None;
+    let parsed_with_grammar = own.is_some() || grammar.is_some();
+    let parsed = own
+        .or_else(|| {
+            grammar.map(|(pack, language, query)| {
+                let mut post_parse: smallvec::SmallVec<[engine::PostParse; 3]> =
+                    smallvec::SmallVec::new();
+                #[cfg(feature = "lang-bash")]
+                if pack.file_type == FileType::Bash {
+                    post_parse.push(lang::bash::post_parse);
+                }
+                // Before the scopes of Lua, which also judge the reads found here.
+                post_parse.extend(tree_reads::hook(pack.file_type));
+                #[cfg(feature = "lang-lua")]
+                if pack.file_type == FileType::Lua {
+                    post_parse.push(lang::lua::scope_bindings);
+                }
+                if capture_sql {
+                    post_parse.push(sql::post_parse);
+                }
+                // Fast extractors (TASK 227) skim the token stream and must produce byte-identical
+                // facts or bail; a bail runs the engine path below unchanged.
+                #[cfg(feature = "lang-go")]
+                if pack.file_type == FileType::Go
+                    && let Some(parsed) = fast::go::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-rust")]
+                if pack.file_type == FileType::Rust
+                    && record.path.ends_with(".rs")
+                    && let Some(parsed) = fast::rust::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-python")]
+                if pack.file_type == FileType::Python
+                    && record.path.ends_with(".py")
+                    && let Some(parsed) = fast::python::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-typescript")]
+                if matches!(pack.file_type, FileType::TypeScript | FileType::JavaScript)
+                    && let Some(parsed) = fast::typescript::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-c")]
+                if pack.file_type == FileType::C
+                    && let Some(parsed) = fast::c::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-cpp")]
+                if pack.file_type == FileType::Cpp
+                    && let Some(parsed) = fast::c::extract_cpp(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-bash")]
+                if pack.file_type == FileType::Bash
+                    && let Some(parsed) = fast::bash::extract(
+                        &record.path,
+                        content,
+                        capture_identities && !bats_file,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-php")]
+                if pack.file_type == FileType::Php
+                    && let Some(parsed) = fast::php::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-java")]
+                if pack.file_type == FileType::Java
+                    && let Some(parsed) = fast::java::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-erlang")]
+                if pack.file_type == FileType::Erlang
+                    && let Some(parsed) = fast::erlang::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-kotlin")]
+                if pack.file_type == FileType::Kotlin
+                    && let Some(parsed) = fast::kotlin::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-swift")]
+                if pack.file_type == FileType::Swift
+                    && let Some(parsed) = fast::swift::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-ruby")]
+                if pack.file_type == FileType::Ruby
+                    && let Some(parsed) = fast::ruby::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-elixir")]
+                if pack.file_type == FileType::Elixir
+                    && let Some(parsed) = fast::elixir::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-julia")]
+                if pack.file_type == FileType::Julia
+                    && let Some(parsed) = fast::julia::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                engine::extract_with_post_parse(
+                    &language,
+                    query,
+                    &pack.hooks,
                     &record.path,
                     content,
                     capture_identities,
-                    capture_sql,
-                    &pack.hooks,
+                    &post_parse,
                 )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-rust")]
-            if pack.file_type == FileType::Rust
-                && record.path.ends_with(".rs")
-                && let Some(parsed) = fast::rust::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-python")]
-            if pack.file_type == FileType::Python
-                && record.path.ends_with(".py")
-                && let Some(parsed) = fast::python::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-typescript")]
-            if matches!(pack.file_type, FileType::TypeScript | FileType::JavaScript)
-                && let Some(parsed) = fast::typescript::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-c")]
-            if pack.file_type == FileType::C
-                && let Some(parsed) = fast::c::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-cpp")]
-            if pack.file_type == FileType::Cpp
-                && let Some(parsed) = fast::c::extract_cpp(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-bash")]
-            if pack.file_type == FileType::Bash
-                && let Some(parsed) = fast::bash::extract(
-                    &record.path,
-                    content,
-                    capture_identities && !bats_file,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-php")]
-            if pack.file_type == FileType::Php
-                && let Some(parsed) = fast::php::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-java")]
-            if pack.file_type == FileType::Java
-                && let Some(parsed) = fast::java::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-erlang")]
-            if pack.file_type == FileType::Erlang
-                && let Some(parsed) = fast::erlang::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-kotlin")]
-            if pack.file_type == FileType::Kotlin
-                && let Some(parsed) = fast::kotlin::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-swift")]
-            if pack.file_type == FileType::Swift
-                && let Some(parsed) = fast::swift::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-ruby")]
-            if pack.file_type == FileType::Ruby
-                && let Some(parsed) = fast::ruby::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-elixir")]
-            if pack.file_type == FileType::Elixir
-                && let Some(parsed) = fast::elixir::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            #[cfg(feature = "lang-julia")]
-            if pack.file_type == FileType::Julia
-                && let Some(parsed) = fast::julia::extract(
-                    &record.path,
-                    content,
-                    capture_identities,
-                    capture_sql,
-                    &pack.hooks,
-                )
-            {
-                return parsed;
-            }
-            engine::extract_with_post_parse(
-                &language,
-                query,
-                &pack.hooks,
-                &record.path,
-                content,
-                capture_identities,
-                &post_parse,
-            )
+            })
         })
         .unwrap_or_else(|| {
             let mut parsed = engine::Parsed::default();
@@ -695,10 +710,6 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         sql::objects(&String::from_utf8_lossy(content), &mut facts);
     } else if capture_sql && !parsed_with_grammar {
         sql::embedded_queries(&String::from_utf8_lossy(content), None, &mut facts);
-    }
-    #[cfg(feature = "lang-vbnet")]
-    if record.file_type == Some(FileType::VbNet) {
-        lang::vbnet::scan_lines(content, &mut facts);
     }
     #[cfg(feature = "lang-groovy")]
     if record.file_type == Some(FileType::Groovy) {

@@ -114,8 +114,6 @@ const PACKS: &[&Pack] = &[
     &groovy::PACK,
     #[cfg(feature = "lang-csharp")]
     &csharp::PACK,
-    #[cfg(feature = "lang-vbnet")]
-    &vbnet::PACK,
     #[cfg(feature = "lang-c")]
     &c::PACK,
     #[cfg(feature = "lang-cpp")]

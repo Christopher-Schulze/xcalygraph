@@ -182,7 +182,11 @@ impl Index<'_> {
         facts
             .imports
             .iter()
-            .filter_map(|import| import.spec.strip_prefix("static:"))
+            .filter_map(|import| match self.file_type(file) {
+                // `Imports Shop.Rows` names a namespace or a class.
+                Some(FileType::VbNet) => Some(import.spec.as_str()),
+                _ => import.spec.strip_prefix("static:"),
+            })
             .filter_map(|class| self.resolve_type(file, None, None, class))
             .flat_map(|(types, _)| types)
             .collect()
@@ -264,6 +268,77 @@ impl Index<'_> {
         })
     }
 
+    /// `Row`, a class inside of a `Module`; or `Watcher.Row` where `Watcher` is the root namespace that only the project file of VB.NET
+    /// states: the one visible type of that name.
+    pub(super) fn module_type(&self, file: u32, name: &str) -> Option<(Ids, Confidence)> {
+        if self.file_type(file) != Some(FileType::VbNet) {
+            return None;
+        }
+        let (space, last) = name.rsplit_once('.').unwrap_or(("", name));
+        if space.starts_with(|ch: char| ch.is_ascii_lowercase()) {
+            return None;
+        }
+        let mut found: Ids = self
+            .types_by_name
+            .get(last)?
+            .iter()
+            .copied()
+            .filter(|&symbol| {
+                let symbol = &self.symbols[symbol as usize];
+                let visual_basic = self.file_type(symbol.file) == Some(FileType::VbNet);
+                if space.is_empty() {
+                    return visual_basic && self.vb_modules.contains(&symbol.parent);
+                }
+                // `Core.Row` in the root namespace `Shop` is `Shop.Core.Row`.
+                let module = &self.modules.modules[self.module_of(symbol.file) as usize];
+                symbol.parent == super::NONE
+                    && (visual_basic
+                        || module
+                            .key
+                            .strip_suffix(space)
+                            .is_some_and(|outer| outer.ends_with('.')))
+            })
+            .collect();
+        (self.retain_seen(file, &mut found) && found.len() == 1).then_some((
+            found,
+            if space.is_empty() {
+                Confidence::Exact
+            } else {
+                Confidence::Inferred
+            },
+        ))
+    }
+
+    /// A method of a `Module`, whose members need no qualifier, or of a class that an `Imports`
+    /// line names.
+    pub(super) fn module_method(&self, file: u32, name: &str) -> Option<Outcome> {
+        let imported = self.static_usings(file);
+        let mut found: Ids = self
+            .by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&method| {
+                let symbol = &self.symbols[method as usize];
+                symbol.kind == SymKind::Method
+                    && symbol.parent != super::NONE
+                    && (imported.contains(&symbol.parent)
+                        || self.vb_modules.contains(&symbol.parent))
+            })
+            .collect();
+        if !self.retain_seen(file, &mut found) || found.is_empty() {
+            return None;
+        }
+        let confidence = if found.len() == 1 {
+            Confidence::Exact
+        } else {
+            Confidence::Inferred
+        };
+        let targets = found.iter().map(|&method| (method, confidence)).collect();
+        Some(Outcome::Targets(targets, confidence))
+    }
+
     /// The extension methods `name` whose `this` parameter takes one of the types.
     pub(super) fn extensions_of(&self, types: &[u32], name: &str) -> Ids {
         if types.iter().any(|&symbol| {
@@ -309,13 +384,13 @@ impl Index<'_> {
     ) -> Option<(Ids, Confidence)> {
         let file_type = self.file_type(file);
         let resolve = |name: &str| self.resolve_type(file, Some(imports), reference.scope, name);
-        if !matches!(file_type, Some(FileType::Java | FileType::CSharp)) {
+        if file_type != Some(FileType::Java) && !super::jvm::is_dotnet(file_type) {
             return None;
         }
         if let Some(class) = super::cast_type(receiver) {
             return resolve(class);
         }
-        if file_type != Some(FileType::CSharp) {
+        if file_type == Some(FileType::Java) {
             return None;
         }
         if let Some((_, class)) = receiver
@@ -324,6 +399,16 @@ impl Index<'_> {
             .and_then(|inner| inner.rsplit_once(" as "))
         {
             return resolve(class.split('<').next()?.trim());
+        }
+        // `new Row(1).Load()`
+        if let Some(made) = receiver.strip_prefix("new ") {
+            let class = made.split(['(', '<']).next()?.trim();
+            let open = made.find('(')?;
+            let alone = super::chains::closing(made.as_bytes(), open, b'(', b')')
+                .is_some_and(|close| close + 1 == made.len());
+            if alone {
+                return resolve(class);
+            }
         }
         if let Some(class) = generic_result(receiver) {
             return resolve(class).map(|(types, _)| (types, Confidence::Inferred));
@@ -351,6 +436,35 @@ impl Index<'_> {
                     .try_fold(types, |types, step| self.advance_chain(&types, *step))
                     .ok()?;
                 return Some((types, Confidence::Inferred));
+            }
+        }
+        // `Settings.Save()` with a variable `Settings` of a `Module`.
+        if file_type == Some(FileType::VbNet)
+            && super::is_identifier(receiver)
+            && self
+                .binding(
+                    file,
+                    reference.scope,
+                    receiver,
+                    reference.line,
+                    reference.byte,
+                )
+                .is_none()
+            && self
+                .enclosing_field_type(file, reference.scope, receiver)
+                .is_none()
+        {
+            let mut holders = self.vb_modules.iter().filter_map(|&module| {
+                let field_type = self.field_types.get(&(module, receiver))?;
+                let holder = self.symbols[module as usize].file;
+                self.dotnet_projects
+                    .sees(file, holder)
+                    .then_some((holder, *field_type))
+            });
+            if let Some((holder, field_type)) = holders.next()
+                && holders.next().is_none()
+            {
+                return self.resolve_type(holder, None, None, field_type);
             }
         }
         // `Logger.Write(x)` with a property `Logger` beside a class of that name.
@@ -411,9 +525,6 @@ impl Index<'_> {
         name: &str,
         receiver: Option<&str>,
     ) -> Option<Outcome> {
-        if self.file_type(file) != Some(FileType::CSharp) {
-            return None;
-        }
         let own = self.module_of(file);
         let mut candidates: Ids = self
             .by_name

@@ -135,11 +135,6 @@ const GRAMMARS: &[GrammarCfg] = &[
         parser_rel: "src/parser.c",
     },
     GrammarCfg {
-        id: "vbnet",
-        krate: "tree-sitter-vb-dotnet",
-        parser_rel: "src/parser.c",
-    },
-    GrammarCfg {
         id: "zig",
         krate: "tree-sitter-zig",
         parser_rel: "src/parser.c",

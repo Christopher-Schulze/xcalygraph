@@ -3368,3 +3368,50 @@ fn dotnet_projects_see_what_they_reference() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// VB.NET: modules, awaited calls, nested classes, `With` and names without regard to case.
+#[test]
+fn vbnet_calls_reach_their_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-vbnet")?;
+    write(
+        &root,
+        &[(
+            "Shop.vb",
+            "Public Module Helper\n    Public Function Clean(text As String) As String\n        Return text\n    End Function\n    Public Class Row\n        Public Async Function Load(id As Integer) As Task(Of Row)\n            Await Refresh(id)\n        End Function\n        Public Sub Refresh(id As Integer)\n        End Sub\n    End Class\n    Public Current As Row\nEnd Module\nPublic Class Cell\n    Public Sub Refresh(id As Integer)\n    End Sub\nEnd Class\n",
+        )],
+    )?;
+    for (body, expected) in [
+        ("Await Current.Load(1)", "Load Shop.vb:6"),
+        ("Dim s = $\"{Clean(\"a\")}\"", "Clean Shop.vb:2"),
+        ("Dim r As New Row()\n  r.refresh(1)", "Refresh Shop.vb:9"),
+        (
+            "With New Row()\n  .Refresh(1)\n  End With",
+            "Refresh Shop.vb:9",
+        ),
+        ("CType(o, Cell).Refresh(1)", "Refresh Shop.vb:15"),
+        ("App.GetService(Of Cell).Refresh(1)", "Refresh Shop.vb:15"),
+        (
+            "Dim r = Await Current.Load(1)\n  r.Refresh(1)",
+            "Refresh Shop.vb:9",
+        ),
+        (
+            "For Each c In cells\n  c.Refresh(1)\n  Next",
+            "Refresh Shop.vb:15",
+        ),
+    ] {
+        let source = format!(
+            "Class Use\n Async Sub Run(o As Object, cells As List(Of Cell))\n  {body}\n End Sub\nEnd Class\n"
+        );
+        write(&root, &[("Use.vb", &source)])?;
+        let name = expected.split(' ').next().unwrap_or_default();
+        let mut found = targets(&root, "Use.Run")?;
+        found.retain(|target| target.starts_with(&format!("{name} ")));
+        for target in &mut found {
+            *target = target.trim_end_matches('?').to_owned();
+        }
+        assert_eq!(found, [expected], "{body}");
+    }
+    assert_eq!(targets(&root, "Row.Load")?, ["Refresh Shop.vb:9"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

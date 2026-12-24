@@ -30,7 +30,6 @@
     feature = "lang-scala",
     feature = "lang-solidity",
     feature = "lang-swift",
-    feature = "lang-vbnet",
     feature = "lang-zig"
 ))]
 /// One deflated grammar: inflated size of its `TSLanguage` struct, the
@@ -65,7 +64,6 @@ pub struct GrammarDef {
     feature = "lang-scala",
     feature = "lang-solidity",
     feature = "lang-swift",
-    feature = "lang-vbnet",
     feature = "lang-zig"
 ))]
 include!(concat!(env!("OUT_DIR"), "/grammars.rs"));
@@ -96,7 +94,6 @@ include!(concat!(env!("OUT_DIR"), "/grammars.rs"));
     feature = "lang-scala",
     feature = "lang-solidity",
     feature = "lang-swift",
-    feature = "lang-vbnet",
     feature = "lang-zig"
 ))]
 fn patch(def: &GrammarDef, base: *const std::ffi::c_void) -> usize {

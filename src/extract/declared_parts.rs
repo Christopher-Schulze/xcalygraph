@@ -4,14 +4,14 @@
 use super::constant_reads::{Scopes, line_symbol};
 use super::engine::Spans;
 use super::fast::lexer::Tok;
-#[cfg(any(feature = "lang-objc", feature = "lang-vbnet"))]
+#[cfg(feature = "lang-objc")]
 use super::fast::lexer::{Lexer, Token};
 use super::value_reads::Words;
 use crate::domain::facts::{self, Facts, SymKind, Symbol};
 use crate::domain::filetype::FileType;
 
 /// The same for languages whose files are not read as words: only declarations are.
-#[cfg(any(feature = "lang-objc", feature = "lang-vbnet"))]
+#[cfg(feature = "lang-objc")]
 pub(super) fn add_from_declarations(
     file_type: FileType,
     text: &str,
@@ -189,9 +189,7 @@ impl<'s> Words<'s> {
                     && self.tokens[index].kind == Tok::Word
                     && (index + 1 == last
                         || self.assigns(index + 1)
-                        || matches!(self.at(index + 1), "," | ";" | "[" | ":")
-                        || self.file_type == FileType::VbNet
-                            && self.at(index + 1).eq_ignore_ascii_case("as")) =>
+                        || matches!(self.at(index + 1), "," | ";" | "[" | ":")) =>
                 {
                     named = true;
                     names.push(Name {

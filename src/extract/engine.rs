@@ -5952,6 +5952,9 @@ pub fn result_type(path: &str, text: &str) -> String {
             "io::Result<",
             "anyhow::Result<",
             "Promise<",
+            // C# and VB.NET: `Task<Row>`, awaited before anything is called on it.
+            "Task<",
+            "ValueTask<",
         ]
         .iter()
         .find_map(|wrapper| text.strip_prefix(wrapper).map(str::to_owned));

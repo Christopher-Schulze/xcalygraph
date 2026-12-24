@@ -152,7 +152,7 @@ fn flags(definition: &Definition, _context: &FileContext) -> u8 {
 /// `using A.B;` -> namespace `A.B` wholly visible (name `*`); `using X = A.B.C;` -> alias `X` for
 /// `C` of `A.B`; `using static A.B.C;` -> spec `static:A.B.C`; `global using` marks the import
 /// `reexport` (visible in every file of the root).
-pub(super) fn using_import(statement: &str, line: u32, _reexport: bool) -> Vec<Import> {
+pub(in crate::extract) fn using_import(statement: &str, line: u32, _reexport: bool) -> Vec<Import> {
     let mut text = statement.trim().trim_end_matches(';').trim();
     let global = text.starts_with("global ");
     text = text

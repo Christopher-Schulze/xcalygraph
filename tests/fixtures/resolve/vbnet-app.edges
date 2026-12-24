@@ -1,5 +1,7 @@
+App.Store.IRepository.Find -uses-> App.Store.Row @5
 App.Store.MemoryRepository -implements-> App.Store.IRepository @14
 App.Store.MemoryRepository.Find -calls-> App.Store.Row @17
+App.Store.MemoryRepository.Find -uses-> App.Store.Row @16
 App.Web.Program.Main -calls-> App.Store.IRepository.Find @9
 App.Web.Program.Main -calls-> App.Store.MemoryRepository @8
 App.Web.Program.Main -calls-> App.Web.Program.Report @11

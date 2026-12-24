@@ -345,7 +345,7 @@ impl Index<'_> {
         name: &str,
         receiver: Option<&str>,
     ) -> Option<super::Outcome> {
-        if self.file_type(file) == Some(FileType::CSharp) {
+        if is_dotnet(self.file_type(file)) {
             return self.csharp_extension(file, imports, name, receiver);
         }
         if self.file_type(file) == Some(FileType::Rust) {

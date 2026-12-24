@@ -65,7 +65,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 255;
+pub const RESOLVE_VERSION: u32 = 256;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -174,6 +174,10 @@ struct Index<'a> {
     supertypes: HashMap<u32, Ids>,
     /// .NET `global using` directives with their file: visible in every file of the language.
     global_usings: Vec<(u32, &'a facts::Import)>,
+    /// Each `Module` of VB.NET, whose members need no qualifier.
+    vb_modules: Vec<u32>,
+    /// Lower-case name to the spelling of its .NET declarations; VB.NET ignores case.
+    vb_spellings: HashMap<String, Name>,
     /// C-family include directories (root-relative) and direct includes per file.
     include_dirs: Vec<String>,
     includes: Vec<Vec<u32>>,
@@ -495,6 +499,7 @@ impl<'a> Index<'a> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.global_usings.clear();
+        self.vb_modules.clear();
         self.tables.clear();
         self.build_tables();
         self.file_imports = (0..self.input.files.len())
@@ -836,6 +841,8 @@ impl<'a> Index<'a> {
             implementations: HashMap::default(),
             supertypes: HashMap::default(),
             global_usings: Vec::new(),
+            vb_modules: Vec::new(),
+            vb_spellings: HashMap::default(),
             include_dirs: cfamily::include_dirs(input.files, input.surfaces),
             includes: Vec::new(),
             macro_calls,
@@ -903,6 +910,19 @@ impl<'a> Index<'a> {
 
     fn build_tables(&mut self) {
         let input = self.input;
+        if input
+            .files
+            .iter()
+            .any(|record| record.file_type == Some(FileType::VbNet))
+        {
+            for symbol in &self.symbols {
+                if jvm::is_dotnet(input.files[symbol.file as usize].file_type) {
+                    self.vb_spellings
+                        .entry(symbol.name.to_ascii_lowercase())
+                        .or_insert(symbol.name);
+                }
+            }
+        }
         for (file, surface) in input.surfaces.iter().enumerate() {
             let Some(surface) = surface else { continue };
             let record_type = input.files[file].file_type;
@@ -935,6 +955,12 @@ impl<'a> Index<'a> {
                 }
                 let kind = symbol.kind();
                 let name = symbol.name.as_ref();
+                if record_type == Some(FileType::VbNet)
+                    && kind == SymKind::Class
+                    && symbol.signature.split(' ').any(|word| word == "Module")
+                {
+                    self.vb_modules.push(id);
+                }
                 // `@overload` states a signature of the definition that follows in its scope.
                 if record_type == Some(FileType::Python)
                     && symbol.flags & FLAG_DECLARATION != 0
@@ -2030,6 +2056,7 @@ impl<'a> Index<'a> {
         // definition next to them.
         self.resolve_type_candidates(file, imports, scope, name)
             .or_else(|| self.inherited_type(file, scope, name))
+            .or_else(|| self.module_type(file, name))
             .map(|(mut types, confidence)| {
                 let declared = |s: &u32| self.symbols[*s as usize].flags & FLAG_DECLARATION != 0;
                 if types.iter().any(declared) && !types.iter().all(declared) {
@@ -3030,6 +3057,15 @@ impl<'a> Index<'a> {
         let mut mention_owner: Option<(u32, u32)> = None;
         // Taken, not borrowed: dropped when this file is done.
         let mut references = std::mem::take(&mut *lock(&self.input.refs[file as usize]));
+        if file_type == Some(FileType::VbNet) {
+            for reference in &mut references {
+                if !self.by_name.contains_key(reference.name.as_str())
+                    && let Some(&name) = self.vb_spellings.get(&reference.name.to_ascii_lowercase())
+                {
+                    reference.name = name;
+                }
+            }
+        }
         let linked_chains = (file_type == Some(FileType::Rust))
             .then(|| self.linked_rust_chains(file, imports, &references));
         // A type named only by a `use` line (a re-export, a trait in scope for its methods) is
@@ -3385,6 +3421,14 @@ impl<'a> Index<'a> {
                     }
                 }
             }
+            if file_type == Some(FileType::VbNet)
+                && matches!(reference.kind, RefKind::Call | RefKind::Value)
+                && reference.qualifier.is_none()
+                && matches!(outcome, Outcome::External | Outcome::Unresolved)
+                && let Some(found) = self.module_method(file, &reference.name)
+            {
+                outcome = found;
+            }
             // `new Shop.Row(1)` names the class, not its constructor.
             if reference.kind == RefKind::Call
                 && jvm::is_dotnet(file_type)
@@ -3395,7 +3439,14 @@ impl<'a> Index<'a> {
                         .symbols
                         .get(*target as usize)
                         .map_or(NONE, |s| s.parent);
+                    // `Sub New` is a constructor, a method named like its class is none.
+                    let made = file_type == Some(FileType::CSharp)
+                        || self
+                            .symbols
+                            .get(*target as usize)
+                            .is_some_and(|symbol| symbol.signature.contains("Sub New"));
                     if parent != NONE
+                        && made
                         && self.symbols[parent as usize].name == reference.name
                         && self.symbols[parent as usize].kind.is_type()
                     {
@@ -7515,7 +7566,7 @@ impl<'a> Index<'a> {
             {
                 return Some(types);
             }
-            if self.file_type(file) == Some(FileType::CSharp) {
+            if jvm::is_dotnet(self.file_type(file)) {
                 return self.csharp_lambda_parameter(file, imports, scope, binding);
             }
             return self

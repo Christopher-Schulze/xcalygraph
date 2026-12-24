@@ -60,6 +60,8 @@ pub mod rust;
 pub mod swift;
 #[cfg(feature = "lang-typescript")]
 pub mod typescript;
+#[cfg(feature = "lang-vbnet")]
+pub mod vbnet;
 
 /// One comment's text with its markers removed, per line (mirrors the engine).
 #[cfg(any(

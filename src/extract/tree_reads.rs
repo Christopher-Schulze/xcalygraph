@@ -13,7 +13,6 @@ pub(super) fn hook(file_type: FileType) -> Option<PostParse> {
     let hook: PostParse = match file_type {
         FileType::OCaml => add::<{ FileType::OCaml as u8 }>,
         FileType::Pascal => add::<{ FileType::Pascal as u8 }>,
-        FileType::VbNet => add::<{ FileType::VbNet as u8 }>,
         FileType::ObjC => add::<{ FileType::ObjC as u8 }>,
         FileType::Lisp => add::<{ FileType::Lisp as u8 }>,
         FileType::Lua => add::<{ FileType::Lua as u8 }>,
@@ -63,7 +62,6 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
     }
     let is = |file_type: FileType| FILE_TYPE == file_type as u8;
     let folds_case = is(FileType::Pascal)
-        || is(FileType::VbNet)
         || is(FileType::Lisp)
         || is(FileType::Fortran)
         || is(FileType::PowerShell);
@@ -71,8 +69,6 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
         ocaml
     } else if is(FileType::Pascal) {
         pascal
-    } else if is(FileType::VbNet) {
-        vbnet
     } else if is(FileType::ObjC) {
         objc
     } else if is(FileType::Lua) {
@@ -94,11 +90,9 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
             super::declared_names::add(language, source, spans, facts);
         }
     }
-    #[cfg(any(feature = "lang-objc", feature = "lang-vbnet"))]
-    for language in [FileType::VbNet, FileType::ObjC] {
-        if is(language) {
-            super::declared_parts::add_from_declarations(language, text, spans, facts);
-        }
+    #[cfg(feature = "lang-objc")]
+    if is(FileType::ObjC) {
+        super::declared_parts::add_from_declarations(FileType::ObjC, text, spans, facts);
     }
     let facts = &parsed.facts;
     // A read takes the spelling of its declaration in languages that ignore case.
@@ -221,36 +215,6 @@ fn pascal(place: &Place) -> Use {
         | ("genericDot" | "typeref" | "moduleName" | "goto" | "label" | "statement", _)
         | ("inherited" | "declLabels" | "declLabel" | "declExports" | "ERROR", _) => OTHER,
         _ => READ,
-    }
-}
-
-fn vbnet(place: &Place) -> Use {
-    if place.kind != "identifier" {
-        return OTHER;
-    }
-    match (place.parent_kind, place.field) {
-        ("expression" | "left_hand_side", _) => READ,
-        ("member_access", "member") => match place.parent.child_by_field_name("object") {
-            Some(object)
-                if object
-                    .named_child(0)
-                    .is_some_and(|name| name.kind() == "identifier") =>
-            {
-                Use::Member(object.byte_range())
-            }
-            _ => OTHER,
-        },
-        // The grammar takes the type argument of `Implements IRecipient(Of Message)` and of
-        // `) As (Date, List(Of Message))` for a declared name.
-        ("variable_declarator" | "parameter", "name")
-            if place.node.next_named_sibling().is_none()
-                && place.parent.parent().is_some_and(|list| list.has_error()) =>
-        {
-            OTHER
-        }
-        ("parameter" | "lambda_parameter" | "dim_statement" | "variable_declarator", "name")
-        | (_, "variable") => DECLARED,
-        _ => OTHER,
     }
 }
 

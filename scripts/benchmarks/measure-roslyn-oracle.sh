@@ -166,7 +166,8 @@ void Visit(SemanticModel model, SyntaxNode node) {
     // `list.Clear` calls without parentheses.
     case VBS.MemberAccessExpressionSyntax or VBS.IdentifierNameSyntax
         when node.Parent is not (VBS.InvocationExpressionSyntax or VBS.MemberAccessExpressionSyntax or VBS.GenericNameSyntax)
-        && !node.Parent.IsKind(VB.SyntaxKind.AddressOfExpression):
+        && !node.Parent.IsKind(VB.SyntaxKind.AddressOfExpression)
+        && !node.Ancestors().Any(one => one is VBS.ImplementsClauseSyntax or VBS.HandlesClauseSyntax):
       Call(model, node, Name(node), []);
       break;
     case CSS.BaseMethodDeclarationSyntax or CSS.LocalFunctionStatementSyntax or VBS.MethodStatementSyntax:
