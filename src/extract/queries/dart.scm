@@ -11,6 +11,9 @@
 (method_declaration signature: (method_signature (function_signature name: (identifier) @name))) @definition.method
 (method_declaration signature: (method_signature (function_signature return_type: (type) @return.type))) @return
 (method_declaration signature: (method_signature (getter_signature name: (identifier) @name))) @definition.method
+; `void helper() {}` in the body of a function.
+(local_function_declaration (function_signature name: (identifier) @name)) @definition.function
+(local_function_declaration (function_signature return_type: (type) @return.type)) @return
 ; Abstract members and constructors without body.
 (declaration (function_signature name: (identifier) @name)) @definition.method
 (declaration (constructor_signature name: (identifier) @name)) @definition.method

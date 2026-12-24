@@ -417,6 +417,31 @@ impl<'a> Index<'a> {
                 continue;
             };
             imports.files.push((file, target));
+            // `import 'log.dart' as log`: the names stand behind the alias only.
+            if import.alias.is_some() {
+                imports.modules.push(self.module_of(target));
+                continue;
+            }
+            let (hidden, shown): (Vec<&Name>, Vec<&Name>) =
+                import.names.iter().partition(|name| name.starts_with('-'));
+            if !shown.is_empty() {
+                for name in shown {
+                    let found = self.dart_exported(target, name);
+                    if !found.is_empty() {
+                        imports
+                            .names
+                            .insert(name.to_string(), Target::Symbols(found));
+                    }
+                }
+                imports.modules.push(self.module_of(target));
+                continue;
+            }
+            for name in hidden {
+                imports
+                    .names
+                    .entry(name.trim_start_matches('-').to_owned())
+                    .or_insert(Target::External(String::new()));
+            }
             self.dart_visible(target, imports, &mut visited);
             // `part of`: the library's own imports apply to the part.
             let library = self.facts(target);
@@ -435,6 +460,69 @@ impl<'a> Index<'a> {
                 }
             }
         }
+    }
+
+    /// The symbols `name` of a library and of those it exports.
+    fn dart_exported(&self, library: u32, name: &str) -> Ids {
+        let mut seen = Imports::default();
+        self.dart_visible(library, &mut seen, &mut Vec::new());
+        seen.globs
+            .iter()
+            .flat_map(|&module| self.module_symbol(module, name, None))
+            .collect()
+    }
+
+    /// Whether two files are one library: `part` names the file, `part of` the library.
+    fn dart_same_library(&self, one: u32, other: u32) -> bool {
+        let names = |from: u32, to: u32| {
+            self.facts(from).is_some_and(|facts| {
+                facts.imports.iter().any(|import| {
+                    self.dart_target(from, &import.spec, &mut Imports::default()) == Some(to)
+                })
+            })
+        };
+        // An import joins the files one way, a part in both.
+        one == other || names(one, other) && names(other, one)
+    }
+
+    /// `_error(x)`: a private name of another library is never meant, whatever class above
+    /// declares it.
+    pub(super) fn dart_private(&self, file: u32, name: &str, outcome: Outcome) -> Outcome {
+        let Outcome::Targets(targets, _) = &outcome else {
+            return outcome;
+        };
+        let visible = |symbol: u32| {
+            self.symbols
+                .get(symbol as usize)
+                .is_none_or(|symbol| self.dart_same_library(file, symbol.file))
+        };
+        if !name.starts_with('_') || targets.iter().all(|&(symbol, _)| visible(symbol)) {
+            return outcome;
+        }
+        let own = self.module_symbol(self.module_of(file), name, None);
+        if own.is_empty() {
+            Outcome::Unresolved
+        } else {
+            pick(&own, Confidence::Exact)
+        }
+    }
+
+    /// `log.message(x)` behind `import 'log.dart' as log`; nothing without such an alias.
+    pub(super) fn dart_alias_member(&self, file: u32, alias: &str, name: &str) -> Option<Ids> {
+        let mut named = self
+            .facts(file)?
+            .imports
+            .iter()
+            .filter(|import| import.alias.as_deref() == Some(alias))
+            .peekable();
+        named.peek()?;
+        let mut found: Ids = named
+            .filter_map(|import| self.dart_target(file, &import.spec, &mut Imports::default()))
+            .flat_map(|library| self.dart_exported(library, name))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        Some(found)
     }
 
     /// A library's names and, transitively, those it re-exports become visible.

@@ -5965,6 +5965,9 @@ pub fn result_type(path: &str, text: &str) -> String {
             // C# and VB.NET: `Task<Row>`, awaited before anything is called on it.
             "Task<",
             "ValueTask<",
+            // Dart
+            "Future<",
+            "FutureOr<",
         ]
         .iter()
         .find_map(|wrapper| text.strip_prefix(wrapper).map(str::to_owned));

@@ -66,7 +66,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 257;
+pub const RESOLVE_VERSION: u32 = 258;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1968,6 +1968,13 @@ impl<'a> Index<'a> {
             .get(&(scope, symbol.name.as_str(), name))
             .cloned()
             .unwrap_or_default();
+        // A Dart class has one declaration, whatever other libraries call theirs.
+        if self.file_type(symbol.file) == Some(FileType::Dart) {
+            return methods
+                .into_iter()
+                .filter(|&method| self.symbols[method as usize].parent == type_symbol)
+                .collect();
+        }
         if self.file_type(symbol.file) == Some(FileType::Rust) {
             return methods
                 .into_iter()
@@ -2053,6 +2060,13 @@ impl<'a> Index<'a> {
             return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
         let name = container.as_deref().unwrap_or(name);
+        if self.file_type(file) == Some(FileType::Dart)
+            && let Some((alias, last)) = name.split_once('.')
+            && let Some(mut found) = self.dart_alias_member(file, alias, last)
+        {
+            found.retain(|symbol| self.symbols[*symbol as usize].kind.is_type());
+            return (!found.is_empty()).then_some((found, Confidence::Exact));
+        }
         // Forward declarations (Pascal `TCore = class;`, C `struct s;` prototypes) stand for the
         // definition next to them.
         self.resolve_type_candidates(file, imports, scope, name)
@@ -3507,6 +3521,9 @@ impl<'a> Index<'a> {
                     }
                 }
             }
+            if file_type == Some(FileType::Dart) {
+                outcome = self.dart_private(file, &reference.name, outcome);
+            }
             // `new Stopped()` of a nested class that a class above declares.
             if reference.kind == RefKind::Call
                 && reference.qualifier.is_none()
@@ -4869,6 +4886,19 @@ impl<'a> Index<'a> {
     }
 
     fn resolve_ref(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
+        if self.file_type(file) == Some(FileType::Dart)
+            && let Some(alias) = reference.qualifier.as_deref()
+            && self
+                .binding(file, reference.scope, alias, reference.line, reference.byte)
+                .is_none()
+            && let Some(found) = self.dart_alias_member(file, alias, &reference.name)
+        {
+            return if found.is_empty() {
+                Outcome::External
+            } else {
+                pick_members(self, found, Confidence::Exact, reference.arity)
+            };
+        }
         if reference.qualifier.as_deref() == Some(facts::CONSTRUCTED)
             && jvm::is_dotnet(self.file_type(file))
         {
@@ -7676,6 +7706,17 @@ impl<'a> Index<'a> {
             }
             let callee_file = self.symbols[callee as usize].file;
             let Some(&result) = self.returns.get(&callee) else {
+                // Dart `Row.named(1)` creates a row.
+                let made = &self.symbols[callee as usize];
+                if self.file_type(callee_file) == Some(FileType::Dart)
+                    && made.parent != NONE
+                    && made.signature.contains(&format!(
+                        "{}.{}(",
+                        self.symbols[made.parent as usize].name, made.name
+                    ))
+                {
+                    return Some((smallvec::smallvec![made.parent], Confidence::Inferred));
+                }
                 // `const App = (() => class {..})() as { new (): AppType }; type App = AppType`:
                 // the type that shares the name of a constant is what a call of it gives.
                 if self.file_type(callee_file) == Some(FileType::TypeScript)

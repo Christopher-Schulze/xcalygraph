@@ -3476,3 +3476,68 @@ fn swift_values_reach_their_members() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Dart: aliases, `show`, local functions, cascades, fields and values of calls.
+#[test]
+fn dart_values_reach_their_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-dart-values")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/shop.dart",
+                "class Row {\n  Row();\n  Row.named(int a);\n  void sell(int a) {}\n  void _hide() {}\n}\nclass Store {\n  final Row row = Row();\n  Future<Row> load() async => row;\n  Store add(int a) => this;\n}\nvoid open(int a) {}\nvoid close() {}\n",
+            ),
+            (
+                "lib/other.dart",
+                "class Row { void sell(int a) {} }\nvoid open(int a) {}\nvoid close() {}\n",
+            ),
+        ],
+    )?;
+    let alias = "import 'shop.dart' as shop;\nimport 'other.dart';\n";
+    let shown = "import 'shop.dart' show Store, close;\nimport 'other.dart' hide close;\n";
+    for (imports, body, expected) in [
+        (
+            alias,
+            "shop.open(1); open(2);",
+            &["open lib/other.dart:2", "open lib/shop.dart:12"][..],
+        ),
+        (
+            shown,
+            "close(); open(1);",
+            &["close lib/shop.dart:13", "open lib/other.dart:2"],
+        ),
+        (
+            shown,
+            "final r = await Store().load(); r.sell(1);",
+            &["load lib/shop.dart:9", "sell lib/shop.dart:4"],
+        ),
+        (
+            alias,
+            "final r = shop.Row.named(1); r.sell(1);",
+            &["named lib/shop.dart:3", "sell lib/shop.dart:4"],
+        ),
+        (shown, "Store()..add(1)..add(2);", &["add lib/shop.dart:10"]),
+        (shown, "store.row.sell(1);", &["sell lib/shop.dart:4"]),
+        (
+            shown,
+            "const Store().add(1).add(2);",
+            &["add lib/shop.dart:10"],
+        ),
+        (shown, "void inner() {} inner();", &["inner lib/use.dart:4"]),
+    ] {
+        let source = format!("{imports}Future<void> run(Store store) async {{\n  {body}\n}}\n");
+        write(&root, &[("lib/use.dart", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| target.starts_with(|ch: char| ch.is_ascii_lowercase()))
+            .filter(|target| !target.starts_with("shop"))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

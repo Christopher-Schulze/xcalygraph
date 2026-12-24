@@ -121,7 +121,10 @@ fn split_steps(qualifier: &str, indexes: bool) -> Option<Steps<'_>> {
             .flatten();
     }
     let text = qualifier.trim();
-    let text = text.strip_prefix("new ").map_or(text, str::trim_start);
+    let text = text
+        .strip_prefix("new ")
+        .or_else(|| text.strip_prefix("const "))
+        .map_or(text, str::trim_start);
     let bytes = text.as_bytes();
     let mut steps: Steps<'_> = smallvec::SmallVec::new();
     let mut position = 0;
