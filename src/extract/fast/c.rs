@@ -4088,6 +4088,15 @@ impl<'a> Skim<'a> {
                     Some(p) if self.tokens[p].kind == Tok::Word => {
                         pos = p;
                     }
+                    // `static_cast<Store*>(raw)->open()`
+                    Some(p) if self.cpp && self.punct(p, b'>') => {
+                        let name = self
+                            .backward_match(p, b'<', b'>')
+                            .and_then(|open| self.prev_sig(open))
+                            .filter(|&name| self.tokens[name].kind == Tok::Word);
+                        let Some(name) = name else { break };
+                        pos = name;
+                    }
                     _ => break,
                 }
                 continue;
@@ -4111,6 +4120,16 @@ impl<'a> Skim<'a> {
                         }
                         _ => break,
                     },
+                    // `std::move(store)->open()`
+                    Some(p) if self.cpp && self.punct(p, b':') => {
+                        let scope = self
+                            .prev_sig(p)
+                            .filter(|&colon| self.punct(colon, b':'))
+                            .and_then(|colon| self.prev_sig(colon))
+                            .filter(|&scope| self.tokens[scope].kind == Tok::Word);
+                        let Some(scope) = scope else { break };
+                        pos = scope;
+                    }
                     _ => break,
                 }
                 continue;
@@ -6806,6 +6825,7 @@ mod tests {
         "class A { public: ~A(); };\nA::~A() {}\n",
         "class Version::LevelFileNumIterator : public Iterator {};\n",
         "DBImpl::DBImpl(const Options& o) {}\n",
+        "void f(void* raw, Store p) {\n  static_cast<Store*>(raw)->open();\n  std::move(p).self().open();\n  dynamic_cast<const Store<int>*>(raw)->all[2].open();\n  ns::make(raw)->open();\n}\n",
     ];
 
     const CPP_BAIL_FIXTURES: &[&str] = &[

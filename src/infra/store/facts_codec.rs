@@ -619,6 +619,8 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::PythonTypes
             | SourceIdentityKind::PythonLocals
             | SourceIdentityKind::FunctionPointers
+            | SourceIdentityKind::CppFields
+            | SourceIdentityKind::CppLocals
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire
             | SourceIdentityKind::PythonDirectImport

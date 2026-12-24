@@ -6,6 +6,8 @@ mod build_manifests;
 mod config;
 mod constant_reads;
 mod contracts;
+#[cfg(feature = "lang-cpp")]
+mod cpp_types;
 mod css;
 mod declared_names;
 #[cfg(any(
@@ -113,7 +115,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 288;
+const EXTRACTION_VERSION: u32 = 289;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -565,6 +567,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     #[cfg(feature = "lang-cpp")]
     if record.file_type == Some(FileType::Cpp) {
         lang::c::cpp_operator_references(content, &mut facts);
+        cpp_types::add(content, &mut facts);
     }
     #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
     if matches!(

@@ -2950,3 +2950,81 @@ fn a_function_pointer_leads_to_the_functions_it_holds() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// A C++ call reaches the member of what a smart pointer, container, cast or `auto` holds, and
+/// never the same name of another class.
+#[test]
+fn cpp_receivers_are_followed_through_what_holds_them() -> TestResult {
+    let root = support::exclusive_dir("receiver-cpp-values")?;
+    write(
+        &root,
+        &[(
+            "store.h",
+            "#pragma once\n#include <map>\n#include <memory>\n#include <vector>\nnamespace app {\n\
+             class Store {\n public:\n  explicit Store(int id);\n  void open();\n  Store& self();\n  static Store* make();\n};\n\
+             class Decoy {\n public:\n  Decoy();\n  void open();\n  void get();\n  void reset();\n  void size();\n};\n\
+             struct Key { int operator()(int id) const; };\n\
+             template <class T> class Box {\n public:\n  T* get();\n};\n\
+             struct Hall {\n  std::unique_ptr<Store> store_;\n  std::vector<Store> all_;\n  std::map<int, Store*> by_id_;\n  std::shared_ptr<Store> shared();\n};\n\
+             using StorePtr = std::unique_ptr<Store>;\n}\n",
+        )],
+    )?;
+    let open = "open store.h:9";
+    for body in [
+        "void taken(std::unique_ptr<Store> p) { p->open(); }",
+        "void taken(const std::shared_ptr<Store>& p) { (*p).open(); }",
+        "void taken(StorePtr p) { p.get()->open(); }",
+        "void taken() { auto p = std::make_unique<Store>(1); p->open(); }",
+        "void taken() { auto s = Store::make(); s->self().open(); }",
+        "void taken(std::vector<Store>& v) { for (auto& s : v) s.open(); }",
+        "void taken(std::vector<Store>& v) { v[0].open(); }",
+        "void taken(std::vector<std::unique_ptr<Store>>& v) { v.back()->open(); }",
+        "void taken(std::map<int, Store>& m) { for (auto& [id, s] : m) { s.open(); } }",
+        "void taken(std::map<int, Store>& m) { auto it = m.find(1); it->second.open(); }",
+        "void taken(Hall& h) { h.store_->open(); }",
+        "void taken(Hall& h) { h.by_id_[1]->open(); }",
+        "void taken(Hall& h) { h.shared()->open(); }",
+        "void taken(void* raw) { static_cast<Store*>(raw)->open(); }",
+        "void taken(Box<Store>& box) { box.get()->open(); }",
+        "void taken(Decoy& s) { { std::unique_ptr<Store> s(Store::make()); s->open(); } }",
+    ] {
+        write(&root, &[("use.cc", &cpp_use(body))])?;
+        assert_members(&root, "taken", &[open], &["store.h:17", "?"])
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    for (body, expected) in [
+        ("void taken(Key key) { key(3); }", "operator() store.h:21"),
+        ("void taken() { app::Store::make(); }", "make store.h:11"),
+        (
+            "struct Room { Room() : store_(1), size_(2), spare_(nullptr) {} Store store_; int size_; Decoy* spare_; };\nvoid taken() { Room room; }",
+            "Room use.cc",
+        ),
+    ] {
+        write(&root, &[("use.cc", &cpp_use(body))])?;
+        assert_members(&root, "taken", &[expected], &["Decoy"])
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    // `store_(1)` constructs a member, `spare_(nullptr)` fills a pointer.
+    assert_members(&root, "use.cc::Room.Room", &["Store store.h:6"], &["Decoy"])?;
+    for body in [
+        // Members of the pointer and of the container themselves.
+        "void taken(std::unique_ptr<Store> p) { p.reset(); p.get(); }",
+        "void taken(std::vector<Store>& v) { v.size(); }",
+        "void taken(std::unique_ptr<Foreign> p) { p->open(); }",
+        "void taken(std::vector<int>& v) { for (auto& s : v) s.open(); }",
+        "template <class T> void taken(T& t) { t.open(); }",
+    ] {
+        write(&root, &[("use.cc", &cpp_use(body))])?;
+        let exact = targets(&root, "taken")?;
+        let wrong = exact
+            .iter()
+            .any(|it| it.contains("store.h") && !it.ends_with('?') && !it.contains("Store "));
+        assert!(!wrong, "{body}: {exact:?}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn cpp_use(body: &str) -> String {
+    format!("#include \"store.h\"\nnamespace app {{\n{body}\n}}\n")
+}

@@ -4,6 +4,8 @@
 mod bash;
 mod cfamily;
 mod chains;
+#[cfg(feature = "lang-cpp")]
+mod cpp_values;
 pub mod derive;
 mod dotnet;
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
@@ -57,7 +59,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 248;
+pub const RESOLVE_VERSION: u32 = 249;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -154,6 +156,8 @@ struct Index<'a> {
     python_exports: Mutex<PythonExports>,
     /// What each Python file states about its values, read when a receiver needs it.
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
+    #[cfg(feature = "lang-cpp")]
+    cpp_files: Vec<std::sync::OnceLock<cpp_values::CppFile<'a>>>,
     /// Implementations of abstract types and supertypes of concrete ones.
     implementations: HashMap<u32, Ids>,
     supertypes: HashMap<u32, Ids>,
@@ -759,6 +763,8 @@ impl<'a> Index<'a> {
             function_pointers: function_pointers::FunctionPointers::default(),
             python_import_sources,
             python_files: Self::python_files(input.files.len()),
+            #[cfg(feature = "lang-cpp")]
+            cpp_files: Self::cpp_files(input.files.len()),
             python_exports: Mutex::default(),
             path_index: input
                 .files
@@ -3256,6 +3262,18 @@ impl<'a> Index<'a> {
                 }
                 outcome = pointed;
             }
+            #[cfg(feature = "lang-cpp")]
+            if reference.kind == RefKind::Call {
+                // A variable with a templated or deduced type hides whatever else has its name.
+                let known = self.cpp_known_local(file, reference);
+                if known || !matches!(outcome, Outcome::Targets(_, Confidence::Exact)) {
+                    match self.cpp_call(file, imports, reference) {
+                        Some(member) => outcome = member,
+                        None if known => outcome = Outcome::External,
+                        None => {}
+                    }
+                }
+            }
             // `hook(1)`, `handlers[Open](x)`: the function a variable holds is unknown, the
             // variable is used.
             let mut holds = false;
@@ -5725,14 +5743,15 @@ impl<'a> Index<'a> {
         // Rust qualifiers here are paths (`store::load`), which locals cannot shadow.
         let cpp_qualified = self.file_type(file) == Some(FileType::Cpp)
             && chain.len() == 1
-            && is_identifier(head)
+            && head.split("::").all(is_identifier)
             && self.cpp_qualified(head, name).is_some();
         let shadowed = !rust
             && !cpp_qualified
             && self
                 .binding(file, reference.scope, head, reference.line, reference.byte)
                 .is_some();
-        let plain_head = chain.len() == 1 && is_identifier(head) && !shadowed;
+        // `db::Env::Default()`: the head is a path through namespaces.
+        let plain_head = chain.len() == 1 && (is_identifier(head) || cpp_qualified) && !shadowed;
         if plain_head
             && reference.kind == RefKind::Call
             && let Some(Target::Module(module)) = imports.names.get(head)

@@ -90,7 +90,7 @@ pub fn add(source: &[u8], facts: &mut Facts) {
 
 /// The tokens without comments and preprocessor lines, of the first branch of every condition only
 /// if `first_branch`.
-fn code_tokens(source: &str, first_branch: bool) -> Vec<Token> {
+pub(super) fn code_tokens(source: &str, first_branch: bool) -> Vec<Token> {
     let bytes = source.as_bytes();
     let mut skipped = 0_usize;
     let mut line = 0;

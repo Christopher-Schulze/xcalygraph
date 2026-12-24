@@ -4,10 +4,13 @@
 
 (function_definition declarator: (function_declarator declarator: (operator_name) @name)) @definition.function
 (function_definition declarator: (function_declarator declarator: (qualified_identifier scope: (_) @owner name: (operator_name) @name))) @definition.function
+(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier scope: (_) @owner name: (operator_name) @name)))) @definition.function
 (function_definition declarator: (reference_declarator (function_declarator declarator: (operator_name) @name))) @definition.function
 (function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier scope: (_) @owner name: (operator_name) @name)))) @definition.function
+(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier scope: (_) @owner name: (operator_name) @name))))) @definition.function
 (function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (operator_name) @name))) @definition.function
 (function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier scope: (_) @owner name: (operator_name) @name)))) @definition.function
+(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier scope: (_) @owner name: (operator_name) @name))))) @definition.function
 (field_declaration declarator: (function_declarator declarator: (operator_name) @name)) @definition.method
 (field_declaration declarator: (reference_declarator (function_declarator declarator: (operator_name) @name))) @definition.method
 (field_declaration declarator: (pointer_declarator declarator: (function_declarator declarator: (operator_name) @name))) @definition.method

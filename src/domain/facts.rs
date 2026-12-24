@@ -452,6 +452,11 @@ pub const TYPESCRIPT_UNION_ALIAS_PREFIX: &str = "ts-union:";
 #[cfg(feature = "lang-typescript")]
 pub const TYPESCRIPT_INTERSECTION_FIELD_TYPE_PREFIX: &str = "typescript_intersection:v1:";
 
+/// Qualifier of the calls `Base(1), cv(mu)` in the initializer list of a C++ constructor, whose
+/// names are those of a base or a member.
+#[cfg(feature = "lang-cpp")]
+pub const CPP_INITIALIZER: &str = "::initializer";
+
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -524,6 +529,11 @@ pub enum SourceIdentityKind {
     /// File-level lines `kind, scope, owner, member, function` of the functions that pointers of a
     /// C-family file hold (`src/extract/function_pointers.rs`).
     FunctionPointers,
+    /// File-level lines `owner, member, type` of the templated members of C++ classes, and
+    /// `name, start, end, type or value` of the variables, which no other file sees
+    /// (`src/extract/cpp_types.rs`).
+    CppFields,
+    CppLocals,
 }
 
 impl SourceIdentityKind {
@@ -588,6 +598,8 @@ impl SourceIdentityKind {
             value if value == Self::PythonTypes as u8 => Some(Self::PythonTypes),
             value if value == Self::PythonLocals as u8 => Some(Self::PythonLocals),
             value if value == Self::FunctionPointers as u8 => Some(Self::FunctionPointers),
+            value if value == Self::CppFields as u8 => Some(Self::CppFields),
+            value if value == Self::CppLocals as u8 => Some(Self::CppLocals),
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }

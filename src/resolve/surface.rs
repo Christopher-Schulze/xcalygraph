@@ -168,8 +168,12 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
         group(&mut hasher, &manifest.project_links);
     }
     if let Some(identities) = surface.source_identities {
-        let visible =
-            |identity: &&SourceIdentity| identity.kind != SourceIdentityKind::PythonLocals;
+        let visible = |identity: &&SourceIdentity| {
+            !matches!(
+                identity.kind,
+                SourceIdentityKind::PythonLocals | SourceIdentityKind::CppLocals
+            )
+        };
         hasher.write_usize(identities.iter().filter(visible).count());
         for identity in identities.iter().filter(visible) {
             hasher.write_u8(identity.kind as u8);

@@ -1228,8 +1228,9 @@ fn cpp_call_result_member_chains_resolve() -> io::Result<()> {
     let graph = graph_of(root.path())?;
     let text = render(&graph);
     for expected in [
-        "use -calls?-> chain::Edit::RemoveFile",
-        "main::Db::read -calls?-> chain::Version::read",
+        // Every step has a declared result, so the target is certain.
+        "use -calls-> chain::Edit::RemoveFile",
+        "main::Db::read -calls-> chain::Version::read",
     ] {
         assert!(
             text.lines().any(|line| line.contains(expected)),
