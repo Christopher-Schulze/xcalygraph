@@ -78,6 +78,8 @@ mod fast;
 pub mod field_uses;
 #[cfg(feature = "lang-fortran")]
 mod fortran_values;
+#[cfg(any(feature = "lang-commonlisp", feature = "lang-solidity"))]
+mod found_refs;
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
 mod function_pointers;
 #[cfg(feature = "lang-go")]
@@ -137,6 +139,8 @@ pub(crate) mod routes;
 mod ruby_values;
 mod sections;
 pub mod sfc;
+#[cfg(feature = "lang-solidity")]
+mod solidity_types;
 mod sql;
 mod structural;
 #[cfg(feature = "lang-swift")]
@@ -182,7 +186,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 314;
+const EXTRACTION_VERSION: u32 = 315;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -447,6 +451,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                 #[cfg(feature = "lang-commonlisp")]
                 if pack.file_type == FileType::Lisp {
                     post_parse.push(lisp_forms::post_parse);
+                }
+                #[cfg(feature = "lang-solidity")]
+                if pack.file_type == FileType::Solidity {
+                    post_parse.push(solidity_types::post_parse);
                 }
                 #[cfg(feature = "lang-ocaml")]
                 if pack.file_type == FileType::OCaml {

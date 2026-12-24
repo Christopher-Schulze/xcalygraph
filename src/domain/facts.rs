@@ -577,6 +577,9 @@ pub enum SourceIdentityKind {
     /// File-level lines of the modules, values and opens of an OCaml file
     /// (`src/extract/ocaml_scopes.rs`).
     OcamlDeclarations,
+    /// File-level lines of the contracts, types, functions and `using` directives of a Solidity
+    /// file (`src/extract/solidity_types.rs`).
+    SolidityDeclarations,
 }
 
 impl SourceIdentityKind {
@@ -647,6 +650,7 @@ impl SourceIdentityKind {
             value if value == Self::FortranDeclarations as u8 => Some(Self::FortranDeclarations),
             value if value == Self::PascalDeclarations as u8 => Some(Self::PascalDeclarations),
             value if value == Self::OcamlDeclarations as u8 => Some(Self::OcamlDeclarations),
+            value if value == Self::SolidityDeclarations as u8 => Some(Self::SolidityDeclarations),
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }
@@ -1287,7 +1291,8 @@ impl Facts {
         feature = "lang-julia",
         feature = "lang-fortran",
         feature = "lang-pascal",
-        feature = "lang-ocaml"
+        feature = "lang-ocaml",
+        feature = "lang-solidity"
     ))]
     pub fn call_arguments(&self) -> crate::domain::hash::FastMap<u32, &str> {
         self.source_identity(SourceIdentityKind::CallArguments, 0)

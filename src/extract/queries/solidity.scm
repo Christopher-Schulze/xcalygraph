@@ -7,10 +7,16 @@
 (enum_declaration name: (identifier) @name) @definition.enum
 (event_definition name: (identifier) @name) @definition.type
 (error_declaration name: (identifier) @name) @definition.type
+(user_defined_type_definition name: (identifier) @name) @definition.type
+(enum_value) @name @definition.constant
+(constant_variable_declaration name: (identifier) @name) @definition.constant
+(constructor_definition "constructor" @name) @definition.function
+(fallback_receive_definition ["fallback" "receive"] @name) @definition.function
 (function_definition name: (identifier) @name) @definition.function
 (modifier_definition name: (identifier) @name) @definition.function
 (state_variable_declaration name: (identifier) @name) @definition.variable
 (state_variable_declaration type: (type_name) @field.type name: (identifier) @field.name) @field
+(struct_member type: (type_name) @field.type name: (identifier) @field.name) @field
 (inheritance_specifier ancestor: (user_defined_type (identifier) @name)) @reference.inherit
 
 (import_directive source: (string) @import.path) @import

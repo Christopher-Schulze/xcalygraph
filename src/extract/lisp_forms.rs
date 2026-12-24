@@ -2,8 +2,9 @@
 //! calls as well; the operator in front of a list tells what its parts are.
 
 use super::engine::Parsed;
-use crate::domain::facts::{self, NO_ARITY, Ref, RefKind};
-use crate::domain::hash::{FastMap, FastSet};
+use super::found_refs::{self, Found};
+use crate::domain::facts::{self, RefKind};
+use crate::domain::hash::FastMap;
 use tree_sitter::Node;
 
 /// Keeps the calls that the walk finds and adds `#'name`, `(mapcar 'name ..)` and
@@ -36,57 +37,26 @@ pub(super) fn post_parse(source: &[u8], root: Node, parsed: &mut Parsed, _: bool
                 .get(&reference.byte)
                 .is_some_and(|used| used.kind == Kind::Call)
     });
-    let known: FastSet<u32> = refs
-        .iter()
-        .filter(|reference| matches!(reference.kind, RefKind::Call | RefKind::Value))
-        .map(|reference| reference.byte)
-        .collect();
-    let mut line_starts = vec![0usize];
-    line_starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
-    for used in found.into_values() {
-        if known.contains(&used.byte) || super::lang::commonlisp::builtin(&used.name) {
-            continue;
-        }
-        let byte = used.byte as usize;
-        let scope = parsed
-            .spans
-            .iter()
-            .enumerate()
-            .filter(|(_, span)| (span.0..span.1).contains(&byte))
-            .min_by_key(|(_, span)| span.1 - span.0)
-            .map(|(at, _)| at as u32);
-        refs.push(Ref {
-            kind: RefKind::Call,
-            qualifier: match used.kind {
-                Kind::Class => Some(facts::LISP_CLASS.into()),
-                Kind::Generic => Some(facts::LISP_DISPATCH.into()),
-                Kind::Function => Some(
-                    format!(
-                        "{}{}",
-                        facts::LISP_FUNCTION,
-                        used.package.unwrap_or_default()
-                    )
-                    .into(),
-                ),
-                _ => used.package.map(|package| package.as_str().into()),
-            },
-            name: used.name.as_str().into(),
-            scope,
-            line: line_starts.partition_point(|&start| start <= byte) as u32,
+    let found = found
+        .into_values()
+        .filter(|used| !super::lang::commonlisp::builtin(&used.name))
+        .map(|used| Found {
             byte: used.byte,
-            arity: NO_ARITY,
-        });
-    }
-    refs.sort_by(|a, b| {
-        (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-            b.line,
-            &b.name,
-            b.kind,
-            &b.qualifier,
-            b.scope,
-            b.byte,
-        ))
-    });
+            qualifier: match used.kind {
+                Kind::Class => Some(facts::LISP_CLASS.to_owned()),
+                Kind::Generic => Some(facts::LISP_DISPATCH.to_owned()),
+                Kind::Function => Some(format!(
+                    "{}{}",
+                    facts::LISP_FUNCTION,
+                    used.package.unwrap_or_default()
+                )),
+                Kind::Call => used.package,
+            },
+            name: used.name,
+            kind: RefKind::Call,
+        })
+        .collect();
+    found_refs::add(text, found, parsed);
 }
 
 #[derive(Clone, Copy, PartialEq)]

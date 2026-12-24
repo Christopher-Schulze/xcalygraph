@@ -4336,3 +4336,192 @@ fn lisp_lists_are_calls_by_their_place() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Solidity: overloads, `using X for Y`, `super` and the linear order of the bases decide what a
+/// call runs; a call that no declaration explains has no target.
+#[test]
+fn solidity_calls_pick_the_function() -> TestResult {
+    let root = support::exclusive_dir("receiver-solidity-calls")?;
+    write(
+        &root,
+        &[
+            (
+                "Rows.sol",
+                "pragma solidity ^0.8.0;\nstruct Row { uint256 id; address owner; }\ntype Amount is uint128;\nfunction half(uint256 x) pure returns (uint256) { return x / 2; }\nlibrary RowLib {\n  function add(Row storage self, uint256 x) internal returns (Row storage) { return self; }\n  function add(Row storage self, bytes32 x) internal {}\n  function twice(uint256 x) internal pure returns (uint256) { return x; }\n  error Failed(uint256 id);\n  event Done(uint256 id);\n}\ninterface Token {\n  function send(address to, uint256 x) external returns (bool);\n}\nlibrary Limits { uint256 constant MOST = 5; enum Mode { Slow, Fast } }\nenum Grade { Bad, Good }\nuint256 constant LEAST = 1;\n",
+            ),
+            (
+                "Base.sol",
+                "pragma solidity ^0.8.0;\nimport \"./Rows.sol\";\ncontract Root {\n  function run(uint256 x) public virtual {}\n  modifier only(address who) { _; }\n}\ncontract Left is Root {\n  function run(uint256 x) public virtual override {}\n}\ncontract Right is Root {\n  function run(uint256 x) public virtual override {}\n  function show(uint256 x) internal {}\n  function show(address x) internal {}\n  function show(string memory x) internal {}\n  function show(uint256 x, bool y) internal {}\n}\ninterface Stop { function stop() external; }\ncontract Stopped {\n  function stop() public virtual {}\n  function each(function(uint256) pure returns (uint256) f) internal returns (uint256) {}\n  function each(function(address) pure returns (uint256) f) internal returns (uint256) {}\n}\n",
+            ),
+            (
+                "Other.sol",
+                "pragma solidity ^0.8.0;\ncontract Other {\n  function send(address to, uint256 x) public {}\n  function add(uint256 x) public {}\n  function show(bytes memory x) public {}\n}\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        ("show(1);", &["show Base.sol:12"][..]),
+        ("show(msg.sender);", &["show Base.sol:13"]),
+        ("show(\"text\");", &["show Base.sol:14"]),
+        ("show(1, true);", &["show Base.sol:15"]),
+        ("show(row.owner);", &["show Base.sol:13"]),
+        ("show(rows[1].id);", &["show Base.sol:12"]),
+        ("show(half(1));", &["half Rows.sol:4", "show Base.sol:12"]),
+        ("super.run(1);", &["run Base.sol:11"]),
+        ("Left.run(1);", &["run Base.sol:8"]),
+        ("row.add(1);", &["add Rows.sol:6"]),
+        (
+            "row.add(1).add(bytes32(0));",
+            &["add Rows.sol:6", "add Rows.sol:7"],
+        ),
+        ("rows[1].id.twice();", &["twice Rows.sol:8"]),
+        ("RowLib.add(row, 1);", &["add Rows.sol:6"]),
+        ("token.send(address(1), 1);", &["send Rows.sol:13"]),
+        ("payable(msg.sender).send(1);", &[]),
+        ("list.push(1);", &[]),
+        ("msg.sender.add(1);", &[]),
+        ("emit RowLib.Done(1);", &["Done Rows.sol:10"]),
+        ("revert RowLib.Failed(1);", &["Failed Rows.sol:9"]),
+        ("Amount.wrap(1);", &[]),
+        // The grammar puts what stands in front of the call into the callee.
+        (
+            "bool y = x == 1 || !token.send(msg.sender, 1);",
+            &["send Rows.sol:13"],
+        ),
+        (
+            "show(x == 1 ? 1 : half(1));",
+            &["half Rows.sol:4", "show Base.sol:12"],
+        ),
+        (
+            "show(each(half));",
+            &["each Base.sol:20", "half Rows.sol:4", "show Base.sol:12"],
+        ),
+        ("each(other);", &["each Base.sol:21"]),
+        ("super.stop();", &["stop Base.sol:19"]),
+        // Constants and enumeration values are read through their owner.
+        ("uint256 y = Limits.MOST;", &["MOST Rows.sol:15"]),
+        (
+            "Grade y = Grade.Good;",
+            &["Good Rows.sol:16", "Grade Rows.sol:16"],
+        ),
+        (
+            "bool y = Limits.Mode.Fast == Limits.Mode.Slow;",
+            &["Fast Rows.sol:15", "Slow Rows.sol:15"],
+        ),
+        ("show(LEAST);", &["LEAST Rows.sol:17", "show Base.sol:12"]),
+        ("LEAST.twice();", &["LEAST Rows.sol:17", "twice Rows.sol:8"]),
+        ("missing.MOST;", &[]),
+        ("Missing.MOST;", &[]),
+        ("bool y = x == 1 || missing.show(1);", &[]),
+    ] {
+        let source = format!(
+            "pragma solidity ^0.8.0;\nimport {{Row, RowLib, Token, Amount, half, Limits, Grade, LEAST}} from \"./Rows.sol\";\nimport {{Left, Right, Stop, Stopped}} from \"./Base.sol\";\ncontract Use is Left, Right, Stopped, Stop {{\n  using RowLib for Row;\n  using RowLib for uint256;\n  mapping(uint256 => Row) rows;\n  Row row;\n  Token token;\n  uint256[] list;\n  function run(uint256 x) public override(Left, Right) {{}}\n  function stop() public override(Stopped, Stop) {{}}\n  function other(address x) internal pure returns (uint256) {{}}\n  function start(uint256 x) external {{ {body} }}\n}}\n"
+        );
+        write(&root, &[("Use.sol", &source)])?;
+        let mut found = targets(&root, "Use.start")?;
+        // Reads of the state variables of `Use` itself.
+        found.retain(|target| !target.contains(" Use.sol:"));
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    // Generated sources nest thousands of expressions; the calls beside them stay known.
+    let source = format!(
+        "import \"./Rows.sol\";\ncontract Deep {{\n  {}uint256{} all;\n  function deep(uint256 x) public {{\n    x = {}half(x);\n    x = {}x{};\n    x = x{};\n    half(2);\n  }}\n}}\n",
+        "mapping(uint256 => ".repeat(20000),
+        ")".repeat(20000),
+        "x + ".repeat(5000),
+        "half(".repeat(3000),
+        ")".repeat(3000),
+        ".a(1)".repeat(3000),
+    );
+    write(&root, &[("Deep.sol", &source)])?;
+    assert_eq!(targets(&root, "Deep.deep")?, ["half Rows.sol:4"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Solidity: what a base outside the tree can change is inferred, visibility and types keep
+/// functions of one name apart, and declarations that lead back to themselves end.
+#[test]
+fn solidity_declarations_bound_what_is_exact() -> TestResult {
+    let root = support::exclusive_dir("receiver-solidity-bounds")?;
+    write(
+        &root,
+        &[
+            (
+                "Lib.sol",
+                "library TokenLib {\n  function total(Token t) internal {}\n  function same(Token t) internal {}\n}\ncontract Token {\n  uint256 total;\n  uint256 public open;\n  function half(uint256 x) private {}\n  function put(mapping(address => uint256) storage m) internal {}\n  function put(mapping(uint256 => uint256) storage m) internal {}\n  function each(function(uint256) external f) internal {}\n  function each(uint256 x) internal {}\n  function save(uint256 id, address to) public {}\n  function save(address to, uint256 id, bool now_) public {}\n}\nfunction half(uint256 x) {}\nfunction free(Kind k) pure {}\nenum Kind { One }\nusing {free} for Kind global;\n",
+            ),
+            (
+                "Loop.sol",
+                "contract One is Two, Three { function run() public {} }\ncontract Two is One, Three {}\ncontract Three is One, Two {}\ncontract Self is Self.Inner {}\ncontract Typed { Token Token; function Pair(Pair p) public {} function Pair(Pair q, uint256 x) public {} function go() public { Token.save(1, msg.sender); Pair(1); } }\nAmount constant Amount = 1;\n",
+            ),
+        ],
+    )?;
+    for (head, body, expected) in [
+        ("", "half(1);", &["half Lib.sol:16"][..]),
+        ("", "a.total();", &["total Lib.sol:2"]),
+        ("", "a.open();", &["open Lib.sol:7"]),
+        ("", "put(first);", &["put Lib.sol:9"]),
+        ("", "put(second);", &["put Lib.sol:10"]),
+        ("", "each(f(1));", &["each Lib.sol:11?", "each Lib.sol:12?"]),
+        ("", "a.save({to: msg.sender, id: 1});", &["save Lib.sol:13"]),
+        (
+            "",
+            "a.save({now_: true, id: 1, to: msg.sender});",
+            &["save Lib.sol:14"],
+        ),
+        ("", "k.free();", &["free Lib.sol:17"]),
+        ("", "M.half(1);", &["half Lib.sol:16"]),
+        ("", "a.same();", &["same Lib.sol:3"]),
+        ("", "own(1);", &["own Use.sol:4"]),
+        // `Missing` may declare or override them.
+        ("Missing, ", "save(1, msg.sender);", &["save Lib.sol:13?"]),
+        (
+            "Missing, ",
+            "super.save(1, msg.sender);",
+            &["save Lib.sol:13?"],
+        ),
+        ("Missing, ", "half(1);", &["half Lib.sol:16?"]),
+        ("Missing, ", "own(1);", &["own Use.sol:4"]),
+    ] {
+        let source = format!(
+            "import \"./Lib.sol\";\nimport * as M from \"./Lib.sol\";\ncontract Use is {head}Token {{\n  function own(uint256 x) public {{}}\n  using M.TokenLib for Token;\n  mapping(address => uint256) first;\n  mapping(uint256 => uint256) second;\n  Token a;\n  Kind k;\n  function start(function(uint256) external returns (uint256) f) external {{ {body} }}\n}}\n"
+        );
+        write(&root, &[("Use.sol", &source)])?;
+        let mut found = targets(&root, "Use.start")?;
+        found.retain(|target| !target.contains(" Use.sol:") || target.starts_with("own "));
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{head}{body}");
+    }
+    // Two projects map one prefix to a directory of their own.
+    write(
+        &root,
+        &[
+            ("one/remappings.txt", "@oz/=lib/oz/\n"),
+            (
+                "one/lib/oz/Safe.sol",
+                "library Safe { function go() internal {} }\n",
+            ),
+            ("two/remappings.txt", "@oz/=lib/oz/\n"),
+            (
+                "two/lib/oz/Safe.sol",
+                "library Safe { function go() internal {} }\n",
+            ),
+            (
+                "one/src/A.sol",
+                "import \"@oz/Safe.sol\";\ncontract First { function a() public { Safe.go(); } }\n",
+            ),
+            (
+                "two/src/B.sol",
+                "import \"@oz/Safe.sol\";\ncontract Second { function b() public { Safe.go(); } }\n",
+            ),
+        ],
+    )?;
+    assert_eq!(targets(&root, "First.a")?, ["go one/lib/oz/Safe.sol:1"]);
+    assert_eq!(targets(&root, "Second.b")?, ["go two/lib/oz/Safe.sol:1"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

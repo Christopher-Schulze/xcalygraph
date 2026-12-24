@@ -8,6 +8,7 @@ src/Store.Store.open -calls-> src/Math.Math.add @8
 src/Store.Store.open -calls-> src/Store.Store.Opened @9
 src/Store.Store.open -calls-> src/Store.Store.check @10
 test/Store.t.StoreTest.store -uses-> src/Store.Store @4
+test/Store.t.StoreTest.testOpen -tests-> src/Store.Store @6
 test/Store.t.StoreTest.testOpen -tests-> src/Store.Store.open @7
 test/Store.t.StoreTest.testOpen -uses-> src/Store.Store @6
 test/Store.t.StoreTest.testOpen -uses-> test/Store.t.StoreTest.store @6

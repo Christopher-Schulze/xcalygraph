@@ -46,6 +46,8 @@ mod routes;
 mod ruby;
 mod rust;
 mod rust_values;
+#[cfg(feature = "lang-solidity")]
+mod solidity;
 mod surface;
 mod swift_values;
 #[cfg(feature = "lang-typescript")]
@@ -84,7 +86,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 272;
+pub const RESOLVE_VERSION: u32 = 273;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -194,6 +196,10 @@ struct Index<'a> {
     pascal: std::sync::OnceLock<pascal::Pascal<'a>>,
     #[cfg(feature = "lang-ocaml")]
     ocaml: std::sync::OnceLock<ocaml::Ocaml<'a>>,
+    #[cfg(feature = "lang-solidity")]
+    solidity: std::sync::OnceLock<solidity::Solidity<'a>>,
+    /// Per project of Solidity the import prefixes and the directories they stand for.
+    solidity_remappings: std::sync::OnceLock<Vec<(&'a str, &'a str, &'a str)>>,
     #[cfg(feature = "lang-julia")]
     julia: std::sync::OnceLock<julia_methods::JuliaModules<'a>>,
     #[cfg(feature = "lang-cpp")]
@@ -858,6 +864,9 @@ impl<'a> Index<'a> {
             pascal: std::sync::OnceLock::new(),
             #[cfg(feature = "lang-ocaml")]
             ocaml: std::sync::OnceLock::new(),
+            #[cfg(feature = "lang-solidity")]
+            solidity: std::sync::OnceLock::new(),
+            solidity_remappings: std::sync::OnceLock::new(),
             #[cfg(feature = "lang-julia")]
             julia: std::sync::OnceLock::new(),
             rust_reexporting: HashMap::default(),
@@ -1292,46 +1301,10 @@ impl<'a> Index<'a> {
     /// Solidity imports: relative paths, remappings (`remappings.txt`, `foundry.toml`), then
     /// `lib/` and `node_modules/`; the imported file's contracts become visible.
     fn solidity_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
-        let remappings: Vec<(&str, String)> = self
-            .input
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| {
-                let name = record.path.rsplit('/').next().unwrap_or(&record.path);
-                matches!(name, "remappings.txt" | "foundry.toml")
-            })
-            .filter_map(|(index, record)| {
-                let manifest = self.facts(index as u32)?.manifest.as_ref()?;
-                let dir = modules::parent_dir(&record.path);
-                Some(manifest.deps.iter().map(move |(prefix, target)| {
-                    let target = if dir.is_empty() {
-                        target.clone()
-                    } else {
-                        format!("{dir}/{target}")
-                    };
-                    (prefix.as_str(), target)
-                }))
-            })
-            .flatten()
-            .collect();
         for import in &facts.imports {
             let spec = import.spec.as_str();
-            let remapped = remappings
-                .iter()
-                .filter(|(prefix, _)| spec.starts_with(prefix))
-                .max_by_key(|(prefix, _)| prefix.len())
-                .map(|(prefix, target)| format!("{target}{}", &spec[prefix.len()..]));
-            let target = remapped
-                .and_then(|path| self.path_index.get(normalize_path(&path).as_str()).copied())
-                .or_else(|| self.file_by_path(file, spec))
-                .or_else(|| {
-                    ["lib/", "node_modules/"].iter().find_map(|base| {
-                        self.path_index
-                            .get(format!("{base}{spec}").as_str())
-                            .copied()
-                    })
-                })
+            let target = self
+                .solidity_file(file, spec)
                 .filter(|&target| target != file);
             match target {
                 Some(target) => {
@@ -1348,6 +1321,63 @@ impl<'a> Index<'a> {
                 None => {}
             }
         }
+    }
+
+    /// The file that an import path names.
+    fn solidity_file(&self, file: u32, spec: &str) -> Option<u32> {
+        let remappings = self.solidity_remappings.get_or_init(|| {
+            self.input
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| {
+                    let name = record.path.rsplit('/').next().unwrap_or(&record.path);
+                    matches!(name, "remappings.txt" | "foundry.toml")
+                })
+                .filter_map(|(index, record)| {
+                    let manifest = self.facts(index as u32)?.manifest.as_ref()?;
+                    let dir = modules::parent_dir(&record.path);
+                    Some(
+                        manifest
+                            .deps
+                            .iter()
+                            .map(move |(prefix, target)| (dir, prefix.as_str(), target.as_str())),
+                    )
+                })
+                .flatten()
+                .collect()
+        });
+        let path = &self.input.files[file as usize].path;
+        // The project around the file decides, then the longest prefix.
+        let around = |dir: &str| {
+            dir.is_empty()
+                || path
+                    .strip_prefix(dir)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        let mut fitting: Vec<_> = remappings
+            .iter()
+            .filter(|(_, prefix, _)| spec.starts_with(prefix))
+            .map(|&(dir, prefix, target)| {
+                let project = around(dir).then_some(dir.len());
+                (project, prefix.len(), dir, target)
+            })
+            .collect();
+        fitting.sort_by_key(|&(project, prefix, ..)| std::cmp::Reverse((project, prefix)));
+        fitting
+            .into_iter()
+            .find_map(|(_, prefix, dir, target)| {
+                let path = format!("{dir}/{target}{}", &spec[prefix..]);
+                self.path_index.get(normalize_path(&path).as_str()).copied()
+            })
+            .or_else(|| self.file_by_path(file, spec))
+            .or_else(|| {
+                ["lib/", "node_modules/"].iter().find_map(|base| {
+                    self.path_index
+                        .get(format!("{base}{spec}").as_str())
+                        .copied()
+                })
+            })
     }
 
     /// Path imports of PowerShell modules and dot-sourced scripts, Robot
@@ -3175,7 +3205,8 @@ impl<'a> Index<'a> {
             feature = "lang-julia",
             feature = "lang-fortran",
             feature = "lang-pascal",
-            feature = "lang-ocaml"
+            feature = "lang-ocaml",
+            feature = "lang-solidity"
         ))]
         let call_arguments = facts.call_arguments();
         let styled = facts
@@ -3761,6 +3792,14 @@ impl<'a> Index<'a> {
                 && matches!(reference.kind, RefKind::Call | RefKind::Value)
                 && let Some(line) = call_arguments.get(&reference.byte)
                 && let Some(chosen) = self.ocaml_value(file, reference, line)
+            {
+                outcome = chosen;
+            }
+            #[cfg(feature = "lang-solidity")]
+            if file_type == Some(FileType::Solidity)
+                && matches!(reference.kind, RefKind::Call | RefKind::Value)
+                && let Some(line) = call_arguments.get(&reference.byte)
+                && let Some(chosen) = self.solidity_use(file, reference, line)
             {
                 outcome = chosen;
             }
