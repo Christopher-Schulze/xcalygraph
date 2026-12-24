@@ -13,11 +13,15 @@ mod function_pointers;
 mod go;
 mod go_values;
 mod imports;
+#[cfg(feature = "lang-java")]
+mod java_receivers;
 mod js;
 mod julia;
 mod jvm;
 mod known;
 pub mod modules;
+#[cfg(feature = "lang-java")]
+mod overloads;
 mod python;
 mod python_types;
 mod routes;
@@ -60,7 +64,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 253;
+pub const RESOLVE_VERSION: u32 = 254;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2010,6 +2014,7 @@ impl<'a> Index<'a> {
         // Forward declarations (Pascal `TCore = class;`, C `struct s;` prototypes) stand for the
         // definition next to them.
         self.resolve_type_candidates(file, imports, scope, name)
+            .or_else(|| self.inherited_type(file, scope, name))
             .map(|(mut types, confidence)| {
                 let declared = |s: &u32| self.symbols[*s as usize].flags & FLAG_DECLARATION != 0;
                 if types.iter().any(declared) && !types.iter().all(declared) {
@@ -2017,6 +2022,52 @@ impl<'a> Index<'a> {
                 }
                 (types, confidence)
             })
+    }
+
+    /// `new Stopped()` where a class above the enclosing one declares the nested `Stopped`.
+    fn inherited_type(
+        &self,
+        file: u32,
+        scope: Option<u32>,
+        name: &str,
+    ) -> Option<(Ids, Confidence)> {
+        if !jvm::is_class_based(self.file_type(file)) || self.supertypes.is_empty() {
+            return None;
+        }
+        let nested: Ids = self
+            .types_by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&symbol| self.symbols[symbol as usize].parent != NONE)
+            .collect();
+        if nested.is_empty() {
+            return None;
+        }
+        let base = self.base[file as usize];
+        let mut above: Vec<u32> = scope_chain(self.facts(file)?, scope)
+            .map(|local| base + local)
+            .filter(|&symbol| self.symbols[symbol as usize].kind.is_type())
+            .collect();
+        let mut at = 0;
+        while at < above.len() {
+            let class = above[at];
+            at += 1;
+            let found: Ids = nested
+                .iter()
+                .copied()
+                .filter(|&symbol| self.symbols[symbol as usize].parent == class)
+                .collect();
+            if !found.is_empty() {
+                return Some((found, Confidence::Exact));
+            }
+            for &parent in self.supertypes.get(&class).into_iter().flatten() {
+                if !above.contains(&parent) {
+                    above.push(parent);
+                }
+            }
+        }
+        None
     }
 
     /// A `type` item of an `impl` or trait.
@@ -2109,7 +2160,7 @@ impl<'a> Index<'a> {
             }
             record.file == file
                 && self.facts(file).is_some_and(|facts| {
-                    let parent = record.parent;
+                    let parent = record.parent - self.base[file as usize];
                     scope_chain(facts, scope).any(|local| local == parent)
                 })
         };
@@ -2936,6 +2987,8 @@ impl<'a> Index<'a> {
         // load for every ref of this file (TASK 223 profile).
         let file_type = self.input.files[file as usize].file_type;
         let _memory = FileMemory::start();
+        #[cfg(feature = "lang-java")]
+        let call_arguments = overloads::call_arguments(facts);
         let styled = facts
             .imports
             .iter()
@@ -3314,6 +3367,51 @@ impl<'a> Index<'a> {
                         None => {}
                     }
                 }
+            }
+            // `new Stopped()` of a nested class that a class above declares.
+            if reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && matches!(outcome, Outcome::External | Outcome::Unresolved)
+                && let Some((types, confidence)) =
+                    self.inherited_type(file, reference.scope, &reference.name)
+            {
+                outcome = pick(&types, confidence);
+            }
+            #[cfg(feature = "lang-java")]
+            if file_type == Some(FileType::Java) && reference.kind == RefKind::Call {
+                if let Some(member) = self.body_member(file, reference) {
+                    outcome = member;
+                } else if !matches!(outcome, Outcome::Targets(_, Confidence::Exact))
+                    && let Some(member) = self.constant_member(file, imports, reference)
+                {
+                    outcome = member;
+                }
+            }
+            #[cfg(feature = "lang-java")]
+            if file_type == Some(FileType::Java)
+                && reference.kind == RefKind::Call
+                && reference.arity != facts::NO_ARITY
+                && let Outcome::Targets(targets, _) = &mut outcome
+                && let [(target, _)] = targets.as_mut_slice()
+                && let Some(inherited) = self.inherited_overload(
+                    file,
+                    imports,
+                    reference,
+                    call_arguments.get(&reference.byte).copied(),
+                    *target,
+                )
+            {
+                *target = inherited;
+            }
+            #[cfg(feature = "lang-java")]
+            if reference.kind == RefKind::Call
+                && let Outcome::Targets(targets, confidence) = &outcome
+                && targets.len() > 1
+                && let Some(forms) = call_arguments.get(&reference.byte)
+                && let Some(chosen) =
+                    self.matching_overloads(file, imports, reference, forms, targets, *confidence)
+            {
+                outcome = chosen;
             }
             // `hook(1)`, `handlers[Open](x)`: the function a variable holds is unknown, the
             // variable is used.
@@ -6149,6 +6247,22 @@ impl<'a> Index<'a> {
                 None => Outcome::External,
             };
         }
+        // `((Row) value).name()` in Java: the cast names the class.
+        if self.file_type(file) == Some(FileType::Java)
+            && let Some(class) = cast_type(qualifier)
+        {
+            return match self.resolve_type(file, Some(imports), reference.scope, class) {
+                Some((types, _)) => {
+                    let members: Ids = types.iter().flat_map(|&t| self.members(t, name)).collect();
+                    if members.is_empty() {
+                        Outcome::External
+                    } else {
+                        pick_members(self, members, Confidence::Exact, reference.arity)
+                    }
+                }
+                None => Outcome::External,
+            };
+        }
         // 5a. Receiver that is itself a call (`Service().run()`, `open(x).read()`): the result
         // type of the call, inferred unless `new` names it.
         if !rust
@@ -6531,13 +6645,12 @@ impl<'a> Index<'a> {
             && self
                 .binding(file, reference.scope, head, reference.line, reference.byte)
                 .is_none();
-        let class_literal_receiver = (self.file_type(file) == Some(FileType::Kotlin)
-            && is_identifier(chain[0].trim_end_matches("::class"))
-            && chain[0].ends_with("::class"))
-        .then_some("KClass");
+        let written_receiver = (self.file_type(file) == Some(FileType::Kotlin))
+            .then(|| kotlin_receiver_type(qualifier))
+            .flatten();
         if !static_call
             && let Some(extension) =
-                self.extension(file, imports, reference.scope, name, class_literal_receiver)
+                self.extension(file, imports, reference.scope, name, written_receiver)
         {
             return extension;
         }
@@ -8763,6 +8876,36 @@ enum Outcome {
     External,
     Ambiguous,
     Unresolved,
+}
+
+/// The type that a Kotlin receiver states itself: `C::class`, `C::class.java`, `(x as Row<*>)`.
+fn kotlin_receiver_type(receiver: &str) -> Option<&str> {
+    let plain = |text: &str| text.split('.').all(is_identifier);
+    if let Some((class, rest)) = receiver.split_once("::class") {
+        return match rest {
+            "" if plain(class) => Some("KClass"),
+            ".java" | ".javaObjectType" if plain(class) => Some("Class"),
+            _ => None,
+        };
+    }
+    let (value, written) = receiver
+        .strip_prefix('(')?
+        .strip_suffix(')')?
+        .split_once(" as ")?;
+    let name = written.trim_start_matches('?').trim().split('<').next()?;
+    (!value.contains(['(', '{']) && !written.contains(" as ") && plain(name)).then_some(name)
+}
+
+/// `Row` of the receiver `((Row<A>) value)`.
+fn cast_type(receiver: &str) -> Option<&str> {
+    let (written, value) = receiver
+        .strip_prefix("((")?
+        .strip_suffix(')')?
+        .split_once(')')?;
+    let name = written.split('<').next()?.trim();
+    let name = name.rsplit('.').next()?;
+    (is_identifier(name) && !value.trim().is_empty() && !value.contains(['+', '?', '=', '&', '|']))
+        .then_some(name)
 }
 
 fn is_stylesheet(path: &str) -> bool {

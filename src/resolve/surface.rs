@@ -174,7 +174,9 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
         let visible = |identity: &&SourceIdentity| {
             !matches!(
                 identity.kind,
-                SourceIdentityKind::PythonLocals | SourceIdentityKind::CppLocals
+                SourceIdentityKind::PythonLocals
+                    | SourceIdentityKind::CppLocals
+                    | SourceIdentityKind::CallArguments
             )
         };
         hasher.write_usize(identities.iter().filter(visible).count());

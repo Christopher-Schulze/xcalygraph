@@ -1637,7 +1637,18 @@ fn collect(
                             {
                                 return tagged;
                             }
-                            facts::clip_space(&text, facts::QUALIFIER_TEXT_BUDGET)
+                            // Languages whose long chains have no other form.
+                            let steps = [
+                                ".java", ".kt", ".kts", ".php", ".swift", ".py", ".cs", ".scala",
+                                ".groovy", ".dart",
+                            ]
+                            .iter()
+                            .any(|extension| path.ends_with(extension));
+                            if steps {
+                                facts::clip_receiver(&text, facts::QUALIFIER_TEXT_BUDGET)
+                            } else {
+                                facts::clip_space(&text, facts::QUALIFIER_TEXT_BUDGET)
+                            }
                         })
                         .into(),
                 );
@@ -6159,6 +6170,10 @@ fn signature_identity_with_exclusion(
 /// its label and name (`for _`, `columns = …`), so the parameter count and the defaults survive
 /// clipping. Shorter signatures stay as written.
 pub(in crate::extract) fn compact_parameters(signature: &str, name: &str, max: usize) -> String {
+    // Annotations go first: `@SuppressWarnings({"unchecked"})` tells less than a parameter type.
+    let plain = (signature.len() > max && signature.starts_with('@'))
+        .then(|| without_annotations(signature));
+    let signature = plain.unwrap_or(signature);
     if signature.chars().count() <= max {
         return signature.to_owned();
     }
@@ -6184,6 +6199,38 @@ pub(in crate::extract) fn compact_parameters(signature: &str, name: &str, max: u
 }
 
 /// `signature` with the parameters behind the bracket at `open` shrunk to labels and names.
+/// The signature behind the annotations or decorators in front of it.
+fn without_annotations(signature: &str) -> &str {
+    let mut rest = signature;
+    while let Some(annotation) = rest.strip_prefix('@') {
+        let name = annotation
+            .find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.' | ':')))
+            .unwrap_or(annotation.len());
+        let mut behind = &annotation[name..];
+        // `@interface Row` declares an annotation.
+        if &annotation[..name] == "interface" {
+            break;
+        }
+        if behind.starts_with('(') {
+            let (mut depth, mut quoted) = (0_usize, false);
+            let Some(end) = behind.find(|ch| {
+                match ch {
+                    '"' => quoted = !quoted,
+                    '(' if !quoted => depth += 1,
+                    ')' if !quoted => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            }) else {
+                return rest;
+            };
+            behind = &behind[end + 1..];
+        }
+        rest = behind.trim_start();
+    }
+    if rest.is_empty() { signature } else { rest }
+}
+
 pub(in crate::extract) fn compact_list(signature: &str, open: usize) -> String {
     let mut depth = 0i32;
     let mut close = None;
@@ -6484,6 +6531,12 @@ mod tests {
         );
         // Short signatures stay as written.
         assert_eq!(compact_parameters("fn f(a: u8)", "f", 160), "fn f(a: u8)");
+        let annotated = "@SuppressWarnings({\"a (\", \"b\"}) @Nullable public <T> T of(Reader in, Type type) throws IOException";
+        assert_eq!(
+            compact_parameters(annotated, "of", 80),
+            "public <T> T of(Reader in, Type type) throws IOException"
+        );
+        assert_eq!(without_annotations("@interface Row"), "@interface Row");
     }
 
     #[test]

@@ -2205,7 +2205,7 @@ impl<'a> Parser<'a> {
         {
             return Some(tagged);
         }
-        Some(crate::domain::facts::clip_space(
+        Some(crate::domain::facts::clip_receiver(
             text,
             crate::domain::facts::QUALIFIER_TEXT_BUDGET,
         ))
@@ -5297,7 +5297,7 @@ impl<'a> Parser<'a> {
             {
                 // No AST chain to tag from; clipped text is the engine fallback
                 // when its tagged form does not exist either.
-                crate::domain::facts::clip_space(
+                crate::domain::facts::clip_receiver(
                     &qualifier,
                     crate::domain::facts::QUALIFIER_TEXT_BUDGET,
                 )

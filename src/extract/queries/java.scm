@@ -8,6 +8,11 @@
 (enum_declaration name: (identifier) @name) @definition.enum
 (record_declaration name: (identifier) @name) @definition.class
 (method_declaration name: (identifier) @name) @definition.method
+; `double value();` of an annotation type.
+(annotation_type_element_declaration name: (identifier) @name) @definition.method
+(annotation_type_element_declaration type: (_) @return.type) @return
+; Constants of an interface need no `static final`.
+(constant_declaration declarator: (variable_declarator name: (identifier) @name)) @definition.constant
 (constructor_declaration name: (identifier) @name) @definition.method
 (field_declaration
   (modifiers) @_modifiers

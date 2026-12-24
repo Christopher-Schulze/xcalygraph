@@ -1,0 +1,486 @@
+//! The form of the arguments of Java calls: what the text alone tells about their types. The
+//! resolver tells overloads apart by them (`crate::resolve::overloads`).
+
+use crate::domain::facts::{Facts, NO_BYTE, RefKind, SourceIdentity, SourceIdentityKind};
+use crate::domain::hash::FastSet;
+
+/// More arguments than any overload needs to be told apart.
+const ARGUMENTS: usize = 8;
+
+/// Adds one file-level identity with a line `byte<TAB>form,form` per call that has a telling
+/// argument: `=String` for a known type (`=?[]` for some array), `@row.name()` for a path of
+/// variables, fields and calls, `null`, `->` for a lambda or method reference and `?` for
+/// anything else.
+pub(super) fn add(source: &str, facts: &mut Facts) {
+    let mut lines = String::new();
+    let arrays = array_names(source);
+    for reference in &facts.refs {
+        if reference.kind != RefKind::Call
+            || reference.byte == NO_BYTE
+            || !(1..=ARGUMENTS).contains(&usize::from(reference.arity))
+        {
+            continue;
+        }
+        let Some(mut forms) = source
+            .get(reference.byte as usize..)
+            .and_then(|rest| opening(rest, &reference.name))
+            .and_then(arguments)
+        else {
+            continue;
+        };
+        for form in &mut forms {
+            // Bindings keep the element type of an array only.
+            let name = form
+                .strip_prefix('@')
+                .and_then(|path| path.rsplit('.').next());
+            if name.is_some_and(|name| arrays.contains(name)) {
+                "=?[]".clone_into(form);
+            }
+        }
+        if forms.len() != usize::from(reference.arity) || forms.iter().all(|form| form == "?") {
+            continue;
+        }
+        lines.push_str(&reference.byte.to_string());
+        lines.push('\t');
+        lines.push_str(&forms.join(","));
+        lines.push('\n');
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let mut identities = facts
+        .source_identities
+        .take()
+        .unwrap_or_default()
+        .into_vec();
+    identities.push(SourceIdentity {
+        kind: SourceIdentityKind::CallArguments,
+        index: 0,
+        identity: lines,
+    });
+    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    facts.source_identities = Some(identities.into_boxed_slice());
+}
+
+/// Names that a declaration of the file makes an array: `int[] a`, `int a[]`, `int... a`.
+fn array_names(source: &str) -> FastSet<&str> {
+    let mut names = FastSet::default();
+    let word_at = |text: &'_ str| text.find(|ch| !is_word(ch)).unwrap_or(text.len());
+    for mark in ["[]", "..."] {
+        for (at, _) in source.match_indices(mark) {
+            let behind = source[at + mark.len()..].trim_start();
+            names.insert(&behind[..word_at(behind)]);
+            let before = source[..at].trim_end();
+            let start = before.rfind(|ch| !is_word(ch)).map_or(0, |at| at + 1);
+            // `int a[] =`, no name behind.
+            if behind.starts_with(['=', ';', ',', ')']) {
+                names.insert(&before[start..]);
+            }
+        }
+    }
+    names
+}
+
+/// The text behind the `(` of the call `name(...)` or `name<T>(...)`.
+fn opening<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(at) = text[from..].find(name) {
+        let start = from + at;
+        from = start + name.len();
+        let inside = text[..start].chars().next_back().is_some_and(is_word)
+            || text[from..].chars().next().is_some_and(is_word);
+        let rest = text[from..].trim_start();
+        if inside {
+            continue;
+        }
+        let rest = if rest.starts_with('<') {
+            &rest[group(rest)?..]
+        } else {
+            rest
+        };
+        if let Some(rest) = rest.trim_start().strip_prefix('(') {
+            return Some(rest);
+        }
+        // Only the receiver may stand in front of the name.
+        if from > 400 {
+            return None;
+        }
+    }
+    None
+}
+
+fn is_word(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '$')
+}
+
+/// The length of the bracketed text at the start, `<...>` included, strings skipped.
+fn group(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0_usize;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            b'"' | b'\'' => {
+                at += string(&text[at..])?;
+                continue;
+            }
+            b';' => return None,
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The length of the string or character literal at the start.
+fn string(text: &str) -> Option<usize> {
+    if let Some(rest) = text.strip_prefix("\"\"\"") {
+        return Some(rest.find("\"\"\"")? + 6);
+    }
+    let bytes = text.as_bytes();
+    let mut at = 1;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 1,
+            b'\n' => return None,
+            byte if byte == bytes[0] => return Some(at + 1),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The forms of the arguments up to the closing parenthesis.
+fn arguments(text: &str) -> Option<Vec<String>> {
+    let bytes = text.as_bytes();
+    let mut forms = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' | b'\'' => {
+                at += string(&text[at..])?;
+                continue;
+            }
+            b'(' | b'[' | b'{' => {
+                at += brackets(&text[at..])?;
+                continue;
+            }
+            // `new HashMap<String, Row>()`; a comparison has a space or a name in lower case.
+            b'<' if at > 0 && text[..at].ends_with(is_word) && is_generic(&text[..at]) => {
+                at += group(&text[at..])?;
+                continue;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                at += memchr::memchr(b'\n', &bytes[at..])?;
+                continue;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at += text[at..].find("*/")? + 2;
+                continue;
+            }
+            b',' => {
+                forms.push(form(&text[start..at]));
+                start = at + 1;
+            }
+            b')' => {
+                forms.push(form(&text[start..at]));
+                return Some(forms);
+            }
+            b';' => return None,
+            _ => {}
+        }
+        if forms.len() > ARGUMENTS {
+            return None;
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Whether the word that ends the text is written like a type.
+fn is_generic(text: &str) -> bool {
+    let start = text.rfind(|ch| !is_word(ch)).map_or(0, |at| at + 1);
+    text[start..].starts_with(char::is_uppercase)
+}
+
+/// The length of the round, square or curly brackets at the start.
+fn brackets(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0_usize;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            b'"' | b'\'' => {
+                at += string(&text[at..])?;
+                continue;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                at += memchr::memchr(b'\n', &bytes[at..])?;
+                continue;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at += text[at..].find("*/")? + 2;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Whether `+` joins the text with a string literal: `count + " rows"`.
+fn joins_string(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let (mut joined, mut literal) = (false, false);
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => literal = true,
+            b'+' => joined = true,
+            b'?' | b'=' | b'<' | b'>' | b'&' | b'|' => return false,
+            _ => {}
+        }
+        let length = match bytes[at] {
+            b'"' | b'\'' => string(&text[at..]),
+            b'(' | b'[' | b'{' => brackets(&text[at..]),
+            _ => Some(1),
+        };
+        let Some(length) = length else {
+            return false;
+        };
+        at += length;
+    }
+    joined && literal
+}
+
+/// `row.cells().size()` of `row.cells(a, b).size()`: names and calls joined by dots.
+fn path(text: &str) -> Option<String> {
+    let mut path = String::new();
+    let mut rest = text;
+    loop {
+        let end = rest.find(|ch| !is_word(ch)).unwrap_or(rest.len());
+        if end == 0 || rest.starts_with(|ch: char| ch.is_ascii_digit()) {
+            return None;
+        }
+        path.push_str(&rest[..end]);
+        rest = rest[end..].trim_start();
+        if rest.starts_with('(') {
+            path.push_str("()");
+            rest = rest[brackets(rest)?..].trim_start();
+        }
+        if rest.is_empty() {
+            return Some(path);
+        }
+        rest = rest.strip_prefix('.')?.trim_start();
+        path.push('.');
+    }
+}
+
+fn form(argument: &str) -> String {
+    let text = argument.trim();
+    let known = |name: &str| format!("={name}");
+    let unknown = || "?".to_owned();
+    let is_path = |text: &str| {
+        !text.is_empty()
+            && text
+                .split('.')
+                .all(|part| !part.is_empty() && part.chars().all(is_word))
+    };
+    match text {
+        "null" => return "null".to_owned(),
+        "true" | "false" => return known("boolean"),
+        "" => return unknown(),
+        _ => {}
+    }
+    if joins_string(text) {
+        return known("String");
+    }
+    if text.starts_with(['"', '\'']) {
+        let Some(end) = string(text) else {
+            return unknown();
+        };
+        let rest = text[end..].trim_start();
+        // `"a" + b` is a string whatever `b` is, `"a".length()` is not.
+        return match (text.starts_with('"'), rest.chars().next()) {
+            (true, None | Some('+')) => known("String"),
+            (false, None) => known("char"),
+            _ => unknown(),
+        };
+    }
+    if text.starts_with(|ch: char| ch.is_ascii_digit())
+        || text
+            .strip_prefix('-')
+            .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_digit()))
+    {
+        let digits = text.trim_start_matches('-');
+        if !digits
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '_'))
+        {
+            return unknown();
+        }
+        let hex = digits.starts_with("0x") || digits.starts_with("0X");
+        return known(match digits.chars().next_back() {
+            Some('l' | 'L') => "long",
+            Some('f' | 'F') if !hex => "float",
+            Some('d' | 'D') if !hex => "double",
+            _ if !hex && digits.contains(['.', 'e', 'E']) => "double",
+            _ => "int",
+        });
+    }
+    if text.contains("->") || text.contains("::") {
+        // `() -> x` and `T::run`, no call that takes them.
+        let head = text.split(['-', ':']).next().unwrap_or_default();
+        let plain = !head.contains('.') && !head.trim_start_matches('(').contains('(');
+        if plain {
+            return "->".to_owned();
+        }
+    }
+    if let Some(name) = text.strip_suffix(".class") {
+        return if is_path(name.trim_end_matches("[]")) {
+            known("Class")
+        } else {
+            unknown()
+        };
+    }
+    if let Some(rest) = text.strip_prefix("new ") {
+        let rest = rest.trim_start();
+        let end = rest
+            .find(|ch: char| !(is_word(ch) || ch == '.'))
+            .unwrap_or(rest.len());
+        let name = rest[..end].rsplit('.').next().unwrap_or_default();
+        let mut behind = rest[end..].trim_start();
+        if behind.starts_with('<') {
+            behind = group(behind).map_or("", |length| behind[length..].trim_start());
+        }
+        if behind.starts_with('[') {
+            return known(&format!("{name}[]"));
+        }
+        // `new A(...)` alone or with a body, no call on it.
+        let closed = brackets(behind).map_or("", |length| behind[length..].trim_start());
+        let alone =
+            closed.is_empty() || closed.starts_with('{') && brackets(closed) == Some(closed.len());
+        // `new Row(1).cells()` goes on from the class.
+        if behind.starts_with('(')
+            && !name.is_empty()
+            && let Some(steps) = closed
+                .strip_prefix('.')
+                .and_then(|rest| path(rest.trim_start()))
+        {
+            return format!("@{name}.{steps}");
+        }
+        return if behind.starts_with('(') && alone && !name.is_empty() {
+            known(name)
+        } else {
+            unknown()
+        };
+    }
+    if text.starts_with('(')
+        && let Some(end) = brackets(text)
+        && !text[end..].trim_start().is_empty()
+    {
+        // `(Type) value`; an operator behind the parenthesis makes it an expression.
+        let inner = text[1..end - 1].trim();
+        let plain = inner.split('<').next().unwrap_or_default().trim_end();
+        let name = plain.trim_end_matches("[]");
+        let value = text[end..].trim_start();
+        let cast = is_path(name)
+            && value.starts_with(|ch: char| is_word(ch) || matches!(ch, '(' | '"' | '\''))
+            && !value.starts_with("instanceof");
+        return if cast {
+            known(plain.rsplit('.').next().unwrap_or(plain))
+        } else {
+            unknown()
+        };
+    }
+    let Some(path) = path(text) else {
+        return unknown();
+    };
+    if path.ends_with("toString()") || path == "String.valueOf()" || path == "String.format()" {
+        return known("String");
+    }
+    if path.ends_with("getClass()") {
+        return known("Class");
+    }
+    // The values of the wrappers are numbers themselves.
+    let constant = path.split_once('.').filter(|(_, name)| {
+        matches!(
+            *name,
+            "MAX_VALUE" | "MIN_VALUE" | "NaN" | "POSITIVE_INFINITY" | "NEGATIVE_INFINITY"
+        )
+    });
+    match constant.map(|(wrapper, _)| wrapper) {
+        Some("Integer") => known("int"),
+        Some(wrapper @ ("Long" | "Double" | "Float" | "Short" | "Byte")) => {
+            known(&wrapper.to_ascii_lowercase())
+        }
+        _ => format!("@{path}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_tell_their_type() {
+        for (call, expected) in [
+            (
+                "f(\"a, )\" + b, 'c', 1, 2L, 1.5, 0xFF)",
+                "=String,=char,=int,=long,=double,=int",
+            ),
+            (
+                "f(String.class, int[].class, null, true)",
+                "=Class,=Class,null,=boolean",
+            ),
+            (
+                "f(new Row(1, 2), new Map<String, Row>() { int a; }, new int[] {1, 2})",
+                "=Row,=Map,=int[]",
+            ),
+            (
+                "f(new Row(1).name(), a.b(c, d).e, x < y, a > b)",
+                "@Row.name(),@a.b().e,?,?",
+            ),
+            ("f((Class<T>) t, (a) + b, (List<A>) null)", "=Class,?,=List"),
+            (
+                "f(x -> g(x), (a, b) -> a, Row::new, a.map(b -> c))",
+                "->,->,->,@a.map()",
+            ),
+            (
+                "f(name, this.row, this, \"a\".length())",
+                "@name,@this.row,@this,?",
+            ),
+            ("f(a /* , */, // b )\n c)", "?,?"),
+            (
+                "f(a + \"x\", g(b).toString(), row.getClass(), Long.MIN_VALUE)",
+                "=String,=String,=Class,=long",
+            ),
+            ("f(\"\"\"\n a, b\n \"\"\")", "=String"),
+        ] {
+            let forms = opening(call, "f").and_then(arguments).unwrap_or_default();
+            assert_eq!(forms.join(","), expected, "{call}");
+        }
+        assert_eq!(opening("a.of(x).f <T> (y)", "f"), Some("y)"));
+        let call = "f(new A<B>(\"x\", '\\'') { }, (C) d, e -> { g(); })";
+        for end in 0..call.len() {
+            let _ = opening(&call[..end], "f").and_then(arguments);
+        }
+    }
+}

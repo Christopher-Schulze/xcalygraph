@@ -945,7 +945,7 @@ impl<'a> Skim<'a> {
             .src
             .get(self.tok(start).start as usize..self.tok(end).end as usize)
             .unwrap_or_default();
-        facts::clip_space(slice, facts::QUALIFIER_TEXT_BUDGET)
+        facts::clip_receiver(slice, facts::QUALIFIER_TEXT_BUDGET)
     }
 
     /// First string content of a quoted literal token: the raw inner text, cut at the

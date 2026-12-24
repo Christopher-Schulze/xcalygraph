@@ -515,7 +515,7 @@ impl<'a> Skim<'a> {
             }
             qstart = p;
         }
-        facts::clip_space(
+        facts::clip_receiver(
             self.text
                 .get(self.byte_of(qstart)..self.byte_of(dot_idx))
                 .unwrap_or_default(),

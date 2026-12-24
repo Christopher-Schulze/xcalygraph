@@ -541,6 +541,9 @@ pub enum SourceIdentityKind {
     /// (`src/extract/cpp_types.rs`).
     CppFields,
     CppLocals,
+    /// File-level lines `byte, forms` of the arguments of Java calls (`call_arguments`), which no
+    /// other file sees.
+    CallArguments,
 }
 
 impl SourceIdentityKind {
@@ -607,6 +610,7 @@ impl SourceIdentityKind {
             value if value == Self::FunctionPointers as u8 => Some(Self::FunctionPointers),
             value if value == Self::CppFields as u8 => Some(Self::CppFields),
             value if value == Self::CppLocals as u8 => Some(Self::CppLocals),
+            value if value == Self::CallArguments as u8 => Some(Self::CallArguments),
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }
@@ -1267,6 +1271,49 @@ pub fn clip(text: &str, max: usize) -> String {
     let mut clipped: String = text.chars().take(max.saturating_sub(1)).collect();
     clipped.push('…');
     clipped
+}
+
+/// A receiver that is too long: `new Builder().add(new Row() { ... }).build()` keeps its steps
+/// and loses what stands inside of brackets, which no receiver needs.
+pub fn clip_receiver(text: &str, max: usize) -> String {
+    if text.len() <= max || text.chars().nth(max).is_none() {
+        return clip_space(text, max);
+    }
+    let mut short = String::new();
+    let mut open: Vec<char> = Vec::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' | '\'' => {
+                while let Some(inside) = chars.next() {
+                    if inside == '\\' {
+                        chars.next();
+                    } else if inside == ch {
+                        break;
+                    }
+                }
+                if open.is_empty() {
+                    short.push(ch);
+                    short.push(ch);
+                }
+            }
+            '(' | '[' | '{' => {
+                if open.is_empty() && ch != '{' {
+                    short.push(ch);
+                }
+                open.push(ch);
+            }
+            ')' | ']' | '}' => {
+                open.pop();
+                if open.is_empty() && ch != '}' {
+                    short.push(ch);
+                }
+            }
+            _ if open.is_empty() => short.push(ch),
+            _ => {}
+        }
+    }
+    clip_space(if open.is_empty() { &short } else { text }, max)
 }
 
 /// [`normalize_space`] then [`clip`], with one string unless the text is too long.

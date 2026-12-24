@@ -3679,7 +3679,7 @@ impl<'a> Skim<'a> {
             return;
         };
         let qualifier = if via_nav {
-            Some(facts::clip_space(
+            Some(facts::clip_receiver(
                 self.text
                     .get(chain_start..dot_byte.unwrap_or(chain_start))
                     .unwrap_or_default(),

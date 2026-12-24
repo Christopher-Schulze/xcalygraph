@@ -1870,6 +1870,9 @@ fn kotlin_class_literal_extension_call_resolves() -> io::Result<()> {
             "class C\n",
             "fun use() = C::class.asClassName()\n",
             "fun nested() = AnnotationSpec.builder(C::class.asClassName()).build()\n",
+            "fun platform() = java.lang.Deprecated::class.asClassName()\n",
+            "fun mirror() = C::class.java.asClassName()\n",
+            "fun cast(type: Any) = (type as Class<*>).asClassName()\n",
         ),
     )?;
     let graph = graph_of(root.path())?;
@@ -1884,6 +1887,21 @@ fn kotlin_class_literal_extension_call_resolves() -> io::Result<()> {
             .any(|row| row.contains("p.nested -calls-> p.asClassName @4")),
         "nested class literal call must resolve:\n{text}"
     );
+    for (caller, right, wrong) in [("platform", 2, 3), ("mirror", 3, 2), ("cast", 3, 2)] {
+        let to = |line: u32| {
+            graph.edges.iter().any(|edge| {
+                graph
+                    .symbols
+                    .get(edge.source as usize)
+                    .is_some_and(|s| s.name.as_str() == caller)
+                    && graph
+                        .symbols
+                        .get(edge.target as usize)
+                        .is_some_and(|s| s.line == line)
+            })
+        };
+        assert!(to(right) && !to(wrong), "{caller}:\n{text}");
+    }
     Ok(())
 }
 

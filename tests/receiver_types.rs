@@ -3134,3 +3134,134 @@ fn objective_c_messages_follow_receiver_and_selector() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Java tells overloads apart by the types of the arguments.
+#[test]
+fn java_overloads_are_chosen_by_their_arguments() -> TestResult {
+    let root = support::exclusive_dir("receiver-java-overloads")?;
+    write(
+        &root,
+        &[(
+            "Out.java",
+            "package a;\nimport java.io.*;\nclass Node {\n  Node top() { return this; }\n}\nclass Leaf extends Node {\n  Leaf top(String name) { return this; }\n}\n@interface Since { double value(); }\nenum Color { RED }\nclass Out {\n  Out put(String text) { return this; }\n  Out put(Node node) { return this; }\n  @SuppressWarnings({\"unchecked\", \"a rather long reason that would take the room of the parameter types away\"})\n  Out put(Color color) throws IOException, IllegalStateException { return this; }\n  Out put(long number) { return this; }\n  Out put(double number) { return this; }\n  Out put(Object any) { return this; }\n  Out put(Reader in) { return this; }\n  Out put(Runnable work, String... names) { return this; }\n}\n",
+        )],
+    )?;
+    let single = [
+        ("Out o", "o.put(\"a\" + 1);", "put Out.java:12"),
+        ("Out o, Leaf leaf", "o.put(leaf);", "put Out.java:13"),
+        ("Out o, Object x", "o.put((Leaf) x);", "put Out.java:13"),
+        ("Out o", "o.put(new Leaf().top());", "put Out.java:13"),
+        ("Out o", "o.put(Color.RED);", "put Out.java:14"),
+        ("Out o", "o.put(1);", "put Out.java:16"),
+        ("Out o, float f", "o.put(f);", "put Out.java:17"),
+        ("Out o, int[] all", "o.put(all);", "put Out.java:18"),
+        (
+            "Out o, Since since",
+            "o.put(since.value());",
+            "put Out.java:17",
+        ),
+        ("Out o", "o.put(() -> {}, \"a\", \"b\");", "put Out.java:20"),
+        ("Object o", "((Out) o).put(\"a\");", "put Out.java:12"),
+        ("Leaf leaf", "leaf.top();", "top Out.java:4"),
+        ("Leaf leaf", "leaf.top(\"a\");", "top Out.java:7"),
+    ];
+    for (parameters, body, expected) in single {
+        let source =
+            format!("package a;\nclass Use {{\n  void run({parameters}) {{ {body} }}\n}}\n");
+        write(&root, &[("Use.java", &source)])?;
+        let name = expected.split(' ').next().unwrap_or_default();
+        let found: Vec<String> = targets(&root, "Use.run")?
+            .into_iter()
+            .filter(|target| target.starts_with(&format!("{name} ")))
+            .collect();
+        if body.contains("top())") {
+            assert!(found.contains(&expected.to_owned()), "{body}: {found:?}");
+        } else {
+            assert_eq!(found, [expected], "{body}");
+        }
+    }
+    // What the text does not tell leaves every overload that takes one argument.
+    let source = "package a;\nclass Use {\n  void run(Out o) { o.put(Files.open()); }\n}\n";
+    write(&root, &[("Use.java", source)])?;
+    let found = targets(&root, "Use.run")?;
+    let open = found
+        .iter()
+        .filter(|target| target.starts_with("put "))
+        .count();
+    assert!(open >= 7, "{found:?}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A nested class is visible in its enclosing class wherever the file stands in the index.
+#[test]
+fn nested_class_receivers_do_not_depend_on_the_file_order() -> TestResult {
+    let root = support::exclusive_dir("receiver-nested-order")?;
+    let java = "package a;\nclass Use {\n  void setUp() {}\n  void run() { Row row = new Row(1); row.text(); }\n  void other() {}\n  static class Row {\n    Row(int a) {}\n    String text() { return null; }\n  }\n}\n";
+    let other =
+        "package a;\nclass Elsewhere {\n  static class Row { String text() { return null; } }\n}\n";
+    write(&root, &[("Use.java", java), ("Zed.java", other)])?;
+    for before in [
+        "class A {}",
+        "class A { void a() {} }",
+        "class A { void a() {} void b() {} }",
+    ] {
+        write(&root, &[("A.java", &format!("package a;\n{before}\n"))])?;
+        let found = targets(&root, "Use.run")?;
+        assert!(
+            found.contains(&"text Use.java:8".to_owned()),
+            "{before}: {found:?}"
+        );
+        assert!(
+            !found.iter().any(|target| target.contains("Zed.java")),
+            "{before}: {found:?}"
+        );
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Bodies of enum constants and anonymous classes, constants as receivers and nested classes of a
+/// class above name their methods in Java.
+#[test]
+fn java_bodies_constants_and_inherited_classes_reach_their_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-java-bodies")?;
+    write(
+        &root,
+        &[
+            (
+                "Field.java",
+                "package a;\ninterface Shape {\n  int range();\n  class Stopped {}\n}\nenum Field implements Shape {\n  DAY {\n    public int range() { return 1; }\n    int day() { return range(); }\n  },\n  WEEK {\n    public int range() { return 2; }\n    int week() { return this.range() + shared(); }\n  };\n  int check(int a) { return a; }\n  static int shared() { return 1; }\n}\nclass Other { int check(int a) { return a; } }\n",
+            ),
+            (
+                "b/Use.java",
+                "package a.b;\nimport static a.Field.DAY;\nimport a.Field;\nimport a.Shape;\nclass Use implements Shape {\n  int bare() { return DAY.check(1); }\n  int path() { return Field.WEEK.check(1); }\n  int local(Other DAY) { return DAY.check(1); }\n  Object body() {\n    return new Object() {\n      int inner() { return helper(); }\n      private int helper() { return 1; }\n    };\n  }\n  void stop() { throw new Stopped(); }\n  public int range() { return 0; }\n}\nclass Helper { int helper() { return 2; } }\n",
+            ),
+        ],
+    )?;
+    for (caller, expected) in [
+        ("DAY.day", &["range Field.java:8"][..]),
+        (
+            "WEEK.week",
+            &["range Field.java:12", "shared Field.java:16"],
+        ),
+        ("Use.bare", &["check Field.java:15", "DAY Field.java:7"]),
+        ("Use.path", &["check Field.java:15", "WEEK Field.java:11"]),
+        ("inner", &["helper b/Use.java:12"]),
+        ("Use.stop", &["Stopped Field.java:4"]),
+    ] {
+        let mut found = targets(&root, caller)?;
+        found.retain(|target| !target.starts_with("Field "));
+        found.sort();
+        let mut expected: Vec<String> = expected.iter().map(ToString::to_string).collect();
+        expected.sort();
+        assert_eq!(found, expected, "{caller}");
+    }
+    let local = targets(&root, "Use.local")?;
+    assert!(
+        !local.iter().any(|target| target.contains("Field.java:15")),
+        "{local:?}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

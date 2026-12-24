@@ -1199,7 +1199,7 @@ impl Skim<'_> {
             .src
             .get(self.tok(start).start as usize..self.tok(end).end as usize)
             .unwrap_or_default();
-        facts::clip_space(slice, facts::QUALIFIER_TEXT_BUDGET)
+        facts::clip_receiver(slice, facts::QUALIFIER_TEXT_BUDGET)
     }
 
     /// Advances past tokens until a stop punct at nesting depth 0 (opener
@@ -1519,7 +1519,6 @@ impl Skim<'_> {
             {
                 return Err(());
             }
-            let returns_before = self.returns.len();
             if cursor == name_idx && annotation_body {
                 // An annotation element always carries a return type.
                 return Err(());
@@ -1561,8 +1560,6 @@ impl Skim<'_> {
                 return Err(());
             }
             if annotation_body || self.word_is(cursor, "default") {
-                // Annotation type element (`String value() default "";`):
-                // type references stand, but no definition or return binding.
                 if self.word_is(cursor, "default") {
                     // A `default` clause needs a value: a literal,
                     // identifier, array or signed constant.
@@ -1579,9 +1576,17 @@ impl Skim<'_> {
                         return Err(());
                     }
                 }
-                self.returns.truncate(returns_before);
                 self.decl_names.insert(name_idx);
-                let _ = self.skip_to(cursor, b";")?;
+                let semi = self.skip_to(cursor, b";")?;
+                self.defs.push(RawDef {
+                    name: self.txt(name_idx).to_owned(),
+                    kind: SymKind::Method,
+                    start: self.tok(start).start as usize,
+                    end: self.tok(semi).end as usize,
+                    name_start: self.tok(name_idx).start as usize,
+                    body_brace: None,
+                    doc: self.doc_for(start)?,
+                });
                 return Ok(());
             }
             let (end, body) = if self.punct(cursor, b'{') {
@@ -1628,9 +1633,7 @@ impl Skim<'_> {
             self.decl_names.insert(name_idx);
             declarators.push(name_idx);
             if !annotation_body && !in_interface {
-                // Constants in an annotation type are not field facts, and
-                // interface members are constant_declarations, which the
-                // engine query does not capture at all.
+                // The constants of an interface or annotation type are no fields.
                 self.fields.push(RawField {
                     position: self.tok(name_idx).start as usize,
                     name: self.txt(name_idx).to_owned(),
@@ -1687,7 +1690,7 @@ impl Skim<'_> {
             }
             return Err(());
         }
-        if is_static && is_final && !annotation_body && !in_interface {
+        if is_static && is_final || annotation_body || in_interface {
             // The engine query matches once per declarator but collect keeps
             // one definition per declaration node: the last declarator wins.
             if let Some(&name_idx) = declarators.last() {
