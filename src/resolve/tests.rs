@@ -5457,6 +5457,8 @@ return M
             (35, 2, Inferred),
             (35, 3, Inferred),
             (39, 2, Exact),
+            // `local f = function() f() end` calls the outer `f`, the next line the new one.
+            (40, 39, Exact),
             (43, 44, Inferred),
             (45, 44, Exact),
             (47, 2, Inferred),

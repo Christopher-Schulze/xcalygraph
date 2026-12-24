@@ -74,7 +74,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 265;
+pub const RESOLVE_VERSION: u32 = 266;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3605,6 +3605,21 @@ impl<'a> Index<'a> {
             {
                 outcome = self.beam_call(file, imports, reference, outcome);
             }
+            // `cut = function(a)` of a table that a Lua file returns is no global `cut`.
+            if file_type == Some(FileType::Lua)
+                && reference.qualifier.is_none()
+                && let Outcome::Targets(targets, _) = &outcome
+                && targets.iter().any(|&(target, _)| {
+                    let symbol = self.symbols.get(target as usize);
+                    symbol.is_some_and(|symbol| {
+                        symbol.signature.starts_with('{')
+                            || symbol.parent != NONE
+                                && self.symbols[symbol.parent as usize].kind == SymKind::Const
+                    })
+                })
+            {
+                outcome = Outcome::Unresolved;
+            }
             if file_type == Some(FileType::Ruby)
                 && reference.qualifier.is_none()
                 && matches!(reference.kind, RefKind::Call | RefKind::Value)
@@ -5532,6 +5547,35 @@ impl<'a> Index<'a> {
         pick_members(self, found, Confidence::Inferred, reference.arity)
     }
 
+    /// `d:hour()` behind `local d = Date()` or `local d = xml.new()`: `made` is `@pl.Date/)hour`,
+    /// what was called and the method. A table that makes objects declares their methods beside it.
+    fn lua_object_member(&self, file: u32, made: &str, name: &str) -> Ids {
+        let Some((made, _)) = made.split_once(')') else {
+            return Ids::new();
+        };
+        let (target, table) = match made
+            .strip_prefix('@')
+            .and_then(|path| path.rsplit_once('/'))
+        {
+            Some((spec, _)) => (self.lua_module_file(spec), None),
+            None if made.starts_with('#') => (Some(file), None),
+            None => (Some(file), made.split('.').next()),
+        };
+        let Some(facts) = target.and_then(|target| self.facts(target)) else {
+            return Ids::new();
+        };
+        let target = target.unwrap_or(file);
+        self.named_symbols(target, facts, name)
+            .filter(|(_, symbol)| {
+                *symbol.name == *name
+                    && symbol.kind().is_callable()
+                    && lua_owner(&symbol.signature, &symbol.name)
+                        .is_some_and(|(owner, _)| table.is_none_or(|table| owner == table))
+            })
+            .map(|(local, _)| self.base[target as usize] + local as u32)
+            .collect()
+    }
+
     fn lua_local_call(&self, file: u32, reference: &Ref, payload: &str) -> Outcome {
         let mut targets = Targets::new();
         let mut confidence = if payload.contains(facts::LUA_LOCAL_SEPARATOR) {
@@ -5543,7 +5587,10 @@ impl<'a> Index<'a> {
             if alias.is_empty() {
                 continue;
             }
-            let result = if let Some(index) = alias.strip_prefix('#') {
+            let result = if let Some(made) = alias.strip_prefix('(') {
+                let found = self.lua_object_member(file, made, &reference.name);
+                pick_members(self, found, Confidence::Inferred, facts::NO_ARITY)
+            } else if let Some(index) = alias.strip_prefix('#') {
                 let Ok(index) = index.parse::<u32>() else {
                     continue;
                 };
@@ -9531,7 +9578,11 @@ fn lua_owner<'s>(signature: &'s str, name: &str) -> Option<(&'s str, char)> {
         .trim_start()
         .strip_prefix("local ")
         .unwrap_or(signature.trim_start());
-    let path = rest.strip_prefix("function ")?.split('(').next()?.trim();
+    // `M.open = function(a)`
+    let path = match rest.strip_prefix("function ") {
+        Some(rest) => rest.split('(').next()?.trim(),
+        None => rest.split_once(" = function")?.0.trim(),
+    };
     let (table, separator) = path.strip_suffix(name).and_then(|head| {
         head.strip_suffix('.')
             .map(|table| (table, '.'))

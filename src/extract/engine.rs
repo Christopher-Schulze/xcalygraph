@@ -3446,6 +3446,12 @@ fn assemble(assembly: Assembly) -> Parsed {
                     let elixir = path.ends_with(".ex") || path.ends_with(".exs");
                     (elixir || node.kind() == "fun_decl").then(|| clause_head(node_text, elixir))
                 });
+                #[cfg(feature = "lang-lua")]
+                let header = header.or_else(|| {
+                    let head = super::lang::lua::head_end(node)?;
+                    let text = String::from_utf8_lossy(&source[node.start_byte()..head]);
+                    Some(tidy_brackets(&facts::normalize_space(&text)))
+                });
                 let header = header.unwrap_or_else(|| signature(node, source, kind));
                 format!("{prefix}{header}")
             }

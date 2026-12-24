@@ -4,6 +4,29 @@
 (function_declaration name: (dot_index_expression field: (identifier) @name)) @definition.function
 (function_declaration name: (method_index_expression method: (identifier) @name)) @definition.function
 
+; Functions as values: `M.open = function(a)`, `local open = function(a)`, `open = function(a)`,
+; one name for one function.
+(variable_declaration (assignment_statement
+  (variable_list . (identifier) @name . (attribute)? .)
+  (expression_list . (function_definition) .))) @definition.function
+((assignment_statement
+  (variable_list . [(identifier) @name (dot_index_expression field: (identifier) @name)] .)
+  (expression_list . (function_definition) .)) @definition.function
+  (#parent? @definition.function "chunk"))
+((assignment_statement
+  (variable_list . [(identifier) @name (dot_index_expression field: (identifier) @name)] .)
+  (expression_list . (function_definition) .)) @definition.function
+  (#parent? @definition.function "block"))
+; `local M = { open = function(a) end }` of the file and the table that it returns.
+((variable_declaration (assignment_statement
+  (variable_list . (identifier) . (attribute)? .)
+  (expression_list . (table_constructor
+    (field name: (identifier) @name value: (function_definition)) @definition.function) .))) @_top
+  (#parent? @_top "chunk"))
+((return_statement (expression_list . (table_constructor
+  (field name: (identifier) @name value: (function_definition)) @definition.function) .)) @_top
+  (#parent? @_top "chunk"))
+
 ; The scope pass pairs each local with its own initializer, including require aliases.
 ; Every `require "x"`: statements, arguments (`setmetatable(t, require "x")`) and member access
 ; (`require("x").f`).

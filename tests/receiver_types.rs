@@ -3947,3 +3947,60 @@ fn arguments_choose_the_overload_in_other_jvm_languages() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Lua: a function as a value is a declaration, a local has the function it was given last, and a
+/// method belongs to the object that a call made.
+#[test]
+fn lua_function_values_reach_their_calls() -> TestResult {
+    let root = support::exclusive_dir("receiver-lua-values")?;
+    write(
+        &root,
+        &[
+            (
+                "shop.lua",
+                "local M = {}\nM.open = function(a)\n  return a\nend\nlocal Row = {}\nfunction Row:sell(a) end\nfunction M.new() return setmetatable({}, Row) end\nfunction Row:next() return self end\nreturn M\n",
+            ),
+            (
+                "tools.lua",
+                "return {\n  cut = function(a) end,\n  paste = function(a) end,\n}\n",
+            ),
+            (
+                "other.lua",
+                "local M = {}\nM.open = function(a) end\nfunction M:sell(a) end\ncut = 1\nreturn M\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        ("shop.open(1)", &["open shop.lua:2"][..]),
+        ("tools.cut(1)", &["cut tools.lua:2"]),
+        ("paste(1)", &[]),
+        (
+            "local row = shop.new()\n  row:sell(1)",
+            &["new shop.lua:7", "sell shop.lua:6"],
+        ),
+        (
+            "shop.new():next():sell(1)",
+            &["new shop.lua:7", "next shop.lua:8", "sell shop.lua:6"],
+        ),
+        (
+            "local f = function() end\n  use(f)\n  f = function(a) end\n  f()",
+            &["f use.lua:4", "f use.lua:6"],
+        ),
+        ("local t = { go = function() end }\n  t.go()", &[]),
+    ] {
+        let source = format!(
+            "local shop = require 'shop'\nlocal tools = require 'tools'\nfunction run(use)\n  {body}\nend\n"
+        );
+        write(&root, &[("use.lua", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| !target.contains(".lua:1"))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

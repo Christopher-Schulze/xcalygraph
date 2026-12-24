@@ -51,6 +51,24 @@ pub static PACK: Pack = Pack {
     },
 };
 
+/// The end of the parameters of `M.open = function(a) .. end`, of a field or a local that holds a
+/// function.
+pub fn head_end(node: tree_sitter::Node) -> Option<usize> {
+    if !matches!(
+        node.kind(),
+        "assignment_statement" | "variable_declaration" | "field"
+    ) {
+        return None;
+    }
+    let mut value = node;
+    while value.kind() != "function_definition" {
+        value = value.named_child(value.named_child_count().checked_sub(1)? as u32)?;
+    }
+    value
+        .child_by_field_name("parameters")
+        .map(|parameters| parameters.end_byte())
+}
+
 /// Visit binding boundaries in source order using the existing parse tree.
 /// Only uses of lexical locals need a stored fact. The variable stack dies here.
 pub fn scope_bindings(
@@ -67,6 +85,26 @@ pub fn scope_bindings(
         .and_then(|values| values.named_child(0))
         .filter(|id| id.kind() == "identifier")
         .and_then(|id| id.utf8_text(source).ok());
+    // The table that a file returns names its functions for others, not for the file itself.
+    let returns = root
+        .named_child(root.named_child_count().saturating_sub(1) as u32)
+        .filter(|last| last.kind() == "return_statement");
+    if let Some(last) = returns {
+        let first = parsed
+            .spans
+            .partition_point(|&(start, _)| start < last.start_byte());
+        for symbol in facts.symbols.iter_mut().skip(first) {
+            if symbol.parent.is_none()
+                && symbol.kind() == facts::SymKind::Fn
+                && symbol
+                    .signature
+                    .strip_prefix(symbol.name.as_str())
+                    .is_some_and(|rest| rest.starts_with(" = function"))
+            {
+                symbol.signature = format!("{{ {} }}", symbol.signature).into();
+            }
+        }
+    }
     if facts.refs.is_empty() && returned.is_none() {
         return;
     }
@@ -371,7 +409,9 @@ impl<'a> Scopes<'a> {
                     self.flow.settle(local);
                     if local.parameter && local.previous.is_some() {
                         reference.qualifier = Some(Name::from(facts::LUA_LOCAL_PREFIX));
-                    } else if local.value.starts_with('@') && local.value.ends_with('/') {
+                    } else if local.value.starts_with('(')
+                        || local.value.starts_with('@') && local.value.ends_with('/')
+                    {
                         reference.qualifier = Some(
                             format!(
                                 "{}{}{}",
@@ -382,6 +422,25 @@ impl<'a> Scopes<'a> {
                             .into(),
                         );
                     }
+                } else if let Some(made) = made_by(receiver.as_str()) {
+                    let (owner, member) = made.split_once('.').unwrap_or((made, ""));
+                    let value = match self.active.get(owner) {
+                        Some(&Some(index)) => {
+                            let local = &mut self.locals[index];
+                            self.flow.settle(local);
+                            match local.value.as_str() {
+                                spec if spec.starts_with('@') && spec.ends_with('/') => {
+                                    format!("{spec}{member}")
+                                }
+                                "" if local.parameter || local.previous.is_some() => continue,
+                                _ => made.to_owned(),
+                            }
+                        }
+                        _ => made.to_owned(),
+                    };
+                    reference.qualifier = Some(
+                        format!("{}({value}){}", facts::LUA_LOCAL_PREFIX, reference.name).into(),
+                    );
                 }
                 continue;
             }
@@ -489,6 +548,24 @@ impl<'a> Scopes<'a> {
         }
     }
 
+    /// The function that the assignment starting here gives to a name: `open = function(a)`.
+    fn assigned(&mut self, start: usize, name: &str) -> Option<Name> {
+        let index = self.spans.partition_point(|&(first, _)| first < start);
+        if self.spans.get(index)?.0 != start {
+            return None;
+        }
+        let known = matches!(self.active.get(name), Some(Some(_)));
+        let symbol = self
+            .symbols
+            .get_mut(index)
+            .filter(|symbol| symbol.kind() == facts::SymKind::Fn && *symbol.name == *name)?;
+        // The new value of a local is no global function.
+        if known {
+            symbol.exported = false;
+        }
+        Some(Name::from(format!("#{index}")))
+    }
+
     /// The constant whose declaration starts here, in the form that names a local function.
     fn constant(&self, start: usize, name: &str) -> Option<Name> {
         let index = self.spans.partition_point(|&(first, _)| first < start);
@@ -544,6 +621,22 @@ impl<'a> Scopes<'a> {
             .filter(|child| !child.is_extra() && child.kind() != "attribute")
         {
             let value = values.next();
+            // `Other.open = function` beside `return M`
+            if id.kind() == "dot_index_expression"
+                && value.is_some_and(|value| value.kind() == "function_definition")
+                && let Some(table) = id
+                    .child_by_field_name("table")
+                    .and_then(|table| self.identifier(table))
+                && self.returned.is_some_and(|returned| returned != table)
+            {
+                let start = node.start_byte();
+                let index = self.spans.partition_point(|&(first, _)| first < start);
+                if self.spans.get(index).is_some_and(|span| span.0 == start)
+                    && let Some(symbol) = self.symbols.get_mut(index)
+                {
+                    symbol.flags |= facts::FLAG_LUA_OTHER_TABLE;
+                }
+            }
             if id.kind() == "dot_index_expression"
                 && self.flow.path.is_empty()
                 && let Some(table) = id
@@ -569,12 +662,22 @@ impl<'a> Scopes<'a> {
                 continue;
             };
             if !local && !matches!(self.active.get(name), Some(Some(_))) {
+                // `d = Date()` of a script: the file reads its global like a local.
+                let made = value.map(|value| self.alias(value)).unwrap_or_default();
+                if made.starts_with('(') {
+                    pending.push((name, made));
+                }
                 continue;
             }
             let constant = (local && self.closures.is_empty())
                 .then(|| self.constant(node.start_byte(), name))
                 .flatten();
+            let function = value.is_some_and(|value| value.kind() == "function_definition");
             let alias = constant
+                .or_else(|| {
+                    let assigned = function.then(|| self.assigned(node.start_byte(), name));
+                    assigned.flatten()
+                })
                 .or_else(|| value.map(|v| self.alias(v)))
                 .unwrap_or_default();
             pending.push((name, alias));
@@ -584,6 +687,8 @@ impl<'a> Scopes<'a> {
                 self.local(name, value);
             } else if let Some(&Some(index)) = self.active.get(name) {
                 self.write(index, value);
+            } else {
+                self.local(name, value);
             }
         }
     }
@@ -619,6 +724,19 @@ impl<'a> Scopes<'a> {
         }
         if let Some(spec) = self.require(node) {
             return format!("@{spec}/").into();
+        }
+        // `Date(2024)`, `xml.new("a")`: an object of whatever that makes.
+        if node.kind() == "function_call"
+            && let Some(callee) = node.child_by_field_name("name")
+            && matches!(callee.kind(), "identifier" | "dot_index_expression")
+        {
+            let made = self.alias(callee);
+            let plain = !made.is_empty() && !made.contains(['(', facts::LUA_LOCAL_SEPARATOR]);
+            return if plain {
+                format!("({made})").into()
+            } else {
+                Name::default()
+            };
         }
         if node.kind() == "dot_index_expression"
             && let Some(table) = node.child_by_field_name("table")
@@ -678,6 +796,18 @@ impl<'a> Scopes<'a> {
         }
         local.value = value;
     }
+}
+
+/// `xml.new` of `xml.new 'top' : addtag 'child'` and `Date` of `Date(2024):next()`: the first call
+/// of a chain, whose methods give back the object as a rule.
+fn made_by(receiver: &str) -> Option<&str> {
+    let end = receiver.find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.')))?;
+    let (made, rest) = receiver.split_at(end);
+    let called = rest.trim_start().starts_with(['(', '\'', '"', '{']);
+    let plain = !made.is_empty()
+        && made.matches('.').count() < 2
+        && !made.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.');
+    (called && plain).then_some(made)
 }
 
 // Keep inferred choices distinct and bounded even for repeated self-assignments.
