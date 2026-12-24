@@ -1105,6 +1105,19 @@ fn module_of(map: &ModuleMap, record: &FileRecord, facts: Option<&Facts>) -> Mod
                 file_type: Some(FileType::Rust),
             }
         }
+        // testthat runs every test file for itself; only helper and setup files are shared.
+        Some(FileType::R)
+            if extracted_code && crate::domain::role::is_test_path(FileType::R, &record.path) =>
+        {
+            let key = format!("file:{}", record.path);
+            ModuleInfo {
+                name: record.path.clone(),
+                method_scope: key.clone(),
+                key,
+                separator: ".",
+                file_type: record.file_type,
+            }
+        }
         file_type => ModuleInfo {
             key: format!("dir:{dir}"),
             name: if dir.is_empty() {

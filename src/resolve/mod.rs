@@ -34,6 +34,7 @@ pub mod modules;
 mod overloads;
 mod python;
 mod python_types;
+mod r;
 mod routes;
 mod ruby;
 mod rust;
@@ -76,7 +77,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 267;
+pub const RESOLVE_VERSION: u32 = 268;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -179,6 +180,7 @@ struct Index<'a> {
     /// What each Python file states about its values, read when a receiver needs it.
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
+    r_generics: std::sync::OnceLock<r::RGenerics<'a>>,
     #[cfg(feature = "lang-julia")]
     julia: std::sync::OnceLock<julia_methods::JuliaModules<'a>>,
     #[cfg(feature = "lang-cpp")]
@@ -836,6 +838,7 @@ impl<'a> Index<'a> {
                 .collect(),
             by_module: HashMap::default(),
             ruby: std::sync::OnceLock::new(),
+            r_generics: std::sync::OnceLock::new(),
             #[cfg(feature = "lang-julia")]
             julia: std::sync::OnceLock::new(),
             rust_reexporting: HashMap::default(),
@@ -1505,6 +1508,21 @@ impl<'a> Index<'a> {
             file_type,
             FileType::Julia | FileType::OCaml | FileType::R | FileType::Pascal | FileType::Lisp
         ) || imports.names.contains_key(qualifier)
+        {
+            return None;
+        }
+        // R `self$load()` and `account$pay()`: an object of a class, no package.
+        if file_type == FileType::R
+            && (matches!(qualifier, "self" | "super")
+                || self
+                    .binding(
+                        file,
+                        reference.scope,
+                        qualifier,
+                        reference.line,
+                        reference.byte,
+                    )
+                    .is_some())
         {
             return None;
         }
@@ -3718,6 +3736,14 @@ impl<'a> Index<'a> {
             {
                 outcome = chosen;
             }
+            // `rep(x)` runs the function of R unless `x` is of the class that a `setMethod` names.
+            if file_type == Some(FileType::R)
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && matches!(&outcome, Outcome::Targets(targets, _) if self.r_only_methods(targets))
+            {
+                outcome = Outcome::External;
+            }
             // `hook(1)`, `handlers[Open](x)`: the function a variable holds is unknown, the
             // variable is used.
             let mut holds = false;
@@ -3730,6 +3756,20 @@ impl<'a> Index<'a> {
             {
                 outcome = held;
                 holds = true;
+            }
+            // `mday <- day`: a call of `mday` runs `day`.
+            if file_type == Some(FileType::R)
+                && reference.kind == RefKind::Call
+                && let Some(meant) = self.r_alias(&outcome)
+                && let same = (Ref {
+                    name: meant.into(),
+                    ..reference.clone()
+                })
+                && let Outcome::Targets(targets, confidence) =
+                    self.resolve_ref(file, imports, &same)
+            {
+                outcome = Outcome::Targets(targets, confidence);
+                holds = false;
             }
             if reference.kind == RefKind::Path
                 || (reference.kind == RefKind::Mention && reference.name.contains('/'))
@@ -5049,6 +5089,9 @@ impl<'a> Index<'a> {
             } else {
                 pick_members(self, found, Confidence::Exact, reference.arity)
             };
+        }
+        if reference.qualifier.as_deref() == Some(facts::R_DISPATCH) {
+            return self.r_dispatch(file, &reference.name);
         }
         if matches!(reference.kind, RefKind::Type | RefKind::Inherit)
             && reference.qualifier.is_none()
@@ -7101,9 +7144,16 @@ impl<'a> Index<'a> {
         {
             return self.beam_overloads(candidates, arity);
         }
-        let ruby = candidates.first().is_some_and(|&first| {
-            self.file_type(self.symbols[first as usize].file) == Some(FileType::Ruby)
-        });
+        let language = candidates
+            .first()
+            .and_then(|&first| self.file_type(self.symbols[first as usize].file));
+        if language == Some(FileType::R)
+            && candidates.len() > 1
+            && let Some(generic) = self.r_generic(candidates)
+        {
+            return (smallvec::smallvec![generic], Confidence::Exact);
+        }
+        let ruby = language == Some(FileType::Ruby);
         let taking = ruby.then(|| self.ruby_taking(candidates, arity));
         let (candidates, arity) = match &taking {
             Some(taking) => (taking.as_slice(), facts::NO_ARITY),
@@ -7316,7 +7366,7 @@ impl<'a> Index<'a> {
                 Some(types) => Some((types, Confidence::Exact)),
                 None => return Receiver::Unknown,
             }
-        } else if objc && head == "super" {
+        } else if (objc || self.file_type(file) == Some(FileType::R)) && head == "super" {
             // `[super m]`: the superclass named by any part of the enclosing class.
             let Some(types) = self.owner_type(file, scope) else {
                 return Receiver::Unknown;

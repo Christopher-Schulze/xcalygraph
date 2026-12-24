@@ -4055,3 +4055,59 @@ fn julia_calls_pick_the_method() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// R: methods of R6 classes, generic functions with their methods, aliases and replacement calls.
+#[test]
+fn r_classes_and_generics_reach_their_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-r-classes")?;
+    write(
+        &root,
+        &[
+            ("DESCRIPTION", "Package: shop\nVersion: 1.0\n"),
+            (
+                "R/base.R",
+                "Base <- R6Class(\"Base\", public = list(\n  pay = function() 1,\n  log = function() 1\n))\nAccount <- R6::R6Class(\"Account\", inherit = Base,\n  public = list(\n    pay = function(n) {\n      private$check(n)\n      super$pay()\n    }\n  ),\n  private = list(check = function(n) n)\n)\ntotal <- function(x, ...) UseMethod(\"total\")\ntotal.default <- function(x, ...) 1\ntotal.account <- function(x, ...) 2\nsetGeneric(\"size\", function(x) standardGeneric(\"size\"))\nsetMethod(\"size\", \"Box\", function(x) x@n)\nsetMethod(\"rep\", \"Box\", function(x, ...) x)\nsum_all <- total\n`day<-` <- function(x, value) x\nday <- function(x) x\n`%or%` <- function(a, b) a\nload <- memoise(function(path) path)\nsetClass(\"Box\", representation(n = \"numeric\"))\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        (
+            "a <- Account$new()\n  a$pay(1)",
+            &["Account R/base.R:5", "pay R/base.R:7"][..],
+        ),
+        (
+            "a <- Account$new()\n  a$log()",
+            &["Account R/base.R:5", "log R/base.R:3"],
+        ),
+        ("total(x)", &["total R/base.R:14"]),
+        ("sum_all(x)", &["total R/base.R:14"]),
+        ("size(x)", &["size R/base.R:17"]),
+        ("rep(x)", &[]),
+        ("day(x) <- 5", &["day<- R/base.R:21"]),
+        ("day(x)", &["day R/base.R:22"]),
+        ("x %or% y", &["%or% R/base.R:23"]),
+        ("load(x)", &["load R/base.R:24"]),
+        ("new(\"Box\", n = 1)", &["Box R/base.R:25"]),
+        ("pay(x)", &[]),
+        ("other$pay(x)", &[]),
+    ] {
+        let source = format!("run <- function(x, y) {{\n  {body}\n}}\n");
+        write(&root, &[("R/use.R", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    let mut inside = targets(&root, "Account.pay")?;
+    inside.sort();
+    assert_eq!(inside, ["check R/base.R:12", "pay R/base.R:2"]);
+    // The helper shows the last part of `total.account`.
+    let mut methods = targets(&root, "R.total")?;
+    methods.sort();
+    assert_eq!(methods, ["account R/base.R:16?", "default R/base.R:15?"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

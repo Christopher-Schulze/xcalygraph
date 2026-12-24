@@ -173,6 +173,97 @@ fn match_op(src: &str, pos: usize) -> Option<usize> {
     }
 }
 
+/// The bracket that closes `$(…)` in a string, behind strings of its own.
+fn find_interp_close(text: &str, open_index: usize, content_end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = open_index + 1;
+    let mut depth = 1usize;
+    while i < content_end {
+        match bytes.get(i).copied()? {
+            b'\\' => {
+                i += 1;
+                if i < content_end {
+                    i += char_at(text, i).map_or(1, char::len_utf8);
+                }
+            }
+            b'"' => {
+                let triple = bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"');
+                i += if triple { 3 } else { 1 };
+                let mut closed = false;
+                while i < content_end {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i < content_end {
+                            i += char_at(text, i).map_or(1, char::len_utf8);
+                        }
+                        continue;
+                    }
+                    if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                        i = find_interp_close(text, i + 1, content_end)? + 1;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        if triple {
+                            if bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+                                i += 3;
+                                closed = true;
+                                break;
+                            }
+                            i += 1;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        i += char_at(text, i).map_or(1, char::len_utf8);
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'`' => {
+                i += 1;
+                let mut closed = false;
+                while i < content_end {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i < content_end {
+                            i += char_at(text, i).map_or(1, char::len_utf8);
+                        }
+                        continue;
+                    }
+                    if bytes[i] == b'`' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    i += char_at(text, i).map_or(1, char::len_utf8);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => {
+                i += char_at(text, i).map_or(1, char::len_utf8);
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn lex(source: &str) -> Bail<Vec<JTok>> {
     use JTKind::*;
     let bytes = source.as_bytes();
@@ -233,6 +324,14 @@ pub(super) fn lex(source: &str) -> Bail<Vec<JTok>> {
                         if i < bytes.len() {
                             i += char_at(source, i).map_or(1, char::len_utf8);
                         }
+                        continue;
+                    }
+                    // `"$(join(xs, ", "))"` holds strings of its own.
+                    if bytes[i] == b'$'
+                        && bytes.get(i + 1) == Some(&b'(')
+                        && let Some(close) = find_interp_close(source, i + 1, bytes.len())
+                    {
+                        i = close + 1;
                         continue;
                     }
                     if bytes[i] == b'"' {
@@ -1981,94 +2080,6 @@ impl<'a> JSkim<'a> {
         Some(out)
     }
 
-    fn find_interp_close(&self, open_index: usize, content_end: usize) -> Option<usize> {
-        let bytes = self.text.as_bytes();
-        let mut i = open_index + 1;
-        let mut depth = 1usize;
-        while i < content_end {
-            match bytes.get(i).copied()? {
-                b'\\' => {
-                    i += 1;
-                    if i < content_end {
-                        i += char_at(self.text, i).map_or(1, char::len_utf8);
-                    }
-                }
-                b'"' => {
-                    let triple = bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"');
-                    i += if triple { 3 } else { 1 };
-                    let mut closed = false;
-                    while i < content_end {
-                        if bytes[i] == b'\\' {
-                            i += 1;
-                            if i < content_end {
-                                i += char_at(self.text, i).map_or(1, char::len_utf8);
-                            }
-                            continue;
-                        }
-                        if bytes[i] == b'"' {
-                            if triple {
-                                if bytes.get(i + 1) == Some(&b'"')
-                                    && bytes.get(i + 2) == Some(&b'"')
-                                {
-                                    i += 3;
-                                    closed = true;
-                                    break;
-                                }
-                                i += 1;
-                            } else {
-                                i += 1;
-                                closed = true;
-                                break;
-                            }
-                        } else {
-                            i += char_at(self.text, i).map_or(1, char::len_utf8);
-                        }
-                    }
-                    if !closed {
-                        return None;
-                    }
-                }
-                b'`' => {
-                    i += 1;
-                    let mut closed = false;
-                    while i < content_end {
-                        if bytes[i] == b'\\' {
-                            i += 1;
-                            if i < content_end {
-                                i += char_at(self.text, i).map_or(1, char::len_utf8);
-                            }
-                            continue;
-                        }
-                        if bytes[i] == b'`' {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                        i += char_at(self.text, i).map_or(1, char::len_utf8);
-                    }
-                    if !closed {
-                        return None;
-                    }
-                }
-                b'(' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                    i += 1;
-                }
-                _ => {
-                    i += char_at(self.text, i).map_or(1, char::len_utf8);
-                }
-            }
-        }
-        None
-    }
-
     fn parse_string_interpolations(&mut self, start: usize, end: usize) -> Bail<()> {
         let (content_start, content_end) = self.parse_string_content_start(start, end).ok_or(())?;
         let mut cursor = content_start;
@@ -2088,7 +2099,7 @@ impl<'a> JSkim<'a> {
             let next_index = cursor + 1;
             let next = char_at(self.text, next_index).ok_or(())?;
             if next == '(' {
-                let close = self.find_interp_close(next_index, content_end).ok_or(())?;
+                let close = find_interp_close(self.text, next_index, content_end).ok_or(())?;
                 let inner_slice = self.text.get(next_index + 1..close).ok_or(())?;
                 if inner_slice.contains('#') {
                     return Err(());
@@ -3652,6 +3663,13 @@ end
     finally
         unlock(job)
     end
+end
+"#,
+            r#"function render(x)
+    #= literals with different interpolation boundaries =#
+    command = `echo $x`
+    values = [1.25e-3, 0x10, 0b11, 0o17]
+    return "msg: $(format(x, "ok"))", 'λ', command, values
 end
 "#,
         ] {

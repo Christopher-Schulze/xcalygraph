@@ -428,6 +428,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cut_and_changed_sources_end() {
+        let source = "function run(a, (b, c)::T{K}; d = 'x', e = \"\"\"s\"\"\") # ü\n  f{Int}(x' * y, \"a\\\"b\", 'ß', [1, 2]) do z\n    z -> z => 1:n\n  end\nend";
+        for (at, _) in source.char_indices() {
+            for changed in [
+                source[..at].to_owned(),
+                source[at..].to_owned(),
+                format!("{}({}", &source[..at], &source[at..]),
+                format!("{}'{}", &source[..at], &source[at..]),
+            ] {
+                assert!(bound_names(&changed).iter().all(|name| is_name(name)));
+                for argument in split(&changed) {
+                    assert!(!form(argument).is_empty(), "{changed}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn arguments_tell_their_type() {
         for (argument, expected) in [
             ("3", "=Int64"),

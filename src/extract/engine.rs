@@ -4685,6 +4685,8 @@ fn merge_clauses(defs: Vec<RawDef<'_>>) -> Vec<RawDef<'_>> {
     for def in defs {
         if let (Some(previous), Some(node)) = (merged.last_mut(), def.node)
             && matches!(node.kind(), "call" | "fun_decl")
+            // R `setGeneric("size", ..)` and `setMethod("size", ..)` are two definitions.
+            && node.child_by_field_name("function").is_none()
             && previous.name == def.name
             && previous.kind == def.kind
             && previous.last_clause.or(previous.node).and_then(next_clause) == Some(node)

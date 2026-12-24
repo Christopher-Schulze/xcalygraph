@@ -425,7 +425,7 @@ pub fn is_test_path(file_type: FileType, path: &str) -> bool {
         }
         Dart => name.ends_with("_test.dart") || has_dir(&["test"]),
         Julia => has_dir(&["test"]),
-        R => path.contains("tests/testthat/") && name.starts_with("test-"),
+        R => path.contains("tests/testthat/") && name.starts_with("test"),
         OCaml | Fortran => has_dir(&["test", "tests"]),
         Lisp => has_dir(&["test", "tests", "t"]),
         Solidity => name.ends_with(".t.sol") || has_dir(&["test"]),

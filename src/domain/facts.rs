@@ -167,6 +167,9 @@ impl Symbol {
 /// End of the signature of a Zig file that is a type itself.
 pub const ZIG_FILE_TYPE: &str = "@This()";
 
+/// Qualifier of an R call through a generic function: `UseMethod("format")`.
+pub const R_DISPATCH: &str = "silphscope:r-dispatch";
+
 /// The imported name that stands for the whole value of `module.exports`.
 pub const MODULE_VALUE: &str = "module.exports";
 

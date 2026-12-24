@@ -66,6 +66,13 @@ impl<'a> Index<'a> {
         // Tests, vignettes and scripts of a package run with its namespace loaded (testthat).
         let path = &self.input.files[file as usize].path;
         let mut dir = modules::parent_dir(path);
+        // `helper-*.R` beside a test file.
+        if let Some(module) = self.modules.get(&format!("dir:{dir}"))
+            && module != self.module_of(file)
+        {
+            imports.globs.push(module);
+            imports.modules.push(module);
+        }
         loop {
             let description = if dir.is_empty() {
                 "DESCRIPTION".to_owned()
