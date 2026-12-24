@@ -190,7 +190,8 @@ fn run_query(
                 }
                 resolved => resolved?,
             };
-            let (note, budget) = query::line_note(index, args, &[node], json, budget(1200));
+            let (note, budget) =
+                query::closing_notes(index, filter, Some(root), args, &[node], json, budget(1200));
             let card = |all: bool, budget: usize| {
                 let show = query::show::ShowOptions {
                     depth: options.depth.unwrap_or(1),
@@ -242,7 +243,15 @@ fn run_query(
                 ));
             }
             let targets = query::impact::named(index, filter, args, json, ambiguity)?;
-            let (note, budget) = query::line_note(index, args, &targets, json, impact.budget);
+            let (note, budget) = query::closing_notes(
+                index,
+                filter,
+                Some(root),
+                args,
+                &targets,
+                json,
+                impact.budget,
+            );
             let answer = |all: bool, budget: usize| {
                 let impact = query::impact::ImpactOptions {
                     all,
@@ -267,7 +276,8 @@ fn run_query(
         CommandName::Path => {
             let from = query::names::resolve_one(index, filter, &args[0], json, ambiguity)?;
             let to = query::names::resolve_one(index, filter, &args[1], json, ambiguity)?;
-            let (note, budget) = query::line_note(index, args, &[from, to], json, budget(400));
+            let (note, budget) =
+                query::closing_notes(index, filter, None, args, &[from, to], json, budget(400));
             match query::path::render(index, filter, from, to, json, budget) {
                 Some(path) => Ok(path + &note),
                 None => Err(AppError::NoMatch(format!(

@@ -640,6 +640,7 @@ fn render_answer_body(
         write_excerpt(writer, &lines);
         show::neighbours(index, filter, writer, first.node, NEIGHBOURS);
         show::verification(index, filter, writer, first.node, TESTS, CARD_INDENT);
+        super::write_copies(index, filter, root, writer, &[first.node], CARD_INDENT);
     });
     writer.release(held);
     crate::infra::alloc_stats::stage("answer-body-search");

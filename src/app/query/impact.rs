@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use super::output::{Value, Writer};
-use super::{Filter, Index, Node};
+use super::{Filter, Index, Node, copies};
 use crate::app::error::AppError;
 use crate::domain::corpus::FileRecord as CorpusRecord;
 use crate::domain::facts::{FLAG_ENTRY, FLAG_TEST, Facts, RefKind, SourceIdentityKind, SymKind};
@@ -70,6 +70,8 @@ struct RevisionFile {
     package: Option<String>,
     content: Vec<u8>,
     symbols: Vec<Definition>,
+    /// Code of the declarations, see [`copies`].
+    codes: Vec<copies::Code>,
     incomplete: bool,
 }
 
@@ -112,6 +114,8 @@ struct DiffOutput<'a> {
     survivors: &'a [u32],
     incomplete: &'a [(&'a str, &'a str)],
     path_only: &'a [(String, &'static str)],
+    /// Declarations that still have the code a changed one had.
+    left_copies: &'a [u32],
 }
 
 pub struct ImpactOptions<'a> {
@@ -442,6 +446,8 @@ pub fn render_diff(
         }
     }
     let path_only: Vec<_> = path_only.into_iter().collect();
+    let mut left_copies = left_copies(index, options.root, &changes);
+    left_copies.retain(|&copy| filter.includes(index, copy));
     Ok(render(
         index,
         filter,
@@ -452,9 +458,43 @@ pub fn render_diff(
             survivors: &survivors,
             incomplete: &incomplete,
             path_only: &path_only,
+            left_copies: &left_copies,
         },
         options,
     ))
+}
+
+/// Copies of a declaration that the diff changed and its copies kept. A declaration that is gone
+/// from its file was merged or moved, so what remains of it is meant to stay.
+fn left_copies(index: &Index, root: &Path, changes: &[Change]) -> Vec<u32> {
+    let mut changed: Vec<copies::Code> = Vec::new();
+    for change in changes {
+        let (Some(previous), Some(current)) = (&change.previous, &change.current) else {
+            continue;
+        };
+        let Ok(content) = std::fs::read(root.join(&current.path)) else {
+            continue;
+        };
+        let file = &index.derived.files()[current.file as usize];
+        let present: Vec<(&str, SymKind, Option<u128>)> = (file.first_symbol
+            ..file.first_symbol + file.symbol_count)
+            .filter_map(|node| index.derived.symbol_at(node as usize))
+            .map(|symbol| {
+                let kind = symbol.kind();
+                let code = copies::fingerprint(&content, kind, symbol.line, symbol.end_line);
+                (index.string(symbol.name), kind, code)
+            })
+            .collect();
+        changed.extend(previous.codes.iter().filter_map(|(name, kind, code)| {
+            let mut same = present.iter().filter(|it| it.0 == name && it.1 == *kind);
+            let kept = same.clone().any(|it| it.2 == Some(*code));
+            (same.next().is_some() && !kept).then(|| (name.clone(), *kind, *code))
+        }));
+    }
+    if changed.is_empty() {
+        return Vec::new();
+    }
+    copies::with_code(index, root, &changed)
 }
 
 /// Reference kinds through which code depends on a definition.
@@ -670,7 +710,13 @@ fn revision_file(
     };
     let parsed = extract::extract_with_identities(&record, &content);
     let facts = parsed.facts;
+    let codes = facts.symbols.iter().filter_map(|symbol| {
+        let kind = symbol.kind();
+        let code = copies::fingerprint(&content, kind, symbol.line, symbol.end_line)?;
+        Some((symbol.name.to_string(), kind, code))
+    });
     Ok(RevisionFile {
+        codes: codes.collect(),
         path: path.to_owned(),
         file_type,
         role: classification.role,
@@ -1575,6 +1621,11 @@ fn render(
         ),
     );
     write_changes(index, &mut writer, targets, diff, cap(CHANGED_LINES));
+    let places = diff
+        .left_copies
+        .iter()
+        .map(|&copy| super::place(index, copy));
+    super::write_places(&mut writer, "copy not changed", places.collect(), 0);
     if !target_nodes.is_empty() && affected.is_empty() {
         super::write_inbound_note(
             index,

@@ -1,6 +1,7 @@
 //! Query commands over the mapped derived index (`docs/documentation.md`, Query semantics).
 
 pub mod audit;
+mod copies;
 mod evidence;
 pub mod find;
 pub mod impact;
@@ -58,38 +59,71 @@ pub(super) fn write_inbound_note(
     }
 }
 
-/// The line that closes an answer whose NAME cites a line on which further declarations start, and
-/// the budget left for the answer itself. A copied `path:line` then never stands silently for
-/// another symbol than the one it was printed for.
-pub fn line_note(
+/// The lines that close an answer with what nobody asked for and the budget they leave to the
+/// answer itself. `! same line:` names further declarations on a cited line, so a copied
+/// `path:line` never stands silently for another symbol than the one it was printed for.
+/// `! same code:` names the copies of a target, which an edit would miss (`root` reads them).
+pub fn closing_notes(
     index: &Index,
+    filter: &Filter,
+    root: Option<&std::path::Path>,
     names: &[String],
     nodes: &[u32],
     json: bool,
     budget: usize,
 ) -> (String, usize) {
+    let on_line = names
+        .iter()
+        .zip(nodes)
+        .flat_map(|(name, &node)| names::others_on_line(index, name, node))
+        .collect();
+    let mut writer = Writer::new(json, budget / 2);
+    write_places(&mut writer, "same line", on_line, 0);
+    if let Some(root) = root {
+        write_copies(index, filter, root, &mut writer, nodes, 0);
+    }
+    let notes = writer.finish();
+    let rest = budget.saturating_sub(notes.len().div_ceil(output::BYTES_PER_TOKEN));
+    (notes, rest)
+}
+
+/// `! same code: path:line`, the copies of `nodes` that are not among them.
+fn write_copies(
+    index: &Index,
+    filter: &Filter,
+    root: &std::path::Path,
+    writer: &mut Writer,
+    nodes: &[u32],
+    indent: usize,
+) {
+    let copied = nodes
+        .iter()
+        .flat_map(|&node| copies::of(index, root, node))
+        .filter(|&copy| !nodes.contains(&copy) && filter.includes(index, copy))
+        .map(|copy| place(index, copy))
+        .collect();
+    write_places(writer, "same code", copied, indent);
+}
+
+fn place(index: &Index, node: u32) -> String {
+    format!("{}:{}", index.path_of(node), index.line_of(node))
+}
+
+fn write_places(writer: &mut Writer, label: &str, mut places: Vec<String>, indent: usize) {
     const SHOWN: usize = 4;
-    let mut others: Vec<String> = Vec::new();
-    for (name, &node) in names.iter().zip(nodes) {
-        others.extend(names::others_on_line(index, name, node));
+    if places.is_empty() {
+        return;
     }
-    if others.is_empty() {
-        return (String::new(), budget);
-    }
-    let left_out = others.len().saturating_sub(SHOWN);
-    others.truncate(SHOWN);
-    let mut text = format!("! same line: {}", others.join(" "));
+    let left_out = places.len().saturating_sub(SHOWN);
+    places.truncate(SHOWN);
+    let mut text = format!("! {label}: {}", places.join(" "));
     if left_out > 0 {
         text.push_str(&format!(" +{left_out}"));
     }
-    let mut writer = Writer::new(json, budget / 2);
     writer.line(
-        &text,
+        &format!("{}{text}", "  ".repeat(indent)),
         &[("t", Value::Str("note")), ("name", Value::Str(&text))],
     );
-    let note = writer.finish();
-    let rest = budget.saturating_sub(note.len().div_ceil(output::BYTES_PER_TOKEN));
-    (note, rest)
 }
 
 /// Closes a truncated answer of `render(all, budget)` with the flags and the size that show the

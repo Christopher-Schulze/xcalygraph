@@ -2235,6 +2235,78 @@ fn a_cited_line_with_several_declarations_names_the_others() -> TestResult {
     Ok(())
 }
 
+/// Nobody asks for the second copy of a function, but whoever edits one has to know the other.
+#[test]
+fn copies_of_a_function_are_named_before_and_after_an_edit() -> TestResult {
+    let dir = TempDir::new("copies")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    let code = "function decodeSafe(value) {\n  if (typeof value !== 'string') return value;\n  try {\n    return decodeURIComponent(value);\n  } catch (error) {\n    return value;\n  }\n}\n";
+    let changed = code.replace("    return value;\n", "    return null;\n");
+    dir.write(
+        "repo/a/fetch.js",
+        &format!("export {code}export const get = () => 1;\n"),
+    )?;
+    // The same code behind other white space, other code under the same name and a short twin.
+    dir.write("repo/b/http.js", &code.replace("  ", "\t"))?;
+    dir.write("repo/c/other.js", &changed.replace("'string'", "'number'"))?;
+    dir.write("repo/d/get.js", "export const get = () => 1;\n")?;
+    dir.write("repo/fixtures/copy.js", code)?;
+    let git = |args: &[&str]| -> TestResult {
+        let mut command = support::command("git", &dir.0);
+        command.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+        let output = command.args(args).current_dir(&root).output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["add", "."])?;
+    git(&["commit", "-q", "-m", "start"])?;
+    let answer = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let output = run_in(&root, &index, args)?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let copy = "! same code: b/http.js:1";
+    for args in [
+        &["show", "a/fetch.js:1"][..],
+        &["impact", "a/fetch.js:1"],
+        &["show", "a/fetch.js:1", "--json"],
+    ] {
+        let text = answer(args)?;
+        assert!(text.contains(copy), "{args:?}: {text}");
+        assert!(
+            !text.contains("other.js") && !text.contains("fixtures"),
+            "{text}"
+        );
+    }
+    for args in [
+        &["show", "a/fetch.js::get"][..],
+        &["show", "c/other.js:1"],
+        &["show", "a/fetch.js:1", "-p", "a/**"],
+    ] {
+        let text = answer(args)?;
+        assert!(!text.contains("same code"), "{args:?}: {text}");
+    }
+    // The edit makes the two differ, which is when the hint counts.
+    dir.write(
+        "repo/a/fetch.js",
+        &format!("export {changed}export const get = () => 1;\n"),
+    )?;
+    let left = "! copy not changed: b/http.js:1";
+    let diff = answer(&["impact", "--diff"])?;
+    assert!(diff.contains(left), "{diff}");
+    dir.write("repo/b/http.js", &changed.replace("  ", "\t"))?;
+    let diff = answer(&["impact", "--diff"])?;
+    assert!(!diff.contains("not changed"), "{diff}");
+    // One of two copies removed: the other one is meant to stay.
+    dir.write("repo/b/http.js", &code.replace("  ", "\t"))?;
+    dir.write("repo/a/fetch.js", "export const get = () => 1;\n")?;
+    let diff = answer(&["impact", "--diff"])?;
+    assert!(!diff.contains("not changed"), "{diff}");
+    Ok(())
+}
+
 /// Who depends on a file: the users of its declarations, then whoever only imports it.
 #[test]
 fn a_file_as_target_names_its_users_and_importers() -> TestResult {
