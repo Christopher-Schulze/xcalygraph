@@ -6,7 +6,7 @@
 //! directives count as values, all scoped to the component, so script functions used only by
 //! the markup are not dead; `$store` reads name the store.
 
-use super::lang;
+use super::{lang, template};
 use crate::domain::corpus::FileRecord;
 use crate::domain::facts::{Coverage, Facts, Ref, RefKind, SourceIdentityKind, SymKind, Symbol};
 use crate::domain::filetype::FileType;
@@ -29,10 +29,20 @@ pub fn extract(record: &FileRecord, content: &[u8], capture_identities: bool) ->
         blanked[range.clone()].copy_from_slice(&text.as_bytes()[range.clone()]);
     }
     let svelte = record.file_type == Some(FileType::Svelte);
-    if svelte {
+    let astro = record.file_type == Some(FileType::Astro);
+    let locals = if svelte {
         svelte_expressions(&text, &skipped, &mut blanked);
-    }
-    let (file_type, path) = if typescript {
+        template::svelte_locals(&text, &skipped)
+    } else if astro {
+        template::astro(&text, &skipped, &mut blanked);
+        Vec::new()
+    } else {
+        template::vue(&text, &skipped, &mut blanked)
+    };
+    template::hide(&locals, &scripts, &mut blanked);
+    let (file_type, path) = if astro {
+        (FileType::TypeScript, format!("{}.tsx", record.path))
+    } else if typescript {
         (FileType::TypeScript, format!("{}.ts", record.path))
     } else {
         (FileType::JavaScript, format!("{}.js", record.path))
@@ -62,6 +72,7 @@ pub fn extract(record: &FileRecord, content: &[u8], capture_identities: bool) ->
         mut identities,
         mut incomplete,
     } = parsed;
+    template::drop_hidden(&locals, &mut facts);
     // Spans index the blanked text; they match `content` only when decoding kept every byte.
     if blanked.len() != content.len() {
         spans.clear();
@@ -138,6 +149,18 @@ pub fn extract(record: &FileRecord, content: &[u8], capture_identities: bool) ->
             }
         }
     }
+    // The markup belongs to the component, a statement of the script to the file.
+    for reference in &mut facts.refs {
+        let in_script = scripts
+            .iter()
+            .any(|range| range.contains(&(reference.byte as usize)));
+        if reference.scope.is_none()
+            && reference.byte != crate::domain::facts::NO_BYTE
+            && !in_script
+        {
+            reference.scope = Some(component);
+        }
+    }
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     super::route_uses::add(&text, component, &mut facts);
     super::routes::add(&record.path, &text, Some(component), &mut facts);
@@ -167,6 +190,11 @@ fn drop_runes(facts: &mut Facts) {
         position += 1;
         !rune
     });
+    drop_identities(&dropped, facts);
+}
+
+/// Moves the identities of references after some of them were dropped, given in order.
+pub(super) fn drop_identities(dropped: &[u32], facts: &mut Facts) {
     if dropped.is_empty() {
         return;
     }
@@ -282,22 +310,15 @@ fn svelte_expressions(text: &str, skipped: &[std::ops::Range<usize>], blanked: &
             break;
         };
         let keep = expression_range(text, index + 1, close);
-        let separator = (0..index)
-            .rev()
-            .find(|&at| blanked[at] != b'\n')
-            .filter(|&at| blanked[at] == b' ');
-        if let (Some(keep), Some(separator)) = (keep, separator) {
-            blanked[keep.clone()].copy_from_slice(&bytes[keep]);
-            blanked[separator] = b';';
-            blanked[index] = b'(';
-            blanked[close] = b')';
+        if let Some(keep) = keep {
+            template::place(text, blanked, index, keep, close);
         }
         index = close + 1;
     }
 }
 
 /// Index of the `}` closing the `{` at `open`, skipping nested braces and string literals.
-fn matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
+pub(super) fn matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut quote: Option<u8> = None;
     let mut index = open;
@@ -597,7 +618,6 @@ mod tests {
                 ("Page", 1),
                 ("enhance", 13),
                 ("format", 10),
-                ("item", 10),
                 ("save", 12),
                 ("user", 12)
             ]
