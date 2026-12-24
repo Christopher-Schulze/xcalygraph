@@ -448,7 +448,7 @@ pub fn detect(name: &str) -> Detection {
         "svg" => Svg,
         "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" => Video,
         "mp3" | "wav" | "m4a" | "ogg" => Audio,
-        "css" => Css,
+        "css" | "scss" | "less" => Css,
         "h" => return Detection::Ambiguous(Ambiguous::Header),
         "m" => return Detection::Ambiguous(Ambiguous::M),
         "inc" | "pp" => return Detection::Ambiguous(Ambiguous::PascalInclude),

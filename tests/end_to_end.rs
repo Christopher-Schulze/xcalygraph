@@ -41,6 +41,7 @@ mod type_members;
 mod typescript_aliases;
 mod typescript_keys;
 mod value_reads;
+mod web_formats;
 
 /// Cargo no longer finds a new file here by itself, so a forgotten one would never run.
 #[test]

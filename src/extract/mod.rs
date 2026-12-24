@@ -121,7 +121,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 292;
+const EXTRACTION_VERSION: u32 = 293;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -166,7 +166,11 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     }
     if record.file_type == Some(FileType::Css) {
         let text = String::from_utf8_lossy(content);
-        let mut facts = css::extract(&text);
+        let mut facts = css::extract(&text, !record.path.ends_with(".css"));
+        // A bundle names files but has no rule anyone reads or edits.
+        if role::is_minified(content) {
+            facts.symbols.clear();
+        }
         facts.lines = count_lines(content);
         return without_identities(facts, capture_identities);
     }
@@ -208,7 +212,9 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         .filter(|file_type| file_type.class() == crate::domain::filetype::Class::Structural)
     {
         let mut facts = structural::extract(file_type, &record.path, content);
-        assets::literal_paths(&String::from_utf8_lossy(content), &mut facts);
+        let text = String::from_utf8_lossy(content);
+        css::class_usages(&record.path, &text, &mut facts);
+        assets::literal_paths(&text, &mut facts);
         return without_identities(facts, capture_identities);
     }
     let document = match record.file_type {

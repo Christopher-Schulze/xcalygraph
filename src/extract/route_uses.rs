@@ -87,6 +87,8 @@ pub(super) fn find(
         };
         if let Some(path) = path
             && let Some(purpose) = reader.purpose(at)
+            // `/` alone is a separator more often than a path.
+            && (path != "/" || purpose == "page")
         {
             let requests = !matches!(purpose.trim_end_matches('?'), "page" | "");
             found.push(Ref {

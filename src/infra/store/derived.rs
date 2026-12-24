@@ -952,6 +952,7 @@ fn used_by_names(graph: &Graph) -> Vec<String> {
             || source >= symbol_count
             || target >= symbol_count
             || source == target
+            || crate::domain::graph::is_selector(&graph.symbols[target].name)
         {
             continue;
         }

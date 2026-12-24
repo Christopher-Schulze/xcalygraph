@@ -4293,7 +4293,7 @@ fn css_selectors_resolve_class_attributes_and_stylesheet_imports() -> io::Result
     let mut mentions: Vec<(String, String, Confidence)> = graph
         .edges
         .iter()
-        .filter(|edge| edge.kind == EdgeKind::Mentions)
+        .filter(|edge| edge.kind == EdgeKind::Uses)
         .filter_map(|edge| {
             let source = node_location(&graph, edge.source)?;
             let target = node_location(&graph, edge.target)?;

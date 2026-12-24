@@ -116,6 +116,9 @@ fn matching(route: &[&str], path: &[&str]) -> Option<Vec<u8>> {
 impl Index<'_> {
     /// The route that a path of the file reaches for its purpose (`facts::ROUTE_USE`).
     pub(super) fn route_use(&self, file: u32, reference: &Ref, purpose: &str) -> Outcome {
+        if self.applications.is_empty() {
+            return Outcome::External;
+        }
         let from = &*self.input.files[file as usize].path;
         let path: Vec<&str> = reference
             .name

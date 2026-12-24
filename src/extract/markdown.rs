@@ -79,6 +79,7 @@ pub fn extract(text: &str) -> Facts {
                 ..Symbol::default()
             });
             open.push((level, id));
+            push_links(&mut facts, line, Some(id), number);
             paragraph_done |= !first_paragraph.is_empty();
             continue;
         }
@@ -90,17 +91,7 @@ pub fn extract(text: &str) -> Facts {
             }
         }
         let scope = open.last().map(|&(_, symbol)| symbol);
-        for target in links(line) {
-            facts.refs.push(Ref {
-                kind: RefKind::Path,
-                name: target.into(),
-                qualifier: None,
-                scope,
-                line: number,
-                arity: facts::NO_ARITY,
-                byte: crate::domain::facts::NO_BYTE,
-            });
-        }
+        push_links(&mut facts, line, scope, number);
         for mention in mentions(line) {
             facts.refs.push(Ref {
                 kind: RefKind::Mention,
@@ -120,6 +111,20 @@ pub fn extract(text: &str) -> Facts {
     };
     facts.doc = facts::clip_space(&doc, 400);
     facts
+}
+
+fn push_links(facts: &mut Facts, line: &str, scope: Option<u32>, number: u32) {
+    for target in links(line) {
+        facts.refs.push(Ref {
+            kind: RefKind::Path,
+            name: target.into(),
+            qualifier: None,
+            scope,
+            line: number,
+            arity: facts::NO_ARITY,
+            byte: facts::NO_BYTE,
+        });
+    }
 }
 
 /// Lines after YAML/TOML front matter, keeping original line numbers for section indexing.

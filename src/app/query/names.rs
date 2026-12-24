@@ -42,6 +42,18 @@ fn lookup_unfiltered(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
     {
         return in_file(index, filter, path, symbol);
     }
+    // `.card`, `#top`: a selector is its whole name, the dot separates nothing.
+    if name.starts_with(['.', '#']) {
+        let named = (0u32..)
+            .zip(index.derived.symbols_iter())
+            .filter(|(_, symbol)| index.string(symbol.name) == name)
+            .filter(|(_, symbol)| filter.symbol(index, symbol))
+            .map(|(node, _)| node)
+            .collect::<Vec<_>>();
+        if !named.is_empty() {
+            return named;
+        }
+    }
     crate::infra::alloc_stats::stage("lookup-file");
     let normalized = name.replace("::", ".");
     let qualified = normalized.contains('.');

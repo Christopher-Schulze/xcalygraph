@@ -142,6 +142,13 @@ pub struct GraphSymbol {
     pub rank: f32,
 }
 
+/// Whether a symbol name is a selector or named block of a stylesheet: `.card`, `#top`, `@spin`.
+/// Markup uses the same few everywhere, so they say nothing about the code around them: they stay
+/// out of the rank, of the search words of users and of the card of a component.
+pub fn is_selector(name: &str) -> bool {
+    name.starts_with(['.', '#', '@'])
+}
+
 /// Whether a qualified name (`::` normalized to `.`) ends with the dotted `suffix` at a name
 /// boundary: `internal/store.Store.Get` ends with `Store.Get` and `store.Store.Get`.
 pub fn has_qualified_suffix(qualified: &str, suffix: &str) -> bool {

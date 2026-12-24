@@ -4,7 +4,7 @@ use super::{Confidence, EdgeKind, Graph, NodeLocation, node_location};
 use crate::domain::role::Role;
 use Confidence::{Exact, Inferred};
 use Declaration::{File, Symbol};
-use EdgeKind::{Calls, Mentions, References, Runs, Tests};
+use EdgeKind::{Calls, References, Runs, Tests};
 use Role::{Doc, Manifest, Src, Test};
 use std::io;
 
@@ -189,7 +189,7 @@ const SITES: &[Site] = &[
         owner: File("shop/page.html"),
         role: Doc,
         line: 1,
-        relation: (Mentions, Inferred),
+        relation: (EdgeKind::Uses, Inferred),
         target: Symbol("shop/styles.css", 2, ".card"),
         decoy: Symbol("src/styles.css", 2, ".card"),
     },

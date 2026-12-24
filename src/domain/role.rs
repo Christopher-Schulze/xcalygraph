@@ -321,7 +321,7 @@ fn head_of(content: &[u8]) -> &[u8] {
 const MINIFIED_LINE: usize = 4096;
 
 /// Nearly all bytes sit in such lines and those lines are code: a bundle. A long literal stays source.
-fn is_minified(content: &[u8]) -> bool {
+pub fn is_minified(content: &[u8]) -> bool {
     let mut long = 0;
     let mut letters = 0;
     for line in content.split(|byte| *byte == b'\n') {

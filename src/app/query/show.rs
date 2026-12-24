@@ -538,6 +538,7 @@ fn edges<'a>(
         .filter(|edge| {
             kinds.contains(&edge.kind()) && filter.edge(edge) && filter.node(index, edge.node)
         })
+        .filter(|edge| kinds != OUTGOING || !is_selector(index, edge.node))
         .collect();
     // Calls before type uses and references; within a kind by rank.
     found.sort_by(|a, b| {
@@ -635,6 +636,13 @@ pub fn neighbours(index: &Index, filter: &Filter, writer: &mut Writer, node: u32
         None,
         CARD_INDENT,
     );
+}
+
+/// The card of a rule names the markup that uses it, but the card of a component would drown in
+/// the classes of its elements.
+fn is_selector(index: &Index, node: u32) -> bool {
+    matches!(index.node(node), Node::Symbol(symbol)
+        if crate::domain::graph::is_selector(index.string(symbol.name)))
 }
 
 /// A route of a framework (`POST /api/posts`) stands for its handler: whoever uses it, uses the

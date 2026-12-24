@@ -60,7 +60,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 250;
+pub const RESOLVE_VERSION: u32 = 251;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -119,6 +119,8 @@ struct Index<'a> {
     function_pointers: function_pointers::FunctionPointers,
     /// Root-relative path -> file index.
     path_index: HashMap<&'a str, u32>,
+    /// Folders with a manifest, with a trailing `/`.
+    manifest_folders: HashSet<&'a str>,
     /// File name -> files carrying it.
     name_index: HashMap<&'a str, Ids>,
     /// Types per (module, name).
@@ -771,6 +773,15 @@ impl<'a> Index<'a> {
             #[cfg(feature = "lang-cpp")]
             cpp_files: Self::cpp_files(input.files.len()),
             python_exports: Mutex::default(),
+            manifest_folders: input
+                .files
+                .iter()
+                .filter(|record| record.role == Role::Manifest)
+                .filter_map(|record| {
+                    let end = record.path.rfind('/')?;
+                    Some(&record.path[..=end])
+                })
+                .collect(),
             path_index: input
                 .files
                 .iter()
@@ -2925,6 +2936,10 @@ impl<'a> Index<'a> {
         // load for every ref of this file (TASK 223 profile).
         let file_type = self.input.files[file as usize].file_type;
         let _memory = FileMemory::start();
+        let styled = facts
+            .imports
+            .iter()
+            .any(|import| is_stylesheet(&import.spec));
         // Method chains of other languages are followed by the same rules.
         rust_values::start_file();
         if file_type == Some(FileType::Rust) {
@@ -3078,6 +3093,10 @@ impl<'a> Index<'a> {
                 .and_then(|qualifier| qualifier.strip_prefix(facts::ROUTE_USE))
             {
                 self.route_use(file, reference, purpose)
+            } else if styled
+                && let Some(rules) = self.stylesheet_member(file, file_type, facts, reference)
+            {
+                rules
             } else if file_type == Some(FileType::Lua)
                 && let Some(alias) = reference
                     .qualifier
@@ -3331,6 +3350,13 @@ impl<'a> Index<'a> {
                         RefKind::Value => EdgeKind::Uses,
                         RefKind::Inherit => EdgeKind::Inherits,
                         RefKind::Path => EdgeKind::References,
+                        // `class="card"` in markup uses the rule; prose only mentions it.
+                        RefKind::Mention
+                            if reference.name.starts_with(['.', '#', '@'])
+                                && !matches!(file_type, Some(FileType::Markdown)) =>
+                        {
+                            EdgeKind::Uses
+                        }
                         RefKind::Mention => EdgeKind::Mentions,
                         RefKind::Run => EdgeKind::Runs,
                         RefKind::Query => EdgeKind::Queries,
@@ -3861,27 +3887,51 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// A file named from the root of a web server (`/img/a.png`, `~/img/a.png` in Razor) or
+    /// behind the `@/` source alias: the application next to the file serves it, so the folders
+    /// around the file are asked from the inside out.
+    fn served_file(&self, file: u32, target: &str) -> Option<u32> {
+        const SERVED: [&str; 6] = ["public/", "static/", "wwwroot/", "assets/", "www/", ""];
+        let (bases, rest): (&[&str], &str) = match target.strip_prefix("@/") {
+            Some(rest) => (&["src/", ""], rest),
+            None => (
+                &SERVED,
+                target
+                    .strip_prefix("~/")
+                    .or_else(|| target.strip_prefix('/'))?,
+            ),
+        };
+        // Most written paths name no file of the project.
+        self.name_index.get(rest.rsplit('/').next()?)?;
+        let mut folder = &*self.input.files[file as usize].path;
+        loop {
+            folder = folder.trim_end_matches('/');
+            folder = folder.rfind('/').map_or("", |end| &folder[..=end]);
+            let found = bases.iter().find_map(|base| {
+                let path = format!("{folder}{base}{rest}");
+                self.path_index.get(path.as_str()).copied()
+            });
+            if found.is_some() || folder.is_empty() {
+                return found;
+            }
+        }
+    }
+
     fn resolve_path(&self, file: u32, target: &str) -> Outcome {
         if let Some((path, fragment)) = target.split_once('#') {
             return self.resolve_anchor(file, path, fragment);
         }
         let target = strip_line_suffix(target);
-        let found = self.file_by_path(file, target).or_else(|| {
-            // Web roots (`/img/a.png` served from `public/`) and the `@/` source alias.
-            let (bases, rest): (&[&str], &str) = if let Some(rest) = target.strip_prefix("@/") {
-                (&["src/"], rest)
-            } else {
-                (
-                    &["public/", "static/", "assets/", ""],
-                    target.strip_prefix('/')?,
-                )
-            };
-            bases.iter().find_map(|base| {
-                self.path_index
-                    .get(format!("{base}{rest}").as_str())
-                    .copied()
-            })
-        });
+        let found = self
+            .file_by_path(file, target)
+            .or_else(|| self.served_file(file, target))
+            .or_else(|| {
+                // `@import "../variables"` names the partial `_variables.scss`.
+                let (folder, name) = target.rsplit_once('/').unwrap_or((".", target));
+                (self.file_type(file) == Some(FileType::Css) && name.ends_with(".scss"))
+                    .then(|| self.file_by_path(file, &format!("{folder}/_{name}")))
+                    .flatten()
+            });
         if let Some(found) = found.filter(|&found| found != file) {
             return exact(self.symbols.len() as u32 + found);
         }
@@ -3941,7 +3991,8 @@ impl<'a> Index<'a> {
         owner: Option<u32>,
     ) -> Outcome {
         let mention = strip_line_suffix(mention);
-        if mention.starts_with(['.', '#']) {
+        let in_stylesheet = self.file_type(file) == Some(FileType::Css);
+        if mention.starts_with(['.', '#']) || in_stylesheet && mention.starts_with('@') {
             return self.resolve_css_selector(file, mention);
         }
         // A qualified name of the index (`internal/platform.Worker`, `store::Store::open`).
@@ -4175,6 +4226,78 @@ impl<'a> Index<'a> {
         })
     }
 
+    /// `styles.cardTitle` behind `import styles from "./card.module.css"`: the rules of
+    /// `.cardTitle`, or of `.card-title`, which bundlers offer under that name.
+    fn stylesheet_member(
+        &self,
+        file: u32,
+        file_type: Option<FileType>,
+        facts: &Facts,
+        reference: &Ref,
+    ) -> Option<Outcome> {
+        let component = matches!(
+            file_type,
+            Some(
+                FileType::TypeScript
+                    | FileType::JavaScript
+                    | FileType::Vue
+                    | FileType::Svelte
+                    | FileType::Astro
+            )
+        );
+        if !component || reference.kind != RefKind::Value {
+            return None;
+        }
+        let alias = reference.qualifier.as_deref()?;
+        let import = facts
+            .imports
+            .iter()
+            .find(|import| import.alias.as_deref() == Some(alias) && is_stylesheet(&import.spec))?;
+        let Outcome::Targets(sheet, _) = self.resolve_path(file, &import.spec) else {
+            return None;
+        };
+        let sheet = sheet.first()?.0.checked_sub(self.symbols.len() as u32)?;
+        let written = format!(".{}", reference.name);
+        let dashed = reference
+            .name
+            .chars()
+            .fold(String::from("."), |mut name, ch| {
+                if ch.is_ascii_uppercase() {
+                    name.push('-');
+                }
+                name.push(ch.to_ascii_lowercase());
+                name
+            });
+        let rules = |name: &str| -> Ids {
+            let named = self.by_name.get(name).into_iter().flatten().copied();
+            named
+                .filter(|&symbol| self.symbols[symbol as usize].file == sheet)
+                .collect()
+        };
+        let mut found = rules(&written);
+        if found.is_empty() {
+            found = rules(&dashed);
+        }
+        if found.is_empty() {
+            return Some(Outcome::External);
+        }
+        let exact = |symbol| (symbol, Confidence::Exact);
+        let targets = found.into_iter().map(exact).collect();
+        Some(Outcome::Targets(targets, Confidence::Exact))
+    }
+
+    /// The innermost folder with a manifest around a file, with a trailing `/`; empty for the root.
+    fn project_folder<'p>(&self, path: &'p str) -> &'p str {
+        let mut folder = path;
+        while let Some(end) = folder.trim_end_matches('/').rfind('/') {
+            folder = &path[..=end];
+            if self.manifest_folders.contains(folder) {
+                return folder;
+            }
+        }
+        ""
+    }
+
     /// A CSS selector mention (`.class` or `#id`): the nearest rules of the root. Rules in
     /// the same directory or package win over unrelated apps; tied candidates stay ambiguous
     /// and produce no edge.
@@ -4192,7 +4315,40 @@ impl<'a> Index<'a> {
         if candidates.is_empty() {
             return Outcome::Unresolved;
         }
+        let path_of = |symbol: u32| {
+            let file = self.symbols[symbol as usize].file;
+            &*self.input.files[file as usize].path
+        };
+        // `card.css` and `card.min.css` next to `card.scss` are compiled from it.
+        let compiled = |symbol: &u32| {
+            let path = path_of(*symbol);
+            let Some(stem) = path.strip_suffix(".css") else {
+                return false;
+            };
+            let source = stem.strip_suffix(".min").unwrap_or(stem);
+            candidates.iter().any(|&other| {
+                let other = path_of(other);
+                other
+                    .strip_prefix(source)
+                    .is_some_and(|rest| matches!(rest, ".scss" | ".less"))
+                    || source != stem && other.strip_suffix(".css") == Some(source)
+            })
+        };
         let source = &self.input.files[file as usize].path;
+        // Another application of the repository styles its own pages.
+        let home = self.project_folder(source);
+        let candidates: Ids = candidates
+            .iter()
+            .copied()
+            .filter(|symbol| !compiled(symbol))
+            .filter(|&symbol| {
+                let folder = self.project_folder(path_of(symbol));
+                folder.starts_with(home) || home.starts_with(folder)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Outcome::Unresolved;
+        }
         let shared = |symbol: u32| -> usize {
             let candidate = &self.input.files[self.symbols[symbol as usize].file as usize].path;
             source
@@ -8529,6 +8685,12 @@ enum Outcome {
     External,
     Ambiguous,
     Unresolved,
+}
+
+fn is_stylesheet(path: &str) -> bool {
+    [".css", ".scss", ".less"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
 }
 
 /// Innermost symbol around `line`; `None` at file level.

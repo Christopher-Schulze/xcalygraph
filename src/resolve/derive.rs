@@ -3,7 +3,7 @@
 use super::Ids;
 use super::modules::ModuleMap;
 use crate::domain::facts::{FLAG_GENERATED, FLAG_TEST, SymKind};
-use crate::domain::graph::{Confidence, EdgeKind, Graph, Module, ModuleEdge};
+use crate::domain::graph::{Confidence, EdgeKind, Graph, Module, ModuleEdge, is_selector};
 
 const DAMPING: f32 = 0.85;
 const ITERATIONS: usize = 30;
@@ -146,9 +146,12 @@ fn rank(graph: &mut Graph) {
                 edge.kind,
                 EdgeKind::Tests | EdgeKind::Imports | EdgeKind::Mentions
             )
-            // Every page links to `/login`; that says nothing about the code behind it.
-            || (edge.kind == EdgeKind::Uses
-                && graph.symbols[edge.target as usize].kind == SymKind::Op)
+            // Every page links to `/login` and every button has the class `.button`; that says
+            // nothing about the code behind them.
+            || (edge.kind == EdgeKind::Uses && {
+                let target = &graph.symbols[edge.target as usize];
+                target.kind == SymKind::Op || is_selector(&target.name)
+            })
         {
             continue;
         }

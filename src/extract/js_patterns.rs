@@ -8,13 +8,17 @@ use crate::domain::facts::{Facts, NO_BYTE, Ref, SymKind};
 const NAMES: usize = 16;
 
 pub(super) fn add(source: &str, facts: &mut Facts) {
-    let written = source.lines().any(|line| {
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        ["const ", "let ", "var "].iter().any(|word| {
-            line.strip_prefix(word)
-                .is_some_and(|it| it.starts_with(['{', '[']))
-        })
-    });
+    // At the start of a line, where file-level declarations stand.
+    let written = ["const {", "const [", "let {", "let [", "var {", "var ["]
+        .iter()
+        .any(|pattern| {
+            memchr::memmem::find_iter(source.as_bytes(), pattern.as_bytes()).any(|at| {
+                let before = source[..at]
+                    .strip_suffix("export ")
+                    .unwrap_or(&source[..at]);
+                before.is_empty() || before.ends_with('\n')
+            })
+        });
     if !written {
         return;
     }
