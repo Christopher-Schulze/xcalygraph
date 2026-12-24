@@ -7,6 +7,7 @@ use crate::domain::go_text;
 use crate::domain::hash::{FastMap, FastSet as HashSet};
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion};
 use crate::extract::fast::go::expression;
+use std::borrow::Cow;
 use tree_sitter::Node;
 
 pub static PACK: Pack = Pack {
@@ -279,6 +280,13 @@ pub(in crate::extract) fn read_refs(
     scope_of: impl Fn(usize) -> Option<u32>,
 ) -> Vec<Ref> {
     let mut refs = Vec::new();
+    let packages: HashSet<Cow<str>> = imports
+        .iter()
+        .flat_map(|import| match import.alias.as_deref() {
+            Some(alias) => vec![alias.into()],
+            None => package_names(&import.spec),
+        })
+        .collect();
     for read in reads {
         let head = &source[read.start..read.end];
         if head == "_" || builtin(head) {
@@ -288,10 +296,7 @@ pub(in crate::extract) fn read_refs(
         if shadows.hide(head, read.start, scope) {
             continue;
         }
-        let imported = imports.iter().any(|import| match import.alias.as_deref() {
-            Some(alias) => alias == head,
-            None => names_package(&import.spec, head),
-        });
+        let imported = packages.contains(head);
         let (start, end, line, qualifier) = match read.member {
             Some((start, end, line)) if imported => (start, end, line, Some(head.into())),
             None if imported => continue,
@@ -322,14 +327,16 @@ pub(in crate::extract) fn read_refs(
     refs
 }
 
-/// Whether an import path may introduce `name`: `yaml` of `gopkg.in/yaml.v3` or `go-yaml`,
+/// The names that an import path may introduce: `yaml` of `gopkg.in/yaml.v3` or `go-yaml`,
 /// `gocheck` of `go-check`. Go allows no package item of the name an import introduces.
-fn names_package(path: &str, name: &str) -> bool {
-    path.split(['/', '.', '-']).any(|part| part == name)
-        || path
-            .rsplit('/')
-            .next()
-            .is_some_and(|last| last.contains(['-', '.']) && last.replace(['-', '.'], "") == name)
+fn package_names(path: &str) -> Vec<Cow<'_, str>> {
+    let mut names: Vec<Cow<str>> = path.split(['/', '.', '-']).map(Cow::from).collect();
+    if let Some(last) = path.rsplit('/').next()
+        && last.contains(['-', '.'])
+    {
+        names.push(last.replace(['-', '.'], "").into());
+    }
+    names
 }
 
 /// Every operand identifier of a syntax tree. Names of declarations, parameters, range and

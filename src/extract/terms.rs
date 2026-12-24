@@ -325,7 +325,7 @@ fn collect(
                 } else {
                     lower.push_str(&word.to_lowercase());
                 }
-                if !KEYWORDS.contains(&lower.as_str()) && seen.insert(word_hash(&lower)) {
+                if seen.insert(word_hash(&lower)) && !KEYWORDS.contains(&lower.as_str()) {
                     line_words.push_str(word);
                     line_words.push(' ');
                 }
