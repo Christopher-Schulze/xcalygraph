@@ -11,3 +11,5 @@ ref 11 Call get qualifier=repo scope=first
 bind 5 "repo": Repo declared scope=rows
 bind 9 "params": Params declared scope=first
 bind 9 "repo": store.Repo declared scope=first
+bind 5 "": usize declared scope=rows
+bind 9 "": u8 declared scope=first

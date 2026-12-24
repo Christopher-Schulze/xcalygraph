@@ -17,5 +17,8 @@ bind 6 "id": u32 declared scope=get
 bind 6 "self": Repo declared scope=get
 bind 11 "row": u8 declared scope=check
 bind 15 "repo": Repo declared scope=count
+bind 6 "": u8 declared scope=get
+bind 11 "": u8 declared scope=check
+bind 15 "": usize declared scope=count
 fields Repo rows:std.AutoHashMap
 fields Params len:usize

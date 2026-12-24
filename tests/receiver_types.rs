@@ -3541,3 +3541,101 @@ fn dart_values_reach_their_methods() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Zig: a file with fields is a type, a function can return one, a value carries the type of the
+/// call behind it, and a function belongs to the container it stands in.
+#[test]
+fn zig_values_reach_their_functions() -> TestResult {
+    let root = support::exclusive_dir("receiver-zig-values")?;
+    write(
+        &root,
+        &[
+            (
+                "src/pool.zig",
+                "pub fn Pool(comptime T: type) type {\n    return struct {\n        items: []T,\n        const Self = @This();\n        pub fn init(a: usize) !Self {\n            return .{ .items = undefined };\n        }\n        pub fn stop(self: *Self) void {}\n    };\n}\npub const Conn = struct {\n    pub fn stop(self: *Conn) void {}\n    pub fn make() !Conn {\n        return .{};\n    }\n};\npub const Bytes = Pool(u8);\n",
+            ),
+            (
+                "src/Server.zig",
+                "const Server = @This();\nconst p = @import(\"pool.zig\");\npub const Conn = p.Conn;\nconn: *Conn,\npub fn start(a: usize) !Server {\n    return undefined;\n}\npub fn stop(server: *Server) void {}\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        (
+            "var a = try p.Pool(u8).init(1); a.stop();",
+            &["init src/pool.zig:5", "stop src/pool.zig:8"][..],
+        ),
+        (
+            "var a = try p.Bytes.init(1); defer a.stop();",
+            &["init src/pool.zig:5", "stop src/pool.zig:8"],
+        ),
+        (
+            "var a = try Server.start(1); a.stop();",
+            &["start src/Server.zig:5", "stop src/Server.zig:8"],
+        ),
+        (
+            "const a: Server = try .start(1); a.conn.stop();",
+            &["start src/Server.zig:5", "stop src/pool.zig:12"],
+        ),
+        (
+            "const a = try Server.Conn.make(); a.stop();",
+            &["make src/pool.zig:13", "stop src/pool.zig:12"],
+        ),
+        ("for (rows) |*row| row.stop();", &["stop src/pool.zig:12"]),
+        (
+            "if (find()) |one| one.stop();",
+            &["find src/use.zig:3", "stop src/Server.zig:8"],
+        ),
+    ] {
+        let source = format!(
+            "const p = @import(\"pool.zig\");\nconst Server = @import(\"Server.zig\");\nfn find() ?*Server {{ return null; }}\npub fn run(rows: []p.Conn) !void {{\n    {body}\n}}\n"
+        );
+        write(&root, &[("src/use.zig", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| target.starts_with(|ch: char| ch.is_ascii_lowercase()))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The root file of a module in `build.zig` decides what an import of its name reaches.
+#[test]
+fn a_remapped_zig_module_reaches_its_new_root() -> TestResult {
+    let root = support::exclusive_dir("receiver-zig-module")?;
+    let row = "pub const Row = struct {\n    pub fn sell(self: *Row) void {}\n};\n";
+    write(
+        &root,
+        &[
+            ("src/a.zig", row),
+            ("src/b.zig", &format!("\n{row}")),
+            (
+                "src/main.zig",
+                "const Row = @import(\"shop\").Row;\npub fn run(row: *Row) void {\n    row.sell();\n}\n",
+            ),
+        ],
+    )?;
+    for (file, expected) in [
+        ("a", "sell src/a.zig:2"),
+        ("b", "sell src/b.zig:3"),
+        ("a", "sell src/a.zig:2"),
+    ] {
+        let build = format!(
+            "pub fn build(b: *std.Build) void {{\n    _ = b.addModule(\"shop\", .{{ .root_source_file = b.path(\"src/{file}.zig\") }});\n}}\n"
+        );
+        write(&root, &[("build.zig", &build)])?;
+        let found = targets(&root, "run")?;
+        let sold: Vec<&String> = found
+            .iter()
+            .filter(|target| target.starts_with("sell"))
+            .collect();
+        assert_eq!(sold, [expected], "{file}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

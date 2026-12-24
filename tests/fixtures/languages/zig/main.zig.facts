@@ -6,5 +6,6 @@ ref 5 Call init qualifier=std.AutoHashMap(u32, []const u8) scope=main
 ref 6 Call get qualifier=store scope=main
 ref 7 Call count qualifier=repo scope=main
 ref 7 Call print qualifier=std.debug scope=main
-bind 5 "store": repo.Repo declared scope=main
 bind 6 "_": store.get() inferred scope=main
+bind 4 "": void declared scope=main
+bind 5 "store": repo.Repo declared scope=main

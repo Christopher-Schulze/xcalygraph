@@ -164,6 +164,9 @@ impl Symbol {
     }
 }
 
+/// End of the signature of a Zig file that is a type itself.
+pub const ZIG_FILE_TYPE: &str = "@This()";
+
 /// The imported name that stands for the whole value of `module.exports`.
 pub const MODULE_VALUE: &str = "module.exports";
 

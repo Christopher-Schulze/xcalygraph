@@ -335,6 +335,104 @@ impl<'a> Index<'a> {
 
     /// `const x = @import("x.zig")`: a file relative to the importer binds `x`; named modules of
     /// `build.zig` resolve to their root file; `std`, `builtin` and packages are external.
+    /// What `httpz.Request.State` names: every step is a file, a name that the file declares or
+    /// takes over (`pub const Request = request.Request;`), or a type inside of a type.
+    pub(super) fn zig_path(&self, file: u32, scope: Option<u32>, path: &str) -> Option<Target> {
+        let mut steps = path.split('.');
+        let first = steps.next()?;
+        let mut at = match self.file_imports.get(file as usize)?.names.get(first) {
+            Some(target) => target.clone(),
+            None => Target::Symbols(self.resolve_type(file, None, scope, first)?.0),
+        };
+        for step in steps {
+            at = match at {
+                Target::Module(module) => self.zig_module_member(module, step)?,
+                Target::Symbols(types) => {
+                    let found: Ids = self
+                        .by_name
+                        .get(step)?
+                        .iter()
+                        .copied()
+                        .filter(|&symbol| {
+                            let symbol = &self.symbols[symbol as usize];
+                            symbol.kind.is_type() && types.contains(&symbol.parent)
+                        })
+                        .collect();
+                    if found.is_empty() {
+                        return None;
+                    }
+                    Target::Symbols(found)
+                }
+                Target::External(_) => return None,
+            };
+        }
+        Some(at)
+    }
+
+    /// The type of a path; a file with fields is a type itself.
+    pub(super) fn zig_type(&self, file: u32, scope: Option<u32>, path: &str) -> Option<Ids> {
+        if !path.contains('.') {
+            return match self.file_imports.get(file as usize)?.names.get(path)? {
+                Target::Module(module) => self.zig_file_type(*module),
+                _ => None,
+            };
+        }
+        match self.zig_path(file, scope, path)? {
+            Target::Module(module) => self.zig_file_type(module),
+            Target::Symbols(found) => Some(found),
+            Target::External(_) => None,
+        }
+    }
+
+    /// `const Server = @This();` of a file with fields.
+    fn zig_file_type(&self, module: u32) -> Option<Ids> {
+        self.by_module.get(&(module, facts::ZIG_FILE_TYPE)).cloned()
+    }
+
+    fn zig_module_member(&self, module: u32, name: &str) -> Option<Target> {
+        let found = self.module_symbol(module, name, None);
+        if !found.is_empty() {
+            return Some(Target::Symbols(found));
+        }
+        let members: Ids = self
+            .zig_file_type(module)
+            .into_iter()
+            .flatten()
+            .flat_map(|class| self.members(class, name))
+            .collect();
+        if !members.is_empty() {
+            return Some(Target::Symbols(members));
+        }
+        let &file = self.modules.files_of(module).first()?;
+        self.file_imports
+            .get(file as usize)?
+            .names
+            .get(name)
+            .cloned()
+    }
+
+    /// The functions `name` of what a path names.
+    pub(super) fn zig_member(
+        &self,
+        file: u32,
+        scope: Option<u32>,
+        path: &str,
+        name: &str,
+    ) -> Option<Ids> {
+        let found = match self.zig_path(file, scope, path)? {
+            Target::Module(module) => match self.zig_module_member(module, name)? {
+                Target::Symbols(found) => found,
+                _ => return None,
+            },
+            Target::Symbols(types) => types
+                .iter()
+                .flat_map(|&class| self.members(class, name))
+                .collect(),
+            Target::External(_) => return None,
+        };
+        (!found.is_empty()).then_some(found)
+    }
+
     pub(super) fn zig_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         // Whole modules first, then declarations re-binding one of their members.
         let (members, modules): (Vec<&facts::Import>, Vec<&facts::Import>) = facts
@@ -382,7 +480,15 @@ impl<'a> Index<'a> {
             };
             let target = match (&target, import.names.first()) {
                 (Target::Module(module), Some(member)) => {
-                    let found = self.module_symbol(*module, member, None);
+                    let mut found = self.module_symbol(*module, member, None);
+                    if found.is_empty() {
+                        found = self
+                            .zig_file_type(*module)
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|class| self.members(class, member))
+                            .collect();
+                    }
                     if found.is_empty() {
                         continue;
                     }

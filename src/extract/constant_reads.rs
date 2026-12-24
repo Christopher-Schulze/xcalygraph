@@ -17,7 +17,8 @@ use super::engine::Spans;
     feature = "lang-objc",
     feature = "lang-php",
     feature = "lang-scala",
-    feature = "lang-swift"
+    feature = "lang-swift",
+    feature = "lang-zig"
 ))]
 use crate::domain::facts::{self, Symbol};
 use crate::domain::facts::{
@@ -232,7 +233,8 @@ impl<'s> Reader<'s> {
     feature = "lang-objc",
     feature = "lang-php",
     feature = "lang-scala",
-    feature = "lang-swift"
+    feature = "lang-swift",
+    feature = "lang-zig"
 ))]
 /// A constant or variable whose declaration is one line, with the comment above it.
 pub(super) fn line_symbol(

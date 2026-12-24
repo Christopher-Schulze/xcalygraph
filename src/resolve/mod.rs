@@ -66,7 +66,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 258;
+pub const RESOLVE_VERSION: u32 = 259;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1043,6 +1043,16 @@ impl<'a> Index<'a> {
                         if kind.is_type() {
                             self.types.entry((module, name)).or_default().push(id);
                         }
+                        // A Zig file that is a type itself, by the word that names it.
+                        if record_type == Some(FileType::Zig)
+                            && kind == SymKind::Struct
+                            && symbol.signature.ends_with(facts::ZIG_FILE_TYPE)
+                        {
+                            self.by_module
+                                .entry((module, facts::ZIG_FILE_TYPE))
+                                .or_default()
+                                .push(id);
+                        }
                     }
                 }
             }
@@ -1750,6 +1760,20 @@ impl<'a> Index<'a> {
     /// [`Self::members`] without what the type is an alias of.
     fn members_beside_aliases(&self, type_symbol: u32, name: &str) -> Ids {
         let mut found = self.members_direct(type_symbol, name);
+        // Zig `const Names = Map(u8);` has the members of `Map`.
+        if found.is_empty()
+            && self.symbols[type_symbol as usize].kind == SymKind::Alias
+            && let file = self.symbols[type_symbol as usize].file
+            && self.file_type(file) == Some(FileType::Zig)
+            && let Some(written) = self.returns.get(&type_symbol)
+            && let Some((types, _)) = self.resolve_type(file, None, None, written)
+        {
+            for target in types {
+                if self.symbols[target as usize].kind != SymKind::Alias {
+                    found.extend(self.members_direct(target, name));
+                }
+            }
+        }
         if found.is_empty()
             && self.symbols[type_symbol as usize].kind == SymKind::Alias
             && self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Cpp)
@@ -1969,7 +1993,11 @@ impl<'a> Index<'a> {
             .cloned()
             .unwrap_or_default();
         // A Dart class has one declaration, whatever other libraries call theirs.
-        if self.file_type(symbol.file) == Some(FileType::Dart) {
+        // A Zig function belongs to the container it stands in.
+        if matches!(
+            self.file_type(symbol.file),
+            Some(FileType::Dart | FileType::Zig)
+        ) {
             return methods
                 .into_iter()
                 .filter(|&method| self.symbols[method as usize].parent == type_symbol)
@@ -2060,6 +2088,14 @@ impl<'a> Index<'a> {
             return (!types.is_empty()).then_some((types, Confidence::Exact));
         }
         let name = container.as_deref().unwrap_or(name);
+        if self.file_type(file) == Some(FileType::Zig)
+            && let Some(mut found) = self.zig_type(file, scope, name)
+        {
+            found.retain(|symbol| self.symbols[*symbol as usize].kind.is_type());
+            if !found.is_empty() {
+                return Some((found, Confidence::Exact));
+            }
+        }
         if self.file_type(file) == Some(FileType::Dart)
             && let Some((alias, last)) = name.split_once('.')
             && let Some(mut found) = self.dart_alias_member(file, alias, last)
@@ -4898,6 +4934,24 @@ impl<'a> Index<'a> {
             } else {
                 pick_members(self, found, Confidence::Exact, reference.arity)
             };
+        }
+        // Zig `httpz.Request.init(x)`, from file to file to the type.
+        if self.file_type(file) == Some(FileType::Zig)
+            && reference.kind == RefKind::Call
+            && let Some(path) = reference.qualifier.as_deref()
+            && path.split('.').all(is_identifier)
+            && self
+                .binding(
+                    file,
+                    reference.scope,
+                    path.split('.').next().unwrap_or_default(),
+                    reference.line,
+                    reference.byte,
+                )
+                .is_none()
+            && let Some(found) = self.zig_member(file, reference.scope, path, &reference.name)
+        {
+            return pick_members(self, found, Confidence::Exact, reference.arity);
         }
         if reference.qualifier.as_deref() == Some(facts::CONSTRUCTED)
             && jvm::is_dotnet(self.file_type(file))

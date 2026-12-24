@@ -45,7 +45,8 @@ pub mod kotlin;
     feature = "lang-scala",
     feature = "lang-swift",
     feature = "lang-typescript",
-    feature = "lang-vbnet"
+    feature = "lang-vbnet",
+    feature = "lang-zig"
 ))]
 pub mod lexer;
 #[cfg(feature = "lang-php")]
