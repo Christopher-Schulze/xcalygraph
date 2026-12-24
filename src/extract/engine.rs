@@ -2443,12 +2443,6 @@ fn collect(
         python_list_locals,
         python_list_lambdas,
         python_list_globals,
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        guards: if super::bindings::javascript(path) {
-            super::narrowing::guards(root, source)
-        } else {
-            Vec::new()
-        },
         #[cfg(feature = "lang-go")]
         go_locals: if path.ends_with(".go") {
             super::lang::go::locals(root, source)
@@ -3106,8 +3100,6 @@ struct Assembly<'a, 'tree> {
     go_locals: Vec<super::lang::go::Local>,
     #[cfg(feature = "lang-go")]
     go_reads: (Vec<super::lang::go::Read>, Vec<super::lang::go::Bracketed>),
-    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-    guards: Vec<super::narrowing::Guard>,
 }
 
 fn assemble(assembly: Assembly) -> Parsed {
@@ -3140,8 +3132,6 @@ fn assemble(assembly: Assembly) -> Parsed {
         go_locals,
         #[cfg(feature = "lang-go")]
         go_reads,
-        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-        guards,
     } = assembly;
     let text = |node: Node| node.utf8_text(source).unwrap_or_default();
     let mut defs: Vec<RawDef> = defs
@@ -3527,13 +3517,15 @@ fn assemble(assembly: Assembly) -> Parsed {
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     let mut locals = locals;
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let mut loaded: Vec<usize> = Vec::new();
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     if !dynamic_names.is_empty() {
-        let bound = super::lang::typescript::bind_dynamic_names(
+        loaded = super::lang::typescript::bind_dynamic_names(
             &dynamic_names,
             &mut facts_imports,
             &symbols,
         );
-        let free = |position: usize| bound.binary_search(&position).is_err();
+        let free = |position: usize| loaded.binary_search(&position).is_err();
         locals.retain(|local| free(local.node.start_byte()));
         bindings.retain(|_, raw| free(raw.position));
     }
@@ -4140,12 +4132,14 @@ fn assemble(assembly: Assembly) -> Parsed {
     #[cfg(feature = "lang-go")]
     facts_bindings.extend(super::lang::go::bindings(go_locals, &refs, scope_of));
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-    facts_bindings.extend(guards.into_iter().filter_map(|guard| {
-        let scope = scope_of(guard.position);
-        guard.binding(source, scope)
-    }));
+    let mut stated = super::js_types::read(path, source, None, &symbols, &scope_of);
+    // A name of a loaded module is an import, no value to follow.
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-    let stated = super::js_types::read(path, source, None, &symbols, &scope_of);
+    stated.bindings.retain(|binding| {
+        loaded
+            .binary_search(&(binding.value_byte as usize))
+            .is_err()
+    });
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     facts_bindings.extend(stated.bindings);
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
@@ -5183,13 +5177,14 @@ fn typescript_callback_bindings(
 ) {
     let text = |node: Node| node.utf8_text(source).unwrap_or_default();
     for &(callee, function) in pairs {
-        let (chain, argpos) = if callee.kind() == "type_identifier" {
+        let (chain, argpos, first) = if callee.kind() == "type_identifier" {
             (
                 format!("{}#return,{}", facts::CHAIN_QUALIFIER_PREFIX, text(callee)),
                 0,
+                None,
             )
         } else if callee.kind() == "function_type" {
-            (super::lang::typescript::typed_chain(text(callee)), 0)
+            (super::lang::typescript::typed_chain(text(callee)), 0, None)
         } else {
             let chain = match callee.kind() {
                 "identifier" => Some(format!("{}{}", facts::CHAIN_QUALIFIER_PREFIX, text(callee))),
@@ -5211,7 +5206,7 @@ fn typescript_callback_bindings(
             else {
                 continue;
             };
-            (chain, argpos)
+            (chain, argpos, arguments_children.first().copied().map(text))
         };
         // (outer node for visibility, identifier node for name and position, simple untyped)
         let mut slots: Vec<(Node, Node, bool)> = Vec::new();
@@ -5272,7 +5267,7 @@ fn typescript_callback_bindings(
             if !simple_untyped {
                 continue;
             }
-            let encoded = format!("{chain},#arg{argpos}x{index}");
+            let encoded = super::lang::typescript::callback_parameter(&chain, argpos, index, first);
             bindings.insert(
                 ident.id(),
                 RawBinding {
@@ -6009,7 +6004,12 @@ fn value_body(node: Node) -> Option<usize> {
         _ => return None,
     };
     node.child_by_field_name(field)
-        .filter(|value| matches!(value.kind(), "arrow_function" | "function_expression"))
+        .filter(|value| {
+            matches!(
+                value.kind(),
+                "arrow_function" | "function_expression" | "class"
+            )
+        })
         .and_then(|value| value.child_by_field_name("body"))
         .map(|body| body.start_byte())
 }

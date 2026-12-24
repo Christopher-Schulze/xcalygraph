@@ -507,6 +507,17 @@ pub fn alias_value(declaration: &str) -> Option<&str> {
 /// that the result means the same where the alias is used.
 #[cfg(feature = "lang-typescript")]
 pub fn applied_alias(declaration: &str, application: &str) -> Option<String> {
+    let (head, _) = declaration.split_once('<')?;
+    let value = alias_value(declaration)?;
+    if head.contains('=') || value.contains(['{', '"', '\'', '`', '?', '.', '(', '=']) {
+        return None;
+    }
+    applied(declaration, value, application)
+}
+
+/// `value`, written with the type parameters of `declaration`, for the arguments of `application`.
+#[cfg(feature = "lang-typescript")]
+pub fn applied(declaration: &str, value: &str, application: &str) -> Option<String> {
     const STANDARD: [&str; 21] = [
         "null",
         "undefined",
@@ -532,12 +543,8 @@ pub fn applied_alias(declaration: &str, application: &str) -> Option<String> {
     ];
     let (_, arguments) = application.split_once('<')?;
     let arguments = split(arguments.strip_suffix('>')?, b',');
-    let (head, parameters) = declaration.split_once('<')?;
+    let (_, parameters) = declaration.split_once('<')?;
     let (parameters, _) = type_parameter_names(parameters)?;
-    let value = alias_value(declaration)?;
-    if head.contains('=') || value.contains(['{', '"', '\'', '`', '?', '.', '(', '=']) {
-        return None;
-    }
     let mut applied = String::new();
     let separates = |ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$'));
     for part in value.split_inclusive(separates) {
@@ -558,6 +565,61 @@ pub fn applied_alias(declaration: &str, application: &str) -> Option<String> {
         applied.push_str(behind);
     }
     Some(applied)
+}
+
+/// The type that a function proves by `x is Store` in its signature, or only where it returns at
+/// all: `asserts x is Store`.
+#[cfg(feature = "lang-typescript")]
+pub fn predicate(signature: &str) -> Option<(bool, &str)> {
+    let colon = top_level(signature, b':').last()?;
+    let result = signature[colon + 1..].trim();
+    let (asserts, result) = match result.strip_prefix("asserts ") {
+        Some(rest) => (true, rest),
+        None => (false, result),
+    };
+    let (subject, declared) = result.split_once(" is ")?;
+    let declared = top_level_arrow(declared).map_or(declared, |end| &declared[..end]);
+    plain_name(subject).map(|_| {
+        (
+            asserts,
+            declared.trim().trim_end_matches(['{', ';']).trim_end(),
+        )
+    })
+}
+
+/// Start of the ` => value` behind a declared result.
+#[cfg(feature = "lang-typescript")]
+fn top_level_arrow(text: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    text.bytes().enumerate().find_map(|(at, byte)| {
+        match byte {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b'>' if !text[..at].ends_with('=') => depth = depth.saturating_sub(1),
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 && text[at..].starts_with("=>") => return Some(at),
+            _ => {}
+        }
+        None
+    })
+}
+
+/// A field type of literals only, `'disk'` or `'disk'|true`, short enough to keep.
+#[cfg(feature = "lang-typescript")]
+pub fn literal_type(text: &str) -> Option<String> {
+    const LONGEST: usize = 48;
+    let literal = |part: &str| {
+        let quoted = part.len() > 2
+            && part.starts_with(['"', '\''])
+            && part.ends_with(['"', '\''])
+            && !part[1..part.len() - 1].contains(['"', '\'', '\\', '|', '\n']);
+        if quoted {
+            return Some(format!("'{}'", &part[1..part.len() - 1]));
+        }
+        matches!(part, "true" | "false").then(|| part.to_owned())
+    };
+    let literals: Option<Vec<String>> = arms(text).into_iter().map(literal).collect();
+    let text = literals.filter(|literals| !literals.is_empty())?.join("|");
+    (text.len() <= LONGEST).then_some(text)
 }
 
 /// The arms of a union of named types, as `A|B`.

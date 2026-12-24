@@ -148,6 +148,10 @@ impl<'a> Index<'a> {
             let text = text.into();
             return self.held(Written { text, file, scope });
         }
+        if let Some(text) = self.applied_index(file, scope, &text) {
+            let text = text.into();
+            return Some(Held::Container(Written { text, file, scope }));
+        }
         let arms = text
             .strip_prefix(facts::TYPESCRIPT_UNION_FIELD_TYPE_PREFIX)
             .unwrap_or(&text);
@@ -178,6 +182,26 @@ impl<'a> Index<'a> {
             .flatten()
     }
 
+    /// `Record<string, Disk>` for `Stores<Disk>` under `interface Stores<T> { [name: string]: T }`.
+    fn applied_index(&self, file: u32, scope: Option<u32>, text: &str) -> Option<String> {
+        let name = typescript_text::plain_name(text).filter(|_| text.ends_with('>'))?;
+        let (types, _) = self.resolve_type(file, None, scope, name)?;
+        let &[owner] = types.as_slice() else {
+            return None;
+        };
+        let value = self.index_signature(owner)?;
+        let declaration = &self.symbols[owner as usize].signature;
+        let value = typescript_text::applied(declaration, value, text)?;
+        Some(format!("Record<string, {value}>"))
+    }
+
+    /// The value type of an interface whose only member is an index signature.
+    fn index_signature(&self, owner: u32) -> Option<&'a str> {
+        self.field_types
+            .get(&(owner, facts::INDEX_SIGNATURE))?
+            .strip_prefix(facts::FULL_TYPE_PREFIX)
+    }
+
     /// `import { Map } from "immutable"` hides the standard one.
     fn imports_name(&self, file: u32, name: &str) -> bool {
         self.facts(file).is_some_and(|facts| {
@@ -194,13 +218,27 @@ impl<'a> Index<'a> {
             && self.symbols[alias as usize].kind == SymKind::Alias
             && let Some(text) =
                 typescript_text::alias_value(&self.symbols[alias as usize].signature)
-            && typescript_text::container(text).is_some()
         {
             let file = self.symbols[alias as usize].file;
+            let scope = Some(alias - self.base[file as usize]);
+            let held = match typescript_text::container(text) {
+                Some(_) => Some(text.to_owned()),
+                None => self.applied_index(file, scope, text),
+            };
+            if let Some(text) = held {
+                let text = text.into();
+                return Held::Container(Written { text, file, scope });
+            }
+        }
+        if let &[owner] = types.as_slice()
+            && let symbol = &self.symbols[owner as usize]
+            && !symbol.signature.contains('<')
+            && let Some(value) = self.index_signature(owner)
+        {
             return Held::Container(Written {
-                text: text.to_owned().into(),
-                file,
-                scope: Some(alias - self.base[file as usize]),
+                text: format!("Record<string, {value}>").into(),
+                file: symbol.file,
+                scope: Some(owner - self.base[symbol.file as usize]),
             });
         }
         Held::Types(types)
@@ -377,6 +415,14 @@ impl<'a> Index<'a> {
             types.dedup();
             return Some(Held::Types(types));
         }
+        // `let disk; .. disk = host.pick()`: `host` means what it means at the assignment.
+        if let Some(assigned) = expression.strip_prefix(facts::ASSIGNED_PREFIX) {
+            let (place, value) = assigned.split_once(' ')?;
+            let (byte, line) = place.split_once('.')?;
+            let (byte, line) = (byte.parse().ok()?, line.parse().ok()?);
+            let reference = receiver_call("", reference.scope, line, byte);
+            return self.held_expression(file, imports, &reference, value);
+        }
         if expression.starts_with('(')
             && let Some(close) = chains::closing(expression.as_bytes(), 0, b'(', b')')
         {
@@ -536,6 +582,57 @@ impl<'a> Index<'a> {
             return None;
         };
         let text = received(&text, method.name, position)?.to_owned().into();
+        match self.held(Written { text, file, scope })? {
+            Held::Types(types) => Some(types),
+            Held::Container(_) => None,
+        }
+    }
+
+    /// What the type parameter `wanted` of `callee` is in `mapValue(stores, (store) => ..)` under
+    /// `mapValue<T>(of: Record<string, T>, run: (value: T) => void)`, where `argument` is `stores`.
+    pub(super) fn inferred_argument(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        callee: u32,
+        wanted: &str,
+        argument: &str,
+    ) -> Option<Ids> {
+        let symbol = &self.symbols[callee as usize];
+        let (head, list) = symbol.signature.split_once('<')?;
+        let (names, end) = typescript_text::type_parameter_names(list)?;
+        if head.contains('(') || !names.contains(&wanted) || !self.holds_containers(file) {
+            return None;
+        }
+        let declared = super::typescript_function_parameter(&list[end + 1..], 0)?;
+        let given = self.held_expression(file, imports, reference, argument)?;
+        let given = match given {
+            Held::Types(types) => return (declared == wanted).then_some(types),
+            Held::Container(given) => given,
+        };
+        let declared = self.held(Written {
+            text: declared.into(),
+            file: symbol.file,
+            scope: Some(callee - self.base[symbol.file as usize]),
+        })?;
+        let Held::Container(declared) = declared else {
+            return None;
+        };
+        let text = match (
+            typescript_text::container(&declared.text)?,
+            typescript_text::container(&given.text)?,
+        ) {
+            (Container::List(name), Container::List(held))
+            | (Container::Map(_, name), Container::Map(_, held))
+            | (Container::Record(_, name), Container::Record(_, held))
+                if name == wanted =>
+            {
+                held.to_owned().into()
+            }
+            _ => return None,
+        };
+        let Written { file, scope, .. } = given;
         match self.held(Written { text, file, scope })? {
             Held::Types(types) => Some(types),
             Held::Container(_) => None,

@@ -837,6 +837,30 @@ mod tests {
         ),
         (
             "x.ts",
+            "export const A = class extends Base<T> implements P, Q<T> {\n  /** doc */\n  run() { this.add(); }\n  static x = 1;\n};\nconst B = class Named {}, C = 1;\nfunction f() { const D = class extends n.Base { go() {} }; new D().go(); var E = class {}; }\nlet F: typeof A = class extends A {};\nG = class extends A { no() {} };\nexport default class extends A {}\nconst H = (class extends A {});\n",
+        ),
+        (
+            "x.js",
+            "export const A = class extends Base {\n  run() { this.add(); }\n};\nconst B = class Named {}, C = 1;\nfunction f() { const D = class extends n.Base { go() {} }; new D().go(); var E = class extends D {}; }\nG = class extends A { no() {} };\nconst H = (class extends A {});\nmodule.exports = class extends A {};\n",
+        ),
+        (
+            "x.ts",
+            "const load = () => import(\"./page\");\nconst later = async () => import('./later'), other = 1;\nfunction open() { return import(\"./open\") }\nasync function f() {\n  const { render, stop: halt } = await load();\n  const page = await later();\n  let { Door } = await open();\n  render(); halt(); page.run(); new Door().go();\n}\nasync function g(load) { const { no } = await load(); no() }\n",
+        ),
+        (
+            "x.js",
+            "const load = () => import(\"./page\");\nasync function f() { const { render } = await load(); render(); const all = await load(); all.x() }\n",
+        ),
+        (
+            "x.ts",
+            "interface Stores<T> { [name: string]: T }\ninterface Fixed { readonly [name: string]: Store; }\ninterface Both { [name: string]: Store; size: number }\nmapValue(this.getStores(), (store, key) => store.open());\nmapValue(stores.all, /* c */ function (store) { store.open() });\nmapValue({ a }, (store) => store.open());\nmapValue(...stores, (store) => store.open());\neach(stores[0], (store) => store.open());\n",
+        ),
+        (
+            "x.ts",
+            "function a(x: U, e: Ev) {\n  if (isDisk(x)) x.a(); else x.b();\n  if (!isDisk(x)) return;\n  x.c();\n  assertDisk(x.y); x.y.d();\n  if (e.kind === \"open\" || e.kind === \"half\") e.e(); else e.f();\n  if (e.kind !== 'open' && e.ok) { e.g() } else { e.h() }\n  switch (e.kind) { case \"open\": e.i(); case Kind.Shut: e.j(); break; case x: e.k(); return; default: e.l() }\n  return x instanceof A || isB(x) ? x.m() : x.n();\n}\nlet late; if (q) late = new Disk(); else late = pick(); late.o();\nlet gone = null; gone = await pick(); gone.p();\nfor (let i; ; i = i.next()) i.q();\n",
+        ),
+        (
+            "x.ts",
             "class A {\n  \"~find\"(e: E): R { return this[\"~find\"](e) }\n  'x-y'(): void {}\n  static async \"go\"() {}\n  \"a b\"(): R {}\n  \"a\\\"b\"() {}\n  \"\"() {}\n  \"field\": T = 1;\n  7() {}\n}\ninterface I { \"~find\"(e: E): R; 'n'?(): S; \"p q\"(): S; \"v\": T }\nabstract class B { abstract \"~x\"(): T }\n",
         ),
         (

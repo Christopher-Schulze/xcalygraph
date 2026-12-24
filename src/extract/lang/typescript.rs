@@ -613,6 +613,30 @@ pub(in crate::extract) fn normalize_identifier_name(name: &str) -> Option<String
     identifier.is_match(&decoded).then_some(decoded)
 }
 
+/// Where the untyped parameter `parameter` of a callback gets its type: from the declared
+/// callback of the function that `chain` calls with it as argument `argument`. `first` is the
+/// argument in front of it, which decides about `T` in `mapValue(stores, (store) => ..)`.
+pub(in crate::extract) fn callback_parameter(
+    chain: &str,
+    argument: usize,
+    parameter: usize,
+    first: Option<&str>,
+) -> String {
+    const LONGEST: usize = 80;
+    let simple = |text: &&str| {
+        argument > 0
+            && text.len() <= LONGEST
+            && text.starts_with(|ch: char| ch.is_alphabetic() || matches!(ch, '_' | '$'))
+            && text
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.' | '(' | ')' | '!'))
+    };
+    match first.filter(simple) {
+        Some(first) => format!("{chain},#arg{argument}x{parameter}={first}"),
+        None => format!("{chain},#arg{argument}x{parameter}"),
+    }
+}
+
 /// Type of a field, `null` and `undefined` left out: containers keep what they hold,
 /// `Left | Right` and `Left & Right` their plain names, `Route<this>` its plain arguments, a call
 /// of the field may give one. Empty for functions and every other shape that names no type. A
@@ -627,6 +651,9 @@ pub(in crate::extract) fn field_type(text: &str, optional: bool) -> String {
         return container;
     }
     let text = normalize_space(&typescript_text::without_comments(text));
+    if let Some(literals) = typescript_text::literal_type(&text) {
+        return literals;
+    }
     let arms = typescript_text::arms(&text);
     let [value] = arms.as_slice() else {
         return typescript_text::arm_names(&arms).map_or_else(String::new, |names| {

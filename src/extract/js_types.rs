@@ -43,6 +43,8 @@ const LISTED: [&str; 4] = [
 
 /// Longest recorded value; members of an object behind it are left out.
 const LONGEST_VALUE: usize = 320;
+/// The assignments of a variable are followed in a block of at most this size.
+const LONGEST_LATE_BYTES: usize = 1 << 16;
 
 /// What the `return` statements of a body give back.
 #[derive(Clone, PartialEq, Eq)]
@@ -72,6 +74,15 @@ struct Alias {
     end: u32,
 }
 
+/// `let disk;`: a variable that gets its values later.
+struct Late {
+    alias: usize,
+    /// Name tokens of its assignments.
+    writes: Vec<usize>,
+    /// What they assign and the name token before it; `None` once one of them is not known.
+    values: Option<Vec<(usize, String)>>,
+}
+
 struct Member<'s> {
     name: usize,
     declared: &'s str,
@@ -91,6 +102,8 @@ struct Declared<'s> {
     objects: Vec<(usize, &'s str)>,
     /// Name, type and `?` of the members of `type Host = { store?: Store }`.
     members: Vec<Member<'s>>,
+    /// Position and value type of index signatures.
+    indexed: Vec<(usize, &'s str)>,
 }
 
 /// What a name means at the place that is read.
@@ -310,6 +323,7 @@ pub(super) fn read(
                     ".call(",
                     ".apply(",
                     "typeof ",
+                    "instanceof",
                 ],
             ))
     {
@@ -331,6 +345,11 @@ pub(super) fn read(
         tokens,
         typed,
     };
+    let guards = super::narrowing::guards(&reader).into_iter();
+    stated.bindings.extend(guards.filter_map(|guard| {
+        let scope = scope_of(guard.position);
+        guard.binding(source, scope)
+    }));
     let declared = reader.declarations();
     reader.literal_members(&declared.objects, symbols, scope_of, &mut stated.refs);
     reader.member_reads(scope_of, &mut stated.refs);
@@ -371,6 +390,11 @@ pub(super) fn read(
             member_type(member),
         )
     }));
+    let indexed = declared.indexed.into_iter();
+    stated.fields.extend(indexed.map(|(position, value)| {
+        let type_name = format!("{}{value}", facts::FULL_TYPE_PREFIX);
+        (position, facts::INDEX_SIGNATURE.to_owned(), type_name)
+    }));
     if typed {
         return stated;
     }
@@ -380,15 +404,15 @@ pub(super) fn read(
 }
 
 #[derive(Clone, Copy)]
-struct Reader<'s, 't> {
-    source: &'s str,
-    tokens: &'t [Token],
+pub(super) struct Reader<'s, 't> {
+    pub(super) source: &'s str,
+    pub(super) tokens: &'t [Token],
     /// TypeScript: declared types win and comments state none.
-    typed: bool,
+    pub(super) typed: bool,
 }
 
 impl<'s> Reader<'s, '_> {
-    fn text(&self, at: usize) -> &'s str {
+    pub(super) fn text(&self, at: usize) -> &'s str {
         // A token that the end of the file cuts off has no text.
         self.tokens
             .get(at)
@@ -401,12 +425,12 @@ impl<'s> Reader<'s, '_> {
     }
 
     /// The code token before `at`.
-    fn before(&self, at: usize) -> Option<usize> {
+    pub(super) fn before(&self, at: usize) -> Option<usize> {
         (0..at).rev().find(|&at| !self.is_comment(at))
     }
 
     /// The code token behind `at`.
-    fn after(&self, at: usize) -> usize {
+    pub(super) fn after(&self, at: usize) -> usize {
         (at + 1..self.tokens.len())
             .find(|&at| !self.is_comment(at))
             .unwrap_or(self.tokens.len())
@@ -424,6 +448,12 @@ impl<'s> Reader<'s, '_> {
         let mut parts: Vec<(Alias, u32)> = Vec::new();
         let mut objects: Vec<(usize, &'s str)> = Vec::new();
         let mut members: Vec<Member<'s>> = Vec::new();
+        let mut late: Vec<Late> = Vec::new();
+        // The late variables by name, innermost last.
+        let mut late_names: FastMap<&str, Vec<usize>> = FastMap::default();
+        let mut indexed = Vec::new();
+        // Tokens of the parameters with the name of a late variable.
+        let mut bound: Vec<usize> = Vec::new();
         // The open bracket each of them stands in, innermost last.
         let mut inside: Vec<(usize, usize)> = Vec::new();
         // Open brackets and the function whose body a brace opens.
@@ -443,7 +473,7 @@ impl<'s> Reader<'s, '_> {
                 Tok::LineComment | Tok::BlockComment => continue,
                 Tok::Word => {
                     token.end - token.start > 2
-                        && matches!(first, Some(b'r' | b'c' | b't' | b'l' | b'v' | b'f'))
+                        && matches!(first, Some(b'r' | b'c' | b't' | b'l' | b'v' | b'f' | b'i'))
                 }
                 Tok::Punct => matches!(
                     first,
@@ -506,6 +536,12 @@ impl<'s> Reader<'s, '_> {
                             annotated = declared.filter(|_| !control);
                             if !control {
                                 self.bind(opener + 1..at, &mut names);
+                                if !late.is_empty() {
+                                    let names = opener + 1..at;
+                                    bound.extend(
+                                        names.filter(|&at| late_names.contains_key(self.text(at))),
+                                    );
+                                }
                                 parts.extend(self.nested_parameters(opener, at, declared));
                             }
                         }
@@ -576,7 +612,22 @@ impl<'s> Reader<'s, '_> {
                     {
                         objects.push((self.after(sign), declared));
                     }
-                    if text == "const" {
+                    let later = self.typed && matches!(text, "let" | "var");
+                    if later && self.starts_empty(at) {
+                        inside.extend(open.last().map(|open| (open.0, aliases.len())));
+                        let name = self.text(self.after(at));
+                        late_names.entry(name).or_default().push(late.len());
+                        late.push(Late {
+                            alias: aliases.len(),
+                            writes: Vec::new(),
+                            values: Some(Vec::new()),
+                        });
+                        aliases.push(Alias {
+                            name: self.after(at),
+                            value: String::new(),
+                            end: 0,
+                        });
+                    } else if text == "const" || later {
                         let named = match self.alias(at) {
                             Some((name, value)) => vec![(name, value.to_owned())],
                             None => self.taken_out(at),
@@ -612,12 +663,41 @@ impl<'s> Reader<'s, '_> {
                         }
                     }
                 }
+                "interface" if self.typed => indexed.extend(self.index_signature(at)),
+                "=" if !late.is_empty() => {
+                    let named = self.assigned(at).and_then(|name| {
+                        let named = late_names.get_mut(self.text(name))?;
+                        // Variables of closed blocks are over.
+                        while aliases[late[*named.last()?].alias].end > 0 {
+                            named.pop();
+                        }
+                        Some((name, *named.last()?))
+                    });
+                    if let Some((name, found)) = named {
+                        let late = &mut late[found];
+                        late.writes.push(name);
+                        let value = self
+                            .written_operand(self.after(at))
+                            .filter(|(_, last)| self.ends(self.after(*last), *last))
+                            .map(|(value, _)| value);
+                        match (value, &mut late.values) {
+                            (Some(value), Some(values)) => {
+                                values.extend(value.into_iter().map(|value| (name, value)));
+                            }
+                            (None, values) => *values = None,
+                            _ => {}
+                        }
+                    }
+                }
                 _ => {}
             }
             // `(a) => {` and `a => {`: a brace behind an arrow opens a body.
             if self.arrow(at) {
                 if parameters.is_none() && at > 0 {
                     names.hide(self.text(at - 1));
+                    if late_names.contains_key(self.text(at - 1)) {
+                        bound.push(at - 1);
+                    }
                     if let Some(returned) = self.arrow_result(at, &names) {
                         functions.push(Function {
                             returned,
@@ -630,6 +710,12 @@ impl<'s> Reader<'s, '_> {
                 parameters = None;
             }
         }
+        bound.sort_unstable();
+        for late in late {
+            let value = self.late_value(&aliases[late.alias], &late, &bound);
+            aliases[late.alias].value = value.unwrap_or_default();
+        }
+        aliases.retain(|alias| !alias.value.is_empty());
         if open.is_empty() {
             Declared {
                 functions,
@@ -638,10 +724,122 @@ impl<'s> Reader<'s, '_> {
                 parts,
                 objects,
                 members,
+                indexed,
             }
         } else {
             Default::default()
         }
+    }
+
+    /// Position and value type of `interface Stores<T> { [name: string]: T }`, whose only member
+    /// is an index signature.
+    fn index_signature(&self, keyword: usize) -> Option<(usize, &'s str)> {
+        let mut at = self.after(keyword);
+        while self.text(at) != "{" {
+            if matches!(self.text(at), "" | ";" | "=" | "}" | ")" | "extends") {
+                return None;
+            }
+            at = self.after(at);
+        }
+        let end = self.closing(at)?;
+        let mut open = self.after(at);
+        if self.text(open) == "readonly" {
+            open = self.after(open);
+        }
+        let key = self.after(open);
+        if self.text(open) != "[" || self.text(self.after(key)) != ":" {
+            return None;
+        }
+        let colon = self.after(self.closing(open)?);
+        let (value, last) = self.written_type(self.after(colon))?;
+        let last = if matches!(self.text(last), ";" | ",") {
+            self.after(last)
+        } else {
+            last
+        };
+        (self.text(colon) == ":" && last == end).then(|| (self.tokens[open].start as usize, value))
+    }
+
+    /// `let disk;`, `let disk = null`: no type and no value yet.
+    fn starts_empty(&self, keyword: usize) -> bool {
+        let name = self.after(keyword);
+        let sign = self.after(name);
+        self.tokens.get(name).is_some_and(|it| it.kind == Tok::Word)
+            && (self.ends(sign, name)
+                || self.text(sign) == "=" && {
+                    let value = self.after(sign);
+                    matches!(self.text(value), "null" | "undefined")
+                        && self.ends(self.after(value), value)
+                })
+    }
+
+    /// The name that `disk = ..` or `disk ??= ..` at the sign `at` assigns.
+    fn assigned(&self, at: usize) -> Option<usize> {
+        if matches!(self.text(at + 1), "=" | ">") {
+            return None;
+        }
+        let mut name = self.before(at)?;
+        if matches!(self.text(name), "?" | "|" | "&") && self.text(name - 1) == self.text(name) {
+            name = self.before(name - 1)?;
+        }
+        let free = self.before(name).is_none_or(|before| {
+            !matches!(self.text(before), "." | "#" | "let" | "const" | "var" | ":")
+        });
+        (free && self.tokens[name].kind == Tok::Word).then_some(name)
+    }
+
+    /// Everything that a variable without a first value is assigned, as `a || b`.
+    fn late_value(&self, alias: &Alias, late: &Late, bound: &[usize]) -> Option<String> {
+        let name = self.text(alias.name);
+        let start = self.tokens[alias.name].end as usize;
+        let end = match alias.end {
+            0 => self.source.len(),
+            end => end as usize,
+        };
+        if end - start > LONGEST_LATE_BYTES {
+            return None;
+        }
+        let from = bound.partition_point(|&at| (self.tokens[at].start as usize) < start);
+        let hidden = bound[from..]
+            .iter()
+            .take_while(|&&at| (self.tokens[at].start as usize) < end)
+            .any(|&at| self.text(at) == name);
+        let mut values: Vec<(usize, &String)> = Vec::new();
+        for (write, value) in late.values.as_ref().filter(|_| !hidden)? {
+            // `node = node.next()` leads to no type of its own.
+            let own = value
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(['.', '[']));
+            // The same text can mean another value elsewhere, except behind `new`.
+            let known = value.starts_with("new ") && values.iter().any(|(_, it)| *it == value);
+            if !own && !known {
+                values.push((*write, value));
+            }
+        }
+        // A loop, a pattern or a declaration of the name writes it as well.
+        let mut from = start;
+        while let Some(at) = self
+            .source
+            .as_bytes()
+            .get(from..end)
+            .and_then(|text| super::narrowing::first_write(text, name.as_bytes()))
+        {
+            let at = from + at;
+            late.writes
+                .binary_search_by_key(&at, |&write| self.tokens[write].start as usize)
+                .ok()?;
+            from = at + name.len();
+        }
+        let values: Vec<String> = values
+            .into_iter()
+            .map(|(write, value)| {
+                let token = &self.tokens[write];
+                let prefix = facts::ASSIGNED_PREFIX;
+                format!("{prefix}{}.{} {value}", token.start, token.line)
+            })
+            .collect();
+        let text = values.join(" || ");
+        (text.len() <= LONGEST_VALUE).then_some(text)
     }
 
     /// `Promise<Store>` of `(): Promise<Store> => {` between the parameters' end and the brace.
@@ -1652,7 +1850,7 @@ impl<'s> Reader<'s, '_> {
     }
 
     /// Whether the expression up to `last` is over at `at`.
-    fn ends(&self, at: usize, last: usize) -> bool {
+    pub(super) fn ends(&self, at: usize, last: usize) -> bool {
         matches!(self.text(at), ";" | "}" | "")
             || self.tokens[at].line > self.tokens[last].line && self.tokens[at].kind == Tok::Word
     }

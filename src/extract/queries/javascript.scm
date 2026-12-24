@@ -21,6 +21,8 @@
 ((variable_declaration (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function) @_top (#parent? @_top "program"))
 ((export_statement (variable_declaration (variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function)) @_top (#parent? @_top "program"))
 (class_declaration name: (identifier) @name) @definition.class
+; `const Store = class extends Base {}` declares a class like any other.
+(variable_declarator name: (identifier) @name value: (class)) @definition.class
 ; The name of an exported function expression is private to its body.
 ((expression_statement (assignment_expression
   left: (member_expression object: (identifier) @_module property: (property_identifier) @_exports)
@@ -58,6 +60,8 @@
 (method_definition name: (private_property_identifier) @name) @definition.method
 
 (class_declaration (class_heritage (identifier) @name @reference.inherit))
+(variable_declarator value: (class (class_heritage (identifier) @name @reference.inherit)))
+(variable_declarator value: (class (class_heritage (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.inherit)))
 (class_declaration (class_heritage (member_expression object: (_) @qualifier property: (property_identifier) @name) @reference.inherit))
 
 (import_statement) @import.tree @import

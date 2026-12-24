@@ -24,6 +24,8 @@ mod typescript;
 #[cfg(feature = "lang-typescript")]
 mod typescript_groups;
 #[cfg(feature = "lang-typescript")]
+mod typescript_narrowing;
+#[cfg(feature = "lang-typescript")]
 mod typescript_values;
 mod values;
 
@@ -53,7 +55,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 245;
+pub const RESOLVE_VERSION: u32 = 246;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4578,6 +4580,9 @@ impl<'a> Index<'a> {
             let owned = || {
                 chains::receiver_steps(owner)
                     .is_some_and(|steps| self.chain_type(file, imports, reference, &steps).is_ok())
+                    || self
+                        .typescript_global_member(file, Some(imports), owner, &reference.name)
+                        .is_some()
             };
             return match outcome {
                 Outcome::Targets(_, Confidence::Exact) => outcome,
@@ -5504,7 +5509,18 @@ impl<'a> Index<'a> {
                                 }
                                 select(found, confidence)
                             }
-                            _ => Outcome::Unresolved,
+                            _ if shadowed => Outcome::Unresolved,
+                            // `const { open } = Deno`
+                            _ => self
+                                .typescript_global_member(
+                                    file,
+                                    Some(imports),
+                                    qualifier,
+                                    &reference.name,
+                                )
+                                .map_or(Outcome::Unresolved, |found| {
+                                    select(found, Confidence::Inferred)
+                                }),
                         }
                     }
                     // `Type.MEMBER` whose member is no symbol (a field, an enum entry outside
@@ -6790,6 +6806,9 @@ impl<'a> Index<'a> {
         let (callee, marker) = payload.rsplit_once(',')?;
         let positions = marker.strip_prefix("#arg")?;
         let (arg, param) = positions.split_once('x')?;
+        #[cfg(feature = "lang-typescript")]
+        let first = param.split_once('=').map(|(_, first)| first);
+        let param = param.split('=').next()?;
         let (arg, param) = (arg.parse::<usize>().ok()?, param.parse::<usize>().ok()?);
         if let Some(annotation) = callee.strip_prefix("#typed,") {
             let declared = typescript_function_parameter(annotation, param)?;
@@ -6867,6 +6886,13 @@ impl<'a> Index<'a> {
         }
         let selected = outer.get(arg)?;
         let inner = typescript_function_parameter(&selected.type_name, param)?;
+        #[cfg(feature = "lang-typescript")]
+        if let Some(first) = first
+            && let Some(types) =
+                self.inferred_argument(file, imports, &reference, callee, &inner, first)
+        {
+            return Some((types, Confidence::Inferred));
+        }
         let callee_imports = self.imports(callee_file);
         self.resolve_type(callee_file, Some(&callee_imports), Some(local), &inner)
             .map(|(types, _)| (types, Confidence::Inferred))
@@ -6917,6 +6943,10 @@ impl<'a> Index<'a> {
         } else {
             Confidence::Inferred
         };
+        #[cfg(feature = "lang-typescript")]
+        if binding.type_name.starts_with(facts::NARROWED_PREFIX) {
+            return self.narrowed(file, binding);
+        }
         if let Some(expression) = binding.type_name.strip_prefix(facts::TYPEOF_PREFIX) {
             // Objective-C `__typeof__(self) weakSelf`: the binding takes the type of the
             // expression, resolved through the same receiver chain as a member access.
@@ -7192,8 +7222,17 @@ impl<'a> Index<'a> {
         // The chain starts at the nearest scope; file bindings follow all lexical bindings.
         // Declaration order decides within the selected scope: the last of equal keys wins.
         let mut best: Option<(&'a Binding, BindingRank)> = None;
+        // Tests around the reference, which may prove nothing.
+        #[cfg(feature = "lang-typescript")]
+        let mut tests: smallvec::SmallVec<[(&'a Binding, BindingRank); 4]> =
+            smallvec::SmallVec::new();
         let mut consider = |binding: &'a Binding, rank: usize| {
             let key = (std::cmp::Reverse(rank), binding.line, binding.value_byte);
+            #[cfg(feature = "lang-typescript")]
+            if binding.type_name.starts_with(facts::NARROWED_PREFIX) {
+                tests.push((binding, key));
+                return;
+            }
             if best.as_ref().is_none_or(|(_, current)| key >= *current) {
                 best = Some((binding, key));
             }
@@ -7251,6 +7290,17 @@ impl<'a> Index<'a> {
                         }
                     }
                 }
+            }
+        }
+        // The innermost test that proves something counts, any other leaves the name what it was.
+        #[cfg(feature = "lang-typescript")]
+        if tests.len() <= MAX_NESTED_TESTS {
+            tests.retain(|(_, key)| best.as_ref().is_none_or(|(_, plain)| *key > *plain));
+            tests.sort_unstable_by_key(|(_, key)| std::cmp::Reverse(*key));
+            let proven =
+                |(test, _): &&(&'a Binding, BindingRank)| self.narrowed(file, test).is_some();
+            if let Some((test, _)) = tests.iter().find(proven) {
+                return Some(test);
             }
         }
         best.map(|(binding, _)| binding)
@@ -8144,6 +8194,14 @@ thread_local! {
         std::cell::RefCell::default();
 }
 
+#[cfg(feature = "lang-typescript")]
+thread_local! {
+    /// What the tests of the file in work prove, by file and binding.
+    static BOUND_NARROWINGS: std::cell::RefCell<
+        known::Known<(u32, usize), typescript_narrowing::Narrowed>,
+    > = std::cell::RefCell::default();
+}
+
 thread_local! {
     static RESOLVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -8162,6 +8220,8 @@ impl Drop for FileMemory {
     fn drop(&mut self) {
         RESOLVING.set(false);
         known::clear(&BOUND_TYPES);
+        #[cfg(feature = "lang-typescript")]
+        known::clear(&BOUND_NARROWINGS);
         python_types::forget();
     }
 }
@@ -8204,6 +8264,10 @@ fn sorted_by_name<'n>(count: usize, name: impl Fn(usize) -> &'n str) -> Box<[u32
     order.sort_by_key(|&index| (name(index as usize), index));
     order.into_boxed_slice()
 }
+
+/// A name inside more tests than this keeps its declared type.
+#[cfg(feature = "lang-typescript")]
+const MAX_NESTED_TESTS: usize = 32;
 
 /// Preference of a visible binding: nearest scope, then latest line, then latest value byte.
 type BindingRank = (std::cmp::Reverse<usize>, u32, u32);

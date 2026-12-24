@@ -34,6 +34,8 @@
 (abstract_method_signature name: (property_identifier) return_type: (type_annotation (_) @return.type)) @return
 (class_declaration name: (type_identifier) @name) @definition.class
 (abstract_class_declaration name: (type_identifier) @name) @definition.class
+; `const Store = class extends Base {}` declares a class like any other.
+(variable_declarator name: (identifier) @name value: (class)) @definition.class
 (method_definition name: (property_identifier) @name) @definition.method
 ; ECMAScript private methods `#clone()` and their calls `this.#clone()`.
 (method_definition name: (private_property_identifier) @name) @definition.method
@@ -61,6 +63,10 @@
 (internal_module name: (nested_identifier) @name) @definition.module
 
 (class_declaration (class_heritage (extends_clause value: (identifier) @name) @reference.inherit))
+(variable_declarator value: (class (class_heritage (extends_clause value: (identifier) @name) @reference.inherit)))
+(variable_declarator value: (class (class_heritage (extends_clause value: (member_expression object: (_) @qualifier property: (property_identifier) @name)) @reference.inherit)))
+(variable_declarator value: (class (class_heritage (implements_clause (type_identifier) @name @reference.implementation))))
+(variable_declarator value: (class (class_heritage (implements_clause (generic_type name: (type_identifier) @name) @reference.implementation))))
 (class_declaration (class_heritage (extends_clause value: (member_expression object: (_) @qualifier property: (property_identifier) @name)) @reference.inherit))
 (abstract_class_declaration (class_heritage (extends_clause value: (identifier) @name) @reference.inherit))
 (abstract_class_declaration (class_heritage (extends_clause value: (member_expression object: (_) @qualifier property: (property_identifier) @name)) @reference.inherit))

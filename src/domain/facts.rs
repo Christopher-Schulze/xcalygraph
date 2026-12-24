@@ -374,6 +374,11 @@ pub const JS_PART_SYMBOL_IDENTITY: &str = "js:part:";
 /// A binding takes the type of an expression (Objective-C `__typeof__`, Go field selection,
 /// name taken out of a JavaScript object).
 pub const TYPEOF_PREFIX: &str = "typeof:";
+/// What a test of an ECMAScript name says about its type: `is isDisk` for `isDisk(x)`,
+/// `is x.isDisk()`, `assertis assertDisk`, `of Disk` for `instanceof`, `eq kind 'disk'|'tape'`
+/// for a member. A leading `!` marks a failed test, ` || ` joins alternatives.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub const NARROWED_PREFIX: &str = "narrowed:";
 /// Result of a function or value of a constant without a declared type, as an expression that
 /// names only what its module declares or imports. `new api.Store()`, `open().next` and
 /// `{store:new Store();next:open();}` keep no arguments and no member without a value.
@@ -433,6 +438,13 @@ pub const TYPESCRIPT_UNION_FIELD_TYPE_PREFIX: &str = "typescript_union:v1:";
 /// Arm of a recorded union whose field may be absent, so code checks it before a call.
 #[cfg(feature = "lang-typescript")]
 pub const TYPESCRIPT_ABSENT_ARM: &str = "undefined";
+/// In front of a value that a variable is assigned behind its declaration: byte and line of the
+/// assignment, as `@120.7 host.pick()`.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub const ASSIGNED_PREFIX: &str = "@";
+/// Field name of the index signature that is the only member of an interface.
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub const INDEX_SIGNATURE: &str = "[key]";
 /// Symbol identity of a union alias, followed by `A|B`.
 pub const TYPESCRIPT_UNION_ALIAS_PREFIX: &str = "ts-union:";
 

@@ -2366,3 +2366,469 @@ fn a_method_read_as_a_value_is_used() -> TestResult {
 fn method_read(source: &str) -> String {
     format!("import {{ Hall, Low }} from './hall'\nexport {source}\n")
 }
+
+/// Checks bodies of `taken` against the members they reach and never reach.
+fn assert_bodies(root: &Path, head: &str, cases: &[(&str, &[&str], &[&str])]) -> TestResult {
+    for &(body, expected, absent) in cases {
+        write(root, &[("use.ts", &format!("{head}\n{body}\n"))])?;
+        assert_members(root, "taken", expected, absent)
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// A tested union keeps the alternatives that the test leaves, in the branch, in the other one and
+/// behind it.
+#[test]
+fn a_test_leaves_some_alternatives_of_a_union() -> TestResult {
+    let root = support::exclusive_dir("receiver-narrowing")?;
+    write(
+        &root,
+        &[
+            (
+                "units.ts",
+                "export class Disk { halt() {} }\nexport class Lamp { halt() {} }\nexport class Tape { halt() {} }\n\
+                 export type Unit = Disk | Lamp | Tape\n\
+                 export function isDisk(x: unknown): x is Disk { return true }\n\
+                 export function isPlain(x: unknown): boolean { return true }\n\
+                 export function assertDisk(x: unknown): asserts x is Disk {}\n\
+                 export function ensurePlain(x: unknown): void {}\n",
+            ),
+            (
+                "events.ts",
+                "export const Half = 'half'\nexport type HalfType = 'half'\n\
+                 export interface Open { kind: 'open'; go(): void }\n\
+                 export interface Shut { kind: 'shut' | 'gone'; go(): void }\n\
+                 export interface Tilt { kind: HalfType; go(): void }\n\
+                 export type Move = Open | Shut | Tilt\n",
+            ),
+        ],
+    )?;
+    let head = "import { Disk, Lamp, Unit, isDisk, isPlain, assertDisk, ensurePlain } from './units'\n\
+                import * as events from './events'\nimport type { Move } from './events'";
+    let (disk, lamp, tape) = ("halt units.ts:1", "halt units.ts:2", "halt units.ts:3");
+    let (open, shut, tilt) = ("go events.ts:3", "go events.ts:4", "go events.ts:5");
+    let all: &[&str] = &["units.ts:1?", "units.ts:2?", "units.ts:3?"];
+    assert_bodies(
+        &root,
+        head,
+        &[
+            (
+                "function taken(x: Unit) { if (isDisk(x)) x.halt() }",
+                &[disk],
+                &[lamp, tape, "?"],
+            ),
+            (
+                "function taken(x: Unit) { if (!isDisk(x)) return; x.halt() }",
+                &[disk],
+                &[lamp, tape],
+            ),
+            (
+                "function taken(x: Unit) { if (isDisk(x)) return; x.halt() }",
+                &[lamp, tape],
+                &[disk],
+            ),
+            (
+                "function taken(x: Unit) { assertDisk(x); x.halt() }",
+                &[disk],
+                &[lamp, tape],
+            ),
+            (
+                "function taken(x: Unit) { return isDisk(x) ? 1 : x.halt() }",
+                &[lamp, tape],
+                &[disk],
+            ),
+            (
+                "function taken(x: Unit) { if (x instanceof Disk || x instanceof Lamp) x.halt() }",
+                &[disk, lamp],
+                &[tape],
+            ),
+            (
+                "function taken(x: Unit) { if (x instanceof Disk) return; else x.halt() }",
+                &[lamp, tape],
+                &[disk],
+            ),
+            // Nothing is proven by a plain function, one side of `||` or a test of another name.
+            (
+                "function taken(x: Unit) { if (isPlain(x)) x.halt() }",
+                all,
+                &[],
+            ),
+            (
+                "function taken(x: Unit) { ensurePlain(x); x.halt() }",
+                all,
+                &[],
+            ),
+            (
+                "function taken(x: Unit, y: any) { if (isDisk(x) || y) x.halt() }",
+                all,
+                &[],
+            ),
+            (
+                "function taken(x: Unit, y: any) { if (isDisk(y)) x.halt() }",
+                all,
+                &[],
+            ),
+            (
+                "function taken(x: Unit) { if (isDisk(x)) { } x.halt() }",
+                all,
+                &[],
+            ),
+            (
+                "function taken(e: Move) { if (e.kind === 'open') e.go() }",
+                &[open],
+                &[shut, tilt, "?"],
+            ),
+            (
+                "function taken(e: Move) { if (e.kind !== 'open') e.go() }",
+                &[shut, tilt],
+                &[open],
+            ),
+            (
+                "function taken(e: Move) { if (e.kind === events.Half) e.go() }",
+                &[tilt],
+                &[open, shut],
+            ),
+            // `shut` can still be `gone`.
+            (
+                "function taken(e: Move) { if (e.kind !== 'gone') e.go() }",
+                &[open, shut, tilt],
+                &[],
+            ),
+            (
+                "function taken(e: Move) { switch (e.kind) { case 'open': e.go(); break; default: } }",
+                &[open],
+                &[shut, tilt],
+            ),
+            (
+                "function taken(e: Move) { switch (e.kind) { case 'open': case 'half': e.go() } }",
+                &[open, tilt],
+                &[shut],
+            ),
+            (
+                "function taken(e: Move) { switch (e.kind) { case 'open': return; default: e.go() } }",
+                &[shut, tilt],
+                &[open],
+            ),
+            (
+                "function taken(e: Move, y: any) { switch (e.kind) { case y: e.go() } }",
+                &[open, shut, tilt],
+                &[],
+            ),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Two names of one namespace are not two values: `Kind.DiskType` is the type of `Kind.Disk`.
+#[test]
+fn a_named_literal_is_compared_by_its_value() -> TestResult {
+    let root = support::exclusive_dir("receiver-named-literals")?;
+    write(
+        &root,
+        &[
+            (
+                "kinds.ts",
+                "export type DiskType = 'Disk'\nexport const Disk: DiskType = 'Disk'\n\
+                 export const Lamp = 'Lamp'\nexport type LampType = typeof Lamp\n",
+            ),
+            (
+                "nodes.ts",
+                "import type * as Kind from './kinds'\n\
+                 export class Disk { declare type: Kind.DiskType; halt() {} }\n\
+                 export class Lamp { declare type: Kind.LampType; halt() {} }\n",
+            ),
+        ],
+    )?;
+    let head = "import * as Kind from './kinds'\nimport { Disk, Lamp } from './nodes'";
+    let (disk, lamp) = ("halt nodes.ts:2", "halt nodes.ts:3");
+    assert_bodies(
+        &root,
+        head,
+        &[
+            (
+                "function taken(x: Disk | Lamp) { if (x.type === Kind.Disk) x.halt() }",
+                &[disk],
+                &[lamp],
+            ),
+            (
+                "function taken(x: Disk | Lamp) { if (x.type === Kind.Disk) return; x.halt() }",
+                &[lamp],
+                &[disk],
+            ),
+            (
+                "function taken(x: Disk | Lamp) { if (x.type === Kind.Other) x.halt() }",
+                &[disk, lamp],
+                &[],
+            ),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A variable without a first value is what its branches assign.
+#[test]
+fn a_late_variable_has_the_types_it_is_assigned() -> TestResult {
+    let root = support::exclusive_dir("receiver-late-values")?;
+    write(
+        &root,
+        &[(
+            "units.ts",
+            "export class Disk { halt() {} next() { return new Disk() } }\nexport class Lamp { halt() {} }\n\
+             export class Decoy { halt() {} }\nexport function pick(): Lamp { return new Lamp() }\n\
+             export class Host { pick(): Lamp { return new Lamp() } }\n",
+        )],
+    )?;
+    let head = "import { Disk, Lamp, Decoy, Host, pick } from './units'";
+    let (disk, lamp, decoy) = ("halt units.ts:1", "halt units.ts:2", "halt units.ts:3");
+    assert_bodies(
+        &root,
+        head,
+        &[
+            (
+                "function taken(f: any) { let e; if (f) e = new Lamp(); else e = new Disk(); e.halt() }",
+                &[disk, lamp],
+                &[decoy],
+            ),
+            (
+                "function taken(f: any) { let e = null; if (f) { e = pick() } e.halt() }",
+                &[lamp],
+                &[disk, decoy],
+            ),
+            (
+                "function taken(f: Disk) { let e = f; while (e) { e = e.next() } e.halt() }",
+                &[disk],
+                &[lamp, decoy],
+            ),
+            // The value is read where it is assigned.
+            (
+                "function taken(f: any) { let e; if (f) { const h = new Host(); e = h.pick() } e.halt() }",
+                &[lamp],
+                &[disk, decoy],
+            ),
+            // One value nobody knows leaves nothing.
+            (
+                "function taken(f: any) { let e; if (f) e = new Lamp(); else e = f(); e.halt() }",
+                &[],
+                &[disk, lamp, decoy],
+            ),
+            (
+                "function taken(f: any) { let e; for (e of f) { } if (f) e = new Lamp(); e.halt() }",
+                &[],
+                &[disk, decoy],
+            ),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// `T` of a generic callback is what the container in front of it holds.
+#[test]
+fn a_generic_callback_receives_what_the_container_holds() -> TestResult {
+    let root = support::exclusive_dir("receiver-generic-callbacks")?;
+    write(
+        &root,
+        &[(
+            "units.ts",
+            "export class Disk { halt() {} }\nexport class Decoy { halt() {} }\n\
+             export interface Dict<T> { [name: string]: T }\nexport interface View<T> { readonly [name: string]: T }\n\
+             export type Disks = Dict<Disk>\n\
+             export interface Sized<T> { [name: string]: T; size: number }\n\
+             export function mapValue<T, V>(of: View<T>, run: (value: T, key: string) => V): Dict<V> { return {} }\n\
+             export function each<T>(of: readonly T[], run: (value: T) => void): void {}\n\
+             export function tell<T>(of: Dict<T>, run: (value: Event) => void): void {}\n\
+             export class Hall { getDisks(): Disks { return {} } }\n",
+        )],
+    )?;
+    let head = "import { Disk, Dict, Disks, Hall, Sized, mapValue, each, tell } from './units'";
+    let (disk, decoy) = ("halt units.ts:1", "halt units.ts:2");
+    assert_bodies(
+        &root,
+        head,
+        &[
+            (
+                "function taken(m: Disks) { mapValue(m, (d) => d.halt()) }",
+                &[disk],
+                &[decoy],
+            ),
+            (
+                "function taken(h: Hall) { mapValue(h.getDisks(), (d) => d.halt()) }",
+                &[disk],
+                &[decoy],
+            ),
+            (
+                "function taken(m: Record<string, Disk>) { mapValue(m, (d) => d.halt()) }",
+                &[disk],
+                &[decoy],
+            ),
+            (
+                "function taken(m: Disk[]) { each(m, (d) => d.halt()) }",
+                &[disk],
+                &[decoy],
+            ),
+            (
+                "function taken(m: Dict<Disk>, k: string) { m[k].halt() }",
+                &[disk],
+                &[decoy],
+            ),
+            // The key, a parameter with its own type and a mixed interface say nothing.
+            (
+                "function taken(m: Disks) { mapValue(m, (_, d) => d.halt()) }",
+                &[],
+                &[disk, decoy],
+            ),
+            (
+                "function taken(m: Disks) { tell(m, (d) => d.halt()) }",
+                &[],
+                &[disk, decoy],
+            ),
+            (
+                "function taken(m: Dict<string>) { mapValue(m, (d) => d.halt()) }",
+                &[],
+                &[disk, decoy],
+            ),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// `await load()` is the module that `const load = () => import(..)` names.
+#[test]
+fn a_function_that_only_imports_stands_for_the_module() -> TestResult {
+    let root = support::exclusive_dir("receiver-loaders")?;
+    write(
+        &root,
+        &[
+            (
+                "page.ts",
+                "export function render() {}\nexport class Page { open() {} }\n",
+            ),
+            ("decoy.ts", "export class Decoy { render() {} open() {} }\n"),
+        ],
+    )?;
+    let head =
+        "const load = () => import('./page')\nfunction loadPage() { return import('./page') }";
+    assert_bodies(
+        &root,
+        head,
+        &[
+            (
+                "async function taken() { const { render } = await load(); render() }",
+                &["render page.ts:1"],
+                &["decoy.ts"],
+            ),
+            (
+                "async function taken() { const { render: draw } = await loadPage(); draw() }",
+                &["render page.ts:1"],
+                &["decoy.ts"],
+            ),
+            (
+                "async function taken() { const page = await load(); page.render() }",
+                &["render page.ts:1"],
+                &["decoy.ts"],
+            ),
+            (
+                "async function taken(load: any) { const { render } = await load(); render() }",
+                &[],
+                &["page.ts", "decoy.ts"],
+            ),
+            (
+                "async function taken(x: any) { const { render } = await x.load(); render() }",
+                &[],
+                &["page.ts", "decoy.ts"],
+            ),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A class that a constant holds is a class: it has members, a base and instances.
+#[test]
+fn a_class_held_by_a_constant_is_a_class() -> TestResult {
+    let root = support::exclusive_dir("receiver-class-values")?;
+    write(
+        &root,
+        &[(
+            "router.ts",
+            "export class Router<T> { add() {} on() {} }\nexport class Decoy { add() {} on() {} }\n",
+        )],
+    )?;
+    let head = "import { Router } from './router'";
+    let (router, decoy) = ("router.ts:1", "router.ts:2");
+    assert_bodies(
+        &root,
+        head,
+        &[
+            (
+                "const Exporter = class<T> extends Router<T> { run() { this.add() } }\n\
+                 function taken() { new Exporter<string>().on() }",
+                &["on router.ts:1"],
+                &[decoy],
+            ),
+            (
+                "function taken() { const Local = class extends Router<string> {}; const r = new Local(); r.add() }",
+                &["add router.ts:1"],
+                &[decoy],
+            ),
+            (
+                "const Exporter = make(class extends Router<string> {})\nfunction taken() { new Exporter().on() }",
+                &[],
+                &[router, decoy],
+            ),
+        ],
+    )?;
+    write(
+        &root,
+        &[(
+            "use.ts",
+            "import { Router } from './router'\nexport const Exporter = class extends Router<string> { taken() { this.add() } }\n",
+        )],
+    )?;
+    assert_members(&root, "taken", &["add router.ts:1"], &[decoy, "?"])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// `const { open } = Deno` takes a member out of a namespace that every file sees.
+#[test]
+fn a_member_taken_out_of_a_global_namespace_is_followed() -> TestResult {
+    let root = support::exclusive_dir("receiver-global-members")?;
+    write(
+        &root,
+        &[
+            (
+                "deno.d.ts",
+                "declare namespace Deno {\n  export function open(path: string): void\n}\n",
+            ),
+            ("decoy.ts", "export class Decoy { open() {} }\n"),
+        ],
+    )?;
+    assert_bodies(
+        &root,
+        "",
+        &[
+            (
+                "export function taken() { const { open } = Deno; open('x') }",
+                &["open deno.d.ts:2"],
+                &["decoy.ts"],
+            ),
+            (
+                "export function taken() { return Deno.open }",
+                &["open deno.d.ts:2"],
+                &["decoy.ts"],
+            ),
+            (
+                "export function taken(Deno: any) { const { open } = Deno; open('x') }",
+                &[],
+                &["deno.d.ts", "decoy.ts"],
+            ),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

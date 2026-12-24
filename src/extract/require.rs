@@ -40,7 +40,7 @@ pub(super) struct Modules<'s> {
 
 /// Reads the text of the grammar path, which has no tokens of its own.
 pub(super) fn read_source<'s>(path: &str, source: &'s [u8]) -> Modules<'s> {
-    if !applies(path, source) {
+    if !applies(path, source) && !wraps_imports(source) {
         return Modules::default();
     }
     let Ok(text) = std::str::from_utf8(source) else {
@@ -57,13 +57,30 @@ fn applies(path: &str, source: &[u8]) -> bool {
             .any(|word| memchr::memmem::find(source, word).is_some())
 }
 
+/// Whether a function may do nothing but load a module: `() => import("./page")`.
+fn wraps_imports(source: &[u8]) -> bool {
+    [&b"=> import("[..], b"return import("]
+        .iter()
+        .any(|word| memchr::memmem::find(source, word).is_some())
+}
+
 pub(super) fn read<'s>(path: &str, source: &'s str, tokens: &[Token]) -> Modules<'s> {
-    if !applies(path, source.as_bytes()) {
+    let requires = applies(path, source.as_bytes());
+    let wraps = wraps_imports(source.as_bytes());
+    if !requires && !wraps {
         return Modules::default();
     }
-    Reader::new(source, tokens)
-        .and_then(|reader| reader.modules())
-        .unwrap_or_default()
+    let Some(reader) = Reader::new(source, tokens) else {
+        return Modules::default();
+    };
+    let mut modules = match requires {
+        true => reader.modules().unwrap_or_default(),
+        false => Modules::default(),
+    };
+    if wraps {
+        modules.names.extend(reader.loaded_names());
+    }
+    modules
 }
 
 /// The tokens without comments, the partner of each bracket and what the bracket is for.
@@ -322,6 +339,83 @@ impl<'s> Reader<'s> {
         found.stable = self.stable(aliases);
         self.exports(&mut found);
         Some(found)
+    }
+
+    /// `const { render } = await load()` with `const load = () => import("./page")`.
+    fn loaded_names(&self) -> Vec<DynamicName> {
+        let mut loaders: FastMap<&str, (&str, usize)> = FastMap::default();
+        for at in 0..self.tokens.len() {
+            if let Some((name, spec)) = self.loader(at) {
+                loaders.insert(name, (spec, 0));
+            }
+        }
+        if loaders.is_empty() {
+            return Vec::new();
+        }
+        for at in 0..self.tokens.len() {
+            if self.is_variable(at)
+                && let Some((_, meanings)) = loaders.get_mut(self.text(at))
+            {
+                *meanings += usize::from(self.is_bound(at));
+            }
+        }
+        let mut found = Modules::default();
+        let mut whole = Vec::new();
+        for at in 3..self.tokens.len() {
+            if self.text(at) == "await"
+                && self.assigns(at - 1)
+                && self.text(at + 2) == "("
+                && self.text(at + 3) == ")"
+                && let Some(&(spec, 1)) = loaders.get(self.text(at + 1))
+            {
+                let known = found.bound.len();
+                self.required_names(at - 2, spec, at + 4, &mut found, &mut Vec::new());
+                if found.bound.len() > known {
+                    whole.push(DynamicName {
+                        spec: spec.into(),
+                        name: "*".into(),
+                        alias: Some(self.text(at - 2).into()),
+                        byte: self.tokens[at - 2].start as usize,
+                        line: self.tokens[at - 2].line,
+                    });
+                }
+            }
+        }
+        found.names.extend(whole);
+        found.names
+    }
+
+    /// Name and module of the function without parameters around the `import` at `at`.
+    fn loader(&self, at: usize) -> Option<(&'s str, &'s str)> {
+        if self.text(at) != "import" || self.text(at + 1) != "(" || self.text(at + 3) != ")" {
+            return None;
+        }
+        let spec = self.literal(at + 2)?;
+        let empty = |close: usize| self.text(close) == ")" && self.before(close) == "(";
+        if self.before(at) == ">" {
+            // `const load = async () => import(..)`
+            let close = at.checked_sub(3)?;
+            let mut sign = close.checked_sub(2)?;
+            if self.text(sign) == "async" {
+                sign = sign.checked_sub(1)?;
+            }
+            let name = sign.checked_sub(1)?;
+            let whole = empty(close)
+                && self.follows(close + 1, "=>")
+                && self.assigns(sign)
+                && self.before(name) == "const"
+                && (self.ends(at + 4) || self.text(at + 4) == ",");
+            return whole.then(|| (self.text(name), spec));
+        }
+        // `function load() { return import(..) }`
+        let brace = at.checked_sub(2)?;
+        let name = brace.checked_sub(3)?;
+        let whole = self.before(at) == "return"
+            && self.text(brace) == "{"
+            && empty(brace - 1)
+            && self.before(name) == "function"
+            && self.pair[brace] <= at + 5;
+        whole.then(|| (self.text(name), spec))
     }
 
     /// The names that the declarator ending at `last` binds to the module `spec`.
