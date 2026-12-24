@@ -92,6 +92,55 @@ pub fn line_note(
     (note, rest)
 }
 
+/// Closes a truncated answer of `render(all, budget)` with the flags and the size that show the
+/// rest: `+22 more: --all -b 640`. Without them the reader could only guess a larger budget, and
+/// a section cap would stay.
+pub fn with_rest(
+    json: bool,
+    budget: usize,
+    all: bool,
+    render: impl Fn(bool, usize) -> String,
+) -> String {
+    /// Tokens of the longest ending.
+    const ENDING: usize = 12;
+    let answer = render(all, budget);
+    let cut = |line: &str| {
+        let count = line.strip_prefix('+').map(|rest| {
+            let digits = rest.trim_start_matches(|ch: char| ch.is_ascii_digit());
+            digits.len() < rest.len() && (digits.is_empty() || digits.starts_with(" more"))
+        });
+        count == Some(true) || line.starts_with("{\"t\":\"more\"")
+    };
+    if budget < 4 * ENDING || !answer.lines().any(cut) {
+        return answer;
+    }
+    let whole = render(true, usize::MAX / output::BYTES_PER_TOKEN);
+    let size = whole.len().div_ceil(output::BYTES_PER_TOKEN) + ENDING;
+    let close = |answer: &str| {
+        let body = answer.strip_suffix('\n').unwrap_or(answer);
+        let last = body.lines().next_back().unwrap_or_default();
+        match (json, cut(last)) {
+            (false, true) => format!("{body}: --all -b {size}\n"),
+            (false, false) => format!("{body}\n+more: --all -b {size}\n"),
+            (true, true) => {
+                let open = body.strip_suffix('}').unwrap_or(body);
+                format!("{open},\"all\":{size}}}\n")
+            }
+            (true, false) => format!("{body}\n{{\"t\":\"more\",\"all\":{size}}}\n"),
+        }
+    };
+    let closed = close(&answer);
+    if closed.len() <= budget * output::BYTES_PER_TOKEN {
+        return closed;
+    }
+    let closed = close(&render(all, budget - ENDING));
+    if closed.len() <= budget * output::BYTES_PER_TOKEN {
+        closed
+    } else {
+        answer
+    }
+}
+
 /// The members of a type and of the types nested in it, sorted. Whoever uses one uses the type.
 pub(super) fn members_within(index: &Index, owner: u32) -> Vec<u32> {
     let is_type =

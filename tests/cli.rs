@@ -2235,6 +2235,137 @@ fn a_cited_line_with_several_declarations_names_the_others() -> TestResult {
     Ok(())
 }
 
+/// Who depends on a file: the users of its declarations, then whoever only imports it.
+#[test]
+fn a_file_as_target_names_its_users_and_importers() -> TestResult {
+    let dir = TempDir::new("file-target")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    dir.write(
+        "repo/store.ts",
+        "export function open() { return inner(); }\nfunction inner() { return 1; }\n",
+    )?;
+    dir.write(
+        "repo/caller.ts",
+        "import { open } from './store';\nexport function start() { return open(); }\n",
+    )?;
+    dir.write(
+        "repo/setup.ts",
+        "import './store';\nexport const ready = true;\n",
+    )?;
+    dir.write(
+        "repo/store.test.ts",
+        "import { open } from './store';\ntest('opens', () => { open(); });\n",
+    )?;
+    dir.write("repo/other.ts", "export function alone() {}\n")?;
+    let answer = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let output = run_in(&root, &index, args)?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let impact = answer(&["impact", "store.ts"])?;
+    for wanted in ["< 1 start caller.ts:2", "< 1 setup.ts:1", "store.test.ts"] {
+        assert!(impact.contains(wanted), "{wanted}: {impact}");
+    }
+    // The caller is listed by its function, and what the file uses itself is no dependent.
+    for absent in ["caller.ts:1", "inner", "< 1 open", "other.ts", "omitted"] {
+        assert!(!impact.contains(absent), "{absent}: {impact}");
+    }
+    let card = answer(&["show", "store.ts"])?;
+    for wanted in ["< caller.ts:1 imports", "< setup.ts:1 imports"] {
+        assert!(card.contains(wanted), "{wanted}: {card}");
+    }
+    let alone = answer(&["impact", "other.ts"])?;
+    assert!(alone.contains("no indexed incoming edges"), "{alone}");
+    Ok(())
+}
+
+/// The flags that close a truncated answer show the rest at once, within the size they name.
+#[test]
+fn a_truncated_answer_names_the_call_that_shows_the_rest() -> TestResult {
+    let dir = TempDir::new("rest-route")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    let mut source = String::from("def step():\n    return 1\n\n");
+    for number in 0..40 {
+        source.push_str(&format!("def job_{number}():\n    return step()\n\n"));
+    }
+    dir.write("repo/app.py", &source)?;
+    let answer = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let output = run_in(&root, &index, args)?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    // The card of a file lists 30 declarations and names the call for all of them.
+    let card = answer(&["show", "app.py", "-b", "5000"])?;
+    let (_, size) = card
+        .trim_end()
+        .rsplit_once("+11 more: --all -b ")
+        .ok_or(card.clone())?;
+    let whole = answer(&["show", "app.py", "--all", "-b", size])?;
+    let declared = |text: &str| text.lines().filter(|line| line.contains("def ")).count();
+    assert_eq!((declared(&card), declared(&whole)), (30, 41), "{whole}");
+    for command in ["show", "impact"] {
+        for (budget, json) in [
+            ("1200", false),
+            ("1200", true),
+            ("90", false),
+            ("150", true),
+        ] {
+            let mut args = vec![command, "step", "-b", budget];
+            if json {
+                args.push("--json");
+            }
+            let first = answer(&args)?;
+            assert!(first.len() <= budget.parse::<usize>()? * 3, "{first}");
+            let last = first.lines().last().unwrap_or_default();
+            let (count, size) = if json {
+                let field = |name: &str| {
+                    let rest = last.split(name).nth(1).unwrap_or_default();
+                    rest.split(|ch: char| !ch.is_ascii_digit())
+                        .next()
+                        .unwrap_or_default()
+                };
+                (field("\"n\":"), field("\"all\":"))
+            } else {
+                let (count, size) = last.split_once(": --all -b ").ok_or(last.to_owned())?;
+                (
+                    count
+                        .trim_start_matches('+')
+                        .split(' ')
+                        .next()
+                        .unwrap_or_default(),
+                    size,
+                )
+            };
+            let count: usize = count.parse()?;
+            let users = |text: &str| text.lines().filter(|line| line.contains("job_")).count();
+            assert_eq!(users(&first) + count, 40, "{args:?}: {first}");
+            args[3] = size;
+            args.push("--all");
+            let rest = answer(&args)?;
+            let rows = |text: &str| {
+                let mut rows: Vec<String> = text
+                    .lines()
+                    .filter(|line| line.starts_with("< ") || line.contains("\"rel\":\"in\""))
+                    .map(str::to_owned)
+                    .collect();
+                rows.sort();
+                rows.dedup();
+                rows.len()
+            };
+            assert_eq!(rows(&rest), 40, "{args:?}: {rest}");
+            // Only the use sites of `show --all` may still wait behind the card.
+            let last = rest.lines().last().unwrap_or_default();
+            assert!(
+                command == "show" || !last.contains("more"),
+                "{args:?}: {last}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A caller that uses a symbol on several lines names them, so an edit misses none.
 #[test]
 fn a_relation_names_the_further_lines_of_its_use() -> TestResult {

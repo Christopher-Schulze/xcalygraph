@@ -191,13 +191,17 @@ fn run_query(
                 resolved => resolved?,
             };
             let (note, budget) = query::line_note(index, args, &[node], json, budget(1200));
-            let show = query::show::ShowOptions {
-                depth: options.depth.unwrap_or(1),
-                all: options.all,
-                json,
-                budget,
+            let card = |all: bool, budget: usize| {
+                let show = query::show::ShowOptions {
+                    depth: options.depth.unwrap_or(1),
+                    all,
+                    sites: options.all,
+                    json,
+                    budget,
+                };
+                query::show::render(index, filter, node, &show)
             };
-            Ok(query::show::render(index, filter, node, &show) + &note)
+            Ok(query::with_rest(json, budget, options.all, card) + &note)
         }
         CommandName::Impact => {
             // `--exact` shows no co-change: history is an inference and needs no git run.
@@ -208,6 +212,7 @@ fn run_query(
                 root,
                 store: &workspace.store,
                 depth: options.depth.unwrap_or(3),
+                all: options.all,
                 json,
                 budget: budget(1500),
                 history: history.as_ref(),
@@ -238,8 +243,15 @@ fn run_query(
             }
             let targets = query::impact::named(index, filter, args, json, ambiguity)?;
             let (note, budget) = query::line_note(index, args, &targets, json, impact.budget);
-            let impact = query::impact::ImpactOptions { budget, ..impact };
-            Ok(query::impact::render_names(index, filter, targets, &impact) + &note)
+            let answer = |all: bool, budget: usize| {
+                let impact = query::impact::ImpactOptions {
+                    all,
+                    budget,
+                    ..impact
+                };
+                query::impact::render_names(index, filter, &targets, &impact)
+            };
+            Ok(query::with_rest(json, budget, options.all, answer) + &note)
         }
         CommandName::Audit => {
             let history = audit_history(root, &workspace.store, options.read_only);

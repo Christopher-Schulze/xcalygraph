@@ -105,7 +105,7 @@ struct Move<'a> {
     signature_changed: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct DiffOutput<'a> {
     removed: &'a [RevisionLocation<'a>],
     moved: &'a [Move<'a>],
@@ -119,6 +119,8 @@ pub struct ImpactOptions<'a> {
     /// Fact shards for current definitions and surviving references.
     pub store: &'a crate::infra::store::Store,
     pub depth: usize,
+    /// Lift the section caps.
+    pub all: bool,
     pub json: bool,
     pub budget: usize,
     /// Git history of this HEAD, when available: files that keep changing with the target.
@@ -207,15 +209,21 @@ pub fn named(
 pub fn render_names(
     index: &Index,
     filter: &Filter,
-    targets: Vec<u32>,
+    targets: &[u32],
     options: &ImpactOptions,
 ) -> String {
     let targets: Vec<Target> = targets
-        .into_iter()
-        .map(|node| Target {
+        .iter()
+        .map(|&node| Target {
             node,
             note: String::new(),
-            seeds: super::members_within(index, node),
+            seeds: match index.node(node) {
+                // A file stands for everything it declares.
+                Node::File(file) => {
+                    (file.first_symbol..file.first_symbol + file.symbol_count).collect()
+                }
+                Node::Symbol(_) => super::members_within(index, node),
+            },
         })
         .collect();
     render(index, filter, &targets, DiffOutput::default(), options)
@@ -1399,13 +1407,13 @@ fn render(
     options: &ImpactOptions,
 ) -> String {
     let DiffOutput {
-        removed,
-        moved,
         survivors,
         incomplete,
-        path_only,
+        ..
     } = diff;
     let mut writer = Writer::new(options.json, options.budget);
+    let cap = |lines: usize| if options.all { usize::MAX } else { lines };
+    let run_lines_cap = cap(RUN_LINES);
     let incomplete_current: BTreeSet<&str> = incomplete
         .iter()
         .filter_map(|(path, side)| (*side == "current").then_some(*path))
@@ -1497,6 +1505,34 @@ fn render(
             break;
         }
     }
+    // Whoever imports a named file depends on it, whatever it uses of it. A file whose use is
+    // already listed is not repeated.
+    let mut listed: BTreeSet<&str> = affected
+        .iter()
+        .map(|&(_, node, _)| node)
+        .chain(tests.keys().copied())
+        .map(|node| index.path_of(node))
+        .collect();
+    for target in targets
+        .iter()
+        .filter(|target| matches!(index.node(target.node), Node::File(_)))
+    {
+        for edge in index.derived.incoming(target.node) {
+            if edge.kind() != EdgeKind::Imports
+                || !filter.edge(edge)
+                || target_nodes.contains(&edge.node)
+                || !filter.includes(index, edge.node)
+                || !listed.insert(index.path_of(edge.node))
+            {
+                continue;
+            }
+            if is_test(index, edge.node) {
+                tests.insert(edge.node, edge.is_exact());
+            } else {
+                affected.push((1, edge.node, edge.is_exact()));
+            }
+        }
+    }
     let rank = |node: u32| match index.node(node) {
         Node::Symbol(symbol) => symbol.rank,
         Node::File(_) => 0.0,
@@ -1527,7 +1563,7 @@ fn render(
     };
     let wanted: usize = commands
         .iter()
-        .take(RUN_LINES)
+        .take(run_lines_cap)
         .map(|(_, compact)| run_size(compact))
         .sum();
     let reserved = writer.reserve(
@@ -1538,15 +1574,7 @@ fn render(
                 / 2,
         ),
     );
-    write_changes(
-        index,
-        &mut writer,
-        targets,
-        removed,
-        moved,
-        incomplete,
-        path_only,
-    );
+    write_changes(index, &mut writer, targets, diff, cap(CHANGED_LINES));
     if !target_nodes.is_empty() && affected.is_empty() {
         super::write_inbound_note(
             index,
@@ -1557,7 +1585,7 @@ fn render(
         );
     }
     for (shown, (depth, node, exact)) in affected.iter().enumerate() {
-        if shown >= AFFECTED_LINES {
+        if shown >= cap(AFFECTED_LINES) {
             more(&mut writer, affected.len() - shown, "affected");
             break;
         }
@@ -1565,8 +1593,13 @@ fn render(
         let path = index.path_of(*node);
         let line = index.line_of(*node);
         let mark = if *exact { "" } else { "?" };
+        let user = if label == path {
+            format!("< {depth}")
+        } else {
+            format!("< {depth} {}", index.short_label(*node))
+        };
         writer.location_line(
-            &format!("< {depth} {}", index.short_label(*node)),
+            &user,
             path,
             line,
             mark,
@@ -1585,7 +1618,7 @@ fn render(
         );
     }
     for (shown, (&test, &exact)) in tests.iter().enumerate() {
-        if shown >= TEST_LINES {
+        if shown >= cap(TEST_LINES) {
             more(&mut writer, tests.len() - shown, "tests");
             break;
         }
@@ -1627,9 +1660,9 @@ fn render(
         );
     }
     writer.release(reserved);
-    let shown_commands = commands.len().min(RUN_LINES);
+    let shown_commands = commands.len().min(run_lines_cap);
     for (shown, (precise, compact)) in commands.iter().enumerate() {
-        if shown >= RUN_LINES {
+        if shown >= run_lines_cap {
             more(&mut writer, commands.len() - shown, "run commands");
             break;
         }
@@ -1660,13 +1693,18 @@ fn write_changes(
     index: &Index,
     writer: &mut Writer,
     targets: &[Target],
-    removed: &[RevisionLocation<'_>],
-    moved: &[Move<'_>],
-    incomplete: &[(&str, &str)],
-    path_only: &[(String, &'static str)],
+    diff: DiffOutput<'_>,
+    cap: usize,
 ) {
+    let DiffOutput {
+        removed,
+        moved,
+        incomplete,
+        path_only,
+        ..
+    } = diff;
     let note_count = incomplete.len() + path_only.len();
-    for shown in 0..note_count.min(CHANGED_LINES) {
+    for shown in 0..note_count.min(cap) {
         let (path, message) = if shown < path_only.len() {
             let (path, name) = &path_only[shown];
             (path.as_str(), (*name).to_owned())
@@ -1683,14 +1721,14 @@ fn write_changes(
             ],
         );
     }
-    if note_count > CHANGED_LINES {
-        more(writer, note_count - CHANGED_LINES, "diff notes");
+    if note_count > cap {
+        more(writer, note_count - cap, "diff notes");
     }
     // Code changes first; config, docs and other files after.
     let mut ordered: Vec<&Target> = targets.iter().collect();
     ordered.sort_by_key(|target| !matches!(index.node(target.node), Node::Symbol(_)));
     for (shown, target) in ordered.iter().enumerate() {
-        if shown >= CHANGED_LINES {
+        if shown >= cap {
             more(writer, ordered.len() - shown, "changed");
             break;
         }

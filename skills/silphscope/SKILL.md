@@ -13,7 +13,7 @@ Queries build and refresh a central temporary graph on demand, no LLM. Check `pa
 - Where/how: name the symbol that performs the behavior, not its constructor, helper or callee.
 - Known caller, symbol or test: `silphscope show NAME`. `--all` lists every use (`@`, `+N` file byte).
 - New codebase or directory: `map` first.
-- Who breaks? `impact NAME` or `impact --diff`. Review with `audit`. `path FROM TO` follows dependencies (test calls too). `<` is reverse.
+- Who breaks? `impact NAME`, `impact FILE`, `impact --diff`. Review with `audit`. `path FROM TO` follows dependencies (test calls too). `<` is reverse.
 - Inside documents (Markdown, PDF, Office): `find`; hits name section or page.
 - Exact text, config values, logs: `rg` or a read.
 
@@ -32,6 +32,6 @@ Flags: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,method`, `--exact` (d
 - Under each path, `<line> <signature>` becomes `<line> <name>` after two hits. `:N` reuses the last file. `:5,9+2`: also used on line 9 and 2 more. Use `path:line` as NAME. Top hit details include `<line> <code>`, `+N lines` omitted, `<` caller, `>` callee, `t` test, `r` run command.
 - Card: `m` member, `<m` its user, `f` fields, `^` supertype, `v` implementation, `t` test, `t2` via caller (JSON `n` 1/2, `@2` test to caller, `@` caller to target), `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
 - `impact`: `t` test reaching the change, `r` its test command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.
-- `+N more` means truncated. Narrow with `-p`/`-k` or raise `-b`. JSON `find` names hits after two in `hits`.
+- `+N more`: truncated. `: --all -b N` shows the rest in N tokens, else narrow by `-p`/`-k` or raise `-b`.
 
 Exit codes: 0 answer, 2 usage error, 3 ambiguous NAME (repeat with a candidate), 4 no match. 5 stale (`--read-only`): rerun without it.

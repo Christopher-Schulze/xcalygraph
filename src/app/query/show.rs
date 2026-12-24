@@ -25,7 +25,10 @@ struct EdgeDisplay<'a> {
 
 pub struct ShowOptions {
     pub depth: usize,
+    /// Lift the section caps.
     pub all: bool,
+    /// List every use site behind the card.
+    pub sites: bool,
     pub json: bool,
     pub budget: usize,
 }
@@ -37,6 +40,16 @@ const INCOMING: [EdgeKind; 6] = [
     EdgeKind::Runs,
     EdgeKind::Queries,
     EdgeKind::Embeds,
+];
+/// A file is used by whoever imports it.
+const INCOMING_FILE: [EdgeKind; 7] = [
+    EdgeKind::Calls,
+    EdgeKind::Uses,
+    EdgeKind::References,
+    EdgeKind::Runs,
+    EdgeKind::Queries,
+    EdgeKind::Embeds,
+    EdgeKind::Imports,
 ];
 const OUTGOING: [EdgeKind; 8] = [
     EdgeKind::Calls,
@@ -56,14 +69,14 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
     } else {
         SECTION_LINES
     };
-    header(index, filter, &mut writer, node);
+    header(index, filter, &mut writer, node, cap);
     let has_subtypes = if let Node::Symbol(_) = index.node(node) {
         members(index, filter, &mut writer, node, cap);
         for part in index.derived.interface_parts(node) {
             if part == node || !filter.node(index, part) {
                 continue;
             }
-            header(index, filter, &mut writer, part);
+            header(index, filter, &mut writer, part, cap);
             members(index, filter, &mut writer, part, cap);
         }
         let mut supertypes: Vec<_> = index
@@ -141,7 +154,7 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
     let tests = tests_of(index, filter, node);
     write_tests(index, &mut writer, &tests, cap, 0);
     envs(index, filter, &mut writer, node, cap);
-    if options.all {
+    if options.sites {
         direct_sites(index, filter, &mut writer, node);
     }
     if !has_subtypes && !has_incoming && !used_through_members && tests.is_empty() {
@@ -389,7 +402,7 @@ fn direct_sites(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) 
     }
 }
 
-fn header(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) {
+fn header(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, cap: usize) {
     match index.node(node) {
         Node::Symbol(symbol) => {
             let path = index.path_of(node);
@@ -455,7 +468,7 @@ fn header(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) {
                 })
                 .collect();
             for (shown, symbol) in top.iter().enumerate() {
-                if shown >= SECTION_LINES * 3 {
+                if shown >= cap.saturating_mul(3) {
                     writer.skip(top.len() - shown);
                     break;
                 }
@@ -766,6 +779,7 @@ fn traverse(
     direction: Direction,
 ) -> bool {
     let (marker, rel, kinds): (&str, &str, &[EdgeKind]) = match direction {
+        Direction::In if matches!(index.node(node), Node::File(_)) => ("<", "in", &INCOMING_FILE),
         Direction::In => ("<", "in", &INCOMING),
         Direction::Out => (">", "out", &OUTGOING),
     };

@@ -23,6 +23,7 @@ fn measure_query_compute() -> Result<(), Box<dyn Error>> {
     let show_options = show::ShowOptions {
         depth: 1,
         all: false,
+        sites: false,
         json: false,
         budget: 1200,
     };

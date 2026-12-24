@@ -216,7 +216,8 @@ fn compact_run_command_survives_many_targets_with_an_accurate_cut_count() -> Tes
         let cut: usize = if json {
             last.split("\"n\":")
                 .nth(1)
-                .and_then(|s| s.trim_end_matches('}').parse().ok())
+                .and_then(|s| s.split(|ch: char| !ch.is_ascii_digit()).next())
+                .and_then(|s| s.parse().ok())
         } else {
             last.strip_prefix('+')
                 .and_then(|s| s.split_whitespace().next())
