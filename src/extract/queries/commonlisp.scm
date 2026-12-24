@@ -2,6 +2,15 @@
 
 (defun (defun_header keyword: (defun_keyword) @_defun function_name: [(sym_lit) (package_lit)] @name)
   (#match? @_defun "^(?i)(defun|defgeneric|defmethod)$")) @definition.function
+; `(defmethod (setf name) (value (row row)) ..)`
+(defun (defun_header keyword: (defun_keyword) @_defun function_name: (list_lit . (sym_lit) @_setf . (sym_lit)) @name)
+  (#match? @_defun "^(?i)(defun|defgeneric|defmethod)$")
+  (#match? @_setf "^(?i)setf$")) @definition.function
+; `(name :accessor row-name)` of a class makes the function `row-name`.
+(list_lit . (sym_lit) @_defclass . (sym_lit) . (list_lit)
+  . (list_lit (list_lit (kwd_lit) @_accessor . (sym_lit) @name) @definition.method)
+  (#match? @_defclass "^(?i)(defclass|define-condition)$")
+  (#match? @_accessor "^(?i):(accessor|reader)$"))
 (defun (defun_header keyword: (defun_keyword) @_defmacro function_name: [(sym_lit) (package_lit)] @name)
   (#match? @_defmacro "^(?i)defmacro$")) @definition.macro
 (list_lit . (sym_lit) @_defclass . (sym_lit) @name (#match? @_defclass "^(?i)(defclass|define-condition)$")) @definition.class

@@ -167,6 +167,12 @@ impl Symbol {
 /// End of the signature of a Zig file that is a type itself.
 pub const ZIG_FILE_TYPE: &str = "@This()";
 
+/// Qualifiers of Common Lisp uses: the class of `(make-instance 'row)`, the methods behind
+/// `(defgeneric load ..)` and, with the package behind it, the function of `#'rows:load`.
+pub const LISP_CLASS: &str = "silphscope:lisp-class";
+pub const LISP_DISPATCH: &str = "silphscope:lisp-dispatch";
+pub const LISP_FUNCTION: &str = "silphscope:lisp-function:";
+
 /// Qualifier of an R call through a generic function: `UseMethod("format")`.
 pub const R_DISPATCH: &str = "silphscope:r-dispatch";
 

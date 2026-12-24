@@ -25,6 +25,7 @@ mod julia;
 mod julia_methods;
 mod jvm;
 mod known;
+mod lisp;
 pub mod modules;
 #[cfg(feature = "lang-ocaml")]
 mod ocaml;
@@ -83,7 +84,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 271;
+pub const RESOLVE_VERSION: u32 = 272;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3747,6 +3748,14 @@ impl<'a> Index<'a> {
             {
                 outcome = chosen;
             }
+            if file_type == Some(FileType::Lisp)
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && matches!(outcome, Outcome::External | Outcome::Unresolved)
+                && let Some(made) = self.lisp_made(file, imports, reference)
+            {
+                outcome = made;
+            }
             #[cfg(feature = "lang-ocaml")]
             if file_type == Some(FileType::OCaml)
                 && matches!(reference.kind, RefKind::Call | RefKind::Value)
@@ -3791,7 +3800,12 @@ impl<'a> Index<'a> {
             }
             // `hook(1)`, `handlers[Open](x)`: the function a variable holds is unknown, the
             // variable is used.
-            let mut holds = false;
+            // `#'load` names a Common Lisp function without calling it.
+            let mut holds = file_type == Some(FileType::Lisp)
+                && reference
+                    .qualifier
+                    .as_deref()
+                    .is_some_and(|qualifier| qualifier.starts_with(facts::LISP_FUNCTION));
             // Ruby writes a constant like a class: `LIMIT`, `Limits::MAX`. PHP keeps functions and
             // constants apart: `limit()` never names a constant.
             if ((reference.kind == RefKind::Call && file_type != Some(FileType::Php))
@@ -5138,6 +5152,9 @@ impl<'a> Index<'a> {
         if reference.qualifier.as_deref() == Some(facts::R_DISPATCH) {
             return self.r_dispatch(file, &reference.name);
         }
+        if let Some(outcome) = self.lisp_marked(file, imports, reference) {
+            return outcome;
+        }
         if matches!(reference.kind, RefKind::Type | RefKind::Inherit)
             && reference.qualifier.is_none()
             && let Some((types, confidence)) =
@@ -6063,6 +6080,13 @@ impl<'a> Index<'a> {
             let mut count = found.len();
             // Forward declarations and prototypes announce a definition of the same file.
             let declared = |id: u32| self.symbols[id as usize].flags & FLAG_DECLARATION != 0;
+            // `defgeneric` stands for the methods beside it.
+            if self.file_type(file) == Some(FileType::Lisp)
+                && reference.qualifier.is_none()
+                && let Some(&(_, generic)) = found.iter().find(|&&(_, id)| declared(id))
+            {
+                return exact(generic);
+            }
             if found.iter().any(|&(_, id)| declared(id))
                 && !found.iter().all(|&(_, id)| declared(id))
             {
@@ -9579,6 +9603,19 @@ fn has_declarations(file_type: Option<FileType>) -> bool {
 fn prefer_definitions(index: &Index<'_>, candidates: &[u32]) -> Option<Ids> {
     if candidates.len() < 2 {
         return None;
+    }
+    // A call of a generic function runs one of its methods; `defgeneric` stands for all of them.
+    let generic: Ids = candidates
+        .iter()
+        .copied()
+        .filter(|&candidate| {
+            let symbol = &index.symbols[candidate as usize];
+            symbol.flags & FLAG_DECLARATION != 0
+                && index.file_type(symbol.file) == Some(FileType::Lisp)
+        })
+        .collect();
+    if !generic.is_empty() {
+        return Some(generic);
     }
     let mut retained: Ids = candidates
         .iter()

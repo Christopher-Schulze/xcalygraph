@@ -7,13 +7,10 @@ sym 11-11 macro with-store parent=- owner= pub flags=0 sig="(defmacro with-store
 import 1 "cl" names= alias=:store reexport=false
 import 1 "util" names= alias=:store reexport=false
 ref 3 Inherit base qualifier=- scope=repo args=0
-ref 4 Call repo qualifier=- scope=find-row
-ref 5 Call r qualifier=- scope=find-row
-ref 6 Call path qualifier=- scope=open-store
+ref 4 Call find-row qualifier=silphscope:lisp-dispatch scope=find-row
 ref 7 Call getenv qualifier=uiop scope=open-store
-ref 7 Call url qualifier=- scope=open-store
 ref 8 Call helper qualifier=- scope=open-store
 ref 9 Call check qualifier=util scope=open-store
+ref 10 Call repo qualifier=silphscope:lisp-class scope=open-store
 ref 11 Call open-store qualifier=- scope=with-store
-ref 11 Call var qualifier=- scope=with-store
 env 7 STORE_URL access=read scope=open-store

@@ -99,6 +99,8 @@ mod json_reads;
 #[cfg(feature = "lang-julia")]
 mod julia_values;
 pub mod lang;
+#[cfg(feature = "lang-commonlisp")]
+mod lisp_forms;
 pub mod manifest;
 pub mod markdown;
 #[cfg(any(feature = "lang-elixir", feature = "lang-erlang"))]
@@ -180,7 +182,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 313;
+const EXTRACTION_VERSION: u32 = 314;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -331,6 +333,17 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             );
         }
     }
+    #[cfg(feature = "lang-commonlisp")]
+    let renamed;
+    #[cfg(feature = "lang-commonlisp")]
+    let content = if record.file_type == Some(FileType::Lisp)
+        && let Some(rewritten) = lang::commonlisp::mask(content)
+    {
+        renamed = rewritten;
+        renamed.as_slice()
+    } else {
+        content
+    };
     #[cfg(feature = "lang-pascal")]
     let known;
     #[cfg(feature = "lang-pascal")]
@@ -430,6 +443,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                 #[cfg(feature = "lang-lua")]
                 if pack.file_type == FileType::Lua {
                     post_parse.push(lang::lua::scope_bindings);
+                }
+                #[cfg(feature = "lang-commonlisp")]
+                if pack.file_type == FileType::Lisp {
+                    post_parse.push(lisp_forms::post_parse);
                 }
                 #[cfg(feature = "lang-ocaml")]
                 if pack.file_type == FileType::OCaml {

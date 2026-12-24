@@ -4286,3 +4286,53 @@ fn ocaml_names_follow_the_scope() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Common Lisp: what stands behind a binding, a slot or `loop` is a call, names and data are not;
+/// a generic function answers for its methods, a class for `make-instance`.
+#[test]
+fn lisp_lists_are_calls_by_their_place() -> TestResult {
+    let root = support::exclusive_dir("receiver-lisp-forms")?;
+    write(
+        &root,
+        &[(
+            "rows.lisp",
+            "(defpackage :rows (:use :cl))\n(in-package :rows)\n(defclass row ()\n  ((name :initarg :name :accessor row-name)\n   (size :initform (first-size))))\n(defun first-size () 1)\n(defun item (x) x)\n(defun wanted (x) x)\n(defgeneric draw (x))\n(defmethod draw ((x row)) (item x))\n(defmethod draw ((x string)) (wanted x))\n(defmacro with-row ((var value) &body body) `(let ((,var ,value)) ,@body))\n(defstruct point x y)\n(defun sums (xs)\n  (loop for x of-type fixnum in xs sum (item x)))\n",
+        )],
+    )?;
+    for (body, expected) in [
+        ("(item x)", &["item rows.lisp:7"][..]),
+        ("(let ((item 1) (y (wanted x))) y)", &["wanted rows.lisp:8"]),
+        ("(let* ((item (wanted x))) item)", &["wanted rows.lisp:8"]),
+        ("(flet ((item (y) y)) (item x))", &[]),
+        ("'(item x)", &[]),
+        ("(mapcar #'item x)", &["item rows.lisp:7"]),
+        ("(mapcar 'item x)", &["item rows.lisp:7"]),
+        (
+            "(loop for (item y) in (wanted x) collect (row-name y))",
+            &["row-name rows.lisp:4", "wanted rows.lisp:8"],
+        ),
+        (
+            "(with-row (item (wanted x)) item)",
+            &["wanted rows.lisp:8", "with-row rows.lisp:12"],
+        ),
+        ("(case x (item (wanted x)))", &["wanted rows.lisp:8"]),
+        ("(draw x)", &["draw rows.lisp:9"]),
+        ("(make-instance 'row :name x)", &["row rows.lisp:3"]),
+        ("(make-point :x x)", &["point rows.lisp:13"]),
+        ("(point-x x)", &["point rows.lisp:13"]),
+        ("(setf (row-name x) 1)", &["row-name rows.lisp:4"]),
+    ] {
+        let source = format!("(in-package :rows)\n(defun run (x &optional (item 1))\n  {body})\n");
+        write(&root, &[("use.lisp", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    assert_eq!(targets(&root, "sums")?, ["item rows.lisp:7"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
