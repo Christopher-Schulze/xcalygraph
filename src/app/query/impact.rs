@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use super::output::{Value, Writer};
-use super::{Filter, Index, Node, copies};
+use super::{Filter, Index, Node, copies, creation};
 use crate::app::error::AppError;
 use crate::domain::corpus::FileRecord as CorpusRecord;
 use crate::domain::facts::{FLAG_ENTRY, FLAG_TEST, Facts, RefKind, SourceIdentityKind, SymKind};
@@ -12,6 +12,7 @@ use crate::domain::filetype::FileType;
 use crate::domain::graph::EdgeKind;
 use crate::extract;
 use crate::infra::git;
+use crate::infra::store::derived::EdgeRecord;
 
 const AFFECTING: [EdgeKind; 7] = [
     EdgeKind::Calls,
@@ -1502,7 +1503,35 @@ fn render(
                 exact_of.insert(object, false);
                 layer.push(object);
             }
-            for edge in index.derived.incoming(node) {
+            let created = creation::of(index, node);
+            let mut runs: Vec<(EdgeRecord, bool)> = index
+                .derived
+                .incoming(node)
+                .iter()
+                .map(|&edge| (edge, true))
+                .collect();
+            if let Some(creation) = created {
+                for class in creation.classes {
+                    let edges = index.derived.incoming(class).iter();
+                    runs.extend(
+                        edges
+                            .filter(|edge| creation::CREATING.contains(&edge.kind()))
+                            .map(|&edge| (edge, creation.only)),
+                    );
+                }
+                runs.extend(creation.chained.into_iter().map(|constructor| {
+                    let edge = EdgeRecord {
+                        node: constructor,
+                        line: index.line_of(constructor),
+                        kind: EdgeKind::Calls as u8,
+                        confidence: crate::domain::graph::Confidence::Exact as u8,
+                        position: 0,
+                    };
+                    (edge, creation.only)
+                }));
+            }
+            for (edge, only) in &runs {
+                let chain_exact = chain_exact && *only;
                 if incomplete_current.contains(index.path_of(edge.node)) {
                     continue;
                 }

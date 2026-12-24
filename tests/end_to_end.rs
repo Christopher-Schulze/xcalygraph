@@ -11,6 +11,7 @@ mod callback_values;
 mod cli;
 mod commonjs_calls;
 mod component_markup;
+mod constructors;
 mod contract_handlers;
 mod declared_names;
 mod declared_types;

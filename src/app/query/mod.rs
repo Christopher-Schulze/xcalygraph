@@ -2,6 +2,7 @@
 
 pub mod audit;
 mod copies;
+mod creation;
 mod evidence;
 pub mod find;
 pub mod impact;
@@ -221,7 +222,13 @@ fn inbound_note(
         }
         // Uses among the targets themselves, such as recursion, are no use by others.
         let used = |edge: &EdgeRecord| !nodes.contains(&edge.node);
-        if index.derived.incoming(node).iter().any(used) {
+        let created = creation::of(index, node).is_some_and(|creation| {
+            creation.classes.iter().any(|&class| {
+                let mut incoming = index.derived.incoming(class).iter();
+                incoming.any(|edge| creation::CREATING.contains(&edge.kind()))
+            }) || !creation.chained.is_empty()
+        });
+        if created || index.derived.incoming(node).iter().any(used) {
             return Some("! incoming edges omitted, absence unproven".to_owned());
         }
         if let Node::Symbol(symbol) = index.node(node) {

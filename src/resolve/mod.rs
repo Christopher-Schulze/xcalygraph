@@ -68,7 +68,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 262;
+pub const RESOLVE_VERSION: u32 = 263;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3596,6 +3596,9 @@ impl<'a> Index<'a> {
             if file_type == Some(FileType::Ruby)
                 && reference.qualifier.is_none()
                 && matches!(reference.kind, RefKind::Call | RefKind::Value)
+                && !reference
+                    .name
+                    .starts_with(|ch: char| ch.is_ascii_uppercase())
                 && self.ruby_bare_call(file, reference).is_none()
             {
                 outcome = self.ruby_guess(file, outcome);

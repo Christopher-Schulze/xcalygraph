@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::creation::{self, CREATING};
 use super::output::{Value, Writer};
 use super::{Filter, Index, Node};
 use crate::domain::graph::{EdgeKind, is_env_write};
@@ -274,12 +275,21 @@ fn callers<'a>(
     filter: &Filter,
     node: u32,
 ) -> impl Iterator<Item = &'a EdgeRecord> {
-    index.derived.incoming(node).iter().filter(move |edge| {
-        edge.kind() == EdgeKind::Calls
-            && edge.node != node
-            && filter.edge(edge)
-            && filter.includes(index, edge.node)
-    })
+    let classes = creation::of(index, node).map_or(Vec::new(), |creation| creation.classes);
+    let created = classes
+        .into_iter()
+        .flat_map(|class| index.derived.incoming(class));
+    index
+        .derived
+        .incoming(node)
+        .iter()
+        .chain(created)
+        .filter(move |edge| {
+            edge.kind() == EdgeKind::Calls
+                && edge.node != node
+                && filter.edge(edge)
+                && filter.includes(index, edge.node)
+        })
 }
 
 /// Keep the ranked card first. A direct site is independent of traversal
@@ -604,7 +614,15 @@ pub fn neighbours(index: &Index, filter: &Filter, writer: &mut Writer, node: u32
     if !matches!(index.node(node), Node::Symbol(_)) {
         return;
     }
-    let incoming = edges(index, filter, index.derived.incoming(node), &INCOMING);
+    let mut incoming = edges(index, filter, index.derived.incoming(node), &INCOMING);
+    for class in creation::of(index, node).map_or(Vec::new(), |creation| creation.classes) {
+        let created = edges(index, filter, index.derived.incoming(class), &CREATING);
+        incoming.extend(
+            created
+                .into_iter()
+                .filter(|edge| edge.kind() == EdgeKind::Calls),
+        );
+    }
     relation(
         index,
         writer,
@@ -821,7 +839,7 @@ fn traverse(
         if hops >= depth.max(1) {
             continue;
         }
-        let found: Vec<_> = index
+        let mut found: Vec<_> = index
             .derived
             .interface_parts(current)
             .filter(|&part| filter.includes(index, part))
@@ -831,11 +849,36 @@ fn traverse(
                     Direction::Out => index.derived.outgoing(part),
                 };
                 let list = edges(index, filter, list, kinds);
-                list.into_iter().map(move |edge| (part, edge))
+                list.into_iter()
+                    .map(move |edge| (part, edge, edge.is_exact()))
             })
             .collect();
+        let created = (direction == Direction::In)
+            .then(|| creation::of(index, current))
+            .flatten();
+        let mut chained = Vec::new();
+        if let Some(creation) = &created {
+            for &class in &creation.classes {
+                let list = edges(index, filter, index.derived.incoming(class), &CREATING);
+                found.extend(
+                    list.into_iter()
+                        .filter(|edge| kinds.contains(&edge.kind()))
+                        .map(|edge| (class, edge, edge.is_exact() && creation.only)),
+                );
+            }
+            chained.extend(creation.chained.iter().map(|&constructor| EdgeRecord {
+                node: constructor,
+                line: index.line_of(constructor),
+                kind: EdgeKind::Calls as u8,
+                confidence: crate::domain::graph::Confidence::Exact as u8,
+                position: 0,
+            }));
+        }
+        let only = created.as_ref().is_some_and(|creation| creation.only);
+        let list = edges(index, filter, &chained, kinds);
+        found.extend(list.into_iter().map(|edge| (current, edge, only)));
         let mut children = Vec::new();
-        for (part, edge) in found {
+        for (part, edge, exact) in found {
             let target = index.derived.interface_canonical(edge.node);
             if !seen.insert(target) {
                 continue;
@@ -854,7 +897,7 @@ fn traverse(
                     depth: level,
                     indent: level,
                     used: (direction == Direction::In).then_some(part),
-                    exact: edge.is_exact(),
+                    exact,
                 },
             );
             written += 1;
@@ -881,7 +924,12 @@ pub(super) struct TestLink<'a> {
 pub(super) fn tests_of<'a>(index: &'a Index, filter: &Filter, node: u32) -> Vec<TestLink<'a>> {
     let mut found: Vec<TestLink<'_>> = Vec::new();
     let mut positions: HashMap<u32, usize> = HashMap::new();
-    for edge in index.derived.incoming(node).iter().filter(|edge| {
+    let classes = creation::of(index, node).map_or(Vec::new(), |creation| creation.classes);
+    let created = classes
+        .iter()
+        .flat_map(|&class| index.derived.incoming(class));
+    let direct = index.derived.incoming(node).iter().chain(created);
+    for edge in direct.filter(|edge| {
         edge.kind() == EdgeKind::Tests && filter.edge(edge) && filter.includes(index, edge.node)
     }) {
         if let Some(&position) = positions.get(&edge.node) {

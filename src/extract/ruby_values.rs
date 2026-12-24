@@ -189,6 +189,7 @@ impl Words<'_> {
     /// a block or several `key => value` are no arguments of their own.
     fn calls(&self, facts: &mut Facts) {
         let mut setters = Vec::new();
+        let mut made = Vec::new();
         for reference in &mut facts.refs {
             if !matches!(reference.kind, RefKind::Call | RefKind::Type) {
                 continue;
@@ -197,6 +198,28 @@ impl Words<'_> {
                 .tokens
                 .partition_point(|token| token.start < reference.byte);
             if self.at(at) != reference.name.as_str() {
+                continue;
+            }
+            // `Shop::Row.new(1)` calls `Row`, as `Row(1)` and `new Row(1)` do elsewhere.
+            if reference.name == "new"
+                && let Some(class) = &reference.qualifier
+                && is_constant(class)
+                && at > 1
+            {
+                let class = class.to_string();
+                let (space, name) = match class.rsplit_once("::") {
+                    Some((space, name)) => (Some(space), name),
+                    None => (None, class.as_str()),
+                };
+                if self.at(at - 2) == name {
+                    made.push(self.tokens[at - 2].start);
+                    reference.name = name.into();
+                    reference.qualifier = space.map(Into::into);
+                    reference.byte = self.tokens[at - 2].start;
+                    if let Some(given) = self.given(at + 1) {
+                        reference.arity = given;
+                    }
+                }
                 continue;
             }
             // `Row.new.sell` without brackets makes a row as well.
@@ -242,6 +265,10 @@ impl Words<'_> {
             }
         }
         facts.refs.extend(setters);
+        made.sort_unstable();
+        facts.refs.retain(|reference| {
+            reference.kind != RefKind::Type || made.binary_search(&reference.byte).is_err()
+        });
     }
 
     /// A method named by a symbol: `row.send(:check)`, `method(:check)` and the callbacks of a class

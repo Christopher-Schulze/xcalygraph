@@ -165,10 +165,20 @@ impl<'a> Index<'a> {
 
     /// `Rack::Utils.escape(x)`: a method of the class itself, not of its objects, when both have it.
     pub(super) fn ruby_class_call(&self, file: u32, reference: &Ref) -> Option<Outcome> {
-        if matches!(
-            reference.kind,
-            RefKind::Type | RefKind::Implement | RefKind::Inherit
-        ) {
+        let creates = reference.kind == RefKind::Call
+            && reference
+                .name
+                .starts_with(|ch: char| ch.is_ascii_uppercase())
+            && reference
+                .qualifier
+                .as_deref()
+                .is_none_or(|path| path.starts_with(|ch: char| ch.is_ascii_uppercase()));
+        if creates
+            || matches!(
+                reference.kind,
+                RefKind::Type | RefKind::Implement | RefKind::Inherit
+            )
+        {
             let full = match reference.qualifier.as_deref() {
                 Some(path) => format!("{path}::{}", reference.name),
                 None => reference.name.to_string(),
