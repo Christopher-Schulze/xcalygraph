@@ -5,7 +5,7 @@ use crate::domain::facts::FLAG_DECLARATION;
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{self, Hooks, ImportExpansion};
 
-fn builtin(name: &str) -> bool {
+pub fn builtin(name: &str) -> bool {
     matches!(
         name,
         "print_endline"
@@ -40,6 +40,45 @@ fn language(_path: &str) -> tree_sitter::Language {
     tree_sitter_ocaml::LANGUAGE_OCAML.into()
 }
 
+/// The definition that a name belongs to: `let f x = .. and g y = ..` is one node, `g` starts at
+/// its own binding.
+pub fn binding_of<'t>(
+    definition: tree_sitter::Node<'t>,
+    name: tree_sitter::Node<'t>,
+) -> tree_sitter::Node<'t> {
+    let mut cursor = definition.walk();
+    let first = definition
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "let_binding");
+    let mut node = name;
+    while node.kind() != "let_binding" {
+        match node.parent() {
+            Some(parent) if parent != definition => node = parent,
+            _ => return definition,
+        }
+    }
+    if first == Some(node) {
+        definition
+    } else {
+        node
+    }
+}
+
+/// `and` in front of a binding that is not the first of its definition.
+fn prefix(kind: crate::domain::facts::SymKind, text: &str) -> &'static str {
+    use crate::domain::facts::SymKind;
+    let first = text
+        .split(|ch: char| !ch.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+    if matches!(kind, SymKind::Fn | SymKind::Const) && !matches!(first, "let" | "external" | "val")
+    {
+        "and "
+    } else {
+        ""
+    }
+}
+
 pub static IMPLEMENTATION: Pack = Pack {
     suffixes: &[],
     file_type: FileType::OCaml,
@@ -47,7 +86,7 @@ pub static IMPLEMENTATION: Pack = Pack {
     query: include_str!("../queries/ocaml.scm"),
     hooks: Hooks {
         exported: |_| true,
-        signature_prefix: |_, _| "",
+        signature_prefix: prefix,
         flags: |_, _| 0,
         expand_import: ImportExpansion::Text(engine::single_import),
         builtin,

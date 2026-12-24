@@ -1322,6 +1322,13 @@ fn collect(
                 .find(|capture| names[capture.index as usize] == wanted)
                 .map(|capture| capture.node)
         };
+        #[cfg(feature = "lang-ocaml")]
+        let primary_node = match get("name") {
+            Some(name) if primary_node.kind() == "value_definition" => {
+                super::lang::ocaml::binding_of(primary_node, name)
+            }
+            _ => primary_node,
+        };
         let key = primary_node.id();
         let line = row(primary_node);
         if let Some(kind) = primary.strip_prefix("definition.") {

@@ -1,5 +1,6 @@
 file:test/test_store.ml -tests-> lib/repo.add @1
 file:test/test_store.ml -tests-> lib/store.cached @1
+file:test/test_store.ml -uses-> lib/repo.empty @1
 lib/repo.add -uses-> lib/repo.t @4
 lib/repo.empty -uses-> lib/repo.t @2
 lib/repo.find -uses-> lib/repo.t @3

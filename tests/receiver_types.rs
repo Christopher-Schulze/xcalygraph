@@ -4225,3 +4225,64 @@ fn pascal_calls_pick_the_routine() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// OCaml: the last binding in front of a use decides, `open` and `include` bind the names of a
+/// module, and functors, aliases and `and` lead to the definition.
+#[test]
+fn ocaml_names_follow_the_scope() -> TestResult {
+    let root = support::exclusive_dir("receiver-ocaml-scopes")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/rows.ml",
+                "let load x = x\nlet size x = x\nlet rec even x = odd x\nand odd x = even x\nmodule Cell = struct\n  let copy x = x\nend\nmodule Make (X : Map.OrderedType) = struct\n  include Cell\n  let add x = x\nend\nlet ( >>= ) x f = f x\ntype 'a iter = 'a -> unit\n",
+            ),
+            (
+                "lib/tools.ml",
+                "include Rows\nlet load x = x\nmodule Short = Rows.Cell\n",
+            ),
+            ("lib/list.ml", "let mine x = x\n"),
+            ("lib/run.ml", "let run x = x\n"),
+        ],
+    )?;
+    for (body, expected) in [
+        ("Rows.load x", &["load lib/rows.ml:1"][..]),
+        ("Tools.load x", &["load lib/tools.ml:2"]),
+        ("Tools.size x", &["size lib/rows.ml:2"]),
+        ("Tools.Short.copy x", &["copy lib/rows.ml:6"]),
+        (
+            "let open Tools in size (load x)",
+            &["load lib/tools.ml:2", "size lib/rows.ml:2"],
+        ),
+        ("Rows.(odd x)", &["odd lib/rows.ml:4"]),
+        ("own x", &["own lib/use.ml:1"]),
+        ("let own y = y in own x", &[]),
+        ("(fun own -> own x) x", &[]),
+        ("match x with own -> own x", &[]),
+        (
+            "let module M = Rows.Make (Int) in M.add (M.copy x)",
+            &["add lib/rows.ml:10", "copy lib/rows.ml:6"],
+        ),
+        (
+            "Rows.(x >>= own)",
+            &[">>= lib/rows.ml:12", "own lib/use.ml:1"],
+        ),
+        ("{ run = own }", &["own lib/use.ml:1"]),
+        ("let open Rows in iter x", &[]),
+        ("Hashtbl.load x", &[]),
+        ("size x", &[]),
+    ] {
+        let source = format!("let own x = x\nlet run x = {body}\nlet own x = x\n");
+        write(&root, &[("lib/use.ml", &source)])?;
+        let mut found: Vec<String> = targets(&root, "lib/use.run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

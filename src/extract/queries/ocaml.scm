@@ -9,6 +9,9 @@
 (structure (value_definition (let_binding pattern: (value_name) @name (parameter))) @definition.function)
 ((value_definition (let_binding pattern: (value_name) @name body: [(fun_expression) (function_expression)])) @_top @definition.function (#parent? @_top "compilation_unit"))
 (structure (value_definition (let_binding pattern: (value_name) @name body: [(fun_expression) (function_expression)])) @definition.function)
+; `let ( >>= ) x f = ..`
+((value_definition (let_binding pattern: (parenthesized_operator (_) @name))) @_top @definition.function (#parent? @_top "compilation_unit"))
+(structure (value_definition (let_binding pattern: (parenthesized_operator (_) @name))) @definition.function)
 (external (value_name) @name) @definition.function
 (module_definition (module_binding (module_name) @name)) @definition.module
 (module_type_definition (module_type_name) @name) @definition.interface

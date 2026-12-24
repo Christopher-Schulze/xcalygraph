@@ -106,6 +106,8 @@ mod marked_constants;
 mod markup;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod narrowing;
+#[cfg(feature = "lang-ocaml")]
+mod ocaml_scopes;
 #[cfg(feature = "lang-pascal")]
 mod pascal_values;
 #[cfg(feature = "lang-php")]
@@ -178,7 +180,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 312;
+const EXTRACTION_VERSION: u32 = 313;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -428,6 +430,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                 #[cfg(feature = "lang-lua")]
                 if pack.file_type == FileType::Lua {
                     post_parse.push(lang::lua::scope_bindings);
+                }
+                #[cfg(feature = "lang-ocaml")]
+                if pack.file_type == FileType::OCaml {
+                    post_parse.push(ocaml_scopes::post_parse);
                 }
                 if capture_sql {
                     post_parse.push(sql::post_parse);

@@ -1249,7 +1249,7 @@ pub fn parent_dir(path: &str) -> &str {
 }
 
 /// `store_db` -> `Store_db` (OCaml file module names).
-fn capitalize(name: &str) -> String {
+pub(super) fn capitalize(name: &str) -> String {
     let mut chars = name.chars();
     chars
         .next()
