@@ -521,6 +521,9 @@ pub enum SourceIdentityKind {
     PythonTypes,
     /// Values of the names inside the functions of a Python file, which no other file sees.
     PythonLocals,
+    /// File-level lines `kind, scope, owner, member, function` of the functions that pointers of a
+    /// C-family file hold (`src/extract/function_pointers.rs`).
+    FunctionPointers,
 }
 
 impl SourceIdentityKind {
@@ -584,6 +587,7 @@ impl SourceIdentityKind {
             }
             value if value == Self::PythonTypes as u8 => Some(Self::PythonTypes),
             value if value == Self::PythonLocals as u8 => Some(Self::PythonLocals),
+            value if value == Self::FunctionPointers as u8 => Some(Self::FunctionPointers),
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }

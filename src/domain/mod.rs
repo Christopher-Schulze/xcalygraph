@@ -1,5 +1,7 @@
 //! Pure model and algorithms; no IO.
 
+#[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+pub mod c_parameters;
 pub mod corpus;
 pub mod facts;
 pub mod filetype;

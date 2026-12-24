@@ -6,6 +6,8 @@ mod cfamily;
 mod chains;
 pub mod derive;
 mod dotnet;
+#[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+mod function_pointers;
 mod go;
 mod go_values;
 mod imports;
@@ -55,7 +57,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 247;
+pub const RESOLVE_VERSION: u32 = 248;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -108,6 +110,8 @@ struct Index<'a> {
     /// Import environment per file, for resolving names written in other files.
     file_imports: Vec<Imports>,
     js_tables: js::JsTables,
+    #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+    function_pointers: function_pointers::FunctionPointers,
     /// Root-relative path -> file index.
     path_index: HashMap<&'a str, u32>,
     /// File name -> files carrying it.
@@ -433,6 +437,10 @@ fn resolve(
         }
     }
     index.link_implementations();
+    #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+    {
+        index.function_pointers = index.function_pointers();
+    }
     crate::infra::alloc_stats::stage("resolve-link");
     let resolved: Vec<Resolved> = (0..input.files.len())
         .into_par_iter()
@@ -747,6 +755,8 @@ impl<'a> Index<'a> {
             literal_pairs: Vec::new(),
             file_imports: Vec::new(),
             js_tables: js::tables(input.files, input.surfaces),
+            #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+            function_pointers: function_pointers::FunctionPointers::default(),
             python_import_sources,
             python_files: Self::python_files(input.files.len()),
             python_exports: Mutex::default(),
@@ -3223,6 +3233,28 @@ impl<'a> Index<'a> {
                         Confidence::Inferred,
                     );
                 }
+            }
+            #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+            if reference.kind == RefKind::Call
+                && matches!(outcome, Outcome::External | Outcome::Unresolved)
+                && let Some(pointed) = self.pointed_calls(file, imports, reference)
+            {
+                if let Some(Outcome::Targets(held, _)) =
+                    self.held_function(file, imports, reference)
+                {
+                    resolved
+                        .edges
+                        .extend(held.iter().map(|&(target, confidence)| Edge {
+                            source,
+                            target,
+                            kind: EdgeKind::Uses,
+                            confidence,
+                            line: reference.line,
+                            byte,
+                            owner: 0,
+                        }));
+                }
+                outcome = pointed;
             }
             // `hook(1)`, `handlers[Open](x)`: the function a variable holds is unknown, the
             // variable is used.

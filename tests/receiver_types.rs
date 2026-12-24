@@ -2832,3 +2832,121 @@ fn a_member_taken_out_of_a_global_namespace_is_followed() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// A call through a function pointer reaches what initializers, assignments and callers store in
+/// it, never a function of the same name that nobody stores.
+#[test]
+fn a_function_pointer_leads_to_the_functions_it_holds() -> TestResult {
+    let root = support::exclusive_dir("receiver-function-pointers")?;
+    write(
+        &root,
+        &[
+            (
+                "ops.h",
+                "#ifndef OPS_H\n#define OPS_H\ntypedef int (*visit_fn)(int value);\n\
+                 struct file_ops {\n  int version;\n  int (*open)(int fd);\n  int (*close)(int fd);\n};\n\
+                 extern const struct file_ops disk_ops;\nint each(visit_fn fn);\nvoid on(visit_fn fn);\n#endif\n",
+            ),
+            (
+                "disk.c",
+                "#include \"ops.h\"\nstatic int disk_open(int fd) { return fd; }\nstatic int disk_close(int fd) { return fd; }\n\
+                 const struct file_ops disk_ops = {\n  .version = 1,\n  .open = disk_open,\n  .close = disk_close,\n};\n",
+            ),
+            (
+                "net.c",
+                "#include \"ops.h\"\nstatic int net_open(int fd) { return fd; }\nstatic int net_close(int fd) { return fd; }\n\
+                 const struct file_ops net_ops = { 2, net_open, net_close };\nstatic int open(int fd) { return fd; }\n",
+            ),
+            (
+                "hook.c",
+                "#include \"ops.h\"\nstatic visit_fn hook;\nstatic int seen(int v) { return v; }\nstatic int other(int v) { return v; }\n\
+                 void on(visit_fn fn) { hook = fn; }\nvoid start(void) { on(seen); each(other); }\n\
+                 int each(visit_fn fn) { return fn(3); }\nint fire(void) { return hook(4); }\n",
+            ),
+        ],
+    )?;
+    let (disk_open, net_open) = ("disk_open disk.c:2?", "net_open net.c:2?");
+    let (add, sub) = ("add use.c:2", "sub use.c:3");
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "int taken(const struct file_ops *ops) { return ops->open(1); }",
+            &[disk_open, net_open],
+            &["close", "net.c:5"],
+        ),
+        (
+            "int taken(const struct file_ops *ops) { return (*ops->close)(1); }",
+            &["disk_close", "net_close"],
+            &["open"],
+        ),
+        (
+            "int taken(void) { return disk_ops.open(1); }",
+            &[disk_open],
+            &["net_open"],
+        ),
+        (
+            "static const struct { const char *name; int (*run)(int); } table[] = { { \"a\", add }, { \"b\", sub } };\nint taken(int i) { return table[i].run(1); }",
+            &[add, sub],
+            &["disk"],
+        ),
+        (
+            "static int (*handlers[])(int) = { add, sub };\nint taken(int i) { return handlers[i](1); }",
+            &[add, sub],
+            &["disk"],
+        ),
+        (
+            "int taken(int f) { int (*pick)(int) = f ? add : &sub; return pick(1); }",
+            &[add, sub],
+            &["disk"],
+        ),
+        (
+            "int taken(int f) { visit_fn hook = add; return hook(f); }",
+            &[add],
+            &["seen", "sub"],
+        ),
+        (
+            "int taken(struct file_ops *ops, int close) { ops->version = close; return ops->version; }",
+            &[],
+            &["disk_close"],
+        ),
+        (
+            "#ifdef FAST\nint slow(void) {\n#else\nint slow(int n) {\n#endif\n  return 0; }\nstatic struct file_ops mine = { .open = add };\nint taken(void) { return mine.open(1); }",
+            &[add],
+            &["sub", "disk"],
+        ),
+        (
+            "int taken(void) { struct file_ops mine = { .open = add, .close = sub }; return mine.open(1); }",
+            &[add],
+            &["sub.c", "disk", "net"],
+        ),
+        (
+            "int taken(void (*done)(void)) { done(); return 0; }",
+            &[],
+            &["add", "sub", "seen"],
+        ),
+        (
+            "int taken(int open) { return open + 1; }",
+            &[],
+            &["disk_open", "net.c"],
+        ),
+    ];
+    for (body, expected, absent) in cases {
+        let source = format!(
+            "#include \"ops.h\"\nstatic int add(int n) {{ return n; }}\nstatic int sub(int n) {{ return n; }}\n{body}\n"
+        );
+        write(&root, &[("use.c", &source)])?;
+        assert_members(&root, "taken", expected, absent)
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    // `on(seen)` stores its argument, `each(other)` calls its own.
+    assert_members(&root, "fire", &["seen hook.c:3?"], &["other"])?;
+    assert_members(&root, "hook.c::each", &["other :4?"], &["seen"])?;
+    // Stored functions are used, so nothing calls them dead.
+    let output = support::command(BINARY, &root)
+        .args(["show", "disk_open", "-C"])
+        .arg(&root)
+        .output()?;
+    let card = String::from_utf8(output.stdout)?;
+    assert!(card.contains("< disk_ops disk.c:6 uses"), "{card}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

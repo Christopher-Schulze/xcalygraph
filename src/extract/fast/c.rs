@@ -6844,7 +6844,9 @@ mod tests {
     fn corpus_c_files() -> Vec<PathBuf> {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let clone_root = manifest.join("research/corpora/lua");
-        let root = if clone_root.is_dir() {
+        let root = if let Some(root) = std::env::var_os("C_PROBE_ROOT") {
+            Some(PathBuf::from(root))
+        } else if clone_root.is_dir() {
             Some(clone_root)
         } else {
             let snapshots = manifest.join(".cache/corpus-snapshots");
