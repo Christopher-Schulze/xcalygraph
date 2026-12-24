@@ -17,8 +17,8 @@ use crate::domain::facts::{
 };
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion, Parsed};
 
-/// The skim refuses files whose engine match count could approach the cursor limit.
-const MAX_MATCHES: usize = 3072;
+/// More facts than any written file has.
+const MAX_MATCHES: usize = 1 << 20;
 
 /// One definition candidate, mirroring the engine's assembled `RawDef` fields the skim needs.
 struct RawDef {
@@ -1341,72 +1341,20 @@ impl<'a> Skim<'a> {
         true
     }
 
-    /// Whether a conditional directive (`#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`) opens
-    /// the token line starting at `first`: comments on such a line are chain siblings
-    /// of a definition inside the branch, unlike `#define`/`#include`/`#endif` lines.
-    fn conditional_directive(&self, first: usize) -> bool {
-        if !self.punct(first, b'#') {
-            return false;
-        }
-        let word = self.sig(first + 1);
-        word < self.tokens.len()
-            && self.tokens[word].line == self.tokens[first].line
-            && matches!(
-                self.text_at(word),
-                "if" | "ifdef" | "ifndef" | "elif" | "else"
-            )
-    }
-
     /// The doc of a definition starting at token `index`: the comment chain directly
     /// above it (each comment's end line must reach the next line down), first sentence,
     /// mirroring the engine's `doc_comment` over token lines.
     fn def_doc(&self, index: usize) -> String {
         let mut expected = self.tokens[index].line;
         let mut lines: Vec<String> = Vec::new();
-        let mut pos = index;
-        'outer: while pos > 0 {
-            pos -= 1;
-            let token = &self.tokens[pos];
-            if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
-                // A comment on a definition-directive line (#define, #include, #endif)
-                // belongs to that directive node, not to this chain.
-                let mut first = pos;
-                while first > 0 && self.tokens[first - 1].line == token.line {
-                    first -= 1;
-                }
-                if self.punct(first, b'#') && !self.conditional_directive(first) {
-                    break;
-                }
-                if !self.push_doc_comment(&mut lines, &mut expected, pos) {
-                    break;
-                }
-                continue;
-            }
-            // A conditional directive line directly above: its trailing comments are
-            // chain siblings inside the branch; its condition tokens end the chain.
-            let mut first = pos;
-            while first > 0 && self.tokens[first - 1].line == token.line {
-                first -= 1;
-            }
-            if !self.conditional_directive(first) {
+        for pos in (0..index).rev() {
+            // A comment behind code or a directive on its line belongs to that line.
+            if !matches!(self.tokens[pos].kind, Tok::LineComment | Tok::BlockComment)
+                || !self.first_on_line(pos)
+                || !self.push_doc_comment(&mut lines, &mut expected, pos)
+            {
                 break;
             }
-            let word = self.sig(first + 1);
-            let mut scan = pos;
-            loop {
-                if matches!(self.tokens[scan].kind, Tok::LineComment | Tok::BlockComment)
-                    && !self.push_doc_comment(&mut lines, &mut expected, scan)
-                {
-                    break 'outer;
-                }
-                if scan == word {
-                    break;
-                }
-                scan -= 1;
-            }
-            // The directive's condition is the next sibling in the branch: it ends
-            // the chain whatever came before the directive line.
-            break;
         }
         lines.reverse();
         facts::first_sentence(&lines.join(" "))
@@ -2255,12 +2203,16 @@ impl<'a> Skim<'a> {
                     return Err(());
                 }
                 let mut end = self.tokens[logical_next - 1].end as usize;
-                // The grammar node spans the terminating newline when only blanks follow
-                // the last token on the directive line.
-                if let Some(rel) = self.src[end..].find('\n')
-                    && self.src[end..end + rel].trim().is_empty()
-                {
-                    end += rel + 1;
+                // The node spans the terminating newline when only blanks follow the last
+                // token, and with a `\` there the next line as well.
+                for line in self.src[end..].split_inclusive('\n') {
+                    if !line.ends_with('\n') || !matches!(line.trim(), "" | "\\") {
+                        break;
+                    }
+                    end += line.len();
+                    if line.trim().is_empty() {
+                        break;
+                    }
                 }
                 self.defs.push(RawDef {
                     name: self.text_at(name).to_owned(),
@@ -2329,11 +2281,12 @@ impl<'a> Skim<'a> {
                 || self.word_is(pos, "enum")
                 || (self.cpp && self.word_is(pos, "class"))
             {
+                let is_enum = self.word_is(pos, "enum");
                 let (next, tag, had_body, spec_end) = self.specifier(pos)?;
                 extend_type(&mut type_range, self.tokens[pos].start as usize, spec_end);
                 struct_specs += 1;
                 pos = next;
-                struct_tag_only = if had_body { None } else { tag };
+                struct_tag_only = tag.filter(|_| !had_body && !is_enum);
                 first = false;
                 continue;
             }
@@ -2343,9 +2296,16 @@ impl<'a> Skim<'a> {
             let word = self.text_at(pos).to_owned();
             if matches!(
                 word.as_str(),
-                "__attribute__" | "__declspec" | "_Pragma" | "__asm__" | "asm" | "_Atomic"
+                "__attribute__" | "__declspec" | "_Pragma" | "__asm__" | "asm"
             ) {
                 return Err(());
+            }
+            if let Some(close) = self.alignment(pos) {
+                self.walk_expr(self.sig(pos + 1) + 1, close)?;
+                type_range = None;
+                first = false;
+                pos = close + 1;
+                continue;
             }
             if is_qualifier_or_storage(&word)
                 || (self.cpp
@@ -2363,7 +2323,7 @@ impl<'a> Skim<'a> {
                 if word == "extern" {
                     had_extern = true;
                 }
-                if is_qualifier(&word) || (self.cpp && word == "auto") {
+                if (is_qualifier(&word) && word != "_Atomic") || (self.cpp && word == "auto") {
                     if word == "auto" {
                         had_auto = true;
                     }
@@ -2503,15 +2463,15 @@ impl<'a> Skim<'a> {
             // (`lua_State *(f)(...)`) bails for definitions because the skim's expression
             // parity on such units is unproven, while the engine extracts it.
             let mut stars_before_core = 0u32;
+            // `void (*run)(void)` declares a variable that no pattern takes for a symbol.
+            let mut holds_function = false;
             if parenthesized && is_function && !typedef {
                 let mut seen_paren = false;
                 for index in pos..name_idx {
                     if self.punct(index, b'(') {
                         seen_paren = true;
                     } else if self.punct(index, b'*') {
-                        if seen_paren {
-                            return Err(());
-                        }
+                        holds_function |= seen_paren;
                         stars_before_core += 1;
                     }
                 }
@@ -2579,6 +2539,8 @@ impl<'a> Skim<'a> {
                 } else {
                     None
                 }
+            } else if holds_function {
+                None
             } else if is_function {
                 Some(SymKind::Fn)
             } else if stars == 0
@@ -3330,6 +3292,9 @@ impl<'a> Skim<'a> {
         } else if index < self.tokens.len() && self.tokens[index].kind == Tok::Word {
             name = Some(index);
             index = self.sig(index + 1);
+        } else if stars > 0 && matches!(self.text_at(index), ")" | "," | "[") {
+            // `void **`, `int (*)(void)`: a parameter without a name.
+            name = None;
         } else {
             return Err(());
         }
@@ -3343,14 +3308,7 @@ impl<'a> Skim<'a> {
             if self.punct(index, b'[') {
                 array = true;
                 let close = self.matching(index, b'[', b']')?;
-                // A call inside an array size is a plain call reference this parse skips.
-                let mut scan = index + 1;
-                while scan < close {
-                    if self.tokens[scan].kind == Tok::Word && self.punct(self.sig(scan + 1), b'(') {
-                        return Err(());
-                    }
-                    scan += 1;
-                }
+                self.walk_expr(index + 1, close)?;
                 index = self.sig(close + 1);
             } else if self.punct(index, b'(') {
                 let (next, param_bindings) = self.params(index)?;
@@ -3444,7 +3402,7 @@ impl<'a> Skim<'a> {
             let word = self.text_at(pos).to_owned();
             if matches!(
                 word.as_str(),
-                "__attribute__" | "__declspec" | "_Pragma" | "__asm__" | "asm" | "_Atomic"
+                "__attribute__" | "__declspec" | "_Pragma" | "__asm__" | "asm"
             ) {
                 return Err(());
             }
@@ -3755,23 +3713,22 @@ impl<'a> Skim<'a> {
                 if self.tokens[pos].kind != Tok::Word {
                     break;
                 }
+                if let Some(end) = self.alignment(pos) {
+                    self.walk_expr(self.sig(pos + 1) + 1, end)?;
+                    pos = end + 1;
+                    continue;
+                }
                 let word = self.text_at(pos).to_owned();
                 if matches!(
                     word.as_str(),
-                    "__attribute__"
-                        | "__declspec"
-                        | "_Pragma"
-                        | "__asm__"
-                        | "asm"
-                        | "_Atomic"
-                        | "typedef"
+                    "__attribute__" | "__declspec" | "_Pragma" | "__asm__" | "asm" | "typedef"
                 ) {
                     return Err(());
                 }
                 if is_qualifier_or_storage(&word) {
                     is_static |= word == "static";
                     is_const |= word.starts_with("const");
-                    if is_qualifier(&word) {
+                    if is_qualifier(&word) && word != "_Atomic" {
                         extend_type(
                             &mut type_range,
                             self.tokens[pos].start as usize,
@@ -3850,6 +3807,17 @@ impl<'a> Skim<'a> {
                 return Err(());
             }
             pos = self.sig(pos);
+            if !self.cpp
+                && type_range.is_none()
+                && pos < close
+                && self.tokens[pos].kind == Tok::Word
+                && self.punct(self.sig(pos + 1), b';')
+            {
+                // `CommonHeader;`: a macro that stands for fields.
+                self.push_ref(RefKind::Type, pos)?;
+                pos = self.sig(pos + 1) + 1;
+                continue;
+            }
             if pos >= close {
                 return Err(());
             }
@@ -4042,6 +4010,10 @@ impl<'a> Skim<'a> {
     }
 
     fn push_ref(&mut self, kind: RefKind, index: usize) -> Bail {
+        // The grammar has nodes of their own for these.
+        if kind == RefKind::Value && matches!(self.text_at(index), "TRUE" | "FALSE") {
+            return Ok(());
+        }
         self.refs.push(RawRef {
             kind,
             name: self.text_at(index).to_owned(),
@@ -4332,6 +4304,32 @@ impl<'a> Skim<'a> {
         }
     }
 
+    /// Whether the word in front belongs to a directive on an earlier line (`#ifdef X`).
+    fn on_directive(&self, word: usize, next: usize) -> bool {
+        let line = self.tokens[word].line;
+        let mut first = word;
+        while first > 0 && self.tokens[first - 1].line == line {
+            first -= 1;
+        }
+        self.punct(first, b'#') && self.tokens[next].line > line
+    }
+
+    /// Whether an operand of the same expression ends right before the token.
+    fn follows_operand(&self, index: usize) -> bool {
+        self.prev_sig(index).is_some_and(|p| {
+            self.operand_end(p) && !self.closes_header(p) && !self.on_directive(p, index)
+        })
+    }
+
+    /// Whether the parenthesis ends the header of `if (x) *y = z;`.
+    fn closes_header(&self, close: usize) -> bool {
+        self.punct(close, b')')
+            && self
+                .backward_match(close, b'(', b')')
+                .and_then(|open| self.prev_sig(open))
+                .is_some_and(|word| matches!(self.text_at(word), "if" | "while" | "for" | "switch"))
+    }
+
     /// The reference kind a plain word carries in expression position, by the neighboring
     /// significant tokens (the `c.scm` value slots, token-wise): type after `struct` and
     /// friends, values as binary/assignment/conditional operands and after `return`/`case`,
@@ -4349,6 +4347,21 @@ impl<'a> Skim<'a> {
             return None;
         }
         if self.after_cast(index) {
+            return None;
+        }
+        // `L'x'` is one literal.
+        if self.tokens.get(index + 1).is_some_and(|next| {
+            matches!(next.kind, Tok::Rune | Tok::Str) && next.start == self.tokens[index].end
+        }) {
+            return None;
+        }
+        // `n++ < 9`: the operand is the update, not the name.
+        let sign = self.sig(index + 1);
+        if (self.punct(sign, b'+') || self.punct(sign, b'-'))
+            && sign + 1 < self.tokens.len()
+            && self.punct(sign + 1, self.punct_byte(sign))
+            && self.tokens[sign].end == self.tokens[sign + 1].start
+        {
             return None;
         }
         // A word heading a field, subscript or arrow expression is never itself the
@@ -4372,6 +4385,7 @@ impl<'a> Skim<'a> {
             let candidate = self.sig(index + 1);
             (candidate < end).then_some(candidate)
         };
+        let ends_value = next.is_none_or(|n| matches!(self.text_at(n), ";" | "," | ")" | "}"));
         if let Some(p) = prev
             && self.tokens[p].kind == Tok::Word
             && matches!(self.text_at(p), "struct" | "union" | "enum")
@@ -4381,7 +4395,7 @@ impl<'a> Skim<'a> {
         if let Some(p) = prev {
             if self.tokens[p].kind == Tok::Punct {
                 let byte = self.punct_byte(p);
-                if byte == b'.' {
+                if matches!(byte, b'.' | b'!' | b'~') {
                     return None;
                 }
                 if byte == b'>' && self.prev_sig(p).is_some_and(|pp| self.punct(pp, b'-')) {
@@ -4391,7 +4405,7 @@ impl<'a> Skim<'a> {
                     return Some(RefKind::Value);
                 }
                 if byte == b'*' || byte == b'&' {
-                    let unary = self.prev_sig(p).is_none_or(|pp| !self.operand_end(pp));
+                    let unary = !self.follows_operand(p);
                     if unary {
                         if assign_ok
                             && let Some(eq) = self.prev_sig(p)
@@ -4403,10 +4417,7 @@ impl<'a> Skim<'a> {
                                     || self.punct(x, b'<')
                                     || self.punct(x, b'>')
                             });
-                            if !equality
-                                && eq != init_eq
-                                && !next.is_some_and(|n| self.punct(n, b'?'))
-                            {
+                            if !equality && eq != init_eq && ends_value {
                                 return Some(RefKind::Value);
                             }
                         }
@@ -4420,14 +4431,29 @@ impl<'a> Skim<'a> {
                     let before = self.prev_sig(p);
                     let doubled = matches!(byte, b'<' | b'>' | b'&' | b'|')
                         && before.is_some_and(|x| self.punct(x, byte));
-                    if doubled || before.is_some_and(|x| self.operand_end(x)) {
+                    let postfix = before.is_some_and(|x| {
+                        matches!(self.text_at(x), "+" | "-")
+                            && x > 0
+                            && self.text_at(x - 1) == self.text_at(x)
+                            && self.tokens[x - 1].end == self.tokens[x].start
+                            && self.prev_sig(x - 1).is_some_and(|o| self.operand_end(o))
+                    });
+                    if doubled || postfix || self.follows_operand(p) {
                         return Some(RefKind::Value);
                     }
                     return None;
                 }
                 if byte == b'=' {
-                    let conditional = next.is_some_and(|n| self.punct(n, b'?'));
-                    return (assign_ok && !conditional).then_some(RefKind::Value);
+                    let compared = self.prev_sig(p).is_some_and(|x| {
+                        matches!(self.text_at(x), "=" | "!" | "<" | ">")
+                            && self.tokens[x].end == self.tokens[p].start
+                    });
+                    if compared {
+                        return Some(RefKind::Value);
+                    }
+                    if ends_value {
+                        return assign_ok.then_some(RefKind::Value);
+                    }
                 }
                 if byte == b'?' {
                     return Some(RefKind::Value);
@@ -4437,7 +4463,10 @@ impl<'a> Skim<'a> {
                 }
             } else if self.tokens[p].kind == Tok::Word {
                 let pw = self.text_at(p);
-                if pw == "sizeof" || pw == "_Alignof" || pw == "__alignof__" {
+                if matches!(
+                    pw,
+                    "sizeof" | "_Alignof" | "__alignof__" | "alignof" | "defined"
+                ) {
                     return None;
                 }
                 if pw == "return" && next.is_some_and(|n| self.punct(n, b';')) {
@@ -4556,6 +4585,10 @@ impl<'a> Skim<'a> {
             if is_control_word(word) {
                 return false;
             }
+            if let Some(close) = self.alignment(pos) {
+                pos = close + 1;
+                continue;
+            }
             if self.cpp
                 && matches!(
                     word,
@@ -4648,26 +4681,25 @@ impl<'a> Skim<'a> {
         let mut index = start;
         let mut stmt_start = true;
         let mut ternary = false;
-        let mut pending_else = false;
         while index < end {
-            if pending_else
-                && !matches!(
-                    self.tokens[index].kind,
-                    Tok::LineComment | Tok::BlockComment
-                )
-                && !self.punct(index, b'#')
-            {
-                pending_else = false;
-            }
             match self.tokens[index].kind {
                 Tok::LineComment | Tok::BlockComment => {
                     index += 1;
                 }
                 Tok::Punct if self.punct(index, b'#') => {
-                    if pending_else || !self.first_on_line(index) {
+                    if !self.first_on_line(index) {
                         return Err(());
                     }
                     index = self.preproc(index)?;
+                }
+                Tok::Punct
+                    if self.punct(index, b'{')
+                        && !stmt_start
+                        && self
+                            .prev_sig(index)
+                            .is_some_and(|p| self.punct(p, b')') && self.cast_close(p)) =>
+                {
+                    index = self.init_list(index)?;
                 }
                 Tok::Punct if self.punct(index, b'{') => {
                     let close = self.matching(index, b'{', b'}')?;
@@ -4716,9 +4748,6 @@ impl<'a> Skim<'a> {
                     if is_control_word(&word) {
                         if matches!(word.as_str(), "else" | "do") {
                             stmt_start = true;
-                            if word == "else" {
-                                pending_else = true;
-                            }
                         } else if word == "return" {
                             stmt_start = false;
                             if let Some(return_type) = self.current_return.clone() {
@@ -4845,6 +4874,7 @@ impl<'a> Skim<'a> {
                     if let Some(p) = self.prev_sig(index)
                         && self.tokens[p].kind == Tok::Word
                         && !is_keywordish(self.text_at(p))
+                        && !self.on_directive(p, index)
                         && !matches!(
                             self.text_at(p),
                             "elif" | "ifdef" | "ifndef" | "endif" | "undef" | "error" | "pragma"
@@ -4949,6 +4979,7 @@ impl<'a> Skim<'a> {
                     if let Some(p) = self.prev_sig(index)
                         && self.tokens[p].kind == Tok::Word
                         && !is_keywordish(self.text_at(p))
+                        && !self.on_directive(p, index)
                         && !matches!(
                             self.text_at(p),
                             "elif" | "ifdef" | "ifndef" | "endif" | "undef" | "error" | "pragma"
@@ -5013,7 +5044,10 @@ impl<'a> Skim<'a> {
                 self.sizeof_paren(open + 1, close)?;
                 return Ok((close + 1, false));
             }
-            if matches!(pw.as_str(), "_Alignof" | "__alignof__" | "__alignof") {
+            if matches!(
+                pw.as_str(),
+                "_Alignof" | "__alignof__" | "__alignof" | "alignof"
+            ) {
                 self.type_paren(open + 1, close)?;
                 return Ok((close + 1, false));
             }
@@ -5032,6 +5066,7 @@ impl<'a> Skim<'a> {
         }
         if let Some(p) = self.prev_sig(open)
             && (self.punct(p, b')') || self.punct(p, b']'))
+            && !self.closes_header(p)
         {
             // A call on a computed function: the parens hold an argument list.
             self.arg_list(open, close)?;
@@ -5602,6 +5637,12 @@ impl<'a> Skim<'a> {
     }
 
     fn handle_call(&mut self, word_idx: usize, open: usize) -> Result<usize, ()> {
+        if matches!(self.text_at(word_idx), "offsetof" | "alignof") {
+            let close = self.matching(open, b'(', b')')?;
+            let end = self.segments(open + 1, close)[0].1;
+            self.type_paren(open + 1, end)?;
+            return Ok(close + 1);
+        }
         let qualifier = self.call_qualifier(word_idx)?;
         self.handle_call_q(word_idx, open, qualifier)
     }
@@ -5747,31 +5788,18 @@ impl<'a> Skim<'a> {
         }
     }
 
-    /// Whether a segment opens with a designator (`.field =` or `[index] =`): its value
-    /// sits in an initializer pair, which carries no direct value slot for `=`-preceded
-    /// identifiers.
-    fn seg_designated(&self, start: usize, end: usize) -> bool {
-        let mut depth = 0i32;
-        for index in start..end {
-            if self.punct(index, b'(') || self.punct(index, b'[') || self.punct(index, b'{') {
-                depth += 1;
-            } else if self.punct(index, b')') || self.punct(index, b']') || self.punct(index, b'}')
-            {
-                depth -= 1;
-            } else if self.punct(index, b'=') && depth == 0 {
-                return self
-                    .prev_sig(index)
-                    .is_some_and(|p| self.punct(p, b'.') || self.punct(p, b']'));
-            }
-        }
-        false
-    }
-
     /// Walks an initializer list at the `{` token: segments are value slots when plain,
     /// recursed otherwise.
     fn init_list(&mut self, open: usize) -> Result<usize, ()> {
         let close = self.matching(open, b'{', b'}')?;
-        let segments = self.segments(open + 1, close);
+        let mut segments = self.segments(open + 1, close);
+        // `{ a, b, }`
+        if let Some(&(start, end)) = segments.last()
+            && segments.len() > 1
+            && self.sig(start) >= end
+        {
+            segments.pop();
+        }
         let many = segments.len() > 1;
         for (seg_start, seg_end) in segments {
             if self.seg_bad(seg_start, seg_end, many) {
@@ -5792,8 +5820,7 @@ impl<'a> Skim<'a> {
                 });
                 self.note()?;
             } else {
-                let assign_ok = !self.seg_designated(seg_start, seg_end);
-                self.walk_expr_inner(seg_start, seg_end, assign_ok, usize::MAX)?;
+                self.walk_expr(seg_start, seg_end)?;
             }
         }
         Ok(close + 1)
@@ -5859,6 +5886,15 @@ impl<'a> Skim<'a> {
 
     /// Emits type references for the non-keyword words of a type list between parens
     /// (cast type and `_Alignof` operand): typedef names and struct tags.
+    /// The closing parenthesis of `alignas(16)` before a declaration.
+    fn alignment(&self, word: usize) -> Option<usize> {
+        let open = self.sig(word + 1);
+        if !matches!(self.text_at(word), "alignas" | "_Alignas") || !self.punct(open, b'(') {
+            return None;
+        }
+        self.matching(open, b'(', b')').ok()
+    }
+
     fn type_paren(&mut self, start: usize, end: usize) -> Bail {
         if self.cpp {
             return self.type_refs_in_range(start, end);
@@ -5892,6 +5928,16 @@ impl<'a> Skim<'a> {
             if !cast_close && self.operand_end(p) {
                 return false;
             }
+            if matches!(
+                self.text_at(p),
+                "if" | "while" | "switch" | "for" | "sizeof" | "alignof" | "_Alignof"
+            ) {
+                return false;
+            }
+        }
+        // `(*callback)(buffer)` calls what the pointer holds.
+        if self.punct(self.sig(open + 1), b'*') {
+            return false;
         }
         let mut typeish = false;
         let mut words = 0usize;
@@ -5902,7 +5948,7 @@ impl<'a> Skim<'a> {
                 Tok::Word => {
                     words += 1;
                     let word = self.text_at(index);
-                    if is_control_word(word) {
+                    if is_control_word(word) || word == "defined" {
                         return false;
                     }
                     if is_type_keyword(word) {
@@ -5943,6 +5989,10 @@ impl<'a> Skim<'a> {
         if after >= self.tokens.len() {
             return false;
         }
+        // `(T *)&x`, `(unsigned int)-1`: no expression ends in `*` or is a type keyword.
+        let certain = self
+            .prev_sig(close)
+            .is_some_and(|last| self.punct(last, b'*') || is_type_keyword(self.text_at(last)));
         match self.tokens[after].kind {
             Tok::Word => !is_control_word(self.text_at(after)),
             Tok::Number | Tok::Str | Tok::Rune => true,
@@ -5955,13 +6005,21 @@ impl<'a> Skim<'a> {
                     return true;
                 }
                 match self.matching(after, b'(', b')') {
-                    Ok(close2) => self.is_cast_paren(after, close2),
+                    // `(T)(size_t)(x)` calls `(T)` in the grammar.
+                    Ok(close2) => {
+                        self.is_cast_paren(after, close2) && !self.punct(self.sig(close2 + 1), b'(')
+                    }
                     Err(()) => false,
                 }
             }
             // `+`, `-`, `*`, `&` after `)` read as binary continuations of a
             // parenthesized expression, never as a cast operand.
-            Tok::Punct => matches!(self.punct_byte(after), b'!' | b'~'),
+            Tok::Punct => match self.punct_byte(after) {
+                b'!' => !self.punct(after + 1, b'='),
+                b'~' | b'{' => true,
+                b'*' | b'&' | b'+' | b'-' => certain,
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -6028,13 +6086,12 @@ fn is_control_word(word: &str) -> bool {
             | "_Alignof"
             | "__alignof__"
             | "__alignof"
-            | "_Atomic"
             | "_Generic"
     )
 }
 
 /// Words that are never plain identifiers in expression position.
-fn is_keywordish(word: &str) -> bool {
+pub fn is_keywordish(word: &str) -> bool {
     is_type_keyword(word)
         || is_qualifier_or_storage(word)
         || is_control_word(word)
@@ -6066,6 +6123,7 @@ fn is_qualifier(word: &str) -> bool {
             | "__const__"
             | "__volatile__"
             | "__extension__"
+            | "_Atomic"
     )
 }
 
@@ -6125,7 +6183,7 @@ fn is_primitive_word(word: &str) -> bool {
 }
 
 /// All type-keyword words of a specifier sequence, sizing words included.
-fn is_type_keyword(word: &str) -> bool {
+pub fn is_type_keyword(word: &str) -> bool {
     matches!(
         word,
         "void"
@@ -6320,14 +6378,10 @@ impl<'a> Skim<'a> {
                 } else {
                     def.start
                 }),
-                // A node ending on its terminating newline (macro definitions)
-                // reports the following row as its end line.
                 end_line: line_at(
-                    if def.end > def.start && src.as_bytes().get(def.end - 1) == Some(&b'\n') {
-                        def.end
-                    } else {
-                        def.end.saturating_sub(1).max(def.start)
-                    },
+                    (def.start + src[def.start..def.end].trim_ascii_end().len())
+                        .saturating_sub(1)
+                        .max(def.start),
                 ),
                 signature: signature.into(),
                 doc: def.doc.into(),
@@ -6566,15 +6620,25 @@ impl<'a> Skim<'a> {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::super::support::first_difference;
+    use crate::domain::facts::Coverage;
     use crate::domain::filetype::FileType;
     use crate::extract::engine::{self, Parsed};
     use std::path::PathBuf;
 
+    /// Marks a file that the grammar itself reports as unreadable: no witness against the skim.
+    const GRAMMAR_FAILED: &str = "grammar failed: ";
+
+    /// The bytes both paths read.
+    fn readable(source: &[u8]) -> Vec<u8> {
+        let masked = crate::extract::lang::c::mask_platform_macros(source)
+            .unwrap_or_else(|| source.to_vec());
+        crate::extract::c_specifiers::rewrite(&masked).map_or(masked, |(bytes, _)| bytes)
+    }
+
     /// The engine side of the oracle, mirroring the dispatch for a C file: platform-macro
     /// mask, grammar pack, SQL post-parse, before the shared tails both paths receive.
     fn engine_parsed(path: &str, source: &[u8]) -> Parsed {
-        let masked = crate::extract::lang::c::mask_platform_macros(source)
-            .unwrap_or_else(|| source.to_vec());
+        let masked = readable(source);
         let (pack, language, query) =
             crate::extract::lang::lookup_for_source(FileType::C, path, Some(&masked))
                 .expect("C pack");
@@ -6591,8 +6655,7 @@ mod tests {
     }
 
     fn check(path: &str, source: &[u8]) -> Result<bool, String> {
-        let masked = crate::extract::lang::c::mask_platform_macros(source)
-            .unwrap_or_else(|| source.to_vec());
+        let masked = readable(source);
         let (pack, _, _) =
             crate::extract::lang::lookup_for_source(FileType::C, path, Some(&masked))
                 .expect("C pack");
@@ -6602,11 +6665,25 @@ mod tests {
         let engine = engine_parsed(path, source);
         match first_difference(&fast, &engine) {
             None => Ok(true),
+            Some(_) if engine.facts.coverage != Coverage::Complete => {
+                Err(format!("{GRAMMAR_FAILED}{path}"))
+            }
             Some(diff) => Err(format!("{path}: {diff}")),
         }
     }
 
     const MATCH_FIXTURES: &[&str] = &[
+        "FOO int f(void) {}\n",
+        "void (*f) (void);\n",
+        "int f(void) {\n  int n = 0;\n#ifdef X\n  n |= go(n);\n  *n = 1;\n#endif\n  if (n) return L'x' == TRUE;\n  return (U)(size_t)(n - 1);\n}\n",
+        "enum kind of(const M *m) { return m->kind; }\nvoid each(void (*)(void *), char **, int n);\n",
+        "PHP_FUNCTION(sum) {\n  go(1);\n}\nint PRIV(add)(int a) { return PRIV(add)(a - 1); }\nTEMPLATE(Type) = { A, B };\n",
+        "void f(int *a, int n) {\n  if (n) *a = n;\n  if (!n && a[0]++ < 9 || n++ > MAX) *a = *a = 0;\n  n = (n == KIND) ? n : 1;\n}\n",
+        "void f(void *p) {\n  g((T **)&p, (unsigned int)-X);\n  (*callback)(p, SIZE);\n  s = (T){p, size, 0};\n  n = sizeof(T) * count + offsetof(T, a);\n}\n",
+        "const M m = { .id = KIND, .run = &go, [IDX] = VALUE, };\nstatic int t[8][64] = {{0}};\n",
+        "static STACK_OF(T) *make(const STACK_OF(T) *in) {\n  STACK_OF(T) *all = (STACK_OF(T) *)in;\n  alignas(16) char b[SIZE + 1];\n  return all;\n}\n",
+        "#ifdef __cplusplus\nextern \"C\" {\n#endif\nMEM_STATIC int f(void) { return 1; }\n#ifdef __cplusplus\n}\n#endif\n",
+        "int a; // about a\nint b;\n/* about f */\nint f(void) {\n#ifdef X\n  int local = 0;\n#endif\n  return 0;\n}\n#define LONG do { \\\n } while (0) \\\n\nint c;\n",
         "Handle get_value(State *s) { return s->handle; }\n",
         "#ifdef ENABLE\n#define MARK /* no action */\n#endif\nint after;\n",
         "#define EMPTY(x) /* unused */\n#define NEXT(x) run(x)\nint after;\n",
@@ -6673,12 +6750,10 @@ mod tests {
 
     const BAIL_FIXTURES: &[&str] = &[
         "int café;\n",
-        "FOO int f(void) {}\n",
         "int f(void) { return FOO BAR; }\n",
         "void f(void) { g(D, unsigned short, X); }\n",
         "void f(void) { g(D, const int, X); }\n",
         "lua_State *(f) (void) { return 0; }\n",
-        "void (*f) (void);\n",
     ];
 
     #[test]
@@ -6963,6 +7038,7 @@ mod tests {
 
     fn compare_c_files(files: &[PathBuf]) -> std::io::Result<()> {
         let mut identical = 0usize;
+        let mut unreadable = 0usize;
         let mut diffs = Vec::new();
         for path in files {
             let source = std::fs::read(path)?;
@@ -6970,13 +7046,14 @@ mod tests {
             match check(&name, &source) {
                 Ok(true) => identical += 1,
                 Ok(false) => {}
+                Err(diff) if diff.starts_with(GRAMMAR_FAILED) => unreadable += 1,
                 Err(diff) => diffs.push(diff),
             }
         }
         let total = files.len();
-        let bail = total - identical - diffs.len();
+        let bail = total - identical - unreadable - diffs.len();
         eprintln!(
-            "c differential: {total} files, {identical} identical, {bail} bail ({:.1}%), {} diffs shown",
+            "c differential: {total} files, {identical} identical, {unreadable} beyond the grammar, {bail} bail ({:.1}%), {} diffs shown",
             bail as f64 * 100.0 / total as f64,
             diffs.len()
         );

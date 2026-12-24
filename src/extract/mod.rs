@@ -3,6 +3,8 @@
 mod assets;
 mod bindings;
 mod build_manifests;
+#[cfg(feature = "lang-c")]
+mod c_specifiers;
 mod config;
 mod constant_reads;
 mod contracts;
@@ -115,7 +117,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 289;
+const EXTRACTION_VERSION: u32 = 290;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -270,6 +272,20 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     {
         masked = rewritten;
         masked.as_slice()
+    } else {
+        content
+    };
+    #[cfg(feature = "lang-c")]
+    let mut heads = None;
+    #[cfg(feature = "lang-c")]
+    let readable;
+    #[cfg(feature = "lang-c")]
+    let content = if record.file_type == Some(FileType::C)
+        && let Some((bytes, rewritten)) = c_specifiers::rewrite(content)
+    {
+        readable = bytes;
+        heads = Some(rewritten);
+        readable.as_slice()
     } else {
         content
     };
@@ -576,6 +592,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     ) {
         lang::c::macro_references(content, &mut facts);
         function_pointers::add(content, &mut facts);
+    }
+    #[cfg(feature = "lang-c")]
+    if let Some(rewritten) = heads {
+        c_specifiers::restore(rewritten, &mut facts);
     }
     #[cfg(any(
         feature = "lang-c",

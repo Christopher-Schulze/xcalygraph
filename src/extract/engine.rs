@@ -993,6 +993,7 @@ fn ordered_field_position(field: Node) -> Option<u32> {
 /// `(#parent? @capture "kind" "grandparent kind"...)`: a pattern rooted at the declaration with
 /// this check costs a query far less than one rooted at its container, whose open match
 /// follows every child of every container (`scripts/benchmarks/measure-query-cost.sh`).
+/// `(#outside? @capture "kind"...)`: no container of the capture has one of the kinds.
 fn parents_match(query: &Query, pattern: usize, captures: &[QueryCapture]) -> bool {
     query.general_predicates(pattern).iter().all(|predicate| {
         let [QueryPredicateArg::Capture(index), kinds @ ..] = &*predicate.args else {
@@ -1002,6 +1003,18 @@ fn parents_match(query: &Query, pattern: usize, captures: &[QueryCapture]) -> bo
             return true;
         };
         let mut node = capture.node;
+        if &*predicate.operator == "outside?" {
+            while let Some(parent) = node.parent() {
+                if kinds
+                    .iter()
+                    .any(|kind| matches!(kind, QueryPredicateArg::String(kind) if **kind == *parent.kind()))
+                {
+                    return false;
+                }
+                node = parent;
+            }
+            return true;
+        }
         kinds.iter().all(|kind| {
             let QueryPredicateArg::String(kind) = kind else {
                 return true;
@@ -3381,7 +3394,7 @@ fn assemble(assembly: Assembly) -> Parsed {
             } else {
                 row(node)
             },
-            end_line: def.last_clause.unwrap_or(node).end_position().row as u32 + 1,
+            end_line: last_line(def.last_clause.unwrap_or(node), source),
             signature: signature.into(),
             doc: match declared {
                 Some(_) => String::new().into(),
@@ -6317,6 +6330,23 @@ fn file_doc(root: Node, source: &[u8]) -> String {
 }
 
 /// First sentence of the comment block directly above the definition.
+/// The line of the last visible byte of a node; a `#define` takes line breaks behind it in.
+fn last_line(node: Node, source: &[u8]) -> u32 {
+    let text = &source[node.byte_range()];
+    let behind = &text[text.trim_ascii_end().len()..];
+    let breaks = memchr::memchr_iter(b'\n', behind).count();
+    (node.end_position().row - breaks) as u32 + 1
+}
+
+/// Whether the node stands in a C, C++ or Objective-C file.
+fn is_c_family(node: Node) -> bool {
+    let mut root = node;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    root.kind() == "translation_unit"
+}
+
 fn doc_comment(node: Node, source: &[u8], python: bool) -> String {
     let anchor = anchor(node);
     let mut expected_row = anchor.start_position().row;
@@ -6336,10 +6366,11 @@ fn doc_comment(node: Node, source: &[u8], python: bool) -> String {
         }
         if kind.contains("comment") {
             let start = sibling.start_position();
-            if python
-                && !source[sibling.start_byte() - start.column..sibling.start_byte()]
-                    .iter()
-                    .all(u8::is_ascii_whitespace)
+            // A comment behind code on its line belongs to that code.
+            if !source[sibling.start_byte() - start.column..sibling.start_byte()]
+                .iter()
+                .all(u8::is_ascii_whitespace)
+                && (python || is_c_family(sibling))
             {
                 break;
             }

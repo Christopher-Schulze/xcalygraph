@@ -1,5 +1,5 @@
-sym 2-3 macro STORE_H parent=- owner= pub flags=0 sig="#define STORE_H" doc=""
-sym 4-5 macro MAX_ROWS parent=- owner= pub flags=0 sig="#define MAX_ROWS 64" doc=""
+sym 2-2 macro STORE_H parent=- owner= pub flags=0 sig="#define STORE_H" doc=""
+sym 4-4 macro MAX_ROWS parent=- owner= pub flags=0 sig="#define MAX_ROWS 64" doc=""
 sym 7-10 struct row parent=- owner= pub flags=0 sig="struct row" doc="A stored row."
 sym 15-15 alias store_t parent=- owner= pub flags=0 sig="typedef struct store" doc=""
 sym 12-15 struct store parent=store_t owner= pub flags=0 sig="struct store" doc=""

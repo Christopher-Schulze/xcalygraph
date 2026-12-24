@@ -3028,3 +3028,25 @@ fn cpp_receivers_are_followed_through_what_holds_them() -> TestResult {
 fn cpp_use(body: &str) -> String {
     format!("#include \"store.h\"\nnamespace app {{\n{body}\n}}\n")
 }
+
+/// C functions whose head a macro writes are symbols with their callers and callees.
+#[test]
+fn c_functions_named_by_macros_have_callers_and_callees() -> TestResult {
+    let root = support::exclusive_dir("receiver-c-macro-heads")?;
+    write(
+        &root,
+        &[(
+            "store.c",
+            "#define PRIV(name) store_##name\n#define INLINE static inline\n#define METHOD(type, name) void type##_##name(void)\n\
+             int PRIV(add)(int a) {\n  return a;\n}\n\
+             METHOD(Store, open) {\n  PRIV(add)(1);\n}\n\
+             INLINE int\ncount(void) {\n#ifdef FAST\n  total |= PRIV(add)(2);\n#endif\n  return 0;\n}\n\
+             void setup(void) {\n  count();\n}\n",
+        )],
+    )?;
+    assert_members(&root, "store.c::open", &["add store.c:4"], &["?"])?;
+    assert_members(&root, "store.c::count", &["add :4", "INLINE :2"], &["?"])?;
+    assert_members(&root, "store.c::setup", &["count store.c:10"], &["?"])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

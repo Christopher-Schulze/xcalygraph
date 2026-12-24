@@ -1091,7 +1091,9 @@ fn annotation_macros(source: &[u8]) -> Vec<(usize, usize)> {
                 .iter()
                 .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
             && SUFFIXES.iter().any(|suffix| word.ends_with(suffix));
-        if annotation_like && !preprocessor {
+        // At the start of a line stands a definition: `DEFINE_METHOD_FUNCTION(EVP_MD, EVP_md5) {`.
+        let opens_line = position == 0 || source[position - 1] == b'\n';
+        if annotation_like && !preprocessor && !opens_line {
             let previous = source[..position]
                 .iter()
                 .rposition(|&b| !b.is_ascii_whitespace());

@@ -1,7 +1,7 @@
 package App.Web
-sym 6-18 class Program parent=- owner= pub flags=0 sig="Public Module Program" doc=""
-sym 7-13 method Main parent=Program owner=Program pub flags=2 sig="Public Sub Main()" doc=""
-sym 14-17 method Report parent=Program owner=Program priv flags=0 sig="Private Sub Report(row As Row)" doc=""
+sym 6-17 class Program parent=- owner= pub flags=0 sig="Public Module Program" doc=""
+sym 7-12 method Main parent=Program owner=Program pub flags=2 sig="Public Sub Main()" doc=""
+sym 14-16 method Report parent=Program owner=Program priv flags=0 sig="Private Sub Report(row As Row)" doc=""
 import 1 "App.Store" names=* alias=- reexport=false
 import 2 "App.Store" names=IRepository alias=Repo reexport=false
 ref 8 Call MemoryRepository qualifier=- scope=Main args=0

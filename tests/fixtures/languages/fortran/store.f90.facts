@@ -1,8 +1,8 @@
-sym 1-20 mod store_mod parent=- owner= pub flags=0 sig="module store_mod" doc=""
-sym 4-7 struct repo_t parent=store_mod owner= pub flags=0 sig="type :: repo_t" doc=""
-sym 8-15 fn open_store parent=store_mod owner= pub flags=0 sig="subroutine open_store(r)" doc=""
-sym 15-19 fn count_rows parent=store_mod owner= pub flags=0 sig="integer function count_rows(r)" doc=""
-sym 20-25 mod main parent=- owner= pub flags=0 sig="program main" doc=""
+sym 1-19 mod store_mod parent=- owner= pub flags=0 sig="module store_mod" doc=""
+sym 4-6 struct repo_t parent=store_mod owner= pub flags=0 sig="type :: repo_t" doc=""
+sym 8-14 fn open_store parent=store_mod owner= pub flags=0 sig="subroutine open_store(r)" doc=""
+sym 15-18 fn count_rows parent=store_mod owner= pub flags=0 sig="integer function count_rows(r)" doc=""
+sym 20-24 mod main parent=- owner= pub flags=0 sig="program main" doc=""
 import 2 "util_mod" names= alias=- reexport=false
 import 21 "store_mod" names= alias=- reexport=false
 import 22 "consts.inc" names= alias=- reexport=false

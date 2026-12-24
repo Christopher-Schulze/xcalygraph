@@ -24,10 +24,10 @@
 (preproc_def name: (identifier) @name) @definition.macro
 (preproc_function_def name: (identifier) @name) @definition.macro
 ((declaration declarator: (init_declarator declarator: (identifier) @name)) @_top @definition.variable (#parent? @_top "translation_unit"))
-(preproc_ifdef (declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable)
+((preproc_ifdef (declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable) (#outside? @definition.variable "compound_statement"))
 (declaration_list (declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable)
 ((declaration declarator: (identifier) @name) @_top @definition.variable (#parent? @_top "translation_unit"))
-(preproc_ifdef (declaration declarator: (identifier) @name) @definition.variable)
+((preproc_ifdef (declaration declarator: (identifier) @name) @definition.variable) (#outside? @definition.variable "compound_statement"))
 (declaration_list (declaration declarator: (identifier) @name) @definition.variable)
 
 ; Lua-style `API int (name) (...)` declarations.
@@ -36,8 +36,11 @@
 
 ; File-level tables (`static const Reg funcs[] = {...}`): their entries are references.
 ((declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @_top @definition.variable (#parent? @_top "translation_unit"))
-(preproc_ifdef (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable)
+((declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @_top @definition.variable (#parent? @_top "translation_unit"))
+((preproc_ifdef (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_ifdef (declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @definition.variable) (#outside? @definition.variable "compound_statement"))
 (declaration_list (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable)
+(declaration_list (declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @definition.variable)
 
 (preproc_include path: (_) @import.tree) @import
 
@@ -73,6 +76,7 @@
 (return_statement (identifier) @name @reference.value)
 (init_declarator value: (identifier) @name @reference.value)
 (initializer_list (identifier) @name @reference.value)
+(initializer_pair value: (identifier) @name @reference.value)
 (binary_expression [left: (identifier) right: (identifier)] @name @reference.value)
 (case_statement value: (identifier) @name @reference.value)
 
@@ -92,6 +96,7 @@
 (selector_expression) @name @reference.value
 (argument_list (pointer_expression argument: (identifier) @name) @reference.value)
 (initializer_list (pointer_expression argument: (identifier) @name) @reference.value)
+(initializer_pair value: (pointer_expression argument: (identifier) @name) @reference.value)
 (assignment_expression right: (identifier) @name @reference.value)
 (assignment_expression right: (pointer_expression argument: (identifier) @name) @reference.value)
 (conditional_expression consequence: (identifier) @name @reference.value)
