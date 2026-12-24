@@ -361,11 +361,23 @@ fn bundles<'a>(index: &'a Index, filter: &Filter, query: &'a str, hits: &[Hit]) 
             line,
             exact: reader.is_none(),
         });
-        let read = reader.map(|env| Site {
-            path: index.path_of(env.node),
-            line: env.line,
-            exact: true,
-        });
+        let read = reader
+            .map(|env| (env.node, env.line))
+            .or_else(|| {
+                sites
+                    .iter()
+                    .take_while(|site| index.string(site.name) == name)
+                    .filter(|site| {
+                        site.kind() == Some(SiteKind::Read) && filter.includes(index, site.node)
+                    })
+                    .map(|site| (site.node, site.line))
+                    .min_by_key(|&(node, line)| (rank(node), index.path_of(node), line))
+            })
+            .map(|(node, line)| Site {
+                path: index.path_of(node),
+                line,
+                exact: true,
+            });
         let document = (!filter.exact)
             .then(|| {
                 let mentions = sites

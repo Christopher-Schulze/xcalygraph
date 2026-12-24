@@ -60,7 +60,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 252;
+pub const RESOLVE_VERSION: u32 = 253;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3036,6 +3036,17 @@ impl<'a> Index<'a> {
             if reference.kind == RefKind::EnvMention {
                 continue;
             }
+            if let Some(alias) = reference
+                .qualifier
+                .as_deref()
+                .and_then(|qualifier| qualifier.strip_prefix(facts::JSON_READ))
+            {
+                if let Some(key) = self.json_key(file, facts, reference, alias) {
+                    let site = (source, reference.line, key, SiteKind::Read);
+                    resolved.evidence.push(site);
+                }
+                continue;
+            }
             let source_rust_cfg =
                 if file_type == Some(FileType::Rust) && source < self.symbols.len() as u32 {
                     self.symbols[source as usize].flags
@@ -4224,6 +4235,26 @@ impl<'a> Index<'a> {
                 && (standalone || reference.name != word)
                 && has_word(&reference.name, word)
         })
+    }
+
+    /// The key of the imported JSON file that `config.server.port` reads: the whole path, or the
+    /// part of it that the file has (`config.names.length`).
+    fn json_key(&self, file: u32, facts: &Facts, reference: &Ref, alias: &str) -> Option<Name> {
+        let import = facts.imports.iter().find(|import| {
+            import.alias.as_deref() == Some(alias) && import.spec.ends_with(".json")
+        })?;
+        let Outcome::Targets(found, _) = self.resolve_path(file, &import.spec) else {
+            return None;
+        };
+        let json = found.first()?.0.checked_sub(self.symbols.len() as u32)?;
+        let keys = self.surface(json)?.config_keys;
+        let mut path = reference.name.as_str();
+        loop {
+            if keys.iter().any(|key| key.path == path) {
+                return Some(Name::new(path));
+            }
+            path = path.rsplit_once('.')?.0;
+        }
     }
 
     /// `styles.cardTitle` behind `import styles from "./card.module.css"`: the rules of

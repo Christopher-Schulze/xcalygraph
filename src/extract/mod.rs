@@ -70,6 +70,8 @@ mod js_patterns;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod js_types;
 pub mod json;
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+mod json_reads;
 pub mod lang;
 pub mod manifest;
 pub mod markdown;
@@ -122,7 +124,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 295;
+const EXTRACTION_VERSION: u32 = 296;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -655,6 +657,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     if is_script && record.role != Role::Gen {
         let text = String::from_utf8_lossy(content);
         js_patterns::add(&text, &mut facts);
+        json_reads::add(&text, &mut facts);
     }
     if is_script && matches!(record.role, Role::Src | Role::Gen) {
         let text = String::from_utf8_lossy(content);

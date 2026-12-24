@@ -14,6 +14,8 @@ pub const NONE: u32 = u32::MAX;
 pub enum SiteKind {
     Definition = 1,
     Document = 2,
+    /// A script reads the key through an import of its file.
+    Read = 3,
 }
 
 impl SiteKind {
@@ -21,6 +23,7 @@ impl SiteKind {
         match value {
             1 => Some(Self::Definition),
             2 => Some(Self::Document),
+            3 => Some(Self::Read),
             _ => None,
         }
     }

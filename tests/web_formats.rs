@@ -122,3 +122,58 @@ fn names_in_markup_reach_the_rules_and_files_of_their_application() -> TestResul
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// `find KEY` names the script that reads the key through an import of its file.
+#[test]
+fn json_keys_name_their_readers() -> TestResult {
+    let root = support::exclusive_dir("web-json-reads")?;
+    write(
+        &root,
+        &[
+            (
+                "src/settings.json",
+                "{\n  \"server\": {\n    \"portNumber\": 1,\n    \"hostName\": \"x\",\n    \"unusedKey\": 2\n  },\n  \"retry\": { \"limitCount\": 3 }\n}\n",
+            ),
+            (
+                "src/listen.ts",
+                "import config from './settings.json'\n\nexport function listen() { return open(config.server.portNumber) }\n",
+            ),
+            (
+                "src/retry.js",
+                "const settings = require('./settings.json')\nconst { retry: { limitCount } } = settings;\nmodule.exports = limitCount\n",
+            ),
+            (
+                "src/other.ts",
+                "const config = { server: { hostName: 'y', unusedKey: 1 } }\nexport const host = config.server.hostName\n",
+            ),
+            (
+                "src/view.vue",
+                "<script setup>\nimport * as config from './settings.json'\n</script>\n<template><p>{{ config.server.hostName }}</p></template>\n",
+            ),
+        ],
+    )?;
+    for (key, expected) in [
+        (
+            "server.portNumber",
+            "<definition src/settings.json:3 <read src/listen.ts:3",
+        ),
+        (
+            "retry.limitCount",
+            "<definition src/settings.json:7 <read src/retry.js:2",
+        ),
+        (
+            "server.hostName",
+            "<definition src/settings.json:4 <read src/view.vue:4",
+        ),
+        ("server.unusedKey", "<definition src/settings.json:5 -read"),
+    ] {
+        let output = support::command(BINARY, &root)
+            .args(["find", key, "-C"])
+            .arg(&root)
+            .output()?;
+        let text = String::from_utf8(output.stdout)?;
+        assert!(text.contains(expected), "{key}: {text}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

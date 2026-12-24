@@ -461,6 +461,9 @@ pub const CPP_INITIALIZER: &str = "::initializer";
 /// `page` or nothing, with `?` where only a convention tells it.
 pub const ROUTE_USE: &str = "silphscope:route:";
 
+/// Qualifier of a key path read from an imported JSON file, followed by the name of the import.
+pub const JSON_READ: &str = "silphscope:json:";
+
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]

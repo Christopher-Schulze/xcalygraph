@@ -4,8 +4,8 @@
 //! returns, search text, envs, texts) cannot leak across files.
 
 use crate::domain::facts::{
-    Coverage, Fields, Import, Manifest, RefKind, SourceIdentity, SourceIdentityKind, SymKind,
-    Symbol, rust_module_path_ref_context,
+    ConfigKey, Coverage, Fields, Import, Manifest, RefKind, SourceIdentity, SourceIdentityKind,
+    SymKind, Symbol, rust_module_path_ref_context,
 };
 use crate::domain::name::Name;
 
@@ -53,6 +53,8 @@ pub struct Surface<'a> {
     pub manifest: &'a Option<Manifest>,
     pub source_identities: Option<&'a [SourceIdentity]>,
     pub fields: &'a [Fields],
+    /// Keys of a configuration file, which scripts read through an import.
+    pub config_keys: &'a [ConfigKey],
     pub coverage: Coverage,
     /// (scope, declared type) of bindings without a name: the `returns` table input.
     pub returns: Vec<(u32, &'a str)>,
@@ -69,6 +71,7 @@ impl<'a> Surface<'a> {
             manifest: &facts.manifest,
             source_identities: facts.source_identities.as_deref(),
             fields: &facts.fields,
+            config_keys: &facts.config_keys,
             coverage: facts.coverage,
             returns: facts
                 .bindings
@@ -190,6 +193,9 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
         for kind in &fields.types {
             text(&mut hasher, kind);
         }
+    }
+    for key in surface.config_keys {
+        text(&mut hasher, &key.path);
     }
     for (scope, type_name) in &surface.returns {
         hasher.write_u32(*scope);
