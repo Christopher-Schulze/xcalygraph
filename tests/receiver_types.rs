@@ -4611,3 +4611,145 @@ fn sql_names_reach_the_table_of_their_schema() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Like [`targets`] for names with blanks: the place is the first word that ends in a line.
+fn spaced_targets(root: &Path, name: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let output = support::command(BINARY, root)
+        .args(["show", name, "-C"])
+        .arg(root)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let mut path = String::new();
+    let mut found = Vec::new();
+    for line in String::from_utf8(output.stdout)?.lines() {
+        let Some(target) = line.trim_start().strip_prefix("> ") else {
+            continue;
+        };
+        let words: Vec<&str> = target.split(' ').collect();
+        let place = words.iter().enumerate().find_map(|(at, word)| {
+            let (file, line) = word.rsplit_once(':')?;
+            let line: u32 = line.trim_end_matches('?').parse().ok()?;
+            Some((at, file, line, word.ends_with('?')))
+        });
+        let Some((at, file, line, guess)) = place else {
+            continue;
+        };
+        if !file.is_empty() {
+            file.clone_into(&mut path);
+        }
+        let name = words[..at].join(" ");
+        let name = name.rsplit('.').next().unwrap_or(&name);
+        let guess = if guess { "?" } else { "" };
+        found.push(format!("{name} {path}:{line}{guess}"));
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Robot Framework: steps, variables and decorators as Robot itself reads them.
+#[test]
+fn robot_steps_reach_keywords_and_variables() -> TestResult {
+    let root = support::exclusive_dir("receiver-robot-steps")?;
+    write(
+        &root,
+        &[
+            (
+                "base.resource",
+                "*** Settings ***\nResource    deep.resource\n\n*** Variables ***\n${HOST}    shop\n${login}    me\n\n*** Keywords ***\nLogin\n    No Operation\nContinue\n    No Operation\nPick ${kind:long|short} List\n    No Operation\nWait ${n: int} Times\n    No Operation\n",
+            ),
+            (
+                "deep.resource",
+                "*** Variables ***\n${base-url}    http\n${base}    b\n@{ROWS}    1    2\n\n*** Keywords ***\nDeep Keyword\n    No Operation\n",
+            ),
+            (
+                "Store.py",
+                "from robot.api.deco import keyword, library\n\n__all__ = [\"plain\"]\n\n\ndef plain():\n    pass\n\n\ndef hidden():\n    pass\n",
+            ),
+            (
+                "Marked.py",
+                "from robot.api.deco import keyword, library\n\n\n@library(\n    scope=\"GLOBAL\",\n    auto_keywords=True,\n)\nclass Shop:\n    @keyword(\n        name=\"It's Open\",\n    )\n    def opened(self):\n        pass\n\n    @keyword(tags=[\"a\", \"b\"], name='Shut It')\n    def closed(self):\n        pass\n\n    def plain_one(self):\n        pass\n",
+            ),
+            ("tools/other.py", "def lost():\n    pass\n"),
+            ("String.py", "def split_it():\n    pass\n"),
+            (
+                "away.resource",
+                "*** Keywords ***\nSleep\n    No Operation\nFar Away\n    No Operation\n",
+            ),
+        ],
+    )?;
+    for (step, expected) in [
+        ("Login", &["Login base.resource:9"][..]),
+        ("Deep Keyword", &["Deep Keyword deep.resource:7"]),
+        // A variable never means a keyword, and the other way round.
+        ("Log    ${login}", &["login base.resource:6"]),
+        ("Log    ${host}", &["HOST base.resource:5"]),
+        (
+            "Log    ${HOST.upper()} ${rows}[0]",
+            &["HOST base.resource:5", "ROWS deep.resource:4"],
+        ),
+        ("Log    ${base-url}", &["base-url deep.resource:2"]),
+        ("Log    \\${HOST} ${HOST${x}}", &[]),
+        ("Log    \\\\${HOST}", &["HOST base.resource:5"]),
+        ("VAR    ${mine}    ${HOST}", &["HOST base.resource:5"]),
+        ("VAR    ${HOST}    1\n    Log    ${HOST}", &[]),
+        (
+            "${HOST}[a] =    Login\n    Log    ${HOST}",
+            &["Login base.resource:9"],
+        ),
+        // Words that steer call nothing.
+        ("IF    ${y}    CONTINUE", &[]),
+        (
+            "IF    ${y}    RETURN    ${HOST}    ELSE    Login",
+            &["HOST base.resource:5", "Login base.resource:9"],
+        ),
+        // Embedded arguments with patterns and types.
+        (
+            "Pick long List",
+            &["Pick ${kind:long|short} List base.resource:13"],
+        ),
+        ("Pick huge List", &[]),
+        (
+            "Pick ${x} List",
+            &["Pick ${kind:long|short} List base.resource:13"],
+        ),
+        ("Wait 3 Times", &["Wait ${n: int} Times base.resource:15"]),
+        // Python libraries.
+        ("It's Open", &["opened Marked.py:12"]),
+        ("Shut It", &["closed Marked.py:16"]),
+        ("Plain One", &["plain_one Marked.py:19"]),
+        ("Plain", &["plain Store.py:6"]),
+        ("Hidden", &[]),
+        ("Lost", &[]),
+        ("Split It", &[]),
+        // Only the suites around a file may import it.
+        ("Far Away", &["Far Away away.resource:4?"]),
+        ("Sleep    1s", &[]),
+    ] {
+        let source = format!(
+            "*** Settings ***\nResource    base.resource\nLibrary    Store.py\nLibrary    Marked.py\nLibrary    tools.other.Missing\nLibrary    String\n\n*** Keywords ***\nRun ${{x}} It\n    {step}\n"
+        );
+        write(&root, &[("use.robot", &source)])?;
+        let found = spaced_targets(&root, "Run ${x} It")?;
+        assert_eq!(found, expected, "{step}");
+    }
+    write(
+        &root,
+        &[(
+            "german.robot",
+            "*** Einstellungen ***\nRessource    base.resource\nTestvorbereitung    Login\n\n*** Testfälle ***\nLaden\n    Angenommen Deep Keyword\n",
+        )],
+    )?;
+    assert_eq!(
+        spaced_targets(&root, "Laden")?,
+        ["Deep Keyword deep.resource:7"]
+    );
+    // Nesting has no limit that a file could break.
+    let nested = format!(
+        "*** Keywords ***\nDeep\n    {}Login\nLogin\n    No Operation\n",
+        "Run Keyword    ".repeat(20000)
+    );
+    write(&root, &[("nested.robot", &nested)])?;
+    assert_eq!(spaced_targets(&root, "Deep")?, ["Login nested.robot:4"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

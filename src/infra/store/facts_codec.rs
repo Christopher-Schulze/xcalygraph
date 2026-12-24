@@ -626,6 +626,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::PascalDeclarations
             | SourceIdentityKind::OcamlDeclarations
             | SourceIdentityKind::SolidityDeclarations
+            | SourceIdentityKind::RobotLibrary
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire
             | SourceIdentityKind::PythonDirectImport

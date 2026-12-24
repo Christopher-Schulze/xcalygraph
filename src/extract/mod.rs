@@ -132,6 +132,8 @@ mod query_cost;
 mod r_values;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod require;
+pub mod robot;
+pub mod robot_words;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod route_uses;
 pub(crate) mod routes;
@@ -188,7 +190,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 316;
+const EXTRACTION_VERSION: u32 = 317;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -664,9 +666,12 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             let mut parsed = engine::Parsed::default();
             if !toc
                 && record.file_type.is_some_and(|file_type| {
-                    // SQL and Terraform have their own extractors below, no grammar.
+                    // These have readers of their own below, no grammar.
                     file_type.class() == Class::Deep
-                        && !matches!(file_type, FileType::Sql | FileType::Terraform)
+                        && !matches!(
+                            file_type,
+                            FileType::Sql | FileType::Terraform | FileType::Robot
+                        )
                 })
             {
                 parsed.facts.coverage = Coverage::NoGrammar;
@@ -698,6 +703,22 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                 *identity = Some(symbol.name.to_string());
             }
         }
+    }
+    if record.file_type == Some(FileType::Python)
+        && let Some(marks) = robot::library_marks(&String::from_utf8_lossy(content))
+    {
+        let mut identities = facts
+            .source_identities
+            .take()
+            .unwrap_or_default()
+            .into_vec();
+        identities.push(crate::domain::facts::SourceIdentity {
+            kind: crate::domain::facts::SourceIdentityKind::RobotLibrary,
+            index: 0,
+            identity: marks,
+        });
+        identities.sort_by_key(|identity| (identity.kind, identity.index));
+        facts.source_identities = Some(identities.into_boxed_slice());
     }
     #[cfg(feature = "lang-python")]
     if record.file_type == Some(FileType::Python) && facts.coverage == Coverage::Complete {
@@ -845,6 +866,9 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     }
     if record.file_type == Some(FileType::Terraform) {
         hcl::extract(&String::from_utf8_lossy(content), &mut facts);
+    }
+    if record.file_type == Some(FileType::Robot) {
+        robot::extract(&String::from_utf8_lossy(content), &mut facts);
     }
     // SQL objects of `.sql` files; SQL statements in string literals of code.
     if record.file_type == Some(FileType::Sql) {
@@ -1077,7 +1101,15 @@ mod tests {
             coverage_of("a.go", FileType::Go, "package a\nfunc A( {\n"),
             Coverage::ParseErrors
         );
-        // SQL and Terraform have their own extractors, so no grammar is missing.
+        // These have readers of their own, so no grammar is missing.
+        assert_eq!(
+            coverage_of(
+                "a.robot",
+                FileType::Robot,
+                "*** Tasks ***\nRun\n    Log    x\n"
+            ),
+            Coverage::Complete
+        );
         assert_eq!(
             coverage_of("a.sql", FileType::Sql, "create table t (id int);\n"),
             Coverage::Complete

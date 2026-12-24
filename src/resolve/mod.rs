@@ -42,6 +42,7 @@ mod pascal;
 mod python;
 mod python_types;
 mod r;
+mod robot;
 mod routes;
 mod ruby;
 mod rust;
@@ -86,7 +87,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 274;
+pub const RESOLVE_VERSION: u32 = 275;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -189,6 +190,7 @@ struct Index<'a> {
     /// What each Python file states about its values, read when a receiver needs it.
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
+    robot: std::sync::OnceLock<robot::Robot>,
     r_generics: std::sync::OnceLock<r::RGenerics<'a>>,
     #[cfg(feature = "lang-fortran")]
     fortran: std::sync::OnceLock<fortran::Fortran<'a>>,
@@ -860,6 +862,7 @@ impl<'a> Index<'a> {
                 .collect(),
             by_module: HashMap::default(),
             ruby: std::sync::OnceLock::new(),
+            robot: std::sync::OnceLock::new(),
             r_generics: std::sync::OnceLock::new(),
             #[cfg(feature = "lang-fortran")]
             fortran: std::sync::OnceLock::new(),
@@ -1256,9 +1259,8 @@ impl<'a> Index<'a> {
             Some(FileType::Pascal) => self.pascal_imports(file, facts, &mut imports),
             Some(FileType::Lisp) => self.lisp_imports(file, facts, &mut imports),
             Some(FileType::Solidity) => self.solidity_imports(file, facts, &mut imports),
-            Some(FileType::PowerShell | FileType::Robot) => {
-                self.script_imports(file, facts, &mut imports)
-            }
+            Some(FileType::PowerShell) => self.script_imports(file, facts, &mut imports),
+            Some(FileType::Robot) => self.robot_imports(file, facts, &mut imports),
             Some(
                 FileType::TypeScript
                 | FileType::JavaScript
@@ -1269,50 +1271,6 @@ impl<'a> Index<'a> {
             _ => {}
         }
         imports
-    }
-
-    /// Names a language resolves globally:
-    /// (exact when unique in the root), Robot keywords by normalized name (case, spaces and
-    /// underscores ignored) in the file, its resources and its Python libraries.
-    fn global_name(&self, file: u32, imports: &Imports, reference: &Ref) -> Option<Outcome> {
-        let file_type = self.file_type(file)?;
-        if reference.kind != RefKind::Call {
-            return None;
-        }
-        let candidates: Ids = match file_type {
-            FileType::Robot => {
-                let wanted = robot_key(&reference.name);
-                let visible: Ids = std::iter::once(file)
-                    .chain(
-                        imports
-                            .files
-                            .iter()
-                            .filter(|(from, _)| *from == file)
-                            .map(|(_, to)| *to),
-                    )
-                    .collect();
-                visible
-                    .iter()
-                    .flat_map(|&visible_file| {
-                        let base = self.base[visible_file as usize];
-                        let count = self
-                            .facts(visible_file)
-                            .map_or(0, |facts| facts.symbols.len());
-                        (base..base + count as u32).filter(|&symbol| {
-                            let symbol = &self.symbols[symbol as usize];
-                            symbol.kind.is_callable() && robot_key(&symbol.name) == wanted
-                        })
-                    })
-                    .collect()
-            }
-            _ => return None,
-        };
-        match candidates.as_slice() {
-            [] if file_type == FileType::Robot => Some(Outcome::Unresolved),
-            [] => None,
-            [only] => Some(exact(*only)),
-            several => Some(pick(several, Confidence::Inferred)),
-        }
     }
 
     /// Solidity imports: relative paths, remappings (`remappings.txt`, `foundry.toml`), then
@@ -1397,11 +1355,9 @@ impl<'a> Index<'a> {
             })
     }
 
-    /// Path imports of PowerShell modules and dot-sourced scripts, Robot
-    /// resources and libraries: relative to the file, then the root; PowerShell
-    /// module names by name anywhere in the root.
+    /// Path imports of PowerShell modules and dot-sourced scripts: relative to the file, then the
+    /// root; module names by name anywhere in the root.
     fn script_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
-        let file_type = self.file_type(file);
         for import in &facts.imports {
             let spec = import
                 .spec
@@ -1410,7 +1366,7 @@ impl<'a> Index<'a> {
                 .trim_start_matches("$PSScriptRoot\\")
                 .replace('\\', "/");
             let mut target = self.file_by_path(file, &spec);
-            if target.is_none() && file_type == Some(FileType::PowerShell) && !spec.contains('/') {
+            if target.is_none() && !spec.contains('/') {
                 // `Import-Module Store` -> a `Store.psm1` or `Store.psd1` of the root.
                 target = self
                     .input
@@ -5285,6 +5241,9 @@ impl<'a> Index<'a> {
         if reference.qualifier.as_deref() == Some(facts::R_DISPATCH) {
             return self.r_dispatch(file, &reference.name);
         }
+        if reference.kind == RefKind::Call && self.file_type(file) == Some(FileType::Robot) {
+            return self.robot_keyword(file, &reference.name);
+        }
         if let Some(outcome) = self.lisp_marked(file, imports, reference) {
             return outcome;
         }
@@ -5979,9 +5938,6 @@ impl<'a> Index<'a> {
             // unknown; do not bind a closure call to a same-named function elsewhere.
             return Outcome::External;
         }
-        if let Some(outcome) = self.global_name(file, imports, reference) {
-            return outcome;
-        }
         // JavaScript and TypeScript call constants holding functions (`const isFunction =
         // typeOfTest("function")`).
         let js_like = matches!(
@@ -6471,6 +6427,9 @@ impl<'a> Index<'a> {
     /// A value reference: a local definition, an imported or same-module symbol, or a qualified
     /// name; never a local variable (those shadow nothing in the symbol table).
     fn resolve_value(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
+        if self.file_type(file) == Some(FileType::Robot) {
+            return self.robot_variable(file, &reference.name);
+        }
         // Terraform addresses (`var.x`, `module.m`, `aws_s3_bucket.logs`) name blocks of the
         // module directory.
         if self.file_type(file) == Some(FileType::Terraform) {
@@ -10661,15 +10620,6 @@ fn is_common_member(name: &str) -> bool {
             | "Bool" | "Int" | "Int64" | "Uint" | "Float64" | "Duration" | "StringVar"
             | "BoolVar" | "IntVar" | "DurationVar" | "Var" | "Args" | "Arg" | "NArg"
     )
-}
-
-/// Robot Framework keyword identity: case, spaces and underscores are insignificant
-/// (`Open Store`, `open_store`).
-fn robot_key(name: &str) -> String {
-    name.chars()
-        .filter(|ch| !matches!(ch, ' ' | '_'))
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 #[cfg(test)]

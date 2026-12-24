@@ -1,6 +1,8 @@
 sym 6-8 fn Open Store Works parent=- owner= pub flags=1 sig="Open Store Works" doc=""
-sym 11-14 fn Open Store parent=- owner= pub flags=0 sig="Open Store" doc=""
+sym 11-14 fn Open Store parent=- owner= pub flags=0 sig="Open Store  ${path}" doc=""
 import 2 "keywords/common.resource" names= alias=- reexport=false
-import 3 "StoreLibrary.py" names= alias=- reexport=false
-ref 7 Call Open Store qualifier=- scope=Open Store Works args=1
+import 3 "StoreLibrary.py" names=Library alias=- reexport=false
+ref 7 Call Open Store qualifier=- scope=Open Store Works
+ref 8 Call Should Be Equal qualifier=- scope=Open Store Works
+ref 13 Call Log qualifier=- scope=Open Store
 ref 14 Call Helper Keyword qualifier=- scope=Open Store

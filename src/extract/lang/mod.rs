@@ -53,8 +53,6 @@ pub mod powershell;
 pub mod python;
 #[cfg(feature = "lang-r")]
 pub mod r;
-#[cfg(feature = "lang-robot")]
-pub mod robot;
 #[cfg(feature = "lang-ruby")]
 pub mod ruby;
 #[cfg(feature = "lang-rust")]
@@ -154,8 +152,6 @@ const PACKS: &[&Pack] = &[
     &solidity::PACK,
     #[cfg(feature = "lang-powershell")]
     &powershell::PACK,
-    #[cfg(feature = "lang-robot")]
-    &robot::PACK,
 ];
 
 /// One lazily compiled query per pack: a refresh compiles only the languages it extracts.

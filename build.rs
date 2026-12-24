@@ -110,11 +110,6 @@ const GRAMMARS: &[GrammarCfg] = &[
         parser_rel: "src/parser.c",
     },
     GrammarCfg {
-        id: "robot",
-        krate: "tree-sitter-robot",
-        parser_rel: "src/parser.c",
-    },
-    GrammarCfg {
         id: "ruby",
         krate: "tree-sitter-ruby",
         parser_rel: "src/parser.c",
@@ -389,12 +384,6 @@ fn find_crate_dir(krate: &str, parser_rel: &str) -> Option<PathBuf> {
     }
     if let Some(found) = best.map(|(_, path)| path) {
         return Some(found);
-    }
-    // Vendored grammar crates (for example `vendor/tree-sitter-robot`).
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from)?;
-    let vendored = manifest_dir.join("vendor").join(krate);
-    if vendored.join(parser_rel).is_file() {
-        return Some(vendored);
     }
     None
 }

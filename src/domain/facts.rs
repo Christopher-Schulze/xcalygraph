@@ -646,6 +646,9 @@ pub enum SourceIdentityKind {
     /// File-level lines of the contracts, types, functions and `using` directives of a Solidity
     /// file (`src/extract/solidity_types.rs`).
     SolidityDeclarations,
+    /// File-level lines `line, mark, value` of the decorators that make keywords of Robot Framework
+    /// in a Python file (`src/extract/robot.rs`).
+    RobotLibrary,
 }
 
 impl SourceIdentityKind {
@@ -717,6 +720,7 @@ impl SourceIdentityKind {
             value if value == Self::PascalDeclarations as u8 => Some(Self::PascalDeclarations),
             value if value == Self::OcamlDeclarations as u8 => Some(Self::OcamlDeclarations),
             value if value == Self::SolidityDeclarations as u8 => Some(Self::SolidityDeclarations),
+            value if value == Self::RobotLibrary as u8 => Some(Self::RobotLibrary),
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }

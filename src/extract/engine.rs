@@ -117,7 +117,6 @@ pub struct FileContext<'a> {
     feature = "lang-solidity",
     feature = "lang-swift",
     feature = "lang-powershell",
-    feature = "lang-robot",
     feature = "lang-elixir",
     feature = "lang-erlang",
     feature = "lang-ruby",
@@ -6929,8 +6928,7 @@ mod tests {
         feature = "lang-julia",
         feature = "lang-r",
         feature = "lang-commonlisp",
-        feature = "lang-powershell",
-        feature = "lang-robot"
+        feature = "lang-powershell"
     ))]
     fn leading_shebang_comments_do_not_displace_real_documentation()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6988,12 +6986,6 @@ mod tests {
                 "powershell",
                 "probe.ps1",
                 &b"#!/usr/bin/env pwsh\n# Retain this comment.\nfunction Cleanup { }\n"[..],
-            ),
-            #[cfg(feature = "lang-robot")]
-            (
-                "robot",
-                "probe.robot",
-                &b"#!/usr/bin/env robot\n# Retain this comment.\n*** Keywords ***\nCleanup\n    Log    done\n"[..],
             ),
         ];
 
