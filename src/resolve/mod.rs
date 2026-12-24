@@ -19,6 +19,8 @@ mod imports;
 mod java_receivers;
 mod js;
 mod julia;
+#[cfg(feature = "lang-julia")]
+mod julia_methods;
 mod jvm;
 mod known;
 pub mod modules;
@@ -74,7 +76,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 266;
+pub const RESOLVE_VERSION: u32 = 267;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -177,6 +179,8 @@ struct Index<'a> {
     /// What each Python file states about its values, read when a receiver needs it.
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
+    #[cfg(feature = "lang-julia")]
+    julia: std::sync::OnceLock<julia_methods::JuliaModules<'a>>,
     #[cfg(feature = "lang-cpp")]
     cpp_files: Vec<std::sync::OnceLock<cpp_values::CppFile<'a>>>,
     /// Implementations of abstract types and supertypes of concrete ones.
@@ -832,6 +836,8 @@ impl<'a> Index<'a> {
                 .collect(),
             by_module: HashMap::default(),
             ruby: std::sync::OnceLock::new(),
+            #[cfg(feature = "lang-julia")]
+            julia: std::sync::OnceLock::new(),
             rust_reexporting: HashMap::default(),
             methods: HashMap::default(),
             types: HashMap::default(),
@@ -1530,6 +1536,9 @@ impl<'a> Index<'a> {
         {
             found = self.module_symbol(module, name, None);
         }
+        if found.is_empty() && file_type == FileType::Julia && reference.kind != RefKind::Call {
+            found = self.julia_member_type(file, imports, name, last);
+        }
         if found.is_empty() {
             // `List.map`, `Base.println`, `dplyr::filter`: outside the root; a lowercase Julia
             // or OCaml qualifier is a value whose field is called.
@@ -2145,6 +2154,7 @@ impl<'a> Index<'a> {
         self.resolve_type_candidates(file, imports, scope, name)
             .or_else(|| self.inherited_type(file, scope, name))
             .or_else(|| self.module_type(file, name))
+            .or_else(|| self.julia_package_type(file, imports, name))
             .map(|(mut types, confidence)| {
                 let declared = |s: &u32| self.symbols[*s as usize].flags & FLAG_DECLARATION != 0;
                 if types.iter().any(declared) && !types.iter().all(declared) {
@@ -3124,9 +3134,10 @@ impl<'a> Index<'a> {
             feature = "lang-csharp",
             feature = "lang-kotlin",
             feature = "lang-scala",
-            feature = "lang-groovy"
+            feature = "lang-groovy",
+            feature = "lang-julia"
         ))]
-        let call_arguments = overloads::call_arguments(facts);
+        let call_arguments = facts.call_arguments();
         let styled = facts
             .imports
             .iter()
@@ -3694,6 +3705,16 @@ impl<'a> Index<'a> {
                     .or_else(|| (file_type == Some(FileType::Kotlin)).then_some(""))
                 && let Some(chosen) =
                     self.matching_overloads(file, imports, reference, forms, targets, *confidence)
+            {
+                outcome = chosen;
+            }
+            #[cfg(feature = "lang-julia")]
+            if file_type == Some(FileType::Julia)
+                && reference.kind == RefKind::Call
+                && julia_builtin.is_none()
+                && let forms = call_arguments.get(&reference.byte).copied()
+                && let Some(chosen) =
+                    self.julia_methods(file, imports, reference, forms.unwrap_or(""), &outcome, 0)
             {
                 outcome = chosen;
             }
@@ -5028,6 +5049,13 @@ impl<'a> Index<'a> {
             } else {
                 pick_members(self, found, Confidence::Exact, reference.arity)
             };
+        }
+        if matches!(reference.kind, RefKind::Type | RefKind::Inherit)
+            && reference.qualifier.is_none()
+            && let Some((types, confidence)) =
+                self.julia_package_type(file, Some(imports), &reference.name)
+        {
+            return pick(&types, confidence);
         }
         if self.file_type(file) == Some(FileType::Ruby)
             && let Some(outcome) = self

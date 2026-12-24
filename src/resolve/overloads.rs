@@ -3,26 +3,10 @@
 //! language; what the text does not tell leaves nobody out.
 
 use super::{Imports, Index, NONE, Outcome, Targets, split_list};
-use crate::domain::facts::{self, Facts, Ref, SourceIdentityKind, SymKind};
+use crate::domain::facts::{self, Ref, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
-use crate::domain::hash::FastMap;
 use crate::extract::call_arguments::{csharp_type, jvm_type, kotlin_form};
-
-/// Forms of the arguments per byte of the call.
-pub(super) type CallArguments<'f> = FastMap<u32, &'f str>;
-
-pub(super) fn call_arguments(facts: &Facts) -> CallArguments<'_> {
-    facts
-        .source_identity(SourceIdentityKind::CallArguments, 0)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let (byte, forms) = line.split_once('\t')?;
-            Some((byte.parse().ok()?, forms))
-        })
-        .collect()
-}
 
 /// What is known of an argument.
 #[derive(Clone, Copy, PartialEq)]

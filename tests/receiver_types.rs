@@ -4004,3 +4004,54 @@ fn lua_function_values_reach_their_calls() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Julia: a call runs the method that takes its arguments, from any file of the package, and
+/// never the function of a name that is bound where the call stands.
+#[test]
+fn julia_calls_pick_the_method() -> TestResult {
+    let root = support::exclusive_dir("receiver-julia-methods")?;
+    write(
+        &root,
+        &[
+            (
+                "src/Shop.jl",
+                "module Shop\ninclude(\"rows.jl\")\ninclude(\"side.jl\")\nusing .Side\ninclude(\"use.jl\")\nend\n",
+            ),
+            (
+                "src/rows.jl",
+                "abstract type AbstractRow{T} end\nstruct Row{T} <: AbstractRow{T}\n    n::T\nend\nstruct Bin{T}\n    n::T\n    Bin{T}(n) where T = new{T}(n)\nend\nBin(n::Int) = Bin{Int}(n)\nconst Line = Row\nadd!(r::AbstractRow{T}, n::Int) where {T} = n\nadd!(r::Row, n::String) = n\nadd!(r::Row, n, m) = n\nload(r) = r\nfunction twice(r::Row{T}) where {T} where {U}\n    r\nend\nBase.:(==)(a::Row, b::Row) = add!(a, 1)\n",
+            ),
+            (
+                "src/side.jl",
+                "module Side\nload(r) = r\nother(r) = load(r)\nend\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        ("add!(r, 1)", &["add! src/rows.jl:11"][..]),
+        ("add!(r, \"a\")", &["add! src/rows.jl:12"]),
+        ("add!(r, 1, 2)", &["add! src/rows.jl:13"]),
+        ("Row(1)", &["Row src/rows.jl:2"]),
+        ("Line(1)", &["Row src/rows.jl:2"]),
+        ("Bin(1)", &["Bin src/rows.jl:9"]),
+        ("Bin{Int}(1)", &["Bin src/rows.jl:7"]),
+        ("twice(r)", &["twice src/rows.jl:15"]),
+        ("load(r)", &["load src/rows.jl:14"]),
+        ("Side.load(r)", &["load src/side.jl:2"]),
+        ("load = x -> x\n    load(r)", &[]),
+        ("for load in r\n        load(1)\n    end", &[]),
+    ] {
+        let source = format!("function run(r::Row)\n    {body}\nend\n");
+        write(&root, &[("src/use.jl", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| target != "Row src/rows.jl:2" || expected.contains(&target.as_str()))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

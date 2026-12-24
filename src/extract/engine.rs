@@ -4851,18 +4851,31 @@ fn julia_arity(call: Node) -> u8 {
         return facts::NO_ARITY;
     };
     let mut inner = arguments.walk();
-    let count = arguments
-        .named_children(&mut inner)
-        .filter(|argument| {
-            argument.kind() != "named_argument" && !argument.kind().contains("comment")
-        })
-        .count();
+    let mut count = 0usize;
+    for argument in arguments.named_children(&mut inner) {
+        match argument.kind() {
+            // `f(xs...)` passes any number.
+            "splat_expression" => return facts::NO_ARITY,
+            "named_argument" => {}
+            other if other.contains("comment") => {}
+            _ => count += 1,
+        }
+    }
+    // `map(xs) do x … end` passes the block as the first argument.
+    count += usize::from(julia_block(arguments));
     u8::try_from(count).unwrap_or(facts::NO_ARITY - 1)
+}
+
+/// Whether a `do` block follows the arguments of a Julia call.
+fn julia_block(arguments: Node) -> bool {
+    arguments
+        .next_named_sibling()
+        .is_some_and(|next| next.kind() == "do_clause")
 }
 
 fn julia_arguments(arguments: Node, source: &[u8]) -> Vec<(u8, String)> {
     let mut result = Vec::new();
-    let mut position = 0usize;
+    let mut position = usize::from(julia_block(arguments));
     let mut walker = arguments.walk();
     for argument in arguments.named_children(&mut walker) {
         if argument.kind() == "named_argument" || argument.kind().contains("comment") {
@@ -6122,6 +6135,19 @@ pub(in crate::extract) fn clause_head(text: &str, elixir: bool) -> String {
         .to_owned()
 }
 
+/// Where the head of a Julia type, constant or short function `f(x) = x` ends; its braces hold
+/// type parameters.
+fn julia_header(node: Node) -> Option<usize> {
+    let first = node.named_child(0)?;
+    let head = match (node.kind(), first.kind()) {
+        ("assignment", "call_expression" | "where_expression" | "typed_expression")
+        | ("struct_definition" | "abstract_definition", "type_head") => first.end_byte(),
+        ("const_statement", "assignment") => node.start_byte(),
+        _ => return None,
+    };
+    Some(head)
+}
+
 fn signature(node: Node, source: &[u8], kind: SymKind) -> String {
     let start = node.start_byte();
     let mut walker = node.walk();
@@ -6134,6 +6160,22 @@ fn signature(node: Node, source: &[u8], kind: SymKind) -> String {
     {
         let raw = String::from_utf8_lossy(&source[start..header.end_byte().min(source.len())]);
         return tidy_brackets(&facts::normalize_space(&raw));
+    }
+    if let Some(header) = julia_header(node) {
+        let text = String::from_utf8_lossy(&source[start..node.end_byte().min(source.len())]);
+        let line = text
+            .as_bytes()
+            .iter()
+            .skip(header - start)
+            .position(|&byte| byte == b'\n')
+            .map_or(text.len(), |at| header - start + at);
+        let head = tidy_brackets(&facts::normalize_space(
+            text.get(..line).unwrap_or_default(),
+        ));
+        return head
+            .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
+            .trim_end_matches(" =")
+            .to_owned();
     }
     let body = header_end(node, source, kind);
     let end = body.unwrap_or_else(|| node.end_byte()).max(start);

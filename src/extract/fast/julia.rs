@@ -146,6 +146,11 @@ const MULTI_OPS: &[&str] = &[
     "≫", "⩽", "⩾",
 ];
 
+/// `==` or `+` as a name.
+fn is_operator(name: &str) -> bool {
+    !name.is_empty() && match_op(name, 0) == Some(name.len())
+}
+
 fn match_op(src: &str, pos: usize) -> Option<usize> {
     for op in MULTI_OPS {
         if src.get(pos..).is_some_and(|rest| rest.starts_with(op)) {
@@ -526,6 +531,12 @@ enum EKind {
         type_end: usize,
     },
     Index,
+    /// `Stack{Int}`, `Structures.Stack{Int}`
+    Curly {
+        byte: usize,
+        name: String,
+        qualifier: Option<(usize, usize)>,
+    },
     Field {
         value_start: usize,
         value_end: usize,
@@ -1153,20 +1164,20 @@ impl<'a> JSkim<'a> {
                             | EKind::Call
                             | EKind::Typed { .. }
                             | EKind::Index
+                            | EKind::Curly { .. }
                             | EKind::Group
                     ) && left.call_info.is_none()
                     {
                         return Err(());
                     }
                     if let Some(info) = &left.call_info
-                        && !left.typed
-                        && left.where_ <= 1
+                        && left.where_ <= 2
                         && let Some(name) = info.target.name.clone()
                     {
                         self.defs.push(RawDef {
                             start: left.start,
                             end: right.end,
-                            header_end: None,
+                            header_end: self.line_end(left.end, right.end),
                             name,
                             kind: SymKind::Fn,
                             name_byte: info.target.byte,
@@ -1174,7 +1185,7 @@ impl<'a> JSkim<'a> {
                         });
                     }
                     if let Some(info) = &left.call_info
-                        && left.where_ <= 1
+                        && left.where_ <= 2
                     {
                         self.emit_bindings(info);
                     }
@@ -1262,6 +1273,11 @@ impl<'a> JSkim<'a> {
             }
         }
         Ok(left)
+    }
+
+    /// `xs...` and `1:n...`
+    fn passes_any_number(&self, arg: &Arg) -> bool {
+        self.slice(arg.expr.start, arg.expr.end).ends_with("...")
     }
 
     fn emit_bindings(&mut self, info: &CallInfo) {
@@ -1510,6 +1526,16 @@ impl<'a> JSkim<'a> {
                         qualifier: None,
                         local: true,
                     },
+                    EKind::Curly {
+                        byte,
+                        name,
+                        qualifier,
+                    } => CallTarget {
+                        byte: *byte,
+                        name: Some(name.clone()),
+                        qualifier: qualifier.map(|value| self.qualifier(value)),
+                        local: qualifier.is_none(),
+                    },
                     EKind::Field {
                         value_start,
                         value_end,
@@ -1518,13 +1544,7 @@ impl<'a> JSkim<'a> {
                     } => CallTarget {
                         byte: name_byte.unwrap_or(*value_start),
                         name: name.clone(),
-                        qualifier: Some(
-                            crate::domain::facts::clip_space(
-                                self.slice(*value_start, *value_end),
-                                80,
-                            )
-                            .to_owned(),
-                        ),
+                        qualifier: Some(self.qualifier((*value_start, *value_end))),
                         local: false,
                     },
                     _ => CallTarget {
@@ -1534,7 +1554,7 @@ impl<'a> JSkim<'a> {
                         local: false,
                     },
                 };
-                if let Some(name) = target.name.clone() {
+                if let Some(name) = target.name.clone().filter(|name| !is_operator(name)) {
                     let prev_byte = target
                         .byte
                         .checked_sub(1)
@@ -1565,6 +1585,7 @@ impl<'a> JSkim<'a> {
                                 continue;
                             }
                             if position < usize::from(NO_ARITY)
+                                && !arg.expr.splat
                                 && let EKind::Ident {
                                     name: argument_name,
                                     ..
@@ -1679,7 +1700,24 @@ impl<'a> JSkim<'a> {
                 let (_, end) = self.parse_brace_items()?;
                 let start = expr.start;
                 let mut braced = Expr::other(start, end);
-                braced.kind = EKind::Index;
+                braced.kind = match expr.kind {
+                    EKind::Ident { byte, name } => EKind::Curly {
+                        byte,
+                        name,
+                        qualifier: None,
+                    },
+                    EKind::Field {
+                        value_start,
+                        value_end,
+                        name_byte: Some(byte),
+                        name: Some(name),
+                    } => EKind::Curly {
+                        byte,
+                        name,
+                        qualifier: Some((value_start, value_end)),
+                    },
+                    _ => EKind::Index,
+                };
                 expr = braced;
                 continue;
             }
@@ -1710,8 +1748,11 @@ impl<'a> JSkim<'a> {
                         self.pos += 1;
                     }
                     JTKind::Sym => {
-                        field_name = None;
-                        name_byte = None;
+                        // `Base.:+(a, b)`
+                        let named = self.text_of(name_tok);
+                        let operator = named.strip_prefix(':').filter(|name| is_operator(name));
+                        field_name = operator.map(str::to_owned);
+                        name_byte = operator.map(|_| name_tok.start + 1);
                         field_end = name_tok.end;
                         self.pos += 1;
                     }
@@ -1734,8 +1775,12 @@ impl<'a> JSkim<'a> {
                             return Err(());
                         }
                         let group = self.parse_paren_group()?;
-                        field_name = None;
-                        name_byte = None;
+                        // `Base.:(==)(a, b)`
+                        let inside = self.slice(group.start + 1, group.end - 1);
+                        let operator = Some(inside.trim()).filter(|name| is_operator(name));
+                        field_name = operator.map(str::to_owned);
+                        name_byte = operator
+                            .map(|_| group.start + 1 + (inside.len() - inside.trim_start().len()));
                         field_end = group.end;
                     }
                     JTKind::Op if self.text_of(name_tok) == "$" => {
@@ -1839,6 +1884,18 @@ impl<'a> JSkim<'a> {
                 let end_tok = self.cur().ok_or(())?;
                 self.pos += 1;
                 expr.end = end_tok.end;
+                // The block is the first argument.
+                if let Some(info) = &expr.call_info
+                    && let Some(entry) = self.refs.get_mut(&info.target.byte)
+                    && entry.kind == RefKind::Call
+                {
+                    if entry.arity < NO_ARITY - 1 {
+                        entry.arity += 1;
+                    }
+                    for argument in &mut entry.julia_arguments {
+                        argument.0 += 1;
+                    }
+                }
                 continue;
             }
             break;
@@ -2429,7 +2486,11 @@ impl<'a> JSkim<'a> {
                 let end = self.cur().ok_or(())?.end;
                 self.pos += 1;
                 let count = args.iter().filter(|arg| !arg.named).count() + generator_extra;
-                let arity = u8::try_from(count).unwrap_or(NO_ARITY - 1);
+                let arity = if args.iter().any(|arg| self.passes_any_number(arg)) {
+                    NO_ARITY
+                } else {
+                    u8::try_from(count).unwrap_or(NO_ARITY - 1)
+                };
                 return Ok((args, arity, end));
             }
             if self.is_op(";") {
@@ -2521,7 +2582,11 @@ impl<'a> JSkim<'a> {
                 let end = self.cur().ok_or(())?.end;
                 self.pos += 1;
                 let count = args.iter().filter(|arg| !arg.named).count() + generator_extra;
-                let arity = u8::try_from(count).unwrap_or(NO_ARITY - 1);
+                let arity = if args.iter().any(|arg| self.passes_any_number(arg)) {
+                    NO_ARITY
+                } else {
+                    u8::try_from(count).unwrap_or(NO_ARITY - 1)
+                };
                 return Ok((args, arity, end));
             }
             return Err(());
@@ -2798,24 +2863,15 @@ impl<'a> JSkim<'a> {
         let name = self.text_of(name_tok).to_owned();
         let name_byte = name_tok.start;
         self.pos += 1;
-        let mut has_params = false;
+        let mut head_end = name_tok.end;
         if self.is_op("{") {
-            has_params = true;
             if !interpolated_name {
                 self.emit_type(name_byte, &name);
             }
-            let _ = self.parse_brace_items()?;
+            (_, head_end) = self.parse_brace_items()?;
         }
-        let mut super_expr: Option<Expr> = None;
         if self.is_op("<:") {
-            self.pos += 1;
-            self.skip_newlines();
-            super_expr = Some(self.parse_expression(false)?);
-        }
-        if let Some(super_expr) = &super_expr
-            && let EKind::Ident { byte, name } = &super_expr.kind
-        {
-            self.set_ref(*byte, RefKind::Inherit, name, None, 0);
+            head_end = self.parse_supertype()?;
         }
         if !self.is_sep() && !self.is_word("end") {
             return Err(());
@@ -2834,12 +2890,12 @@ impl<'a> JSkim<'a> {
             self.pos += 1;
             end
         };
-        if !has_params && !interpolated_name {
+        if !interpolated_name {
             let doc = self.doc_for(start);
             self.defs.push(RawDef {
                 start,
                 end,
-                header_end: None,
+                header_end: self.line_end(head_end, end),
                 name,
                 kind: SymKind::Struct,
                 name_byte,
@@ -2847,6 +2903,43 @@ impl<'a> JSkim<'a> {
             });
         }
         Ok(Expr::other(start, end))
+    }
+
+    /// `<: AbstractDict{K, V}` of a type; gives its end.
+    fn parse_supertype(&mut self) -> Bail<usize> {
+        self.pos += 1;
+        self.skip_newlines();
+        let parent = self.parse_expression(false)?;
+        let named = match &parent.kind {
+            EKind::Ident { byte, name } => Some((*byte, name, None)),
+            EKind::Curly {
+                byte,
+                name,
+                qualifier,
+            } => Some((*byte, name, *qualifier)),
+            EKind::Field {
+                value_start,
+                value_end,
+                name_byte: Some(byte),
+                name: Some(name),
+            } => Some((*byte, name, Some((*value_start, *value_end)))),
+            _ => None,
+        };
+        if let Some((byte, name, qualifier)) = named {
+            let qualifier = qualifier.map(|value| self.qualifier(value));
+            self.set_ref(byte, RefKind::Inherit, name, qualifier, 0);
+        }
+        Ok(parent.end)
+    }
+
+    fn qualifier(&self, (start, end): (usize, usize)) -> String {
+        crate::domain::facts::clip_space(self.slice(start, end), 80).to_owned()
+    }
+
+    /// The end of the line that holds `from`, at most `end`.
+    fn line_end(&self, from: usize, end: usize) -> Option<usize> {
+        let rest = self.text.get(from..end)?;
+        Some(rest.find('\n').map_or(end, |at| from + at))
     }
 
     fn parse_abstract(&mut self) -> Bail<Expr> {
@@ -2867,16 +2960,13 @@ impl<'a> JSkim<'a> {
         let name = self.text_of(name_tok).to_owned();
         let name_byte = name_tok.start;
         self.pos += 1;
-        let mut has_params = false;
+        let mut head_end = name_tok.end;
         if self.is_op("{") {
-            has_params = true;
             self.emit_type(name_byte, &name);
-            let _ = self.parse_brace_items()?;
+            (_, head_end) = self.parse_brace_items()?;
         }
         if self.is_op("<:") {
-            self.pos += 1;
-            self.skip_newlines();
-            let _ = self.parse_expression(false)?;
+            head_end = self.parse_supertype()?;
         }
         self.skip_newlines();
         if !self.is_word("end") {
@@ -2884,18 +2974,16 @@ impl<'a> JSkim<'a> {
         }
         let end = self.cur().ok_or(())?.end;
         self.pos += 1;
-        if !has_params {
-            let doc = self.doc_for(start);
-            self.defs.push(RawDef {
-                start,
-                end,
-                header_end: None,
-                name,
-                kind: SymKind::Iface,
-                name_byte,
-                doc,
-            });
-        }
+        let doc = self.doc_for(start);
+        self.defs.push(RawDef {
+            start,
+            end,
+            header_end: self.line_end(head_end, end),
+            name,
+            kind: SymKind::Iface,
+            name_byte,
+            doc,
+        });
         Ok(Expr::other(start, end))
     }
 
@@ -2946,7 +3034,7 @@ impl<'a> JSkim<'a> {
             self.defs.push(RawDef {
                 start,
                 end,
-                header_end: None,
+                header_end: self.line_end(start, end),
                 name,
                 kind: SymKind::Const,
                 name_byte,
@@ -2987,7 +3075,7 @@ impl<'a> JSkim<'a> {
                     .name
                     .clone()
                     .map(|name| (info.target.byte, name));
-                if signature.where_ <= 1 {
+                if signature.where_ <= 2 {
                     self.emit_bindings(info);
                 }
             }
@@ -3021,7 +3109,7 @@ impl<'a> JSkim<'a> {
             end
         };
         if let Some((name_byte, name)) = def_name
-            && signature.where_ <= 1
+            && signature.where_ <= 2
         {
             let doc = self.doc_for(start);
             self.defs.push(RawDef {

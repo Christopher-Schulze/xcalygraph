@@ -1256,6 +1256,26 @@ impl Facts {
             .ok()?;
         Some(identities[position].identity.as_str())
     }
+
+    /// Forms of the arguments (`SourceIdentityKind::CallArguments`) per byte of the call.
+    #[cfg(any(
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-kotlin",
+        feature = "lang-scala",
+        feature = "lang-groovy",
+        feature = "lang-julia"
+    ))]
+    pub fn call_arguments(&self) -> crate::domain::hash::FastMap<u32, &str> {
+        self.source_identity(SourceIdentityKind::CallArguments, 0)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let (byte, forms) = line.split_once('\t')?;
+                Some((byte.parse().ok()?, forms))
+            })
+            .collect()
+    }
 }
 
 impl Facts {

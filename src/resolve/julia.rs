@@ -43,6 +43,67 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// A type that another file of the package declares: `include` gives all files of a package one
+    /// set of names.
+    pub(super) fn julia_package_type(
+        &self,
+        file: u32,
+        imports: Option<&Imports>,
+        name: &str,
+    ) -> Option<(Ids, Confidence)> {
+        if self.file_type(file) != Some(FileType::Julia) {
+            return None;
+        }
+        #[cfg(feature = "lang-julia")]
+        {
+            // `Graphs.AbstractGraph` names the package or a module of it.
+            let (modules, name) = match name.rsplit_once('.') {
+                Some((path, name)) => {
+                    let module = path.rsplit('.').next().unwrap_or(path);
+                    let modules = self.module_symbols(module, FileType::Julia);
+                    if modules.is_empty() {
+                        return None;
+                    }
+                    (Some(modules), name)
+                }
+                None => (None, name),
+            };
+            let mut found = self.julia_candidates(file, imports?, name, modules.as_deref());
+            found.retain(|symbol| self.symbols[*symbol as usize].kind.is_type());
+            (found.len() == 1).then_some((found, Confidence::Exact))
+        }
+        #[cfg(not(feature = "lang-julia"))]
+        {
+            let _ = (imports, name);
+            None
+        }
+    }
+
+    /// The type `name` of the package that the module `module` belongs to.
+    pub(super) fn julia_member_type(
+        &self,
+        file: u32,
+        imports: &Imports,
+        name: &str,
+        module: &str,
+    ) -> Ids {
+        #[cfg(feature = "lang-julia")]
+        {
+            let modules = self.module_symbols(module, FileType::Julia);
+            if modules.is_empty() {
+                return Ids::new();
+            }
+            let mut found = self.julia_candidates(file, imports, name, Some(&modules));
+            found.retain(|symbol| self.symbols[*symbol as usize].kind.is_type());
+            found
+        }
+        #[cfg(not(feature = "lang-julia"))]
+        {
+            let _ = (file, imports, name, module);
+            Ids::new()
+        }
+    }
+
     /// Resolves an unqualified Julia builtin against typed, source-backed Base extensions.
     pub(super) fn resolve_julia_base_call(
         &self,

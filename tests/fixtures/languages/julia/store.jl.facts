@@ -8,7 +8,7 @@ sym 20-20 fn show parent=- owner= pub flags=0 sig="Base.show(io::IO, r::Repo) = 
 sym 24-24 macro m parent=- owner= pub flags=0 sig="macro m(x)" doc=""
 sym 25-25 struct Node parent=- owner= pub flags=0 sig="mutable struct Node; next end" doc=""
 import 2 "Base.Threads" names= alias=- reexport=false
-import 3 "..Util" names= alias=- reexport=false
+import 3 "..Util" names=helper alias=- reexport=false
 import 4 "repo.jl" names= alias=- reexport=false
 ref 4 Call include qualifier=- scope=Store args=1
 ref 6 Inherit AbstractRepo qualifier=- scope=Repo args=0

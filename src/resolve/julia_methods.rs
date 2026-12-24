@@ -1,0 +1,924 @@
+//! The methods that a Julia call can run. A function or constructor is one table of methods over
+//! all files of its package; the number and the types of the arguments pick from it. What the text
+//! does not tell leaves no method out.
+
+use super::*;
+
+/// Built-in types by the types above them, except `Any`.
+const BUILTIN: [(&str, &[&str]); 24] = [
+    ("Int64", &["Int", "Integer", "Signed", "Real", "Number"]),
+    ("Int", &["Int64", "Integer", "Signed", "Real", "Number"]),
+    ("Bool", &["Integer", "Real", "Number"]),
+    ("Float64", &["AbstractFloat", "Real", "Number"]),
+    ("String", &["AbstractString"]),
+    ("Char", &["AbstractChar"]),
+    ("Symbol", &[]),
+    ("Nothing", &[]),
+    ("Pair", &[]),
+    ("Tuple", &[]),
+    ("Function", &["Callable"]),
+    ("Type", &["DataType", "Callable"]),
+    (
+        "Vector",
+        &[
+            "Array",
+            "AbstractVector",
+            "AbstractArray",
+            "DenseVector",
+            "DenseArray",
+        ],
+    ),
+    (
+        "UnitRange",
+        &[
+            "AbstractUnitRange",
+            "OrdinalRange",
+            "AbstractRange",
+            "AbstractVector",
+            "AbstractArray",
+        ],
+    ),
+    ("Dict", &["AbstractDict"]),
+    ("Set", &["AbstractSet"]),
+    ("Array", &["AbstractArray", "DenseArray"]),
+    ("Matrix", &["Array", "AbstractMatrix", "AbstractArray"]),
+    ("Integer", &["Real", "Number"]),
+    ("AbstractFloat", &["Real", "Number"]),
+    ("Real", &["Number"]),
+    ("AbstractVector", &["AbstractArray"]),
+    ("AbstractDict", &[]),
+    ("AbstractString", &[]),
+];
+
+/// More methods than an answer names; the caller then names none.
+const METHODS: usize = 4;
+
+/// The modules of the Julia files. `include` puts a file into the module that says it, and a
+/// module that imports `nv` from `Graphs` adds methods to the function of `Graphs`.
+#[derive(Default)]
+pub(super) struct JuliaModules<'a> {
+    /// The file and line that include a file.
+    including: HashMap<u32, (u32, u32)>,
+    /// The module symbol that a file is included in.
+    file: HashMap<u32, u32>,
+    /// The module that a name comes from, per importing module symbol.
+    imported: HashMap<(u32, &'a str), &'a str>,
+}
+
+/// A method as its signature shows it.
+struct Method<'t> {
+    /// The type parameters of `Table{K, V}(n)`: it runs for as many only, `Table{Int, Row}(3)`.
+    curly: usize,
+    parameters: Vec<Parameter<'t>>,
+    /// Long signatures keep the names of their parameters only.
+    whole: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Parameter<'t> {
+    /// The type without its parameters; nothing for any value.
+    kind: Option<&'t str>,
+    optional: bool,
+    variadic: bool,
+}
+
+/// What is known of an argument or of the type of a parameter.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind<'t> {
+    Unknown,
+    Builtin(&'t str),
+    Project(u32),
+}
+
+impl<'a> Index<'a> {
+    /// The methods for a call that names a function or type of the package; nothing if the
+    /// outcome stands as it is.
+    pub(super) fn julia_methods(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        forms: &str,
+        outcome: &Outcome,
+        depth: usize,
+    ) -> Option<Outcome> {
+        if forms == "!" {
+            let nested = matches!(outcome, Outcome::Targets(targets, _) if targets
+                .iter()
+                .all(|&(target, _)| self.julia_local(target)));
+            return (!nested).then_some(Outcome::External);
+        }
+        // `const Graph = SimpleGraphs.SimpleGraph`: the call makes a `SimpleGraph`.
+        if let Some(meant) = self.julia_alias(file, imports, &reference.name, outcome)
+            && depth < 3
+        {
+            let mut renamed = reference.clone();
+            renamed.name = meant.into();
+            renamed.qualifier = None;
+            return self.julia_methods(
+                file,
+                imports,
+                &renamed,
+                forms,
+                &Outcome::Unresolved,
+                depth + 1,
+            );
+        }
+        // `Structures.push!(s, 1)` names the package or module.
+        let named = reference.qualifier.as_deref().map(|qualifier| {
+            let module = qualifier.rsplit('.').next().unwrap_or(qualifier);
+            self.module_symbols(module, FileType::Julia)
+        });
+        if named.as_ref().is_some_and(|modules| modules.is_empty()) {
+            return None;
+        }
+        if let Outcome::Targets(targets, _) = outcome {
+            // A function of the enclosing function hides the package's.
+            if targets.iter().any(|&(target, _)| {
+                self.symbols.get(target as usize).is_none_or(|symbol| {
+                    self.file_type(symbol.file) != Some(FileType::Julia)
+                        || !(symbol.kind.is_callable() || symbol.kind.is_type())
+                        || self.julia_local(target)
+                })
+            }) {
+                return None;
+            }
+        } else if named.is_none() && !matches!(outcome, Outcome::Ambiguous | Outcome::Unresolved) {
+            return None;
+        }
+        let (curly, forms) = forms
+            .strip_prefix('{')
+            .and_then(|rest| rest.split_once('}'))
+            .map_or((0, forms), |(count, forms)| {
+                (count.parse().unwrap_or(0), forms)
+            });
+        let mut candidates =
+            self.julia_candidates(file, imports, &reference.name, named.as_deref());
+        self.julia_same_function(file, imports, reference, &mut candidates);
+        let forms: Vec<&str> = forms.split(',').filter(|form| !form.is_empty()).collect();
+        let arguments: Vec<Kind> = forms
+            .iter()
+            .map(|form| self.julia_argument(file, imports, reference, form))
+            .collect();
+        let mut accepting: Vec<(u32, Option<Method>)> = Vec::new();
+        let (mut plain_type, mut made) = (None, None);
+        let extended = format!("{JULIA_BASE_MODULE}.{}(", reference.name);
+        for &candidate in &candidates {
+            let symbol = &self.symbols[candidate as usize];
+            if symbol.kind.is_type() {
+                made = made.or(Some(candidate));
+                let constructed = candidates.iter().any(|&other| {
+                    let other = &self.symbols[other as usize];
+                    other.parent == candidate && other.kind.is_callable()
+                });
+                if !constructed && symbol.kind == SymKind::Struct {
+                    plain_type = plain_type.or(Some(candidate));
+                }
+                continue;
+            }
+            // `function density end` declares the function and runs nothing.
+            if !symbol.signature.contains('(') {
+                made = made.or(Some(candidate));
+                continue;
+            }
+            let method = method(&symbol.signature, &symbol.name);
+            let runs = method.as_ref().is_none_or(|method| {
+                if method.curly != curly || !takes(method, reference.arity) {
+                    return false;
+                }
+                let mut proven = false;
+                for (position, &argument) in arguments.iter().enumerate() {
+                    let Some(parameter) = method.at(position) else {
+                        break;
+                    };
+                    let wanted = self.julia_kind(symbol.file, candidate, parameter.kind);
+                    match self.julia_passes(argument, wanted) {
+                        Some(passes) if !passes => return false,
+                        passes => proven |= passes.is_some() && matches!(wanted, Kind::Project(_)),
+                    }
+                }
+                // `Base.copy(s::Stack)` adds to a function of Julia, which takes anything.
+                proven || !symbol.signature.contains(&extended)
+            });
+            if runs {
+                accepting.push((candidate, method));
+            }
+        }
+        let accepting: Ids = accepting
+            .iter()
+            .filter(|(candidate, method)| {
+                !accepting.iter().any(|(other, stricter)| {
+                    other != candidate
+                        && method.as_ref().zip(stricter.as_ref()).is_some_and(
+                            |(method, stricter)| {
+                                self.julia_stricter(
+                                    (*other, stricter),
+                                    (*candidate, method),
+                                    &arguments,
+                                )
+                            },
+                        )
+                })
+            })
+            .map(|&(candidate, _)| candidate)
+            .collect();
+        match (accepting.as_slice(), plain_type) {
+            // The constructor that Julia makes for a type without one.
+            ([], Some(made)) => Some(targets_of(&[made], Confidence::Exact)),
+            ([], None) => candidates
+                .iter()
+                .all(|&candidate| {
+                    self.symbols[candidate as usize]
+                        .signature
+                        .contains(&extended)
+                })
+                .then_some(Outcome::External),
+            ([only], _) => Some(targets_of(&[*only], Confidence::Exact)),
+            (all, _) if all.len() <= METHODS => Some(targets_of(all, Confidence::Inferred)),
+            // Whichever constructor runs, it makes one of the type, and every method belongs to the
+            // declared function; else the method that takes whatever the others take says what the
+            // call does.
+            (all, _) => match made {
+                Some(made) => Some(targets_of(&[made], Confidence::Exact)),
+                None => self
+                    .julia_general(all, arguments.len().max(1))
+                    .map(|general| targets_of(&[general], Confidence::Inferred)),
+            },
+        }
+    }
+
+    /// The type behind a constant that only gives it another name.
+    fn julia_alias(
+        &self,
+        file: u32,
+        imports: &Imports,
+        name: &str,
+        outcome: &Outcome,
+    ) -> Option<&str> {
+        let constant = match outcome {
+            Outcome::Targets(targets, _) => match targets.as_slice() {
+                [(target, _)] => *target,
+                _ => return None,
+            },
+            Outcome::External | Outcome::Ambiguous | Outcome::Unresolved => {
+                if !name.starts_with(char::is_uppercase) {
+                    return None;
+                }
+                let visible = |other: u32| {
+                    other == file || imports.files.iter().any(|&(_, target)| target == other)
+                };
+                let own = package(&self.input.files[file as usize].path);
+                let mut constants = self.by_name.get(name)?.iter().copied().filter(|&symbol| {
+                    let symbol = &self.symbols[symbol as usize];
+                    self.file_type(symbol.file) == Some(FileType::Julia)
+                        && (visible(symbol.file)
+                            || package(&self.input.files[symbol.file as usize].path) == own)
+                });
+                let constant = constants.next()?;
+                if constants.next().is_some() {
+                    return None;
+                }
+                constant
+            }
+        };
+        let symbol = self
+            .symbols
+            .get(constant as usize)
+            .filter(|symbol| symbol.kind == SymKind::Const)?;
+        let (_, value) = symbol.signature.split_once('=')?;
+        let path = head(value.split('#').next().unwrap_or(value));
+        let meant = path.rsplit('.').next().unwrap_or(path);
+        (is_julia_nominal_type(path) && meant != name && meant.starts_with(char::is_uppercase))
+            .then_some(meant)
+    }
+
+    fn julia_modules(&self) -> &JuliaModules<'a> {
+        self.julia.get_or_init(|| {
+            let mut modules = JuliaModules::default();
+            let mut including: HashMap<u32, (u32, u32)> = HashMap::default();
+            for file in 0..self.input.files.len() as u32 {
+                if self.file_type(file) != Some(FileType::Julia) {
+                    continue;
+                }
+                let Some(facts) = self.facts(file) else {
+                    continue;
+                };
+                for import in &facts.imports {
+                    if import.spec.ends_with(".jl") {
+                        if let Some(target) = self.file_by_path(file, &import.spec) {
+                            including.entry(target).or_insert((file, import.line));
+                        }
+                        continue;
+                    }
+                    let Some(module) = self.julia_module_at(file, import.line) else {
+                        continue;
+                    };
+                    let from = import.spec.rsplit('.').next().unwrap_or(&import.spec);
+                    for name in &import.names {
+                        modules.imported.insert((module, name.as_str()), from);
+                    }
+                }
+            }
+            for &included in including.keys() {
+                let mut current = included;
+                for _ in 0..including.len() {
+                    let Some(&(file, line)) = including.get(&current) else {
+                        break;
+                    };
+                    if let Some(module) = self.julia_module_at(file, line) {
+                        modules.file.insert(included, module);
+                        break;
+                    }
+                    current = file;
+                }
+            }
+            modules.including = including;
+            modules
+        })
+    }
+
+    /// The innermost module of a file around a line.
+    fn julia_module_at(&self, file: u32, line: u32) -> Option<u32> {
+        let from = self.base[file as usize];
+        let count = self.facts(file)?.symbols.len() as u32;
+        (from..from + count)
+            .filter(|&symbol| {
+                let symbol = &self.symbols[symbol as usize];
+                symbol.kind == SymKind::Mod && symbol.line <= line && line <= symbol.end_line
+            })
+            .max_by_key(|&symbol| self.symbols[symbol as usize].line)
+    }
+
+    /// The module a method or a call belongs to.
+    fn julia_module_of(&self, file: u32, mut symbol: Option<u32>) -> Option<u32> {
+        while let Some(current) = symbol {
+            let record = &self.symbols[current as usize];
+            if record.kind == SymKind::Mod {
+                return Some(current);
+            }
+            symbol = (record.parent != NONE).then_some(record.parent);
+        }
+        self.julia_modules().file.get(&file).copied()
+    }
+
+    /// Keeps the methods of the one function that the call means: `gdistances` of `Parallel` is
+    /// another function than the one of `Graphs`, but `nv` of a module that imports it is not.
+    fn julia_same_function(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        methods: &mut Ids,
+    ) {
+        if methods.len() < 2 {
+            return;
+        }
+        let modules = self.julia_modules();
+        let name = reference.name.as_str();
+        let named = |module: Option<u32>| {
+            module.map_or("", |module| self.symbols[module as usize].name.as_str())
+        };
+        // The module whose function a method adds to.
+        let home = |method: u32| {
+            let symbol = &self.symbols[method as usize];
+            if let Some(at) = symbol.signature.find(&format!(".{name}(")) {
+                let before = &symbol.signature[..at];
+                let start = before
+                    .rfind(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                    .map_or(0, |at| at + 1);
+                return &before[start..];
+            }
+            let module = self.julia_module_of(symbol.file, Some(method));
+            module
+                .and_then(|module| modules.imported.get(&(module, name)).copied())
+                .unwrap_or(named(module))
+        };
+        let homes: Vec<&str> = methods.iter().map(|&method| home(method)).collect();
+        if homes.iter().all(|home| *home == homes[0]) {
+            return;
+        }
+        let wanted: Vec<&str> = match reference.qualifier.as_deref() {
+            Some(qualifier) => vec![qualifier.rsplit('.').next().unwrap_or(qualifier)],
+            None => {
+                let scope = reference
+                    .scope
+                    .map(|scope| self.base[file as usize] + scope);
+                match self.julia_module_of(file, scope) {
+                    Some(module) => vec![
+                        modules
+                            .imported
+                            .get(&(module, name))
+                            .copied()
+                            .unwrap_or(named(Some(module))),
+                    ],
+                    // A test file sees what the file that includes it uses.
+                    None => {
+                        let mut used: Vec<&str> =
+                            imports.names.keys().map(String::as_str).collect();
+                        let mut current = file;
+                        for _ in 0..modules.including.len() {
+                            let Some(&(above, _)) = modules.including.get(&current) else {
+                                break;
+                            };
+                            used.extend(
+                                self.file_imports[above as usize]
+                                    .names
+                                    .keys()
+                                    .map(String::as_str),
+                            );
+                            current = above;
+                        }
+                        used
+                    }
+                }
+            }
+        };
+        if homes.iter().any(|home| wanted.contains(home)) {
+            let mut kept = homes.iter().map(|home| wanted.contains(home));
+            methods.retain(|_| kept.next().unwrap_or(true));
+        }
+    }
+
+    /// Whether a function is declared inside another one.
+    fn julia_local(&self, symbol: u32) -> bool {
+        if symbol as usize >= self.symbols.len() {
+            return false;
+        }
+        let parent = self.symbols[symbol as usize].parent;
+        parent != NONE && self.symbols[parent as usize].kind.is_callable()
+    }
+
+    /// Every method and type `name` of the package of the file and of the packages it uses.
+    pub(super) fn julia_candidates(
+        &self,
+        file: u32,
+        imports: &Imports,
+        name: &str,
+        modules: Option<&[u32]>,
+    ) -> Ids {
+        let package = |file: u32| package(&self.input.files[file as usize].path);
+        let packages: smallvec::SmallVec<[&str; 4]> = match modules {
+            Some(modules) => modules
+                .iter()
+                .map(|&module| package(self.symbols[module as usize].file))
+                .collect(),
+            None => std::iter::once(file)
+                .chain(imports.files.iter().map(|&(_, target)| target))
+                .map(package)
+                .collect(),
+        };
+        let included =
+            |other: u32| other == file || imports.files.iter().any(|&(_, target)| target == other);
+        let all: Ids = self
+            .by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&candidate| {
+                let symbol = &self.symbols[candidate as usize];
+                self.file_type(symbol.file) == Some(FileType::Julia)
+                    && (symbol.kind.is_callable() || symbol.kind.is_type())
+                    && symbol.kind != SymKind::Macro
+                    && !self.julia_local(candidate)
+                    && packages.contains(&package(symbol.file))
+                    && (included(symbol.file) || !self.is_test(candidate))
+                    // A method in a type is a constructor of it.
+                    && (symbol.kind != SymKind::Method
+                        || self.symbols[symbol.parent as usize].name == symbol.name)
+            })
+            .collect();
+        // What a test file defines hides the function of the package.
+        let own: Ids = all
+            .iter()
+            .copied()
+            .filter(|&candidate| {
+                self.is_test(candidate) && included(self.symbols[candidate as usize].file)
+            })
+            .collect();
+        if own.is_empty() || modules.is_some() {
+            all
+        } else {
+            own
+        }
+    }
+
+    fn julia_argument<'t>(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        form: &'t str,
+    ) -> Kind<'t>
+    where
+        'a: 't,
+    {
+        if let Some(name) = form.strip_prefix('=') {
+            return match self.julia_nominal_type(file, imports, reference.scope, name) {
+                Some(symbol) => Kind::Project(symbol),
+                None if builtin(name).is_some() => Kind::Builtin(name),
+                None => Kind::Unknown,
+            };
+        }
+        let Some(name) = form.strip_prefix('@') else {
+            return Kind::Unknown;
+        };
+        if let Some(binding) =
+            self.binding(file, reference.scope, name, reference.line, reference.byte)
+        {
+            let head = head(&binding.type_name);
+            return match self.julia_nominal_type(file, imports, reference.scope, head) {
+                Some(symbol)
+                    if matches!(
+                        self.symbols[symbol as usize].kind,
+                        SymKind::Struct | SymKind::Iface
+                    ) =>
+                {
+                    Kind::Project(symbol)
+                }
+                Some(_) => Kind::Unknown,
+                None if builtin(head).is_some() => Kind::Builtin(head),
+                None => Kind::Unknown,
+            };
+        }
+        // `load(Row, path)` passes the type itself.
+        let is_type = name.starts_with(char::is_uppercase)
+            && (builtin(name).is_some()
+                || self
+                    .julia_nominal_type(file, imports, reference.scope, name)
+                    .is_some());
+        if is_type {
+            Kind::Builtin("Type")
+        } else {
+            Kind::Unknown
+        }
+    }
+
+    /// The type of a parameter, read in the file of the method.
+    fn julia_kind<'t>(&self, file: u32, method: u32, kind: Option<&'t str>) -> Kind<'t> {
+        let Some(name) = kind else {
+            return Kind::Unknown;
+        };
+        let imports = &self.file_imports[file as usize];
+        let scope = Some(method - self.base[file as usize]);
+        match self.julia_nominal_type(file, imports, scope, name) {
+            Some(symbol)
+                if matches!(
+                    self.symbols[symbol as usize].kind,
+                    SymKind::Struct | SymKind::Iface
+                ) =>
+            {
+                Kind::Project(symbol)
+            }
+            Some(_) => Kind::Unknown,
+            None if is_builtin(name) => Kind::Builtin(name),
+            None => Kind::Unknown,
+        }
+    }
+
+    /// Whether a value of type `given` goes to a parameter of type `wanted`; nothing if open.
+    fn julia_passes(&self, given: Kind, wanted: Kind) -> Option<bool> {
+        match (given, wanted) {
+            (Kind::Builtin(given), Kind::Builtin(wanted)) => {
+                Some(given == wanted || builtin(given).is_some_and(|above| above.contains(&wanted)))
+            }
+            (Kind::Builtin(_), Kind::Project(_)) => Some(false),
+            (Kind::Project(given), Kind::Project(wanted)) => {
+                // A declared interface may hold any type below it.
+                (self.julia_subtype_of(given, wanted))
+                    .then_some(true)
+                    .or_else(|| (!self.julia_subtype_of(wanted, given)).then_some(false))
+            }
+            // Types of a package have an abstract type above them, if any.
+            (Kind::Project(_), Kind::Builtin(wanted)) => (!wanted.starts_with("Abstract")
+                && !matches!(wanted, "Callable" | "Real" | "Number" | "Integer"))
+            .then_some(false),
+            (Kind::Unknown, _) | (_, Kind::Unknown) => None,
+        }
+    }
+
+    /// The one method whose parameters take what every other one takes: `nv(g::AbstractGraph)`.
+    fn julia_general(&self, methods: &[u32], arguments: usize) -> Option<u32> {
+        let shown: Vec<Method> = methods
+            .iter()
+            .map(|&symbol| {
+                let symbol = &self.symbols[symbol as usize];
+                method(&symbol.signature, &symbol.name).filter(|method| method.whole)
+            })
+            .collect::<Option<_>>()?;
+        let kinds: Vec<Vec<Option<Kind>>> = shown
+            .iter()
+            .zip(methods)
+            .map(|(shown, &symbol)| {
+                (0..arguments)
+                    .map(|position| {
+                        let kind = shown.at(position)?.kind.filter(|kind| *kind != "Any")?;
+                        let file = self.symbols[symbol as usize].file;
+                        Some(self.julia_kind(file, symbol, Some(kind)))
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut general = (0..methods.len()).filter(|&at| {
+            (0..methods.len()).all(|other| {
+                (0..arguments).all(
+                    |position| match (kinds[at][position], kinds[other][position]) {
+                        (None, _) => true,
+                        (Some(_), None) => false,
+                        (Some(wide), Some(narrow)) => {
+                            wide == narrow && wide != Kind::Unknown
+                                || self.julia_passes(narrow, wide) == Some(true)
+                        }
+                    },
+                )
+            })
+        });
+        let first = general.next()?;
+        general.next().is_none().then(|| methods[first])
+    }
+
+    /// Whether `stricter` runs instead of `other`: each parameter is at least as narrow, one is
+    /// narrower, and the argument there is known.
+    fn julia_stricter(
+        &self,
+        (stricter_symbol, stricter): (u32, &Method),
+        (other_symbol, other): (u32, &Method),
+        arguments: &[Kind],
+    ) -> bool {
+        if !stricter.whole || !other.whole {
+            return false;
+        }
+        let mut narrower = false;
+        for (position, &argument) in arguments.iter().enumerate() {
+            let (Some(first), Some(second)) = (stricter.at(position), other.at(position)) else {
+                return false;
+            };
+            if first.kind == second.kind {
+                narrower |= second.variadic && !first.variadic;
+                continue;
+            }
+            let first = self.julia_kind(
+                self.symbols[stricter_symbol as usize].file,
+                stricter_symbol,
+                first.kind,
+            );
+            if self.julia_passes(argument, first) != Some(true) {
+                return false;
+            }
+            let below = second.kind.is_none_or(|name| name == "Any")
+                || self.julia_passes(
+                    first,
+                    self.julia_kind(
+                        self.symbols[other_symbol as usize].file,
+                        other_symbol,
+                        second.kind,
+                    ),
+                ) == Some(true);
+            if !below {
+                return false;
+            }
+            narrower = true;
+        }
+        narrower
+    }
+}
+
+fn targets_of(symbols: &[u32], confidence: Confidence) -> Outcome {
+    Outcome::Targets(
+        symbols.iter().map(|&symbol| (symbol, confidence)).collect(),
+        confidence,
+    )
+}
+
+impl<'t> Method<'t> {
+    fn at(&self, position: usize) -> Option<Parameter<'t>> {
+        self.parameters
+            .get(position)
+            .or_else(|| self.parameters.last().filter(|last| last.variadic))
+            .copied()
+    }
+}
+
+fn takes(method: &Method, arity: u8) -> bool {
+    if arity == facts::NO_ARITY {
+        return true;
+    }
+    let arity = usize::from(arity);
+    let required = method
+        .parameters
+        .iter()
+        .filter(|parameter| !parameter.optional && !parameter.variadic)
+        .count();
+    let variadic = method.parameters.last().is_some_and(|last| last.variadic);
+    arity >= required && (variadic || arity <= method.parameters.len())
+}
+
+/// The folder of the package that holds a file: the one above `src`, `test`, `docs` and the like.
+fn package(path: &str) -> &str {
+    for (at, _) in path.match_indices('/').chain([(0, "")]) {
+        let rest = &path[at..];
+        let folder = rest.trim_start_matches('/').split('/').next();
+        if at + 1 < path.len()
+            && rest.trim_start_matches('/').contains('/')
+            && matches!(
+                folder,
+                Some("src" | "test" | "benchmark" | "bench" | "docs" | "examples" | "perf")
+            )
+        {
+            return &path[..at];
+        }
+    }
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+fn builtin(name: &str) -> Option<&'static [&'static str]> {
+    BUILTIN
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|&(_, above)| above)
+}
+
+fn is_builtin(name: &str) -> bool {
+    BUILTIN
+        .iter()
+        .any(|(known, above)| *known == name || above.contains(&name))
+}
+
+/// `Pair` of `Pair{K, V}`.
+fn head(name: &str) -> &str {
+    name.split('{').next().unwrap_or(name).trim()
+}
+
+/// `inc!(ct::Accumulator{T, V}, x, n = 1) where {T, V} = …`, `function Stack{T}(xs...) where T`.
+fn method<'t>(signature: &'t str, name: &str) -> Option<Method<'t>> {
+    let start = signature.match_indices(name).find_map(|(at, _)| {
+        let before = signature[..at].chars().next_back();
+        let behind = signature[at + name.len()..].chars().next();
+        (!before.is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+            && matches!(behind, Some('(' | '{')))
+        .then_some(at + name.len())
+    })?;
+    let mut rest = &signature[start..];
+    let mut curly = 0;
+    if rest.starts_with('{') {
+        let end = closing(rest)?;
+        curly = split(&rest[1..end - 1])?.len();
+        rest = &rest[end..];
+    }
+    let end = closing(rest.starts_with('(').then_some(rest)?)?;
+    let (list, behind) = (&rest[1..end - 1], &rest[end..]);
+    let variables = variables(behind);
+    let mut parameters = Vec::new();
+    for part in split(list)? {
+        let (part, default) = match part.split_once('=') {
+            Some((part, _)) => (part, true),
+            None => (part, false),
+        };
+        let part = part.trim();
+        let (part, variadic) = match part.strip_suffix("...") {
+            Some(part) => (part, true),
+            None => (part, false),
+        };
+        let kind = part.rsplit_once("::").map(|(_, kind)| head(kind));
+        let kind = match variables
+            .iter()
+            .find(|(variable, _)| Some(*variable) == kind)
+        {
+            Some(&(_, bound)) => bound,
+            None => kind,
+        };
+        parameters.push(Parameter {
+            kind: kind.filter(|kind| is_julia_nominal_type(kind)),
+            optional: default,
+            variadic,
+        });
+    }
+    Some(Method {
+        curly,
+        parameters,
+        whole: signature.len() < 140,
+    })
+}
+
+/// The type variables of `where {K, V<:Number}` with the type they stay below.
+fn variables(behind: &str) -> Vec<(&str, Option<&str>)> {
+    let mut found = Vec::new();
+    for (at, word) in behind.match_indices("where ") {
+        let rest = behind[at + word.len()..].trim_start();
+        let list = match closing(rest) {
+            Some(end) if rest.starts_with('{') => &rest[1..end - 1],
+            _ => rest.split([' ', '=']).next().unwrap_or_default(),
+        };
+        for part in split(list).unwrap_or_default() {
+            let (name, bound) = match part.split_once("<:") {
+                Some((name, bound)) => (name, Some(head(bound))),
+                None => (part, None),
+            };
+            found.push((name.trim(), bound));
+        }
+    }
+    found
+}
+
+/// The positional parameters, up to `;`.
+fn split(list: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let (mut from, mut at) = (0, 0);
+    while let Some(ch) = list[at..].chars().next() {
+        match ch {
+            '(' | '{' | '[' => {
+                at += closing(&list[at..])?;
+                continue;
+            }
+            '…' => return None,
+            ',' => {
+                parts.push(&list[from..at]);
+                from = at + 1;
+            }
+            ';' => break,
+            _ => {}
+        }
+        at += ch.len_utf8();
+    }
+    parts.push(&list[from..at]);
+    parts.retain(|part| !part.trim().is_empty());
+    Some(parts)
+}
+
+/// The place behind the bracket that closes the first one.
+fn closing(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signatures_name_their_parameter_types() {
+        for (signature, name, curly, expected) in [
+            (
+                "inc!(ct::Accumulator{T, V}, x, n::Int = 1) where {T, V} = inc!(ct, x)",
+                "inc!",
+                0,
+                &["Accumulator", "-", "Int?"][..],
+            ),
+            (
+                "function Stack{T}(xs::V...; by = f) where {T, V<:Number}",
+                "Stack",
+                1,
+                &["Number*"],
+            ),
+            ("Row() = Row(1)", "Row", 0, &[]),
+            ("f(::Type{T}, (a, b)) where T", "f", 0, &["Type", "-"]),
+        ] {
+            let method = method(signature, name);
+            let shown: Option<Vec<String>> = method.as_ref().map(|method| {
+                method
+                    .parameters
+                    .iter()
+                    .map(|parameter| {
+                        let mark = match (parameter.optional, parameter.variadic) {
+                            (true, _) => "?",
+                            (_, true) => "*",
+                            _ => "",
+                        };
+                        format!("{}{mark}", parameter.kind.unwrap_or("-"))
+                    })
+                    .collect()
+            });
+            assert_eq!(
+                shown.as_deref(),
+                Some(
+                    &expected
+                        .iter()
+                        .map(|text| (*text).to_owned())
+                        .collect::<Vec<_>>()[..]
+                ),
+                "{signature}"
+            );
+            assert_eq!(
+                method.map(|method| method.curly),
+                Some(curly),
+                "{signature}"
+            );
+        }
+        assert_eq!(package("src/a.jl"), "");
+        assert_eq!(package("lib/Core/src/x/a.jl"), "lib/Core");
+        assert_eq!(package("lib/Core/test/a.jl"), "lib/Core");
+        assert_eq!(package("tools/a.jl"), "tools");
+    }
+}
