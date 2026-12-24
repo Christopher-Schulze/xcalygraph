@@ -302,7 +302,8 @@ pub fn solution(text: &str) -> Manifest {
 }
 
 /// `Package.swift`: package `name:`, `.package(url: ".../name.git", ...)` dependencies, and
-/// `.executableTarget(name: "X"` making `Sources/X/main.swift` the entrypoint.
+/// `.executableTarget(name: "X"` making `Sources/X/main.swift` the entrypoint. A target with a
+/// `path:` keeps it as the source root `X=path`.
 pub fn swift_package(text: &str) -> Manifest {
     let mut manifest = Manifest::default();
     let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -337,6 +338,30 @@ pub fn swift_package(text: &str) -> Manifest {
             manifest
                 .entrypoints
                 .push(format!("Sources/{name}/main.swift"));
+        }
+    }
+    for kind in [".target(", ".executableTarget(", ".testTarget(", ".macro("] {
+        for part in compact.split(kind).skip(1) {
+            // The arguments end where the bracket of the target closes.
+            let mut depth = 1_usize;
+            let end = part
+                .find(|ch| {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .unwrap_or(part.len());
+            let value = |label: &str| {
+                let (_, rest) = part[..end].split_once(label)?;
+                quoted_items(rest).into_iter().next()
+            };
+            if let (Some(name), Some(path)) = (value("name:"), value(" path:")) {
+                let path = path.trim_start_matches("./").trim_end_matches('/');
+                manifest.source_roots.push(format!("{name}={path}"));
+            }
         }
     }
     manifest

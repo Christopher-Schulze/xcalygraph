@@ -981,7 +981,9 @@ impl<'a> Lexer<'a> {
                                 self.interp_depths.push(1);
                                 break;
                             }
-                            Some(_) => {
+                            Some(&next) => {
+                                // `\\` at the end of a line joins it with the next one.
+                                self.line += u32::from(next == b'\n');
                                 self.pos += 2;
                             }
                             None => {
@@ -2441,5 +2443,22 @@ mod tests {
             tokens,
             mbps
         );
+    }
+}
+
+#[cfg(all(test, feature = "lang-swift"))]
+mod swift_lines {
+    use super::{Lexer, Token};
+
+    /// Values inside of strings of several lines keep the line they stand on.
+    #[test]
+    fn tokens_know_their_line() {
+        let code = "let a = \"\"\"\n  w \\\n  x \\(b(1)\n    .c) y\n  \\(d)\n  \"\"\"\nlet e = \"\\(f)\"\n/* \n */ let g = #\"\"\"\n h \\#(i)\n \"\"\"#\nlet j = 1\n";
+        for token in Lexer::new_sw(code.as_bytes()).collect::<Vec<Token>>() {
+            let before = &code[..token.start as usize];
+            let line = before.matches('\n').count() as u32 + 1;
+            let text = &code[token.start as usize..token.end as usize];
+            assert_eq!(token.line, line, "{text:?} at {}", token.start);
+        }
     }
 }

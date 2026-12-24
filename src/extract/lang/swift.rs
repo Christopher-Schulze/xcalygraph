@@ -30,6 +30,29 @@ pub static PACK: Pack = Pack {
     },
 };
 
+/// The source with `/` and `*` in string literals blanked at the same length: the scanner of the
+/// grammar may take `"/*"` for the start of a comment and lose everything behind it.
+pub(in crate::extract) fn without_comment_marks(source: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    use crate::extract::fast::lexer::{Lexer, Tok};
+    let marked = |bytes: &[u8]| {
+        bytes
+            .windows(2)
+            .any(|pair| matches!(pair, b"/*" | b"*/" | b"//"))
+    };
+    let mut plain = std::borrow::Cow::Borrowed(source);
+    for token in Lexer::new_sw(source) {
+        let range = token.start as usize..token.end as usize;
+        if matches!(token.kind, Tok::Str | Tok::RawStr) && marked(&source[range.clone()]) {
+            for byte in &mut plain.to_mut()[range] {
+                if matches!(*byte, b'/' | b'*') {
+                    *byte = b'.';
+                }
+            }
+        }
+    }
+    plain
+}
+
 fn exported(definition: &Definition) -> bool {
     let head = super::java::header(definition);
     head.split_whitespace()

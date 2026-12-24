@@ -520,6 +520,14 @@ pub fn extract_with_post_parse(
         };
         #[cfg(feature = "lang-typescript")]
         let parse_source = plain.as_ref();
+        #[cfg(feature = "lang-swift")]
+        let unmarked = if path.ends_with(".swift") {
+            super::lang::swift::without_comment_marks(parse_source)
+        } else {
+            std::borrow::Cow::Borrowed(parse_source)
+        };
+        #[cfg(feature = "lang-swift")]
+        let parse_source = unmarked.as_ref();
         match parser.parse(parse_source, None) {
             Some(tree) => {
                 #[cfg(feature = "lang-typescript")]
@@ -3560,6 +3568,8 @@ fn assemble(assembly: Assembly) -> Parsed {
             // `defmodule` with `defp derive`); methods of a class never shadow a builtin call
             // (`len(x)` next to `def len(self)`).
             symbol.kind == Some(SymKind::Fn)
+                // `struct Error {}` of a Swift validator, `Error(names)` creates it.
+                || (path.ends_with(".swift") && symbol.kind().is_type())
                 || (path.ends_with(".rs") && symbol.kind == Some(SymKind::Macro))
                 || (symbol.kind == Some(SymKind::Method)
                     && symbol.parent.is_some_and(|parent| {

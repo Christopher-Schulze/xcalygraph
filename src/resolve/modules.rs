@@ -35,6 +35,8 @@ pub struct ModuleMap {
     rust_target_roots: HashMap<String, CargoRootKind>,
     /// Explicit Cargo target root of each directory that holds one, conventional `src/` excluded.
     rust_target_dirs: HashMap<String, String>,
+    /// Folder and name of each target that a `Package.swift` places itself, the deepest first.
+    swift_targets: Vec<(String, String)>,
     /// Exact file target for each Rust `#[path] mod` reference, keyed by (source file, ref index).
     pub rust_path_targets: HashMap<(u32, u32), u32>,
     /// Module target for each unambiguous Rust `#[path] mod` declaration.
@@ -88,6 +90,7 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
     let mut go_modules: HashMap<String, String> = HashMap::default();
     let mut crates: HashMap<String, String> = HashMap::default();
     let mut rust_target_roots = HashMap::default();
+    let mut swift_targets: Vec<(String, String)> = Vec::new();
     for (record, facts) in files.iter().zip(facts) {
         let Some(manifest) = facts.as_ref().and_then(|facts| facts.manifest.as_ref()) else {
             continue;
@@ -97,6 +100,15 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
             "go.mod" => {
                 if let Some(module) = &manifest.module {
                     go_modules.insert(dir, module.clone());
+                }
+            }
+            "Package.swift" => {
+                for root in &manifest.source_roots {
+                    if let Some((name, path)) = root.split_once('=')
+                        && let Some(folder) = append_root_relative(&dir, path)
+                    {
+                        swift_targets.push((format!("{folder}/"), name.replace('-', "_")));
+                    }
                 }
             }
             "Cargo.toml" => {
@@ -121,7 +133,9 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
             _ => {}
         }
     }
+    swift_targets.sort_by(|a, b| (b.0.len(), &a.0, &a.1).cmp(&(a.0.len(), &b.0, &b.1)));
     let mut map = ModuleMap {
+        swift_targets,
         modules: Vec::new(),
         file_module: Vec::with_capacity(files.len()),
         module_files: Vec::new(),
@@ -936,14 +950,20 @@ fn module_of(map: &ModuleMap, record: &FileRecord, facts: Option<&Facts>) -> Mod
             }
         }
         Some(FileType::Swift) if extracted_code => {
-            // SwiftPM target (`Sources/<T>/`, `Tests/<T>/`), else the top-level directory.
+            // SwiftPM target (its `path:`, `Sources/<T>/`, `Tests/<T>/`), else the directory.
             let segments: Vec<&str> = record.path.split('/').collect();
+            let placed = map
+                .swift_targets
+                .iter()
+                .find(|(folder, _)| record.path.starts_with(folder.as_str()))
+                .map(|(_, name)| name.as_str());
             let target = segments
                 .windows(2)
                 .find(|pair| matches!(pair[0], "Sources" | "Tests") && segments.len() > 2)
                 .map(|pair| pair[1])
                 .or_else(|| (segments.len() > 1).then(|| segments[segments.len() - 2]))
                 .unwrap_or(".");
+            let target = placed.unwrap_or(target);
             let key = format!("swift:{target}");
             ModuleInfo {
                 name: target.to_owned(),

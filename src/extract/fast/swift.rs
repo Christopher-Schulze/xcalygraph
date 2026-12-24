@@ -857,7 +857,8 @@ impl<'a> Skim<'a> {
         let def_name_bytes: HashSet<usize> = self.defs.iter().map(|def| def.name_byte).collect();
         let local_fns: HashSet<&str> = symbols
             .iter()
-            .filter(|symbol| symbol.kind == Some(SymKind::Fn))
+            // `struct Error {}` of a validator, `Error(names)` creates it.
+            .filter(|symbol| symbol.kind == Some(SymKind::Fn) || symbol.kind().is_type())
             .map(|symbol| symbol.name.as_ref())
             .collect();
         let mut refs: Vec<(Ref, Option<String>)> = Vec::new();

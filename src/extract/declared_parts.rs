@@ -189,7 +189,9 @@ impl<'s> Words<'s> {
                     && self.tokens[index].kind == Tok::Word
                     && (index + 1 == last
                         || self.assigns(index + 1)
-                        || matches!(self.at(index + 1), "," | ";" | "[" | ":")) =>
+                        || matches!(self.at(index + 1), "," | ";" | "[" | ":")
+                        // `case long(String), short(Character)`
+                        || self.file_type == FileType::Swift && self.at(index + 1) == "(") =>
                 {
                     named = true;
                     names.push(Name {

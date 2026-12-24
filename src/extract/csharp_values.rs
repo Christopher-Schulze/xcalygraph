@@ -4,6 +4,7 @@
 use super::constant_reads::Scopes;
 use super::engine::{Spans, type_name};
 use super::fast::lexer::{Lexer, Tok, Token};
+use super::token_text::TokenText;
 use crate::domain::dotnet_text::gives_its_type;
 use crate::domain::facts::{self, Binding, Facts, RefKind};
 use crate::domain::hash::FastMap;
@@ -15,19 +16,24 @@ struct Open {
     argument: usize,
 }
 
-struct Words<'t> {
-    text: &'t str,
-    tokens: Vec<Token>,
+struct Words<'t>(TokenText<'t>);
+
+impl<'t> std::ops::Deref for Words<'t> {
+    type Target = TokenText<'t>;
+
+    fn deref(&self) -> &TokenText<'t> {
+        &self.0
+    }
 }
 
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let tokens: Vec<Token> = Lexer::new(source.as_bytes())
         .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
         .collect();
-    let words = Words {
+    let words = Words(TokenText {
         text: source,
         tokens,
-    };
+    });
     // `new Row(1)` beside a method `Row`: the class is meant.
     for reference in &mut facts.refs {
         if reference.kind == RefKind::Call
@@ -117,18 +123,6 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
 }
 
 impl<'t> Words<'t> {
-    fn at(&self, index: usize) -> &'t str {
-        self.tokens.get(index).map_or("", |token| {
-            &self.text[token.start as usize..token.end as usize]
-        })
-    }
-
-    fn is_word(&self, index: usize) -> bool {
-        self.tokens
-            .get(index)
-            .is_some_and(|token| token.kind == Tok::Word)
-    }
-
     /// The namespace that holds most symbols of a file with several of them, empty for the global
     /// one: helpers for the compiler (`namespace System.Runtime.CompilerServices`) often stand in front of the code.
     fn main_namespace(&self, spans: &Spans) -> Option<String> {
@@ -168,87 +162,6 @@ impl<'t> Words<'t> {
             .rev()
             .find(|(_, count)| *count == most)
             .map(|(name, _)| name)
-    }
-
-    /// Whether the next token follows without a space.
-    fn joined(&self, index: usize) -> bool {
-        matches!(
-            (self.tokens.get(index), self.tokens.get(index + 1)),
-            (Some(one), Some(next)) if one.end == next.start
-        )
-    }
-
-    fn binding(
-        &self,
-        scopes: &Scopes<'_>,
-        name: usize,
-        type_name: String,
-        declared: bool,
-        visibility: Option<std::ops::Range<u32>>,
-    ) -> Binding {
-        let token = &self.tokens[name];
-        Binding {
-            scope: scopes.at(token.start as usize),
-            name: self.at(name).into(),
-            type_name: type_name.into(),
-            line: token.line,
-            visibility,
-            value_byte: token.start,
-            declared,
-        }
-    }
-
-    /// Index behind the bracket group that starts at `open`.
-    fn behind(&self, open: usize) -> Option<usize> {
-        let mut depth = 0_usize;
-        for index in open..self.tokens.len() {
-            match self.at(index) {
-                "(" | "[" | "{" => depth += 1,
-                ")" | "]" | "}" => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(index + 1);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    /// Index behind the type arguments that start at `open`; nothing for a comparison.
-    fn behind_types(&self, open: usize) -> Option<usize> {
-        let mut depth = 0_usize;
-        for index in open..self.tokens.len().min(open + 64) {
-            match self.at(index) {
-                "<" => depth += 1,
-                ">" => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(index + 1);
-                    }
-                }
-                "," | "." | "?" | "[" | "]" | "(" | ")" => {}
-                _ if self.is_word(index) => {}
-                _ => return None,
-            }
-        }
-        None
-    }
-
-    /// The only type argument of the group `open..end`.
-    fn single(&self, open: usize, end: usize) -> Option<&'t str> {
-        let mut depth = 0_i32;
-        for index in open + 1..end - 1 {
-            match self.at(index) {
-                "<" | "(" | "[" => depth += 1,
-                ">" | ")" | "]" => depth -= 1,
-                "," if depth == 0 => return None,
-                _ => {}
-            }
-        }
-        let (first, last) = (self.tokens.get(open)?, self.tokens.get(end - 1)?);
-        Some(self.text[first.end as usize..last.start as usize].trim())
     }
 
     /// The type of the value that starts at `start`, and whether the text states it.
@@ -426,24 +339,6 @@ impl<'t> Words<'t> {
         }
         parts.reverse();
         Some(parts.join("."))
-    }
-
-    /// Index of the bracket that `close` closes.
-    fn before(&self, close: usize) -> Option<usize> {
-        let mut depth = 0_usize;
-        for index in (0..=close).rev() {
-            match self.at(index) {
-                ")" | "]" | "}" => depth += 1,
-                "(" | "[" | "{" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(index);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
     }
 
     /// The call that takes the lambda with its `=>` at `arrow`.

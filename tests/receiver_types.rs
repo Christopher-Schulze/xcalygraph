@@ -3415,3 +3415,64 @@ fn vbnet_calls_reach_their_methods() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Swift: cases with values, members without their type, properties, closure parameters and the
+/// targets that `Package.swift` places.
+#[test]
+fn swift_values_reach_their_members() -> TestResult {
+    let root = support::exclusive_dir("receiver-swift-values")?;
+    write(
+        &root,
+        &[
+            (
+                "Package.swift",
+                "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Shop\", targets: [.target(name: \"Shop\", path: \"Sources\")])\n",
+            ),
+            (
+                "Sources/Model/Name.swift",
+                "enum Name {\n  case long(String), short(Character)\n  case none\n  init(_ text: String) { self = .long(text) }\n}\nenum Size { case none, short }\nstruct Row {\n  var store: Store\n  func sell() {}\n}\nstruct Store {\n  func load() -> Row? { nil }\n  func each(_ body: (Row, Int) -> Void) {}\n  func show(_ name: Name, at size: Size) {}\n  let mark = \"/*\"\n}\n",
+            ),
+        ],
+    )?;
+    assert_eq!(
+        targets(&root, "Name.init")?,
+        ["long Sources/Model/Name.swift:2"]
+    );
+    for (body, expected) in [
+        (
+            "row.store.show(.short(\"a\"), at: .none)",
+            &["show 14", "short 2", "none 6"][..],
+        ),
+        (
+            "let next = row.store.load()\n    next?.sell()",
+            &["load 12", "sell 9"],
+        ),
+        ("for one in rows { one.sell() }", &["sell 9"]),
+        ("rows.forEach { $0.sell() }", &["sell 9"]),
+        (
+            "row.store.each { one, _ in one.sell() }",
+            &["each 13", "sell 9"],
+        ),
+        ("let name = Name.short(\"a\")", &["short 2"]),
+    ] {
+        let source =
+            format!("struct Use {{\n  func run(row: Row, rows: [Row]) {{\n    {body}\n  }}\n}}\n");
+        write(&root, &[("Sources/Rules/Use.swift", &source)])?;
+        let mut found: Vec<String> = targets(&root, "Use.run")?
+            .into_iter()
+            .map(|target| {
+                target
+                    .replace("Sources/Model/Name.swift:", "")
+                    .trim_end_matches('?')
+                    .to_owned()
+            })
+            .filter(|target| !target.starts_with(|ch: char| ch.is_ascii_uppercase()))
+            .collect();
+        found.sort();
+        let mut expected: Vec<&str> = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

@@ -29,6 +29,7 @@ mod routes;
 mod rust;
 mod rust_values;
 mod surface;
+mod swift_values;
 #[cfg(feature = "lang-typescript")]
 mod typescript;
 #[cfg(feature = "lang-typescript")]
@@ -65,7 +66,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 256;
+pub const RESOLVE_VERSION: u32 = 257;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3210,6 +3211,12 @@ impl<'a> Index<'a> {
                 .and_then(|qualifier| qualifier.strip_prefix(facts::ROUTE_USE))
             {
                 self.route_use(file, reference, purpose)
+            } else if let Some(place) = reference
+                .qualifier
+                .as_deref()
+                .and_then(|qualifier| qualifier.strip_prefix(facts::IMPLICIT_MEMBER))
+            {
+                self.swift_implicit_member(file, imports, reference, place)
             } else if styled
                 && let Some(rules) = self.stylesheet_member(file, file_type, facts, reference)
             {
@@ -3469,6 +3476,36 @@ impl<'a> Index<'a> {
                 )
             {
                 outcome = pick(&types, confidence);
+            }
+            if file_type == Some(FileType::Swift)
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && matches!(outcome, Outcome::External | Outcome::Unresolved)
+                && let Some(sibling) = self.swift_sibling(file, reference)
+            {
+                outcome = sibling;
+            }
+            // Swift `Macro.EndList()` of a nested type and `Name.long(x)` of an enum case.
+            if file_type == Some(FileType::Swift)
+                && matches!(reference.kind, RefKind::Call | RefKind::Value)
+                && matches!(outcome, Outcome::External | Outcome::Unresolved)
+                && let Some(qualifier) = reference.qualifier.as_deref()
+                && qualifier.split('.').all(is_identifier)
+                && qualifier.starts_with(|ch: char| ch.is_ascii_uppercase())
+            {
+                let nested = format!("{qualifier}.{}", reference.name);
+                if let Some((types, confidence)) =
+                    self.resolve_type(file, Some(imports), reference.scope, &nested)
+                {
+                    outcome = pick(&types, confidence);
+                } else if let Some((types, confidence)) =
+                    self.resolve_type(file, Some(imports), reference.scope, qualifier)
+                {
+                    let found = self.swift_type_members(&types, &reference.name);
+                    if !found.is_empty() {
+                        outcome = pick_members(self, found, confidence, reference.arity);
+                    }
+                }
             }
             // `new Stopped()` of a nested class that a class above declares.
             if reference.kind == RefKind::Call
@@ -7565,6 +7602,9 @@ impl<'a> Index<'a> {
                 self.typescript_callback_parameter(file, imports, scope, binding)
             {
                 return Some(types);
+            }
+            if self.file_type(file) == Some(FileType::Swift) {
+                return self.swift_closure_parameter(file, imports, scope, binding);
             }
             if jvm::is_dotnet(self.file_type(file)) {
                 return self.csharp_lambda_parameter(file, imports, scope, binding);

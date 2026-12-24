@@ -290,6 +290,14 @@ pub const MACRO_BODY_ARGUMENTS: &str = "silphscope:macro-body-arguments:";
 /// Qualifier of a C# call that creates an object: `new Row(1)` names a class.
 pub const CONSTRUCTED: &str = "silphscope:new";
 
+/// Binding type of a Swift parameter that takes a closure: the types of the closure's parameters,
+/// `silphscope:closure:Formatter,Int` for `(Formatter, Int) -> Void`.
+pub const CLOSURE_TYPES: &str = "silphscope:closure:";
+
+/// Qualifier prefix of a Swift member without its type (`show(.long)`); the place that tells the
+/// type follows: `type:Name`, `of:self.name`, `argument:show#label` or `result`.
+pub const IMPLICIT_MEMBER: &str = "silphscope:implicit:";
+
 /// Binding type of a name bound by a destructuring pattern: its value exists, its type is unknown.
 pub const PATTERN_BINDING: &str = "pattern:";
 /// Binding type of an untyped ECMAScript local that hides an import or outer variable.
