@@ -710,3 +710,96 @@ fn later_find_hits_print_their_name_and_stay_reachable() -> Result<(), Box<dyn s
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Names of the hits of `find --json` in rank order.
+fn hit_names(work: &TempDir, root: &str, query: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0)
+        .args(["find", query, "-b", "600", "--json", "-C"])
+        .arg(work.0.join(root))
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout)?;
+    let mut names = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("{\"t\":\"sym\"") {
+            let name = line.split("\"name\":\"").nth(1).unwrap_or_default();
+            let name = name.split('"').next().unwrap_or_default();
+            names.push(name.rsplit('.').next().unwrap_or(name).to_owned());
+        } else if let Some(hits) = line.strip_prefix("{\"t\":\"hits\",\"hits\":[") {
+            let hits = hits.split('"').filter(|hit| hit.contains(':'));
+            names.extend(hits.filter_map(|hit| Some(hit.split_once(' ')?.1.to_owned())));
+        }
+    }
+    Ok(names)
+}
+
+/// Both functions keep their names; the one that decides answers the question about the decision.
+#[test]
+fn find_follows_a_decision_that_moves_between_two_functions() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let decision = "    if used > allowed:\n        raise QuotaExceeded(\"request rejected\")\n";
+    for (root, helper, wrapper) in [("inner", decision, ""), ("outer", "", decision)] {
+        fs::create_dir(work.0.join(root))?;
+        fs::write(
+            work.0.join(root).join("quota.py"),
+            format!(
+                "class QuotaExceeded(Exception):\n    pass\n\n\
+                 def limit_text(value):\n    return value.strip()\n\n\
+                 def read_limit(text):\n    return int(limit_text(text))\n\n\
+                 def check_limit(used, text):\n    allowed = read_limit(text)\n{helper}    return allowed\n\n\
+                 def limit_guard(used, text):\n    allowed = check_limit(used, text)\n{wrapper}    return allowed\n"
+            ),
+        )?;
+    }
+    for (root, decides) in [("inner", "check_limit"), ("outer", "limit_guard")] {
+        for (query, expected) in [
+            (
+                "where is a request rejected when it exceeds the limit",
+                decides,
+            ),
+            ("reject a request over the quota limit", decides),
+            ("read limit", "read_limit"),
+            ("convert limit text to a number", "limit_text"),
+            ("limit guard", "limit_guard"),
+        ] {
+            let names = hit_names(&work, root, query)?;
+            assert_eq!(
+                names.first().map(String::as_str),
+                Some(expected),
+                "{root}: {query}: {names:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The excerpt, neighbours and tests of a clear first hit leave room for the names of the next.
+#[test]
+fn json_details_never_hide_that_there_are_other_hits() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let home = work
+        .0
+        .join("root/packages/maintenance/src/nightly/rotation/of/old/archives");
+    fs::create_dir_all(&home)?;
+    let mut source = String::from("def rotate_archive(first, second):\n");
+    for number in 0..12 {
+        source.push_str(&format!(
+            "    rotate_step_with_a_long_name_{number} = first + second  # rotate archive number {number} of the archive\n"
+        ));
+    }
+    source.push_str("    return first\n\n");
+    for number in 0..8 {
+        source.push_str(&format!(
+            "def nightly_job_with_a_long_name_{number}():\n    return rotate_archive(1, 2)\n\n"
+        ));
+        source.push_str(&format!(
+            "def test_nightly_job_with_a_long_name_{number}():\n    rotate_archive(1, 2)\n\n"
+        ));
+    }
+    source.push_str("def archive_label():\n    return 'archive'\n\ndef archive_owner():\n    return 'archive'\n");
+    fs::write(home.join("archive.py"), source)?;
+    let names = hit_names(&work, "root", "rotate archive")?;
+    assert_eq!(names.first().map(String::as_str), Some("rotate_archive"));
+    assert!(names.len() >= 4, "{names:?}");
+    Ok(())
+}

@@ -630,13 +630,33 @@ fn render_answer_body(
     if !index.write_symbol(&mut writer, first.node, json.then_some(first.score)) {
         return render(index, hits, json, budget);
     }
+    // The details of one hit never hide that there are others.
+    let held = writer.reserve(if json {
+        next_hits_bytes(index, hits)
+    } else {
+        0
+    });
     writer.with_details(|writer| {
         write_excerpt(writer, &lines);
         show::neighbours(index, filter, writer, first.node, NEIGHBOURS);
         show::verification(index, filter, writer, first.node, TESTS, CARD_INDENT);
     });
+    writer.release(held);
     crate::infra::alloc_stats::stage("answer-body-search");
     finish_hits(index, writer, hits, 1)
+}
+
+/// Bytes that the hits behind the first one take as JSON locators.
+fn next_hits_bytes(index: &Index, hits: &[Hit]) -> usize {
+    const NAMED: usize = 4;
+    // `{"t":"hits","hits":[]}`, then `"path:line name",` for each.
+    const RECORD: usize = 24;
+    const LOCATOR: usize = 12;
+    let names = hits.iter().skip(1).take(NAMED).map(|hit| {
+        let name = index.name_line(hit.node).map_or(0, |(_, name)| name.len());
+        LOCATOR + index.path_of(hit.node).len() + name
+    });
+    RECORD + names.sum::<usize>()
 }
 
 /// The excerpt, one line each; JSON joins adjacent source lines in one record.
