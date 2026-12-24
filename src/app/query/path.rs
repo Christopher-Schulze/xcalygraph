@@ -123,7 +123,7 @@ pub fn shortest(
 }
 
 /// Edge kinds that connect ranked hits: what runs what, what extends what.
-const CHAIN_KINDS: [EdgeKind; 8] = [
+const CHAIN_KINDS: [EdgeKind; 9] = [
     EdgeKind::Calls,
     EdgeKind::Tests,
     EdgeKind::Inherits,
@@ -132,6 +132,7 @@ const CHAIN_KINDS: [EdgeKind; 8] = [
     EdgeKind::References,
     EdgeKind::Runs,
     EdgeKind::Queries,
+    EdgeKind::Writes,
 ];
 const CHAIN_DEPTH: usize = 3;
 /// Nodes one search may visit: a query stays within its latency target on any hub.

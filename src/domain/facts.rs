@@ -173,6 +173,72 @@ pub const LISP_CLASS: &str = "silphscope:lisp-class";
 pub const LISP_DISPATCH: &str = "silphscope:lisp-dispatch";
 pub const LISP_FUNCTION: &str = "silphscope:lisp-function:";
 
+/// What an SQL statement does with the object it names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TableAccess {
+    Read,
+    Write,
+    Call,
+}
+
+/// The schemas that a name without one means.
+pub fn is_default_schema(schema: &str) -> bool {
+    ["", "public", "dbo", "main"]
+        .iter()
+        .any(|name| schema.eq_ignore_ascii_case(name))
+}
+
+/// How SQL names a table, view or routine: the qualifier of a [`RefKind::Query`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TableName<'a> {
+    pub access: TableAccess,
+    /// False in a text that is put together and run as SQL.
+    pub sure: bool,
+    pub schema: &'a str,
+    /// False if the schema comes from the search path.
+    pub stated: bool,
+}
+
+impl<'a> TableName<'a> {
+    /// `w`, then `?` if unsure, then `~schema` or `.schema`; nothing for a plain read.
+    pub fn encode(&self) -> Option<String> {
+        if self.access == TableAccess::Read && self.sure && self.schema.is_empty() {
+            return None;
+        }
+        let access = match self.access {
+            TableAccess::Read => "r",
+            TableAccess::Write => "w",
+            TableAccess::Call => "c",
+        };
+        let sure = if self.sure { "" } else { "?" };
+        let mark = match (self.schema.is_empty(), self.stated) {
+            (true, _) => "",
+            (false, true) => ".",
+            (false, false) => "~",
+        };
+        Some(format!("{access}{sure}{mark}{}", self.schema))
+    }
+
+    pub fn decode(qualifier: Option<&'a str>) -> Self {
+        let text = qualifier.unwrap_or("r");
+        let access = match text.as_bytes().first() {
+            Some(b'w') => TableAccess::Write,
+            Some(b'c') => TableAccess::Call,
+            _ => TableAccess::Read,
+        };
+        let rest = text.get(1..).unwrap_or_default();
+        let (sure, rest) = rest
+            .strip_prefix('?')
+            .map_or((true, rest), |rest| (false, rest));
+        Self {
+            access,
+            sure,
+            schema: rest.trim_start_matches(['.', '~']),
+            stated: !rest.starts_with('~'),
+        }
+    }
+}
+
 /// Qualifier of an R call through a generic function: `UseMethod("format")`.
 pub const R_DISPATCH: &str = "silphscope:r-dispatch";
 

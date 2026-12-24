@@ -4525,3 +4525,89 @@ fn solidity_declarations_bound_what_is_exact() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// SQL: readers and writers of a table are told apart, a schema and the own file decide between
+/// tables of one name, triggers lead to their function.
+#[test]
+fn sql_names_reach_the_table_of_their_schema() -> TestResult {
+    let root = support::exclusive_dir("receiver-sql-tables")?;
+    write(
+        &root,
+        &[
+            (
+                "db/shop.sql",
+                "CREATE TABLE shop.orders (id int, total numeric(10, 2));\nCREATE TABLE audit (id int);\nCREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  INSERT INTO audit VALUES (1);\nEND $$;\nCREATE TRIGGER stamp AFTER UPDATE ON shop.orders EXECUTE FUNCTION touch();\nCREATE VIEW shop.open AS WITH audit AS (SELECT * FROM shop.orders) SELECT * FROM audit;\n",
+            ),
+            (
+                "db/old.sql",
+                "SET search_path = 'archive';\nCREATE TABLE orders (id int);\nCREATE TABLE own (id int);\nCREATE VIEW recent AS SELECT * FROM orders JOIN own ON true;\n",
+            ),
+            ("db/other.sql", "CREATE TABLE own (id int);\n"),
+        ],
+    )?;
+    // A target in the file of the symbol can be named by its line alone.
+    let inside = |name: &str, file: &str| -> Result<Vec<String>, Box<dyn Error>> {
+        let mut found: Vec<String> = targets(&root, name)?
+            .into_iter()
+            .map(|target| target.replace(" :", &format!(" {file}:")))
+            .collect();
+        found.sort();
+        Ok(found)
+    };
+    assert_eq!(inside("touch", "db/shop.sql")?, ["audit db/shop.sql:2"]);
+    assert_eq!(
+        inside("stamp", "db/shop.sql")?,
+        ["orders db/shop.sql:1", "touch db/shop.sql:3"]
+    );
+    assert_eq!(inside("open", "db/shop.sql")?, ["orders db/shop.sql:1"]);
+    assert_eq!(
+        inside("recent", "db/old.sql")?,
+        ["orders db/old.sql:2", "own db/old.sql:3"]
+    );
+    for (sql, expected) in [
+        ("SELECT * FROM shop.orders", &["orders db/shop.sql:1"][..]),
+        ("SELECT * FROM archive.orders", &["orders db/old.sql:2"]),
+        ("SELECT * FROM public.audit", &["audit db/shop.sql:2"]),
+        // No definition states this schema: one without a schema is a guess.
+        ("SELECT * FROM cold.orders", &[]),
+        ("SELECT * FROM cold.audit", &["audit db/shop.sql:2"]),
+        ("SELECT touch()", &["touch db/shop.sql:3"]),
+        ("UPDATE audit SET id = 1", &["audit db/shop.sql:2"]),
+        (
+            "SELECT id\\nFROM audit\\nWHERE id = 1",
+            &["audit db/shop.sql:2"],
+        ),
+        ("update the audit from here", &[]),
+    ] {
+        let source = format!("package q\n\nfunc Run() string {{ return \"{sql}\" }}\n");
+        write(&root, &[("q/run.go", &source)])?;
+        assert_eq!(targets(&root, "Run")?, expected, "{sql}");
+    }
+    write(
+        &root,
+        &[(
+            "q/run.go",
+            "package q\n\nfunc Run(shard string) string { return \"SELECT * FROM audit\" + shard }\n\nfunc Log() string { return `\nINSERT INTO audit (id)\nSELECT id FROM shop.orders` }\n",
+        )],
+    )?;
+    assert_eq!(targets(&root, "Run")?, [""; 0]);
+    let show = |name: &str| -> Result<String, Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .args(["show", name, "-C"])
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let guess = "package q\n\nfunc Cold() string { return \"SELECT * FROM cold.audit\" }\n";
+    write(&root, &[("q/cold.go", guess)])?;
+    let shown = show("Cold")?;
+    assert!(shown.contains("queries?"), "{shown}");
+    let shown = show("audit")?;
+    for expected in ["< Log q/run.go:6 writes", "< touch db/shop.sql:5 writes"] {
+        assert!(shown.contains(expected), "{expected}\n{shown}");
+    }
+    let shown = show("shop.orders")?;
+    assert!(shown.contains("queries"), "{shown}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

@@ -34,31 +34,34 @@ pub struct ShowOptions {
     pub budget: usize,
 }
 
-const INCOMING: [EdgeKind; 6] = [
+const INCOMING: [EdgeKind; 7] = [
     EdgeKind::Calls,
     EdgeKind::Uses,
     EdgeKind::References,
     EdgeKind::Runs,
     EdgeKind::Queries,
+    EdgeKind::Writes,
     EdgeKind::Embeds,
 ];
 /// A file is used by whoever imports it.
-const INCOMING_FILE: [EdgeKind; 7] = [
+const INCOMING_FILE: [EdgeKind; 8] = [
     EdgeKind::Calls,
     EdgeKind::Uses,
     EdgeKind::References,
     EdgeKind::Runs,
     EdgeKind::Queries,
+    EdgeKind::Writes,
     EdgeKind::Embeds,
     EdgeKind::Imports,
 ];
-const OUTGOING: [EdgeKind; 8] = [
+const OUTGOING: [EdgeKind; 9] = [
     EdgeKind::Calls,
     EdgeKind::Tests,
     EdgeKind::Uses,
     EdgeKind::References,
     EdgeKind::Runs,
     EdgeKind::Queries,
+    EdgeKind::Writes,
     EdgeKind::Imports,
     EdgeKind::Embeds,
 ];
@@ -564,7 +567,7 @@ fn kind_order(kind: EdgeKind) -> u8 {
     match kind {
         EdgeKind::Calls | EdgeKind::Tests => 0,
         EdgeKind::Inherits | EdgeKind::Implements => 1,
-        EdgeKind::Runs | EdgeKind::Queries => 2,
+        EdgeKind::Runs | EdgeKind::Queries | EdgeKind::Writes => 2,
         EdgeKind::Uses => 3,
         _ => 4,
     }

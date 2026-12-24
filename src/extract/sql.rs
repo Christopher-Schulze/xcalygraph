@@ -1,161 +1,80 @@
-//! SQL facts (`docs/documentation.md`, Facts and Resolution): tables, views, functions, procedures and
-//! triggers from DDL statements (columns as field lists), and `queries` references from SQL
-//! statements, both inside `.sql` files and inside string literals of code. Statement scanners
-//! instead of a grammar: robust across dialects and without query compilation.
+//! SQL facts (`docs/documentation.md`, Facts and Resolution): tables, views, routines and types
+//! from the statements of `.sql` files, and the tables, views and routines that SQL names there and
+//! inside string literals of code (`sql_statements.rs`).
 
+use super::sql_statements::{self, Mode, Use};
 use crate::domain::facts::{
-    self, Coverage, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind, SymKind, Symbol,
+    self, Coverage, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind, Symbol, TableAccess,
+    TableName,
 };
+use crate::domain::hash::FastSet as HashSet;
+use crate::domain::name::Name;
 use tree_sitter::Node;
 
 /// Statement keywords that make a string literal SQL.
-const STATEMENT_KEYWORDS: [&str; 6] = ["select", "insert", "update", "delete", "merge", "with"];
+const STATEMENT_KEYWORDS: [&str; 8] = [
+    "select", "insert", "update", "delete", "merge", "with", "truncate", "refresh",
+];
 
 /// Words after which a table or view name follows in DML.
 const TABLE_KEYWORDS: [&str; 5] = ["from", "join", "into", "update", "table"];
 
-/// DDL objects of a `.sql` file and the tables its views, functions and statements query.
+/// The objects that a `.sql` file defines, with the tables and routines that they and its other
+/// statements name.
 pub fn objects(text: &str, facts: &mut Facts) {
-    // `--` comments blanked (offsets and lines kept).
-    let text = &blank_comments(text);
-    let lower = text.to_ascii_lowercase();
-    let line_of = |offset: usize| {
-        text.as_bytes()[..offset]
-            .iter()
-            .filter(|&&byte| byte == b'\n')
-            .count() as u32
-            + 1
-    };
-    let mut statement_starts: Vec<(usize, usize)> = Vec::new();
-    let mut offset = 0;
-    for statement in split_statements(&lower) {
-        statement_starts.push((offset, offset + statement.len()));
-        offset += statement.len() + 1;
-    }
-    for &(raw_start, end) in &statement_starts {
-        // Leading blank and `--` comment lines belong to no statement.
-        let mut start = raw_start;
-        loop {
-            let rest = &lower[start..end.min(lower.len())];
-            let trimmed = rest.trim_start();
-            start += rest.len() - trimmed.len();
-            if trimmed.starts_with("--") {
-                start += trimmed
-                    .find('\n')
-                    .map_or(trimmed.len(), |newline| newline + 1);
+    let mut search_path: Option<String> = None;
+    let mut found: Vec<(Option<u32>, Use, Option<String>)> = Vec::new();
+    let mut own: HashSet<String> = HashSet::default();
+    sql_statements::read(text, 1, false, |statement| {
+        if statement.search_path.is_some() {
+            search_path = statement.search_path;
+        }
+        let scope = statement.object.map(|object| {
+            let source = text.get(statement.start..statement.end).unwrap_or_default();
+            let head = source.split('(').next().unwrap_or_default();
+            own.insert(object.name.to_ascii_lowercase());
+            let schema = if object.schema.is_empty() {
+                search_path.clone().unwrap_or_default()
             } else {
-                break;
-            }
-        }
-        let statement = &lower[start..end.min(lower.len())];
-        let original = &text[start..end.min(text.len())];
-        let leading = statement.len() - statement.trim_start().len();
-        let line = line_of(start + leading);
-        let end_line = line_of(end.min(text.len()).saturating_sub(1).max(start));
-        let words: Vec<&str> = statement.split_whitespace().take(12).collect();
-        let scope = if words.first() == Some(&"create") {
-            let mut index = 1;
-            while words.get(index).is_some_and(|word| {
-                matches!(
-                    *word,
-                    "or" | "replace"
-                        | "temp"
-                        | "temporary"
-                        | "unlogged"
-                        | "materialized"
-                        | "global"
-                        | "local"
-                        | "definer"
-                        | "recursive"
-                )
-            }) {
-                index += 1;
-            }
-            let kind = match words.get(index).copied() {
-                Some("table") => Some(SymKind::Table),
-                Some("view") => Some(SymKind::View),
-                Some("function" | "procedure" | "trigger") => Some(SymKind::Fn),
-                _ => None,
+                object.schema
             };
-            let mut name_index = index + 1;
-            while words
-                .get(name_index)
-                .is_some_and(|word| matches!(*word, "if" | "not" | "exists"))
-            {
-                name_index += 1;
+            facts.symbols.push(Symbol {
+                kind: Some(object.kind),
+                name: object.name.as_str().into(),
+                owner: if facts::is_default_schema(&schema) {
+                    Name::default()
+                } else {
+                    schema.as_str().into()
+                },
+                line: statement.line,
+                end_line: statement.end_line,
+                signature: facts::clip(&facts::normalize_space(head), 160).into(),
+                exported: true,
+                ..Symbol::default()
+            });
+            let symbol = (facts.symbols.len() - 1) as u32;
+            let (names, types) = object.columns;
+            if !names.is_empty() {
+                facts.fields.push(Fields {
+                    owner: symbol,
+                    names: names.into_iter().map(FieldName::Text).collect(),
+                    types,
+                });
             }
-            match (kind, words.get(name_index)) {
-                (Some(kind), Some(_)) => {
-                    let name = object_name(original_word(original, statement, name_index));
-                    let signature = facts::clip(
-                        &facts::normalize_space(
-                            original.trim().split('(').next().unwrap_or_default(),
-                        ),
-                        160,
-                    );
-                    facts.symbols.push(Symbol {
-                        kind: Some(kind),
-                        name: name.clone().into(),
-                        line,
-                        end_line,
-                        signature: signature.into(),
-                        exported: true,
-                        ..Symbol::default()
-                    });
-                    let symbol = (facts.symbols.len() - 1) as u32;
-                    if kind == SymKind::Table {
-                        let (names, types) = columns(original);
-                        if !names.is_empty() {
-                            facts.fields.push(Fields {
-                                owner: symbol,
-                                names: names.into_iter().map(FieldName::Text).collect(),
-                                types,
-                            });
-                        }
-                        // Foreign keys: `REFERENCES other (id)`.
-                        let mut from = 0;
-                        while let Some(found) = statement[from..].find(" references ") {
-                            let position = from + found + " references ".len();
-                            let word: String = statement[position..]
-                                .trim_start()
-                                .chars()
-                                .take_while(|ch| {
-                                    ch.is_ascii_alphanumeric()
-                                        || matches!(ch, '_' | '.' | '"' | '`')
-                                })
-                                .collect();
-                            let skipped = statement[position..].len()
-                                - statement[position..].trim_start().len();
-                            let target = object_name(
-                                &original[position + skipped..position + skipped + word.len()],
-                            );
-                            push_query(facts, Some(symbol), &target, line_of(start + position));
-                            from = position;
-                        }
-                        // A table's own name after `TABLE` is no reference.
-                        None
-                    } else {
-                        Some(symbol)
-                    }
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let skip_own = facts.symbols.last().map(|symbol| symbol.name);
-        for (name, relative) in table_names(statement) {
-            let name = object_name(&original[relative..relative + name.len()]);
-            // `CREATE TABLE t`: the table's own name is no query.
-            if words.first() == Some(&"create")
-                && Some(name.as_str()) == skip_own.as_deref()
-                && scope.is_none()
-            {
-                continue;
-            }
-            push_query(facts, scope, &name, line_of(start + relative));
-        }
-    }
+            symbol
+        });
+        found.extend(
+            statement
+                .uses
+                .into_iter()
+                .map(|used| (scope, used, search_path.clone())),
+        );
+    });
+    // `DROP TABLE IF EXISTS users` in front of its definition says nothing.
+    found.retain(|(_, used, _)| {
+        used.mode != Mode::Drops || !own.contains(&used.name.to_ascii_lowercase())
+    });
+    push_uses(facts, found);
 }
 
 /// `queries` references from SQL statements inside string literals of a code file; the scope is
@@ -177,6 +96,9 @@ pub(in crate::extract) fn embedded_from_literals(
     if !may_quote_a_statement(text.as_bytes()) {
         return;
     }
+    let mut found: Vec<(Option<u32>, Use, Option<String>)> = Vec::new();
+    // Literals come in order, so the lines are counted once.
+    let (mut counted, mut lines) = (0, 1);
     for &(offset, full) in literals {
         // Leading `-- name: X :many` lines (sqlc and similar generators) precede the statement.
         let skipped: usize = full
@@ -186,26 +108,41 @@ pub(in crate::extract) fn embedded_from_literals(
             .sum();
         let literal = &full[skipped.min(full.len())..];
         let offset = offset + skipped;
-        let first = literal.split_whitespace().next().unwrap_or_default();
+        let first = literal
+            .trim_start_matches(|ch: char| ch == '(' || ch.is_whitespace())
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
         if !STATEMENT_KEYWORDS
             .iter()
             .any(|keyword| keyword.eq_ignore_ascii_case(first))
         {
             continue;
         }
-        let lower = literal.to_ascii_lowercase();
-        if !TABLE_KEYWORDS
+        // Line breaks around a keyword, written out or escaped, separate like blanks.
+        let lower = literal
+            .to_ascii_lowercase()
+            .replace("\\n", " ")
+            .replace("\\t", " ")
+            .replace(['\n', '\t', '\r'], " ");
+        let names_directly = ["truncate", "refresh"]
             .iter()
-            .any(|keyword| lower.contains(&format!(" {keyword} ")))
+            .any(|word| first.eq_ignore_ascii_case(word));
+        let updates = first.eq_ignore_ascii_case("update") && lower.contains(" set ");
+        if !names_directly
+            && !updates
+            // `SELECT refresh_totals($1)` runs a function without a table.
+            && !(first == "SELECT" && literal.contains('('))
+            && !TABLE_KEYWORDS
+                .iter()
+                .any(|keyword| lower.contains(&format!(" {keyword} ")))
         {
             continue;
         }
         // Prose ("select a seat from the menu") is no SQL: an upper-case statement keyword or a
         // further SQL token is required.
-        let upper_keyword = literal
-            .split_whitespace()
-            .next()
-            .is_some_and(|word| word.chars().all(|ch| ch.is_ascii_uppercase()));
+        let upper_keyword = first.chars().all(|ch| ch.is_ascii_uppercase())
+            || full[..skipped.min(full.len())].contains("-- name:");
         let sql_token = [
             " where ",
             " values",
@@ -226,7 +163,15 @@ pub(in crate::extract) fn embedded_from_literals(
         if !upper_keyword && !sql_token {
             continue;
         }
-        let line = text[..offset].matches('\n').count() as u32 + 1;
+        // `with data from users where possible` could be both.
+        let sure = upper_keyword
+            || ["*", "=", " ?", "(?", "$1", "%s", " :"]
+                .iter()
+                .any(|sign| lower.contains(sign));
+        let passed = text.get(counted..offset).unwrap_or_default();
+        lines += memchr::memchr_iter(b'\n', passed.as_bytes()).count() as u32;
+        counted = counted.max(offset);
+        let line = lines;
         let scope = facts
             .symbols
             .iter()
@@ -234,16 +179,35 @@ pub(in crate::extract) fn embedded_from_literals(
             .filter(|(_, symbol)| symbol.line <= line && line <= symbol.end_line)
             .max_by_key(|(_, symbol)| symbol.line)
             .map(|(index, _)| index as u32);
-        for (name, relative) in table_names(&lower) {
-            let name = object_name(&literal[relative..relative + name.len()]);
-            push_query(
-                facts,
-                scope,
-                &name,
-                line + literal[..relative].matches('\n').count() as u32,
+        // `"SELECT * FROM users_" + shard`: the name goes on behind the literal.
+        // Another literal right behind belongs to it as well.
+        let behind = text.get(offset + literal.len()..).unwrap_or_default();
+        let behind = ["\"\"\"", "\'\'\'", "\"", "\'", "`"]
+            .iter()
+            .find_map(|quote| behind.strip_prefix(quote))
+            .unwrap_or(behind)
+            .trim_start();
+        let goes_on = ["+", "||", ". ", ".$", "..", "<>", "&", "\"", "\'", "`"]
+            .iter()
+            .any(|sign| behind.starts_with(sign))
+            // `"..".SHARD` of PHP, not `"..".trim()`
+            || behind
+                .strip_prefix('.')
+                .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_uppercase()));
+        sql_statements::read(literal, line, true, |statement| {
+            found.extend(
+                statement
+                    .uses
+                    .into_iter()
+                    .filter(|used| !(goes_on && used.end == literal.len()))
+                    .map(|mut used| {
+                        used.sure &= sure;
+                        (scope, used, None)
+                    }),
             );
-        }
+        });
     }
+    push_uses(facts, found);
 }
 
 /// Use the already parsed host tree to keep comments out of embedded SQL without copying it.
@@ -264,218 +228,44 @@ pub fn post_parse(
     embedded_queries(text, Some(root), &mut parsed.facts);
 }
 
-fn push_query(facts: &mut Facts, scope: Option<u32>, name: &str, line: u32) {
-    if name.is_empty() || !name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_') {
-        return;
-    }
-    let duplicate = facts.refs.iter().any(|reference| {
-        reference.kind == RefKind::Query && reference.scope == scope && reference.name == name
-    });
-    if !duplicate {
+/// One reference per scope, name and kind of use.
+fn push_uses(facts: &mut Facts, found: Vec<(Option<u32>, Use, Option<String>)>) {
+    let mut seen: HashSet<(Option<u32>, String, String, Mode)> = HashSet::default();
+    for (scope, used, search_path) in found {
+        let key = (
+            scope,
+            used.schema.to_ascii_lowercase(),
+            used.name.to_ascii_lowercase(),
+            used.mode,
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        let access = match used.mode {
+            Mode::Read | Mode::Names => TableAccess::Read,
+            Mode::Write | Mode::Drops => TableAccess::Write,
+            Mode::Calls => TableAccess::Call,
+        };
+        let (schema, stated) = match search_path {
+            Some(path) if used.schema.is_empty() => (path, false),
+            _ => (used.schema, true),
+        };
+        let named = TableName {
+            access,
+            sure: used.sure,
+            schema: &schema,
+            stated,
+        };
         facts.refs.push(Ref {
             kind: RefKind::Query,
-            name: name.into(),
-            qualifier: None,
+            name: used.name.as_str().into(),
+            qualifier: named.encode().map(|text| text.as_str().into()),
             scope,
-            line,
+            line: used.line,
             arity: NO_ARITY,
             byte: crate::domain::facts::NO_BYTE,
         });
     }
-}
-
-/// Last segment of a possibly schema-qualified, quoted name: `public."Users"` -> `Users`.
-fn object_name(word: &str) -> String {
-    let word = word
-        .split('(')
-        .next()
-        .unwrap_or(word)
-        .trim_end_matches([';', ',']);
-    word.rsplit('.')
-        .next()
-        .unwrap_or(word)
-        .trim_matches(|ch| matches!(ch, '"' | '`' | '[' | ']'))
-        .to_owned()
-}
-
-/// The word at `index` of the lowercase statement, in its original spelling.
-fn original_word<'a>(original: &'a str, lower: &'a str, index: usize) -> &'a str {
-    let mut position = 0;
-    for (count, word) in lower.split_whitespace().enumerate() {
-        let found = lower[position..]
-            .find(word)
-            .map_or(position, |relative| position + relative);
-        if count == index {
-            return original.get(found..found + word.len()).unwrap_or(word);
-        }
-        position = found + word.len();
-    }
-    ""
-}
-
-/// Names following `FROM`, `JOIN`, `INTO`, `UPDATE` with their byte offset in `lower`.
-fn table_names(lower: &str) -> Vec<(String, usize)> {
-    let mut names = Vec::new();
-    let bytes = lower.as_bytes();
-    for keyword in TABLE_KEYWORDS {
-        let mut from = 0;
-        while let Some(found) = lower[from..].find(keyword) {
-            let start = from + found;
-            from = start + keyword.len();
-            let before_ok = start == 0
-                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-            let after_ok = bytes.get(from).is_some_and(u8::is_ascii_whitespace);
-            if !before_ok || !after_ok {
-                continue;
-            }
-            let mut rest = &lower[from..];
-            // `TABLE IF [NOT] EXISTS name`.
-            for guard in ["if not exists", "if exists"] {
-                if let Some(after) = rest.trim_start().strip_prefix(guard) {
-                    rest = after;
-                }
-            }
-            let consumed = lower.len() - from - rest.len();
-            let skipped = consumed + rest.len() - rest.trim_start().len();
-            let name: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|ch| {
-                    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '"' | '`' | '[' | ']')
-                })
-                .collect();
-            let bare = name.trim_matches(|ch| matches!(ch, '"' | '`' | '[' | ']'));
-            if !bare.is_empty()
-                && !matches!(
-                    bare,
-                    "select" | "set" | "values" | "only" | "lateral" | "unnest"
-                )
-            {
-                names.push((name, from + skipped));
-            }
-        }
-    }
-    names.sort_by_key(|(_, offset)| *offset);
-    names
-}
-
-/// Column names and types of `CREATE TABLE name ( col type, ..., CONSTRAINT ... )`.
-fn columns(statement: &str) -> (Vec<String>, Vec<String>) {
-    let Some(open) = statement.find('(') else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut depth = 0;
-    let mut current = String::new();
-    let mut parts = Vec::new();
-    for ch in statement[open + 1..].chars() {
-        match ch {
-            '(' => depth += 1,
-            ')' if depth == 0 => break,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(std::mem::take(&mut current));
-                continue;
-            }
-            _ => {}
-        }
-        current.push(ch);
-    }
-    parts.push(current);
-    let mut names = Vec::new();
-    let mut types = Vec::new();
-    for part in parts {
-        let mut words = part.split_whitespace();
-        let (Some(name), Some(kind)) = (words.next(), words.next()) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "constraint" | "primary" | "foreign" | "unique" | "check" | "key" | "index" | "exclude"
-        ) {
-            continue;
-        }
-        names.push(object_name(name));
-        types.push(kind.trim_end_matches(',').to_ascii_lowercase());
-    }
-    (names, types)
-}
-
-/// `--` line comments replaced by spaces outside quotes.
-fn blank_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let mut quote: Option<char> = None;
-        let mut cut = None;
-        let mut previous = ' ';
-        for (index, ch) in line.char_indices() {
-            match quote {
-                Some(open) if ch == open => quote = None,
-                Some(_) => {}
-                None if ch == '\'' || ch == '"' => quote = Some(ch),
-                None if ch == '-' && previous == '-' => {
-                    cut = Some(index - 1);
-                    break;
-                }
-                None => {}
-            }
-            previous = ch;
-        }
-        match cut {
-            Some(cut) => {
-                out.push_str(&line[..cut]);
-                out.extend(
-                    line[cut..]
-                        .chars()
-                        .map(|ch| if ch == '\n' { '\n' } else { ' ' }),
-                );
-            }
-            None => out.push_str(line),
-        }
-    }
-    out
-}
-
-/// Statements split at `;` outside quotes, comments and dollar-quoted bodies.
-fn split_statements(lower: &str) -> Vec<&str> {
-    let mut statements = Vec::new();
-    let bytes = lower.as_bytes();
-    let mut start = 0;
-    let mut index = 0;
-    let mut quote: Option<u8> = None;
-    let mut dollar = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        match quote {
-            Some(open) => {
-                if byte == open {
-                    quote = None;
-                }
-            }
-            None if bytes[index..].starts_with(b"$$") => {
-                dollar = !dollar;
-                index += 1;
-            }
-            None if dollar => {}
-            None if bytes[index..].starts_with(b"--") => {
-                index = lower[index..]
-                    .find('\n')
-                    .map_or(bytes.len(), |end| index + end);
-                continue;
-            }
-            None if byte == b'\'' || byte == b'"' => quote = Some(byte),
-            None if byte == b';' => {
-                statements.push(&lower[start..index]);
-                start = index + 1;
-            }
-            None => {}
-        }
-        index += 1;
-    }
-    if start < lower.len() {
-        statements.push(&lower[start..]);
-    }
-    statements
 }
 
 /// String literals (`"..."`, `'...'`, `` `...` ``, triple quotes) with the byte offset of their
@@ -593,6 +383,7 @@ fn string_literals<'a>(text: &'a str, root: Option<Node<'_>>) -> Vec<(usize, &'a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::facts::SymKind;
 
     fn summary(facts: &Facts) -> (Vec<String>, Vec<String>) {
         let symbols = facts

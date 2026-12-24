@@ -43,9 +43,10 @@ pub enum EdgeKind {
     Runs,
     Queries,
     Embeds,
+    Writes,
 }
 
-pub const EDGE_KINDS: [EdgeKind; 11] = [
+pub const EDGE_KINDS: [EdgeKind; 12] = [
     EdgeKind::Calls,
     EdgeKind::Uses,
     EdgeKind::Inherits,
@@ -57,6 +58,7 @@ pub const EDGE_KINDS: [EdgeKind; 11] = [
     EdgeKind::Runs,
     EdgeKind::Queries,
     EdgeKind::Embeds,
+    EdgeKind::Writes,
 ];
 
 impl EdgeKind {
@@ -77,6 +79,7 @@ impl EdgeKind {
             Self::Runs => "runs",
             Self::Queries => "queries",
             Self::Embeds => "embeds",
+            Self::Writes => "writes",
         }
     }
 }

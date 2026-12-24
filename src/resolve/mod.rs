@@ -86,7 +86,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 273;
+pub const RESOLVE_VERSION: u32 = 274;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -222,6 +222,8 @@ struct Index<'a> {
     macro_arguments: HashMap<(u32, u32, u8), Name>,
     /// SQL tables and views per lowercase name (SQL identifiers ignore case).
     tables: HashMap<String, Ids>,
+    /// The same for SQL functions, procedures and triggers.
+    sql_routines: HashMap<String, Ids>,
 }
 
 /// One bare identifier argument of a call in a macro body; `Parameter` refers to the
@@ -537,6 +539,7 @@ impl<'a> Index<'a> {
         self.global_usings.clear();
         self.vb_modules.clear();
         self.tables.clear();
+        self.sql_routines.clear();
         self.build_tables();
         self.file_imports = (0..self.input.files.len())
             .into_par_iter()
@@ -897,6 +900,7 @@ impl<'a> Index<'a> {
             macro_calls,
             macro_arguments,
             tables: HashMap::default(),
+            sql_routines: HashMap::default(),
         };
         index.rust_suite_roots = index.rust_suite_roots();
         index.build_tables();
@@ -1028,6 +1032,19 @@ impl<'a> Index<'a> {
                 }
                 if matches!(kind, SymKind::Table | SymKind::View) {
                     self.tables
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .push(id);
+                }
+                // A trigger is called by its table, never by name.
+                if record_type == Some(FileType::Sql)
+                    && kind == SymKind::Fn
+                    && !symbol
+                        .signature
+                        .split(' ')
+                        .any(|word| word.eq_ignore_ascii_case("trigger"))
+                {
+                    self.sql_routines
                         .entry(name.to_ascii_lowercase())
                         .or_default()
                         .push(id);
@@ -3506,7 +3523,7 @@ impl<'a> Index<'a> {
                             .map(|(_, owner)| owner),
                     ),
                     RefKind::Run => self.resolve_run(file, reference),
-                    RefKind::Query => self.resolve_table(file, &reference.name),
+                    RefKind::Query => self.resolve_table(file, reference),
                     _ => Outcome::Unresolved,
                 }
             };
@@ -3911,7 +3928,13 @@ impl<'a> Index<'a> {
                         }
                         RefKind::Mention => EdgeKind::Mentions,
                         RefKind::Run => EdgeKind::Runs,
-                        RefKind::Query => EdgeKind::Queries,
+                        RefKind::Query => {
+                            match facts::TableName::decode(reference.qualifier.as_deref()).access {
+                                facts::TableAccess::Read => EdgeKind::Queries,
+                                facts::TableAccess::Write => EdgeKind::Writes,
+                                facts::TableAccess::Call => EdgeKind::Calls,
+                            }
+                        }
                         _ => EdgeKind::Uses,
                     };
                     if kind == EdgeKind::Calls && source_is_test {
@@ -4387,13 +4410,84 @@ impl<'a> Index<'a> {
         }
     }
 
-    /// An SQL table or view named in a query: the definitions nearest to the referring file
-    /// (longest shared directory prefix); one nearest is exact, several (migrations recreating a
-    /// table) are inferred.
-    fn resolve_table(&self, file: u32, name: &str) -> Outcome {
-        let Some(tables) = self.tables.get(&name.to_ascii_lowercase()) else {
+    /// An SQL table, view or routine named in a statement: a definition of its schema, then of its
+    /// file, then the ones nearest to the file (longest shared directory prefix). One is exact,
+    /// several (migrations recreating a table) are inferred.
+    fn resolve_table(&self, file: u32, reference: &Ref) -> Outcome {
+        let named = facts::TableName::decode(reference.qualifier.as_deref());
+        let known = if named.access == facts::TableAccess::Call {
+            &self.sql_routines
+        } else {
+            &self.tables
+        };
+        let Some(all) = known.get(&reference.name.to_ascii_lowercase()) else {
             return Outcome::External;
         };
+        let owned = |schema: &str| -> Ids {
+            all.iter()
+                .copied()
+                .filter(|&id| self.sql_schema(id).eq_ignore_ascii_case(schema))
+                .collect()
+        };
+        let default = facts::is_default_schema(named.schema);
+        let mut sure = named.sure;
+        let in_file = |tables: &Ids| -> Ids {
+            tables
+                .iter()
+                .copied()
+                .filter(|&id| self.symbols[id as usize].file == file)
+                .collect()
+        };
+        let mut tables = owned(if default { "" } else { named.schema });
+        if tables.is_empty() {
+            if named.stated && !default {
+                // A schema that no definition states: one without a schema may be meant.
+                tables = owned("");
+                sure = false;
+            } else if named.schema.is_empty() || !named.stated {
+                tables = owned("");
+                if tables.is_empty() {
+                    // Only a search path set elsewhere can lead to another schema.
+                    tables = all.clone();
+                    sure = false;
+                }
+            }
+        }
+        if tables.is_empty() {
+            return Outcome::External;
+        }
+        let here = in_file(&tables);
+        if !here.is_empty() {
+            tables = here;
+        } else if (named.schema.is_empty() || !named.stated) && !in_file(all).is_empty() {
+            // The file has a table of the name in another schema.
+            sure = false;
+        }
+        self.sure_tables(sure, self.nearest_tables(file, &tables))
+    }
+
+    fn sure_tables(&self, sure: bool, outcome: Outcome) -> Outcome {
+        match outcome {
+            Outcome::Targets(targets, _) if !sure => Outcome::Targets(
+                targets
+                    .into_iter()
+                    .map(|(target, _)| (target, Confidence::Inferred))
+                    .collect(),
+                Confidence::Inferred,
+            ),
+            outcome => outcome,
+        }
+    }
+
+    /// The schema that a definition states, empty for the default one.
+    fn sql_schema(&self, id: u32) -> &str {
+        let file = self.symbols[id as usize].file;
+        let local = (id - self.base[file as usize]) as usize;
+        self.facts(file)
+            .map_or("", |facts| facts.symbols[local].owner.as_ref())
+    }
+
+    fn nearest_tables(&self, file: u32, tables: &Ids) -> Outcome {
         let dir = modules::parent_dir(&self.input.files[file as usize].path);
         let shared = |table: u32| {
             let other = modules::parent_dir(

@@ -14,13 +14,14 @@ use crate::extract;
 use crate::infra::git;
 use crate::infra::store::derived::EdgeRecord;
 
-const AFFECTING: [EdgeKind; 7] = [
+const AFFECTING: [EdgeKind; 8] = [
     EdgeKind::Calls,
     EdgeKind::Uses,
     EdgeKind::Inherits,
     EdgeKind::Implements,
     EdgeKind::References,
     EdgeKind::Queries,
+    EdgeKind::Writes,
     EdgeKind::Embeds,
 ];
 
