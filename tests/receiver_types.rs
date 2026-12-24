@@ -4111,3 +4111,61 @@ fn r_classes_and_generics_reach_their_methods() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Fortran: bindings of a type and its parent, generic names by type, kind and rank, renames and
+/// names that only another module sees.
+#[test]
+fn fortran_calls_pick_the_specific_procedure() -> TestResult {
+    let root = support::exclusive_dir("receiver-fortran")?;
+    write(
+        &root,
+        &[
+            (
+                "src/lists.f90",
+                "module lists\n  implicit none\n  integer, parameter :: wp = 8\n  type :: base\n    integer :: n\n  contains\n    procedure :: clear => base_clear\n  end type\n  type, extends(base) :: list\n    type(base) :: head\n    real(wp) :: rows(3)\n  contains\n    procedure :: add_one, add_all\n    generic :: add => add_one, add_all\n  end type\n  interface to_text\n    module procedure int_text, real_text\n  end interface\ncontains\n  subroutine base_clear(this)\n    class(base) :: this\n  end subroutine\n  subroutine add_one(this, x)\n    class(list) :: this\n    real(wp), intent(in) :: x\n  end subroutine\n  subroutine add_all(this, x, last)\n    class(list) :: this\n    real(wp), intent(in) :: x(:)\n    logical, optional :: last\n  end subroutine\n  function int_text(i) result(s)\n    integer, intent(in) :: i\n    character(len=9) :: s\n  end function\n  function real_text(r) result(s)\n    real(wp), intent(in) :: r\n    character(len=9) :: s\n  end function\n  subroutine hidden()\n  end subroutine\nend module\n",
+            ),
+            (
+                "src/other.f90",
+                "module other\n  interface\n    module subroutine start(n)\n      integer :: n\n    end subroutine\n  end interface\ncontains\n  subroutine hidden()\n  end subroutine\nend module\n",
+            ),
+            (
+                "src/other_start.f90",
+                "submodule (other) starting\ncontains\n  module subroutine start(n)\n    integer :: n\n  end subroutine\nend submodule\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        ("call l%add(1.0_wp)", &["add_one src/lists.f90:23"][..]),
+        (
+            "call l%add([1.0_wp, 2.0_wp])",
+            &["add_all src/lists.f90:27"],
+        ),
+        ("call l%add(x, last=.true.)", &["add_all src/lists.f90:27"]),
+        ("call l%add(l%rows(2))", &["add_one src/lists.f90:23"]),
+        ("call l%add(l%rows(1:2))", &["add_all src/lists.f90:27"]),
+        ("CALL L%CLEAR()", &["base_clear src/lists.f90:20"]),
+        ("call l%head%clear()", &["base_clear src/lists.f90:20"]),
+        ("s = to_text(3)", &["int_text src/lists.f90:32"]),
+        ("s = to_text(x(1))", &["real_text src/lists.f90:36"]),
+        ("s = text(3)", &["int_text src/lists.f90:32"]),
+        ("call hidden()", &["hidden src/other.f90:8"]),
+        ("call start(1)", &["start src/other_start.f90:3"]),
+        ("s = int_text(3)", &[]),
+        ("y = x(3)", &[]),
+    ] {
+        let source = format!(
+            "subroutine run(l, x)\n  use lists, only: list, wp, to_text, text => to_text\n  use other\n  type(list) :: l\n  real(wp) :: x(:), y\n  character(len=9) :: s\n  {body}\nend subroutine\n"
+        );
+        write(&root, &[("src/use.f90", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| !target.starts_with("list ") && !target.starts_with("wp "))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

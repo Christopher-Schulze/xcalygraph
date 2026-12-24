@@ -622,6 +622,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::CppFields
             | SourceIdentityKind::CppLocals
             | SourceIdentityKind::CallArguments
+            | SourceIdentityKind::FortranDeclarations
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire
             | SourceIdentityKind::PythonDirectImport

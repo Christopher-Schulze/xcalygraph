@@ -563,6 +563,9 @@ pub enum SourceIdentityKind {
     /// File-level lines `byte, forms` of the arguments of Java calls (`call_arguments`), which no
     /// other file sees.
     CallArguments,
+    /// File-level lines of the types, bindings, interfaces and procedure arguments of a Fortran
+    /// file (`src/extract/fortran_values.rs`).
+    FortranDeclarations,
 }
 
 impl SourceIdentityKind {
@@ -630,6 +633,7 @@ impl SourceIdentityKind {
             value if value == Self::CppFields as u8 => Some(Self::CppFields),
             value if value == Self::CppLocals as u8 => Some(Self::CppLocals),
             value if value == Self::CallArguments as u8 => Some(Self::CallArguments),
+            value if value == Self::FortranDeclarations as u8 => Some(Self::FortranDeclarations),
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }
@@ -1267,7 +1271,8 @@ impl Facts {
         feature = "lang-kotlin",
         feature = "lang-scala",
         feature = "lang-groovy",
-        feature = "lang-julia"
+        feature = "lang-julia",
+        feature = "lang-fortran"
     ))]
     pub fn call_arguments(&self) -> crate::domain::hash::FastMap<u32, &str> {
         self.source_identity(SourceIdentityKind::CallArguments, 0)

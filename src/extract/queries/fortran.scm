@@ -10,11 +10,19 @@
 (derived_type_definition (derived_type_statement (type_name) @name)) @definition.struct
 (derived_type_statement (base_type_specifier (identifier) @name)) @reference.inherit
 
+; `procedure :: get => list_get, size` and `generic :: add => add_one, add_all`
+(derived_type_procedures (procedure_statement declarator: (binding (binding_name (identifier) @name)) @definition.method))
+(derived_type_procedures (procedure_statement declarator: (method_name) @name @definition.method))
+(derived_type_procedures (generic_statement declarator: (binding_list (binding_name (identifier) @name)) @definition.method))
+; `interface to_text` stands for the procedures it lists.
+(interface (interface_statement (name) @name)) @definition.interface
+
 (use_statement (module_name) @import.path) @import
 (include_statement path: (filename) @import.path) @import
 
 (subroutine_call subroutine: (identifier) @name) @reference.call
-(subroutine_call subroutine: (derived_type_member_expression (identifier) @qualifier (type_member) @name)) @reference.call
+(subroutine_call subroutine: (derived_type_member_expression . (_) @qualifier (type_member) @name .)) @reference.call
+(call_expression . (derived_type_member_expression . (_) @qualifier (type_member) @name .)) @reference.call
 (call_expression . (identifier) @name) @reference.call
 (derived_type name: (type_name) @name) @reference.type
 
