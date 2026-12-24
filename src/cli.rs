@@ -136,7 +136,9 @@ impl CommandName {
             Self::Find => {
                 "ranked symbols and files; a clear top hit with its source and neighbours, else chains joining the hits"
             }
-            Self::Show => "card of a symbol or file: members, types, callers, callees, tests, env",
+            Self::Show => {
+                "card of a symbol or file: members, types, callers, callees, tests, env; Type.field: writes, reads"
+            }
             Self::Impact => "changed symbols, affected dependents by depth, tests and run commands",
             Self::Path => "shortest dependency path between two names",
             Self::Audit => {

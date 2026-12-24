@@ -9,6 +9,8 @@ pub mod refresh;
 pub mod update;
 pub mod workspace;
 
+use std::path::Path;
+
 use crate::cli::{CommandName, Invocation};
 use crate::infra::former_name;
 use error::AppError;
@@ -152,21 +154,27 @@ fn run_query(
         CommandName::Find => {
             let terms = args.join(" ");
             let hits = query::find::search(index, filter, &terms);
+            // A field is no symbol, so no hit carries its name.
+            let fields = searched_fields(index, filter, &terms, json);
+            if hits.is_empty() && !fields.is_empty() {
+                return Ok(fields);
+            }
             if hits.is_empty() {
                 return Err(AppError::NoMatch(with_coverage(
                     no_match(&terms),
                     query::lookup_coverage(index, filter),
                 )));
             }
-            Ok(query::find::render_answer(
+            let answer = query::find::render_answer(
                 index,
                 filter,
                 root,
                 &hits,
                 &terms,
                 json,
-                budget(600),
-            ))
+                budget(600).saturating_sub(fields.len().div_ceil(query::output::BYTES_PER_TOKEN)),
+            );
+            Ok(fields + &answer)
         }
         CommandName::Show => {
             let node = match query::names::resolve_one(index, filter, &args[0], json, ambiguity) {
@@ -180,6 +188,12 @@ fn run_query(
                         ambiguity,
                     ) {
                         Err(AppError::NoMatch(_)) => {
+                            let name = &args[0];
+                            if let Some(card) =
+                                field_card(index, filter, root, name, options, budget(1200))
+                            {
+                                return card;
+                            }
                             return Err(AppError::NoMatch(with_coverage(
                                 message,
                                 query::lookup_coverage(index, filter),
@@ -242,7 +256,16 @@ fn run_query(
                     "impact needs NAME... or --diff [REV]".to_owned(),
                 ));
             }
-            let targets = query::impact::named(index, filter, args, json, ambiguity)?;
+            let targets = match query::impact::named(index, filter, args, json, ambiguity) {
+                Err(AppError::NoMatch(message)) => {
+                    let card = match args {
+                        [name] => field_card(index, filter, root, name, options, impact.budget),
+                        _ => None,
+                    };
+                    return card.unwrap_or(Err(AppError::NoMatch(message)));
+                }
+                targets => targets?,
+            };
             let (note, budget) = query::closing_notes(
                 index,
                 filter,
@@ -294,6 +317,100 @@ fn run_query(
         | CommandName::Install
         | CommandName::Update => Ok(String::new()),
     }
+}
+
+/// One line per field that a search for one word names.
+#[cfg_attr(
+    not(any(
+        feature = "lang-csharp",
+        feature = "lang-dart",
+        feature = "lang-php",
+        feature = "lang-ruby",
+        feature = "lang-swift",
+        feature = "lang-zig"
+    )),
+    expect(unused_variables, reason = "no language with fields is built in")
+)]
+fn searched_fields(
+    index: &query::Index,
+    filter: &query::Filter,
+    terms: &str,
+    json: bool,
+) -> String {
+    #[cfg(any(
+        feature = "lang-csharp",
+        feature = "lang-dart",
+        feature = "lang-php",
+        feature = "lang-ruby",
+        feature = "lang-swift",
+        feature = "lang-zig"
+    ))]
+    {
+        let fields = query::fields::named(index, filter, terms);
+        if !fields.is_empty() {
+            return query::fields::render_choice(
+                index,
+                &fields,
+                json,
+                query::names::AMBIGUITY_BUDGET,
+            );
+        }
+    }
+    String::new()
+}
+
+/// The card of a field, which is no symbol: declaration, writers and readers.
+#[cfg_attr(
+    not(any(
+        feature = "lang-csharp",
+        feature = "lang-dart",
+        feature = "lang-php",
+        feature = "lang-ruby",
+        feature = "lang-swift",
+        feature = "lang-zig"
+    )),
+    expect(unused_variables, reason = "no language with fields is built in")
+)]
+fn field_card(
+    index: &query::Index,
+    filter: &query::Filter,
+    root: &Path,
+    name: &str,
+    options: &crate::cli::Options,
+    budget: usize,
+) -> Option<Result<String, AppError>> {
+    #[cfg(any(
+        feature = "lang-csharp",
+        feature = "lang-dart",
+        feature = "lang-php",
+        feature = "lang-ruby",
+        feature = "lang-swift",
+        feature = "lang-zig"
+    ))]
+    match query::fields::lookup(index, filter, root, name).as_slice() {
+        [] => {}
+        [field] => {
+            let card = |all: bool, budget: usize| {
+                query::fields::render(index, filter, root, field, all, options.json, budget)
+            };
+            return Some(Ok(query::with_rest(
+                options.json,
+                budget,
+                options.all,
+                card,
+            )));
+        }
+        several => {
+            let budget = budget.min(query::names::AMBIGUITY_BUDGET);
+            return Some(Err(AppError::Ambiguous(query::fields::render_choice(
+                index,
+                several,
+                options.json,
+                budget,
+            ))));
+        }
+    }
+    None
 }
 
 /// Git history analyses cached by HEAD and analysis version; computed from the last 1000

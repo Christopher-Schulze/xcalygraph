@@ -4,6 +4,15 @@ pub mod audit;
 mod copies;
 mod creation;
 mod evidence;
+#[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-php",
+    feature = "lang-ruby",
+    feature = "lang-swift",
+    feature = "lang-zig"
+))]
+pub mod fields;
 pub mod find;
 pub mod impact;
 pub mod map;

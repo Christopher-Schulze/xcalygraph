@@ -74,7 +74,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 264;
+pub const RESOLVE_VERSION: u32 = 265;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -6272,6 +6272,16 @@ impl<'a> Index<'a> {
             (outcome, _) => outcome,
         };
         match outcome {
+            // `row.size` of Java and PHP is a field, never the method `size()` beside it.
+            Outcome::Targets(targets, _)
+                if matches!(self.file_type(file), Some(FileType::Java | FileType::Php))
+                    && targets.iter().any(|&(target, _)| {
+                        let symbol = self.symbols.get(target as usize);
+                        symbol.is_some_and(|symbol| symbol.kind.is_callable())
+                    }) =>
+            {
+                Outcome::Unresolved
+            }
             Outcome::Targets(targets, Confidence::Exact) => {
                 Outcome::Targets(targets, Confidence::Exact)
             }

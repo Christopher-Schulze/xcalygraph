@@ -67,6 +67,15 @@ pub mod engine;
     feature = "lang-zig"
 ))]
 mod fast;
+#[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-php",
+    feature = "lang-ruby",
+    feature = "lang-swift",
+    feature = "lang-zig"
+))]
+pub mod field_uses;
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
 mod function_pointers;
 #[cfg(feature = "lang-go")]
