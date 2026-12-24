@@ -2188,6 +2188,53 @@ fn show_all_filters_each_site_and_keeps_clean_file_occurrences() -> TestResult {
     Ok(())
 }
 
+/// `> Used.create model.ts:1` can be copied into the next command: the class that starts on the
+/// same line never stands silently for the method.
+#[test]
+fn a_cited_line_with_several_declarations_names_the_others() -> TestResult {
+    let dir = TempDir::new("cited-line")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    dir.write(
+        "repo/model.ts",
+        "export class Used { static create() { return 1; } }\nexport const { open, shut } = load();\nexport function plain() {}\n",
+    )?;
+    dir.write(
+        "repo/consumer.ts",
+        "import { Used } from './model.js';\nexport function request() { return Used.create(); }\n",
+    )?;
+    let answer = |args: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
+        let output = run_in(&root, &index, args)?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let method = "! same line: model.ts::Used.create";
+    for args in [
+        &["show", "model.ts:1"][..],
+        &["impact", "model.ts:1"],
+        &["path", "consumer.ts:2", "model.ts:1"],
+    ] {
+        let text = answer(args)?;
+        assert!(text.trim_end().ends_with(method), "{args:?}: {text}");
+        let mut json = args.to_vec();
+        json.push("--json");
+        let json = answer(&json)?;
+        assert!(json.contains(method), "{args:?}: {json}");
+    }
+    let named = answer(&["impact", "model.ts::Used.create"])?;
+    assert!(named.contains("< 1 request consumer.ts:2"), "{named}");
+    assert!(!named.contains("same line"), "{named}");
+    let second = answer(&["show", "model.ts:2"])?;
+    assert!(second.contains("! same line: model.ts::shut"), "{second}");
+    for single in ["model.ts:3", "consumer.ts:2", "model.ts", "Used.create"] {
+        let text = answer(&["show", single])?;
+        assert!(!text.contains("same line"), "{single}: {text}");
+    }
+    let small = answer(&["show", "model.ts:1", "-b", "40"])?;
+    assert!(small.len() <= 120, "{small}");
+    Ok(())
+}
+
 /// A caller that uses a symbol on several lines names them, so an edit misses none.
 #[test]
 fn a_relation_names_the_further_lines_of_its_use() -> TestResult {

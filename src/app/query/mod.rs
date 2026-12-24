@@ -58,6 +58,40 @@ pub(super) fn write_inbound_note(
     }
 }
 
+/// The line that closes an answer whose NAME cites a line on which further declarations start, and
+/// the budget left for the answer itself. A copied `path:line` then never stands silently for
+/// another symbol than the one it was printed for.
+pub fn line_note(
+    index: &Index,
+    names: &[String],
+    nodes: &[u32],
+    json: bool,
+    budget: usize,
+) -> (String, usize) {
+    const SHOWN: usize = 4;
+    let mut others: Vec<String> = Vec::new();
+    for (name, &node) in names.iter().zip(nodes) {
+        others.extend(names::others_on_line(index, name, node));
+    }
+    if others.is_empty() {
+        return (String::new(), budget);
+    }
+    let left_out = others.len().saturating_sub(SHOWN);
+    others.truncate(SHOWN);
+    let mut text = format!("! same line: {}", others.join(" "));
+    if left_out > 0 {
+        text.push_str(&format!(" +{left_out}"));
+    }
+    let mut writer = Writer::new(json, budget / 2);
+    writer.line(
+        &text,
+        &[("t", Value::Str("note")), ("name", Value::Str(&text))],
+    );
+    let note = writer.finish();
+    let rest = budget.saturating_sub(note.len().div_ceil(output::BYTES_PER_TOKEN));
+    (note, rest)
+}
+
 /// The members of a type and of the types nested in it, sorted. Whoever uses one uses the type.
 pub(super) fn members_within(index: &Index, owner: u32) -> Vec<u32> {
     let is_type =

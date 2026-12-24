@@ -190,13 +190,14 @@ fn run_query(
                 }
                 resolved => resolved?,
             };
+            let (note, budget) = query::line_note(index, args, &[node], json, budget(1200));
             let show = query::show::ShowOptions {
                 depth: options.depth.unwrap_or(1),
                 all: options.all,
                 json,
-                budget: budget(1200),
+                budget,
             };
-            Ok(query::show::render(index, filter, node, &show))
+            Ok(query::show::render(index, filter, node, &show) + &note)
         }
         CommandName::Impact => {
             // `--exact` shows no co-change: history is an inference and needs no git run.
@@ -236,7 +237,9 @@ fn run_query(
                 ));
             }
             let targets = query::impact::named(index, filter, args, json, ambiguity)?;
-            Ok(query::impact::render_names(index, filter, targets, &impact))
+            let (note, budget) = query::line_note(index, args, &targets, json, impact.budget);
+            let impact = query::impact::ImpactOptions { budget, ..impact };
+            Ok(query::impact::render_names(index, filter, targets, &impact) + &note)
         }
         CommandName::Audit => {
             let history = audit_history(root, &workspace.store, options.read_only);
@@ -252,9 +255,14 @@ fn run_query(
         CommandName::Path => {
             let from = query::names::resolve_one(index, filter, &args[0], json, ambiguity)?;
             let to = query::names::resolve_one(index, filter, &args[1], json, ambiguity)?;
-            query::path::render(index, filter, from, to, json, budget(400)).ok_or_else(|| {
-                AppError::NoMatch(format!("no path from '{}' to '{}'", args[0], args[1]))
-            })
+            let (note, budget) = query::line_note(index, args, &[from, to], json, budget(400));
+            match query::path::render(index, filter, from, to, json, budget) {
+                Some(path) => Ok(path + &note),
+                None => Err(AppError::NoMatch(format!(
+                    "no path from '{}' to '{}'\n{note}",
+                    args[0], args[1]
+                ))),
+            }
         }
         CommandName::Index
         | CommandName::Ls

@@ -138,6 +138,44 @@ fn file_index(index: &Index, path: &str) -> Option<u32> {
         .map(|position| (lo + position) as u32)
 }
 
+/// `path:line` with an indexed path.
+fn cited_line(index: &Index, name: &str) -> Option<(u32, u32)> {
+    let name = name.trim();
+    if file_index(index, name).is_some() {
+        return None;
+    }
+    let (path, line) = name.rsplit_once(':')?;
+    Some((file_index(index, path)?, line.parse().ok()?))
+}
+
+/// The declarations that a cited line starts beside the chosen `node`, as NAMEs of their own:
+/// `model.ts::Used.create` for `model.ts:1` with `class Used { static create() {} }`.
+pub fn others_on_line(index: &Index, name: &str, node: u32) -> Vec<String> {
+    let Some((file, line)) = cited_line(index, name) else {
+        return Vec::new();
+    };
+    let record = &index.derived.files()[file as usize];
+    let path = index.string(record.path);
+    let mut found: Vec<String> = Vec::new();
+    for other in record.first_symbol..record.first_symbol + record.symbol_count {
+        let starts = index
+            .derived
+            .symbol_at(other as usize)
+            .is_some_and(|symbol| symbol.line == line);
+        if starts && index.short_label(other) != index.short_label(node) {
+            let mut locator = format!("{path}::{}", index.short_label(other));
+            // A name with a space, `layout /` of a route, stays one shell word.
+            if locator.contains(char::is_whitespace) && !locator.contains('\'') {
+                locator = format!("'{locator}'");
+            }
+            if !found.contains(&locator) {
+                found.push(locator);
+            }
+        }
+    }
+    found
+}
+
 /// Innermost symbol of the file whose range contains the line; the file itself when none does.
 fn at_line(index: &Index, path: &str, line: u32) -> Vec<u32> {
     let Some(file) = file_index(index, path) else {
