@@ -24,5 +24,6 @@ bind 12 "$id": int declared scope=show
 bind 18 "": self declared scope=make
 bind 20 "$repository": MemoryRepository declared scope=make
 bind 26 "$row": Row declared scope=format_row
+bind 14 "$row": $this.repository.find() inferred scope=show
 fields Controller repository:Repo
 env 15 APP_URL access=read scope=show

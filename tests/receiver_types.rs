@@ -3790,3 +3790,87 @@ fn ruby_values_reach_their_methods() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// PHP: documented types, elements of a collection, results of calls and tests type a receiver.
+#[test]
+fn php_values_reach_their_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-php-values")?;
+    write(
+        &root,
+        &[
+            (
+                "src/Row.php",
+                "<?php\nnamespace Shop;\nclass Row implements Sells {\n    use Sold;\n    public function sell(int $a): static { return $this; }\n}\n",
+            ),
+            (
+                "src/Sells.php",
+                "<?php\nnamespace Shop;\ninterface Sells { public function sold(): bool; }\n",
+            ),
+            (
+                "src/Sold.php",
+                "<?php\nnamespace Shop;\ntrait Sold { public function sold(): bool { return true; } }\n",
+            ),
+            (
+                "src/Other.php",
+                "<?php\nnamespace Shop;\nclass Other {\n    public function sell(int $a) {}\n    public function sold() {}\n}\n",
+            ),
+            (
+                "src/Store.php",
+                "<?php\nnamespace Shop;\nclass Store {\n    /** @var Row|null */\n    protected $last;\n    protected static ?Row $one = null;\n    public static function make(): static { return new static(); }\n    /** @return Row */\n    public function load($id) {}\n}\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        (
+            "foreach ($rows as $k => $row) { $row->sell(1); }",
+            &["sell src/Row.php:5"][..],
+        ),
+        (
+            "foreach ($this->kept as $row) { $row->sell(1); }",
+            &["sell src/Row.php:5"],
+        ),
+        ("$this->kept['a']->sell(1);", &["sell src/Row.php:5"]),
+        ("$this->last?->sell(1);", &["sell src/Row.php:5"]),
+        (
+            "static::$one->sell(1)->sold();",
+            &["sell src/Row.php:5", "sold src/Sold.php:3"],
+        ),
+        (
+            "$row = Store::make()->load(1);\n        $row->sell(1);",
+            &[
+                "load src/Store.php:9",
+                "make src/Store.php:7",
+                "sell src/Row.php:5",
+            ],
+        ),
+        (
+            "if ($x instanceof Row) { $x->sell(1); }",
+            &["sell src/Row.php:5"],
+        ),
+        (
+            "if (!$x instanceof Row) { return; }\n        $x->sell(1);",
+            &["sell src/Row.php:5"],
+        ),
+        (
+            "/** @var Row $y */\n        $y = make();\n        $y->sell(1);",
+            &["sell src/Row.php:5"],
+        ),
+        ("(new Row)->sold();", &["sold src/Sold.php:3"]),
+        ("$z->sell(1);", &[]),
+    ] {
+        let source = format!(
+            "<?php\nnamespace Shop;\nclass Sub extends Store {{\n    /** @var array<string, Row> */\n    private array $kept = [];\n    /**\n     * @param list<Row> $rows\n     */\n    public function run(array $rows, $x) {{\n        {body}\n    }}\n}}\n"
+        );
+        write(&root, &[("src/Sub.php", &source)])?;
+        let mut found: Vec<String> = targets(&root, "run")?
+            .into_iter()
+            .map(|target| target.trim_end_matches('?').to_owned())
+            .filter(|target| target.starts_with(|ch: char| ch.is_ascii_lowercase()))
+            .collect();
+        found.sort();
+        found.dedup();
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

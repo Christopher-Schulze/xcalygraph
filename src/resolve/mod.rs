@@ -68,7 +68,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 261;
+pub const RESOLVE_VERSION: u32 = 262;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1842,6 +1842,14 @@ impl<'a> Index<'a> {
                                 .flatten()
                                 .copied(),
                         );
+                    }
+                    // A class or trait answers before the interface beside it.
+                    let stated = |member: &u32| {
+                        let parent = self.symbols[*member as usize].parent;
+                        parent != NONE && self.symbols[parent as usize].kind == SymKind::Iface
+                    };
+                    if found.iter().any(stated) && !found.iter().all(stated) {
+                        found.retain(|member| !stated(member));
                     }
                     level = next;
                 }

@@ -341,6 +341,7 @@ impl Index<'_> {
                 self.file_type(file),
                 Some(FileType::TypeScript | FileType::JavaScript)
             )
+            || result == "static" && self.file_type(file) == Some(FileType::Php)
     }
 
     /// Resolve the normalized result while keeping full Rust return syntax in cached facts.
@@ -506,7 +507,10 @@ impl Index<'_> {
         (!step.call)
             .then(|| {
                 types.iter().find_map(|&part| {
-                    let field_type = *self.field_types.get(&(part, step.name))?;
+                    let (part, field_type) =
+                        self.declaring_types(part).into_iter().find_map(|owner| {
+                            Some((owner, *self.field_types.get(&(owner, step.name))?))
+                        })?;
                     let owner = self.symbols[part as usize].file;
                     let scope = super::cfamily::is_cfamily(self.file_type(owner))
                         .then(|| part - self.base[owner as usize]);
