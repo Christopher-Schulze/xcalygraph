@@ -106,3 +106,25 @@
   (struct_declaration (type_identifier) @field.type (struct_declarator (pointer_declarator declarator: (identifier) @field.name)))) @field
 (property_declaration
   (struct_declaration (type_identifier) @field.type (struct_declarator (identifier) @field.name))) @field
+; `for (Part *part in all)`.
+(for_statement type: (_) @binding.type (pointer_declarator declarator: (identifier) @binding.name)) @binding
+; `id<Form> form` is whatever conforms to the protocol.
+(declaration
+  type: (typedefed_specifier (protocol_reference_list . (identifier) @binding.type))
+  declarator: (identifier) @binding.name) @binding
+(declaration
+  type: (typedefed_specifier (protocol_reference_list . (identifier) @binding.type))
+  declarator: (init_declarator declarator: (identifier) @binding.name)) @binding
+(parameter_declaration
+  type: (typedefed_specifier (protocol_reference_list . (identifier) @binding.type))
+  declarator: (identifier) @binding.name) @binding
+(method_parameter
+  (method_type (type_name (typedefed_specifier (protocol_reference_list . (identifier) @binding.type))))
+  (identifier) @binding.name) @binding
+(property_declaration
+  (struct_declaration
+    (typedefed_specifier (protocol_reference_list . (identifier) @field.type))
+    (struct_declarator (identifier) @field.name))) @field
+(method_parameter
+  (method_type (type_name (type_identifier) @binding.type))
+  (identifier) @binding.name) @binding

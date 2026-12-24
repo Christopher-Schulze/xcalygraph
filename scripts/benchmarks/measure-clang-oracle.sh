@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Measure call precision and recall for C and C++ corpora against Apple/Clang ASTs (libclang).
+# Measure call precision and recall for C, C++ and Objective-C corpora against Apple/Clang ASTs (libclang).
 # Usage: scripts/benchmarks/measure-clang-oracle.sh CORPUS...
-#   CORPORA: pinned names in .cache/edge-baseline/roots.tsv (lua, leveldb).
+#   CORPORA: pinned names in .cache/edge-baseline/roots.tsv (lua, leveldb,
+#   afnetworking).
 #   Corpora are read from the verified source snapshots below .cache/corpus-snapshots/;
-#   translation units that do not parse cleanly with clang are skipped and listed.
+#   translation units that do not parse cleanly with clang are skipped and listed. Objective-C
+#   units keep the messages clang resolves when a framework (UIKit, XCTest) is not installed.
 #   Output: .cache/clang-oracle/run.*/ with per-corpus edges.tsv, clang.tsv, verdicts.tsv,
 #   missed.tsv, incorrect.tsv, skipped.tsv and recall.tsv, plus summary.tsv.
 # Requires: clang, python3 (ctypes) and a local libclang (LIBCLANG_PATH may name it),
@@ -99,6 +101,8 @@ def find_libclang():
 
 C_SEARCH = driver_search_paths("c")
 CPP_SEARCH = driver_search_paths("c++")
+OBJC_SEARCH = driver_search_paths("objective-c")
+OBJC = (".m", ".mm")
 
 
 lib = ctypes.CDLL(find_libclang())
@@ -173,7 +177,9 @@ def kind(cursor):
 
 
 def spelling(cursor):
-    return text(cursor_spelling(cursor))
+    name = text(cursor_spelling(cursor))
+    # SilphScope names a method by the first part of its selector; the line tells the rest.
+    return name.split(":")[0] if kind(cursor).startswith("ObjC") else name
 
 
 def location(cursor):
@@ -222,6 +228,7 @@ def relative(path):
 def is_function_kind(name):
     return name in {
         "FunctionDecl", "CXXMethod", "CXXMethodDecl", "CXXConstructor", "CXXDestructor",
+        "ObjCInstanceMethodDecl", "ObjCClassMethodDecl",
         "CXXConversion", "ConversionFunction", "FunctionTemplate", "Constructor", "Destructor",
     }
 
@@ -234,9 +241,51 @@ def is_type_kind(name):
     return name in {"ClassDecl", "StructDecl", "ClassTemplate", "ClassTemplateSpecialization"}
 
 
+def record_objc(cursor, rel):
+    cursor_kind = kind(cursor)
+    if cursor_kind == "ObjCInterfaceDecl":
+        for child in children(cursor):
+            if kind(child) == "ObjCSuperClassRef":
+                superclass[spelling(cursor)] = spelling(child)
+    if cursor_kind in ("ObjCImplementationDecl", "ObjCCategoryImplDecl"):
+        owner = spelling(cursor)
+        if cursor_kind == "ObjCCategoryImplDecl":
+            owner = next((spelling(child) for child in children(cursor) if kind(child) == "ObjCClassRef"), owner)
+        for child in children(cursor):
+            if kind(child).endswith("MethodDecl"):
+                implementations[(rel, start_location(child)[1], spelling(child))].add(owner)
+    if cursor_kind == "ObjCProtocolDecl":
+        for child in children(cursor):
+            if kind(child).endswith("MethodDecl"):
+                protocol_methods.add((rel, start_location(child)[1], spelling(child)))
+
+
+def overrides(ours, clangs):
+    """Our target implements what clang names: a protocol method, or the method of a superclass
+    that the implementation overrides without repeating it in its header."""
+    owners = implementations.get(ours)
+    if not owners or ours[2] != clangs[2]:
+        return False
+    if clangs in protocol_methods:
+        return True
+    declared = implementations.get(clangs, set())
+    for owner in owners:
+        parent = superclass.get(owner)
+        while parent:
+            if parent in declared:
+                return True
+            parent = superclass.get(parent)
+    return False
+
+
 def parse_flags(source, suffix):
     flags = ["-fsyntax-only", f"-I{root}"]
-    if suffix == ".c":
+    if suffix in OBJC:
+        # Every folder with a header, as the header maps of Xcode offer them.
+        flags += ["-fobjc-arc", "-ferror-limit=0"]
+        flags += [f"-I{directory}" for directory in HEADER_DIRS]
+        search = OBJC_SEARCH
+    elif suffix == ".c":
         flags += ["-std=c11"]
         search = C_SEARCH
     else:
@@ -251,12 +300,13 @@ def parse_flags(source, suffix):
 
 
 SKIP_DIRS = {".git", "node_modules", "third_party"}
+HEADER_DIRS = sorted({str(path.parent) for path in Path(root).rglob("*.h")})
 units = []
 for directory, dirs, files in os.walk(root):
     dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
     for name in sorted(files):
         suffix = os.path.splitext(name)[1].lower()
-        if suffix in (".c", ".cc", ".cpp", ".cxx") and not name.endswith(
+        if suffix in (".c", ".cc", ".cpp", ".cxx", *OBJC) and not name.endswith(
                 ("_test.c", "_test.cc", "_test.cpp", "_bench.cc", "_bench.cpp")):
             units.append(os.path.join(directory, name))
 if corpus == "lua":
@@ -266,6 +316,11 @@ if corpus == "lua":
             units.append(extra)
 
 index = create_index(0, 0)
+# Objective-C implementations: file -> [(first line, last line, class, superclass)], methods per
+# class, and the protocol or class that declares each method clang names.
+implementations = collections.defaultdict(set)  # (rel, line, name) -> class
+superclass = {}
+protocol_methods = set()  # (rel, line, name)
 raw_calls = []  # (source_rel, line, target_kind, target_usr, target_name, fallback_rel, fallback_line)
 definitions = collections.defaultdict(set)  # usr -> {(rel, line, name)}
 skipped = []
@@ -302,7 +357,7 @@ for source in units:
         if diagnostic_severity(diagnostic) >= 3:
             errors.append(text(diagnostic_spelling(diagnostic)))
         dispose_diagnostic(diagnostic)
-    if errors:
+    if errors and suffix not in OBJC:
         skipped.append((os.path.relpath(source, root), f"compile errors: {errors[0]}"))
         dispose_tu(tu)
         continue
@@ -316,7 +371,8 @@ for source in units:
             continue  # System header subtree; no repo call can be defined inside it.
         if rel is not None:
             record_definition(cursor, rel)
-        if kind(cursor) == "CallExpr" and rel is not None:
+            record_objc(cursor, rel)
+        if kind(cursor) in ("CallExpr", "ObjCMessageExpr") and rel is not None:
             line = location(cursor)[1]
             referenced = cursor_referenced(cursor)
             if cursor_is_null(referenced):
@@ -415,6 +471,9 @@ for raw in open(edges_path, encoding="utf-8"):
     names_on_line = {item[2] for item in targets_on_line}
     if any(same_target(target_key, candidate) for candidate in targets_on_line):
         verdict = "correct"
+    elif any(overrides(target_key, candidate) for candidate in targets_on_line):
+        # Clang names what the header declares, the implementation is what runs.
+        verdict = "correct"
     elif is_macro_target(target, int(target_line)):
         # Clang expands macros before the call graph; a macro call is not proven wrong.
         verdict = "unknown"
@@ -437,7 +496,8 @@ for source_rel, target_key in edge_pairs:
     edges_by_source[source_rel].append(target_key)
 missed_rows = []
 for source_rel, target_key in sorted(pairs):
-    if not any(same_target(target_key, candidate) for candidate in edges_by_source.get(source_rel, ())):
+    if not any(same_target(target_key, candidate) or overrides(candidate, target_key)
+               for candidate in edges_by_source.get(source_rel, ())):
         target_rel, target_line, name = target_key
         missed_rows.append((source_rel, target_rel, target_line, name))
 

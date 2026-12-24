@@ -3050,3 +3050,87 @@ fn c_functions_named_by_macros_have_callers_and_callees() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Objective-C messages reach the method of the receiver's class with the whole selector.
+#[test]
+fn objective_c_messages_follow_receiver_and_selector() -> TestResult {
+    let root = support::exclusive_dir("receiver-objc")?;
+    write(
+        &root,
+        &[
+            (
+                "Store.h",
+                "#import <Foundation/Foundation.h>\n@protocol Saving\n- (void)save;\n@end\n@interface Store : NSObject <Saving>\n+ (instancetype)open:(NSString *)path;\n- (void)open:(NSString *)path;\n- (void)open:(NSString *)path mode:(int)mode API_AVAILABLE(ios(10), macosx(10.12));\n@end\n@interface Vault : Store\n@end\n@interface Decoy : NSObject\n- (void)open:(NSString *)path;\n- (void)save;\n@end\n",
+            ),
+            (
+                "Store.m",
+                "#import \"Store.h\"\n@implementation Store\n+ (instancetype)open:(NSString *)path { return nil; }\n- (void)open:(NSString *)path {}\n- (void)open:(NSString *)path mode:(int)mode {}\n- (void)save {\n#if TARGET_OS_IOS\n  if (self) {\n  } else\n#endif\n  { log(1); }\n}\n@end\n@implementation Vault\n@end\n",
+            ),
+            (
+                "Decoy.m",
+                "#import \"Store.h\"\n@implementation Decoy\n- (void)open:(NSString *)path {}\n- (void)save {}\n@end\n",
+            ),
+        ],
+    )?;
+    for (body, expected) in [
+        (
+            "- (void)run:(Store *)s { [s open:@\"a\"]; }",
+            "open Store.m:4",
+        ),
+        (
+            "- (void)run:(Store *)s { [s open:@\"a\" mode:1]; }",
+            "open Store.m:5",
+        ),
+        ("- (void)run { [Store open:@\"a\"]; }", "open Store.m:3"),
+        (
+            "- (void)run:(Vault *)v { [v open:@\"a\"]; }",
+            "open Store.m:4",
+        ),
+        (
+            "- (void)run:(NSArray *)all { for (Store *s in all) { [s save]; } }",
+            "save Store.m:6",
+        ),
+        (
+            "- (void)run { __block Store *s = nil; [s save]; }",
+            "save Store.m:6",
+        ),
+        (
+            "- (void)run:(NSArray *)all { [all each:^(Store *s, BOOL *stop) { [s save]; }]; }",
+            "save Store.m:6",
+        ),
+        (
+            "- (void)run:(NSArray *)a API_AVAILABLE(ios(10)) { Store *s = [[Store alloc] init]; [s save]; }",
+            "save Store.m:6",
+        ),
+    ] {
+        let source = format!("#import \"Store.h\"\n@implementation Runner\n{body}\n@end\n");
+        write(&root, &[("Runner.m", &source)])?;
+        let others = [
+            "Store.m:3",
+            "Store.m:4",
+            "Store.m:5",
+            "Store.m:6",
+            "Decoy",
+            "?",
+        ];
+        let absent: Vec<&str> = others
+            .into_iter()
+            .filter(|place| !expected.ends_with(place))
+            .collect();
+        assert_members(&root, "Runner.m::run", &[expected], &absent)
+            .map_err(|error| format!("{body}: {error}"))?;
+    }
+    // What an `id` holds is unknown.
+    let body =
+        "#import \"Store.h\"\n@implementation Runner\n- (void)run:(id)any { [any save]; }\n@end\n";
+    write(&root, &[("Runner.m", body)])?;
+    let found = targets(&root, "Runner.m::run")?;
+    assert!(
+        found
+            .iter()
+            .all(|it| !it.starts_with("save") || it.ends_with('?')),
+        "{found:?}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

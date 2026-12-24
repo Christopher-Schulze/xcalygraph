@@ -531,6 +531,8 @@ pub fn extract_with_post_parse(
                 } else {
                     tree
                 };
+                #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+                let tree = first_branches(&mut parser, parse_source, &tree).unwrap_or(tree);
                 let root = tree.root_node();
                 let mut parsed = collect(query, hooks, path, source, root, capture_identities);
                 for post_parse in post_parse {
@@ -541,6 +543,36 @@ pub fn extract_with_post_parse(
             None => failed_parse(capture_identities),
         }
     })
+}
+
+/// Reads a C-family file with the first branch of each condition alone, where an `#if` that cuts
+/// through a statement (`#else` in front of an `else`) costs more than the other branches hold.
+#[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+fn first_branches(
+    parser: &mut Parser,
+    source: &[u8],
+    tree: &tree_sitter::Tree,
+) -> Option<tree_sitter::Tree> {
+    let root = tree.root_node();
+    if !root.has_error() || !is_c_family(root) {
+        return None;
+    }
+    let (single, dropped) = super::lang::c::first_branches(source)?;
+    let again = parser.parse(&single, None)?;
+    (unread(again.root_node()) + dropped < unread(root)).then_some(again)
+}
+
+/// Bytes of a tree inside syntax errors.
+#[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
+fn unread(node: Node) -> usize {
+    if node.is_error() || node.is_missing() {
+        return node.byte_range().len().max(1);
+    }
+    if !node.has_error() {
+        return 0;
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor).map(unread).sum()
 }
 
 /// Where a binding statement sits: its enclosing function or module, and whether it runs only

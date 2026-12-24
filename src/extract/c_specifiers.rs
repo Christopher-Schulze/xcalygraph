@@ -35,7 +35,8 @@ struct Name {
     arity: u8,
 }
 
-pub fn rewrite(source: &[u8]) -> Option<(Vec<u8>, Rewritten)> {
+/// `objc`: the file also has methods and properties.
+pub fn rewrite(source: &[u8], objc: bool) -> Option<(Vec<u8>, Rewritten)> {
     let mut out = source.to_vec();
     blank_linkage(source, &mut out);
     let mut rewritten = Rewritten::default();
@@ -49,6 +50,10 @@ pub fn rewrite(source: &[u8]) -> Option<(Vec<u8>, Rewritten)> {
             out: &mut out,
             rewritten: &mut rewritten,
         };
+        if objc {
+            reader.member_annotations();
+            reader.drop_blanks();
+        }
         reader.calls();
         reader.drop_blanks();
         reader.named_by_macros();
@@ -331,8 +336,59 @@ impl<'a> Reader<'a> {
                 "}" => depth = depth.saturating_sub(1),
                 _ => {}
             }
-            starts = matches!(text, ";" | "{" | "}");
+            starts = matches!(text, ";" | "{" | "}") || self.ends_members(at);
             at += 1;
+        }
+    }
+
+    /// `@end` of an Objective-C class.
+    fn ends_members(&self, at: usize) -> bool {
+        self.text(at) == "end" && at > 0 && self.text(at - 1) == "@"
+    }
+
+    /// Blanks `API_AVAILABLE(ios(10))` and `NS_UNAVAILABLE` behind an Objective-C method, a
+    /// property or a typedef.
+    fn member_annotations(&mut self) {
+        self.pair();
+        let mut at = 0;
+        while at < self.tokens.len() {
+            let line_start = at == 0 || self.tokens[at].line > self.tokens[at - 1].line;
+            let method =
+                line_start && matches!(self.text(at), "-" | "+") && self.text(at + 1) == "(";
+            let property = self.text(at) == "property" && at > 0 && self.text(at - 1) == "@";
+            let typedef = line_start && self.text(at) == "typedef";
+            if !(method || property || typedef) {
+                at += 1;
+                continue;
+            }
+            let head = at;
+            at += 1;
+            // Names and types in front: an annotation never stands first.
+            let mut words = 0_usize;
+            while at < self.tokens.len() && !matches!(self.text(at), ";" | "{" | "}") {
+                if self.text(at) == "("
+                    && let Some(behind) = self.behind(at)
+                {
+                    at = behind;
+                    continue;
+                }
+                let arguments = (self.text(at + 1) == "(")
+                    .then(|| self.behind(at + 1))
+                    .flatten();
+                let end = arguments.unwrap_or(at + 1);
+                let last = matches!(self.text(end), ";" | "{") || is_macro_name(self.text(end));
+                let needed = if method || arguments.is_some() { 1 } else { 3 };
+                // `a:(id)URL;`: a parameter is no annotation.
+                let named = arguments.is_some() || self.is_word(at - 1);
+                if words >= needed && named && is_macro_name(self.text(at)) && last {
+                    self.take(RefKind::Value, at, head);
+                    self.blank(at, end);
+                    at = end;
+                    continue;
+                }
+                words += usize::from(self.is_word(at));
+                at += 1;
+            }
         }
     }
 
@@ -586,7 +642,7 @@ impl<'a> Reader<'a> {
                 "}" => depth = depth.saturating_sub(1),
                 _ => {}
             }
-            starts = matches!(text, ";" | "{" | "}");
+            starts = matches!(text, ";" | "{" | "}") || self.ends_members(at);
             at += 1;
         }
     }
@@ -624,7 +680,7 @@ impl<'a> Reader<'a> {
             let tagged = at > start && matches!(self.text(at - 1), "struct" | "union" | "enum");
             if is_type_keyword(word) || tagged {
                 typed = Some(at);
-            } else if !is_keywordish(word) && word != "typedef" {
+            } else if !is_keywordish(word) && word != "typedef" && !is_ownership(word) {
                 plain.push(at);
             }
         }
@@ -638,7 +694,7 @@ impl<'a> Reader<'a> {
             let of_macros = |at: &usize| !is_convention(self.text(*at));
             let Some(place) = plain
                 .iter()
-                .rposition(|&at| !is_macro_name(self.text(at)))
+                .rposition(|&at| !is_macro_name(self.text(at)) && !self.text(at).starts_with("__"))
                 .or_else(|| plain.iter().rposition(of_macros))
             else {
                 return;
@@ -664,6 +720,22 @@ fn is_statement(word: &str) -> bool {
     matches!(
         word,
         "return" | "goto" | "else" | "case" | "do" | "if" | "while" | "for" | "switch"
+    )
+}
+
+/// Qualifiers of Objective-C variables, which the grammar knows.
+fn is_ownership(word: &str) -> bool {
+    matches!(
+        word,
+        "__block"
+            | "__weak"
+            | "__strong"
+            | "__autoreleasing"
+            | "__unsafe_unretained"
+            | "__kindof"
+            | "__unused"
+            | "__typeof"
+            | "__typeof__"
     )
 }
 
@@ -695,7 +767,7 @@ mod tests {
     use super::rewrite;
 
     fn rewritten(source: &str) -> String {
-        rewrite(source.as_bytes()).map_or_else(
+        rewrite(source.as_bytes(), source.contains("@interface")).map_or_else(
             || source.to_owned(),
             |(bytes, _)| {
                 assert_eq!(bytes.len(), source.len());
@@ -735,6 +807,34 @@ mod tests {
     }
 
     #[test]
+    fn annotations_behind_members_become_blanks() {
+        for (member, expected) in [
+            (
+                "- (void)run:(int)a API_AVAILABLE(ios(10), macosx(10.12));",
+                "- (void)run:(int)a ;",
+            ),
+            (
+                "- (instancetype)init NS_UNAVAILABLE;",
+                "- (instancetype)init ;",
+            ),
+            (
+                "@property (weak) Task *task API_AVAILABLE(ios(10));",
+                "@property (weak) Task *task ;",
+            ),
+            ("- (NSData *)SHA256;", "- (NSData *)SHA256;"),
+            ("- (void)a:(id)URL;", "- (void)a:(id)URL;"),
+            (
+                "@property (copy) NSInteger ID;",
+                "@property (copy) NSInteger ID;",
+            ),
+        ] {
+            let source = format!("@interface A\n{member}\n@end\nMEM_STATIC int f(void);\n");
+            let expected = format!("@interface A {expected} @end int f(void);");
+            assert_eq!(rewritten(&source), expected);
+        }
+    }
+
+    #[test]
     fn plain_c_stays_as_it_is() {
         for source in [
             "static BOOL f(void);",
@@ -743,6 +843,7 @@ mod tests {
             "void f(void) { x = SIZE(a) * b; LOG(a); g(MAX(b) * c); return API; }",
             "typedef struct { int a; } T, *P;",
             "int f(a) int a; { FOREACH(x) { g(x); } }",
+            "void f(void) { __block BOOL done = NO; __weak Task *task = nil; }",
             // One brace of the pair stays, so both do.
             "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint a;",
         ] {
@@ -755,7 +856,7 @@ mod tests {
         let source = "#ifdef __cplusplus\nextern \"C\" {\n#endif\nAPI int PRIV(a)(STACK_OF(T) *x) \
                       REQUIRES(l) { asm volatile (\"\" : \"r\"(a)); }\nPHP_FUNCTION(sum) {}\n";
         for end in 0..source.len() {
-            if let Some((bytes, _)) = rewrite(&source.as_bytes()[..end]) {
+            if let Some((bytes, _)) = rewrite(&source.as_bytes()[..end], true) {
                 assert_eq!(bytes.len(), end);
             }
         }

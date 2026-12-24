@@ -60,7 +60,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 251;
+pub const RESOLVE_VERSION: u32 = 252;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4906,11 +4906,22 @@ impl<'a> Index<'a> {
             Outcome::External => return Outcome::External,
             Outcome::Ambiguous | Outcome::Unresolved => return Outcome::Unresolved,
         };
-        let matching: Vec<(u32, Confidence)> = candidates
+        let mut matching: Vec<(u32, Confidence)> = candidates
             .iter()
             .copied()
             .filter(|(symbol, _)| self.source_identity_matches(*symbol, reference, identity))
             .collect();
+        if matching.len() > 1
+            && let Some(side) = self.message_side(file, reference)
+        {
+            // `+ open:` and `- open:` of one class.
+            let on_side = |&(symbol, _): &(u32, Confidence)| {
+                self.symbols[symbol as usize].signature.starts_with(side)
+            };
+            if matching.iter().any(on_side) {
+                matching.retain(on_side);
+            }
+        }
         if matching.is_empty() {
             let constructor = reference.kind == RefKind::Call
                 && !candidates.is_empty()
@@ -4952,6 +4963,42 @@ impl<'a> Index<'a> {
         let local = symbol.checked_sub(base)?;
         self.facts(graph_symbol.file)?
             .source_identity(SourceIdentityKind::Symbol, local)
+    }
+
+    /// `+` for an Objective-C message to a class, `-` to an instance, nothing for another call or
+    /// a variable that holds a class.
+    fn message_side(&self, file: u32, reference: &Ref) -> Option<char> {
+        if self.file_type(file) != Some(FileType::ObjC) || reference.kind != RefKind::Call {
+            return None;
+        }
+        let receiver = reference.qualifier.as_deref()?;
+        if matches!(receiver, "self" | "super") {
+            let method = reference.scope? + self.base[file as usize];
+            let signature = &self.symbols[method as usize].signature;
+            return signature
+                .chars()
+                .next()
+                .filter(|side| matches!(side, '+' | '-'));
+        }
+        if receiver.ends_with(" class]") {
+            return Some('+');
+        }
+        let binding = self.binding(
+            file,
+            reference.scope,
+            receiver,
+            reference.line,
+            reference.byte,
+        );
+        match binding {
+            Some(binding) if *binding.type_name == *"Class" => None,
+            Some(_) => Some('-'),
+            None => Some(if self.types_by_name.contains_key(receiver) {
+                '+'
+            } else {
+                '-'
+            }),
+        }
     }
 
     fn source_identity_matches(&self, symbol: u32, reference: &Ref, identity: &str) -> bool {

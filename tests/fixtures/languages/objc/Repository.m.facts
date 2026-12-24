@@ -9,3 +9,4 @@ ref 15 Call valid qualifier=self scope=find args=1
 ref 16 Value nil qualifier=- scope=find
 ref 21 Type Row qualifier=- scope=put
 bind 14 "": Row declared scope=find
+bind 21 "row": Row declared scope=put

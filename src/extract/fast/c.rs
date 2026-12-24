@@ -6632,7 +6632,7 @@ mod tests {
     fn readable(source: &[u8]) -> Vec<u8> {
         let masked = crate::extract::lang::c::mask_platform_macros(source)
             .unwrap_or_else(|| source.to_vec());
-        crate::extract::c_specifiers::rewrite(&masked).map_or(masked, |(bytes, _)| bytes)
+        crate::extract::c_specifiers::rewrite(&masked, false).map_or(masked, |(bytes, _)| bytes)
     }
 
     /// The engine side of the oracle, mirroring the dispatch for a C file: platform-macro
