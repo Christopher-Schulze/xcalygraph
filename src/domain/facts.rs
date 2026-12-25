@@ -568,6 +568,9 @@ pub const NAMED_QUERY: &str = "QUERY";
 
 /// Qualifier of a key path read from an imported JSON file, followed by the name of the import.
 pub const JSON_READ: &str = "silphscope:json:";
+/// Qualifier of an object that a call hands to a framework: its class (`BanUser`), the method that
+/// makes it (`BanUser::fromRequest`) or the variable that holds it (`$job`).
+pub const MESSAGE: &str = "silphscope:message";
 /// Qualifier of a string that is written like the key path of a configuration file.
 pub const CONFIG_READ: &str = "silphscope:key";
 /// Prefix of the way ASP.NET Core looks a Razor name up: `view`, `section`, `action:post:Home`

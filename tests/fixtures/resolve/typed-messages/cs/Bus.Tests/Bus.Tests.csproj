@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="..\Bus\Bus.csproj" /><PackageReference Include="xunit" Version="2.0.0" /></ItemGroup></Project>

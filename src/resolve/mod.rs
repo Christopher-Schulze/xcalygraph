@@ -31,6 +31,7 @@ mod julia_methods;
 mod jvm;
 mod known;
 mod lisp;
+mod messages;
 pub mod modules;
 #[cfg(feature = "lang-ocaml")]
 mod ocaml;
@@ -100,7 +101,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 294;
+pub const RESOLVE_VERSION: u32 = 295;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -393,6 +394,8 @@ struct Resolved {
     edges: Vec<Edge>,
     /// Requests whose route is only known when all routers are joined.
     requests: Vec<requests::Request>,
+    /// Calls that hand an object to a framework.
+    messages: Vec<messages::Message>,
     evidence: Vec<(u32, u32, Name, SiteKind)>,
     ambiguous_names: Vec<Name>,
     stale: Vec<(u32, u32, Name)>,
@@ -495,6 +498,7 @@ fn clean_resolved(file: u32, imports: &Imports, clean: &dyn CleanResolution) -> 
         edges: clean.edges(file),
         // Their relations stand among the edges: a changed route resolves every file again.
         requests: Vec::new(),
+        messages: Vec::new(),
         evidence: clean.evidence(file),
         ambiguous_names: clean.ambiguous_names(file),
         stale: clean.stale(file),
@@ -572,6 +576,7 @@ fn resolve(
         })
         .collect();
     index.join_registrations(&mut resolved);
+    index.join_messages(&mut resolved);
     crate::infra::alloc_stats::stage("resolve-files");
     let graph = index.into_graph(resolved);
     crate::infra::alloc_stats::stage("resolve-graph");
@@ -3210,6 +3215,7 @@ impl<'a> Index<'a> {
         let mut resolved = Resolved {
             edges: Vec::new(),
             requests: Vec::new(),
+            messages: Vec::new(),
             evidence: Vec::new(),
             ambiguous_names: Vec::new(),
             stale: Vec::new(),
@@ -3411,6 +3417,18 @@ impl<'a> Index<'a> {
                 .then(|| self.python_import_reference(file, facts, imports, reference))
                 .flatten()
             };
+            if reference.qualifier.as_deref() == Some(facts::MESSAGE) {
+                if let Some(class) = self.message_class(file, imports, reference) {
+                    resolved.messages.push(messages::Message {
+                        source,
+                        line: reference.line,
+                        byte: reference.byte,
+                        test: file_is_test || (source < file_node && self.is_test(source)),
+                        class,
+                    });
+                }
+                continue;
+            }
             let mut outcome = if let Some(purpose) = reference
                 .qualifier
                 .as_deref()

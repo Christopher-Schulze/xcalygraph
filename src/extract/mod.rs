@@ -120,6 +120,8 @@ pub mod markdown;
 #[cfg(any(feature = "lang-elixir", feature = "lang-erlang"))]
 mod marked_constants;
 mod markup;
+#[cfg(any(feature = "lang-php", feature = "lang-csharp"))]
+mod messages;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod narrowing;
 #[cfg(feature = "lang-ocaml")]
@@ -246,7 +248,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 335;
+const EXTRACTION_VERSION: u32 = 336;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -1085,6 +1087,18 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         let text = String::from_utf8_lossy(content);
         routes::add(&record.path, &text, None, &mut facts);
         css::class_usages(&record.path, &text, &mut facts);
+    }
+    #[cfg(any(feature = "lang-php", feature = "lang-csharp"))]
+    if let Some(file_type @ (FileType::Php | FileType::CSharp)) = record.file_type
+        && parsed_with_grammar
+        && !incomplete
+    {
+        messages::add(
+            file_type,
+            &String::from_utf8_lossy(content),
+            &spans,
+            &mut facts,
+        );
     }
     // After every reader of routes: what declares an address asks for none.
     if let Some(file_type) = record.file_type

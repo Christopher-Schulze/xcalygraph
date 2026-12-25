@@ -186,7 +186,16 @@ impl Index<'_> {
             return symbols.is_empty();
         }
         symbols.retain(|symbol| seen(symbol));
-        if symbols.len() > 1 {
+        // Copies of one class in several projects; members of different classes are no copies.
+        let owner = |symbol: &u32| {
+            let symbol = self.symbols.get(*symbol as usize)?;
+            let parent = self.symbols.get(symbol.parent as usize).unwrap_or(symbol);
+            Some(parent.name)
+        };
+        let copies = symbols
+            .windows(2)
+            .all(|pair| owner(&pair[0]) == owner(&pair[1]));
+        if symbols.len() > 1 && copies {
             let own = |symbol: &u32| {
                 self.symbols
                     .get(*symbol as usize)
