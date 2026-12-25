@@ -42,6 +42,8 @@
   (field_expression object: (identifier) @import.path member: (identifier) @import.name)) @import
 
 (call_expression function: (identifier) @name) @reference.call
+; `if (!isValid(t))`: the grammar reads `!isValid` as the type of an error union.
+(call_expression function: (error_union_type ok: (identifier) @name)) @reference.call
 (call_expression function: (field_expression object: (_) @qualifier member: (identifier) @name)) @reference.call
 
 ; Local bindings: `var s = mod.T{...}`, `var s: mod.T = ...`, `const s = T.init()`.

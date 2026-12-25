@@ -2453,15 +2453,6 @@ impl<'a> Skim<'a> {
                 b.byte,
             ))
         });
-        let mut seen_values: HashSet<(String, Option<String>, Option<u32>)> = HashSet::default();
-        refs.retain(|r| {
-            r.kind != RefKind::Value
-                || seen_values.insert((
-                    r.name.to_string(),
-                    r.qualifier.as_deref().map(str::to_owned),
-                    r.scope,
-                ))
-        });
         let mut envs: Vec<EnvRead> = self
             .envs
             .iter()

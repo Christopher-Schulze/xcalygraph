@@ -34,6 +34,13 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
             code.push_str(line);
         }
     }
+    // `!headers.has(name)`: the grammar takes the sign for a part of the receiver.
+    for reference in &mut facts.refs {
+        let qualifier = reference.qualifier.as_deref();
+        if let Some(receiver) = qualifier.and_then(|text| text.strip_prefix('!')) {
+            reference.qualifier = Some(receiver.trim_start().into());
+        }
+    }
     let tokens: Vec<Token> = Lexer::new(code.as_bytes())
         .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
         .collect();

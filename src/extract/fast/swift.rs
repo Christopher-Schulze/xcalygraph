@@ -903,15 +903,6 @@ impl<'a> Skim<'a> {
                     b.0.byte,
                 ))
         });
-        let mut seen_values: HashSet<(String, Option<String>, Option<u32>)> = HashSet::default();
-        refs.retain(|(reference, _)| {
-            reference.kind != RefKind::Value
-                || seen_values.insert((
-                    reference.name.to_string(),
-                    reference.qualifier.as_deref().map(str::to_owned),
-                    reference.scope,
-                ))
-        });
         let mut source_identities: Vec<SourceIdentity> = Vec::new();
         for (index, def) in self.defs.iter().enumerate() {
             if let Some(identity) = &def.identity

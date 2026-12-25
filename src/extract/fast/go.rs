@@ -3214,27 +3214,7 @@ impl<'a> Skim<'a> {
                     &b.0.arity,
                 ))
         });
-        // Dedup value references by (name, qualifier, scope), borrowing the
-        // sorted rows instead of cloning each key string.
-        let mut seen_values: HashSet<(&str, Option<&str>, Option<u32>)> = HashSet::default();
-        let mut keep: Vec<bool> = vec![true; rows.len()];
-        for (index, (reference, _)) in rows.iter().enumerate() {
-            if reference.kind == RefKind::Value
-                && !seen_values.insert((
-                    reference.name.as_ref(),
-                    reference.qualifier.as_ref().map(|q| q.as_ref()),
-                    reference.scope,
-                ))
-            {
-                keep[index] = false;
-            }
-        }
-        let mut facts_refs: Vec<Ref> = Vec::with_capacity(rows.len());
-        for ((reference, _), keep_row) in rows.into_iter().zip(keep) {
-            if keep_row {
-                facts_refs.push(reference);
-            }
-        }
+        let facts_refs: Vec<Ref> = rows.into_iter().map(|(reference, _)| reference).collect();
         imports.sort_by(|a, b| {
             (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
                 b.line,

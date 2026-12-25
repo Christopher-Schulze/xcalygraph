@@ -4265,26 +4265,7 @@ impl Skim<'_> {
                     b.1,
                 ))
         });
-        let mut seen_values: crate::domain::hash::FastSet<(&str, Option<&str>, Option<u32>)> =
-            crate::domain::hash::FastSet::default();
-        let mut keep: Vec<bool> = vec![true; rows.len()];
-        for (index, (reference, _)) in rows.iter().enumerate() {
-            if reference.kind == RefKind::Value
-                && !seen_values.insert((
-                    reference.name.as_ref(),
-                    reference.qualifier.as_ref().map(|q| q.as_ref()),
-                    reference.scope,
-                ))
-            {
-                keep[index] = false;
-            }
-        }
-        let mut facts_refs: Vec<Ref> = Vec::with_capacity(rows.len());
-        for ((reference, _), keep_row) in rows.into_iter().zip(keep) {
-            if keep_row {
-                facts_refs.push(reference);
-            }
-        }
+        let facts_refs: Vec<Ref> = rows.into_iter().map(|(reference, _)| reference).collect();
         self.imports.sort_by(|a, b| {
             (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
                 b.line,

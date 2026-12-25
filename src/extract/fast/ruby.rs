@@ -3350,15 +3350,6 @@ impl<'a> Skim<'a> {
                 b.byte,
             ))
         });
-        let mut seen_values: HashSet<(String, Option<String>, Option<u32>)> = HashSet::default();
-        refs.retain(|reference| {
-            reference.kind != RefKind::Value
-                || seen_values.insert((
-                    reference.name.to_string(),
-                    reference.qualifier.as_deref().map(str::to_owned),
-                    reference.scope,
-                ))
-        });
         let mut bindings: Vec<Binding> = Vec::new();
         for raw in &self.bindings {
             if raw.type_name.is_empty() {

@@ -7,6 +7,7 @@ GET /books/:book_slug/preview -uses-> app/controllers.BooksController.auth @4
 GET /books/:slug -calls-> app/controllers.BooksController.show @2
 GET /books/:slug/read -calls-> app/controllers.BooksController.read @3
 GET /books/:slug/read -uses-> app/controllers.BooksController.auth @3
+GET /health -calls-> Api.list @10
 app/controllers.BooksController -calls-> app/controllers.BooksController.auth @2
 app/jobs.Billing.SyncJob -inherits-> app/jobs.ApplicationJob @5
 app/jobs.Search.SyncJob -inherits-> app/jobs.ApplicationJob @11

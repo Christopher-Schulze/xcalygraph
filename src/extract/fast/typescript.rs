@@ -7116,23 +7116,6 @@ impl<'a> Skim<'a> {
                     b.position,
                 ))
         });
-        // First Value reference per (name, qualifier, scope, identity) wins.
-        let mut seen_values = HashSet::default();
-        let mut first_flags: Vec<bool> = Vec::with_capacity(refs.len());
-        for entry in &refs {
-            let reference = &entry.reference;
-            first_flags.push(
-                reference.kind != RefKind::Value
-                    || seen_values.insert((
-                        &reference.name,
-                        &reference.qualifier,
-                        reference.scope,
-                        &entry.identity,
-                    )),
-            );
-        }
-        let mut first_iter = first_flags.into_iter();
-        refs.retain(|_| first_iter.next().unwrap_or(true));
         let mut final_refs: Vec<Ref> = Vec::with_capacity(refs.len());
         for (index, entry) in refs.into_iter().enumerate() {
             if let (Some(identity), Ok(reference_index)) = (entry.identity, u32::try_from(index)) {

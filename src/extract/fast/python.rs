@@ -6065,21 +6065,6 @@ impl<'a> Parser<'a> {
                 b.byte,
             ))
         });
-        {
-            let mut seen: FastSet<(RefKind, String, Option<String>, Option<u32>)> =
-                FastSet::default();
-            refs.retain(|reference| {
-                // A later attribute read can observe a different binding.
-                !reference.kind.is_value_access()
-                    || reference.qualifier.is_some()
-                    || seen.insert((
-                        reference.kind,
-                        reference.name.to_string(),
-                        reference.qualifier.as_deref().map(str::to_owned),
-                        reference.scope,
-                    ))
-            });
-        }
 
         // --- imports ---
         let mut facts_imports = std::mem::take(&mut self.imports);

@@ -325,6 +325,13 @@ impl<'a> Reader<'a> {
             self.statement_end();
             return;
         }
+        // `[TestFixture]` in front of a type.
+        let attributes = |reader: &mut Self| {
+            while what == "type" && reader.is("[") {
+                reader.group();
+            }
+        };
+        attributes(self);
         while self.is_word()
             && !self.is_any(&SECTIONS)
             && !self.is_any(&ROUTINES)
@@ -360,6 +367,7 @@ impl<'a> Reader<'a> {
             if self.at == before {
                 self.at += 1;
             }
+            attributes(self);
         }
     }
 

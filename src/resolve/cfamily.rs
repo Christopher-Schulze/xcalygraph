@@ -5,10 +5,10 @@
 //! implementation file first; C++ `ns::name` and `Type::member` resolve by qualified suffix.
 
 use super::Ids;
-use super::{Imports, Index, modules};
-use crate::domain::facts::{FLAG_DECLARATION, Facts, SymKind};
+use super::{Imports, Index, Outcome, modules, scope_chain};
+use crate::domain::facts::{FLAG_DECLARATION, Facts, Ref, SymKind};
 use crate::domain::filetype::FileType;
-use crate::domain::graph::has_qualified_suffix;
+use crate::domain::graph::{Confidence, has_qualified_suffix};
 
 /// Transitive include depth and the most headers made visible to one file.
 const MAX_INCLUDE_DEPTH: usize = 6;
@@ -101,6 +101,77 @@ fn normalize(path: &str) -> String {
 }
 
 impl Index<'_> {
+    /// The constant that a bare name means: of an enum without `class` that the file sees, at the
+    /// top, in a namespace or in a type around the reference.
+    pub(super) fn enumerator(&self, file: u32, reference: &Ref) -> Option<Outcome> {
+        let name = reference.name.as_str();
+        let around: Vec<u32> = self
+            .facts(file)
+            .map(|facts| scope_chain(facts, reference.scope))
+            .into_iter()
+            .flatten()
+            .map(|local| self.base[file as usize] + local)
+            .collect();
+        // `Reader::kEof`, `leveldb::kInfo`
+        let stated = reference.qualifier.as_deref();
+        let stated = stated.map(|text| text.trim_start_matches("::").replace("::", "."));
+        let mut certain = true;
+        let found: Ids = self
+            .by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&symbol| {
+                let own = &self.symbols[symbol as usize];
+                let Some(list) = self.symbols.get(own.parent as usize) else {
+                    return false;
+                };
+                let scoped = ["enum class", "enum struct"]
+                    .iter()
+                    .any(|head| list.signature.contains(head));
+                let place = self.symbols.get(list.parent as usize);
+                own.kind == SymKind::Const
+                    && list.kind == SymKind::Enum
+                    && !scoped
+                    && (own.file == file || self.cfamily_include_visible(file, own.file))
+                    && match (&stated, place) {
+                        (Some(stated), place) => place
+                            .is_some_and(|place| has_qualified_suffix(&place.qualified, stated)),
+                        (None, None) => true,
+                        (None, Some(place)) => {
+                            // `void Reader::Read()` outside of its class.
+                            let inside = around.contains(&list.parent)
+                                || around.iter().any(|&symbol| {
+                                    let own = &self.symbols[symbol as usize];
+                                    own.qualified.contains(place.name.as_str())
+                                });
+                            // Another namespace needs a `using`, which is not read.
+                            certain &= inside;
+                            inside || place.kind == SymKind::Mod
+                        }
+                    }
+            })
+            .collect();
+        if found.is_empty()
+            || self
+                .binding(file, reference.scope, name, reference.line, reference.byte)
+                .is_some()
+        {
+            return None;
+        }
+        let confidence = match found.len() {
+            1 if certain => Confidence::Exact,
+            _ => Confidence::Inferred,
+        };
+        Some(Outcome::Targets(
+            found
+                .into_iter()
+                .map(|symbol| (symbol, confidence))
+                .collect(),
+            confidence,
+        ))
+    }
+
     /// Files an include of `file` names, if they are in the root.
     pub(super) fn include_target(&self, file: u32, spec: &str) -> Option<u32> {
         let (system, path) = match spec.strip_prefix("sys:") {

@@ -99,7 +99,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 289;
+pub const RESOLVE_VERSION: u32 = 290;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -6207,6 +6207,14 @@ impl<'a> Index<'a> {
                 return Outcome::External;
             }
         }
+        // The constants of an enum of C stand beside it: `case kTypeValue:`.
+        if reference.kind == RefKind::Value
+            && reference.qualifier.is_none()
+            && cfamily::is_cfamily(self.file_type(file))
+            && let Some(found) = self.enumerator(file, reference)
+        {
+            return found;
+        }
         // Zig container functions call sibling declarations without a qualifier.
         if !wants_type
             && self.file_type(file) == Some(FileType::Zig)
@@ -6728,6 +6736,13 @@ impl<'a> Index<'a> {
         qualifier: &str,
     ) -> Outcome {
         let name = reference.name.as_str();
+        if reference.kind == RefKind::Value
+            && cfamily::is_cfamily(self.file_type(file))
+            && qualifier.ends_with(|ch: char| ch.is_alphanumeric() || ch == '_')
+            && let Some(found) = self.enumerator(file, reference)
+        {
+            return found;
+        }
         let rust = self.file_type(file) == Some(FileType::Rust);
         let go = self.file_type(file) == Some(FileType::Go);
         let is_static_method = |member: u32| {
@@ -7423,9 +7438,54 @@ impl<'a> Index<'a> {
         } else {
             Reach::Root
         };
-        self.unique_fallback(imports, name, reach, file, reference.scope, |s| {
+        let found = self.unique_fallback(imports, name, reach, file, reference.scope, |s| {
             self.symbols[s as usize].kind == SymKind::Method
-        })
+        });
+        // A parameter of a script has no type: `res.download()` is the one method of that name
+        // which the imports of the file lead to, over as many modules as it takes.
+        if matches!(found, Outcome::Unresolved)
+            && self.file_type(file) == Some(FileType::JavaScript)
+            && is_identifier(head)
+            && head.starts_with(|ch: char| ch.is_lowercase())
+            && let Some(method) = self.js_reached_method(file, name)
+        {
+            return Outcome::Targets(
+                smallvec::smallvec![(method, Confidence::Inferred)],
+                Confidence::Inferred,
+            );
+        }
+        found
+    }
+
+    /// The only method of a name outside of tests, if the imports of a file lead to its module.
+    fn js_reached_method(&self, file: u32, name: &str) -> Option<u32> {
+        let mut methods = self.by_name.get(name)?.iter().copied().filter(|&symbol| {
+            let own = &self.symbols[symbol as usize];
+            own.kind == SymKind::Method
+                && !self.is_test(symbol)
+                && matches!(
+                    self.file_type(own.file),
+                    Some(FileType::JavaScript | FileType::TypeScript)
+                )
+        });
+        let method = methods.next()?;
+        if methods.next().is_some() {
+            return None;
+        }
+        let wanted = self.module_of(self.symbols[method as usize].file);
+        let mut seen: HashSet<u32> = HashSet::default();
+        let mut open = vec![self.module_of(file)];
+        while let Some(module) = open.pop() {
+            if module == wanted {
+                return Some(method);
+            }
+            if seen.len() < MOST_MODULES && seen.insert(module) {
+                for &file in self.modules.files_of(module) {
+                    open.extend(self.file_imports[file as usize].modules.iter().copied());
+                }
+            }
+        }
+        None
     }
 
     /// Overload selection by argument count: the single candidate accepting `arity` is exact;
@@ -9529,6 +9589,8 @@ struct FileNames {
     symbols: Box<[u32]>,
 }
 
+/// Modules that a search over imports looks at.
+const MOST_MODULES: usize = 512;
 /// Records up to which a file is simply scanned.
 const SCANNED_RECORDS: usize = 32;
 
