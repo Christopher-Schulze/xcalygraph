@@ -2038,11 +2038,11 @@ fn path_and_impact_keep_inferred_dispatch_inferred_on_every_hop() -> TestResult 
     // Impact: uncertainty propagates downstream; an exact chain at the same depth wins.
     let (_, text) = query(&["impact", "FileStore.Write"])?;
     for line in [
-        "< 1 Send app.go:13?\n",
-        "< 1 Direct :17\n",
-        "< 2 Both :22\n",
-        "< 2 Run :27?\n",
-        "< 3 Top :31?\n",
+        "< 1 Send app.go:13? >14\n",
+        "< 1 Direct :17 >19\n",
+        "< 2 Both :22 >24 Direct\n",
+        "< 2 Run :27? >28 Send\n",
+        "< 3 Top :31? >32 Run\n",
     ] {
         assert!(text.contains(line), "{line}{text}");
     }
@@ -2060,7 +2060,11 @@ fn path_and_impact_keep_inferred_dispatch_inferred_on_every_hop() -> TestResult 
     );
     // Several targets: dependents of exact targets are exact.
     let (_, text) = query(&["impact", "Send", "Direct"])?;
-    for line in ["< 1 Both :22\n", "< 1 Run app.go:27\n", "< 2 Top :31\n"] {
+    for line in [
+        "< 1 Both :22 >23 Send, >24 Direct\n",
+        "< 1 Run app.go:27 >28 Send\n",
+        "< 2 Top :31 >32 Run\n",
+    ] {
         assert!(text.contains(line), "{line}{text}");
     }
     // Deterministic across runs.
@@ -2086,8 +2090,8 @@ fn impact_stops_after_reachable_frontiers_are_exhausted() -> TestResult {
     )?;
     assert_eq!(bounded.status.code(), Some(0));
     let bounded = String::from_utf8(bounded.stdout)?;
-    assert!(bounded.contains("< 1 Send app.go:13?\n"), "{bounded}");
-    assert!(bounded.contains("< 3 Top :31?\n"), "{bounded}");
+    assert!(bounded.contains("< 1 Send app.go:13? >14\n"), "{bounded}");
+    assert!(bounded.contains("< 3 Top :31? >32 Run\n"), "{bounded}");
     assert_impact_large_depth_matches(
         &root,
         &index,
@@ -2098,7 +2102,7 @@ fn impact_stops_after_reachable_frontiers_are_exhausted() -> TestResult {
     let cycle = run_in(&root, &index, &["impact", "Pong", "--depth", "3"])?;
     assert_eq!(cycle.status.code(), Some(0));
     let cycle = String::from_utf8(cycle.stdout)?;
-    assert!(cycle.contains("< 1 Ping app.go:35\n"), "{cycle}");
+    assert!(cycle.contains("< 1 Ping app.go:35 >36\n"), "{cycle}");
     assert_impact_large_depth_matches(
         &root,
         &index,
@@ -4398,6 +4402,47 @@ fn impact_diff_distinguishes_overloads_and_reports_ambiguous_changes() -> TestRe
     Ok(())
 }
 
+/// Two edits, one shared caller: each edit keeps its own cause, and a reverted one disappears.
+#[test]
+fn a_diff_with_two_edits_names_the_cause_of_each_dependent() -> TestResult {
+    let dir = TempDir::new("impact-causes")?;
+    let root = dir.0.join("repo");
+    let store =
+        "package app\n\nfunc load() int {\n\treturn 1\n}\n\nfunc save() int {\n\treturn 1\n}\n";
+    dir.write("repo/go.mod", "module example.com/app\n\ngo 1.23\n")?;
+    dir.write("repo/store.go", store)?;
+    dir.write(
+        "repo/use.go",
+        "package app\n\nfunc both(on bool) {\n\tif on {\n\t\tload()\n\t}\n\tsave()\n}\n\nfunc reader() int { return load() }\n",
+    )?;
+    git(&root, &["init", "-q"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-q", "-m", "init"])?;
+    let dependents = || -> Result<Vec<String>, Box<dyn Error>> {
+        let output = run_in(&root, &dir.0.join("index"), &["impact", "--diff"])?;
+        let text = String::from_utf8(output.stdout)?;
+        let lines = text.lines().filter(|line| line.starts_with('<'));
+        let mut lines: Vec<String> = lines.map(str::to_owned).collect();
+        lines.sort();
+        Ok(lines)
+    };
+    fs::write(root.join("store.go"), store.replace("return 1", "return 2"))?;
+    assert_eq!(
+        dependents()?,
+        [
+            "< 1 both use.go:3 >5 load, >7 save",
+            "< 1 reader :10 >10 load"
+        ]
+    );
+    let only_load = store.replacen("return 1", "return 2", 1);
+    fs::write(root.join("store.go"), only_load)?;
+    assert_eq!(
+        dependents()?,
+        ["< 1 both use.go:3 >5 if on", "< 1 reader :10 >10"]
+    );
+    Ok(())
+}
+
 #[test]
 fn impact_of_removed_files_and_symbols_names_their_surviving_dependents() -> TestResult {
     const OPEN: &str =
@@ -4429,7 +4474,7 @@ fn impact_of_removed_files_and_symbols_names_their_surviving_dependents() -> Tes
     let text = impact(&["impact", "--diff", "--depth", "3"])?;
     assert_eq!(
         text,
-        "~ Close store/open.go:7 removed\n~ Open store/open.go:3 removed\n< 1 Warm store/use.go:3?\n< 1 Stop :7?\nt TestOpen store/open_test.go:5?\nr go test ./store -run '^(TestOpen)$'\n"
+        "~ Close store/open.go:7 removed\n~ Open store/open.go:3 removed\n< 1 Warm store/use.go:3? >4 Open\n< 1 Stop :7? >8 Close\nt TestOpen store/open_test.go:5?\nr go test ./store -run '^(TestOpen)$'\n"
     );
     assert_impact_large_depth_matches(
         &root,
@@ -4463,7 +4508,7 @@ fn impact_of_removed_files_and_symbols_names_their_surviving_dependents() -> Tes
     )?;
     let text = impact(&["impact", "--diff"])?;
     assert!(text.contains("~ Close store/open.go:7 removed\n"), "{text}");
-    assert!(text.contains("< 1 Stop :8?\n"), "{text}");
+    assert!(text.contains("< 1 Stop :8? >9 Close\n"), "{text}");
     assert!(!text.contains("Open store/open.go:3 removed"), "{text}");
     git(&root, &["checkout", "-q", "HEAD", "--", "store/use.go"])?;
     restore()?;
@@ -4475,7 +4520,7 @@ fn impact_of_removed_files_and_symbols_names_their_surviving_dependents() -> Tes
         !text.contains("removed") && text.contains("moved?"),
         "{text}"
     );
-    assert!(text.contains("< 1 Warm store/use.go:3\n"), "{text}");
+    assert!(text.contains("< 1 Warm store/use.go:3 >4 Open\n"), "{text}");
     git(&root, &["mv", "store/opening.go", "store/open.go"])?;
     // Non-HEAD revision.
     git(&root, &["commit", "-q", "--allow-empty", "-m", "empty"])?;
@@ -4727,7 +4772,7 @@ fn impact_of_a_diff_lists_changes_dependents_tests_and_run_lines() -> TestResult
     );
     let text = String::from_utf8(output.stdout)?;
     assert!(text.contains("~ Open store/store.go:3 sig\n"), "{text}");
-    assert!(text.contains("< 1 Warm store/use.go:3\n"), "{text}");
+    assert!(text.contains("< 1 Warm store/use.go:3 >4\n"), "{text}");
     assert!(
         text.contains("t TestWarm store/store_test.go:5\n"),
         "{text}"
@@ -5762,6 +5807,20 @@ fn map_names_the_folders_behind_the_largest_ones() -> TestResult {
         text.contains("\nsmaller tiny 1f\nexcluded .vscode\n"),
         "{text}"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let closed = root.join("closed");
+        fs::create_dir(&closed)?;
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
+        let output = run_in(&root, &dir.0.join("index"), &["map"])?;
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700))?;
+        let text = String::from_utf8(output.stdout)?;
+        assert!(
+            text.contains("\nsmaller tiny 1f\nexcluded .vscode\n! no permission: closed/\n"),
+            "{text}"
+        );
+    }
     Ok(())
 }
 

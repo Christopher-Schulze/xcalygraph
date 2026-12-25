@@ -31,7 +31,7 @@ Flags: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,method`, `--exact` (d
 - Under each path, `<line> <signature>` becomes `<line> <name>` after two hits. `:N` reuses the last file. `:5,9+2`: also used on line 9 and 2 more. Use `path:line` as NAME. Top hit details: `<line> <code>`, `+N lines` omitted, `<` caller, `>` callee, `t` test, `r` run command.
 - `< f a.go:8 if x, caught E`: f calls only if x (innermost two; `unless`: behind an exit) and handles E.
 - Card: `m` member, `<m` its user, `f` fields, `^` supertype, `v` implementation, `t` test, `t2` via caller (JSON `n` 1/2, `@2` test to caller, `@` caller to target), `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
-- `impact`: `t` test reaching the change, `r` its test command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.
+- `impact`: `>8 f` uses f there, `t` test, `r` its command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.
 - `+N more`: truncated. `: --all -b N` shows the rest in N tokens, else narrow by `-p`/`-k` or raise `-b`.
 
 Exit codes: 0 answer, 2 usage error, 3 ambiguous NAME (repeat with a candidate), 4 no match. 5 stale (`--read-only`): rerun without it.

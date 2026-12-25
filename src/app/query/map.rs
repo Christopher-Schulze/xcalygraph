@@ -451,7 +451,10 @@ fn areas(index: &Index, filter: &Filter, root: &Path) -> Vec<MapFact> {
     // Only a complete view can tell what is missing from it.
     let unfiltered = filter.paths.is_none() && filter.langs.is_empty() && !filter.no_tests;
     let excluded = if unfiltered {
-        excluded_folders(root, &areas)
+        let mut folders = excluded_folders(root, &areas);
+        // A folder without read permission has its own line.
+        folders.retain(|name| !denied.iter().any(|path| path.trim_end_matches('/') == name));
+        folders
     } else {
         Vec::new()
     };

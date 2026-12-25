@@ -817,7 +817,7 @@ fn write_edge(
 }
 
 /// Under which condition a caller runs the used symbol, if all its lines have the same one.
-pub(super) fn condition(
+fn condition(
     index: &Index,
     writer: &mut Writer,
     caller: u32,
@@ -840,6 +840,21 @@ pub(super) fn condition(
         .iter()
         .all(|&line| u32::try_from(line).is_ok_and(|line| at(line) == first));
     (same && !first.is_empty()).then(|| first.join(", "))
+}
+
+/// Under which condition `user` gets to `used`, whichever of its lines does it: a second line
+/// without the condition leaves none to name. `edge` is the relation of `used` or of `user`.
+pub(super) fn condition_of_all(
+    index: &Index,
+    writer: &mut Writer,
+    (user, used): (u32, u32),
+    edge: &EdgeRecord,
+) -> Option<String> {
+    let mut lines: Vec<u64> = Vec::new();
+    index.derived.visit_occurrences(user, used, edge, |site| {
+        lines.push(u64::from(site.line));
+    });
+    condition(index, writer, user, used, edge.line, &lines)
 }
 
 /// Further lines on which `edge.node` uses `used` with the certainty of the written line, and the

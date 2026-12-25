@@ -32,6 +32,8 @@ const AFFECTING: [EdgeKind; 8] = [
 const CHANGED_LINES: usize = 15;
 const AFFECTED_LINES: usize = 25;
 const TEST_LINES: usize = 15;
+/// Further changed definitions named behind a dependent that uses several.
+const MORE_CAUSES: usize = 3;
 /// Test names per run command before it runs the whole package or crate instead.
 const RUN_NAMES: usize = 20;
 /// Run commands shown; a change reaching more packages needs a full test run anyway.
@@ -111,11 +113,25 @@ struct Move<'a> {
     signature_changed: bool,
 }
 
+/// A symbol or file that still names a removed definition, and its first line that does.
+struct Survivor {
+    node: u32,
+    line: u32,
+    name: String,
+}
+
+/// What brought a dependent into the answer.
+enum Reason<'a> {
+    /// The node it uses and the relation.
+    Edge(u32, EdgeRecord),
+    Removed(&'a Survivor),
+}
+
 #[derive(Clone, Copy, Default)]
 struct DiffOutput<'a> {
     removed: &'a [RevisionLocation<'a>],
     moved: &'a [Move<'a>],
-    survivors: &'a [u32],
+    survivors: &'a [Survivor],
     incomplete: &'a [(&'a str, &'a str)],
     path_only: &'a [(String, &'static str)],
     /// Declarations that still have the code a changed one had.
@@ -529,7 +545,7 @@ fn surviving_references(
     filter: &Filter,
     store: &crate::infra::store::Store,
     names: &BTreeSet<String>,
-) -> Result<Vec<u32>, AppError> {
+) -> Result<Vec<Survivor>, AppError> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -549,7 +565,7 @@ fn surviving_references(
         .enumerate()
         .map(|(position, file)| (index.string(file.path), position))
         .collect();
-    let mut found: BTreeSet<u32> = BTreeSet::new();
+    let mut found: BTreeMap<u32, (u32, String)> = BTreeMap::new();
     for (shard, expected_files) in expected.iter().enumerate() {
         if expected_files.is_empty() {
             continue;
@@ -595,12 +611,19 @@ fn surviving_references(
                             == Some(reference.name.as_str())
                 });
                 if !resolved && filter.includes(index, node) {
-                    found.insert(node);
+                    let first = (reference.line, reference.name.to_string());
+                    let known = found.entry(node).or_insert_with(|| first.clone());
+                    if first < *known {
+                        *known = first;
+                    }
                 }
             }
         }
     }
-    Ok(found.into_iter().collect())
+    let survivors = found.into_iter();
+    Ok(survivors
+        .map(|(node, (line, name))| Survivor { node, line, name })
+        .collect())
 }
 
 /// Symbols whose range intersects a changed range; an enclosing symbol is dropped when one of
@@ -1487,6 +1510,7 @@ fn render(
         ..
     } = diff;
     let mut writer = Writer::new(options.json, options.budget);
+    writer.read_sources(options.root);
     let cap = |lines: usize| if options.all { usize::MAX } else { lines };
     let run_lines_cap = cap(RUN_LINES);
     let incomplete_current: BTreeSet<&str> = incomplete
@@ -1505,18 +1529,24 @@ fn render(
     let mut exact_of: HashMap<u32, bool> = target_nodes.iter().map(|&node| (node, true)).collect();
     let mut frontier: Vec<u32> = target_nodes.iter().copied().collect();
     let mut affected: Vec<(usize, u32, bool)> = Vec::new();
+    // The relation that brought a dependent here: what it uses, and where.
+    let mut reason: HashMap<u32, Reason> = HashMap::new();
+    // Further changed nodes that a direct dependent uses, with the line.
+    let mut also: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     let mut tests: BTreeMap<u32, bool> = BTreeMap::new();
     for depth in 1..=options.depth.max(1) {
         let mut layer = Vec::new();
         // Surviving references to removed definitions are inferred direct dependents.
         if depth == 1 {
-            for &node in survivors {
+            for survivor in survivors {
+                let node = survivor.node;
                 if incomplete_current.contains(index.path_of(node)) {
                     continue;
                 }
                 if let std::collections::hash_map::Entry::Vacant(slot) = depth_of.entry(node) {
                     slot.insert(1);
                     exact_of.insert(node, false);
+                    reason.insert(node, Reason::Removed(survivor));
                     layer.push(node);
                 }
             }
@@ -1582,13 +1612,26 @@ fn render(
                 match depth_of.get(&edge.node) {
                     Some(&seen) if seen < depth => {}
                     Some(_) => {
-                        if exact {
-                            exact_of.insert(edge.node, true);
+                        let mut other = (node, edge.line);
+                        if exact && exact_of.insert(edge.node, true) == Some(false) {
+                            let now = Reason::Edge(node, *edge);
+                            if let Some(Reason::Edge(before, edge)) = reason.insert(edge.node, now)
+                            {
+                                other = (before, edge.line);
+                            }
+                        }
+                        let known = match reason.get(&edge.node) {
+                            Some(Reason::Edge(used, _)) => Some(*used),
+                            _ => None,
+                        };
+                        if depth == 1 && known != Some(other.0) {
+                            also.entry(edge.node).or_default().push(other);
                         }
                     }
                     None => {
                         depth_of.insert(edge.node, depth);
                         exact_of.insert(edge.node, exact);
+                        reason.insert(edge.node, Reason::Edge(node, *edge));
                         layer.push(edge.node);
                     }
                 }
@@ -1714,24 +1757,77 @@ fn render(
         } else {
             format!("< {depth} {}", index.short_label(*node))
         };
-        writer.location_line(
-            &user,
-            path,
-            line,
-            mark,
-            &[
-                ("t", Value::Str("edge")),
-                ("rel", Value::Str("in")),
-                ("name", Value::Str(&label)),
-                ("path", Value::Str(path)),
-                ("line", Value::Int(u64::from(line))),
-                ("n", Value::Int(*depth as u64)),
-                (
-                    "conf",
-                    Value::Str(if *exact { "exact" } else { "inferred" }),
-                ),
-            ],
-        );
+        // `>47 if ready Store.Get`: the line that reaches the change or the dependent before it.
+        let why = reason.get(node).map(|reason| {
+            let (used, edge) = match reason {
+                Reason::Edge(used, edge) => (*used, edge),
+                Reason::Removed(gone) => {
+                    return (gone.line, EdgeKind::Calls, Some(gone.name.clone()), None);
+                }
+            };
+            let calls = edge.kind() == EdgeKind::Calls;
+            let single = *depth == 1 && !also.contains_key(node);
+            let when = (calls && single)
+                .then(|| super::show::condition_of_all(index, &mut writer, (*node, used), edge))
+                .flatten();
+            let named = *depth > 1 || target_nodes.len() > 1;
+            let used = named.then(|| index.short_label(used).into_owned());
+            (edge.line, edge.kind(), used, when)
+        });
+        let mut suffix = mark.to_owned();
+        let also_text: Vec<String>;
+        let mut record = vec![
+            ("t", Value::Str("edge")),
+            ("rel", Value::Str("in")),
+            ("name", Value::Str(&label)),
+            ("path", Value::Str(path)),
+            ("line", Value::Int(u64::from(line))),
+            ("n", Value::Int(*depth as u64)),
+            (
+                "conf",
+                Value::Str(if *exact { "exact" } else { "inferred" }),
+            ),
+        ];
+        if let Some((site, kind, used, when)) = &why {
+            suffix.push_str(&format!(" >{site}"));
+            record.push(("site", Value::Int(u64::from(*site))));
+            if *kind != EdgeKind::Calls {
+                suffix.push_str(&format!(" {}", kind.id()));
+            }
+            record.push(("kind", Value::Str(kind.id())));
+            if let Some(used) = used {
+                suffix.push_str(&format!(" {used}"));
+                record.push(("via", Value::Str(used)));
+            }
+            let shown: BTreeSet<&str> = used.as_deref().into_iter().collect();
+            let mut others: Vec<(u32, String)> = Vec::new();
+            for &(other, line) in also.get(node).into_iter().flatten() {
+                let name = index.short_label(other).into_owned();
+                if !shown.contains(name.as_str()) && !others.iter().any(|(_, it)| *it == name) {
+                    others.push((line, name));
+                }
+            }
+            let more = others.len().saturating_sub(MORE_CAUSES);
+            others.truncate(MORE_CAUSES);
+            for (line, name) in &others {
+                suffix.push_str(&format!(", >{line} {name}"));
+            }
+            if more > 0 {
+                suffix.push_str(&format!(" +{more}"));
+            }
+            also_text = others
+                .iter()
+                .map(|(line, name)| format!("{line} {name}"))
+                .collect();
+            if !also_text.is_empty() {
+                record.push(("also", Value::Strings(&also_text)));
+            }
+            if let Some(when) = when {
+                suffix.push_str(&format!(" {when}"));
+                record.push(("when", Value::Str(when)));
+            }
+        }
+        writer.location_line(&user, path, line, &suffix, &record);
     }
     for (shown, (&test, &exact)) in tests.iter().enumerate() {
         if shown >= cap(TEST_LINES) {

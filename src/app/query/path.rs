@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::output::{Value, Writer};
-use super::show::condition;
+use super::show::condition_of_all;
 use super::{Filter, Index};
 use crate::domain::graph::EdgeKind;
 use crate::infra::store::derived::EdgeRecord;
@@ -398,7 +398,7 @@ pub fn render(
         let taken = pair.and_then(|(user, used)| {
             let (part, edge) = step(index, filter, user, used, hop.exact)?;
             let calls = matches!(edge.kind(), EdgeKind::Calls | EdgeKind::Tests);
-            let when = calls.then(|| condition(index, &mut writer, part, used, edge.line, &[]));
+            let when = calls.then(|| condition_of_all(index, &mut writer, (part, used), edge));
             // A class in several parts can hold the line in another file than the one shown.
             let elsewhere = index.path_of(part) != index.path_of(user);
             let file = elsewhere.then(|| index.path_of(part));

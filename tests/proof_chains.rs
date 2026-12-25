@@ -279,3 +279,83 @@ fn a_path_around_a_check_names_the_bypass() -> Result<(), Box<dyn Error>> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// A condition is named only if every line that reaches the callee stands behind it, and each
+/// dependent names the change that reaches it.
+#[test]
+fn dependents_name_their_line_condition_and_cause() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("proof-chains-impact")?;
+    fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.23\n")?;
+    fs::write(
+        root.join("app.go"),
+        "package app\n\nfunc one() {}\n\nfunc two() {}\n\nfunc guarded(on bool) {\n\tif on {\n\t\tone()\n\t}\n}\n\nfunc always(on bool) {\n\tif on {\n\t\tone()\n\t}\n\tone()\n}\n\nfunc other() { two() }\n\nfunc top() { guarded(true) }\n",
+    )?;
+    let impact = |names: &[&str]| -> Result<String, Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .arg("impact")
+            .args(names)
+            .arg("-C")
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let one = impact(&["one"])?;
+    for line in [
+        "< 1 guarded app.go:7 >9 if on\n",
+        "< 1 always :13 >15\n",
+        "< 2 top :22 >22 guarded\n",
+    ] {
+        assert!(one.contains(line), "{line}: {one}");
+    }
+    let both = impact(&["one", "two"])?;
+    for line in [" >9 one if on\n", " >15 one\n", "other :20 >20 two\n"] {
+        assert!(both.contains(line), "{line}: {both}");
+    }
+    let json = impact(&["one", "two", "--json"])?;
+    assert!(
+        json.contains("\"site\":9,\"kind\":\"calls\",\"via\":\"one\",\"when\":\"if on\""),
+        "{json}"
+    );
+    assert!(path(&root, "guarded", "one")?.ends_with(" >9 if on\n"));
+    assert!(path(&root, "always", "one")?.ends_with(" >15\n"));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A module that is loaded late and work handed to a goroutine are ways around a check too.
+#[test]
+fn a_bypass_can_load_late_or_run_beside() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("proof-chains-late")?;
+    fs::write(root.join("package.json"), "{\"type\":\"module\"}\n")?;
+    fs::write(
+        root.join("store.js"),
+        "export function save() { return 1 }\n",
+    )?;
+    fs::write(
+        root.join("app.js"),
+        "import { save } from './store.js'\nexport function check(x) { if (x) save() }\nexport async function handle(x) {\n  check(x)\n}\nexport async function late() {\n  const { save } = await import('./store.js')\n  save()\n}\n",
+    )?;
+    fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.23\n")?;
+    fs::write(
+        root.join("app.go"),
+        "package app\n\nfunc Guard() { Write() }\n\nfunc Write() {}\n\nfunc Serve() {\n\tGuard()\n\tgo work()\n}\n\nfunc work() { Write() }\n",
+    )?;
+    let around = |from: &str, to: &str, check: &str| -> Result<String, Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .args(["path", from, to, "--without", check, "-C"])
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    assert_eq!(around("handle", "save", "check")?, "");
+    assert_eq!(
+        around("late", "save", "check")?,
+        ". late app.js:6\n> save store.js:1 >8\n"
+    );
+    assert_eq!(
+        around("Serve", "Write", "Guard")?,
+        ". Serve app.go:7\n> work :12 >9 go\n> Write :5 >12\n"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
