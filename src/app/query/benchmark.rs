@@ -21,6 +21,7 @@ fn measure_query_compute() -> Result<(), Box<dyn Error>> {
     let index = open(&Store::new(store))?;
     let filter = Filter::new(&Options::default())?;
     let show_options = show::ShowOptions {
+        root: std::path::Path::new("."),
         depth: 1,
         all: false,
         sites: false,

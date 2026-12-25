@@ -182,6 +182,7 @@ mod rust_routes;
 mod salesforce;
 mod sections;
 pub mod sfc;
+pub mod site_guards;
 mod small_routes;
 #[cfg(feature = "lang-solidity")]
 mod solidity_types;

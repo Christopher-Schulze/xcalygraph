@@ -208,6 +208,7 @@ fn run_query(
                 query::closing_notes(index, filter, Some(root), args, &[node], json, budget(1200));
             let card = |all: bool, budget: usize| {
                 let show = query::show::ShowOptions {
+                    root,
                     depth: options.depth.unwrap_or(1),
                     all,
                     sites: options.all,

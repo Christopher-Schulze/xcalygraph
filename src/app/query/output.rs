@@ -1,7 +1,9 @@
 //! Budgeted output in the text and JSON Lines formats (`docs/documentation.md`, Output format).
 
+use crate::infra::scan::read_source;
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 /// Bytes per estimated token (`docs/documentation.md`, Command line, `--budget`).
 pub const BYTES_PER_TOKEN: usize = 3;
@@ -54,6 +56,10 @@ pub struct Writer {
     current_file: Option<String>,
     /// Path of the location line printed last: the next one in that file prints `:line` only.
     last_location: Option<String>,
+    /// The root whose sources say under which condition a caller runs something.
+    root: Option<PathBuf>,
+    /// The source read last, with its path.
+    source: Option<(String, String)>,
 }
 
 impl Writer {
@@ -70,7 +76,25 @@ impl Writer {
             full: false,
             current_file: None,
             last_location: None,
+            root: None,
+            source: None,
         }
+    }
+
+    /// From here on lines of callers name their conditions.
+    pub fn read_sources(&mut self, root: &Path) {
+        self.root = Some(root.to_owned());
+    }
+
+    /// The source of a file of the root; none if conditions are not asked for.
+    pub fn source(&mut self, path: &str) -> Option<&str> {
+        let root = self.root.as_ref()?;
+        if self.source.as_ref().is_none_or(|(known, _)| known != path) {
+            let content = read_source(&root.join(path)).ok()?;
+            let text = String::from_utf8_lossy(&content).into_owned();
+            self.source = Some((path.to_owned(), text));
+        }
+        self.source.as_ref().map(|(_, text)| text.as_str())
     }
 
     pub fn is_json(&self) -> bool {

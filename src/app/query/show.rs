@@ -1,6 +1,8 @@
 //! `show`: the card of one symbol or file (`docs/documentation.md`, Query semantics).
 
+use crate::extract::site_guards::guards;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use super::creation::{self, CREATING};
 use super::output::{Value, Writer};
@@ -24,7 +26,8 @@ struct EdgeDisplay<'a> {
     exact: bool,
 }
 
-pub struct ShowOptions {
+pub struct ShowOptions<'a> {
+    pub root: &'a Path,
     pub depth: usize,
     /// Lift the section caps.
     pub all: bool,
@@ -66,8 +69,9 @@ const OUTGOING: [EdgeKind; 9] = [
     EdgeKind::Embeds,
 ];
 
-pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) -> String {
+pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions<'_>) -> String {
     let mut writer = Writer::new(options.json, options.budget);
+    writer.read_sources(options.root);
     let cap = if options.all {
         usize::MAX
     } else {
@@ -798,8 +802,44 @@ fn write_edge(
     if more > 0 {
         record.push(("more", Value::Int(more as u64)));
     }
-    let suffix = format!("{suffix}{kind}{inferred}");
+    let condition = display
+        .used
+        .filter(|_| edge.kind() == EdgeKind::Calls && more == 0)
+        .and_then(|used| condition(index, writer, edge.node, used, line, &repeats));
+    if let Some(condition) = &condition {
+        record.push(("when", Value::Str(condition)));
+    }
+    let condition = condition
+        .as_ref()
+        .map_or(String::new(), |text| format!(" {text}"));
+    let suffix = format!("{suffix}{kind}{inferred}{condition}");
     writer.location_line(&prefix, path, line, &suffix, &record)
+}
+
+/// Under which condition a caller runs the used symbol, if all its lines have the same one.
+fn condition(
+    index: &Index,
+    writer: &mut Writer,
+    caller: u32,
+    used: u32,
+    line: u32,
+    repeats: &[u64],
+) -> Option<String> {
+    let (body, name) = match (index.node(caller), index.node(used)) {
+        (Node::Symbol(caller), Node::Symbol(used)) => {
+            (caller.line..caller.end_line, index.string(used.name))
+        }
+        (Node::File(_), Node::Symbol(used)) => (1..u32::MAX, index.string(used.name)),
+        _ => return None,
+    };
+    let file_type = index.file_of(caller).file_type()?;
+    let source = writer.source(index.path_of(caller))?;
+    let at = |line: u32| guards(file_type, source, body.clone(), line, name);
+    let first = at(line);
+    let same = repeats
+        .iter()
+        .all(|&line| u32::try_from(line).is_ok_and(|line| at(line) == first));
+    (same && !first.is_empty()).then(|| first.join(", "))
 }
 
 /// Further lines on which `edge.node` uses `used` with the certainty of the written line, and the

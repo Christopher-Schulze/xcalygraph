@@ -1499,6 +1499,35 @@ fn partial_types_are_joined_where_the_compiler_joins_them() -> TestResult {
     Ok(())
 }
 
+/// The card names the condition under which a caller runs the symbol; it follows the source.
+#[test]
+fn callers_name_their_conditions() -> TestResult {
+    let root = support::exclusive_dir("conditions")?;
+    let source = "package shop\n\nfunc stop() {}\n\nfunc run(ready bool) {\n\t// not ready\n\tif ready {\n\t\tstop()\n\t}\n}\n\nfunc always() { stop() }\n";
+    write(&root, &[("go.mod", "module shop\n"), ("shop.go", source)])?;
+    let ask = |arguments: &[&str]| -> io::Result<String> {
+        let output = support::command(BINARY, &root)
+            .args(["show", "shop.go::stop"])
+            .args(arguments)
+            .arg("-C")
+            .arg(&root)
+            .output()?;
+        String::from_utf8(output.stdout).map_err(io::Error::other)
+    };
+    let card = ask(&[])?;
+    assert!(card.contains("< run shop.go:8 if ready\n"), "{card}");
+    assert!(card.contains("< always :12\n"), "{card}");
+    assert!(ask(&["--json"])?.contains("\"when\":\"if ready\""));
+    // Another comment changes nothing, another predicate does.
+    let file = root.join("shop.go");
+    fs::write(&file, source.replace("// not ready", "// ready or not"))?;
+    assert_eq!(ask(&[])?, card);
+    fs::write(&file, source.replace("if ready", "if !ready"))?;
+    assert!(ask(&[])?.contains("< run shop.go:8 if !ready\n"));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// An address is the one that a client writes: it follows the routers over files, and what hangs
 /// nowhere says so.
 #[test]
