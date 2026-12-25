@@ -11,6 +11,7 @@ use crate::domain::encoding;
 use crate::domain::facts::{FLAG_ENTRY, FLAG_TEST, Facts, RefKind, SourceIdentityKind, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::EdgeKind;
+use crate::domain::role::Role;
 use crate::extract;
 use crate::infra::git;
 use crate::infra::scan::read_source;
@@ -1534,6 +1535,7 @@ fn render(
     // Further changed nodes that a direct dependent uses, with the line.
     let mut also: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     let mut tests: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut generated: BTreeSet<u32> = BTreeSet::new();
     for depth in 1..=options.depth.max(1) {
         let mut layer = Vec::new();
         // Surviving references to removed definitions are inferred direct dependents.
@@ -1551,7 +1553,12 @@ fn render(
                 }
             }
         }
-        for &node in &frontier {
+        // What uses generated code depends on what that was made from: nobody edits it, so it is
+        // no step and no line of its own.
+        let mut open = std::mem::take(&mut frontier);
+        let mut next_open = 0;
+        while let Some(&node) = open.get(next_open) {
+            next_open += 1;
             let chain_exact = exact_of[&node];
             // `authConfig.registerFn` that nobody calls by name: whoever gets the object may.
             if let Some(object) = passed_object(index, node)
@@ -1632,7 +1639,13 @@ fn render(
                         depth_of.insert(edge.node, depth);
                         exact_of.insert(edge.node, exact);
                         reason.insert(edge.node, Reason::Edge(node, *edge));
-                        layer.push(edge.node);
+                        let file = index.file_of(edge.node);
+                        if file.role() == Role::Gen && !target_nodes.contains(&edge.node) {
+                            generated.insert(index.file_index_of(edge.node));
+                            open.push(edge.node);
+                        } else {
+                            layer.push(edge.node);
+                        }
                     }
                 }
             }
@@ -1828,6 +1841,24 @@ fn render(
             }
         }
         writer.location_line(&user, path, line, &suffix, &record);
+    }
+    if !generated.is_empty() {
+        let files = generated.iter();
+        let paths = files.map(|&file| index.string(index.derived.files()[file as usize].path));
+        let first = paths.min().unwrap_or("");
+        let more = match generated.len() - 1 {
+            0 => String::new(),
+            more => format!(" +{more}"),
+        };
+        writer.line(
+            &format!("! generated from it: {first}{more}"),
+            &[
+                ("t", Value::Str("note")),
+                ("name", Value::Str("generated")),
+                ("path", Value::Str(first)),
+                ("count", Value::Int(generated.len() as u64)),
+            ],
+        );
     }
     for (shown, (&test, &exact)) in tests.iter().enumerate() {
         if shown >= cap(TEST_LINES) {

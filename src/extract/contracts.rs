@@ -164,6 +164,9 @@ pub fn proto(text: &str, facts: &mut Facts) {
         let words: Vec<&str> = code.split_whitespace().collect();
         let parent = stack.last().map(|(symbol, _)| *symbol);
         match words.as_slice() {
+            ["package", name] if parent.is_none() => {
+                facts.package = Some(name.trim_end_matches(';').into());
+            }
             ["message", name, ..] | ["enum", name, ..] | ["service", name, ..]
                 if code.ends_with('{') =>
             {

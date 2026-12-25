@@ -1226,7 +1226,8 @@ impl<'a> Index<'a> {
                 }
                 continue;
             }
-            let found = facts.symbols.iter().position(|symbol| {
+            let mut named = self.named_symbols(file, facts, segment);
+            let (found, _) = named.find(|(_, symbol)| {
                 symbol.kind() == SymKind::Mod
                     && *symbol.name == *segment
                     && (parent.is_none() || symbol.parent == parent)
@@ -1247,10 +1248,8 @@ impl<'a> Index<'a> {
             };
         }
         let module = parent?;
-        let members: Ids = facts
-            .symbols
-            .iter()
-            .enumerate()
+        let members: Ids = self
+            .named_symbols(file, facts, name)
             .filter(|(_, symbol)| symbol.parent == Some(module) && *symbol.name == *name)
             .map(|(local, _)| base + local as u32)
             .collect();

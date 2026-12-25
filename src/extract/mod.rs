@@ -188,6 +188,15 @@ mod small_routes;
 #[cfg(feature = "lang-solidity")]
 mod solidity_types;
 mod sql;
+#[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-php",
+    feature = "lang-ruby",
+    feature = "lang-swift",
+    feature = "lang-zig"
+))]
+pub mod sql_columns;
 mod sql_statements;
 mod sql_tokens;
 #[cfg(feature = "lang-swift")]
@@ -237,7 +246,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 334;
+const EXTRACTION_VERSION: u32 = 335;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -1080,12 +1089,12 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     // After every reader of routes: what declares an address asks for none.
     if let Some(file_type) = record.file_type
         && file_type.is_code()
-        && record.role != Role::Gen
         && parsed_with_grammar
         && !incomplete
     {
         outside_names::add(
             file_type,
+            record.role == Role::Gen,
             &String::from_utf8_lossy(content),
             &spans,
             &mut facts,

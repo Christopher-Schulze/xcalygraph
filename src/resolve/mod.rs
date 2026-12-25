@@ -100,7 +100,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 293;
+pub const RESOLVE_VERSION: u32 = 294;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3020,9 +3020,9 @@ impl<'a> Index<'a> {
             let head = qualifier.split('.').next().unwrap_or_default();
             if head.starts_with(|ch: char| ch.is_ascii_lowercase())
                 && imports.is_none_or(|imports| !imports.names.contains_key(head))
-                && self.facts(file).is_some_and(|facts| {
-                    !facts.bindings.iter().any(|binding| *binding.name == *head)
-                })
+                && self
+                    .facts(file)
+                    .is_some_and(|facts| !self.binds(file, facts, head))
             {
                 return None;
             }
@@ -3065,12 +3065,9 @@ impl<'a> Index<'a> {
         if rust
             && !qualifier.contains("::")
             && qualifier != "self"
-            && self.facts(file).is_some_and(|facts| {
-                !facts
-                    .bindings
-                    .iter()
-                    .any(|binding| *binding.name == *qualifier)
-            })
+            && self
+                .facts(file)
+                .is_some_and(|facts| !self.binds(file, facts, qualifier))
         {
             // A module named by one segment re-exports like one named by a path; a value of that
             // name is a receiver instead.
@@ -8573,6 +8570,16 @@ impl<'a> Index<'a> {
             name,
         )
         .map(|index| (index, &facts.symbols[index]))
+    }
+
+    /// Whether anything in the file binds `name`.
+    fn binds(&self, file: u32, facts: &Facts, name: &str) -> bool {
+        named_indices(
+            &self.named[file as usize].bindings,
+            facts.bindings.len(),
+            name,
+        )
+        .any(|index| *facts.bindings[index].name == *name)
     }
 
     /// Closest binding of `name` visible from `scope` at `line`.

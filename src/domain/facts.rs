@@ -561,6 +561,11 @@ pub const CPP_INITIALIZER: &str = "::initializer";
 /// `page` or nothing, with `?` where only a convention tells it.
 pub const ROUTE_USE: &str = "silphscope:route:";
 
+/// Purpose of a path that names a procedure of gRPC (`shop.CartService/AddItem`).
+pub const PROCEDURE: &str = "RPC";
+/// Purpose of a name that a generator took from `-- name: GetBook :one` of a `.sql` file.
+pub const NAMED_QUERY: &str = "QUERY";
+
 /// Qualifier of a key path read from an imported JSON file, followed by the name of the import.
 pub const JSON_READ: &str = "silphscope:json:";
 /// Qualifier of a string that is written like the key path of a configuration file.

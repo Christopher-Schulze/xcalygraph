@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package shop.v2;
+
+service PayService {
+    rpc Charge(Money) returns (Money) {}
+}
+
+message Money {
+    int64 units = 1;
+}

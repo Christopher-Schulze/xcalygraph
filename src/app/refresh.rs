@@ -21,7 +21,7 @@ use crate::infra::lock::{self, WriterLock};
 use crate::infra::scan;
 use crate::infra::store::container::{Kind, OpenError};
 use crate::infra::store::derived;
-use crate::infra::store::{self, Meta, SHARDS};
+use crate::infra::store::{self, Meta, PackedShard, SHARDS};
 use crate::resolve;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,7 +334,10 @@ fn write_derived(
                 .collect();
             let written = workspace
                 .store
-                .write_shard(shard, &entries)
+                .write_shard(
+                    shard,
+                    &PackedShard::new(&entries).map_err(AppError::index_io("pack facts"))?,
+                )
                 .map_err(AppError::index_io(format!("recover fact shard {shard:02}")))?;
             Ok((facts, written))
         })
@@ -712,8 +715,9 @@ fn write_shards(
                 .push((record, given.and_then(|(_, facts)| facts)));
         }
     }
-    // Shards are independent: deflating and writing them in parallel keeps every core busy across
-    // shard boundaries (a full build touches all 64).
+    // Shards are independent: packing and writing them in parallel keeps every core busy across
+    // shard boundaries. When all change, they become one file.
+    let whole = affected.len() == SHARDS;
     let work: Vec<_> = affected
         .into_iter()
         .map(|shard| (shard, members.remove(&shard).unwrap_or_default()))
@@ -774,18 +778,29 @@ fn write_shards(
                 .zip(facts.iter())
                 .map(|(record, facts)| (record.path.as_str(), record.hash, facts))
                 .collect();
+            let packed = PackedShard::new(&entries).map_err(AppError::index_io("pack facts"))?;
+            if whole {
+                return Ok((shard, 0, facts, Some(packed)));
+            }
             let written = store
-                .write_shard(shard, &entries)
+                .write_shard(shard, &packed)
                 .map_err(AppError::index_io(format!("write fact shard {shard:02}")))?;
-            Ok((shard, written, facts))
+            Ok((shard, written, facts, None))
         })
         .collect();
     let mut total = 0;
     let mut known = no_known_facts();
+    let mut all: Vec<PackedShard> = Vec::new();
     for result in written {
-        let (shard, bytes, facts) = result?;
+        let (shard, bytes, facts, packed) = result?;
         total += bytes;
         known[shard] = Some(facts);
+        all.extend(packed);
+    }
+    if whole {
+        total += store
+            .write_all_shards(&all)
+            .map_err(AppError::index_io("write facts"))?;
     }
     Ok((total, known))
 }
@@ -972,14 +987,14 @@ mod tests {
             Err(AppError::Stale("index stale"))
         ));
         let changed_shard = store::shard_of("f3.go");
-        let other = (0..40)
-            .map(|index| format!("f{index}.go"))
-            .find(|path| store::shard_of(path) != changed_shard)
-            .ok_or("no second shard")?;
-        let other_path = workspace
-            .store
-            .dir
-            .join(format!("facts/{:02}", store::shard_of(&other)));
+        let facts = workspace.store.dir.join("facts");
+        let names = || -> std::io::Result<BTreeSet<String>> {
+            std::fs::read_dir(&facts)?
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect()
+        };
+        assert_eq!(names()?, BTreeSet::from([store::BASE.to_owned()]));
+        let other_path = facts.join(store::BASE);
         let before = std::fs::metadata(&other_path)?.modified()?;
         let report = refresh(&workspace, Mode::Write)?;
         assert_eq!(
@@ -987,6 +1002,8 @@ mod tests {
             (1, 0, false)
         );
         assert_eq!(std::fs::metadata(&other_path)?.modified()?, before);
+        let single = format!("{changed_shard:02}");
+        assert_eq!(names()?, BTreeSet::from([single, store::BASE.to_owned()]));
         let entries = workspace
             .store
             .read_shard(changed_shard)
@@ -1004,6 +1021,10 @@ mod tests {
             .read_shard(changed_shard)
             .map_err(|e| e.to_string())?;
         assert!(entries.iter().all(|(path, _, _)| path != "f3.go"));
+        // A full build gathers every shard again.
+        std::fs::write(workspace.store.dir.join("files"), b"x")?;
+        assert!(refresh(&workspace, Mode::Write)?.rebuilt);
+        assert_eq!(names()?, BTreeSet::from([store::BASE.to_owned()]));
         Ok(())
     }
 
@@ -1061,10 +1082,7 @@ mod tests {
         let workspace = workspace(&dir);
         refresh(&workspace, Mode::Write)?;
         let records = workspace.store.read_files().map_err(|e| e.to_string())?;
-        let shard = workspace
-            .store
-            .dir
-            .join(format!("facts/{:02}", store::shard_of("a.go")));
+        let shard = workspace.store.dir.join("facts").join(store::BASE);
         let before = std::fs::read(&shard)?;
         std::fs::remove_file(workspace.root.join("a.go"))?;
         let changes = ChangeSet {
@@ -1077,6 +1095,8 @@ mod tests {
             .ok_or("expected source error")?;
         assert!(error.to_string().contains("read source a.go"));
         assert!(std::fs::read(shard)? == before);
+        let single = format!("facts/{:02}", store::shard_of("a.go"));
+        assert!(!workspace.store.dir.join(single).exists());
         Ok(())
     }
 
@@ -1088,10 +1108,7 @@ mod tests {
         let workspace = workspace(&dir);
         refresh(&workspace, Mode::Write)?;
         let records = workspace.store.read_files().map_err(|e| e.to_string())?;
-        let shard = workspace
-            .store
-            .dir
-            .join(format!("facts/{:02}", store::shard_of("a.go")));
+        let shard = workspace.store.dir.join("facts").join(store::BASE);
         let before = std::fs::read(&shard)?;
         dir.write("root/a.go", "package changed\n")?;
         let changes = ChangeSet {
@@ -1108,6 +1125,8 @@ mod tests {
                 .contains("source changed while indexing a.go")
         );
         assert!(std::fs::read(shard)? == before);
+        let single = format!("facts/{:02}", store::shard_of("a.go"));
+        assert!(!workspace.store.dir.join(single).exists());
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 //! reaches `GET /users/:id`. The address decides, a network lies between: always inferred.
 
 use super::{Index, Resolved};
-use crate::domain::facts::SymKind;
+use crate::domain::facts::{NAMED_QUERY, PROCEDURE, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{Confidence, Edge, EdgeKind};
 use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
@@ -112,6 +112,52 @@ fn matching(route: &[&str], path: &[&str]) -> Option<Vec<u8>> {
 }
 
 impl Index<'_> {
+    /// The declaration that generated code stands for: the procedure of a `.proto` file by package,
+    /// service and name, the query of a `.sql` file by its name.
+    fn generated_from(
+        &self,
+        file: u32,
+        request: &Request,
+        known: &HashMap<(bool, &str), Vec<u32>>,
+    ) -> Option<(u32, Confidence)> {
+        let procedure = request.method.as_str() == PROCEDURE;
+        let (service, name) = match procedure {
+            true => request.path.split_once('/')?,
+            false => ("", request.path.as_str()),
+        };
+        let mut found: Vec<u32> = known.get(&(procedure, name))?.clone();
+        if procedure {
+            let (package, service) = service.rsplit_once('.')?;
+            found.retain(|&id| {
+                let own = &self.symbols[id as usize];
+                let declared = self.symbols.get(own.parent as usize);
+                let stated = self
+                    .surface(own.file)
+                    .and_then(|surface| surface.package.as_deref());
+                declared.is_some_and(|it| it.name.as_str() == service) && stated == Some(package)
+            });
+        }
+        match found[..] {
+            [] => None,
+            [only] if procedure => Some((only, Confidence::Exact)),
+            [only] => Some((only, Confidence::Inferred)),
+            [first, ..] => {
+                let files = found.iter().map(|&id| self.symbols[id as usize].file);
+                let nearest = self.nearest(file, files);
+                let beside = found
+                    .iter()
+                    .copied()
+                    .find(|&id| Some(self.symbols[id as usize].file) == nearest);
+                // Copies of one `.proto` file are one contract.
+                let same = |id: &u32| {
+                    self.symbols[*id as usize].signature == self.symbols[first as usize].signature
+                };
+                let any = (procedure && found.iter().all(same)).then_some(first);
+                Some((beside.or(any)?, Confidence::Inferred))
+            }
+        }
+    }
+
     /// The files that a script or a Dart file loads, itself included; none if it loads no file of
     /// the tree and so asks a program that runs beside it.
     fn loaded(&self, file: u32) -> Option<HashSet<u32>> {
@@ -140,6 +186,20 @@ impl Index<'_> {
             (symbol.kind == SymKind::Op).then_some((id, symbol.name.as_str()))
         });
         let others = others.iter().map(|(id, name)| (*id, name.as_str()));
+        let mut declared: HashMap<(bool, &str), Vec<u32>> = HashMap::default();
+        for (id, symbol) in (0_u32..).zip(&self.symbols) {
+            let name = symbol.name.as_str();
+            match (symbol.kind, self.file_type(symbol.file)) {
+                (SymKind::Method, Some(FileType::Proto)) => {
+                    declared.entry((true, name)).or_default().push(id);
+                }
+                (SymKind::Op, Some(FileType::Sql)) => {
+                    let name = name.strip_prefix("query ").unwrap_or(name);
+                    declared.entry((false, name)).or_default().push(id);
+                }
+                _ => {}
+            }
+        }
         let mut routes: Vec<Route<'_>> = Vec::new();
         for (symbol, name) in own.chain(others) {
             let Some((method, path)) = name.split_once(' ') else {
@@ -170,7 +230,7 @@ impl Index<'_> {
             };
             by_head.entry(head).or_default().push(at);
         }
-        let declared: HashSet<(u32, u32)> = routes
+        let registered: HashSet<(u32, u32)> = routes
             .iter()
             .map(|route| &self.symbols[route.symbol as usize])
             .map(|symbol| (symbol.file, symbol.line))
@@ -182,8 +242,23 @@ impl Index<'_> {
             );
             let mut loaded: Option<Option<HashSet<u32>>> = None;
             for request in std::mem::take(&mut resolved.requests) {
+                if matches!(request.method.as_str(), PROCEDURE | NAMED_QUERY) {
+                    let target = self.generated_from(file, &request, &declared);
+                    resolved
+                        .edges
+                        .extend(target.map(|(target, confidence)| Edge {
+                            source: request.source,
+                            target,
+                            kind: EdgeKind::Uses,
+                            confidence,
+                            line: request.line,
+                            byte: request.byte,
+                            owner: 0,
+                        }));
+                    continue;
+                }
                 // `router.get("/users", list)` declares the route.
-                if declared.contains(&(file, request.line)) {
+                if registered.contains(&(file, request.line)) {
                     continue;
                 }
                 let path = parts(&request.path);

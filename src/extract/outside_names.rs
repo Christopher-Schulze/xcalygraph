@@ -5,7 +5,9 @@
 
 use super::constant_reads::Scopes;
 use super::engine::Spans;
-use crate::domain::facts::{CONFIG_READ, Facts, NO_ARITY, ROUTE_USE, Ref, RefKind, SymKind};
+use crate::domain::facts::{
+    CONFIG_READ, Facts, NAMED_QUERY, NO_ARITY, PROCEDURE, ROUTE_USE, Ref, RefKind, SymKind,
+};
 use crate::domain::filetype::FileType;
 
 const METHODS: [&str; 7] = ["get", "post", "put", "patch", "delete", "head", "options"];
@@ -40,7 +42,13 @@ const LOADING: [&str; 6] = [
 const LONGEST: usize = 200;
 
 /// Adds the addresses and keys that a source names.
-pub(super) fn add(file_type: FileType, text: &str, spans: &Spans, facts: &mut Facts) {
+pub(super) fn add(
+    file_type: FileType,
+    generated: bool,
+    text: &str,
+    spans: &Spans,
+    facts: &mut Facts,
+) {
     let mut found: Vec<Ref> = Vec::new();
     let mut push = |name: String, qualifier: String, kind: RefKind, byte: usize| {
         found.push(Ref {
@@ -58,10 +66,15 @@ pub(super) fn add(file_type: FileType, text: &str, spans: &Spans, facts: &mut Fa
         file_type,
         FileType::JavaScript | FileType::TypeScript | FileType::Vue | FileType::Svelte
     );
-    if !script {
+    // Generated code says which remote procedure and which query it stands for.
+    procedures(text, &mut push);
+    queries(text, &mut push);
+    if !script && !generated {
         requests(file_type, text, &mut push);
     }
-    keys(text, &mut push);
+    if !generated {
+        keys(text, &mut push);
+    }
     if found.is_empty() {
         return;
     }
@@ -96,6 +109,74 @@ fn commented(text: &str, at: usize) -> bool {
     ["//", "#", "*", "/*", "--"]
         .iter()
         .any(|sign| line.starts_with(sign) && !line.starts_with("#["))
+}
+
+/// `"/shop.CartService/AddItem"`: the path of a procedure of gRPC.
+fn procedures(text: &str, push: &mut impl FnMut(String, String, RefKind, usize)) {
+    let bytes = text.as_bytes();
+    for at in memchr::memchr_iter(b'/', bytes) {
+        let quote = at.checked_sub(1).and_then(|before| bytes.get(before));
+        let Some(&quote @ (b'"' | b'\'')) = quote else {
+            continue;
+        };
+        let length = memchr::memchr(quote, &bytes[at..bytes.len().min(at + LONGEST)]);
+        let Some(path) = length.and_then(|length| text.get(at + 1..at + length)) else {
+            continue;
+        };
+        let Some((service, method)) = path.split_once('/') else {
+            continue;
+        };
+        let word = |text: &str| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|it| it.is_ascii_alphanumeric() || it == b'_')
+        };
+        let declared = service
+            .rsplit_once('.')
+            .is_some_and(|(_, name)| name.starts_with(|first: char| first.is_ascii_uppercase()));
+        if declared && word(method) && service.split('.').all(word) {
+            push(
+                path.to_owned(),
+                format!("{ROUTE_USE}{PROCEDURE}"),
+                RefKind::Value,
+                at - 1,
+            );
+        }
+    }
+}
+
+/// `-- name: GetBook :one` in the text of a query that a generator copied from a `.sql` file.
+fn queries(text: &str, push: &mut impl FnMut(String, String, RefKind, usize)) {
+    for at in memchr::memmem::find_iter(text.as_bytes(), QUERY_NAME.as_bytes()) {
+        let sign = text[..at].trim_end();
+        let sign = ["--", "/*", "#"].iter().find(|it| sign.ends_with(**it));
+        let start = sign.and_then(|sign| text[..at].rfind(sign));
+        if let Some(name) = start.and_then(|start| query_name(&text[start..])) {
+            push(
+                name.to_owned(),
+                format!("{ROUTE_USE}{NAMED_QUERY}"),
+                RefKind::Value,
+                at,
+            );
+        }
+    }
+}
+
+const QUERY_NAME: &str = "name: ";
+
+/// The name in a comment `-- name: GetBook :one` or `/* name: GetBook :one */`.
+pub(super) fn query_name(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let comment = ["--", "/*", "#"]
+        .iter()
+        .find_map(|sign| line.strip_prefix(sign))?;
+    let rest = comment.trim_start().strip_prefix(QUERY_NAME)?;
+    let (name, rest) = rest.split_once(' ')?;
+    let plain = name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    (plain && !name.is_empty() && rest.starts_with(':')).then_some(name)
 }
 
 fn requests(
@@ -489,7 +570,7 @@ mod tests {
 
     fn named(file_type: FileType, source: &str) -> Vec<String> {
         let mut facts = Facts::default();
-        add(file_type, source, &Spans::default(), &mut facts);
+        add(file_type, false, source, &Spans::default(), &mut facts);
         let said = |it: &Ref| {
             let qualifier = it.qualifier.as_deref().unwrap_or_default();
             match qualifier.strip_prefix(ROUTE_USE) {
@@ -593,6 +674,24 @@ mod tests {
             (Elixir, "conn |> post(\"/pages\", x)", "POST? /pages"),
             (Python, "router.add('GET', '/wave', service.wave)", ""),
             (Python, "@Route.get('/wave')", ""),
+            (
+                Go,
+                "const GetCart = \"/shop.v1.CartService/GetCart\"",
+                "RPC shop.v1.CartService/GetCart",
+            ),
+            (
+                Go,
+                "const get = `-- name: GetBook :one\nSELECT 1`",
+                "QUERY GetBook",
+            ),
+            (Go, "x := \"/a.b/c\"", ""),
+            (
+                Go,
+                "const get = `/* name: GetBook :one */\nSELECT 1`",
+                "QUERY GetBook",
+            ),
+            (Go, "// -- name: x", ""),
+            (Go, "x := `name: GetBook :one`", ""),
             // No request
             (Python, "# client.get('/users')", ""),
             (Python, "open('/etc/hosts')", ""),

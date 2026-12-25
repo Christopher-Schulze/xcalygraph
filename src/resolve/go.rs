@@ -3,6 +3,9 @@
 use super::Ids;
 use super::*;
 
+/// A method of an interface: name, number of parameters, symbol.
+type Asked<'n> = (&'n str, usize, u32);
+
 impl<'a> Index<'a> {
     /// Members promoted from embedded types at the shallowest embedding depth where
     /// the name is decided. A field at that depth shadows deeper methods; methods of
@@ -115,8 +118,53 @@ impl<'a> Index<'a> {
         let _ = file;
     }
 
+    /// Whether no type of the project in the signature of `asked` is another declaration of the
+    /// same name in the method of the type: generated clients of several services look alike.
+    fn go_same_types(&self, type_symbol: u32, name: &str, asked: u32) -> bool {
+        let symbol = &self.symbols[type_symbol as usize];
+        let scope = self.scope_ids[self.module_of(symbol.file) as usize];
+        let key = (scope, symbol.name.as_str(), name);
+        let Some(&[own]) = self.methods.get(&key).map(|methods| methods.as_slice()) else {
+            return true;
+        };
+        let asked = self.go_signature_types(asked);
+        let own = self.go_signature_types(own);
+        asked.iter().all(|(name, declared)| {
+            own.iter()
+                .all(|(other, own)| other != name || own == declared)
+        })
+    }
+
+    /// The types of the project that a signature names, with their declaration.
+    fn go_signature_types(&self, method: u32) -> Vec<(&'a str, u32)> {
+        let symbol = &self.symbols[method as usize];
+        let imports = &self.file_imports[symbol.file as usize].names;
+        let signature = symbol.signature.as_str();
+        let named = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '.');
+        let mut found = Vec::new();
+        for word in signature.split(|ch: char| !named(ch)) {
+            let (module, name) = match word.trim_matches('.').rsplit_once('.') {
+                Some((package, name)) => match imports.get(package) {
+                    Some(&Target::Module(module)) => (module, name),
+                    _ => continue,
+                },
+                None => (self.module_of(symbol.file), word),
+            };
+            let Some((&known, ids)) = self.types_by_name.get_key_value(name) else {
+                continue;
+            };
+            // An alias can stand for the type of the other side.
+            let declared = ids.iter().copied().find(|&id| {
+                let declared = &self.symbols[id as usize];
+                declared.kind != SymKind::Alias && self.module_of(declared.file) == module
+            });
+            found.extend(declared.map(|id| (known, id)));
+        }
+        found
+    }
+
     pub(super) fn go_structural_implementations(&self) -> Vec<(u32, u32, Confidence, u32)> {
-        let mut interfaces: Vec<(u32, Vec<(&str, usize)>)> = Vec::new();
+        let mut interfaces: Vec<(u32, Vec<Asked>)> = Vec::new();
         let mut concrete: Ids = Ids::new();
         for (id, symbol) in self.symbols.iter().enumerate() {
             if self.file_type(symbol.file) != Some(FileType::Go) {
@@ -124,11 +172,14 @@ impl<'a> Index<'a> {
             }
             match symbol.kind {
                 SymKind::Iface => {
-                    let methods: Vec<(&str, usize)> = self
-                        .symbols
-                        .iter()
-                        .filter(|child| child.parent == id as u32 && child.kind == SymKind::Method)
-                        .map(|child| (child.name.as_str(), param_count(&child.signature)))
+                    let methods: Vec<Asked> = (0_u32..)
+                        .zip(&self.symbols)
+                        .filter(|(_, child)| {
+                            child.parent == id as u32 && child.kind == SymKind::Method
+                        })
+                        .map(|(method, child)| {
+                            (child.name.as_str(), param_count(&child.signature), method)
+                        })
                         .collect();
                     if !methods.is_empty() {
                         interfaces.push((id as u32, methods));
@@ -187,7 +238,10 @@ impl<'a> Index<'a> {
                 }
                 if methods
                     .iter()
-                    .all(|(name, params)| self.go_provides(type_symbol, set, name, *params))
+                    .all(|(name, params, _)| self.go_provides(type_symbol, set, name, *params))
+                    && methods
+                        .iter()
+                        .all(|&(name, _, method)| self.go_same_types(type_symbol, name, method))
                 {
                     let line = self.symbols[type_symbol as usize].line;
                     pairs.push((type_symbol, *interface, Confidence::Inferred, line));

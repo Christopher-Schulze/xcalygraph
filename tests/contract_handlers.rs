@@ -107,3 +107,62 @@ fn graphql_resolve_prefix_in_resolver_file_keeps_edge() -> Result<(), Box<dyn Er
     assert!(line.contains("resolveUser"), "{line}");
     Ok(())
 }
+
+/// The generated clients of a contract are no step of their own: `impact` of a procedure names the
+/// code that calls it, in every service, and a query of a `.sql` file the code behind it.
+#[test]
+fn impact_passes_through_generated_code() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("generated-clients")?;
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/resolve/generated-clients");
+    copy(&source, &root)?;
+    let ask = |args: &[&str]| -> Result<String, Box<dyn Error>> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
+            .args(args)
+            .arg("-C")
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let text = ask(&["impact", "protos/shop.proto:6"])?;
+    for line in [
+        "< 1 chargeCard checkout/main.go:9? >10\n",
+        "< 1 payNow web/main.go:9? >10\n",
+        "! generated from it: checkout/genproto/shop_grpc.pb.go +1\n",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert!(!text.contains("payServiceClient"), "{text}");
+    // Another package has the same service and is another contract.
+    let other = ask(&["impact", "other/shop.proto:6"])?;
+    assert!(!other.contains("chargeCard"), "{other}");
+    // Types of the same name in two services make no client of the other one.
+    let card = ask(&["show", "chargeCard"])?;
+    assert!(
+        card.contains("checkout/genproto") && !card.contains("web/genproto"),
+        "{card}"
+    );
+    let column = ask(&["show", "books.isbn"])?;
+    assert_eq!(
+        column,
+        "db/schema.sql:3 field books.isbn\nisbn text\nw query AddBook db/query.sql:6\nw addBook db/query.sql.go:13\nr query GetBook db/query.sql:3\nr getBook db/query.sql.go:7\n"
+    );
+    let id = ask(&["show", "books.id"])?;
+    assert!(id.contains("r query GetBook db/query.sql:2\n"), "{id}");
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}

@@ -315,9 +315,20 @@ pub fn export_alias(
         }
         _ => (None, name),
     };
+    let table = store
+        .read_files()
+        .map_err(|error| AppError::Invalid(format!("cannot read index file records: {error}")))?;
+    let mut expected: Vec<Vec<(&str, u128)>> = vec![Vec::new(); crate::infra::store::SHARDS];
+    for record in table.iter().filter(|record| record.role.is_extracted()) {
+        let shard = crate::infra::store::shard_of(&record.path);
+        expected[shard].push((&record.path, record.hash));
+    }
     let mut found = Vec::new();
-    for shard in 0..crate::infra::store::SHARDS {
-        if path.is_some_and(|path| crate::infra::store::shard_of(path) != shard) {
+    for (shard, expected) in expected.iter().enumerate() {
+        // A shard without files answers nothing, and an update never writes it again.
+        if expected.is_empty()
+            || path.is_some_and(|path| crate::infra::store::shard_of(path) != shard)
+        {
             continue;
         }
         let records = store.read_shard(shard).map_err(|error| {
@@ -325,6 +336,12 @@ pub fn export_alias(
                 "fact shard {shard:02} cannot be read ({error}); run 'silphscope index'"
             ))
         })?;
+        let known = records.iter().map(|(path, hash, _)| (path.as_str(), *hash));
+        if !known.eq(expected.iter().copied()) {
+            return Err(AppError::RecoverFacts(format!(
+                "fact shard {shard:02} does not match indexed sources; run 'silphscope index'"
+            )));
+        }
         for (file, _, facts) in records {
             if path.is_some_and(|path| path != file) {
                 continue;

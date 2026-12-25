@@ -13,12 +13,12 @@ use super::error::AppError;
 use super::workspace::{self, LOCAL_DIR};
 use crate::cli::Options;
 use crate::infra::store::container::{Container, FORMAT_VERSION, Kind};
-use crate::infra::store::{self, SHARDS, Store};
+use crate::infra::store::{self, Store};
 use crate::infra::{file_access, lock};
 
 /// Formats whose envelope and meta encoding this binary reads for ownership checks.
 /// image-only changes keep old formats readable for cleanup.
-const CLEANUP_FORMATS: [u32; 3] = [FORMAT_VERSION, 36, 35];
+const CLEANUP_FORMATS: [u32; 4] = [FORMAT_VERSION, 37, 36, 35];
 
 struct Entry {
     dir: PathBuf,
@@ -431,9 +431,7 @@ fn owned_shards(dir: &Path, version: u32) -> bool {
         let Some(name) = name.to_str() else {
             return false;
         };
-        if name.len() != 2
-            || !name.bytes().all(|byte| byte.is_ascii_digit())
-            || !name.parse::<usize>().is_ok_and(|shard| shard < SHARDS)
+        if (name != store::BASE && store::shard_named(name).is_none())
             || !owned_container(&entry.path(), Kind::Facts, version)
         {
             return false;

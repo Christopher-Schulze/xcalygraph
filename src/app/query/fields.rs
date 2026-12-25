@@ -9,11 +9,12 @@ use rayon::prelude::*;
 use super::output::{Value, Writer};
 use super::{Filter, Index, Node};
 use crate::domain::corpus::FileRecord as CorpusRecord;
-use crate::domain::facts::{self, Facts};
+use crate::domain::facts::{self, Facts, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::EdgeKind;
 use crate::domain::role::Role;
 use crate::extract::field_uses::{Access, FieldUse, Receiver, reads_bare_fields, uses};
+use crate::extract::sql_columns;
 use crate::infra::scan::read_source;
 
 /// Lines per section without `--all`.
@@ -67,7 +68,7 @@ pub fn lookup(index: &Index, filter: &Filter, root: &Path, name: &str) -> Vec<Fi
                 let mut parts = index.derived.interface_parts(node);
                 parts.any(|part| index.file_index_of(part) == file)
             };
-            is_type(index, node) && inside.is_none_or(held)
+            (is_type(index, node) || is_table(index, node)) && inside.is_none_or(held)
         });
         found
     });
@@ -131,6 +132,96 @@ pub fn lookup(index: &Index, filter: &Filter, root: &Path, name: &str) -> Vec<Fi
 
 fn is_type(index: &Index, node: u32) -> bool {
     matches!(index.node(node), Node::Symbol(symbol) if symbol.kind().is_type())
+}
+
+/// A table or view of SQL, whose fields are its columns.
+fn is_table(index: &Index, node: u32) -> bool {
+    matches!(index.node(node), Node::Symbol(symbol) if symbol.kind() == SymKind::Table)
+}
+
+/// Where a field is used, with the sources that say it.
+struct Uses {
+    sources: Vec<Source>,
+    found: Vec<(u32, u32, FieldUse, Match)>,
+    /// `SELECT *`: places that take every column.
+    whole: Vec<(u32, u32)>,
+    declaration: Option<(u32, u32)>,
+}
+
+/// The statements that name a column, from the files that use its table.
+fn column_uses(index: &Index, filter: &Filter, root: &Path, field: &Field) -> Uses {
+    let own = index.file_index_of(field.owner);
+    let users = index.derived.incoming(field.owner).iter();
+    let mut files: BTreeSet<u32> = users.map(|edge| index.file_index_of(edge.node)).collect();
+    files.insert(own);
+    let table = match index.node(field.owner) {
+        Node::Symbol(symbol) => index.string(symbol.name),
+        Node::File(_) => "",
+    };
+    let mut all = Uses {
+        sources: Vec::new(),
+        found: Vec::new(),
+        whole: Vec::new(),
+        declaration: None,
+    };
+    for file in files {
+        let record = &index.derived.files()[file as usize];
+        let Some(file_type) = record.file_type() else {
+            continue;
+        };
+        let Ok(content) = read_source(&root.join(index.string(record.path))) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&content).into_owned();
+        if file == own {
+            all.declaration = declared_column(index, field, &text).map(|line| (file, line));
+        }
+        if filter.file(index, record) {
+            for found in sql_columns::uses(file_type, &text, table, &field.name) {
+                if found.all {
+                    all.whole.push((file, found.line));
+                    continue;
+                }
+                let node = innermost(index, file, found.line).unwrap_or(u32::MAX);
+                let certainty = match found.sure {
+                    true => Match::Exact,
+                    false => Match::Inferred,
+                };
+                let place = FieldUse {
+                    line: found.line,
+                    receiver: Receiver::Own,
+                    access: found.access,
+                    declares: false,
+                    called: false,
+                };
+                all.found.push((file, node, place, certainty));
+            }
+        }
+        all.sources.push(Source {
+            file,
+            code: None,
+            text,
+            uses: Vec::new(),
+        });
+    }
+    all
+}
+
+/// The line inside of `CREATE TABLE` that starts with the name of the column.
+fn declared_column(index: &Index, field: &Field, text: &str) -> Option<u32> {
+    let Node::Symbol(table) = index.node(field.owner) else {
+        return None;
+    };
+    let lines = (1_u32..).zip(text.lines());
+    let inside = lines.filter(|(line, _)| (table.line..=table.end_line).contains(line));
+    let named = |text: &str| {
+        let words = text.split(|ch: char| !ch.is_alphanumeric() && ch != '_');
+        words.into_iter().any(|word| word == field.name)
+    };
+    inside
+        .filter(|(_, text)| named(text))
+        .map(|(line, _)| line)
+        .next()
 }
 
 /// The files of the languages of a field, or of all, that hold its name, with its uses.
@@ -369,6 +460,10 @@ pub fn render(
     json: bool,
     budget: usize,
 ) -> String {
+    if is_table(index, field.owner) {
+        let uses = column_uses(index, filter, root, field);
+        return write_card(index, filter, field, uses, all, json, budget);
+    }
     let language = index.file_of(field.owner).file_type();
     let mut related = above(index, field.owner);
     related.extend(reach(index, field.owner, |node| {
@@ -397,6 +492,30 @@ pub fn render(
                 .flat_map_iter(|source| context.matches(source)),
         );
     }
+    let uses = Uses {
+        sources,
+        found,
+        whole: Vec::new(),
+        declaration,
+    };
+    write_card(index, filter, field, uses, all, json, budget)
+}
+
+fn write_card(
+    index: &Index,
+    filter: &Filter,
+    field: &Field,
+    uses: Uses,
+    all: bool,
+    json: bool,
+    budget: usize,
+) -> String {
+    let Uses {
+        sources,
+        found,
+        whole,
+        declaration,
+    } = uses;
     let mut writer = Writer::new(json, budget);
     let owner_path = index.path_of(field.owner);
     let label = format!("{}.{}", index.label(field.owner), field.name);
@@ -552,6 +671,25 @@ pub fn render(
             field.name,
             places.join(" ")
         ));
+    } else if !whole.is_empty() {
+        let places: Vec<String> = whole
+            .iter()
+            .take(OPEN_PLACES)
+            .map(|&(file, line)| {
+                let path = index.string(index.derived.files()[file as usize].path);
+                format!("{path}:{line}")
+            })
+            .collect();
+        let more = match whole.len() - places.len() {
+            0 => String::new(),
+            rest => format!(" +{rest}"),
+        };
+        note(format!(
+            "! read with every column (*): {}{more}",
+            places.join(" ")
+        ));
+    } else if !used && is_table(index, field.owner) {
+        note("! no indexed statement names it, properties of an ORM are not read".to_owned());
     } else if !used {
         note("! no use in the indexed sources, reflection and external use unknown".to_owned());
     }

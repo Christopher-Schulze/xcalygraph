@@ -210,6 +210,55 @@ fn corrupt(path: &Path, kind: &str) -> io::Result<()> {
     fs::write(path, image)
 }
 
+/// Writes every shard of the common file as a file of its own beside it, as updates do: a header,
+/// the ranges of two sections, the sections and their block checksums (documentation, index files).
+fn split_shards(derived: &Path) -> TestResult {
+    let facts = derived.parent().ok_or("missing index store")?.join("facts");
+    let base = fs::read(facts.join("base"))?;
+    let number = |at: usize| -> Result<usize, Box<dyn Error>> {
+        Ok(usize::try_from(u64::from_le_bytes(
+            base[at..at + 8].try_into()?,
+        ))?)
+    };
+    let section = |index: usize| -> Result<&[u8], Box<dyn Error>> {
+        let (start, len) = (number(64 + index * 16)?, number(72 + index * 16)?);
+        Ok(&base[start..start + len])
+    };
+    let align = |len: usize| len.div_ceil(64) * 64;
+    for shard in 0..64 {
+        let mut blocks: Vec<u8> = Vec::new();
+        let mut directory: Vec<u8> = Vec::new();
+        let mut body: Vec<u8> = Vec::new();
+        for part in [section(2 * shard)?, section(2 * shard + 1)?] {
+            directory.extend_from_slice(&((128 + body.len()) as u64).to_le_bytes());
+            directory.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            body.extend_from_slice(part);
+            body.resize(align(body.len()), 0);
+            blocks.extend_from_slice(&(part.len().div_ceil(65536) as u32).to_le_bytes());
+            for block in part.chunks(65536) {
+                let sum = xxhash_rust::xxh3::xxh3_64(block);
+                blocks.extend_from_slice(&sum.to_le_bytes());
+            }
+        }
+        directory.extend_from_slice(&((128 + body.len()) as u64).to_le_bytes());
+        directory.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
+        directory.resize(64, 0);
+        let mut image = base[..16].to_vec();
+        image.extend_from_slice(&2_u32.to_le_bytes());
+        image.resize(64, 0);
+        image.extend_from_slice(&directory);
+        image.extend_from_slice(&body);
+        image.extend_from_slice(&blocks);
+        image.resize(align(image.len()), 0);
+        let payload = (image.len() - 64) as u64;
+        image[24..32].copy_from_slice(&payload.to_le_bytes());
+        image[32..40].copy_from_slice(&xxhash_rust::xxh3::xxh3_64(&blocks).to_le_bytes());
+        image[40..48].copy_from_slice(&xxhash_rust::xxh3::xxh3_64(&directory).to_le_bytes());
+        fs::write(facts.join(format!("{shard:02}")), image)?;
+    }
+    Ok(())
+}
+
 fn fact_shard(path: &Path, source: &str) -> io::Result<PathBuf> {
     let shard = xxhash_rust::xxh3::xxh3_64(source.as_bytes()) % 64;
     let store = path
@@ -468,6 +517,7 @@ fn derived_recovery_never_publishes_graph_missing_per_file_facts() -> TestResult
     let base = fixture.work.0.join("index");
     assert_success(&fixture.run(&["index"], Some(&base))?);
     let path = derived(&base)?;
+    split_shards(&path)?;
     let shard = xxhash_rust::xxh3::xxh3_64(b"lib.rs") % 64;
     let facts = path.parent().ok_or("missing index store")?.join("facts");
     let empty = fs::read(facts.join(format!("{:02}", (shard + 1) % 64)))?;
@@ -565,9 +615,13 @@ fn impact_diff_recovers_or_reports_every_damaged_required_shard() -> TestResult 
         let current_store = current_derived
             .parent()
             .ok_or("missing current index directory")?;
+        split_shards(&current_derived)?;
         let damaged_shard = fact_shard(&current_derived, caller)?;
         match damage {
-            "missing" => fs::remove_file(&damaged_shard)?,
+            "missing" => {
+                fs::remove_file(&damaged_shard)?;
+                fs::remove_file(current_store.join("facts/base"))?;
+            }
             "corrupt" => fs::write(&damaged_shard, b"corrupt shard")?,
             "incomplete" => {
                 let empty = (0..64)
@@ -591,6 +645,7 @@ fn impact_diff_recovers_or_reports_every_damaged_required_shard() -> TestResult 
                 )?;
                 let alternate_index = fixture.work.0.join("alternate-index");
                 assert_success(&fixture.run_at(&alternate, &["index"], Some(&alternate_index))?);
+                split_shards(&derived(&alternate_index)?)?;
                 let alternate_shard = fact_shard(&derived(&alternate_index)?, caller)?;
                 fs::copy(alternate_shard, &damaged_shard)?;
             }
@@ -732,6 +787,8 @@ fn wrong_generation_shard_cannot_contaminate_a_rebuilt_graph() -> TestResult {
     )?;
     let alternate_index = fixture.work.0.join("alternate-index");
     assert_success(&fixture.run_at(&alternate, &["index"], Some(&alternate_index))?);
+    split_shards(&derived(&alternate_index)?)?;
+    split_shards(&derived(&base)?)?;
     let foreign_shard = fact_shard(&derived(&alternate_index)?, &caller)?;
     let current_shard = fact_shard(&derived(&base)?, &caller)?;
     fs::copy(foreign_shard, current_shard)?;
@@ -758,6 +815,116 @@ fn wrong_generation_shard_cannot_contaminate_a_rebuilt_graph() -> TestResult {
     Ok(())
 }
 
+/// The common file still holds the facts from before an update whose own shard is gone.
+#[test]
+fn an_outdated_common_shard_never_answers_for_a_lost_update() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("part.rs"), "pub fn part_old() {}\n")?;
+    let index = fixture.work.0.join("index");
+    assert_success(&fixture.run(&["index"], Some(&index))?);
+    fs::write(fixture.root.join("part.rs"), "pub fn part_new() {}\n")?;
+    assert_success(&fixture.run(&["index"], Some(&index))?);
+    let path = derived(&index)?;
+    fs::remove_file(fact_shard(&path, "part.rs")?)?;
+    fs::write(fixture.root.join("later.rs"), "pub fn later() {}\n")?;
+    assert_success(&fixture.run(&["index"], Some(&index))?);
+    let fresh = fixture.work.0.join("fresh-index");
+    assert_success(&fixture.run(&["index"], Some(&fresh))?);
+    assert!(canonical_derived(&path)? == canonical_derived(&derived(&fresh)?)?);
+    Ok(())
+}
+
+/// A name that nothing declares is no match, also when a shard without files is unreadable.
+#[test]
+fn an_unknown_name_needs_no_empty_shard() -> TestResult {
+    let fixture = Fixture::new()?;
+    let index = fixture.work.0.join("index");
+    assert_success(&fixture.run(&["index"], Some(&index))?);
+    let path = derived(&index)?;
+    split_shards(&path)?;
+    let used: Vec<PathBuf> = ["lib.rs", "Cargo.toml"]
+        .into_iter()
+        .map(|name| fact_shard(&path, name))
+        .collect::<Result<_, _>>()?;
+    let facts = path.parent().ok_or("missing index store")?.join("facts");
+    fs::remove_file(facts.join("base"))?;
+    for shard in 0..64 {
+        let shard = facts.join(format!("{shard:02}"));
+        if !used.contains(&shard) {
+            fs::remove_file(shard)?;
+        }
+    }
+    let output = fixture.run(&["show", "NothingDeclaresThis"], Some(&index))?;
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// The common file of all shards: damaged, cut, missing or of another tree, with and without
+/// shards of their own beside it, an index always becomes the one of a fresh build.
+#[test]
+fn a_damaged_common_shard_file_recovers_to_a_fresh_graph() -> TestResult {
+    for damage in ["missing", "corrupt", "cut", "payload", "foreign"] {
+        for updated in [false, true] {
+            let fixture = Fixture::new()?;
+            for number in 0..8 {
+                fs::write(
+                    fixture.root.join(format!("part_{number}.rs")),
+                    format!("pub fn part_{number}() {{}}\n"),
+                )?;
+            }
+            let index = fixture.work.0.join("index");
+            assert_success(&fixture.run(&["index"], Some(&index))?);
+            if updated {
+                fs::write(fixture.root.join("part_0.rs"), "pub fn part_new() {}\n")?;
+                assert_success(&fixture.run(&["index"], Some(&index))?);
+            }
+            let path = derived(&index)?;
+            let base = path
+                .parent()
+                .ok_or("missing index store")?
+                .join("facts/base");
+            let image = fs::read(&base)?;
+            match damage {
+                "missing" => fs::remove_file(&base)?,
+                "corrupt" => fs::write(&base, b"corrupt")?,
+                "cut" => fs::write(&base, &image[..image.len() / 2])?,
+                "payload" => {
+                    // Behind the header and the ranges of 129 sections.
+                    let mut image = image;
+                    let start = 64 + 129 * 16;
+                    for byte in image[start..].iter_mut().step_by(97) {
+                        *byte ^= 0x55;
+                    }
+                    fs::write(&base, image)?;
+                }
+                _ => {
+                    let other = Fixture::new()?;
+                    fs::write(other.root.join("part_1.rs"), "pub fn foreign() {}\n")?;
+                    let foreign = other.work.0.join("index");
+                    assert_success(&other.run(&["index"], Some(&foreign))?);
+                    let foreign = derived(&foreign)?;
+                    let foreign = foreign.parent().ok_or("missing index store")?;
+                    fs::copy(foreign.join("facts/base"), &base)?;
+                }
+            }
+            fs::write(fixture.root.join("part_7.rs"), "pub fn part_last() {}\n")?;
+            assert_success(&fixture.run(&["index"], Some(&index))?);
+            let fresh = fixture.work.0.join("fresh-index");
+            assert_success(&fixture.run(&["index"], Some(&fresh))?);
+            assert!(
+                canonical_derived(&path)? == canonical_derived(&derived(&fresh)?)?,
+                "{damage} {updated}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn damaged_unrelated_shards_recover_to_a_fresh_graph() -> TestResult {
     for damage in ["missing", "compression", "missing-fact", "corrupt"] {
@@ -781,6 +948,7 @@ fn damaged_unrelated_shards_recover_to_a_fresh_graph() -> TestResult {
             let base = fixture.work.0.join("index");
             assert_success(&fixture.run(&["index"], Some(&base))?);
             let path = derived(&base)?;
+            split_shards(&path)?;
             let damaged = fact_shard(&path, "lib.rs")?;
             let stable = fact_shard(&path, &untouched)?;
             let stable_metadata = fs::metadata(&stable)?;
@@ -790,7 +958,10 @@ fn damaged_unrelated_shards_recover_to_a_fresh_graph() -> TestResult {
                 fs::read(&stable)?,
             );
             match damage {
-                "missing" => fs::remove_file(&damaged)?,
+                "missing" => {
+                    fs::remove_file(&damaged)?;
+                    fs::remove_file(damaged.with_file_name("base"))?;
+                }
                 "compression" => {
                     let mut image = fs::read(&damaged)?;
                     let start = usize::try_from(u64::from_le_bytes(image[64..72].try_into()?))?;
@@ -877,6 +1048,7 @@ fn failed_update_cannot_leave_new_facts_behind_an_old_file_table() -> TestResult
     let files = path.parent().ok_or("missing index store")?.join("files");
     let original_derived = fs::read(&path)?;
     let original_files = fs::read(&files)?;
+    split_shards(&path)?;
     let damaged = fact_shard(&path, "lib.rs")?;
     let original_shard = fs::read(&damaged)?;
     fs::remove_file(&damaged)?;
@@ -980,6 +1152,7 @@ fn shared_write_failure_never_publishes_partial_state_or_a_second_index() -> Tes
     assert_success(&fixture.run(&["index"], None)?);
     let base = fixture.work.0.join("managed/silphscope/graphs");
     let shared_derived = derived(&base)?;
+    split_shards(&shared_derived)?;
     let blocked_shard = fact_shard(&shared_derived, "lib.rs")?;
     fs::remove_file(&blocked_shard)?;
     fs::create_dir(&blocked_shard)?;

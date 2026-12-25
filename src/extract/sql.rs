@@ -4,7 +4,7 @@
 
 use super::sql_statements::{self, Mode, Use};
 use crate::domain::facts::{
-    self, Coverage, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind, Symbol, TableAccess,
+    self, Coverage, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind, SymKind, Symbol, TableAccess,
     TableName,
 };
 use crate::domain::hash::FastSet as HashSet;
@@ -70,6 +70,7 @@ pub fn objects(text: &str, facts: &mut Facts) {
                 .map(|used| (scope, used, search_path.clone())),
         );
     });
+    named_queries(text, facts, &mut found);
     // `DROP TABLE IF EXISTS users` in front of its definition says nothing.
     found.retain(|(_, used, _)| {
         used.mode != Mode::Drops || !own.contains(&used.name.to_ascii_lowercase())
@@ -84,6 +85,84 @@ pub fn embedded_queries(text: &str, root: Option<Node<'_>>, facts: &mut Facts) {
         return;
     }
     embedded_from_literals(text, &string_literals(text, root), facts);
+}
+
+/// `-- name: GetBook :one` names the statement below it for a generator (sqlc and others).
+fn named_queries(text: &str, facts: &mut Facts, found: &mut [(Option<u32>, Use, Option<String>)]) {
+    let mut open: Option<(&str, u32)> = None;
+    let mut last = 0_u32;
+    let mut names: Vec<(&str, u32, u32)> = Vec::new();
+    for (line, content) in (1_u32..).zip(text.lines()) {
+        if let Some(name) = super::outside_names::query_name(content) {
+            names.extend(open.map(|(name, start)| (name, start, last)));
+            open = Some((name, line));
+        }
+        if !content.trim().is_empty() {
+            last = line;
+        }
+    }
+    names.extend(open.map(|(name, start)| (name, start, last)));
+    for (name, line, end_line) in names {
+        let symbol = facts.symbols.len() as u32;
+        facts.symbols.push(Symbol {
+            kind: Some(SymKind::Op),
+            name: format!("query {name}").as_str().into(),
+            line,
+            end_line,
+            exported: true,
+            ..Symbol::default()
+        });
+        for (scope, used, _) in &mut *found {
+            if scope.is_none() && (line..=end_line).contains(&used.line) {
+                *scope = Some(symbol);
+            }
+        }
+    }
+}
+
+/// Bytes of the comment lines before a statement.
+fn comments_in_front(text: &str) -> usize {
+    let comment = |line: &str| {
+        let line = line.trim();
+        line.is_empty()
+            || line.starts_with("--")
+            || line.starts_with("/*") && line.find("*/") == Some(line.len() - 2)
+    };
+    let lines = text.split_inclusive('\n');
+    lines.take_while(|line| comment(line)).map(str::len).sum()
+}
+
+/// Texts inside string literals that start like a statement, with their place; the leading
+/// `-- name: X :many` of generators is left out.
+#[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-php",
+    feature = "lang-ruby",
+    feature = "lang-swift",
+    feature = "lang-zig"
+))]
+pub(super) fn statements_in(text: &str) -> Vec<(usize, &str)> {
+    if !may_quote_a_statement(text.as_bytes()) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (offset, full) in string_literals(text, None) {
+        let skipped = comments_in_front(full);
+        let literal = &full[skipped.min(full.len())..];
+        let first = literal
+            .trim_start_matches(|ch: char| ch == '(' || ch.is_whitespace())
+            .split_whitespace()
+            .next()
+            .unwrap_or_default();
+        if STATEMENT_KEYWORDS
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case(first))
+        {
+            found.push((offset + skipped, literal));
+        }
+    }
+    found
 }
 
 /// The per-literal half of [`embedded_queries`], over caller-supplied `(content offset,
@@ -101,11 +180,7 @@ pub(in crate::extract) fn embedded_from_literals(
     let (mut counted, mut lines) = (0, 1);
     for &(offset, full) in literals {
         // Leading `-- name: X :many` lines (sqlc and similar generators) precede the statement.
-        let skipped: usize = full
-            .split_inclusive('\n')
-            .take_while(|line| line.trim_start().starts_with("--") || line.trim().is_empty())
-            .map(str::len)
-            .sum();
+        let skipped = comments_in_front(full);
         let literal = &full[skipped.min(full.len())..];
         let offset = offset + skipped;
         let first = literal
@@ -142,7 +217,7 @@ pub(in crate::extract) fn embedded_from_literals(
         // Prose ("select a seat from the menu") is no SQL: an upper-case statement keyword or a
         // further SQL token is required.
         let upper_keyword = first.chars().all(|ch| ch.is_ascii_uppercase())
-            || full[..skipped.min(full.len())].contains("-- name:");
+            || full[..skipped.min(full.len())].contains(" name: ");
         let sql_token = [
             " where ",
             " values",
@@ -281,6 +356,7 @@ fn may_quote_a_statement(bytes: &[u8]) -> bool {
             .unwrap_or(rest.len());
         let rest = &rest[start..];
         rest.starts_with(b"--")
+            || rest.starts_with(b"/*")
             || STATEMENT_KEYWORDS.iter().any(|keyword| {
                 rest.get(..keyword.len())
                     .is_some_and(|word| word.eq_ignore_ascii_case(keyword.as_bytes()))
@@ -383,7 +459,6 @@ fn string_literals<'a>(text: &'a str, root: Option<Node<'_>>) -> Vec<(usize, &'a
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::facts::SymKind;
 
     fn summary(facts: &Facts) -> (Vec<String>, Vec<String>) {
         let symbols = facts

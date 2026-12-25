@@ -139,8 +139,7 @@ fn a_damaged_alias_search_shard_is_not_reported_as_absence() -> TestResult {
     assert!(run(&["index"])?.status.success());
     let store = fs::read_dir(&index)?.next().ok_or("missing index")??.path();
     let shard = xxhash_rust::xxh3::xxh3_64(b"a.ts") % 64;
-    let damaged = if shard == 0 { 1 } else { 0 };
-    fs::write(store.join(format!("facts/{damaged:02}")), b"corrupt")?;
+    fs::write(store.join(format!("facts/{shard:02}")), b"corrupt")?;
     let output = run(&["show", "MissingAlias", "--read-only"])?;
     assert_ne!(output.status.code(), Some(4));
     assert!(String::from_utf8_lossy(&output.stderr).contains("fact shard"));

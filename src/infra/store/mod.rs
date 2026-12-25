@@ -21,6 +21,31 @@ use crate::domain::history::History;
 use crate::domain::role::Role;
 
 pub const SHARDS: usize = 64;
+/// File of all shards of a full build: creating one file costs as much as packing many facts.
+pub const BASE: &str = "base";
+
+/// The string table and the facts of one shard, both deflated.
+pub struct PackedShard {
+    table: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+impl PackedShard {
+    pub fn new(files: &[(&str, u128, &Facts)]) -> io::Result<Self> {
+        // Shards are read whole and in parallel, so inflating costs little.
+        let mut encoder = Encoder::with_table();
+        encoder.var_usize(files.len());
+        for (path, content_hash, facts) in files {
+            encoder.str(path);
+            encoder.u128(*content_hash);
+            facts_codec::encode(&mut encoder, facts);
+        }
+        Ok(Self {
+            table: deflate(&encoder.table_bytes())?,
+            bytes: deflate(&encoder.bytes)?,
+        })
+    }
+}
 
 /// Index directory of `root` below `base`: `<root basename>-<XXH3-64 hex of the canonical root>`.
 pub fn index_dir(base: &Path, canonical_root: &Path) -> PathBuf {
@@ -34,6 +59,14 @@ pub fn index_dir(base: &Path, canonical_root: &Path) -> PathBuf {
 
 pub fn shard_of(path: &str) -> usize {
     (xxh3_64(path.as_bytes()) % SHARDS as u64) as usize
+}
+
+/// The shard that a file of the facts directory holds alone.
+pub fn shard_named(name: &str) -> Option<usize> {
+    let digits = name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_digit());
+    name.parse()
+        .ok()
+        .filter(|&shard: &usize| digits && shard < SHARDS)
 }
 
 /// Section bytes after verifying their blocks: loaders that consume a whole
@@ -77,6 +110,11 @@ impl Store {
 
     fn shard_path(&self, shard: usize) -> PathBuf {
         self.dir.join("facts").join(format!("{shard:02}"))
+    }
+
+    /// The facts of a full build. A shard of its own beside it holds what changed since.
+    fn base_path(&self) -> PathBuf {
+        self.dir.join("facts").join(BASE)
     }
 
     pub fn read_meta(&self) -> Result<Meta, OpenError> {
@@ -140,10 +178,18 @@ impl Store {
 
     /// Source hash and facts of every file in the shard, sorted by path.
     pub fn read_shard(&self, shard: usize) -> Result<Vec<(String, u128, Facts)>, OpenError> {
-        let container = Container::open(&self.shard_path(shard), Kind::Facts)?;
+        let (container, first) = match Container::open(&self.shard_path(shard), Kind::Facts) {
+            Err(OpenError::Missing) => {
+                (Container::open(&self.base_path(), Kind::Facts)?, 2 * shard)
+            }
+            own => (own?, 0),
+        };
+        if container.section_count() < first + 2 {
+            return Err(OpenError::Invalid("facts shard"));
+        }
         let (Some(table), Some(bytes)) = (
-            inflate(verified_section(&container, 0)?),
-            inflate(verified_section(&container, 1)?),
+            inflate(verified_section(&container, first)?),
+            inflate(verified_section(&container, first + 1)?),
         ) else {
             return Err(OpenError::Invalid("facts compression"));
         };
@@ -163,22 +209,29 @@ impl Store {
         decode().map_err(|_| OpenError::Invalid("facts content"))
     }
 
-    pub fn write_shard(&self, shard: usize, files: &[(&str, u128, &Facts)]) -> io::Result<u64> {
-        // Section 0: shard-local string table; section 1: per-file facts referencing it. Both are
-        // deflated: shards are read whole and in parallel, so inflating costs little.
-        let mut encoder = Encoder::with_table();
-        encoder.var_usize(files.len());
-        for (path, content_hash, facts) in files {
-            encoder.str(path);
-            encoder.u128(*content_hash);
-            facts_codec::encode(&mut encoder, facts);
-        }
-        let table = deflate(&encoder.table_bytes())?;
-        let bytes = deflate(&encoder.bytes)?;
+    pub fn write_shard(&self, shard: usize, packed: &PackedShard) -> io::Result<u64> {
         container::write(
             &self.shard_path(shard),
-            &container::build(Kind::Facts, &[&table, &bytes]),
+            &container::build(Kind::Facts, &[&packed.table, &packed.bytes]),
         )
+    }
+
+    /// Writes every shard, in order, as one file and drops the single ones. A stop in between
+    /// leaves shards whose paths and hashes do not fit the file table: they are built again.
+    pub fn write_all_shards(&self, packed: &[PackedShard]) -> io::Result<u64> {
+        let sections: Vec<&[u8]> = packed
+            .iter()
+            .flat_map(|shard| [shard.table.as_slice(), shard.bytes.as_slice()])
+            .collect();
+        let written = container::write_sections(&self.base_path(), Kind::Facts, &sections)?;
+        for entry in fs::read_dir(self.dir.join("facts"))? {
+            let entry = entry?;
+            let single = entry.file_name().to_str().and_then(shard_named).is_some();
+            if single {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(written)
     }
 
     /// Cached git history analyses if they were computed at `head`.
@@ -456,7 +509,7 @@ mod tests {
             ..Facts::default()
         };
         let content_hash = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00;
-        store.write_shard(7, &[("src/a.go", content_hash, &facts)])?;
+        store.write_shard(7, &PackedShard::new(&[("src/a.go", content_hash, &facts)])?)?;
         assert_eq!(
             store.read_shard(7).map_err(|e| e.to_string())?,
             [("src/a.go".to_owned(), content_hash, facts)]
@@ -479,7 +532,7 @@ mod tests {
             ..Facts::default()
         };
         let hash = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00u128;
-        store.write_shard(7, &[("src/a.go", hash, &facts)])?;
+        store.write_shard(7, &PackedShard::new(&[("src/a.go", hash, &facts)])?)?;
         let path = store.shard_path(7);
         let container = Container::open(&path, Kind::Facts).map_err(|e| e.to_string())?;
         let at = container.section_range(1).start + 2;

@@ -1,0 +1,40 @@
+checkout.chargeCard -calls-> checkout/genproto.NewPayServiceClient @10
+checkout.chargeCard -calls?-> checkout/genproto.PayServiceClient.Charge @10
+checkout.chargeCard -calls?-> checkout/genproto.payServiceClient.Charge @10
+checkout.chargeCard -uses-> checkout/genproto.Conn @9
+checkout.chargeCard -uses-> checkout/genproto.Money @10
+checkout/genproto.NewPayServiceClient -uses-> checkout/genproto.Conn @23
+checkout/genproto.NewPayServiceClient -uses-> checkout/genproto.PayServiceClient @23
+checkout/genproto.NewPayServiceClient -uses-> checkout/genproto.payServiceClient @23
+checkout/genproto.PayServiceClient.Charge -uses-> checkout/genproto.Money @14
+checkout/genproto.PayService_Charge_FullMethodName -uses-> protos.PayService.Charge @8
+checkout/genproto.payServiceClient -implements?-> checkout/genproto.PayServiceClient @17
+checkout/genproto.payServiceClient -uses-> checkout/genproto.Conn @17
+checkout/genproto.payServiceClient.Charge -calls-> checkout/genproto.Conn.Invoke @27
+checkout/genproto.payServiceClient.Charge -uses-> checkout/genproto.Money @25
+checkout/genproto.payServiceClient.Charge -uses-> checkout/genproto.PayService_Charge_FullMethodName @27
+db.AddBook -uses-> db.addBook @16
+db.GetBook -uses-> db.getBook @10
+db.addBook -uses?-> query AddBook @12
+db.addBook -writes-> db.books @13
+db.getBook -queries-> db.books @6
+db.getBook -uses?-> query GetBook @5
+other.PayService.Charge -uses-> other.Money @6
+protos.PayService.Charge -uses-> protos.Money @6
+query AddBook -writes-> db.books @6
+query GetBook -queries-> db.books @2
+web.payNow -calls-> web/genproto.NewPayServiceClient @10
+web.payNow -calls?-> web/genproto.PayServiceClient.Charge @10
+web.payNow -calls?-> web/genproto.payServiceClient.Charge @10
+web.payNow -uses-> web/genproto.Conn @9
+web.payNow -uses-> web/genproto.Money @10
+web/genproto.NewPayServiceClient -uses-> web/genproto.Conn @23
+web/genproto.NewPayServiceClient -uses-> web/genproto.PayServiceClient @23
+web/genproto.NewPayServiceClient -uses-> web/genproto.payServiceClient @23
+web/genproto.PayServiceClient.Charge -uses-> web/genproto.Money @14
+web/genproto.PayService_Charge_FullMethodName -uses-> protos.PayService.Charge @8
+web/genproto.payServiceClient -implements?-> web/genproto.PayServiceClient @17
+web/genproto.payServiceClient -uses-> web/genproto.Conn @17
+web/genproto.payServiceClient.Charge -calls-> web/genproto.Conn.Invoke @27
+web/genproto.payServiceClient.Charge -uses-> web/genproto.Money @25
+web/genproto.payServiceClient.Charge -uses-> web/genproto.PayService_Charge_FullMethodName @27
