@@ -1,0 +1,7 @@
+DELETE /api/orders/{id} -calls-> demo.OrderController.remove @13
+GET /api/orders/by-id/{id} -calls-> demo.OrderController.show @10
+GET /api/orders/{id} -calls-> demo.OrderController.show @10
+POST /api/orders -calls-> demo.OrderController.create @16
+demo.OrderController -uses-> demo.Api.ROOT @7
+schedule 0 0 3 * * * -calls-> demo.OrderController.cleanup @19
+ext demo org.springframework 2

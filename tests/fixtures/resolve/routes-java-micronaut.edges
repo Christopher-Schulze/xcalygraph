@@ -1,0 +1,4 @@
+DELETE /orders/{id} -calls-> demo.OrderController.remove @12
+GET /orders/{id} -calls-> demo.OrderController.show @9
+schedule fixedDelay=10s -calls-> demo.OrderController.poll @15
+ext demo io.micronaut 1

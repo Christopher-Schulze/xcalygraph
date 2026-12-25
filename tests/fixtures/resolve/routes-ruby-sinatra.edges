@@ -1,0 +1,5 @@
+Api -calls-> Api.authenticate @4
+GET /orders/:id -calls-> Api.show_order @7
+file:config.ru -imports-> file:app.rb @1
+file:config.ru -uses-> Api @2
+ext . sinatra 1

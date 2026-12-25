@@ -1,0 +1,13 @@
+DELETE /api/orders/{id} -calls-> Shop.Orders.Remove @8
+DELETE /api/orders/{id} -uses-> Shop.Audit @8
+DELETE /api/orders/{id} -uses-> Shop.Tenant @8
+GET /ghost -calls-> Shop.Orders.Ghost @13
+GET /health -uses-> Shop.Tenant @8
+POST /api/orders/ -calls-> Shop.Store.Create @9
+POST /api/orders/ -uses-> Shop.Store @9
+POST /api/orders/ -uses-> Shop.Tenant @9
+Shop.Orders.MapGhosts -uses-> Shop.Orders.Ghost @13
+Shop.Orders.MapOrders -uses-> Shop.Audit @8
+Shop.Orders.MapOrders -uses-> Shop.Orders.Remove @8
+file:Program.cs -calls-> Shop.Orders.MapOrders @7
+file:Program.cs -uses-> Shop.Tenant @5

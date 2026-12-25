@@ -1,0 +1,9 @@
+ANY /orders/new -calls-> App.Controller.OrderController.create @16
+App.MessageHandler.MailHandler.__invoke -uses-> App.MessageHandler.Mail @10
+GET /orders/{id} -calls-> App.Controller.OrderController.show @13
+command shop:cleanup -calls-> App.Command.CleanupCommand.execute @8
+ext App.Command Symfony\Component\Console\Attribute 1
+ext App.Command Symfony\Component\Console\Command 1
+ext App.Controller Symfony\Component\Routing\Attribute 1
+ext App.Controller Symfony\Component\Security\Http\Attribute 1
+ext App.MessageHandler Symfony\Component\Messenger\Attribute 1

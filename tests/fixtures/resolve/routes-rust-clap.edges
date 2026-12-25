@@ -1,0 +1,15 @@
+command shop sync -calls-> shop::sync @36
+command shop task cancel-now -calls-> shop::cancel @34
+shop::Cli -uses-> shop::Commands @7
+shop::Commands::SyncAll -uses-> shop::SyncArgs @17
+shop::Commands::Task -uses-> shop::TaskAction @14
+shop::main -calls-> shop::cancel @34
+shop::main -calls-> shop::sync @36
+shop::main -uses-> shop::Cli @32
+shop::main -uses-> shop::Commands @33
+shop::main -uses-> shop::Commands::SyncAll @36
+shop::main -uses-> shop::Commands::Task @33
+shop::main -uses-> shop::TaskAction @34
+shop::main -uses-> shop::TaskAction::CancelNow @34
+shop::sync -uses-> shop::SyncArgs @41
+ext shop clap 1

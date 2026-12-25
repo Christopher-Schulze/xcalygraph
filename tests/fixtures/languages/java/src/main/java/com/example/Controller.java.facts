@@ -12,6 +12,7 @@ sym 32-32 const WRITE parent=Mode owner= pub flags=0 sig="WRITE" doc=""
 sym 34-36 iface Listener parent=Controller owner= priv flags=0 sig="interface Listener" doc=""
 sym 35-35 method changed parent=Listener owner=Listener pub flags=0 sig="void changed(User user)" doc=""
 sym 38-40 method main parent=Controller owner=Controller pub flags=2 sig="public static void main(String[] args)" doc=""
+sym 20-20 op GET /PREFIX parent=- owner= pub flags=0 sig="" doc=""
 import 3 "java.util" names=List alias=- reexport=false
 import 4 "static:java.util.Objects" names=requireNonNull alias=- reexport=false
 ref 9 Type RestController qualifier=- scope=Controller
@@ -29,6 +30,7 @@ ref 39 Call Controller qualifier=- scope=main args=1
 ref 39 Call UserService qualifier=- scope=main args=0
 ref 39 Call list qualifier=new Controller(new UserService()) scope=main args=0
 ref 20 Value PREFIX qualifier=- scope=list
+ref 21 Call list qualifier=Controller scope=GET /PREFIX
 bind 15 "users": UserService declared scope=Controller
 bind 20 "": List declared scope=list
 bind 25 "": String declared scope=toString

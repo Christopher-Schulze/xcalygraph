@@ -1,0 +1,22 @@
+DELETE /admin/orders/{order} -calls-> App.Http.Controllers.OrderController.destroy @9
+DELETE /admin/orders/{order} -uses-> App.Http.Middleware.Admin @9
+GET /orders/{order} -calls-> App.Http.Controllers.OrderController.show @7
+POST /api/orders -calls-> App.Http.Controllers.OrderController.store @6
+command artisan shop:cleanup -calls-> App.Console.Commands.Cleanup.handle @9
+file:bootstrap/app.php -references?-> file:routes/api.php @6
+file:bootstrap/app.php -references?-> file:routes/console.php @6
+file:bootstrap/app.php -references?-> file:routes/web.php @6
+file:routes/api.php -imports-> file:app/Http/Controllers/OrderController.php @3
+file:routes/api.php -uses-> App.Http.Controllers.OrderController @6
+file:routes/console.php -imports-> file:app/Console/Commands/Cleanup.php @3
+file:routes/console.php -uses-> App.Console.Commands.Cleanup @6
+file:routes/web.php -imports-> file:app/Http/Controllers/OrderController.php @3
+file:routes/web.php -imports-> file:app/Http/Middleware/Admin.php @4
+file:routes/web.php -uses-> App.Http.Controllers.OrderController @7
+file:routes/web.php -uses-> App.Http.Middleware.Admin @8
+route orders -calls-> App.Http.Controllers.OrderController.store @6
+route orders.show -calls-> App.Http.Controllers.OrderController.show @7
+schedule dailyAt 03:00 -calls-> App.Console.Commands.Cleanup.handle @6
+ext App.Console.Commands Illuminate\Console 1
+ext . Illuminate\Foundation 1
+ext . Illuminate\Support\Facades 3

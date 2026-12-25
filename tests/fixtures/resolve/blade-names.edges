@@ -5,6 +5,8 @@ App.Http.Controllers.ArticleController.show -references-> file:resources/views/a
 App.Http.Controllers.ArticleController.show -uses-> App.Models.Article @9
 App.Livewire.LikeButton -references-> file:resources/views/livewire/like-button.blade.php @6
 App.View.Components.Alert.render -references-> file:resources/views/components/alert.blade.php @14
+GET /admin/articles -calls-> App.Http.Controllers.ArticleController.index @8
+GET /articles/{article} -calls-> App.Http.Controllers.ArticleController.show @5
 file:app/Http/Controllers/ArticleController.php -imports-> file:app/Models/Article.php @4
 file:resources/views/articles/show.blade.php -references-> file:resources/views/layouts/admin.blade.php @2
 file:resources/views/layouts/admin.blade.php -references-> file:resources/views/layouts/app.blade.php @1

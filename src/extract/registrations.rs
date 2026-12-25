@@ -61,10 +61,14 @@ impl Parts {
             end_line: made.lines.end.max(made.lines.start),
             signature: signature(
                 &made.note,
-                made.guards.iter().map(|guard| guard.path.as_str()),
+                made.guards
+                    .iter()
+                    .map(|guard| guard.path.trim_start_matches('\'').trim_end_matches("()")),
             )
             .into(),
             exported: true,
+            // A bare name of the handler means what it means there.
+            parent: made.handler.as_ref().and_then(|handler| handler.scope),
             ..Symbol::default()
         });
         if let Some(handler) = &made.handler {
@@ -76,6 +80,31 @@ impl Parts {
         let order = self.next().to_string();
         self.state(&["op", &symbol.to_string(), made.holder, &order]);
         symbol
+    }
+
+    /// An operation whose handler is a method that the framework calls on an object of the class:
+    /// `ArticlesController.show`.
+    pub(super) fn member(&mut self, facts: &mut Facts, mut made: Operation<'_>) {
+        let handler = made.handler.take();
+        let symbol = self.operation(facts, made);
+        if let (Some(handler), Some(line)) = (handler, self.lines.last_mut())
+            && line.starts_with(&format!("op\t{symbol}\t"))
+        {
+            line.push('\t');
+            line.push_str(&handler.path);
+        }
+    }
+
+    /// `before_action :load, only: [:show]` of a class.
+    pub(super) fn filter(&mut self, class: u32, name: &str, skips: bool, only: &str, except: &str) {
+        let kind = if skips { "skip" } else { "filter" };
+        self.state(&[kind, &class.to_string(), name, only, except]);
+    }
+
+    /// Something that starts an operation by its name: `do_action('init')`, `Job.perform_async`.
+    pub(super) fn raise(&mut self, name: &str, scope: Option<u32>, line: u32) {
+        let scope = scope.map_or(String::new(), |scope| scope.to_string());
+        self.state(&["raise", name, &scope, &line.to_string()]);
     }
 
     /// The router of the application itself.
@@ -120,6 +149,12 @@ impl Parts {
         self.state(&["guard", holder, "0", &scope, &guard.path, ""]);
     }
 
+    /// The same for what stands below an address.
+    pub(super) fn guard_all_below(&mut self, holder: &str, guard: &Named, below: &str) {
+        let scope = guard.scope.map_or(String::new(), |scope| scope.to_string());
+        self.state(&["guard", holder, "0", &scope, &guard.path, below]);
+    }
+
     /// Others name the router by a function: a group of click.
     pub(super) fn names(&mut self, holder: &str, function: u32) {
         self.state(&["names", holder, &function.to_string()]);
@@ -147,11 +182,19 @@ impl Parts {
             return;
         }
         let mut stated = facts.source_identities.take().map_or(Vec::new(), Vec::from);
-        stated.push(SourceIdentity {
-            kind: SourceIdentityKind::Registrations,
-            index: 0,
-            identity: self.lines.join("\n"),
-        });
+        let kind = SourceIdentityKind::Registrations;
+        let lines = self.lines.join("\n");
+        match stated.iter_mut().find(|it| it.kind == kind) {
+            Some(known) => {
+                known.identity.push('\n');
+                known.identity.push_str(&lines);
+            }
+            None => stated.push(SourceIdentity {
+                kind,
+                index: 0,
+                identity: lines,
+            }),
+        }
         stated.sort_unstable_by_key(|it| (it.kind, it.index));
         facts.source_identities = Some(stated.into_boxed_slice());
     }
@@ -159,9 +202,19 @@ impl Parts {
 
 /// `users.Login` as a reference of the operation.
 fn refer(facts: &mut Facts, kind: RefKind, named: &Named, symbol: u32) {
-    let (qualifier, name) = match named.path.rsplit_once('.') {
+    // A name of the configuration is no symbol.
+    if named.path.starts_with('\'') {
+        return;
+    }
+    // A function that a text names is found as a call is.
+    let (kind, whole) = match named.path.strip_suffix("()") {
+        Some(path) => (RefKind::Call, path),
+        None => (kind, named.path.as_str()),
+    };
+    let path = whole.rsplit_once('.').or_else(|| whole.rsplit_once("::"));
+    let (qualifier, name) = match path {
         Some((qualifier, name)) => (Some(qualifier.into()), name),
-        None => (None, named.path.as_str()),
+        None => (None, whole),
     };
     facts.refs.push(Ref {
         kind,

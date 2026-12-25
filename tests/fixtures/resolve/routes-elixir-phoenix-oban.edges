@@ -1,0 +1,12 @@
+GET /api/board -calls-> lib/shop_web/live/board_live.ShopWeb.BoardLive.mount @15
+GET /api/orders/:id -calls-> lib/shop_web/controllers/order_controller.ShopWeb.OrderController.show @11
+POST /api/orders/:order_id/cancel -calls-> lib/shop_web/controllers/order_controller.ShopWeb.OrderController.cancel @12
+file:config/config.exs -uses-> lib/shop/mailer.Shop.Mailer @5
+job Shop.Mailer -calls-> lib/shop/mailer.Shop.Mailer.perform @2
+lib/shop_web/router.ShopWeb.Router -uses-> lib/shop_web/auth.ShopWeb.Auth @5
+ext config/config Config 1
+ext lib/shop/mailer Oban 1
+ext lib/shop_web/controllers/order_controller ShopWeb 1
+ext lib/shop_web/live/board_live ShopWeb 1
+ext lib/shop_web/router ShopWeb 1
+ext . Mix 1

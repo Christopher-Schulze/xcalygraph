@@ -1,0 +1,9 @@
+GET /wp-json/shop/v1/orders/(?P<id>\d+) -calls-> shop_can_read @11
+GET /wp-json/shop/v1/orders/(?P<id>\d+) -calls-> shop_show_order @10
+activation plugin -calls-> shop_install @18
+hook init -calls-> shop_boot @6
+hook shop_nightly -calls-> shop_cleanup @17
+hook shop_ready -calls-> Shop_Orders.ready @30
+hook wp_ajax_shop_cancel -calls-> Shop_Orders.cancel @14
+shop_boot -calls-> hook shop_ready @21
+shortcode shop -calls-> shop_shortcode @15

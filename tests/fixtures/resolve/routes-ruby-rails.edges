@@ -1,0 +1,19 @@
+DELETE /api/articles/:article_slug/favorite -calls-> app/controllers.FavoritesController.destroy @5
+DELETE /api/articles/:article_slug/favorite -uses-> app/controllers.ApplicationController.load_user @5
+GET / -calls-> app/controllers.HomeController.index @2
+GET / -uses-> app/controllers.ApplicationController.load_user @2
+GET /admin/users -calls-> app/controllers/admin.UsersController.index @10
+GET /admin/users -uses-> app/controllers.ApplicationController.load_user @10
+GET /api/articles/:slug -calls-> app/controllers.ArticlesController.show @4
+GET /api/articles/:slug -uses-> app/controllers.ApplicationController.load_user @4
+GET /api/articles/feed -calls-> app/controllers.ArticlesController.feed @6
+GET /api/articles/feed -uses-> app/controllers.ApplicationController.load_user @6
+GET /api/articles/feed -uses-> app/controllers.ArticlesController.authenticate! @6
+POST /api/articles/:article_slug/favorite -calls-> app/controllers.FavoritesController.create @5
+POST /api/articles/:article_slug/favorite -uses-> app/controllers.ApplicationController.load_user @5
+app/controllers.ApplicationController -calls-> app/controllers.ApplicationController.load_user @2
+app/controllers.ArticlesController -calls-> app/controllers.ArticlesController.authenticate! @2
+app/controllers.ArticlesController -inherits-> app/controllers.ApplicationController @1
+app/controllers.FavoritesController -inherits-> app/controllers.ApplicationController @1
+app/controllers.HomeController -inherits-> app/controllers.ApplicationController @1
+app/controllers/admin.UsersController -inherits-> app/controllers.ApplicationController @1

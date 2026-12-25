@@ -1,0 +1,9 @@
+GET /api/orders/{id} -calls-> demo.OrderResource.show @9
+GET /api/orders/{id} -uses-> demo.AuthFilter @7
+GET /api/orders/{id}/lines -calls-> demo.LineResource.all @7
+GET /api/orders/{id}/lines -uses-> demo.AuthFilter @6
+POST /api/orders -calls-> demo.OrderResource.create @12
+POST /api/orders -uses-> demo.AuthFilter @11
+demo.OrderResource.lines -calls-> demo.LineResource @15
+demo.OrderResource.lines -uses-> demo.LineResource @15
+ext demo jakarta.ws 4

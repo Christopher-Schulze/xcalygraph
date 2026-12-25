@@ -1,0 +1,20 @@
+DELETE /api/articles/:slug -calls-> src/article.controller.ArticleController.remove @12
+DELETE /api/articles/:slug -uses-> src/auth.AuthMiddleware @11
+DELETE /api/articles/:slug -uses-> src/auth.RolesGuard @6
+GET /api/articles -calls-> src/article.controller.ArticleController.findAll @9
+GET /api/articles -uses-> src/auth.RolesGuard @6
+GET /ghosts -calls-> src/article.controller.GhostController.ghost @23
+file:src/app.module.ts -imports-> file:src/article.controller.ts @2
+file:src/app.module.ts -imports-> file:src/auth.ts @3
+file:src/app.module.ts -uses-> src/article.controller.ArticleController @5
+file:src/article.controller.ts -imports-> file:src/auth.ts @3
+file:src/article.controller.ts -uses-> src/auth.RolesGuard @6
+file:src/main.ts -calls-> src/main.bootstrap @9
+file:src/main.ts -imports-> file:src/app.module.ts @2
+schedule 0 3 * * * -calls-> src/article.controller.ArticleController.cleanup @15
+src/app.module.AppModule.configure -uses-> src/auth.AuthMiddleware @8
+src/main.bootstrap -uses-> src/app.module.AppModule @5
+ext src/app.module @nestjs/common 1
+ext src/article.controller @nestjs/common 1
+ext src/article.controller @nestjs/schedule 1
+ext src/main @nestjs/core 1

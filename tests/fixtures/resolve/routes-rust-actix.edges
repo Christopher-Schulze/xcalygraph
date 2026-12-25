@@ -1,0 +1,12 @@
+DELETE /api/orders/{id} -calls-> shop::remove @26
+DELETE /api/orders/{id} -uses-> shop::auth @25
+GET /ghost -calls-> shop::ghost @29
+GET /health -calls-> shop::health @23
+POST /api/orders -calls-> shop::create @18
+POST /api/orders -uses-> shop::auth @18
+shop::main -uses-> shop::health @6
+shop::main -uses-> shop::orders @6
+shop::orders -uses-> shop::auth @16
+shop::orders -uses-> shop::create @18
+shop::orders -uses-> shop::remove @17
+ext shop actix_web 1

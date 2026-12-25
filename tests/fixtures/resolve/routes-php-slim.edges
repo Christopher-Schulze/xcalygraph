@@ -1,0 +1,12 @@
+GET /api/orders/{id} -calls-> App.Orders.show @10
+GET /api/orders/{id} -uses-> App.Auth @10
+PATCH /api/orders/{id} -calls-> App.Orders.update @11
+PATCH /api/orders/{id} -uses-> App.Auth @11
+PUT /api/orders/{id} -calls-> App.Orders.update @11
+PUT /api/orders/{id} -uses-> App.Auth @11
+file:public/index.php -imports-> file:src/Auth.php @3
+file:public/index.php -imports-> file:src/Orders.php @4
+file:public/index.php -uses-> App.Auth @12
+file:public/index.php -uses-> App.Orders @10
+ext . Slim\Factory 1
+ext . Slim\Routing 1

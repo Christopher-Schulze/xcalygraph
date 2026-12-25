@@ -1,0 +1,9 @@
+command rake db:clean -calls-> lib.CleanJob @6
+command rake db:clean -calls?-> lib.CleanJob.perform @6
+command task cancel -calls-> lib.Tasks.cancel @4
+file:Rakefile -imports-> file:lib/jobs.rb @1
+job CleanJob -calls-> lib.CleanJob.perform @1
+lib.Shop -uses-> lib.Tasks @10
+lib.signup -calls-> job CleanJob @9
+lib.signup -uses-> lib.CleanJob @9
+ext lib thor 1

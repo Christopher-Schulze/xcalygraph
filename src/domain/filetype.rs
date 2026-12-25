@@ -357,6 +357,8 @@ pub fn detect(name: &str) -> Detection {
     match name {
         "Dockerfile" | "dockerfile" | "Containerfile" => return Detection::Known(Dockerfile),
         "Makefile" | "makefile" | "GNUmakefile" => return Detection::Known(Make),
+        "Rakefile" | "rakefile" | "Guardfile" | "Capfile" | "Vagrantfile" | "Fastfile"
+        | "Podfile" | "Dangerfile" | "Brewfile" => return Detection::Known(Ruby),
         ".env.example" => return Detection::Known(EnvExample),
         _ => {}
     }
@@ -403,7 +405,7 @@ pub fn detect(name: &str) -> Detection {
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal" => Cpp,
         "mm" => ObjC,
         "swift" => Swift,
-        "rb" | "rake" => Ruby,
+        "rb" | "rake" | "ru" | "gemspec" => Ruby,
         "php" => Php,
         "lua" | "luau" | "toc" => Lua,
         "zig" => Zig,

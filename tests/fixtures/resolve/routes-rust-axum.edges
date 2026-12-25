@@ -1,0 +1,18 @@
+DELETE /api/orders/{id} -calls-> orders::remove @4
+DELETE /api/orders/{id} -uses-> shop::auth @4
+GET /api/orders/{id} -calls-> orders::show @4
+GET /api/orders/{id} -uses-> shop::auth @4
+GET /ghost -calls-> shop::health @20
+GET /health -calls-> shop::health @8
+POST /admin/ban -calls-> shop::ban @16
+file:src/main.rs -imports-> file:src/orders.rs @3
+orders::router -uses-> orders::remove @4
+orders::router -uses-> orders::show @4
+shop::admin -uses-> shop::ban @16
+shop::ghosts -uses-> shop::health @20
+shop::main -calls-> orders::router @9
+shop::main -calls-> shop::admin @10
+shop::main -uses-> shop::auth @9
+shop::main -uses-> shop::health @8
+ext shop axum 1
+ext orders axum 1

@@ -1,0 +1,6 @@
+GET /api/orders/<id> -calls-> orders::show @4
+GET /ghost -calls-> orders::ghost @7
+catch 404 -calls-> shop::not_found @7
+file:src/main.rs -imports-> file:src/orders.rs @4
+orders::show -uses-> orders::User @4
+shop::rocket -uses-> orders::show @12

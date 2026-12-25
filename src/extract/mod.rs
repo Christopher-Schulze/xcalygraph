@@ -1,5 +1,12 @@
 //! Fact extraction: content bytes to per-file facts (`docs/documentation.md`, Facts). Pure; no IO.
 
+#[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-java",
+    feature = "lang-php",
+    feature = "lang-typescript"
+))]
+mod annotated_routes;
 mod ansible;
 mod apex;
 mod assets;
@@ -24,6 +31,8 @@ mod constant_reads;
 mod contracts;
 #[cfg(feature = "lang-cpp")]
 mod cpp_types;
+#[cfg(feature = "lang-csharp")]
+mod csharp_routes;
 #[cfg(feature = "lang-csharp")]
 mod csharp_values;
 #[cfg(feature = "lang-csharp")]
@@ -50,6 +59,8 @@ mod declared_parts;
 mod documents;
 #[cfg(feature = "lang-javascript")]
 mod ejs;
+#[cfg(feature = "lang-elixir")]
+mod elixir_routes;
 pub mod engine;
 #[cfg(any(
     feature = "lang-bash",
@@ -131,24 +142,38 @@ mod narrowing;
 #[cfg(feature = "lang-ocaml")]
 mod ocaml_scopes;
 #[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-elixir",
     feature = "lang-go",
+    feature = "lang-java",
     feature = "lang-javascript",
     feature = "lang-php",
     feature = "lang-python",
+    feature = "lang-ruby",
+    feature = "lang-rust",
+    feature = "lang-ruby",
     feature = "lang-typescript"
 ))]
 #[cfg_attr(
     not(any(
+        feature = "lang-csharp",
+        feature = "lang-elixir",
         feature = "lang-go",
+        feature = "lang-java",
         feature = "lang-javascript",
         feature = "lang-php",
-        feature = "lang-python"
+        feature = "lang-python",
+        feature = "lang-ruby",
+        feature = "lang-rust",
+        feature = "lang-ruby"
     )),
     expect(dead_code, reason = "patterns need the tokens alone")
 )]
 mod paired;
 #[cfg(feature = "lang-pascal")]
 mod pascal_values;
+#[cfg(feature = "lang-php")]
+mod php_routes;
 #[cfg(feature = "lang-php")]
 mod php_values;
 pub mod powershell;
@@ -171,15 +196,28 @@ mod r_values;
 #[cfg(feature = "lang-csharp")]
 pub mod razor;
 #[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-elixir",
     feature = "lang-go",
+    feature = "lang-java",
     feature = "lang-javascript",
-    feature = "lang-python"
+    feature = "lang-php",
+    feature = "lang-python",
+    feature = "lang-ruby",
+    feature = "lang-rust",
+    feature = "lang-typescript"
 ))]
 #[cfg_attr(
     not(all(
+        feature = "lang-csharp",
+        feature = "lang-elixir",
         feature = "lang-go",
+        feature = "lang-java",
         feature = "lang-javascript",
-        feature = "lang-python"
+        feature = "lang-php",
+        feature = "lang-python",
+        feature = "lang-ruby",
+        feature = "lang-rust"
     )),
     expect(dead_code, reason = "each language uses a part")
 )]
@@ -192,7 +230,11 @@ pub mod robot_words;
 mod route_uses;
 pub(crate) mod routes;
 #[cfg(feature = "lang-ruby")]
+mod ruby_routes;
+#[cfg(feature = "lang-ruby")]
 mod ruby_values;
+#[cfg(feature = "lang-rust")]
+mod rust_routes;
 mod salesforce;
 mod sections;
 pub mod sfc;
@@ -246,7 +288,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 328;
+const EXTRACTION_VERSION: u32 = 329;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -979,10 +1021,53 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     {
         marked_constants::add(file_type, content, &spans, &mut facts);
     }
+    #[cfg(any(
+        feature = "lang-csharp",
+        feature = "lang-java",
+        feature = "lang-php",
+        feature = "lang-typescript"
+    ))]
+    if let Some(file_type) = record.file_type
+        && record.role == Role::Src
+        && matches!(
+            file_type,
+            FileType::Java
+                | FileType::Kotlin
+                | FileType::Groovy
+                | FileType::TypeScript
+                | FileType::CSharp
+                | FileType::Php
+        )
+    {
+        let text = String::from_utf8_lossy(content);
+        annotated_routes::add(file_type, &text, &spans, &mut facts);
+        #[cfg(feature = "lang-csharp")]
+        if file_type == FileType::CSharp {
+            csharp_routes::add(&text, &spans, &mut facts);
+        }
+    }
     #[cfg(feature = "lang-python")]
     if record.file_type == Some(FileType::Python) && record.role == Role::Src {
         let text = String::from_utf8_lossy(content);
         python_routes::add(&record.path, &text, &spans, &mut facts);
+    }
+    #[cfg(feature = "lang-rust")]
+    if record.file_type == Some(FileType::Rust) && record.role == Role::Src {
+        rust_routes::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+    }
+    #[cfg(feature = "lang-elixir")]
+    if record.file_type == Some(FileType::Elixir) && record.role == Role::Src {
+        elixir_routes::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+    }
+    #[cfg(feature = "lang-php")]
+    if record.file_type == Some(FileType::Php) && record.role == Role::Src {
+        let text = String::from_utf8_lossy(content);
+        php_routes::add(&record.path, &text, &spans, &mut facts);
+    }
+    #[cfg(feature = "lang-ruby")]
+    if record.file_type == Some(FileType::Ruby) && record.role != Role::Test {
+        let text = String::from_utf8_lossy(content);
+        ruby_routes::add(&record.path, &text, &spans, &mut facts);
     }
     #[cfg(feature = "lang-go")]
     if record.file_type == Some(FileType::Go) && record.role == Role::Src {

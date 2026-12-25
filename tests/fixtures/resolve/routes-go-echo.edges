@@ -1,9 +1,9 @@
-GET /api/tags -calls?-> Handler.Tags @10
+GET /api/tags -calls-> Handler.Tags @10
 Handler.Register -uses-> Handler.Tags @10
 Handler.Register -uses-> Handler.Update @9
 Handler.Register -uses-> audit @9
 Handler.Register -uses-> jwt @8
-PUT /api/user -calls?-> Handler.Update @9
+PUT /api/user -calls-> Handler.Update @9
 PUT /api/user -uses-> audit @9
 PUT /api/user -uses-> jwt @9
 main -calls-> Handler.Register @8

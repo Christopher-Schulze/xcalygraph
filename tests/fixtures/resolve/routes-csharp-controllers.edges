@@ -1,0 +1,2 @@
+GET /api/Orders/{id} -calls-> Shop.Controllers.OrdersController.Show @12
+POST /legacy/orders -calls-> Shop.Controllers.OrdersController.Create @16

@@ -1,0 +1,9 @@
+require_relative 'lib/jobs'
+
+namespace :db do
+  desc 'Clean'
+  task :clean, [:days] => :connect do |_t, args|
+    CleanJob.new.perform(args[:days])
+  end
+  task(:connect) { }
+end

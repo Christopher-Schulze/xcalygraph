@@ -8,6 +8,8 @@
 
 use crate::domain::facts::{Facts, NO_ARITY, Ref, RefKind, SymKind, Symbol};
 
+/// Stands around the name of a constant in an address, which the resolver fills in.
+pub const CONSTANT: char = '\u{2}';
 pub const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const SCRIPT_EXTENSIONS: [&str; 6] = ["ts", "tsx", "js", "jsx", "mjs", "mts"];
 /// Next.js App Router files that render a route segment, and metadata files (`robots.ts`).
