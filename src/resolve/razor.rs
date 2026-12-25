@@ -7,18 +7,6 @@ use super::*;
 /// Namespace of views without `@namespace`.
 const VIEWS: &str = "AspNetCoreGeneratedDocument";
 
-fn folder(path: &str) -> &str {
-    path.rfind('/').map_or("", |end| &path[..=end])
-}
-
-/// The folders around a path from the inside out, the root as `""`.
-fn folders(path: &str) -> impl Iterator<Item = &str> {
-    let own = folder(path);
-    std::iter::successors(Some(own), |at| {
-        (!at.is_empty()).then(|| folder(at.trim_end_matches('/')))
-    })
-}
-
 fn shared_file(path: &str) -> &'static str {
     if path.ends_with(".razor") {
         "_Imports.razor"

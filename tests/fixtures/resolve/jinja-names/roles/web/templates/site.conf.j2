@@ -1,0 +1,8 @@
+# {{ ansible_managed }}
+listen {{ port }};
+user {{ service_user }};
+# {{ version.stdout }}
+{% for port in hosts %}
+{{ port.name }}
+{% endfor %}
+{% set own = 1 %}{{ own }}

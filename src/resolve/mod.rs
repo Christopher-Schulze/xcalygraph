@@ -22,6 +22,7 @@ mod go_values;
 mod imports;
 #[cfg(feature = "lang-java")]
 mod java_receivers;
+mod jinja;
 mod js;
 mod julia;
 #[cfg(feature = "lang-julia")]
@@ -95,7 +96,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 283;
+pub const RESOLVE_VERSION: u32 = 284;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -202,6 +203,7 @@ struct Index<'a> {
     apex: std::sync::OnceLock<apex::Apex<'a>>,
     blade: std::sync::OnceLock<blade::Blade<'a>>,
     ejs: std::sync::OnceLock<ejs::Ejs<'a>>,
+    jinja: std::sync::OnceLock<jinja::Jinja<'a>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
     /// The local module that a `module` block of a file calls.
@@ -906,6 +908,7 @@ impl<'a> Index<'a> {
             apex: std::sync::OnceLock::new(),
             blade: std::sync::OnceLock::new(),
             ejs: std::sync::OnceLock::new(),
+            jinja: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
 
             terraform_calls: std::sync::OnceLock::new(),
@@ -3375,6 +3378,12 @@ impl<'a> Index<'a> {
                 .and_then(|qualifier| qualifier.strip_prefix(facts::EJS_NAME))
             {
                 self.ejs_name(file, form, &reference.name)
+            } else if let Some(form) = reference
+                .qualifier
+                .as_deref()
+                .and_then(|qualifier| qualifier.strip_prefix(facts::JINJA_NAME))
+            {
+                self.jinja_name(file, form, reference)
             } else if let Some(outcome) = self.php_qualified(file, reference) {
                 outcome
             } else if jvm::is_dotnet(file_type) && self.dotnet_platform(file, reference) {
@@ -9783,6 +9792,18 @@ fn enclosing_item(facts: &Facts, line: u32) -> Option<u32> {
         }
     }
     innermost
+}
+
+/// The folder of a path with its last slash, `""` for the root.
+fn folder(path: &str) -> &str {
+    path.rfind('/').map_or("", |end| &path[..=end])
+}
+
+/// The folders around a path from the inside out, the root last.
+fn folders(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(folder(path)), |inner| {
+        (!inner.is_empty()).then(|| folder(&inner[..inner.len() - 1]))
+    })
 }
 
 fn exact(symbol: u32) -> Outcome {

@@ -1,7 +1,7 @@
 """Scores emitted relations of templates against the references that their parsers read.
 
 Usage: score-templates.py USES EDGES SUFFIXES INCORRECT MISSED [FORM,FORM...]
-  USES comes from blade-uses.php or ejs-uses.mjs; EDGES is an edge dump of the same
+  USES comes from blade-uses.php, ejs-uses.mjs or jinja-uses.py; EDGES is an edge dump of the same
   tree. SUFFIXES name the templates (`.blade.php`, `.html,.j2`). A pair is one source file, one
   target file and one target name; relations of host code to templates count as well. FORMs are left
   out of the total. Links to static files and calls inside an inline script are not judged. Writes the relations that no reference states and the pairs without a relation.

@@ -7,8 +7,8 @@ use crate::domain::hash::FastSet as HashSet;
 
 use super::json::{self, KeyVisitor, Kind};
 use crate::domain::facts::{
-    ConfigKey, Coverage, EnvAccess, EnvDef, EnvRead, EnvSource, Facts, NO_ARITY, Ref, RefKind,
-    ValueKind,
+    self, ConfigKey, Coverage, EnvAccess, EnvDef, EnvRead, EnvSource, Facts, NO_ARITY, Ref,
+    RefKind, ValueKind,
 };
 use crate::domain::filetype::{self, Detection, FileType};
 
@@ -115,12 +115,20 @@ pub(super) fn retain_in_root_paths(path: &str, file_type: FileType, facts: &mut 
     // Each literal once, at its first line; one set instead of a scan per value.
     let mut seen = crate::domain::hash::FastSet::default();
     let mut refs = std::mem::take(&mut facts.refs);
+    // A name that another tool looks up is no path of its own.
+    let looked_up = |reference: &Ref| {
+        let qualifier = reference.qualifier.as_deref().unwrap_or("");
+        qualifier.starts_with(facts::JINJA_NAME)
+    };
     refs.retain(|reference| {
-        reference.kind != RefKind::Path || reference.scope.is_some() || seen.insert(reference.name)
+        reference.kind != RefKind::Path
+            || reference.scope.is_some()
+            || looked_up(reference)
+            || seen.insert(reference.name)
     });
     facts.refs = refs;
     facts.refs.retain(|reference| {
-        if reference.kind != RefKind::Path {
+        if reference.kind != RefKind::Path || looked_up(reference) {
             return true;
         }
         if reference.name.starts_with('/') {

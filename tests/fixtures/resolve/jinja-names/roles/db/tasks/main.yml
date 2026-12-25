@@ -1,0 +1,3 @@
+---
+- name: Config
+  template: src=site.conf.j2 dest=/etc/db.conf

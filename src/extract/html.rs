@@ -8,9 +8,12 @@ use crate::domain::filetype::FileType;
 
 use super::{engine, lang, markup, prose};
 
+/// `page` is the text for the scripts if a template language puts tags into them; it keeps every
+/// place.
 pub(super) fn extract(
     record: &FileRecord,
     content: &[u8],
+    page: Option<&str>,
     capture_identities: bool,
 ) -> engine::Parsed {
     let text = String::from_utf8_lossy(content);
@@ -27,8 +30,9 @@ pub(super) fn extract(
             .collect();
     }
     if let Some((pack, language, query)) = lang::lookup(FileType::JavaScript, &record.path) {
-        for range in script_blocks(&text) {
-            let script_source = &text.as_bytes()[range.clone()];
+        let page = page.unwrap_or(&text);
+        for range in script_blocks(page) {
+            let script_source = &page.as_bytes()[range.clone()];
             let mut script = engine::extract(
                 &language,
                 query,
@@ -433,7 +437,7 @@ mod tests {
             role: Role::Doc,
             file_type: Some(FileType::Html),
         };
-        let facts = extract(&record, content.as_bytes(), false).facts;
+        let facts = extract(&record, content.as_bytes(), None, false).facts;
         let run = facts.symbols.iter().find(|symbol| *symbol.name == *"run");
         assert_eq!(run.map(|symbol| symbol.line), Some(4));
         let binding = facts
@@ -458,7 +462,7 @@ mod tests {
         let env = facts.envs.iter().find(|env| env.name == "API_KEY");
         assert_eq!(env.map(|env| env.line), Some(6));
         let invalid = [b"\xff".as_slice(), content.as_bytes()].concat();
-        let invalid = extract(&record, &invalid, false).facts;
+        let invalid = extract(&record, &invalid, None, false).facts;
         assert!(!invalid.refs.is_empty() && !invalid.bindings.is_empty());
         assert!(
             invalid

@@ -572,6 +572,9 @@ pub const BLADE_NAME: &str = "silphscope:blade:";
 /// Prefix of the way EJS and Express look a name up: `view`, `include`, `layout`
 /// (`src/extract/ejs.rs`).
 pub const EJS_NAME: &str = "silphscope:ejs:";
+/// Prefix of the way Jinja and Ansible look a name up: `extends`, `from:TEMPLATE`, `filter`,
+/// `role` (`src/extract/jinja.rs`).
+pub const JINJA_NAME: &str = "silphscope:jinja:";
 
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -681,6 +684,9 @@ pub enum SourceIdentityKind {
     /// File-level lines of what a file states for EJS views (`src/extract/ejs.rs`): folders,
     /// layouts, rendered and included views.
     EjsViews,
+    /// File-level lines of what a template or Python states for Jinja (`src/extract/jinja.rs`):
+    /// layouts, includes, imported names, registered filters and handed functions.
+    JinjaNames,
 }
 
 impl SourceIdentityKind {
@@ -757,6 +763,7 @@ impl SourceIdentityKind {
             value if value == Self::RazorLayout as u8 => Some(Self::RazorLayout),
             value if value == Self::BladeData as u8 => Some(Self::BladeData),
             value if value == Self::EjsViews as u8 => Some(Self::EjsViews),
+            value if value == Self::JinjaNames as u8 => Some(Self::JinjaNames),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }

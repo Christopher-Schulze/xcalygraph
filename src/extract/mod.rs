@@ -1,5 +1,6 @@
 //! Fact extraction: content bytes to per-file facts (`docs/documentation.md`, Facts). Pure; no IO.
 
+mod ansible;
 mod apex;
 mod assets;
 mod bindings;
@@ -94,6 +95,9 @@ pub mod grammars;
 mod hcl;
 mod hcl_syntax;
 mod html;
+mod jinja;
+#[cfg(feature = "lang-python")]
+mod jinja_python;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod js_parts;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
@@ -117,7 +121,11 @@ mod markup;
 mod narrowing;
 #[cfg(feature = "lang-ocaml")]
 mod ocaml_scopes;
-#[cfg(any(feature = "lang-javascript", feature = "lang-php"))]
+#[cfg(any(
+    feature = "lang-javascript",
+    feature = "lang-php",
+    feature = "lang-python"
+))]
 mod paired;
 #[cfg(feature = "lang-pascal")]
 mod pascal_values;
@@ -201,7 +209,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 324;
+const EXTRACTION_VERSION: u32 = 325;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -242,7 +250,17 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         return parsed;
     }
     if record.file_type == Some(FileType::Html) && record.role == Role::Doc {
-        return html::extract(record, content, capture_identities);
+        let text = String::from_utf8_lossy(content);
+        if !jinja::is_template(&record.path, &text) {
+            return html::extract(record, content, None, capture_identities);
+        }
+        let page = jinja::page(&text);
+        let mut parsed = html::extract(record, content, Some(&page), capture_identities);
+        jinja::add(&text, false, &mut parsed.facts);
+        if capture_identities {
+            parsed.identities.resize(parsed.facts.symbols.len(), None);
+        }
+        return parsed;
     }
     if record.file_type == Some(FileType::Css) {
         let text = String::from_utf8_lossy(content);
@@ -297,6 +315,9 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         let text = String::from_utf8_lossy(content);
         let mut facts = prose::extract(file_type, &text);
         facts.lines = count_lines(content);
+        if jinja::is_template(&record.path, &text) {
+            jinja::add(&text, false, &mut facts);
+        }
         if record.role == Role::Config {
             config::extract(&record.path, file_type, &text, &mut facts);
             config::retain_in_root_paths(&record.path, file_type, &mut facts);
@@ -315,6 +336,15 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         } else {
             sections::index_lines(&mut facts, &text);
         }
+        return without_identities(facts, capture_identities);
+    }
+    if record.file_type == Some(FileType::Jinja) && record.role != Role::Gen {
+        let text = String::from_utf8_lossy(content);
+        let mut facts = Facts::default();
+        jinja::add(&text, true, &mut facts);
+        css::class_usages(&record.path, &text, &mut facts);
+        assets::literal_paths(&text, &mut facts);
+        facts.lines = count_lines(content);
         return without_identities(facts, capture_identities);
     }
     if let Some(file_type) = record
@@ -773,6 +803,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     if record.file_type == Some(FileType::Python) && facts.coverage == Coverage::Complete {
         python_types::add(content, &spans, &mut facts);
     }
+    #[cfg(feature = "lang-python")]
+    if record.file_type == Some(FileType::Python) {
+        jinja_python::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+    }
     #[cfg(any(
         feature = "lang-java",
         feature = "lang-csharp",
@@ -949,6 +983,12 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     }
 
     if record.file_type == Some(FileType::Xml) {
+        let text = String::from_utf8_lossy(content);
+        if jinja::is_template(&record.path, &text) {
+            jinja::add(&text, false, &mut facts);
+        }
+    }
+    if record.file_type == Some(FileType::Xml) {
         salesforce::extract(&record.path, &String::from_utf8_lossy(content), &mut facts);
     }
     let mut typescript_candidate = None;
@@ -973,7 +1013,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         match file_type {
             FileType::Make => tasks::makefile(&text, &mut facts),
             FileType::Dockerfile => tasks::dockerfile(&text, &mut facts),
-            FileType::Yaml => tasks::yaml(&record.path, &text, &mut facts),
+            FileType::Yaml => {
+                tasks::yaml(&record.path, &text, &mut facts);
+                ansible::extract(&record.path, &text, &mut facts);
+            }
             FileType::Json if role::file_name(&record.path) == "package.json" => {
                 tasks::package_scripts(&text, &mut facts);
             }

@@ -51,17 +51,6 @@ struct Application<'a> {
 /// Views that a name means and whether that is certain.
 type Views = (Ids, Confidence);
 
-fn folder(path: &str) -> &str {
-    path.rfind('/').map_or("", |end| &path[..=end])
-}
-
-/// The folders around a path from the inside out, the root last.
-fn folders(path: &str) -> impl Iterator<Item = &str> {
-    std::iter::successors(Some(folder(path)), |inner| {
-        (!inner.is_empty()).then(|| folder(&inner[..inner.len() - 1]))
-    })
-}
-
 impl<'a> Index<'a> {
     fn ejs(&self) -> &Ejs<'a> {
         self.ejs.get_or_init(|| self.read_ejs())

@@ -1,0 +1,5 @@
+{% macro field(name, kind="text") -%}
+{{ label(name) }}<input name="{{ name }}">
+{%- endmacro %}
+{% macro label(name) %}{{ name }}{% endmacro %}
+{% macro badge(text) %}{{ text }}{{ user }}{% endmacro %}

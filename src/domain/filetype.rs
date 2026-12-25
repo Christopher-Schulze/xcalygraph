@@ -325,7 +325,7 @@ impl FileType {
     pub const fn class(self) -> Class {
         use FileType::*;
         match self {
-            Jinja | Cobol | Xaml => Class::Structural,
+            Cobol | Xaml => Class::Structural,
             Json | Yaml | Toml | Xml | Ini | Properties | Proto | GraphQl | Dockerfile | Make
             | EnvExample => Class::Config,
             Markdown | Text | Rst | Org | AsciiDoc | Tex | Html | Pdf | Docx | Xlsx | Pptx

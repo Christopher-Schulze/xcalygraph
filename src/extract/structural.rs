@@ -1,5 +1,5 @@
 //! Structural languages (`docs/documentation.md`, Corpus model and Facts): symbols, includes and calls from line
-//! patterns for Jinja, COBOL and XAML. Includes are path
+//! patterns for COBOL and XAML. Includes are path
 //! references to the included file; calls resolve by unique name (inferred).
 
 use crate::domain::name::Name;
@@ -13,7 +13,6 @@ use crate::domain::filetype::FileType;
 pub fn extract(file_type: FileType, path: &str, content: &[u8]) -> Facts {
     let text = String::from_utf8_lossy(content);
     let mut facts = match file_type {
-        FileType::Jinja => jinja(&text),
         FileType::Cobol => cobol(&text),
         FileType::Xaml => xaml(path, &text),
         _ => Facts::default(),
@@ -74,105 +73,6 @@ fn push_ref(facts: &mut Facts, kind: RefKind, name: &str, qualifier: Option<&str
 /// Line (1-based) of a byte offset.
 fn line_of(text: &str, offset: usize) -> u32 {
     text[..offset.min(text.len())].matches('\n').count() as u32 + 1
-}
-
-struct Opening {
-    kind: SymKind,
-    name: String,
-    signature: String,
-}
-
-/// Jinja: `extends`, `include`, `import` and `from` templates as path references, `block` and
-/// `macro` definitions as symbols, macro calls.
-fn jinja(text: &str) -> Facts {
-    static TEMPLATE: OnceLock<Option<Regex>> = OnceLock::new();
-    static DEFINITION: OnceLock<Option<Regex>> = OnceLock::new();
-    static CALL: OnceLock<Option<Regex>> = OnceLock::new();
-    let mut facts = Facts::default();
-    let (Some(template), Some(definition), Some(call)) = (
-        regex(
-            &TEMPLATE,
-            r#"\{%-?\s*(?:extends|include|import|from)\s+['"]([^'"]+)['"]"#,
-        ),
-        regex(&DEFINITION, r"\{%-?\s*(block|macro)\s+(\w+)"),
-        regex(&CALL, r"(?:\{\{-?|\{%-?\s*call)\s*(?:(\w+)\.)?(\w+)\s*\("),
-    ) else {
-        return facts;
-    };
-    static END: OnceLock<Option<Regex>> = OnceLock::new();
-    let end = regex(&END, r"\{%-?\s*end(block|macro)\b");
-    let mut open: Vec<u32> = Vec::new();
-    // Openings (`block`, `macro`) with kind, name and signature; `None` closes the innermost.
-    let mut events: Vec<(usize, Option<Opening>)> = Vec::new();
-    for found in definition.captures_iter(text) {
-        let (Some(whole), Some(keyword), Some(name)) = (found.get(0), found.get(1), found.get(2))
-        else {
-            continue;
-        };
-        let kind = if keyword.as_str() == "macro" {
-            SymKind::Fn
-        } else {
-            SymKind::Const
-        };
-        events.push((
-            whole.start(),
-            Some(Opening {
-                kind,
-                name: name.as_str().to_owned(),
-                signature: whole.as_str().to_owned(),
-            }),
-        ));
-    }
-    if let Some(end) = end {
-        events.extend(end.find_iter(text).map(|found| (found.start(), None)));
-    }
-    events.sort_by_key(|event| event.0);
-    for (offset, event) in events {
-        let line = line_of(text, offset);
-        match event {
-            Some(Opening {
-                kind,
-                name,
-                signature,
-            }) => {
-                let id = push_symbol(&mut facts, kind, &name, line, &signature);
-                facts.symbols[id as usize].parent = open.last().copied();
-                facts.symbols[id as usize].end_line = facts.lines.max(u32::MAX >> 1);
-                open.push(id);
-            }
-            None => {
-                if let Some(closed) = open.pop() {
-                    facts.symbols[closed as usize].end_line = line;
-                }
-            }
-        }
-    }
-    let last = line_of(text, text.len());
-    for symbol in &mut facts.symbols {
-        symbol.end_line = symbol.end_line.min(last).max(symbol.line);
-    }
-    for found in template.captures_iter(text) {
-        let Some(name) = found.get(1) else { continue };
-        push_ref(
-            &mut facts,
-            RefKind::Path,
-            name.as_str(),
-            None,
-            line_of(text, name.start()),
-        );
-    }
-    for found in call.captures_iter(text) {
-        let Some(name) = found.get(2) else { continue };
-        let qualifier = found.get(1).map(|qualifier| qualifier.as_str());
-        push_ref(
-            &mut facts,
-            RefKind::Call,
-            name.as_str(),
-            qualifier,
-            line_of(text, name.start()),
-        );
-    }
-    facts
 }
 
 /// COBOL (fixed or free format): `PROGRAM-ID` as entry, procedure division paragraphs and
@@ -399,21 +299,6 @@ mod tests {
             })
             .collect();
         (symbols, refs)
-    }
-
-    #[test]
-    fn jinja_templates() {
-        let (symbols, refs) = summary(&jinja(
-            "{% extends \"base.html\" %}\n{% import 'macros.html' as m %}\n{% block content %}\n{{ m.card(item) }}\n{% macro row(x) %}{{ x }}{% endmacro %}\n{% endblock %}\n",
-        ));
-        assert_eq!(
-            symbols,
-            ["const content 3-6 <- f0", "fn row 5-5 <content f0"]
-        );
-        assert_eq!(
-            refs,
-            ["1 Path base.html", "2 Path macros.html", "4 Call m.card"]
-        );
     }
 
     #[test]

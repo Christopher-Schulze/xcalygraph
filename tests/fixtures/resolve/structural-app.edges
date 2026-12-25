@@ -10,3 +10,4 @@ force-app/classes.StoreServiceTest.counts -tests-> force-app/classes.StoreServic
 force-app/classes.StoreServiceTest.counts -uses-> force-app/classes.StoreService @5
 resources/views/home.blade.php.content -uses-> resources/views/layouts/app.blade.php.content @2
 templates.content -calls-> templates.card @2
+templates.content -uses-> templates.content @2

@@ -504,7 +504,11 @@ fn blade_views_reach_their_layout_components_and_routes() -> TestResult {
 }
 
 /// Compares the users of several declarations at once.
-#[cfg(any(feature = "lang-php", feature = "lang-javascript"))]
+#[cfg(any(
+    feature = "lang-php",
+    feature = "lang-javascript",
+    feature = "lang-python"
+))]
 fn users_of(root: &Path, targets: &[(&str, &[&str])]) -> TestResult {
     let mut wrong = Vec::new();
     for (target, expected) in targets {
@@ -854,6 +858,203 @@ fn ejs_names_that_mean_something_else_reach_nothing() -> TestResult {
             ("shop/views/index.ejs::include", &[&at(7)]),
         ],
     )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Two roles with a template of equal name and a web application: what a template reads, extends
+/// and calls, and what an edit of the loader side changes.
+#[cfg(feature = "lang-python")]
+#[test]
+fn jinja_templates_reach_their_role_and_application() -> TestResult {
+    let root = support::exclusive_dir("jinja-roles")?;
+    let site =
+        "# {{ port }}\n{% for port in ports %}{{ port.name }}{% endfor %}\nuser {{ user }}\n";
+    write(
+        &root,
+        &[
+            (
+                "roles/web/tasks/main.yml",
+                "- name: Config\n  ansible.builtin.template:\n    src: site.conf.j2\n    dest: /etc/a\n- name: Facts\n  set_fact:\n    ports: [1]\n",
+            ),
+            ("roles/web/defaults/main.yml", "port: 80\n"),
+            ("roles/web/vars/Debian.yml", "user: www-data\n"),
+            ("roles/web/vars/RedHat.yml", "user: nginx\n"),
+            ("roles/web/templates/site.conf.j2", site),
+            (
+                "roles/db/tasks/main.yml",
+                "- template: src=site.conf.j2 dest=/etc/b\n",
+            ),
+            ("roles/db/defaults/main.yml", "port: 5432\n"),
+            ("roles/db/templates/site.conf.j2", site),
+            (
+                "app/views.py",
+                "from flask import render_template\n\n\n@app.template_filter('money')\ndef as_money(value):\n    return value\n\n\ndef home():\n    return render_template('page.html', tool=tool)\n\n\ndef tool():\n    return 1\n",
+            ),
+            (
+                "app/templates/page.html",
+                "{% extends 'base.html' %}\n{% from 'lib.html' import field as f %}\n{% block body %}\n{{ f(1) }}\n{{ 3 | money }}\n{{ tool() }}\n{% include 'part.html' %}\n{% raw %}{{ f(2) }}{% endraw %}\n<h1>Title</h1>\n{% endblock %}\n",
+            ),
+            (
+                "app/templates/base.html",
+                "{% block body %}{% endblock %}\n{% block foot %}{% endblock %}\n",
+            ),
+            (
+                "app/templates/lib.html",
+                "{% macro field(x) %}{{ x }}{% endmacro %}\n",
+            ),
+            ("app/templates/part.html", "{{ f(3) }}\n"),
+            (
+                "other/templates/base.html",
+                "{% block body %}{% endblock %}\n",
+            ),
+        ],
+    )?;
+    let page = |line: u32| format!("app/templates/page.html:{line}");
+    let web = |line: u32| format!("roles/web/templates/site.conf.j2:{line}");
+    users_of(
+        &root,
+        &[
+            (
+                "roles/web/templates/site.conf.j2",
+                &["roles/web/tasks/main.yml:3"],
+            ),
+            (
+                "roles/db/templates/site.conf.j2",
+                &["roles/db/tasks/main.yml:1"],
+            ),
+            ("roles/web/defaults/main.yml::port", &[&web(1)]),
+            (
+                "roles/db/defaults/main.yml::port",
+                &["roles/db/templates/site.conf.j2:1"],
+            ),
+            ("roles/web/vars/Debian.yml::user", &[&web(3)]),
+            ("roles/web/vars/RedHat.yml::user", &[&web(3)]),
+            ("roles/web/tasks/main.yml::ports", &[&web(2)]),
+            ("app/templates/page.html", &["app/views.py:10"]),
+            ("app/templates/base.html", &[&page(1)]),
+            ("app/templates/base.html::body", &[&page(3)]),
+            ("other/templates/base.html::body", &[]),
+            (
+                "app/templates/lib.html::field",
+                &[&page(2), &page(4), "app/templates/part.html:1"],
+            ),
+            ("app/views.py::as_money", &[&page(5)]),
+            ("app/views.py::tool", &["app/views.py:10", &page(6)]),
+        ],
+    )?;
+
+    // Another layout and another registered function.
+    write(
+        &root,
+        &[
+            (
+                "app/templates/page.html",
+                "{% extends '../../other/templates/base.html' %}\n{% block body %}{{ 3 | money }}{% endblock %}\n",
+            ),
+            (
+                "app/views.py",
+                "def as_money(value):\n    return value\n\n\ndef cents(value):\n    return value\n\n\nenv.filters['money'] = cents\n",
+            ),
+        ],
+    )?;
+    users_of(
+        &root,
+        &[
+            ("app/templates/base.html::body", &[]),
+            ("app/views.py::as_money", &[]),
+            ("app/views.py::cents", &["app/views.py:9", &page(2)]),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Names that Jinja or Python give another meaning, and applications that only look alike.
+#[cfg(feature = "lang-python")]
+#[test]
+fn jinja_names_that_mean_something_else_reach_nothing() -> TestResult {
+    let root = support::exclusive_dir("jinja-decoys")?;
+    write(
+        &root,
+        &[
+            (
+                "web/a.py",
+                "from datetime import datetime\nfrom web.lib import money\n\n\ndef config():\n    return 1\n\n\ndef page(request, config):\n    user = load()\n    return render(request, 'page.html', {'config': config, 'user': user, 'money': money})\n\n\nenv.globals['today'] = datetime.today\nenv.filters['cut'] = make(1)\nrender('a.py')\n",
+            ),
+            (
+                "web/lib.py",
+                "def money():\n    return 1\n\n\ndef make(x):\n    return x\n",
+            ),
+            (
+                "other/b.py",
+                "def user():\n    return 1\n\n\nclass Repo:\n    def today(self):\n        return 1\n\n\ndef cents(x):\n    return x\n\n\nenv.filters['cents'] = cents\n",
+            ),
+            (
+                "web/templates/page.html",
+                "{{ config() }}{{ user() }}{{ today() }}\n{{ money() }}\n{{ 1 | cut }}{{ 1 | cents }}\n{% comment %}{% include 'old.html' %}{% endcomment %}\n{% verbatim %}{% include 'old.html' %}{% endverbatim %}\n{% extends 'twin.html' %}{% block q %}{% endblock %}\n{% block a %}{% import 'lib.html' as m %}{{ m.row() }}{% endblock %}\n{% block b %}{% for m in rows %}{{ m.row() }}{% endfor %}{% endblock %}\n{% from 'lib.html' import inner %}\n<h1>{{ heading }} Hello world</h1>\n",
+            ),
+            ("web/templates/old.html", "<b></b>\n"),
+            (
+                "web/templates/lib.html",
+                "{% macro row() %}{% endmacro %}{% with %}{% set inner = 1 %}{% endwith %}\n",
+            ),
+            ("one/templates/twin.html", "{% block q %}{% endblock %}\n"),
+            ("two/templates/twin.html", "{% block q %}{% endblock %}\n"),
+            (
+                "roles/web/templates/a.j2",
+                "{% set port = port | default(1) %}\n{% for listen in ports %}{% include 'b.j2' %}{% endfor %}\n{% macro m() %}{% if x %}{% set name = 1 %}{% else %}{% set name = 2 %}{% endif %}{{ name }}{% endmacro %}\n",
+            ),
+            ("roles/web/templates/b.j2", "{{ listen }}\n"),
+            (
+                "roles/web/defaults/main.yml",
+                "port: 80\nlisten: 1\nname: secret-value\n",
+            ),
+            ("roles/db/defaults/main.yml", "port: 81\n"),
+            (
+                "config/vars/deploy.yaml",
+                "apiVersion: v1\nkind: Pod\nmetadata: {}\n",
+            ),
+        ],
+    )?;
+    let page = |line: u32| format!("web/templates/page.html:{line}");
+    let role = "roles/web/defaults/main.yml";
+    users_of(
+        &root,
+        &[
+            ("web/a.py::config", &[]),
+            ("other/b.py::user", &[]),
+            ("other/b.py::today", &[]),
+            ("web/lib.py::make", &["web/a.py:15"]),
+            ("web/lib.py::money", &["web/a.py:11", &page(2)]),
+            ("web/templates/old.html", &[]),
+            ("web/templates/lib.html::row", &[&page(7)]),
+            ("web/a.py", &[]),
+            (&format!("{role}::port"), &["roles/web/templates/a.j2:1"]),
+            (&format!("{role}::listen"), &[]),
+            (&format!("{role}::name"), &[]),
+        ],
+    )?;
+    // Two applications can give the layout, another one registers the filter: a guess.
+    let show = |target: &str| -> Result<String, Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .args(["show", target, "-C"])
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    for target in ["one/templates/twin.html::q", "other/b.py::cents"] {
+        let shown = show(target)?;
+        let line = shown.lines().find(|line| line.contains("page.html"));
+        assert!(line.is_some_and(|line| line.contains('?')), "{shown}");
+    }
+    assert!(show("web/templates/page.html")?.contains("{{ heading }} Hello world"));
+    assert!(!show(&format!("{role}::name"))?.contains("secret-value"));
+    let missing = support::command(BINARY, &root)
+        .args(["show", "apiVersion", "-C"])
+        .arg(&root)
+        .output()?;
+    assert!(!missing.status.success());
     fs::remove_dir_all(root)?;
     Ok(())
 }

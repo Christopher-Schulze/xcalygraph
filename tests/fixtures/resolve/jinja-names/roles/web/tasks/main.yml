@@ -1,0 +1,16 @@
+---
+- name: Read version
+  ansible.builtin.command: nginx -v
+  register: version
+- name: Main config
+  ansible.builtin.template:
+    src: site.conf.j2
+    dest: /etc/site.conf
+- name: Virtual hosts
+  template: src="{{ vhost_template }}" dest=/etc/vhost
+- name: Loop
+  template:
+    src: "{{ item }}.j2"
+    dest: "/etc/{{ item }}"
+  loop:
+    - limits

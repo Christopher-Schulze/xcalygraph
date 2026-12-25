@@ -1,0 +1,20 @@
+{# {% include "other.html" %} #}
+{%- extends "section.html" -%}
+{%- import "macros.html" as forms -%}
+{% from "macros.html" import field as input, badge %}
+{% block content %}
+<p>äöü</p>
+{{ forms.field("a") }}
+{{- input("b") -}}
+{% raw %}{{ badge("raw") }}{% include "other.html" %}{% endraw %}
+{% for badge in [1] %}{{ badge }}{% endfor %}
+{{ 3 | money }} {% if user is vip %}{{ self.title() }}{% endif %}
+{% macro row(x) %}{{ x }}{% endmacro %}
+{{ row(1) }}
+{% include "part.html" %}
+{% include ["missing.html", "other.html"] %}
+{% include "gone.html" ignore missing %}
+{% include kind + ".html" %}
+{% endblock %}
+{% block title %}{{ super() }}{% endblock %}
+{% block unknown %}{% endblock %}
