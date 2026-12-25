@@ -5,6 +5,7 @@
 use super::js::normalize_in_root;
 use super::jvm::is_dotnet;
 use super::{Confidence, Ids, Index, Input, NONE, Outcome};
+use crate::domain::filetype::FileType;
 use crate::domain::hash::{FastMap, FastSet};
 
 const PROJECTS: [&str; 3] = [".csproj", ".vbproj", ".fsproj"];
@@ -17,6 +18,7 @@ pub(super) struct DotnetProjects {
     seen: Vec<Option<FastSet<u32>>>,
     /// Project files by path.
     ids: FastMap<Box<str>, u32>,
+    folders: FastSet<Box<str>>,
 }
 
 /// Whether a path names a .NET project file.
@@ -104,7 +106,31 @@ impl DotnetProjects {
             })
             .collect();
         let ids = ids.iter().map(|(&path, &id)| (path.into(), id)).collect();
-        Self { of_file, seen, ids }
+        Self {
+            of_file,
+            seen,
+            ids,
+            folders: folders.keys().map(|&at| at.into()).collect(),
+        }
+    }
+
+    /// Whether a folder, written with its last slash, holds a project file.
+    pub(super) fn has_project(&self, folder: &str) -> bool {
+        self.folders.contains(folder.trim_end_matches('/'))
+    }
+
+    /// Folders, with their last slash, of the other projects that the project of a file sees.
+    pub(super) fn referenced_folders(&self, file: u32) -> impl Iterator<Item = &str> {
+        let own = self.of(file);
+        let seen = self.seen.get(own as usize).and_then(Option::as_ref);
+        let mut found: Vec<&str> = self
+            .ids
+            .iter()
+            .filter(|&(_, id)| *id != own && seen.is_some_and(|seen| seen.contains(id)))
+            .map(|(path, _)| &path[..path.rfind('/').map_or(0, |end| end + 1)])
+            .collect();
+        found.sort_unstable();
+        found.into_iter()
     }
 
     /// Whether a `global using` of a source or project file applies to a file.
@@ -114,7 +140,11 @@ impl DotnetProjects {
             return self.of(file) != NONE
                 && self.of(file) == self.ids.get(path.as_str()).copied().unwrap_or(NONE);
         }
-        input.files[source as usize].file_type == input.files[file as usize].file_type
+        let language = |file: u32| input.files[file as usize].file_type.map(FileType::family);
+        let visual_basic =
+            |file: u32| input.files[file as usize].file_type == Some(FileType::VbNet);
+        language(source) == language(file)
+            && visual_basic(source) == visual_basic(file)
             && self.same(source, file)
     }
 
@@ -179,6 +209,23 @@ impl Index<'_> {
         };
         let mut symbols: Ids = targets.iter().map(|&(symbol, _)| symbol).collect();
         if !self.retain_seen(file, &mut symbols) {
+            // `using Shop.Pages` names a namespace of another project, too: a type of the name
+            // that the project sees is the better guess.
+            if let [(target, _)] = targets.as_slice()
+                && let Some(symbol) = self.symbols.get(*target as usize)
+                && symbol.kind.is_type()
+            {
+                let named = self.types_by_name.get(symbol.name.as_str());
+                let mut seen = named.into_iter().flatten().copied().filter(|&other| {
+                    self.dotnet_projects
+                        .sees(file, self.symbols[other as usize].file)
+                });
+                if let Some(only) = seen.next()
+                    && seen.next().is_none()
+                {
+                    targets[0].0 = only;
+                }
+            }
             for target in &mut targets {
                 target.1 = Confidence::Inferred;
             }

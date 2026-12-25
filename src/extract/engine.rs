@@ -2066,12 +2066,12 @@ fn collect(
                                     super::lang::typescript::is_optional_field(node),
                                 )
                             } else {
-                                declared_type(path, text(node)).unwrap_or_default()
+                                field_type(path, text(node))
                             };
                         }
                         #[cfg(not(feature = "lang-typescript"))]
                         {
-                            entry.type_name = declared_type(path, text(node)).unwrap_or_default();
+                            entry.type_name = field_type(path, text(node));
                         }
                     }
                     if entry.type_name.is_empty()
@@ -5872,6 +5872,26 @@ pub fn declared_type(path: &str, text: &str) -> Option<String> {
 #[cfg(not(feature = "lang-typescript"))]
 fn composite_type_identity(_: &str, _: &str) -> Option<String> {
     None
+}
+
+fn is_csharp(path: &str) -> bool {
+    [".cs", ".razor", ".cshtml"]
+        .iter()
+        .any(|ending| path.ends_with(ending))
+}
+
+/// The type of a field; `IReadOnlyList<Row>` of C# keeps its element for `foreach`.
+pub fn field_type(path: &str, text: &str) -> String {
+    if is_csharp(path) && crate::domain::dotnet_text::element(text).is_some() {
+        let kept = facts::normalize_space(text);
+        return format!("{}{}", facts::FULL_TYPE_PREFIX, kept.trim_end_matches('?'));
+    }
+    let text = if is_csharp(path) {
+        text.trim_end().trim_end_matches('?')
+    } else {
+        text
+    };
+    declared_type(path, text).unwrap_or_default()
 }
 
 /// Whether a Rust type keeps its arguments: a tuple, slice, array, standard container, generic type

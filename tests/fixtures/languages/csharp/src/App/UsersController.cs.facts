@@ -13,6 +13,7 @@ ref 9 Type Repo qualifier=- scope=UsersController
 ref 11 Type Repo qualifier=- scope=UsersController
 ref 16 Type HttpGet qualifier=- scope=Get
 ref 19 Call Find qualifier=repository scope=Get args=1
+ref 19 Type Row qualifier=- scope=Get
 ref 20 Call Label qualifier=row scope=Get args=0
 ref 25 Call MemoryRepository qualifier=silphscope:new scope=Main args=0
 ref 25 Call UsersController qualifier=silphscope:new scope=Main args=1

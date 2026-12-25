@@ -44,6 +44,7 @@ mod powershell;
 mod python;
 mod python_types;
 mod r;
+mod razor;
 mod robot;
 mod routes;
 mod ruby;
@@ -91,7 +92,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 280;
+pub const RESOLVE_VERSION: u32 = 281;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1249,8 +1250,12 @@ impl<'a> Index<'a> {
         self.input.surfaces[file as usize].as_ref()
     }
 
+    /// The language whose rules a file follows: a Razor file is a C# class.
     fn file_type(&self, file: u32) -> Option<FileType> {
-        self.input.files[file as usize].file_type
+        match self.input.files[file as usize].file_type {
+            Some(FileType::Razor) => Some(FileType::CSharp),
+            file_type => file_type,
+        }
     }
 
     fn module_of(&self, file: u32) -> u32 {
@@ -3151,7 +3156,8 @@ impl<'a> Index<'a> {
         let is_document = self.input.files[file as usize].role == Role::Doc;
         // Loop-invariant: loading it per reference repeated the bounds check and indexed
         // load for every ref of this file (TASK 223 profile).
-        let file_type = self.input.files[file as usize].file_type;
+        let file_type = self.file_type(file);
+        let razor = self.is_razor(file);
         let _memory = FileMemory::start();
         let call_arguments = facts.call_arguments();
         let styled = facts
@@ -3218,7 +3224,12 @@ impl<'a> Index<'a> {
         for (reference_index, reference) in references.iter().enumerate() {
             let local_reference = u32::try_from(reference_index).ok();
             let mut source = reference.scope.map_or(file_node, |scope| base + scope);
-            let mut byte = reference.byte;
+            // The bytes of a Razor file count in the C# that was written out from it.
+            let mut byte = if razor {
+                facts::NO_BYTE
+            } else {
+                reference.byte
+            };
             // A bound of an `impl` header holds in every method below it: its owner is the type.
             if file_type == Some(FileType::Rust)
                 && reference.kind == RefKind::Implement
@@ -3331,6 +3342,14 @@ impl<'a> Index<'a> {
                 .and_then(|qualifier| qualifier.strip_prefix(facts::ROUTE_USE))
             {
                 self.route_use(file, reference, purpose)
+            } else if let Some(form) = reference
+                .qualifier
+                .as_deref()
+                .and_then(|qualifier| qualifier.strip_prefix(facts::RAZOR_NAME))
+            {
+                self.razor_name(file, Some(imports), reference.scope, form, &reference.name)
+            } else if jvm::is_dotnet(file_type) && self.dotnet_platform(file, reference) {
+                Outcome::External
             } else if let Some(place) = reference
                 .qualifier
                 .as_deref()
@@ -3581,6 +3600,14 @@ impl<'a> Index<'a> {
                     }
                 }
                 targets.dedup_by_key(|(target, _)| *target);
+            }
+            // `Settings.MaxItems` with a static property, which is no symbol: the class is used.
+            if reference.kind == RefKind::Value
+                && file_type == Some(FileType::CSharp)
+                && matches!(outcome, Outcome::External | Outcome::Unresolved)
+                && let Some(types) = self.static_owner(file, imports, reference)
+            {
+                outcome = pick(&types, Confidence::Exact);
             }
             // `new Tests.PipelineTests.Logger()`: namespaces and classes around a nested class.
             if reference.kind == RefKind::Call
@@ -4517,6 +4544,12 @@ impl<'a> Index<'a> {
     fn resolve_path(&self, file: u32, target: &str) -> Outcome {
         if let Some((path, fragment)) = target.split_once('#') {
             return self.resolve_anchor(file, path, fragment);
+        }
+        if self.is_razor(file)
+            && target.starts_with("./")
+            && let found @ Outcome::Targets(..) = self.web_asset(file, target)
+        {
+            return found;
         }
         if self.file_type(file) == Some(FileType::Terraform)
             && let Some(own) = target.strip_prefix("./")
@@ -6087,6 +6120,19 @@ impl<'a> Index<'a> {
             if !members.is_empty() {
                 return pick_members(self, members, Confidence::Exact, reference.arity);
             }
+            // `Header` with a property of that name and another type beside a class `Header`.
+            if reference.kind == RefKind::Value
+                && jvm::is_dotnet(self.file_type(file))
+                && let Some(field) = self.enclosing_field_type(file, reference.scope, name)
+                // A property `Clock` of the type `Clock` uses the class.
+                && !field.is_some_and(|(types, _)| {
+                    types
+                        .iter()
+                        .any(|&class| self.symbols[class as usize].name.as_str() == name)
+                })
+            {
+                return Outcome::External;
+            }
         }
         // Zig container functions call sibling declarations without a qualifier.
         if !wants_type
@@ -7272,6 +7318,7 @@ impl<'a> Index<'a> {
         // `Type.f()` on a type outside the root (`Character.isUpperCase`) is a static call, not
         // an extension call.
         let static_call = chain.len() == 1
+            && !self.is_page_value(file, head)
             && is_identifier(head)
             && head.starts_with(|ch: char| ch.is_uppercase())
             && self
@@ -8047,6 +8094,13 @@ impl<'a> Index<'a> {
             return self.narrowed(file, binding);
         }
         if let Some(expression) = binding.type_name.strip_prefix(facts::TYPEOF_PREFIX) {
+            if let Some(path) = expression
+                .strip_suffix(facts::STEP_ITEM)
+                .filter(|_| jvm::is_dotnet(self.file_type(file)))
+            {
+                let path = path.trim_end_matches('.');
+                return self.dotnet_element(file, imports, scope, binding, path);
+            }
             // Objective-C `__typeof__(self) weakSelf`: the binding takes the type of the
             // expression, resolved through the same receiver chain as a member access.
             let chain: smallvec::SmallVec<[&str; 4]> =
@@ -8865,6 +8919,9 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        // `@inject` in `_ViewImports.cshtml` gives every view below a member.
+        let razor = self.razor_bases().into_iter();
+        inherited.extend(razor.map(|(class, shared)| (class, shared, Confidence::Exact, 1)));
         (pairs, inherited, extending)
     }
 

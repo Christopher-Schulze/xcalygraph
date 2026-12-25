@@ -1,0 +1,47 @@
+Shop.Admin/Pages/Index.cshtml.Index -uses?-> Shop.Admin.IndexModel @2
+Shop.Web.CartSummaryViewComponent.Invoke -references-> Shop.Web/Pages/Shared/Components/CartSummary/Default.cshtml.Default @12
+Shop.Web.Components.Create -uses-> Shop.Web.Components.Create.Pick @6
+Shop.Web.Components.Create -uses-> Shop.Web.Components.Create.Save @8
+Shop.Web.Components.Create -uses-> Shop.Web.Components.Rows.Row @6
+Shop.Web.Components.Create -uses-> Shop.Web.Models.Item @13
+Shop.Web.Components.Create -uses-> Shop.Web.Models.ItemService @2
+Shop.Web.Components.Create.Pick -calls-> Shop.Web.Models.ItemService.Create @19
+Shop.Web.Components.Create.Pick -uses-> Shop.Web.Models.Item @16
+Shop.Web.Components.Create.Save -calls-> Shop.Web.Models.ItemService.Create @15
+Shop.Web.Components.Rows.Row -uses-> Shop.Web.Components.Rows.Row.Choose @1
+Shop.Web.Components.Rows.Row -uses-> Shop.Web.Models.Item @6
+Shop.Web.Components.Rows.Row.Choose -uses-> Shop.Web.Models.Item @8
+Shop.Web.HomeController.Edit -references-> Shop.Web/Views/Home/Edit.cshtml.Edit @6
+Shop.Web.HomeController.Edit -references-> Shop.Web/Views/Shared/Done.cshtml.Done @8
+Shop.Web.Models.ItemService.All -uses-> Shop.Web.Models.Item @8
+Shop.Web.Models.ItemService.Create -uses-> Shop.Web.Models.Item @7
+Shop.Web.Pages.IndexModel -uses-> Shop.Web.Models.Item @9
+Shop.Web.Pages.IndexModel.OnPostSaveAsync -references-> Shop.Web/Pages/Orders/Index.cshtml.Index @11
+Shop.Web/Pages/Index.cshtml.Index -calls-> Shop.Web.HomeController.Edit @10
+Shop.Web/Pages/Index.cshtml.Index -calls-> Shop.Web.HomeController.Edit @11
+Shop.Web/Pages/Index.cshtml.Index -calls-> Shop.Web.Pages.IndexModel.OnPostSaveAsync @9
+Shop.Web/Pages/Index.cshtml.Index -calls-> Shop.Web.Pages.Orders.IndexModel.OnGetSave @8
+Shop.Web/Pages/Index.cshtml.Index -references-> Shop.Web/Pages/Orders/Index.cshtml.Index @8
+Shop.Web/Pages/Index.cshtml.Index -references-> Shop.Web/Pages/Shared/_Card.cshtml._Card @6
+Shop.Web/Pages/Index.cshtml.Index -references-> Shop.Web/Pages/Shared/_Layout.cshtml._Layout @1
+Shop.Web/Pages/Index.cshtml.Index -uses-> Shop.Web.Pages.IndexModel @2
+Shop.Web/Pages/Index.cshtml.Index -uses-> Shop.Web/Pages/Shared/_Layout.cshtml._Layout.Scripts @12
+Shop.Web/Pages/Orders/Index.cshtml.Index -calls-> Shop.Web.Models.Badge @3
+Shop.Web/Pages/Orders/Index.cshtml.Index -references-> Shop.Web/Pages/Orders/_Card.cshtml._Card @4
+Shop.Web/Pages/Orders/Index.cshtml.Index -references-> Shop.Web/Pages/Shared/_Layout.cshtml._Layout @1
+Shop.Web/Pages/Orders/Index.cshtml.Index -uses-> Shop.Web.Pages.Orders.IndexModel @2
+Shop.Web/Pages/Orders/_Card.cshtml._Card -uses-> Shop.Web.Models.Badge @1
+Shop.Web/Pages/Shared/Components/CartSummary/Default.cshtml.Default -uses-> Shop.Web.Models.Item @1
+Shop.Web/Pages/Shared/_Card.cshtml._Card -uses-> Shop.Web.Models.Item @1
+Shop.Web/Pages/Shared/_Layout.cshtml._Layout -calls-> Shop.Web.CartSummaryViewComponent @3
+Shop.Web/Pages/Shared/_Layout.cshtml._Layout -calls-> Shop.Web.Models.Clock.Now @1
+Shop.Web/Pages/_ViewImports.cshtml._ViewImports -uses-> Shop.Web.Models.Clock @5
+Shop.Web/Pages/_ViewStart.cshtml._ViewStart -references-> Shop.Web/Pages/Shared/_Layout.cshtml._Layout @1
+page / -calls-> Shop.Admin/Pages/Index.cshtml.Index @1
+page / -calls-> Shop.Web/Pages/Index.cshtml.Index @1
+page /Orders/{id:int} -calls-> Shop.Web/Pages/Orders/Index.cshtml.Index @1
+page /items/create/{Id:int} -calls-> Shop.Web.Components.Create @1
+ambiguous Shop.Web/Components/Create.razor 1
+ext Shop.Web/Pages/Orders/Index.cshtml Shop.Web 1
+ext Shop.Web/Pages/Orders/_Card.cshtml Shop.Web 1
+ext Shop.Web/Pages/Orders/_ViewImports.cshtml Shop.Web 1

@@ -1,0 +1,12 @@
+@page
+@model IndexModel
+@* <partial name="_Gone" /> @Model.Hidden *@
+<!-- a comment of the page still runs its code: @Model.Title -->
+<p>mail@shop.Title and @@Model.Hidden and Model.Hidden</p>
+<partial name="_Card" model="Model.First" />
+<partial name="@Model.First.View" />
+<a asp-page="Orders/Index" asp-page-handler="Save">save</a>
+<form method="post" asp-page-handler="save"><button>go</button></form>
+<form asp-controller="Home" asp-action="Edit" method="post"></form>
+<a asp-controller="Home" asp-action="Edit">edit</a>
+@section Scripts { <script>var Title = "Model.Hidden";</script> }

@@ -208,7 +208,7 @@ impl FileType {
             JavaScript | Vue | Svelte | Astro => TypeScript,
             Cpp | ObjC => C,
             Kotlin | Scala | Groovy => Java,
-            VbNet => CSharp,
+            VbNet | Razor => CSharp,
             other => other,
         }
     }
@@ -324,7 +324,7 @@ impl FileType {
     pub const fn class(self) -> Class {
         use FileType::*;
         match self {
-            Razor | Blade | Ejs | Jinja | Cobol | Xaml => Class::Structural,
+            Blade | Ejs | Jinja | Cobol | Xaml => Class::Structural,
             Json | Yaml | Toml | Xml | Ini | Properties | Proto | GraphQl | Dockerfile | Make
             | EnvExample => Class::Config,
             Markdown | Text | Rst | Org | AsciiDoc | Tex | Html | Pdf | Docx | Xlsx | Pptx

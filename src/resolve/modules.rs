@@ -23,6 +23,8 @@ pub struct ModuleInfo {
 }
 
 pub struct ModuleMap {
+    /// Namespace of each Razor file (`src/resolve/razor.rs`).
+    pub razor_namespaces: HashMap<u32, String>,
     pub modules: Vec<ModuleInfo>,
     pub file_module: Vec<u32>,
     /// Files of each module in ascending file order; the inverse of `file_module`.
@@ -135,6 +137,7 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
     }
     swift_targets.sort_by(|a, b| (b.0.len(), &a.0, &a.1).cmp(&(a.0.len(), &b.0, &b.1)));
     let mut map = ModuleMap {
+        razor_namespaces: super::razor::namespaces(files, facts),
         swift_targets,
         modules: Vec::new(),
         file_module: Vec::with_capacity(files.len()),
@@ -153,7 +156,14 @@ pub fn assign(files: &[FileRecord], facts: &[Option<Box<Facts>>]) -> ModuleMap {
     let base_infos: Vec<ModuleInfo> = files
         .iter()
         .zip(facts)
-        .map(|(record, facts)| module_of(&map, record, facts.as_deref()))
+        .enumerate()
+        .map(|(file, (record, facts))| {
+            let razor = map.razor_namespaces.get(&(file as u32));
+            razor.map_or_else(
+                || module_of(&map, record, facts.as_deref()),
+                |namespace| razor_module(record, namespace),
+            )
+        })
         .collect();
     if rust_path_refs.is_empty() {
         for (record, mut info) in files.iter().zip(base_infos) {
@@ -844,6 +854,29 @@ fn append_rust_module_path(parent: &str, suffix: &str) -> String {
         suffix.to_owned()
     } else {
         format!("{parent}::{suffix}")
+    }
+}
+
+/// A component is a class of its namespace; a view has a class that no C# names.
+fn razor_module(record: &FileRecord, namespace: &str) -> ModuleInfo {
+    let view = record.path.ends_with(".cshtml");
+    let key = if view {
+        format!("razor:{}", record.path)
+    } else {
+        super::dotnet::namespace_key(namespace)
+    };
+    ModuleInfo {
+        name: if view {
+            record.path.clone()
+        } else if namespace.is_empty() {
+            ".".to_owned()
+        } else {
+            namespace.to_owned()
+        },
+        method_scope: key.clone(),
+        key,
+        separator: ".",
+        file_type: record.file_type,
     }
 }
 

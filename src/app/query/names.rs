@@ -166,7 +166,7 @@ fn prefer_definitions(index: &Index, found: Vec<u32>) -> Vec<u32> {
     kept
 }
 
-fn file_index(index: &Index, path: &str) -> Option<u32> {
+pub(super) fn file_index(index: &Index, path: &str) -> Option<u32> {
     let path = path.trim_start_matches("./");
     let files = index.derived.files();
     // Files are sorted by (segment, path): binary-search the segment range by path.

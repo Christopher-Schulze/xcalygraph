@@ -1,0 +1,21 @@
+@page "/items/create/{Id:int}"
+@inject ItemService Service
+<h1>@Total</h1>
+@foreach (var Total in items)
+{
+    <Row Item="Total" OnPicked="Pick" />
+}
+<button @onclick="Save">Save</button>
+<input @bind="draft.Name" />
+@code {
+    [Parameter] public int Id { get; set; }
+    int Total => items.Count;
+    List<Item> items = new();
+    Item draft = new();
+    void Save() => Service.Create(draft);
+    void Pick(Item item)
+    {
+        draft = item;
+        Service.Create(item);
+    }
+}

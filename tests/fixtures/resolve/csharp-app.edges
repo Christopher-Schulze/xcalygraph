@@ -2,10 +2,12 @@ App.Messages.Admin.Purge -implements-> App.Messages.IRequest @4
 App.Messages.Notify -implements-> App.Messages.IRequest @10
 App.Messages.Ping -implements-> App.Messages.IRequest @8
 App.Store.BaseRepository.Check -uses-> App.Store.Limits.MaxId @20
+App.Store.IRepository.Find -uses-> App.Store.Row @6
 App.Store.MemoryRepository -implements-> App.Store.IRepository @5
 App.Store.MemoryRepository -inherits-> App.Store.BaseRepository @5
 App.Store.MemoryRepository -uses-> App.Store.Row @7
 App.Store.MemoryRepository.Find -calls-> App.Store.BaseRepository.Check @11
+App.Store.MemoryRepository.Find -uses-> App.Store.Row @9
 App.Store.MemoryRepository.Put -calls-> App.Store.MemoryRepository.Put @7
 App.Store.MemoryRepository.Put -calls-> App.Store.Row @7
 App.Store.MemoryRepository.Put -uses-> App.Store.Row @5
@@ -18,6 +20,7 @@ App.Web.UsersController -uses-> App.Store.IRepository @9
 App.Web.UsersController.Get -calls-> App.Store.IRepository.Find @19
 App.Web.UsersController.Get -calls-> App.Store.RowExtensions.Label @20
 App.Web.UsersController.Get -calls?-> App.Store.MemoryRepository.Find @19
+App.Web.UsersController.Get -uses-> App.Store.Row @19
 App.Web.UsersController.Main -calls-> App.Store.MemoryRepository @25
 App.Web.UsersController.Main -calls-> App.Web.UsersController @25
 App.Web.UsersController.Main -calls-> App.Web.UsersController.Get @27

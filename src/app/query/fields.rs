@@ -22,6 +22,8 @@ const SECTION_LINES: usize = 10;
 const NAMED_LINES: usize = 4;
 /// Fields that a search names.
 const SEARCHED: usize = 3;
+/// Variables followed to the value that types them.
+const VALUE_STEPS: usize = 6;
 /// Places named whose receiver nothing types.
 const OPEN_PLACES: usize = 4;
 
@@ -33,13 +35,22 @@ pub struct Field {
 
 struct Source {
     file: u32,
+    /// The C# that a Razor file was read as.
+    code: Option<String>,
     text: String,
     uses: Vec<FieldUse>,
 }
 
 /// Fields that `Type.field`, or `field` alone, names.
 pub fn lookup(index: &Index, filter: &Filter, root: &Path, name: &str) -> Vec<Field> {
-    let normalized = name.trim().replace("::", ".");
+    // `src/Row.cs::Row.Size` where several types carry the name.
+    let (inside, name) = match name.trim().split_once("::") {
+        Some((path, rest)) if super::names::file_index(index, path).is_some() => {
+            (super::names::file_index(index, path), rest)
+        }
+        _ => (None, name.trim()),
+    };
+    let normalized = name.replace("::", ".");
     let (owner, field) = match normalized.rsplit_once('.') {
         Some((owner, field)) => (Some(owner), field),
         None => (None, normalized.as_str()),
@@ -51,7 +62,9 @@ pub fn lookup(index: &Index, filter: &Filter, root: &Path, name: &str) -> Vec<Fi
     let field = field.trim_start_matches('@');
     let owners: Option<Vec<u32>> = owner.map(|owner| {
         let mut found = super::names::lookup(index, filter, owner);
-        found.retain(|&node| is_type(index, node));
+        found.retain(|&node| {
+            is_type(index, node) && inside.is_none_or(|file| index.file_index_of(node) == file)
+        });
         found
     });
     let wanted = |node: u32| match &owners {
@@ -135,14 +148,29 @@ fn sources(
                 return None;
             }
             let text = String::from_utf8(content).ok()?;
-            let uses = uses(file_type, &text, field);
+            let code = razor_code(file_type, index.string(record.path), &text);
+            let uses = match &code {
+                Some(code) => uses(FileType::CSharp, code, field),
+                None => uses(file_type, &text, field),
+            };
             (!uses.is_empty()).then_some(Source {
                 file: file as u32,
+                code,
                 text,
                 uses,
             })
         })
         .collect()
+}
+
+/// A Razor file as C# on the same lines.
+fn razor_code(file_type: FileType, path: &str, text: &str) -> Option<String> {
+    #[cfg(feature = "lang-csharp")]
+    if file_type == FileType::Razor {
+        return Some(crate::extract::razor::code_of(path, text));
+    }
+    let _ = (file_type, path, text);
+    None
 }
 
 fn has_fields(file_type: FileType) -> bool {
@@ -218,6 +246,28 @@ fn reach<'i>(
     found
 }
 
+/// The views and components that see the members of `_ViewImports.cshtml` or `_Imports.razor`.
+fn views_below(index: &Index, owner: u32) -> Vec<u32> {
+    let path = index.path_of(owner);
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let ending = match name {
+        "_ViewImports.cshtml" => ".cshtml",
+        "_Imports.razor" => ".razor",
+        _ => return Vec::new(),
+    };
+    let files = index.derived.files().iter();
+    files
+        .filter(|file| {
+            let path = index.string(file.path);
+            let inside = path
+                .strip_prefix(folder)
+                .is_some_and(|rest| folder.is_empty() || rest.starts_with('/'));
+            inside && path.ends_with(ending) && file.symbol_count > 0
+        })
+        .map(|file| file.first_symbol)
+        .collect()
+}
+
 /// One line per declaration when a name stands for fields of several types.
 pub fn render_choice(index: &Index, fields: &[Field], json: bool, budget: usize) -> String {
     let mut writer = Writer::new(json, budget);
@@ -289,6 +339,7 @@ pub fn render(
     related.extend(reach(index, field.owner, |node| {
         index.derived.incoming(node)
     }));
+    related.extend(views_below(index, field.owner));
     let sources = sources(index, filter, root, &field.name, language);
     let context = Context::new(index, root, field, related);
     let found: Vec<(u32, u32, FieldUse, Match)> = sources
@@ -376,7 +427,11 @@ pub fn render(
             format!("{marker} {}", index.short_label(node))
         };
         let further: Vec<String> = at.iter().skip(1).map(u32::to_string).collect();
-        let shown = further.len().min(NAMED_LINES - 1);
+        let shown = if all {
+            further.len()
+        } else {
+            further.len().min(NAMED_LINES - 1)
+        };
         let mut suffix = String::new();
         for line in &further[..shown] {
             suffix.push(',');
@@ -453,19 +508,35 @@ pub fn render(
     writer.finish()
 }
 
+#[derive(Clone, Copy)]
+struct Place {
+    file: u32,
+    line: u32,
+}
+
+/// The type of a receiver: its simple name, whether the source states it, and the file whose
+/// declarations gave it, which tells types of one name apart.
+struct Typed {
+    name: String,
+    declared: bool,
+    home: Option<u32>,
+}
+
 struct Context<'i> {
     index: &'i Index,
     root: &'i Path,
     field: &'i Field,
     related: BTreeSet<u32>,
     names: BTreeSet<&'i str>,
+    /// Other types of these names that have a field of the name, too.
+    others: BTreeSet<u32>,
     /// No other type has a field of the name.
     unique: bool,
 }
 
 impl<'i> Context<'i> {
     fn new(index: &'i Index, root: &'i Path, field: &'i Field, related: BTreeSet<u32>) -> Self {
-        let names = related
+        let names: BTreeSet<&str> = related
             .iter()
             .filter_map(|&node| match index.node(node) {
                 Node::Symbol(symbol) => Some(index.string(symbol.name)),
@@ -485,12 +556,28 @@ impl<'i> Context<'i> {
                     .split(',')
                     .all(|name| name != field.name)
         });
+        let others = index
+            .derived
+            .fields()
+            .iter()
+            .filter(|record| !related.contains(&record.symbol))
+            .filter(|record| {
+                matches!(index.node(record.symbol), Node::Symbol(symbol)
+                    if names.contains(index.string(symbol.name)))
+                    && index
+                        .string(record.names)
+                        .split(',')
+                        .any(|name| name == field.name)
+            })
+            .map(|record| record.symbol)
+            .collect();
         Context {
             index,
             root,
             field,
             related,
             names,
+            others,
             unique,
         }
     }
@@ -506,35 +593,39 @@ impl<'i> Context<'i> {
             })
         };
         let inside = |node: u32| enclosing_type(self.index, node) == Some(self.field.owner);
-        place(&|_, found, node| {
+        let own = |found: &FieldUse, node: u32| {
             node == self.field.owner && !matches!(found.receiver, Receiver::Path(_))
-        })
-        // `@interface Row` beside `@implementation Row`
-        .or_else(|| {
-            place(&|_, found, node| {
-                is_type(self.index, node)
-                    && self.belongs(node)
-                    && !matches!(found.receiver, Receiver::Path(_))
+        };
+        // The markup of a component stands in front of its declarations.
+        place(&|_, found, node| own(found, node) && found.declares)
+            .or_else(|| place(&|_, found, node| own(found, node)))
+            // `@interface Row` beside `@implementation Row`
+            .or_else(|| {
+                place(&|_, found, node| {
+                    is_type(self.index, node)
+                        && self.belongs(node)
+                        && !matches!(found.receiver, Receiver::Path(_))
+                })
             })
-        })
-        // `constructor(private size: number)`, `__construct(private int $size)`
-        .or_else(|| {
-            place(&|source, found, node| {
-                let line = source.text.lines().nth(found.line as usize - 1);
-                let mut words = line
-                    .unwrap_or_default()
-                    .split(|ch: char| !ch.is_alphanumeric());
-                inside(node)
-                    && found.receiver == Receiver::Bare
-                    && words
-                        .any(|word| matches!(word, "private" | "protected" | "public" | "readonly"))
+            // `constructor(private size: number)`, `__construct(private int $size)`
+            .or_else(|| {
+                place(&|source, found, node| {
+                    let line = source.text.lines().nth(found.line as usize - 1);
+                    let mut words = line
+                        .unwrap_or_default()
+                        .split(|ch: char| !ch.is_alphanumeric());
+                    inside(node)
+                        && found.receiver == Receiver::Bare
+                        && words.any(|word| {
+                            matches!(word, "private" | "protected" | "public" | "readonly")
+                        })
+                })
             })
-        })
-        .or_else(|| {
-            place(&|_, found, node| {
-                inside(node) && found.receiver == Receiver::Own && found.access != Access::Read
+            .or_else(|| {
+                place(&|_, found, node| {
+                    inside(node) && found.receiver == Receiver::Own && found.access != Access::Read
+                })
             })
-        })
     }
 
     fn matches(&self, source: &Source) -> Vec<(u32, u32, FieldUse, Match)> {
@@ -560,7 +651,10 @@ impl<'i> Context<'i> {
                     if !own {
                         continue;
                     }
-                    Match::Exact
+                    match self.component_value(source, found.line) {
+                        Some(true) | None => Match::Exact,
+                        Some(false) => continue,
+                    }
                 }
                 Receiver::Bare => {
                     let method = node.filter(|&node| Some(node) != around);
@@ -583,18 +677,26 @@ impl<'i> Context<'i> {
                     if !self.names.contains(class.as_str()) {
                         continue;
                     }
-                    Match::Exact
+                    match self.same_type(Some(source.file)) {
+                        Some(true) => Match::Exact,
+                        Some(false) => continue,
+                        None => Match::Inferred,
+                    }
                 }
                 Receiver::Path(path) => {
+                    let place = Place {
+                        file: source.file,
+                        line: found.line,
+                    };
                     let typed = facts
                         .as_ref()
-                        .and_then(|facts| self.type_of(facts, path, found.line, around));
+                        .and_then(|facts| self.type_of(facts, path, place, around, 0));
                     match typed {
-                        Some((name, declared)) if self.names.contains(name.as_str()) => {
-                            if declared {
-                                Match::Exact
-                            } else {
-                                Match::Inferred
+                        Some(typed) if self.names.contains(typed.name.as_str()) => {
+                            match self.same_type(typed.home) {
+                                Some(true) if typed.declared => Match::Exact,
+                                Some(false) => continue,
+                                _ => Match::Inferred,
                             }
                         }
                         Some(_) => continue,
@@ -613,6 +715,19 @@ impl<'i> Context<'i> {
             ));
         }
         result
+    }
+
+    /// Whether `<Row Item="first" />` hands the field over: `((Row)null).Item = this.first` in the
+    /// written C#. For a parameter that is a string the value is a text.
+    fn component_value(&self, source: &Source, line: u32) -> Option<bool> {
+        let code = source.code.as_deref()?.lines().nth(line as usize - 1)?;
+        let end = code.find(&format!(" = this.{};", self.field.name))?;
+        let (tag, parameter) = code[..end].rsplit_once(")null).")?;
+        let tag = tag.rsplit("((").next()?;
+        let tag = tag.rsplit('.').next()?;
+        let holder = self.facts(source.file, &source.text);
+        let written = self.field_type(&holder, source.file, None, tag, parameter);
+        Some(written.is_some_and(|(written, _)| written != "string"))
     }
 
     /// The owner, a type above or below it, or another part of one of them.
@@ -687,14 +802,39 @@ impl<'i> Context<'i> {
         crate::extract::extract(&record, text.as_bytes())
     }
 
-    /// The simple name of the type of a receiver and whether the source states it.
+    /// Whether a type of the name of the owner is the owner: `None` where several types have the
+    /// name and the file that writes it declares none of them and uses several or none.
+    fn same_type(&self, home: Option<u32>) -> Option<bool> {
+        if self.others.is_empty() {
+            return Some(true);
+        }
+        let home = home?;
+        let here = |node: &u32| self.index.file_index_of(*node) == home;
+        if self.related.iter().any(here) {
+            return Some(true);
+        }
+        if self.others.iter().any(here) {
+            return Some(false);
+        }
+        let file = &self.index.derived.files()[home as usize];
+        let edges = (file.first_symbol..file.first_symbol + file.symbol_count)
+            .flat_map(|node| self.index.derived.outgoing(node));
+        let (mut own, mut other) = (false, false);
+        for edge in edges {
+            own |= self.related.contains(&edge.node);
+            other |= self.others.contains(&edge.node);
+        }
+        (own != other).then_some(own)
+    }
+
     fn type_of(
         &self,
         facts: &Facts,
         path: &str,
-        line: u32,
+        place: Place,
         around: Option<u32>,
-    ) -> Option<(String, bool)> {
+        depth: usize,
+    ) -> Option<Typed> {
         let mut steps = path.split('.');
         let head = steps.next()?;
         let mut known = match head {
@@ -702,19 +842,39 @@ impl<'i> Context<'i> {
                 let Node::Symbol(symbol) = self.index.node(around?) else {
                     return None;
                 };
-                (self.index.string(symbol.name).to_owned(), true)
+                Typed {
+                    name: self.index.string(symbol.name).to_owned(),
+                    declared: true,
+                    home: Some(place.file),
+                }
             }
-            _ => self.bound(facts, head, line)?,
+            _ => self.bound(facts, head, place, depth)?,
         };
         for step in steps {
-            let written = self.field_type(facts, &known.0, step)?;
-            known = (plain(&written)?, known.1);
+            let (written, home) =
+                self.field_type(facts, place.file, known.home, &known.name, step)?;
+            known = Typed {
+                name: plain(&written)?,
+                declared: known.declared,
+                home: Some(home),
+            };
         }
         Some(known)
     }
 
     /// The type of a local, a parameter or a field without a receiver.
-    fn bound(&self, facts: &Facts, name: &str, line: u32) -> Option<(String, bool)> {
+    fn bound(&self, facts: &Facts, name: &str, place: Place, depth: usize) -> Option<Typed> {
+        if depth > VALUE_STEPS {
+            return None;
+        }
+        let Place { file, line } = place;
+        let here = |name: String, declared| {
+            Some(Typed {
+                name,
+                declared,
+                home: Some(file),
+            })
+        };
         let mut scope = facts
             .symbols
             .iter()
@@ -733,11 +893,17 @@ impl<'i> Context<'i> {
                 })
                 .max_by_key(|binding| (binding.line, binding.value_byte));
             if let Some(binding) = binding {
+                if let Some(value) = binding.type_name.strip_prefix(facts::TYPEOF_PREFIX) {
+                    return self.value_type(facts, value, place, depth);
+                }
+                if let Some(call) = binding.type_name.strip_suffix("()") {
+                    return self.result_type(call);
+                }
                 // `for _, row := range rows`: the type of a Go collection is that of its elements.
                 if let Some(rows) = binding.type_name.strip_prefix(facts::GO_RANGE_PREFIX) {
-                    return self.type_of(facts, rows, line, None);
+                    return self.type_of(facts, rows, place, None, depth + 1);
                 }
-                return Some((plain(&binding.type_name)?, binding.declared));
+                return here(plain(&binding.type_name)?, binding.declared);
             }
             let Some(at) = scope.map(|scope| scope as usize) else {
                 // `os.Args`: a member of an imported module is no field.
@@ -750,7 +916,7 @@ impl<'i> Context<'i> {
                             .unwrap_or_default()
                     }) == name
                 });
-                return module.then(|| (String::new(), true));
+                return module.then(|| here(String::new(), true)).flatten();
             };
             // `func (r *Row) grow()`
             let method = &facts.symbols[at];
@@ -758,19 +924,100 @@ impl<'i> Context<'i> {
             if receiver.and_then(|rest| rest.split_whitespace().next()) == Some(name)
                 && !method.owner.is_empty()
             {
-                return Some((plain(&method.owner)?, true));
+                return here(plain(&method.owner)?, true);
             }
-            if facts.symbols[at].kind().is_type()
-                && let Some(written) = self.field_type(facts, facts.symbols[at].name.as_str(), name)
+            if method.kind().is_type()
+                && let Some((written, home)) =
+                    self.field_type(facts, file, Some(file), &method.name, name)
             {
-                return Some((plain(&written)?, true));
+                return Some(Typed {
+                    name: plain(&written)?,
+                    declared: true,
+                    home: Some(home),
+                });
             }
-            scope = facts.symbols[at].parent;
+            scope = method.parent;
         }
     }
 
-    /// The declared type of a field of a type, in this file or in the one of the type.
-    fn field_type(&self, facts: &Facts, owner: &str, field: &str) -> Option<String> {
+    /// The type of `a` in `var a = b.Rows` and in `foreach (var a in b.Rows)`.
+    fn value_type(&self, facts: &Facts, value: &str, place: Place, depth: usize) -> Option<Typed> {
+        let Some(path) = value.strip_suffix(facts::STEP_ITEM) else {
+            let typed = self.type_of(facts, value, place, None, depth + 1)?;
+            return Some(Typed {
+                declared: false,
+                ..typed
+            });
+        };
+        let path = path.trim_end_matches('.');
+        let (written, home) = match path.rsplit_once('.') {
+            Some((holder, name)) => {
+                let class = self.type_of(facts, holder, place, None, depth + 1)?;
+                self.field_type(facts, place.file, class.home, &class.name, name)?
+            }
+            None => facts
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.kind().is_type())
+                .find_map(|symbol| {
+                    self.field_type(facts, place.file, Some(place.file), &symbol.name, path)
+                })?,
+        };
+        let written = written.strip_prefix(facts::FULL_TYPE_PREFIX)?;
+        let element = crate::domain::dotnet_text::element(written)?;
+        Some(Typed {
+            name: plain(element)?,
+            declared: false,
+            home: Some(home),
+        })
+    }
+
+    /// The type that every function of the name states as its result: `Row` of
+    /// `static async Task<Row> Load(..)`.
+    fn result_type(&self, call: &str) -> Option<Typed> {
+        let name = call.rsplit('.').next()?;
+        let mut result: Option<Typed> = None;
+        for node in 0..self.index.symbol_count() {
+            let Node::Symbol(symbol) = self.index.node(node) else {
+                continue;
+            };
+            if !symbol.kind().is_callable() || self.index.string(symbol.name) != name {
+                continue;
+            }
+            let signature = self.index.string(symbol.signature);
+            let at = signature
+                .match_indices(name)
+                .map(|(at, _)| at)
+                .find(|&at| signature[at + name.len()..].starts_with(['(', '<']))?;
+            let written = signature[..at].trim_end().rsplit(' ').next()?;
+            let written = written
+                .strip_prefix("Task<")
+                .or_else(|| written.strip_prefix("ValueTask<"))
+                .and_then(|inner| inner.strip_suffix('>'))
+                .unwrap_or(written);
+            let found = plain(written.trim_end_matches('?'))?;
+            if result.as_ref().is_some_and(|known| known.name != found) {
+                return None;
+            }
+            result = Some(Typed {
+                name: found,
+                declared: false,
+                home: Some(symbol.file),
+            });
+        }
+        result
+    }
+
+    /// The declared type of a field of a type and the file that states it: this file, the one
+    /// where the type was named, the only one, or the nearest, which is the code behind a page.
+    fn field_type(
+        &self,
+        facts: &Facts,
+        file: u32,
+        home: Option<u32>,
+        owner: &str,
+        field: &str,
+    ) -> Option<(String, u32)> {
         let stated = |facts: &Facts| {
             facts
                 .fields
@@ -788,29 +1035,60 @@ impl<'i> Context<'i> {
                         .cloned()
                 })
         };
-        if facts
-            .symbols
-            .iter()
-            .any(|symbol| symbol.name == owner && symbol.kind().is_type())
+        if home.is_none_or(|home| home == file)
+            && let Some(written) = stated(facts)
         {
-            return stated(facts);
+            return Some((written, file));
         }
-        let mut holders = self.index.derived.fields().iter().filter(|record| {
-            matches!(self.index.node(record.symbol), Node::Symbol(symbol)
-                if self.index.string(symbol.name) == owner)
-                && self
-                    .index
-                    .string(record.names)
-                    .split(',')
-                    .any(|name| name == field)
-        });
-        let holder = holders.next()?.symbol;
-        if holders.next().is_some() {
-            return None;
+        let holders: Vec<u32> = self
+            .index
+            .derived
+            .fields()
+            .iter()
+            .filter(|record| {
+                matches!(self.index.node(record.symbol), Node::Symbol(symbol)
+                    if self.index.string(symbol.name) == owner)
+                    && self
+                        .index
+                        .string(record.names)
+                        .split(',')
+                        .any(|name| name == field)
+            })
+            .map(|record| self.index.file_index_of(record.symbol))
+            .collect();
+        let near = |other: u32| {
+            let path = |file: u32| {
+                self.index
+                    .string(self.index.derived.files()[file as usize].path)
+            };
+            let own = path(home.unwrap_or(file));
+            own.bytes()
+                .zip(path(other).bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        let holder = match holders.as_slice() {
+            [] => return None,
+            &[only] => only,
+            several if home.is_some_and(|home| several.contains(&home)) => home?,
+            several => {
+                let nearest = several.iter().map(|&other| near(other)).max()?;
+                let mut nearest = several.iter().filter(|&&other| near(other) == nearest);
+                let found = *nearest.next()?;
+                if nearest.next().is_some() {
+                    return None;
+                }
+                found
+            }
+        };
+        if holder == file {
+            return stated(facts).map(|written| (written, file));
         }
-        let content = read_source(&self.root.join(self.index.path_of(holder))).ok()?;
-        let text = String::from_utf8(content).ok()?;
-        stated(&self.facts(self.index.file_index_of(holder), &text))
+        let path = self
+            .index
+            .string(self.index.derived.files()[holder as usize].path);
+        let text = String::from_utf8(read_source(&self.root.join(path)).ok()?).ok()?;
+        stated(&self.facts(holder, &text)).map(|written| (written, holder))
     }
 }
 

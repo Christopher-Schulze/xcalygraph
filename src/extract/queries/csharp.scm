@@ -53,15 +53,23 @@
 (object_creation_expression type: (qualified_name qualifier: (_) @qualifier name: (identifier) @name)) @reference.call
 
 (variable_declaration type: (identifier) @name) @reference.type
+(variable_declaration type: (nullable_type (identifier) @name)) @reference.type
 (variable_declaration type: (generic_name (identifier) @name)) @reference.type
 (parameter type: (identifier) @name) @reference.type
+(parameter type: (nullable_type (identifier) @name)) @reference.type
 (parameter type: (generic_name (identifier) @name)) @reference.type
 (method_declaration returns: (identifier) @name) @reference.type
+(method_declaration returns: (nullable_type (identifier) @name)) @reference.type
 (method_declaration returns: (generic_name (identifier) @name)) @reference.type
 (property_declaration type: (identifier) @name) @reference.type
+(property_declaration type: (nullable_type (identifier) @name)) @reference.type
 (property_declaration type: (generic_name (identifier) @name)) @reference.type
 (type_argument_list (identifier) @name) @reference.type
 (typeof_expression type: (identifier) @name) @reference.type
+(is_expression right: (identifier) @name) @reference.type
+(as_expression right: (identifier) @name) @reference.type
+(cast_expression type: (identifier) @name) @reference.type
+(declaration_pattern type: (identifier) @name) @reference.type
 (qualified_name qualifier: (identifier) @qualifier name: (identifier) @name) @reference.type
 (attribute name: (identifier) @name) @reference.type
 
@@ -90,6 +98,9 @@
     type: (_) @field.type
     (variable_declarator name: (identifier) @field.name))) @field
 (property_declaration type: (_) @field.type name: (identifier) @field.name) @field
+; The parameters of `record Row(int Id)` are properties.
+(record_declaration
+  (parameter_list (parameter type: (_) @field.type name: (identifier) @field.name) @field))
 
 (invocation_expression
   function: (member_access_expression expression: (identifier) @_environment name: (identifier) @_get)
@@ -100,6 +111,8 @@
 ; Identifiers used as values: arguments, returns, initializers, comparisons, `Type.MEMBER`.
 (argument (identifier) @name @reference.value)
 (return_statement (identifier) @name @reference.value)
+; `button.Click += Save`, `Handler = Save`
+(assignment_expression right: (identifier) @name @reference.value)
 (variable_declarator (identifier) @name @reference.value .)
 (binary_expression [left: (identifier) right: (identifier)] @name @reference.value)
 (member_access_expression

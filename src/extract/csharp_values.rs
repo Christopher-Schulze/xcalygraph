@@ -9,6 +9,23 @@ use crate::domain::dotnet_text::gives_its_type;
 use crate::domain::facts::{self, Binding, Facts, RefKind};
 use crate::domain::hash::FastMap;
 
+/// Methods of a collection whose result holds the same items.
+const KEEPS_ITEMS: [&str; 13] = [
+    "AsEnumerable",
+    "Distinct",
+    "OrderBy",
+    "OrderByDescending",
+    "Reverse",
+    "Skip",
+    "SkipWhile",
+    "Take",
+    "TakeWhile",
+    "ThenBy",
+    "ToArray",
+    "ToList",
+    "Where",
+];
+
 /// What a `(` belongs to while its arguments are read.
 struct Open {
     /// The call, `services.AddStore`; nothing for a group or another bracket.
@@ -79,12 +96,15 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                 }
             }
             "var" if words.at(at + 2) == "in" => {
-                let element = words
-                    .collection(at + 3)
-                    .and_then(|name| elements.get(name))
-                    .copied()
-                    .flatten()
-                    .map_or_else(|| facts::PATTERN_BINDING.to_owned(), type_name);
+                let known = words.collection(at + 3).and_then(|name| elements.get(name));
+                let element = match known {
+                    Some(element) => element.map(type_name),
+                    // `foreach (var row in Model.Rows)`: the declaration of `Rows` tells.
+                    None => words
+                        .path(at + 3)
+                        .map(|path| format!("{}{path}.{}", facts::TYPEOF_PREFIX, facts::STEP_ITEM)),
+                };
+                let element = element.unwrap_or_else(|| facts::PATTERN_BINDING.to_owned());
                 found.push(words.binding(&scopes, at + 1, element, false, None));
             }
             "=" if words.at(at + 1) == ">" && words.joined(at) => {
@@ -234,6 +254,18 @@ impl<'t> Words<'t> {
                 is_type(written).then(|| (type_name(written), true))
             }
             ";" if stated.is_some() => stated.map(|name| (type_name(name), false)),
+            // `Model.Rows[i]`
+            "[" if !path.contains('(')
+                && self.behind(index).is_some_and(|end| self.at(end) == ";") =>
+            {
+                match elements.get(path.rsplit('.').next()?) {
+                    Some(element) => (*element).map(|element| (type_name(element), false)),
+                    None => {
+                        let (prefix, item) = (facts::TYPEOF_PREFIX, facts::STEP_ITEM);
+                        Some((format!("{prefix}{path}.{item}"), false))
+                    }
+                }
+            }
             // `rows.First(x => x.Id == id)`
             ";" if let Some((
                 collection,
@@ -266,6 +298,38 @@ impl<'t> Words<'t> {
             match self.at(index) {
                 "." => index += 1,
                 ")" => return Some(name),
+                _ => return None,
+            }
+        }
+    }
+
+    /// `Model.Rows` of `foreach (var row in Model.Rows.OrderBy(r => r.Id))`.
+    fn path(&self, start: usize) -> Option<String> {
+        let mut path = String::new();
+        let mut index = start;
+        loop {
+            let name = self.at(index);
+            if !self.is_word(index) || is_keyword(name) && name != "this" {
+                return None;
+            }
+            index += 1;
+            if self.at(index) == "(" {
+                if !KEEPS_ITEMS.contains(&name) {
+                    return None;
+                }
+                index = self.behind(index)?;
+            } else {
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(name);
+            }
+            while matches!(self.at(index), "!" | "?") {
+                index += 1;
+            }
+            match self.at(index) {
+                "." => index += 1,
+                ")" => return (!path.is_empty()).then_some(path),
                 _ => return None,
             }
         }
@@ -495,6 +559,23 @@ mod tests {
             (
                 "List<Row> rows; List<Cell> rows; foreach (var a in rows) {}",
                 Some(("a", facts::PATTERN_BINDING.to_owned())),
+            ),
+            (
+                "foreach (var a in x.Rows.Where(b => b.c)!.ToList()) {}",
+                Some(("a", "typeof:x.Rows.#item".to_owned())),
+            ),
+            (
+                "foreach (var a in x.Rows.Select(b => b.c)) {}",
+                Some(("a", facts::PATTERN_BINDING.to_owned())),
+            ),
+            (
+                "var a = x.Rows[0];",
+                Some(("a", "typeof:x.Rows.#item".to_owned())),
+            ),
+            ("var a = x.Load()[0];", None),
+            (
+                "Row[] rows; var a = rows[i + 1];",
+                Some(("a", "Row".to_owned())),
             ),
             (
                 "s.Add(1, a => a.Go());",

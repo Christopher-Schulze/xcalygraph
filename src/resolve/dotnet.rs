@@ -83,7 +83,29 @@ fn lambda_type<'t>(
 impl Index<'_> {
     pub(super) fn dotnet_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         // Enclosing namespaces: `A.B.C` sees `A.B` and `A`.
-        let own = facts.package.clone().unwrap_or_default();
+        let razor = self.modules.razor_namespaces.get(&file);
+        let own = razor
+            .or(facts.package.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        if razor.is_some() {
+            // A view is no type of its namespace, but it sees the types there.
+            imports.globs.extend(self.modules.get(&namespace_key(&own)));
+            for shared in self.razor_shared(file) {
+                for import in self.surface(shared).into_iter().flat_map(|it| it.imports) {
+                    imports.line = 1;
+                    for name in &import.names {
+                        self.dotnet_import(
+                            file,
+                            &import.spec,
+                            name,
+                            import.alias.as_deref(),
+                            imports,
+                        );
+                    }
+                }
+            }
+        }
         let mut prefix = own.as_str();
         while let Some((parent, _)) = prefix.rsplit_once('.') {
             if let Some(module) = self.modules.get(&namespace_key(parent)) {
@@ -208,7 +230,10 @@ impl Index<'_> {
         if !super::jvm::is_dotnet(file_type) {
             return None;
         }
-        let own = self.facts(file)?.package.as_deref()?;
+        let razor = self.modules.razor_namespaces.get(&file);
+        let own = razor
+            .map(String::as_str)
+            .or_else(|| self.facts(file)?.package.as_deref())?;
         let mut outer = own;
         loop {
             if let Some(module) = get(&format!("{outer}.{written}")) {
@@ -374,6 +399,74 @@ impl Index<'_> {
                     })
             })
             .collect()
+    }
+
+    /// The type of `row` in `foreach (var row in Model.Rows)`, where another file declares `Rows`.
+    pub(super) fn dotnet_element(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+        path: &str,
+    ) -> Option<(Ids, Confidence)> {
+        let (holder, name) = path.rsplit_once('.').unwrap_or(("this", path));
+        let reference = Ref {
+            kind: crate::domain::facts::RefKind::Value,
+            name: name.into(),
+            qualifier: Some(holder.into()),
+            scope,
+            line: binding.line,
+            arity: facts::NO_ARITY,
+            byte: binding.value_byte,
+        };
+        let chain: Vec<&str> = holder.split('.').collect();
+        let super::Receiver::Known(types, _) =
+            self.receiver_type(file, imports, &reference, &chain)
+        else {
+            return None;
+        };
+        let (owner, written) = types
+            .iter()
+            .flat_map(|&class| self.declaring_types(class))
+            .find_map(|owner| Some((owner, *self.field_types.get(&(owner, name))?)))?;
+        let written = written.strip_prefix(facts::FULL_TYPE_PREFIX)?;
+        let element = crate::domain::dotnet_text::element(written)?;
+        let (types, _) =
+            self.resolve_type(self.symbols[owner as usize].file, None, None, element)?;
+        Some((types, Confidence::Inferred))
+    }
+
+    /// The class of `Settings` in `Settings.MaxItems` where no variable or property has the name.
+    pub(super) fn static_owner(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+    ) -> Option<Ids> {
+        let qualifier = reference
+            .qualifier
+            .as_deref()
+            .filter(|qualifier| super::is_identifier(qualifier))?;
+        let variable = self
+            .binding(
+                file,
+                reference.scope,
+                qualifier,
+                reference.line,
+                reference.byte,
+            )
+            .is_some()
+            || self
+                .enclosing_field_type(file, reference.scope, qualifier)
+                .is_some();
+        if variable {
+            return None;
+        }
+        let (mut types, confidence) =
+            self.resolve_type(file, Some(imports), reference.scope, qualifier)?;
+        let seen = self.retain_seen(file, &mut types);
+        (seen && confidence == Confidence::Exact).then_some(types)
     }
 
     /// The class that a receiver states itself: `((Row)x)`, `(x as Row)`,

@@ -628,6 +628,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::SolidityDeclarations
             | SourceIdentityKind::RobotLibrary
             | SourceIdentityKind::ApexDeclarations
+            | SourceIdentityKind::RazorLayout
             | SourceIdentityKind::PowerShellDeclarations
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire

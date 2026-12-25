@@ -112,3 +112,66 @@ fn a_field_names_its_writers_and_readers() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Values of C# whose type stands in another file, and two types of one name.
+#[test]
+fn fields_of_csharp_are_followed_through_records_and_collections() -> TestResult {
+    let root = support::exclusive_dir("fields-csharp")?;
+    for (file, source) in [
+        (
+            "Rows.cs",
+            "public record Row(int Size, string? Name);\npublic class Table\n{\n    public IReadOnlyList<Row> Rows { get; set; }\n    public int? Depth { get; set; }\n}\n",
+        ),
+        (
+            "Use.cs",
+            "class Use\n{\n    void Read(Table table)\n    {\n        foreach (var row in table.Rows.OrderBy(r => r.Size))\n        {\n            Show(row.Size);\n        }\n        var first = table.Rows[0];\n        Show(first.Name);\n        var made = new Table { Depth = 1 };\n        Show(((Table)Load()).Depth);\n    }\n}\n",
+        ),
+        (
+            "Login.cs",
+            "class Login\n{\n    public Input Form { get; set; }\n    public class Input { public string Email { get; set; } }\n    void Go() { Show(Form.Email); }\n}\n",
+        ),
+        (
+            "Register.cs",
+            "class Register\n{\n    public Input Form { get; set; }\n    public class Input { public string Email { get; set; } }\n    void Go() { Show(Form.Email); }\n}\n",
+        ),
+    ] {
+        fs::write(root.join(file), source)?;
+    }
+    // A local, a lambda, a pattern and an object without a type are no field of the class.
+    fs::write(
+        root.join("Plain.cs"),
+        "namespace Plain.Weight;\nclass Plain\n{\n    int Weight;\n    int Own { get { var Weight = 3; return Weight; } }\n    void Hide() { Do(Weight => Weight + 1); var (Weight, b) = Pair(); Use(Weight); }\n    void Loop() { foreach (var Weight in All()) { Use(Weight); }\n        Use(Weight); }\n    void Made() { Box box = new() { Weight = 1 }; Use(new { Weight = 2 });\n        Use(box with { Weight = 3 }); }\n    bool Test(object o) => o is Box { Weight: 3 };\n}\npublic record Box(int Weight);\n",
+    )?;
+    let plain = answer(&root, &["show", "Plain.Weight", "--all"])?;
+    assert_eq!(
+        plain,
+        "Plain.cs:4 field Plain.Weight\nint Weight;\nr Plain.Loop Plain.cs:8\n"
+    );
+    let made = answer(&root, &["show", "Box.Weight", "--all"])?;
+    assert!(made.contains("w Plain.Made Plain.cs:9,10\n"), "{made}");
+    assert!(made.contains("r Plain.Test :11\n"), "{made}");
+    for (field, expected, absent) in [
+        ("Row.Size", "r Use.Read Use.cs:7?", ""),
+        ("Row.Name", "r Use.Read Use.cs:10?", ""),
+        (
+            "Table.Depth",
+            "w Use.Read Use.cs:11\nr Use.Read :12",
+            "Rows.cs:5\n",
+        ),
+        ("Login.cs::Input.Email", "r Login.Go Login.cs:5", "Register"),
+        (
+            "Register.cs::Input.Email",
+            "r Register.Go Register.cs:5",
+            "Login",
+        ),
+    ] {
+        let text = answer(&root, &["show", field, "--all"])?;
+        assert!(text.contains(expected), "{field}:\n{text}");
+        assert!(
+            absent.is_empty() || !text.contains(absent),
+            "{field}:\n{text}"
+        );
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

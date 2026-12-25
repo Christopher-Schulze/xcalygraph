@@ -254,6 +254,15 @@ pub fn dotnet_project(name: &str, text: &str) -> Manifest {
     manifest
 }
 
+/// The namespace of the components in the folder of the project, where it differs from its name.
+pub fn root_namespace(text: &str) -> Option<String> {
+    tag_values(text, "RootNamespace")
+        .into_iter()
+        .next()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && !name.contains('$'))
+}
+
 /// Namespaces that a project file makes visible in all its files: `<Using Include="A.B" />` in
 /// C# projects, `<Import Include="A.B" />` in those of VB.NET.
 pub fn dotnet_usings(text: &str) -> Vec<Import> {

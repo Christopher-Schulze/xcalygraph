@@ -1,5 +1,5 @@
 //! Structural languages (`docs/documentation.md`, Corpus model and Facts): symbols, includes and calls from line
-//! patterns for Apex, Razor, Blade, EJS, Jinja, COBOL and XAML. Includes are path
+//! patterns for Blade, EJS, Jinja, COBOL and XAML. Includes are path
 //! references to the included file; calls resolve by unique name (inferred).
 
 use crate::domain::name::Name;
@@ -13,7 +13,6 @@ use crate::domain::filetype::FileType;
 pub fn extract(file_type: FileType, path: &str, content: &[u8]) -> Facts {
     let text = String::from_utf8_lossy(content);
     let mut facts = match file_type {
-        FileType::Razor => razor(path, &text),
         FileType::Blade => blade(&text),
         FileType::Ejs => ejs(&text),
         FileType::Jinja => jinja(&text),
@@ -77,192 +76,6 @@ fn push_ref(facts: &mut Facts, kind: RefKind, name: &str, qualifier: Option<&str
 /// Line (1-based) of a byte offset.
 fn line_of(text: &str, offset: usize) -> u32 {
     text[..offset.min(text.len())].matches('\n').count() as u32 + 1
-}
-
-/// Brace-delimited end line of a declaration starting at `offset` (the first `{` after it).
-fn block_end(text: &str, offset: usize) -> u32 {
-    let mut depth = 0i32;
-    let mut started = false;
-    for (index, byte) in text.bytes().enumerate().skip(offset) {
-        match byte {
-            b'{' => {
-                depth += 1;
-                started = true;
-            }
-            b'}' => {
-                depth -= 1;
-                if started && depth <= 0 {
-                    return line_of(text, index);
-                }
-            }
-            b';' if !started => return line_of(text, index),
-            _ => {}
-        }
-    }
-    line_of(text, text.len())
-}
-
-const C_LIKE_KEYWORDS: [&str; 16] = [
-    "if", "for", "while", "switch", "catch", "return", "new", "else", "do", "try", "when",
-    "sizeof", "typeof", "nameof", "using", "lock",
-];
-
-/// Blanks `//` and `/* */` comments and string contents, keeping offsets and lines.
-fn strip_c_comments(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = bytes.to_vec();
-    let mut index = 0;
-    while index < bytes.len() {
-        match (bytes[index], bytes.get(index + 1)) {
-            (b'/', Some(b'/')) => {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    out[index] = b' ';
-                    index += 1;
-                }
-            }
-            (b'/', Some(b'*')) => {
-                while index < bytes.len()
-                    && !(bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/'))
-                {
-                    if bytes[index] != b'\n' {
-                        out[index] = b' ';
-                    }
-                    index += 1;
-                }
-                for offset in 0..2 {
-                    if let Some(byte) = out.get_mut(index + offset) {
-                        *byte = b' ';
-                    }
-                }
-                index += 2;
-            }
-            (quote @ (b'\'' | b'"'), _) => {
-                index += 1;
-                while index < bytes.len() && bytes[index] != quote && bytes[index] != b'\n' {
-                    if bytes[index] == b'\\' {
-                        out[index] = b' ';
-                        index += 1;
-                    }
-                    if let Some(byte) = out.get_mut(index) {
-                        *byte = b' ';
-                    }
-                    index += 1;
-                }
-                index += 1;
-            }
-            _ => index += 1,
-        }
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
-
-/// Razor and Blazor: the file is a component named by its stem; `@inherits`, `@model` and
-/// `@layout` types, component tags, partial views, `@code` block methods and calls.
-fn razor(path: &str, text: &str) -> Facts {
-    static DIRECTIVE: OnceLock<Option<Regex>> = OnceLock::new();
-    static TAG: OnceLock<Option<Regex>> = OnceLock::new();
-    static PARTIAL: OnceLock<Option<Regex>> = OnceLock::new();
-    static METHOD: OnceLock<Option<Regex>> = OnceLock::new();
-    let mut facts = Facts::default();
-    let stem = path.rsplit('/').next().unwrap_or(path);
-    let stem = stem.split('.').next().unwrap_or(stem);
-    let component = push_symbol(&mut facts, SymKind::Class, stem, 1, stem);
-    facts.symbols[component as usize].end_line = text.lines().count().max(1) as u32;
-    let (Some(directive), Some(tag), Some(partial), Some(method)) = (
-        regex(
-            &DIRECTIVE,
-            r"(?m)^\s*@(inherits|model|layout|implements)\s+([\w.<>]+)",
-        ),
-        regex(&TAG, r"<([A-Z][A-Za-z0-9_]*)[\s/>]"),
-        regex(
-            &PARTIAL,
-            r#"(?:Partial(?:Async)?\(\s*"|<partial\s+name="|RenderPartial(?:Async)?\(\s*")([~/\w.\-]+)""#,
-        ),
-        regex(
-            &METHOD,
-            r"(?m)^\s*(?:(?:public|private|protected|internal|static|async|override|virtual)\s+)+[\w<>,.\[\]?\s]*?\b(\w+)\s*\([^;{]*\)\s*\{",
-        ),
-    ) else {
-        return facts;
-    };
-    for found in directive.captures_iter(text) {
-        let (Some(whole), Some(kind), Some(name)) = (found.get(0), found.get(1), found.get(2))
-        else {
-            continue;
-        };
-        let line = line_of(text, whole.start());
-        let simple = name.as_str().split('<').next().unwrap_or_default();
-        let simple = simple.rsplit('.').next().unwrap_or(simple);
-        let ref_kind = match kind.as_str() {
-            "inherits" => RefKind::Inherit,
-            "implements" => RefKind::Implement,
-            _ => RefKind::Type,
-        };
-        push_ref(&mut facts, ref_kind, simple, None, line);
-    }
-    for found in method.captures_iter(text) {
-        let (Some(whole), Some(name)) = (found.get(0), found.get(1)) else {
-            continue;
-        };
-        if C_LIKE_KEYWORDS.contains(&name.as_str()) {
-            continue;
-        }
-        let offset = whole.start() + whole.as_str().len() - whole.as_str().trim_start().len();
-        let line = line_of(text, offset);
-        let id = push_symbol(
-            &mut facts,
-            SymKind::Method,
-            name.as_str(),
-            line,
-            text[offset..]
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim_end_matches('{'),
-        );
-        facts.symbols[id as usize].end_line = block_end(text, offset);
-        facts.symbols[id as usize].owner = stem.into();
-    }
-    for found in tag.captures_iter(text) {
-        let Some(name) = found.get(1) else { continue };
-        push_ref(
-            &mut facts,
-            RefKind::Call,
-            name.as_str(),
-            None,
-            line_of(text, name.start()),
-        );
-    }
-    for found in partial.captures_iter(text) {
-        let Some(name) = found.get(1) else { continue };
-        let line = line_of(text, name.start());
-        let view = name.as_str().trim_start_matches("~/");
-        let target = if view.ends_with(".cshtml") {
-            view.to_owned()
-        } else {
-            format!("{view}.cshtml")
-        };
-        push_ref(&mut facts, RefKind::Path, &target, None, line);
-    }
-    let code: String = strip_c_comments(text);
-    static CODE_CALL: OnceLock<Option<Regex>> = OnceLock::new();
-    if let Some(call) = regex(&CODE_CALL, r"(?:@|\b)([A-Za-z_]\w*)\s*\(") {
-        for found in call.captures_iter(&code) {
-            let Some(name) = found.get(1) else { continue };
-            let line = line_of(&code, name.start());
-            let declared_here = facts
-                .symbols
-                .iter()
-                .any(|symbol| symbol.line == line && *symbol.name == *name.as_str());
-            if !declared_here
-                && !C_LIKE_KEYWORDS.contains(&name.as_str())
-                && name.as_str().chars().next().is_some_and(char::is_uppercase)
-            {
-                push_ref(&mut facts, RefKind::Call, name.as_str(), None, line);
-            }
-        }
-    }
-    facts
 }
 
 /// Blade view name (`layouts.app`) as a path under `resources/views/`.
@@ -653,20 +466,6 @@ fn xaml(path: &str, text: &str) -> Facts {
 mod tests {
     use super::*;
 
-    #[test]
-    fn c_comments_and_string_contents_are_blanked_with_line_structure_intact() {
-        let text = "a(); // b()\n/* c()\n d() */ e();\nf(\"// g() /* h */\");\n/* open";
-        let stripped = strip_c_comments(text);
-        assert_eq!(stripped.len(), text.len());
-        assert_eq!(stripped.lines().count(), text.lines().count());
-        for gone in ["b()", "c()", "d()", "g()", "h", "open"] {
-            assert!(!stripped.contains(gone), "{gone}: {stripped}");
-        }
-        for kept in ["a();", "e();", "f(\""] {
-            assert!(stripped.contains(kept), "{kept}: {stripped}");
-        }
-    }
-
     fn summary(facts: &Facts) -> (Vec<String>, Vec<String>) {
         let symbols = facts
             .symbols
@@ -700,25 +499,6 @@ mod tests {
             })
             .collect();
         (symbols, refs)
-    }
-
-    #[test]
-    fn razor_components_partials_and_code() {
-        let text = "@page \"/store\"\n@inherits StoreBase\n<StoreGrid Items=\"rows\" />\n<partial name=\"_Header\" />\n@code {\n    private void Load() { Refresh(); }\n}\n";
-        let (symbols, refs) = summary(&razor("Pages/Store.razor", text));
-        assert_eq!(
-            symbols,
-            ["class Store 1-7 <- f0", "method Load 6-6 <Store f0"]
-        );
-        assert_eq!(
-            refs,
-            [
-                "2 Inherit StoreBase",
-                "3 Call StoreGrid",
-                "4 Path _Header.cshtml",
-                "6 Call Refresh"
-            ]
-        );
     }
 
     #[test]

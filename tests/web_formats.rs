@@ -244,3 +244,171 @@ fn files_in_utf16_are_read_like_utf8() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+fn shown(root: &Path, target: &str) -> Result<String, Box<dyn Error>> {
+    let output = support::command(BINARY, root)
+        .args(["show", target, "--all", "-C"])
+        .arg(root)
+        .output()?;
+    assert!(output.status.success(), "{target}: {output:?}");
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Which address, page and script supply a handler, and who sees an injected service.
+#[test]
+fn razor_pages_reach_their_model_layout_and_handlers() -> TestResult {
+    let root = support::exclusive_dir("razor-pages")?;
+    write(
+        &root,
+        &[
+            (
+                "Shop.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>\n",
+            ),
+            (
+                "Pages/Orders/Edit.cshtml",
+                "@page \"{id}\"\n@model EditModel\n@section Scripts { <p>@Model.Ärger</p> }\n<form method=\"post\"><button asp-page-handler=\"Save\">@Clock.Now()</button></form>\n",
+            ),
+            (
+                "Pages/Orders/Edit.cshtml.cs",
+                "namespace Shop.Pages.Orders;\npublic class EditModel : PageModel\n{\n    public string Ärger { get; set; }\n    public void OnPostSave() { }\n}\n",
+            ),
+            (
+                "Other/Edit.cs",
+                "namespace Other;\npublic class EditModel\n{\n    public string Ärger { get; set; }\n    public void OnPostSave() { }\n}\n",
+            ),
+            (
+                "Pages/_ViewImports.cshtml",
+                "@namespace Shop.Pages\n@inject Shop.Times.Clock Clock\n",
+            ),
+            ("Pages/_ViewStart.cshtml", "@{ Layout = \"_Layout\"; }\n"),
+            (
+                "Pages/Shared/_Layout.cshtml",
+                "<body>@RenderBody()\n@RenderSection(\"Scripts\", false)</body>\n",
+            ),
+            (
+                "Times.cs",
+                "namespace Shop.Times\n{\n    public class Clock\n    {\n        public string Now() => \"\";\n    }\n}\n",
+            ),
+            (
+                "Winter.cs",
+                "namespace Shop.Winter\n{\n    public class Clock\n    {\n        public string Now() => \"\";\n    }\n}\n",
+            ),
+        ],
+    )?;
+    let page = "Pages/Orders/Edit.cshtml";
+    assert_eq!(
+        users(&root, "Pages/Orders/Edit.cshtml.cs::OnPostSave")?,
+        [format!("{page}:4")]
+    );
+    assert!(users(&root, "Other/Edit.cs::OnPostSave")?.is_empty());
+    assert_eq!(
+        users(&root, &format!("{page}::Edit"))?,
+        [format!("{page}:1")]
+    );
+    assert!(shown(&root, &format!("{page}::Edit"))?.contains("page /Orders/Edit/{id}"));
+    assert_eq!(
+        users(&root, "Pages/Shared/_Layout.cshtml:2")?,
+        [format!("{page}:3")]
+    );
+    assert!(
+        shown(&root, "Pages/Orders/Edit.cshtml.cs::EditModel.Ärger")?
+            .contains(&format!("{page}:3"))
+    );
+    assert!(!shown(&root, "Other/Edit.cs::EditModel.Ärger")?.contains(page));
+    assert_eq!(users(&root, "Times.cs::Now")?, [format!("{page}:4")]);
+
+    // The service comes from a file that the page does not name.
+    write(
+        &root,
+        &[(
+            "Pages/_ViewImports.cshtml",
+            "@namespace Shop.Pages\n@inject Shop.Winter.Clock Clock\n",
+        )],
+    )?;
+    assert!(users(&root, "Times.cs::Now")?.is_empty());
+    assert_eq!(users(&root, "Winter.cs::Now")?, [format!("{page}:4")]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Names in Razor that look like more than they are.
+#[test]
+fn razor_names_that_mean_something_else_reach_nothing() -> TestResult {
+    let root = support::exclusive_dir("razor-decoys")?;
+    write(
+        &root,
+        &[
+            (
+                "Shop.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>\n",
+            ),
+            (
+                "Parts/Card.razor",
+                "<p>@Header @Title</p>\n@code {\n  [Parameter] public RenderFragment? Header { get; set; }\n  [Parameter] public string Title { get; set; }\n  [Parameter] public EventCallback OnSave { get; set; }\n}\n",
+            ),
+            ("Parts/Header.razor", "<h1></h1>\n"),
+            (
+                "Parts/Use.razor",
+                "<Card Title=\"Save\" OnSave=\"Save\"><Header>x</Header></Card>\n<p>@model.Name</p>\n@code {\n  Row model = new();\n  void Save() { }\n}\n",
+            ),
+            (
+                "Row.cs",
+                "namespace Shop;\npublic class Row { public string Name { get; set; } }\n",
+            ),
+            (
+                "Controllers/HomeController.cs",
+                "namespace Shop;\npublic class HomeController : Controller\n{\n    public IActionResult Index(string kind) => View(\"Other\" + kind);\n    public IActionResult Named() => View(viewName: \"Other\");\n    public IActionResult Renamed() => View($\"Other{1}\");\n}\n",
+            ),
+            (
+                "Areas/Admin/Controllers/HomeController.cs",
+                "namespace Shop.Admin;\npublic class HomeController : Controller\n{\n    public void Purge() { }\n    public void Named() { }\n}\n",
+            ),
+            (
+                "Views/Home/Index.cshtml",
+                "@{\n  // Layout = \"_Old\";\n  // Html.Partial(\"_Old\")\n}\n<a asp-controller=\"Home\" asp-area=\"\" asp-action=\"Purge\"></a>\n<a asp-controller=\"Home\" asp-area=\"Admin\" asp-action=\"Named\"></a>\n@Html.Shout(\"x\")\n<partial name=\"Card\" />\n",
+            ),
+            ("Views/Home/Other.cshtml", "<p></p>\n"),
+            ("Views/Home/Renamed.cshtml", "<p></p>\n"),
+            ("Views/Home/Card.cshtml", "<p></p>\n"),
+            ("Views/Shared/_Old.cshtml", "<p></p>\n"),
+            ("Views/Shared/_New.cshtml", "<p></p>\n"),
+            ("Views/_ViewStart.cshtml", "@{ Layout = \"_New\"; }\n"),
+            ("Views/_ViewImports.cshtml", "@using Shop\n"),
+            (
+                "Help.cs",
+                "namespace Shop;\npublic static class Help\n{\n    public static string Shout(this IHtmlHelper html, string text) => text;\n}\n",
+            ),
+        ],
+    )?;
+    for (target, expected) in [
+        ("Parts/Header.razor::Header", &[][..]),
+        ("Parts/Use.razor::Save", &["Parts/Use.razor:1"]),
+        (
+            "Views/Home/Other.cshtml::Other",
+            &["Controllers/HomeController.cs:5"],
+        ),
+        ("Views/Home/Renamed.cshtml::Renamed", &[]),
+        ("Views/Shared/_Old.cshtml::_Old", &[]),
+        ("Areas/Admin/Controllers/HomeController.cs::Purge", &[]),
+        (
+            "Areas/Admin/Controllers/HomeController.cs::Named",
+            &["Views/Home/Index.cshtml:6"],
+        ),
+        ("Help.cs::Shout", &["Views/Home/Index.cshtml:7"]),
+    ] {
+        assert_eq!(users(&root, target)?, expected, "{target}");
+    }
+    assert!(shown(&root, "Row.Name")?.contains("r Use Parts/Use.razor:2"));
+    let layout = shown(&root, "Views/Shared/_New.cshtml::_New")?;
+    assert!(
+        layout.contains("Index Views/Home/Index.cshtml:1 references\n"),
+        "{layout}"
+    );
+    assert!(
+        layout.contains("Card Views/Home/Card.cshtml:1 references?\n"),
+        "{layout}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

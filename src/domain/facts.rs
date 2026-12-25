@@ -563,6 +563,9 @@ pub const ROUTE_USE: &str = "silphscope:route:";
 
 /// Qualifier of a key path read from an imported JSON file, followed by the name of the import.
 pub const JSON_READ: &str = "silphscope:json:";
+/// Prefix of the way ASP.NET Core looks a Razor name up: `view`, `section`, `action:post:Home`
+/// (`src/extract/razor.rs`).
+pub const RAZOR_NAME: &str = "silphscope:razor:";
 
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -664,6 +667,8 @@ pub enum SourceIdentityKind {
     /// File-level lines of the scopes, functions, classes, variables and imports of a PowerShell
     /// file (`src/extract/powershell.rs`).
     PowerShellDeclarations,
+    /// File-level name of the layout that a Razor view states, `-` for none or a computed one.
+    RazorLayout,
 }
 
 impl SourceIdentityKind {
@@ -737,6 +742,7 @@ impl SourceIdentityKind {
             value if value == Self::SolidityDeclarations as u8 => Some(Self::SolidityDeclarations),
             value if value == Self::RobotLibrary as u8 => Some(Self::RobotLibrary),
             value if value == Self::ApexDeclarations as u8 => Some(Self::ApexDeclarations),
+            value if value == Self::RazorLayout as u8 => Some(Self::RazorLayout),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }

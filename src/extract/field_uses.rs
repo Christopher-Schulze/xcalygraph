@@ -45,6 +45,7 @@ pub fn reads_bare_fields(file_type: FileType) -> bool {
         file_type,
         FileType::Java
             | FileType::CSharp
+            | FileType::Razor
             | FileType::Kotlin
             | FileType::Scala
             | FileType::Groovy
@@ -83,6 +84,18 @@ fn lexer(file_type: FileType, source: &[u8]) -> Lexer<'_> {
     }
 }
 
+/// What stands in front of the `{` of an initializer of C#.
+enum Initialized<'t> {
+    /// `new Row {`
+    Type(&'t str),
+    /// `row with {`, the tokens of the receiver
+    Copy(usize, usize),
+    /// `new {`, `new() {`
+    Unknown,
+    /// No initializer.
+    Block,
+}
+
 /// Every place in the file that may name the field.
 pub fn uses(file_type: FileType, source: &str, field: &str) -> Vec<FieldUse> {
     let plain;
@@ -115,7 +128,16 @@ pub fn uses(file_type: FileType, source: &str, field: &str) -> Vec<FieldUse> {
         }
     );
     let prefixed = matches!(file_type, FileType::Ruby | FileType::ObjC);
+    let hidden: Vec<std::ops::Range<usize>> = if file_type == FileType::CSharp {
+        (0..words.tokens.len())
+            .filter(|&at| words.at(at) == field)
+            .filter_map(|at| words.hidden(at))
+            .collect()
+    } else {
+        Vec::new()
+    };
     (0..words.tokens.len())
+        .filter(|at| words.before(*at, 1) == "." || !hidden.iter().any(|range| range.contains(at)))
         .filter_map(|at| match words.at(at) {
             word if word == field => words.named(at),
             word if prefixed && word == held => {
@@ -209,6 +231,10 @@ impl Words<'_> {
                 found
             });
         }
+        // `namespace Shop.Size;`, `using Size;`
+        if self.file_type == FileType::CSharp && self.names_a_namespace(at) {
+            return None;
+        }
         if let Some(end) = self.access_operator(at) {
             let start = self.receiver_start(end)?;
             let receiver = self.receiver(start, end);
@@ -260,6 +286,26 @@ impl Words<'_> {
             let class = !declares
                 && (made.starts_with(char::is_uppercase)
                     || self.file_type == FileType::Go && self.is_word(open.saturating_sub(1)));
+            if self.file_type == FileType::CSharp && self.at(open) == "{" {
+                // `row is Row { Size: 1 }`
+                if next == ":" {
+                    let class = self.at(open.checked_sub(1)?);
+                    return (open > 0 && self.is_word(open - 1) && class != "is")
+                        .then(|| self.found(at, Receiver::Made(class.to_owned()), Access::Read));
+                }
+                match self.initialized(open) {
+                    Initialized::Block => {}
+                    Initialized::Unknown => return None,
+                    Initialized::Type(class) => {
+                        let made = Receiver::Made(class.to_owned());
+                        return Some(self.found(at, made, Access::Write));
+                    }
+                    Initialized::Copy(start, end) => {
+                        let receiver = self.receiver(start, end);
+                        return Some(self.found(at, receiver, Access::Write));
+                    }
+                }
+            }
             let list = self.at(open) == "(" || next == ":";
             if list && class && open > 0 {
                 return Some(self.found(at, Receiver::Made(made.to_owned()), Access::Write));
@@ -369,6 +415,173 @@ impl Words<'_> {
         }
     }
 
+    /// What the `{` at `open` of C# initializes.
+    fn initialized(&self, open: usize) -> Initialized<'_> {
+        let Some(mut at) = open.checked_sub(1) else {
+            return Initialized::Block;
+        };
+        match self.at(at) {
+            // `row with { Size = 1 }`
+            "with" => {
+                return self
+                    .receiver_start(at)
+                    .map_or(Initialized::Unknown, |start| Initialized::Copy(start, at));
+            }
+            // `new { Size = 1 }`, `Cell = { Size = 1 }`
+            "new" | "=" => return Initialized::Unknown,
+            _ => {}
+        }
+        if self.at(at) == ")" {
+            let Some(before) = self.opening(at).and_then(|start| start.checked_sub(1)) else {
+                return Initialized::Block;
+            };
+            at = before;
+            if self.at(at) == "new" {
+                // `Row row = new() { Size = 1 }`
+                let stated = at >= 3
+                    && self.at(at - 1) == "="
+                    && self.is_word(at - 2)
+                    && self.is_word(at - 3)
+                    && self.at(at - 3) != "var";
+                return if stated {
+                    Initialized::Type(self.at(at - 3))
+                } else {
+                    Initialized::Unknown
+                };
+            }
+        }
+        if self.at(at) == ">" {
+            let mut depth = 0_usize;
+            loop {
+                match self.at(at) {
+                    ">" => depth += 1,
+                    "<" => depth -= 1,
+                    _ => {}
+                }
+                let Some(before) = at.checked_sub(1) else {
+                    return Initialized::Block;
+                };
+                at = before;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        let class = at;
+        while at >= 2 && self.is_word(at) && self.at(at - 1) == "." {
+            at -= 2;
+        }
+        if self.is_word(class) && self.before(at, 1) == "new" {
+            Initialized::Type(self.at(class))
+        } else {
+            Initialized::Block
+        }
+    }
+
+    /// Whether the name at `at` stands in a `namespace` or `using` line.
+    fn names_a_namespace(&self, at: usize) -> bool {
+        let start = (0..at)
+            .rev()
+            .find(|&at| matches!(self.at(at), ";" | "{" | "}"))
+            .map_or(0, |before| before + 1);
+        self.at(start) == "namespace"
+            || self.at(start) == "global"
+            || self.at(start) == "using" && !matches!(self.at(start + 1), "(" | "var")
+    }
+
+    /// Where a local of C# hides a member of its name: the block around it, the body of a loop
+    /// or of a lambda. `None` for a member and for the parameters of a method.
+    fn hidden(&self, at: usize) -> Option<std::ops::Range<usize>> {
+        let (before, next) = (self.before(at, 1), self.at(at + 1));
+        let arrow = |at: usize| self.at(at) == "=" && self.at(at + 1) == ">" && self.joined(at);
+        let body = |arrow: usize| {
+            let start = arrow + 2;
+            if self.at(start) == "{" {
+                return self.behind(start);
+            }
+            (start..self.tokens.len())
+                .try_fold(0_usize, |depth, at| match self.at(at) {
+                    "(" | "[" | "{" => Ok(depth + 1),
+                    ")" | "]" | "}" if depth == 0 => Err(at),
+                    ")" | "]" | "}" => Ok(depth - 1),
+                    "," | ";" if depth == 0 => Err(at),
+                    _ => Ok(depth),
+                })
+                .err()
+        };
+        if arrow(at + 1) && matches!(before, "(" | "," | "=" | "return" | "async" | ">") {
+            return Some(at..body(at + 1)?);
+        }
+        let open = self.enclosing(at)?;
+        if self.at(open) == "(" {
+            let close = self.behind(open)? - 1;
+            let start = self.before(open, 1);
+            if arrow(close + 1) && matches!(before, "(" | ",") | self.is_word(at.checked_sub(1)?) {
+                return Some(at..body(close + 1)?);
+            }
+            // `foreach (var size in ..)`, `using (var size = ..)`
+            if self.declares(at) && matches!(start, "foreach" | "for" | "using" | "fixed" | "catch")
+            {
+                let end = if self.at(close + 1) == "{" {
+                    self.behind(close + 1)?
+                } else {
+                    (close..self.tokens.len()).find(|&at| self.at(at) == ";")? + 1
+                };
+                return Some(open..end);
+            }
+            // `var (size, rest) = pair;`, `if (x is Row size)`, `Read(out var size)`
+            let tuple = start == "var" && matches!(before, "(" | ",") && matches!(next, "," | ")");
+            let pattern = self.is_word(at.checked_sub(1)?)
+                && (self.before(at, 2) == "is" || self.before(at, 2) == "out");
+            if !tuple && !pattern {
+                return None;
+            }
+        } else if !self.declares(at) {
+            return None;
+        }
+        let block = (0..=open)
+            .rev()
+            .scan(0_usize, |depth, at| {
+                match self.at(at) {
+                    ")" | "]" | "}" => *depth += 1,
+                    "(" | "[" | "{" if *depth > 0 => *depth -= 1,
+                    "{" => return Some(Some(at)),
+                    _ => {}
+                }
+                Some(None)
+            })
+            .flatten()
+            .next()?;
+        (!self.is_type_body(block)).then(|| self.behind(block).map(|end| block..end))?
+    }
+
+    /// Whether the `{` at `open` is the body of a type.
+    fn is_type_body(&self, open: usize) -> bool {
+        (0..open)
+            .rev()
+            .take_while(|&at| !matches!(self.at(at), ";" | "{" | "}"))
+            .any(|at| {
+                matches!(
+                    self.at(at),
+                    "class" | "struct" | "record" | "interface" | "enum"
+                )
+            })
+    }
+
+    /// `Row` of `((Row)x)` in C#.
+    fn cast(&self, start: usize, end: usize) -> Option<&str> {
+        if self.file_type != FileType::CSharp || self.at(start + 1) != "(" {
+            return None;
+        }
+        let close = self.behind(start + 1)? - 1;
+        let class = (start + 2..close)
+            .take_while(|&at| self.is_word(at) || self.at(at) == ".")
+            .filter(|&at| self.is_word(at))
+            .last()?;
+        let value = self.is_word(close + 1) || self.at(close + 1) == "(";
+        (value && close + 1 < end).then(|| self.at(class))
+    }
+
     /// The receiver between two tokens: names, calls as `()` and elements as `[]`.
     fn receiver(&self, start: usize, end: usize) -> Receiver {
         let mut path = String::new();
@@ -379,6 +592,12 @@ impl Words<'_> {
                     let Some(behind) = self.behind(at) else {
                         break;
                     };
+                    if at == start
+                        && behind == end
+                        && let Some(class) = self.cast(start, end)
+                    {
+                        return Receiver::Made(class.to_owned());
+                    }
                     if at == start && behind == end {
                         // `(row).size`, `[self row].size`
                         return Receiver::Path("()".to_owned());
@@ -493,10 +712,13 @@ impl Words<'_> {
         let Some(before) = at.checked_sub(1) else {
             return false;
         };
-        let ends = matches!(
-            self.at(at + 1),
-            "=" | ";" | "," | ")" | ":" | "in" | "[" | "" | "As"
-        );
+        // `int Size { get; }` of C#
+        let property = self.file_type == FileType::CSharp && self.at(at + 1) == "{";
+        let ends = property
+            || matches!(
+                self.at(at + 1),
+                "=" | ";" | "," | ")" | ":" | "in" | "[" | "" | "As"
+            );
         if self.is_word(before) {
             let expression = matches!(
                 self.at(before),
@@ -539,6 +761,12 @@ impl Words<'_> {
         }
         let typed = match self.at(before) {
             ">" | "]" => true,
+            // `int? size;`, not `a ? size : 1`
+            "?" if self.file_type == FileType::CSharp => {
+                before > 0
+                    && self.tokens[before - 1].end == self.tokens[before].start
+                    && (self.is_word(before - 1) || matches!(self.at(before - 1), ">" | "]"))
+            }
             "*" | "&" => matches!(self.before(at, 3), ";" | "{" | "}" | "(" | ","),
             _ => false,
         };

@@ -132,6 +132,8 @@ pub mod python_types;
 mod query_cost;
 #[cfg(feature = "lang-r")]
 mod r_values;
+#[cfg(feature = "lang-csharp")]
+pub mod razor;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod require;
 pub mod robot;
@@ -193,7 +195,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 321;
+const EXTRACTION_VERSION: u32 = 322;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -245,6 +247,15 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         }
         facts.lines = count_lines(content);
         return without_identities(facts, capture_identities);
+    }
+    #[cfg(feature = "lang-csharp")]
+    if record.file_type == Some(FileType::Razor) && !matches!(record.role, Role::Gen) {
+        let mut parsed = razor::extract(record, content, capture_identities);
+        let text = String::from_utf8_lossy(content);
+        css::class_usages(&record.path, &text, &mut parsed.facts);
+        assets::literal_paths(&text, &mut parsed.facts);
+        parsed.facts.lines = count_lines(content);
+        return parsed;
     }
     if let Some(
         file_type @ (FileType::Text
@@ -770,7 +781,9 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     }
     #[cfg(feature = "lang-csharp")]
     if record.file_type == Some(FileType::CSharp) {
-        csharp_values::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+        let text = String::from_utf8_lossy(content);
+        csharp_values::add(&text, &spans, &mut facts);
+        razor::results(&text, &mut facts);
     }
     #[cfg(feature = "lang-php")]
     if record.file_type == Some(FileType::Php) {
@@ -978,6 +991,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                     .any(|suffix| record.path.ends_with(suffix))
                 {
                     facts.imports.extend(build_manifests::dotnet_usings(&text));
+                    facts.package = build_manifests::root_namespace(&text);
                 }
                 if let Some(identity) = scope_identity {
                     push_identity(&mut facts, identity);

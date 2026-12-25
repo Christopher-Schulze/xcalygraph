@@ -25,7 +25,10 @@ pub(super) fn package_key(package: &str) -> String {
 }
 
 pub(super) fn is_dotnet(file_type: Option<FileType>) -> bool {
-    matches!(file_type, Some(FileType::CSharp | FileType::VbNet))
+    matches!(
+        file_type,
+        Some(FileType::CSharp | FileType::VbNet | FileType::Razor)
+    )
 }
 
 /// JVM and .NET: names come from the class body, the package or namespace and imports only;
@@ -427,7 +430,17 @@ impl Index<'_> {
         scope: Option<u32>,
         name: &str,
     ) -> Option<Option<(Ids, crate::domain::graph::Confidence)>> {
-        let types = self.enclosing_type_chain(file, scope)?;
+        let mut types = self.enclosing_type_chain(file, scope)?;
+        // `Repository.Find()` with a property of the base class.
+        if is_dotnet(self.file_type(file)) {
+            for owner in types.clone() {
+                for above in self.declaring_types(owner) {
+                    if !types.contains(&above) {
+                        types.push(above);
+                    }
+                }
+            }
+        }
         types.iter().find_map(|&owner| {
             let field_type = self.field_types.get(&(owner, name))?;
             let owner_file = self.symbols[owner as usize].file;

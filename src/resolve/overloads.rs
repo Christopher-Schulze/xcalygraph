@@ -464,7 +464,9 @@ impl Index<'_> {
             let class = classes[at];
             at += 1;
             if let Some(&name) = self.field_types.get(&(class, field)) {
-                return Some(name);
+                // `type:List<Row>` is a `List` here.
+                let kept = name.strip_prefix(facts::FULL_TYPE_PREFIX);
+                return Some(kept.map_or(name, |kept| kept.split('<').next().unwrap_or(kept)));
             }
             for &parent in self.supertypes.get(&class).into_iter().flatten() {
                 if !classes.contains(&parent) {
