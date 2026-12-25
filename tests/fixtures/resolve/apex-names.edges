@@ -2,8 +2,8 @@ file:force-app/main/default/aura/shelfPanel/shelfPanel.cmp -references-> force-a
 file:force-app/main/default/customMetadata/Handler.Shelf.md-meta.xml -references-> file:force-app/main/default/objects/Handler__mdt/Handler__mdt.object-meta.xml @1
 file:force-app/main/default/customMetadata/Handler.Shelf.md-meta.xml -references?-> force-app/main/default/classes.ShelfHandler @4
 file:force-app/main/default/flows/Close_Shelves.flow-meta.xml -references-> force-app/main/default/classes.ShelfService.close @3
-file:force-app/main/default/lwc/lines/lines.js -imports-> file:force-app/main/default/lwc/shelf/shelf.js @1
-file:force-app/main/default/lwc/lines/lines.js -imports-> file:force-app/main/default/objects/Shelf__c/fields/State__c.field-meta.xml @1
+file:force-app/main/default/lwc/lines/lines.js -imports-> file:force-app/main/default/lwc/shelf/shelf.js @3
+file:force-app/main/default/lwc/lines/lines.js -imports-> file:force-app/main/default/objects/Shelf__c/fields/State__c.field-meta.xml @2
 file:force-app/main/default/objects/Line__c/fields/Shelf__c.field-meta.xml -references-> file:force-app/main/default/objects/Shelf__c/Shelf__c.object-meta.xml @4
 file:force-app/main/default/pages/Shelves.page -references-> force-app/main/default/classes.Desk @1
 file:force-app/main/default/pages/Shelves.page -references-> force-app/main/default/classes.Shop @1

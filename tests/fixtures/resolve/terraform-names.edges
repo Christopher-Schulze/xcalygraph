@@ -6,9 +6,9 @@ a_b.second -uses-> a_c.item @49
 a_c.item -uses-> local.tags @52
 file:jobs/one.hcl -uses-> jobs.var.image @3
 file:jobs/two.hcl -uses-> jobs.var.image @3
-file:main.tf -imports-> file:net/main.tf @1
+file:main.tf -imports-> file:net/main.tf @61
 file:main.tf -uses-> a_b.first @71
-file:mod/main.tf -imports-> file:net/main.tf @1
+file:mod/main.tf -imports-> file:net/main.tf @10
 file:pack/image.pkr.hcl -uses-> pack.source.docker.base @8
 file:terraform.tfvars -uses-> var.name @1
 file:tests/other.tftest.hcl -uses-> var.region @2

@@ -22,8 +22,8 @@ Tests/SearchPathTests.SearchPathTests.testPutThroughSearchPath -tests-> Store/Re
 Tests/SearchPathTests.SearchPathTests.testPutThroughSearchPath -uses-> Store/Repository.MemoryRepository @11
 Tests/SearchPathTests.SearchPathTests.testPutThroughSearchPath -uses-> Store/Repository.Row @12
 file:Store/Repository.m -imports-> file:Store/Repository.h @1
-file:Tests/MemoryRepositoryTests.m -imports-> file:Store/Repository.h @1
-file:Tests/SearchPathTests.m -imports-> file:Store/Repository.h @1
+file:Tests/MemoryRepositoryTests.m -imports-> file:Store/Repository.h @2
+file:Tests/SearchPathTests.m -imports-> file:Store/Repository.h @2
 ext Store/Repository Foundation 1
 ext Tests/MemoryRepositoryTests XCTest 1
 ext Tests/SearchPathTests XCTest 1

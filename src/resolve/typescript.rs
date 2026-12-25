@@ -145,8 +145,8 @@ impl Index<'_> {
                     project.complete = false;
                     break;
                 }
-                for &(source, target) in &imports.files {
-                    if source != file || self.file_type(target) != Some(FileType::TypeScript) {
+                for &(_, target) in &imports.files {
+                    if self.file_type(target) != Some(FileType::TypeScript) {
                         continue;
                     }
                     let target_module = self.module_of(target);

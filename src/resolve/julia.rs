@@ -7,12 +7,13 @@ impl<'a> Index<'a> {
     /// root makes its names visible and binds its name; other modules are external.
     pub(super) fn julia_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             if import.spec.ends_with(".jl") {
                 if let Some(target) = self
                     .file_by_path(file, &import.spec)
                     .filter(|&target| target != file)
                 {
-                    imports.files.push((file, target));
+                    imports.file(target);
                     let module = self.module_of(target);
                     imports.globs.push(module);
                     imports.modules.push(module);
@@ -30,8 +31,8 @@ impl<'a> Index<'a> {
             }
             for &module in &modules {
                 let target = self.symbols[module as usize].file;
-                if target != file && !imports.files.contains(&(file, target)) {
-                    imports.files.push((file, target));
+                if target != file {
+                    imports.file(target);
                 }
                 let target_module = self.module_of(target);
                 imports.globs.push(target_module);

@@ -24,7 +24,7 @@ com.example.store.MemoryRepositoryTest.findsStoredRow -tests-> com.example.store
 com.example.store.MemoryRepositoryTest.findsStoredRow -tests-> com.example.store.Row @9
 com.example.store.MemoryRepositoryTest.findsStoredRow -uses-> com.example.store.MemoryRepository @8
 com.example.store.Repository.find -uses-> com.example.store.Row @5
-file:src/main/java/com/example/app/Service.java -imports-> file:src/main/java/com/example/store/MemoryRepository.java @1
-file:src/main/java/com/example/app/Service.java -imports-> file:src/main/java/com/example/store/Repository.java @1
-file:src/main/java/com/example/app/Service.java -imports-> file:src/main/java/com/example/store/Row.java @1
+file:src/main/java/com/example/app/Service.java -imports-> file:src/main/java/com/example/store/MemoryRepository.java @3
+file:src/main/java/com/example/app/Service.java -imports-> file:src/main/java/com/example/store/Repository.java @4
+file:src/main/java/com/example/app/Service.java -imports-> file:src/main/java/com/example/store/Row.java @5
 ext com.example.store org.junit 1

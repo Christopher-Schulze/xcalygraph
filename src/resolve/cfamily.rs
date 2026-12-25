@@ -156,8 +156,9 @@ impl Index<'_> {
     /// of included files as visible modules.
     pub(super) fn cfamily_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             match self.include_target(file, &import.spec) {
-                Some(target) => imports.files.push((file, target)),
+                Some(target) => imports.file(target),
                 None => {
                     // `<boost/x.hpp>` names a dependency; `<stdio.h>` is the platform.
                     if let Some(path) = import.spec.strip_prefix("sys:")

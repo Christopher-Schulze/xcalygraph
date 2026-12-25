@@ -1,4 +1,4 @@
-file:src/app.jl -imports-> file:src/types.jl @1
+file:src/app.jl -imports-> file:src/types.jl @3
 src/app.App.other_size -calls?-> src/types.Types.length @10
 src/app.App.queue_size -calls?-> src/types.Types.length @6
 src/types.Types.QueueWithAnIntentionallyLongConcreteTypeNameUsedToExerciseCompactSignatureTypeRecoveryInJuliaBaseDispatchAndMustBeRecoveredFromDeclaredBindingsAfterMethodHeaderCompaction -implements-> src/types.Types.AbstractQueue @4

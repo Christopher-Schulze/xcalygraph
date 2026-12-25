@@ -5522,11 +5522,11 @@ function shadow(x) local f = x.first f() end
         "{text}"
     );
     assert!(
-        text.contains("file:Addon.toc -imports-> file:left.lua @1"),
+        text.contains("file:Addon.toc -imports-> file:left.lua @3"),
         "{text}"
     );
     assert!(
-        text.contains("file:Addon.toc -imports-> file:right.lua @1"),
+        text.contains("file:Addon.toc -imports-> file:right.lua @4"),
         "{text}"
     );
     Ok(())

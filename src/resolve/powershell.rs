@@ -95,6 +95,7 @@ struct Import<'a> {
     /// Where its words are read: `$_` is known in the block of a pipeline only.
     inside: u32,
     form: &'a str,
+    line: u32,
     text: &'a str,
     prefix: &'a str,
     listed: &'a str,
@@ -349,6 +350,7 @@ impl<'a> Index<'a> {
                         .and_then(|scope| scope.parse().ok())
                         .unwrap_or_default(),
                     form: second,
+                    line: third.parse().unwrap_or_default(),
                     text: fourth,
                     prefix: fifth,
                     listed: sixth,
@@ -517,6 +519,7 @@ impl<'a> Index<'a> {
         };
         for import in &script.imports {
             let targets = self.script_targets(shell, file, import);
+            imports.line = import.line;
             if targets.is_empty()
                 && matches!(import.form, "import" | "using")
                 && let [name] = words(import.text).as_slice()
@@ -525,8 +528,8 @@ impl<'a> Index<'a> {
                 imports.externals.push(name.clone());
             }
             for target in targets {
-                if target != file && !imports.files.contains(&(file, target)) {
-                    imports.files.push((file, target));
+                if target != file {
+                    imports.file(target);
                 }
             }
         }

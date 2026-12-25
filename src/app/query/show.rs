@@ -357,7 +357,7 @@ fn direct_sites(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) 
                     }
                     let known = edge.byte != crate::domain::facts::NO_BYTE;
                     if !known && edge.kind == EdgeKind::Imports {
-                        // A synthetic line 1 import edge has no source coordinate.
+                        // The lists above name the import with its line already.
                         return;
                     }
                     if writer.is_full() {

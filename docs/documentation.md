@@ -341,7 +341,7 @@ Resolution joins the facts of all files to one graph. Module units and import ru
 | `calls` | call |
 | `uses` | value or type reference, including resolved Go conversions `T(x)` and calls of a function that a variable, constant or enum case holds (`hook(1)`) |
 | `inherits`, `implements` | type hierarchy; `implements` also joins an API operation and its handler |
-| `imports` | file to file or module |
+| `imports` | file to file or module, at the first statement that names the target; line 1 where another file states it (`global using`) |
 | `mentions` | document or stylesheet selector to symbol or file |
 | `tests` | test symbol to the symbol it calls |
 | `references` | code, document, template or config to a file or asset |

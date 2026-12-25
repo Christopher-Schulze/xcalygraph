@@ -67,6 +67,7 @@ pub(super) fn namespace_key(file_type: Option<FileType>, name: &str) -> String {
 impl Index<'_> {
     pub(super) fn jvm_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             for name in &import.names {
                 let local = import.alias.unwrap_or(*name);
                 if let Some(class_path) = import.spec.strip_prefix("static:") {
@@ -295,7 +296,7 @@ impl Index<'_> {
             }
         }
         if !members.is_empty() && owner_file as u32 != file {
-            imports.files.push((file, owner_file as u32));
+            imports.file(owner_file as u32);
         }
         for (name, symbols) in members {
             imports
@@ -309,7 +310,7 @@ impl Index<'_> {
         for &symbol in &symbols {
             let target_file = self.symbols[symbol as usize].file;
             if target_file != file {
-                imports.files.push((file, target_file));
+                imports.file(target_file);
             }
         }
         imports.names.insert(local, Target::Symbols(symbols.into()));

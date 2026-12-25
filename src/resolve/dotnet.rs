@@ -106,8 +106,11 @@ impl Index<'_> {
         let usings = facts
             .imports
             .iter()
-            .chain(global.map(|(_, import)| *import));
-        for import in usings {
+            .map(|import| (import.line, import))
+            // The line of a global using stands in another file.
+            .chain(global.map(|(_, import)| (1, *import)));
+        for (line, import) in usings {
+            imports.line = line;
             for name in &import.names {
                 self.dotnet_import(file, &import.spec, name, import.alias.as_deref(), imports);
             }
@@ -160,7 +163,7 @@ impl Index<'_> {
                 for &symbol in &found {
                     let target_file = self.symbols[symbol as usize].file;
                     if target_file != file {
-                        imports.files.push((file, target_file));
+                        imports.file(target_file);
                     }
                 }
                 if !found.is_empty() {

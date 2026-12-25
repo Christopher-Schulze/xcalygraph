@@ -19,5 +19,5 @@ StoreTests.MemoryRepositoryTests.testFindsStoredRow -tests-> Store.MemoryReposit
 StoreTests.MemoryRepositoryTests.testFindsStoredRow -tests-> Store.Row @7
 file:Sources/App/main.swift -imports-> file:Sources/Store/MemoryRepository+Write.swift @1
 file:Sources/Store/MemoryRepository+Write.swift -uses-> Store.MemoryRepository @1
-file:Tests/StoreTests/MemoryRepositoryTests.swift -imports-> file:Sources/Store/MemoryRepository+Write.swift @1
+file:Tests/StoreTests/MemoryRepositoryTests.swift -imports-> file:Sources/Store/MemoryRepository+Write.swift @2
 entry Sources/App/main.swift

@@ -25,7 +25,7 @@ com.example.store.MemoryRepositorySpec -tests-> com.example.store.MemoryReposito
 com.example.store.MemoryRepositorySpec -tests-> com.example.store.MemoryRepository.put @8
 com.example.store.MemoryRepositorySpec -tests-> com.example.store.Row @8
 com.example.store.Repository.find -uses-> com.example.store.Row @5
-file:src/main/scala/com/example/app/Keys.scala -imports-> file:src/main/scala/com/example/store/Util.scala @1
-file:src/main/scala/com/example/app/Service.scala -imports-> file:src/main/scala/com/example/store/Store.scala @1
-file:src/main/scala/com/example/app/Tools.scala -imports-> file:src/main/scala/com/example/store/Util.scala @1
+file:src/main/scala/com/example/app/Keys.scala -imports-> file:src/main/scala/com/example/store/Util.scala @4
+file:src/main/scala/com/example/app/Service.scala -imports-> file:src/main/scala/com/example/store/Store.scala @3
+file:src/main/scala/com/example/app/Tools.scala -imports-> file:src/main/scala/com/example/store/Util.scala @4
 ext com.example.store org.scalatest 1

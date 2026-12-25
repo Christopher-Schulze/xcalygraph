@@ -249,6 +249,7 @@ impl<'a> Index<'a> {
             // Only `mod name;` declarations link file modules; an inline `mod name { .. }`
             // keeps its members in this file even when written on one line.
             if symbol.kind() == SymKind::Mod && symbol.flags & facts::FLAG_DECLARATION != 0 {
+                imports.line = symbol.line;
                 if let Some(reference) = self
                     .rust_path_refs
                     .get(&(file, symbol_index as u32))
@@ -256,9 +257,8 @@ impl<'a> Index<'a> {
                 {
                     if let Some(target) = self.modules.rust_path_target(file, reference)
                         && target != file
-                        && !imports.files.contains(&(file, target))
                     {
-                        imports.files.push((file, target));
+                        imports.file(target);
                     }
                     if symbol.parent.is_none()
                         && let Some(child) = self.modules.rust_path_module(file, reference)
@@ -285,10 +285,9 @@ impl<'a> Index<'a> {
                     .names
                     .entry(symbol.name.to_string())
                     .or_insert(Target::Module(child));
-                let children = self.modules.files_of(child);
-                imports
-                    .files
-                    .extend(children.iter().map(|&other| (file, other)));
+                for &other in self.modules.files_of(child) {
+                    imports.file(other);
+                }
             }
         }
         self.rust_glob_names(file, &key, imports);

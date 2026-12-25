@@ -1,5 +1,5 @@
 file:lib/app.rb -imports-> file:lib/store/repository.rb @1
-file:test/repository_test.rb -imports-> file:lib/store/repository.rb @1
+file:test/repository_test.rb -imports-> file:lib/store/repository.rb @2
 lib.App.run -calls-> lib.App.report @8
 lib.App.run -calls-> lib/store.Store.MemoryRepository @5
 lib.App.run -calls-> lib/store.Store.MemoryRepository.find @8

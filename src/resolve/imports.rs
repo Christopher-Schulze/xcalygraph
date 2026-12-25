@@ -13,18 +13,20 @@ impl<'a> Index<'a> {
                 && reference.scope.is_none()
                 && let Some(modules) = self.ruby_constant(file, None, &reference.name)
             {
+                imports.line = reference.line;
                 for module in modules {
                     self.import_members(file, module, imports);
                 }
             }
         }
         for import in &facts.imports {
+            imports.line = import.line;
             let spec = import.spec.trim_end_matches(".rb");
             let target = [format!("{spec}.rb"), format!("lib/{spec}.rb")]
                 .iter()
                 .find_map(|candidate| self.file_by_path(file, candidate));
             match target {
-                Some(target) if target != file => imports.files.push((file, target)),
+                Some(target) if target != file => imports.file(target),
                 Some(_) => {}
                 None if !spec.starts_with('.') => {
                     imports
@@ -99,12 +101,13 @@ impl<'a> Index<'a> {
             dir = modules::parent_dir(dir);
         }
         for import in &facts.imports {
+            imports.line = import.line;
             if import.spec.to_ascii_lowercase().ends_with(".r") {
                 if let Some(target) = self
                     .file_by_path(file, &import.spec)
                     .filter(|&target| target != file)
                 {
-                    imports.files.push((file, target));
+                    imports.file(target);
                     let module = self.module_of(target);
                     imports.globs.push(module);
                     imports.modules.push(module);
@@ -197,6 +200,7 @@ impl<'a> Index<'a> {
     /// Modules outside the root are external.
     pub(super) fn elixir_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             self.elixir_import(file, import, imports);
         }
         // `use Store` runs a function or macro of `Store` that writes imports into this module.
@@ -260,8 +264,8 @@ impl<'a> Index<'a> {
         }
         for &module in &modules {
             let target = self.symbols[module as usize].file;
-            if target != file && !imports.files.contains(&(file, target)) {
-                imports.files.push((file, target));
+            if target != file {
+                imports.file(target);
             }
             imports.modules.push(self.module_of(target));
         }
@@ -362,10 +366,11 @@ impl<'a> Index<'a> {
     /// `-include("x.hrl")` (relative, `include/`), `-import(m, [...])`: `m`'s functions visible.
     pub(super) fn erlang_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             let spec = import.spec.as_str();
             if spec.ends_with(".hrl") || spec.ends_with(".erl") {
                 if let Some(target) = self.erlang_include(file, spec) {
-                    imports.files.push((file, target));
+                    imports.file(target);
                 }
                 continue;
             }
@@ -395,10 +400,11 @@ impl<'a> Index<'a> {
     /// lexical aliases live on their uses. Other modules are external rocks.
     pub(super) fn lua_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             // `.toc` file lists name files relative to the manifest.
             if import.spec.ends_with(".lua") || import.spec.ends_with(".xml") {
                 if let Some(target) = self.file_by_path(file, &import.spec) {
-                    imports.files.push((file, target));
+                    imports.file(target);
                 }
                 continue;
             }
@@ -415,7 +421,7 @@ impl<'a> Index<'a> {
                 imports.externals.push(head);
                 continue;
             };
-            imports.files.push((file, target));
+            imports.file(target);
             imports.modules.push(self.module_of(target));
         }
     }
@@ -548,6 +554,7 @@ impl<'a> Index<'a> {
             .filter(|import| !import.reexport)
             .partition(|import| !import.names.is_empty());
         for import in modules.into_iter().chain(members) {
+            imports.line = import.line;
             let target = if let Some(bound) = imports
                 .names
                 .get(import.spec.as_str())
@@ -565,7 +572,7 @@ impl<'a> Index<'a> {
                 .filter(|&target| target != file);
                 match file_target {
                     Some(target) => {
-                        imports.files.push((file, target));
+                        imports.file(target);
                         let module = self.module_of(target);
                         imports.modules.push(module);
                         Target::Module(module)
@@ -626,10 +633,11 @@ impl<'a> Index<'a> {
     pub(super) fn dart_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         let mut visited = vec![file];
         for import in &facts.imports {
+            imports.line = import.line;
             let Some(target) = self.dart_target(file, &import.spec, imports) else {
                 continue;
             };
-            imports.files.push((file, target));
+            imports.file(target);
             // `import 'log.dart' as log`: the names stand behind the alias only.
             if import.alias.is_some() {
                 imports.modules.push(self.module_of(target));
@@ -761,6 +769,7 @@ impl<'a> Index<'a> {
     /// dropped, other modules are external dependencies.
     pub(super) fn swift_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             match self.modules.get(&format!("swift:{}", import.spec)) {
                 Some(module) => {
                     imports.globs.push(module);
@@ -771,7 +780,7 @@ impl<'a> Index<'a> {
                         .iter()
                         .find(|&&target| target != file)
                     {
-                        imports.files.push((file, target));
+                        imports.file(target);
                     }
                 }
                 None if !matches!(

@@ -260,9 +260,10 @@ impl Index<'_> {
 
     pub(super) fn robot_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             match self.robot_import(file, import) {
                 Some(target) => {
-                    imports.files.push((file, target));
+                    imports.file(target);
                     let module = self.module_of(target);
                     imports.globs.push(module);
                     imports.modules.push(module);

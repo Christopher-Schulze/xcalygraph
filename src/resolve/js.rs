@@ -1069,6 +1069,7 @@ impl Index<'_> {
             .enumerate()
             .filter(|(_, import)| !import.spec.is_empty())
         {
+            imports.line = import.line;
             let require = u32::try_from(position).ok().is_some_and(|index| {
                 facts.source_identity(SourceIdentityKind::CommonJsRequire, index)
                     == Some("unshadowed")
@@ -1084,10 +1085,9 @@ impl Index<'_> {
                 });
             let Some(selected) = selected else {
                 if import.spec.starts_with("@salesforce/") {
-                    imports.files.extend(
-                        self.component_schema(&import.spec)
-                            .map(|described| (file, described)),
-                    );
+                    if let Some(described) = self.component_schema(&import.spec) {
+                        imports.file(described);
+                    }
                     let method = self.component_import(file, &import.spec);
                     if let (Some(method), Some(name)) = (method, import.names.first()) {
                         let local = import.alias.unwrap_or(*name);
@@ -1235,10 +1235,10 @@ impl Index<'_> {
                 && !require_binding
                 && selected.type_file != selected.value_file;
             if type_dependency {
-                imports.files.push((file, selected.type_file));
+                imports.file(selected.type_file);
             }
             if value_dependency && (!type_dependency || selected.value_file != selected.type_file) {
-                imports.files.push((file, selected.value_file));
+                imports.file(selected.value_file);
             }
         }
     }

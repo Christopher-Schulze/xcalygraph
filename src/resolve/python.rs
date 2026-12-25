@@ -265,12 +265,14 @@ impl Index<'_> {
     pub(super) fn python_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         self.python_module_imports(file, facts, imports);
         // File edges to every imported module's files (module import graph at file level).
-        let mut targets: Ids = imports.modules.clone().into();
+        let mut targets = std::mem::take(&mut imports.module_lines);
         targets.sort_unstable();
-        targets.dedup();
-        for (other, &module) in self.modules.file_module.iter().enumerate() {
-            if targets.binary_search(&module).is_ok() && other as u32 != file {
-                imports.files.push((file, other as u32));
+        targets.dedup_by_key(|(module, _)| *module);
+        for (other, module) in self.modules.file_module.iter().enumerate() {
+            if let Ok(at) = targets.binary_search_by_key(module, |(module, _)| *module)
+                && other as u32 != file
+            {
+                imports.files.push((targets[at].1, other as u32));
             }
         }
     }
@@ -281,6 +283,7 @@ impl Index<'_> {
             .clone();
         let is_package = is_package(&self.input.files[file as usize].path);
         for (index, import) in facts.imports.iter().enumerate() {
+            imports.line = import.line;
             let Some(module_path) = located(&self.modules, import, &current, is_package) else {
                 let local = import
                     .alias
@@ -317,7 +320,7 @@ impl Index<'_> {
                             Some(Target::Module(module)),
                         );
                         if let Some(full) = self.python_module(&module_path) {
-                            imports.modules.push(full);
+                            imports.module(full);
                         }
                     }
                     None => {
@@ -328,7 +331,7 @@ impl Index<'_> {
                             .to_owned();
                         // A package without `__init__.py` is no module; what it holds is.
                         match self.python_module(&module_path) {
-                            Some(full) => imports.modules.push(full),
+                            Some(full) => imports.module(full),
                             None => imports.externals.push(top.clone()),
                         }
                         self.record_python_import(
@@ -347,7 +350,7 @@ impl Index<'_> {
                 if name == "*" {
                     if let Some(module) = base {
                         imports.globs.push(module);
-                        imports.modules.push(module);
+                        imports.module(module);
                     }
                     continue;
                 }
@@ -357,7 +360,7 @@ impl Index<'_> {
                     (Some(module), _) => Some(Target::Module(module)),
                     (None, Some(module)) => {
                         let found = self.python_exported(module, name, 0);
-                        imports.modules.push(module);
+                        imports.module(module);
                         (!found.is_empty()).then_some(Target::Symbols(found))
                     }
                     (None, None) => {
@@ -373,7 +376,7 @@ impl Index<'_> {
                     }
                 };
                 if let Some(Target::Module(module)) = &target {
-                    imports.modules.push(*module);
+                    imports.module(*module);
                 }
                 self.record_python_import(facts, imports, index, local.to_string(), target);
             }

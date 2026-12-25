@@ -1,11 +1,11 @@
-file:res/base.resource -imports-> file:lib/Store.py @1
-file:res/mid.resource -imports-> file:res/base.resource @1
-file:res/mid.resource -imports-> file:res/other.resource @1
+file:res/base.resource -imports-> file:lib/Store.py @2
+file:res/mid.resource -imports-> file:res/base.resource @2
+file:res/mid.resource -imports-> file:res/other.resource @3
 file:tests/main.robot -calls-> res/base.Deep Step @4
 file:tests/main.robot -calls-> res/mid.Mid Step @4
 file:tests/main.robot -calls-> tests/main.Close Everything @5
-file:tests/main.robot -imports-> file:lib/Marked.py @1
-file:tests/main.robot -imports-> file:res/mid.resource @1
+file:tests/main.robot -imports-> file:lib/Marked.py @3
+file:tests/main.robot -imports-> file:res/mid.resource @2
 file:tests/table.robot -calls-> tests/table.Sum Is @2
 lib.Store.Store -inherits-> lib.Store.Base @14
 res/base.Deep Step -calls-> lib.Store.Store.open_store @6

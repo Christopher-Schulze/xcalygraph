@@ -1,9 +1,9 @@
 GET /api/items -calls-> src/routes/api/items/+server.GET @3
 actions / -calls-> src/routes/+page.server.actions @7
-file:src/lib/Nav.svelte -imports-> file:src/lib/stores.ts @1
-file:src/routes/+layout.svelte -imports-> file:src/lib/Nav.svelte @1
+file:src/lib/Nav.svelte -imports-> file:src/lib/stores.ts @3
+file:src/routes/+layout.svelte -imports-> file:src/lib/Nav.svelte @2
 file:src/routes/+page.server.ts -imports-> file:src/lib/items.ts @1
-file:src/routes/+page.svelte -imports-> file:src/lib/format.ts @1
+file:src/routes/+page.svelte -imports-> file:src/lib/format.ts @2
 file:src/routes/api/items/+server.ts -imports-> file:src/lib/items.ts @1
 hook handle -calls-> src/hooks.server.handle @1
 layout / -calls-> src/routes/+layout.Layout @1

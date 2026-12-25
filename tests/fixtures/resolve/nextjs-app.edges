@@ -3,11 +3,11 @@ POST /api/products -calls-> src/app/api/products/route.POST @7
 action addToCart -calls-> src/app/actions.addToCart @5
 api /api/legacy -calls-> src/pages/api/legacy.handler @3
 file:src/app/(shop)/products/[id]/page.tsx -imports-> file:src/components/product-card.tsx @1
-file:src/app/(shop)/products/[id]/page.tsx -imports-> file:src/lib/products.ts @1
-file:src/app/actions.ts -imports-> file:src/lib/products.ts @1
+file:src/app/(shop)/products/[id]/page.tsx -imports-> file:src/lib/products.ts @2
+file:src/app/actions.ts -imports-> file:src/lib/products.ts @3
 file:src/app/api/products/route.ts -imports-> file:src/lib/products.ts @1
 file:src/app/layout.tsx -imports-> file:src/components/header.tsx @1
-file:src/components/product-card.tsx -imports-> file:src/app/actions.ts @1
+file:src/components/product-card.tsx -imports-> file:src/app/actions.ts @3
 file:src/pages/api/legacy.ts -imports-> file:src/lib/products.ts @1
 layout / -calls-> src/app/layout.RootLayout @3
 loading /products -calls-> src/app/(shop)/products/loading.ProductsLoading @1

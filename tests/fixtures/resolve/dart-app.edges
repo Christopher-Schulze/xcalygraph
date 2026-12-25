@@ -1,6 +1,6 @@
 file:lib/app.dart -imports-> file:lib/src/repository.dart @1
 file:lib/src/cache.dart -imports-> file:lib/store.dart @1
-file:lib/store.dart -imports-> file:lib/src/cache.dart @1
+file:lib/store.dart -imports-> file:lib/src/cache.dart @5
 file:lib/store.dart -imports-> file:lib/src/repository.dart @1
 file:test/cache_test.dart -imports-> file:lib/store.dart @1
 file:test/repository_test.dart -imports-> file:lib/src/repository.dart @1

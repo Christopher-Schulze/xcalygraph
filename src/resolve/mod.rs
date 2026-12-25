@@ -91,7 +91,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 278;
+pub const RESOLVE_VERSION: u32 = 279;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -322,8 +322,12 @@ struct Imports {
     /// Modules the file imports (fallback scope of step 7).
     modules: Vec<u32>,
     externals: Vec<String>,
-    /// Files the file imports (file -> file `imports` edges).
+    /// Files the file imports with the first line that names each (file -> file `imports` edges).
     files: Vec<(u32, u32)>,
+    /// Line of the statement that is read.
+    line: u32,
+    /// Modules of Python with the lines that name them.
+    module_lines: Vec<(u32, u32)>,
     /// Possible file targets whose runtime context is not proven; never used for name resolution.
     inferred_files: Option<Box<Ids>>,
     /// Possible direct named targets; never used for type or receiver resolution.
@@ -338,6 +342,27 @@ struct Imports {
     /// Modules behind `export * as Kind` where a type `Kind` has the name in `names`.
     js_namespaces: Option<Box<HashMap<String, u32>>>,
     bash: Option<Box<bash::Sources>>,
+}
+
+impl Imports {
+    /// The statement at the current line leads to a file.
+    fn file(&mut self, target: u32) {
+        let line = self.line.max(1);
+        match self.files.iter_mut().find(|(_, known)| *known == target) {
+            Some(known) => known.0 = known.0.min(line),
+            None => self.files.push((line, target)),
+        }
+    }
+
+    /// The statement at the current line leads to a module of Python.
+    fn module(&mut self, module: u32) {
+        self.modules.push(module);
+        self.module_lines.push((module, self.line));
+    }
+
+    fn has_file(&self, target: u32) -> bool {
+        self.files.iter().any(|&(_, known)| known == target)
+    }
 }
 
 /// Line of a `use` and the target it binds.
@@ -1290,13 +1315,14 @@ impl<'a> Index<'a> {
     /// `lib/` and `node_modules/`; the imported file's contracts become visible.
     fn solidity_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             let spec = import.spec.as_str();
             let target = self
                 .solidity_file(file, spec)
                 .filter(|&target| target != file);
             match target {
                 Some(target) => {
-                    imports.files.push((file, target));
+                    imports.file(target);
                     let module = self.module_of(target);
                     imports.globs.push(module);
                     imports.modules.push(module);
@@ -1371,13 +1397,14 @@ impl<'a> Index<'a> {
     /// `use m` makes the procedures of module `m` visible; `include` files likewise.
     fn fortran_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             let spec = import.spec.trim_matches(['"', '\'']);
             if spec.contains('.') {
                 if let Some(target) = self
                     .file_by_path(file, spec)
                     .filter(|&target| target != file)
                 {
-                    imports.files.push((file, target));
+                    imports.file(target);
                     let module = self.module_of(target);
                     imports.globs.push(module);
                     imports.modules.push(module);
@@ -1391,8 +1418,8 @@ impl<'a> Index<'a> {
             }
             for &module in &modules {
                 let target = self.symbols[module as usize].file;
-                if target != file && !imports.files.contains(&(file, target)) {
-                    imports.files.push((file, target));
+                if target != file {
+                    imports.file(target);
                 }
                 let target_module = self.module_of(target);
                 imports.globs.push(target_module);
@@ -1405,6 +1432,7 @@ impl<'a> Index<'a> {
     /// unit by file name; other units are the runtime library or packages.
     fn pascal_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         for import in &facts.imports {
+            imports.line = import.line;
             let unit = import.spec.trim_end_matches(".pas");
             let module = self
                 .modules
@@ -1415,7 +1443,7 @@ impl<'a> Index<'a> {
                     {
                         let target = target as u32;
                         if target != file {
-                            imports.files.push((file, target));
+                            imports.file(target);
                         }
                     }
                     imports.globs.push(module);
@@ -1451,6 +1479,7 @@ impl<'a> Index<'a> {
             .filter(|import| import.alias.is_none())
             .chain(uses)
         {
+            imports.line = import.line;
             let spec = import.spec.trim_matches('"');
             if import.spec.starts_with('"')
                 || self.input.files[file as usize].path.ends_with(".asd")
@@ -1460,7 +1489,7 @@ impl<'a> Index<'a> {
                     .file_by_path(file, &path)
                     .filter(|&target| target != file)
                 {
-                    imports.files.push((file, target));
+                    imports.file(target);
                 }
                 continue;
             }
@@ -4017,13 +4046,13 @@ impl<'a> Index<'a> {
         if let Some(sources) = imports.bash.as_deref() {
             resolved.edges.extend_from_slice(&sources.edges);
         }
-        for &(from, to) in &imports.files {
+        for &(line, to) in &imports.files {
             resolved.edges.push(Edge {
-                source: self.symbols.len() as u32 + from,
+                source: file_node,
                 target: self.symbols.len() as u32 + to,
                 kind: EdgeKind::Imports,
                 confidence: Confidence::Exact,
-                line: 1,
+                line,
                 byte: facts::NO_BYTE,
                 owner: 0,
             });
@@ -4033,7 +4062,7 @@ impl<'a> Index<'a> {
         }
         if let Some(targets) = &imports.inferred_files {
             for &target in targets.iter() {
-                if !imports.files.contains(&(file, target)) {
+                if !imports.has_file(target) {
                     resolved.edges.push(Edge {
                         source: file_node,
                         target: self.symbols.len() as u32 + target,

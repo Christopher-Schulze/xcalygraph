@@ -135,6 +135,7 @@ impl Index<'_> {
     pub(super) fn terraform_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         let mut called: HashSet<u32> = HashSet::default();
         for import in &facts.imports {
+            imports.line = import.line;
             let Some(module) = self
                 .terraform_module(file, &import.spec)
                 .filter(|&module| called.insert(module))
@@ -144,7 +145,7 @@ impl Index<'_> {
             imports.modules.push(module);
             for &other in self.modules.files_of(module) {
                 if other != file && self.input.files[other as usize].path.ends_with(".tf") {
-                    imports.files.push((file, other));
+                    imports.file(other);
                 }
             }
         }
