@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use super::output::{OutputFact, Value, Writer, json_object};
-use super::{Filter, Index};
+use super::{Filter, Index, Node};
 use crate::domain::facts::Coverage;
 use crate::domain::facts::{FLAG_ENTRY, FLAG_GENERATED, FLAG_TEST, SymKind};
 use crate::domain::filetype::FileType;
@@ -15,12 +15,20 @@ use crate::domain::role::Role;
 
 const MODULE_LINES: usize = 40;
 const AREA_LINES: usize = 12;
+/// Smaller areas named behind them.
+const SMALL_AREAS: usize = 24;
 /// Contents shown per area.
 const AREA_KINDS: usize = 3;
 const VCS_FOLDERS: [&str; 3] = [".git", ".hg", ".svn"];
 const SECTION_LINES: usize = 10;
 const EXTERNAL_LINES: usize = 15;
 const MODULE_DEPTH: usize = 3;
+/// Names shown per module.
+const MODULE_NAMES: usize = 3;
+/// Programs up to which the reach of each is counted.
+const MOST_PROGRAMS: usize = 64;
+/// Nodes visited for that by all programs together.
+const REACHED_NODES: usize = 1 << 20;
 
 struct Section {
     keyword: &'static str,
@@ -315,7 +323,7 @@ pub fn render(
             lines: head,
             cut: 0,
         },
-        section("areas", areas(index, filter, root), AREA_LINES),
+        section("areas", areas(index, filter, root), usize::MAX),
         section("modules", modules(index, filter), MODULE_LINES),
         section("entry", entrypoints(index, filter), SECTION_LINES),
         section("tasks", tasks(index, filter), SECTION_LINES),
@@ -449,6 +457,7 @@ fn areas(index: &Index, filter: &Filter, root: &Path) -> Vec<MapFact> {
     };
     let mut ordered: Vec<(&str, Area)> = areas.into_iter().collect();
     ordered.sort_by(|a, b| b.1.files.cmp(&a.1.files).then(a.0.cmp(b.0)));
+    let small = ordered.split_off(ordered.len().min(AREA_LINES));
     let mut lines: Vec<MapFact> = ordered
         .into_iter()
         .map(|(name, area)| {
@@ -469,6 +478,21 @@ fn areas(index: &Index, filter: &Filter, root: &Path) -> Vec<MapFact> {
             }
         })
         .collect();
+    if !small.is_empty() {
+        let shown = small.len().min(SMALL_AREAS);
+        let names: Vec<String> = small[..shown]
+            .iter()
+            .map(|(name, area)| format!("{name} {}f", area.files))
+            .collect();
+        let more = match small.len() - shown {
+            0 => String::new(),
+            more => format!(" +{more}"),
+        };
+        lines.push(MapFact::Notice(format!(
+            "smaller {}{more}",
+            names.join(", ")
+        )));
+    }
     if !excluded.is_empty() {
         lines.push(MapFact::Notice(format!("excluded {}", excluded.join(" "))));
     }
@@ -547,7 +571,7 @@ fn modules(index: &Index, filter: &Filter) -> Vec<MapFact> {
     struct Entry {
         files: u32,
         symbols: u32,
-        top: Vec<(f32, u32)>,
+        members: Vec<u32>,
     }
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
     let mut module_key: HashMap<u32, String> = HashMap::new();
@@ -567,7 +591,7 @@ fn modules(index: &Index, filter: &Filter) -> Vec<MapFact> {
         let entry = entries.entry(key.clone()).or_insert(Entry {
             files: 0,
             symbols: 0,
-            top: Vec::new(),
+            members: Vec::new(),
         });
         entry.files += 1;
         for symbol_id in file.first_symbol..file.first_symbol + file.symbol_count {
@@ -578,7 +602,7 @@ fn modules(index: &Index, filter: &Filter) -> Vec<MapFact> {
                 continue;
             }
             entry.symbols += 1;
-            entry.top.push((symbol.rank, symbol_id));
+            entry.members.push(symbol_id);
         }
     }
     // The largest modules, shown in path order.
@@ -592,31 +616,11 @@ fn modules(index: &Index, filter: &Filter) -> Vec<MapFact> {
     largest.sort_by(|a, b| a.0.cmp(&b.0));
     let mut lines: Vec<MapFact> = largest
         .into_iter()
-        .map(|(name, mut entry)| {
-            entry
-                .top
-                .sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            let mut seen = HashSet::new();
-            entry
-                .top
-                .retain(|&(_, node)| seen.insert(index.derived.interface_canonical(node)));
-            let top: Vec<&str> = entry
-                .top
-                .iter()
-                .take(3)
-                .map(|&(_, symbol)| {
-                    index
-                        .derived
-                        .symbol_at(symbol as usize)
-                        .map_or("", |symbol| index.string(symbol.name))
-                })
-                .collect();
-            MapFact::Module {
-                name,
-                files: entry.files,
-                symbols: entry.symbols,
-                top: top.into_iter().map(str::to_owned).collect(),
-            }
+        .map(|(name, entry)| MapFact::Module {
+            name,
+            files: entry.files,
+            symbols: entry.symbols,
+            top: interface_names(index, filter, &module_key, &entry.members),
         })
         .collect();
     if hidden > 0 {
@@ -626,6 +630,107 @@ fn modules(index: &Index, filter: &Filter) -> Vec<MapFact> {
         });
     }
     lines
+}
+
+/// The names of a module that most files of other listed modules use, tests left out: its
+/// interface. A use of a member counts for its type, because `new` alone says nothing. Types and
+/// functions of high rank follow where fewer names are used from outside.
+fn interface_names(
+    index: &Index,
+    filter: &Filter,
+    listed: &HashMap<u32, String>,
+    members: &[u32],
+) -> Vec<String> {
+    let symbol_of = |id: u32| index.derived.symbol_at(id as usize);
+    let name_of = |id: u32| symbol_of(id).map_or("", |symbol| index.string(symbol.name));
+    let rank_of = |id: u32| symbol_of(id).map_or(0.0, |symbol| symbol.rank);
+    let types: HashMap<&str, u32> = members
+        .iter()
+        .filter(|&&id| symbol_of(id).is_some_and(|symbol| symbol.kind().is_type()))
+        .map(|&id| (name_of(id), index.derived.interface_canonical(id)))
+        .collect();
+    // `Store.Get` belongs to `Store`, wherever its body stands.
+    let owner = |id: u32| {
+        let label = index.short_label(id);
+        let scope = label.strip_suffix(name_of(id))?;
+        let scope = scope.trim_end_matches(['.', ':', '#']);
+        let last = scope.rsplit(['.', ':', '#']).next()?;
+        types.get(last).copied()
+    };
+    let mut users: HashMap<u32, HashSet<u32>> = HashMap::new();
+    for &member in members {
+        let own = listed.get(&index.file_of(member).module);
+        let outside = index.derived.incoming(member).iter().filter(|edge| {
+            let user = index.file_of(edge.node);
+            user.role() != Role::Test && listed.get(&user.module) != own && filter.edge(edge)
+        });
+        let mut files = outside
+            .map(|edge| index.file_index_of(edge.node))
+            .peekable();
+        if files.peek().is_none() {
+            continue;
+        }
+        let canonical = index.derived.interface_canonical(member);
+        users
+            .entry(owner(member).unwrap_or(canonical))
+            .or_default()
+            .extend(files);
+    }
+    let mut used: Vec<(usize, u32)> = users
+        .into_iter()
+        .map(|(id, files)| (files.len(), id))
+        .collect();
+    used.sort_by(|a, b| {
+        (b.0.cmp(&a.0))
+            .then(rank_of(b.1).total_cmp(&rank_of(a.1)))
+            .then(a.1.cmp(&b.1))
+    });
+    let mut shown: Vec<String> = Vec::new();
+    let mut show = |id: u32| {
+        let name = name_of(id);
+        if shown.len() < MODULE_NAMES && !shown.iter().any(|other| other == name) {
+            shown.push(name.to_owned());
+        }
+        shown.len() < MODULE_NAMES
+    };
+    if used.iter().all(|&(_, id)| show(id)) {
+        let mut others: Vec<u32> = members.to_vec();
+        others.sort_by(|&a, &b| rank_of(b).total_cmp(&rank_of(a)).then(a.cmp(&b)));
+        let plain = |id: &u32| {
+            let kind = symbol_of(*id).map(|symbol| symbol.kind());
+            // An unused macro is the include guard of a header.
+            kind.is_some_and(|kind| {
+                kind.is_type() || (kind.is_callable() && kind != SymKind::Macro)
+            }) && owner(*id).is_none()
+        };
+        let (first, rest): (Vec<u32>, Vec<u32>) = others.into_iter().partition(plain);
+        // A module of values alone still shows them.
+        let rest = if first.is_empty() { rest } else { Vec::new() };
+        let _full = first.into_iter().chain(rest).all(show);
+    }
+    shown
+}
+
+/// Symbols and files a start runs or uses, counted up to a limit: what a program is about.
+fn reach(index: &Index, filter: &Filter, start: u32, limit: usize) -> usize {
+    // A file stands for what it declares.
+    let mut open: Vec<u32> = match index.node(start) {
+        Node::File(file) => (file.first_symbol..file.first_symbol + file.symbol_count).collect(),
+        Node::Symbol(_) => Vec::new(),
+    };
+    open.push(start);
+    let mut seen: HashSet<u32> = open.iter().copied().collect();
+    while let Some(node) = open.pop() {
+        for edge in index.derived.outgoing(node) {
+            if seen.len() >= limit {
+                return limit;
+            }
+            if filter.edge(edge) && filter.includes(index, edge.node) && seen.insert(edge.node) {
+                open.push(edge.node);
+            }
+        }
+    }
+    seen.len()
 }
 
 fn symbol_line(index: &Index, node: u32, rel: &'static str) -> SymbolFact {
@@ -678,6 +783,18 @@ fn entrypoints(index: &Index, filter: &Filter) -> Vec<MapFact> {
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    // The program that reaches most comes first, helper scripts behind it.
+    let programs = found.iter().take_while(|(called, _, _)| !called).count();
+    if programs <= MOST_PROGRAMS {
+        let limit = REACHED_NODES / programs.max(1);
+        found[..programs].sort_by_cached_key(|&(_, _, node)| {
+            let generated = index.file_of(node).role() == Role::Gen;
+            (
+                generated,
+                std::cmp::Reverse(reach(index, filter, node, limit)),
+            )
+        });
+    }
     found
         .into_iter()
         .map(|(_, _, node)| MapFact::Symbol(symbol_line(index, node, "entry")))

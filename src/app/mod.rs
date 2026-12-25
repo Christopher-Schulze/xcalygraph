@@ -302,12 +302,27 @@ fn run_query(
             let to = query::names::resolve_one(index, filter, &args[1], json, ambiguity)?;
             let (note, budget) =
                 query::closing_notes(index, filter, None, args, &[from, to], json, budget(400));
-            match query::path::render(index, filter, root, from, to, json, budget) {
+            let without: Vec<u32> = options
+                .without
+                .iter()
+                .map(|name| query::names::resolve_one(index, filter, name, json, ambiguity))
+                .collect::<Result<_, _>>()?;
+            let ends = query::path::Ends { from, to, without };
+            match query::path::render(index, filter, root, &ends, json, budget) {
                 Some(path) => Ok(path + &note),
-                None => Err(AppError::NoMatch(format!(
-                    "no path from '{}' to '{}'\n{note}",
-                    args[0], args[1]
-                ))),
+                None => {
+                    // Only a route that exists can depend on a name.
+                    let passes = !ends.without.is_empty()
+                        && query::path::shortest(index, filter, from, to, &[], false).is_some();
+                    let without = match passes {
+                        true => format!(" without '{}'", options.without.join("', '")),
+                        false => String::new(),
+                    };
+                    Err(AppError::NoMatch(format!(
+                        "no path from '{}' to '{}'{without}\n{note}",
+                        args[0], args[1]
+                    )))
+                }
             }
         }
         CommandName::Index

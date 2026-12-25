@@ -14,15 +14,15 @@ Queries build and refresh a central temporary graph on demand. Check `path:line`
 - Known caller, symbol or test: `silphscope show NAME`. `--all` lists every use (`@`, `+N` file byte).
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - Field or property: `show Type.field`: `w` writes, `r` reads, `rw` both.
-- New codebase or directory: `map` first.
-- Who breaks? `impact NAME`, `impact FILE`, `impact --diff`. Review with `audit`. `path FROM TO`: hops with line and condition, `<` reversed.
-- Inside documents (Markdown, PDF, Office): `find`; hits name section or page.
+- New codebase: `map` first.
+- Who breaks? `impact NAME`, `impact FILE`, `impact --diff`. Review with `audit`. `path FROM TO`: hops with line, condition, `<` reversed; `--without CHECK` finds a bypass.
+- Documents (Markdown, PDF, Office): `find`; hits name section or page.
 
 ## Commands
 
 `map`, `find TERMS...`, `show NAME`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; `index`, `ls [--json]`, `clean [ROOT...] [--missing]` (all idle by default), `install`, `update [--check]` (check only reports), `version`; `help [COMMAND]` for every flag.
 
-NAME: `pkg.Type.Method`, `crate::mod::fn`, `Store.Get`, `path:line`, `path::name`, a file path or a bare name.
+NAME: `pkg.Type.Method`, `crate::mod::fn`, `path:line`, `path::name`, a file path or a bare name.
 
 Flags: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,method`, `--exact` (drop inferred `?` facts), `-b N` (token cap), `-C DIR` (other repository).
 

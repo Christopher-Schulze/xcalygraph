@@ -208,3 +208,74 @@ fn a_path_shows_conditions_that_exclude_each_other() -> Result<(), Box<dyn Error
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Is a check the only way to the effect? A second entry that skips it is the answer.
+#[test]
+fn a_path_around_a_check_names_the_bypass() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("proof-chains-bypass")?;
+    fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.23\n")?;
+    let guarded = "package app\n\nfunc Handle() {\n\tcheck()\n}\n\nfunc check() { store() }\n\nfunc store() {}\n\nfunc Import() {\n}\n\nfunc apart() {}\n";
+    fs::write(root.join("app.go"), guarded)?;
+    let ask = |from: &str, to: &str| -> Result<(Option<i32>, String), Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .args(["path", from, to, "--without", "check", "-C"])
+            .arg(&root)
+            .output()?;
+        let text = String::from_utf8(output.stdout)? + &String::from_utf8(output.stderr)?;
+        Ok((output.status.code(), text))
+    };
+    let (code, text) = ask("Handle", "store")?;
+    assert_eq!(code, Some(4), "{text}");
+    assert!(
+        text.contains("no path from 'Handle' to 'store' without 'check'"),
+        "{text}"
+    );
+    // Without any route the check is not what stands in between.
+    let (code, text) = ask("Handle", "apart")?;
+    assert_eq!(code, Some(4), "{text}");
+    assert!(
+        text.contains("no path from 'Handle' to 'apart'\n"),
+        "{text}"
+    );
+    fs::write(
+        root.join("app.go"),
+        guarded
+            .replace(
+                "\tcheck()\n",
+                "\tcheck()\n\tif cached {\n\t\tImport()\n\t}\n",
+            )
+            .replace("func Import() {\n}", "func Import() { store() }"),
+    )?;
+    let (code, text) = ask("Handle", "store")?;
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text,
+        ". Handle app.go:3\n> Import :14 >6 if cached\n> store :12 >14\n"
+    );
+    // An entry into a cycle that holds the check still passes it, until a member goes its own way.
+    let cycle = guarded
+        .replace(
+            "func check() { store() }",
+            "func check() { helper(); store() }",
+        )
+        .replace(
+            "func Import() {\n}",
+            "func Import() { helper() }\n\nfunc helper() { check() }",
+        );
+    fs::write(root.join("app.go"), &cycle)?;
+    assert_eq!(ask("Import", "store")?.0, Some(4));
+    fs::write(
+        root.join("app.go"),
+        cycle.replace(
+            "func helper() { check() }",
+            "func helper() { check(); store() }",
+        ),
+    )?;
+    let (_, text) = ask("Import", "store")?;
+    assert_eq!(
+        text,
+        ". Import app.go:11\n> helper :13 >11\n> store :9 >13\n"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

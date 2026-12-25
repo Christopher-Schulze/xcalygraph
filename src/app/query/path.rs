@@ -29,7 +29,14 @@ pub struct Hop {
     pub ways: u32,
 }
 
-/// Shortest path from `from` to `to`; among equally short paths the one with the fewest
+/// The question of a path: its ends and the nodes it must not pass.
+pub struct Ends {
+    pub from: u32,
+    pub to: u32,
+    pub without: Vec<u32>,
+}
+
+/// Shortest path from `from` to `to` that passes no node of `without`; among equally short paths the one with the fewest
 /// inferred hops, ties broken by adjacency order. Breadth-first by layers, so every
 /// predecessor of a layer is known before the layer is expanded.
 pub fn shortest(
@@ -37,12 +44,17 @@ pub fn shortest(
     filter: &Filter,
     from: u32,
     to: u32,
+    without: &[u32],
     undirected: bool,
 ) -> Option<Vec<Hop>> {
     let requested_from = from;
     let requested_to = to;
     let from = index.derived.interface_canonical(from);
     let to = index.derived.interface_canonical(to);
+    let left_out: Vec<u32> = without
+        .iter()
+        .map(|&node| index.derived.interface_canonical(node))
+        .collect();
     // node -> (inferred hops so far, predecessor, reversed, exact)
     let mut best: HashMap<u32, (u32, u32, bool, bool)> = HashMap::new();
     best.insert(from, (0, from, false, true));
@@ -81,7 +93,10 @@ pub fn shortest(
                     continue;
                 }
                 let target = index.derived.interface_canonical(edge.node);
-                if best.contains_key(&target) || !filter.includes(index, edge.node) {
+                if best.contains_key(&target)
+                    || left_out.contains(&target)
+                    || !filter.includes(index, edge.node)
+                {
                     continue;
                 }
                 if stepped.insert((node, target)) {
@@ -350,14 +365,16 @@ pub fn render(
     index: &Index,
     filter: &Filter,
     root: &Path,
-    from: u32,
-    to: u32,
+    ends: &Ends,
     json: bool,
     budget: usize,
 ) -> Option<String> {
-    // An undirected path is inferred by construction, so `--exact` never falls back to it.
-    let hops = shortest(index, filter, from, to, false)
-        .or_else(|| (!filter.exact).then(|| shortest(index, filter, from, to, true))?)?;
+    // An undirected path is inferred by construction, so `--exact` never falls back to it, and
+    // a question for a way around a node means the direction of the code.
+    let (from, to, without) = (ends.from, ends.to, &ends.without[..]);
+    let both_ways = !filter.exact && without.is_empty();
+    let hops = shortest(index, filter, from, to, without, false)
+        .or_else(|| both_ways.then(|| shortest(index, filter, from, to, without, true))?)?;
     let mut writer = Writer::new(json, budget);
     writer.read_sources(root);
     for (position, hop) in hops.iter().enumerate() {

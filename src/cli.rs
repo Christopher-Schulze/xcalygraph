@@ -39,6 +39,20 @@ const QUERY_FLAGS: [Flag; 10] = [
     Flag::NoTests,
 ];
 
+const PATH_FLAGS: [Flag; 11] = [
+    Flag::Root,
+    Flag::Budget,
+    Flag::Json,
+    Flag::ReadOnly,
+    Flag::IndexDir,
+    Flag::Path,
+    Flag::Lang,
+    Flag::Kind,
+    Flag::Exact,
+    Flag::NoTests,
+    Flag::Without,
+];
+
 const SHOW_FLAGS: [Flag; 12] = [
     Flag::Root,
     Flag::Budget,
@@ -116,7 +130,7 @@ impl CommandName {
             Self::Find => "find TERMS...",
             Self::Show => "show NAME [--all]",
             Self::Impact => "impact NAME... | --diff [REV]",
-            Self::Path => "path FROM TO",
+            Self::Path => "path FROM TO [--without NAME]",
             Self::Audit => "audit",
             Self::Index => "index",
             Self::Ls => "ls [--json]",
@@ -183,7 +197,8 @@ impl CommandName {
 
     fn flags(self) -> &'static [Flag] {
         match self {
-            Self::Map | Self::Find | Self::Path | Self::Audit => &QUERY_FLAGS,
+            Self::Map | Self::Find | Self::Audit => &QUERY_FLAGS,
+            Self::Path => &PATH_FLAGS,
             Self::Show => &SHOW_FLAGS,
             Self::Impact => &IMPACT_FLAGS,
             Self::Index => &[Flag::Root, Flag::IndexDir],
@@ -197,7 +212,7 @@ impl CommandName {
 }
 
 /// Every flag, in help order.
-const FLAGS: [Flag; 17] = [
+const FLAGS: [Flag; 18] = [
     Flag::Root,
     Flag::Budget,
     Flag::Json,
@@ -208,6 +223,7 @@ const FLAGS: [Flag; 17] = [
     Flag::Kind,
     Flag::Depth,
     Flag::Exact,
+    Flag::Without,
     Flag::NoTests,
     Flag::All,
     Flag::Diff,
@@ -229,6 +245,7 @@ pub enum Flag {
     Kind,
     Depth,
     Exact,
+    Without,
     NoTests,
     All,
     Diff,
@@ -251,6 +268,7 @@ impl Flag {
             Self::Kind => "--kind",
             Self::Depth => "--depth",
             Self::Exact => "--exact",
+            Self::Without => "--without",
             Self::NoTests => "--no-tests",
             Self::All => "--all",
             Self::Diff => "--diff",
@@ -278,6 +296,7 @@ impl Flag {
             Self::Root | Self::IndexDir => Some("PATH"),
             Self::Budget | Self::Depth => Some("N"),
             Self::Path => Some("GLOB"),
+            Self::Without => Some("NAME"),
             Self::Lang | Self::Kind => Some("LIST"),
             _ => None,
         }
@@ -297,6 +316,7 @@ impl Flag {
             Self::Kind => "comma-separated symbol kinds",
             Self::Depth => "traversal depth (show 1, impact 3)",
             Self::Exact => "drop inferred facts",
+            Self::Without => "path that does not pass NAME: can a check be bypassed; repeatable",
             Self::NoTests => "drop test, generated and fixture files",
             Self::All => {
                 "lift section caps (show, impact); show lists direct sites and test routes"
@@ -340,6 +360,7 @@ pub struct Options {
     pub kinds: Vec<SymKind>,
     pub depth: Option<usize>,
     pub exact: bool,
+    pub without: Vec<String>,
     pub no_tests: bool,
     pub all: bool,
     pub diff: bool,
@@ -514,6 +535,7 @@ fn apply(options: &mut Options, flag: Flag, value: Option<String>) -> Result<(),
         Flag::Json => options.json = true,
         Flag::ReadOnly => options.read_only = true,
         Flag::Exact => options.exact = true,
+        Flag::Without => options.without.push(value),
         Flag::NoTests => options.no_tests = true,
         Flag::Missing => options.missing = true,
         Flag::All => options.all = true,
