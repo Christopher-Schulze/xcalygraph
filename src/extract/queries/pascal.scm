@@ -37,6 +37,7 @@
 ; passed on; locals resolve to nothing.
 (assignment rhs: (identifier) @name @reference.value)
 (exprArgs (identifier) @name @reference.value)
+(exprBrackets (identifier) @name @reference.value)
 (exprBinary [lhs: (identifier) rhs: (identifier)] @name @reference.value)
 (if condition: (identifier) @name @reference.value)
 (assignment rhs: (exprDot lhs: (_) @qualifier rhs: (identifier) @name)) @reference.call

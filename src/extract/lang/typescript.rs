@@ -201,7 +201,7 @@ pub(in crate::extract) fn file_scope(
     {
         return "clear";
     }
-    if ambient_blocks(root).is_empty() {
+    if ambient_blocks(root, source).is_empty() {
         "clear"
     } else {
         "augmentation"
@@ -210,8 +210,12 @@ pub(in crate::extract) fn file_scope(
 
 /// The outermost `module "x"` and `declare global` declarations.
 #[cfg(feature = "lang-typescript")]
-fn ambient_blocks(root: tree_sitter::Node) -> Vec<tree_sitter::Node> {
+fn ambient_blocks<'t>(root: tree_sitter::Node<'t>, source: &[u8]) -> Vec<tree_sitter::Node<'t>> {
     let mut blocks = Vec::new();
+    let states = |word: &[u8]| memchr::memmem::find(source, word).is_some();
+    if !states(b"global") && !states(b"module") {
+        return blocks;
+    }
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
         let mut walker = node.walk();
@@ -240,7 +244,7 @@ pub(in crate::extract) fn ambient_declarations(
     source: &[u8],
     parsed: &crate::extract::engine::Parsed,
 ) -> Vec<crate::domain::facts::SourceIdentity> {
-    let blocks = ambient_blocks(root);
+    let blocks = ambient_blocks(root, source);
     let spans = parsed.spans.iter().zip(&parsed.facts.symbols);
     (0u32..)
         .zip(spans)
@@ -317,6 +321,10 @@ pub(crate) fn global_augmentation_evidence(
     exceeded: bool,
     parsed: &crate::extract::engine::Parsed,
 ) -> GlobalAugmentationEvidence {
+    // Few files have such a block: the tree is walked only if the word stands in the source.
+    if memchr::memmem::find(source, b"global").is_none() {
+        return GlobalAugmentationEvidence::Absent;
+    }
     let mut pending = vec![root];
     let mut blocks = Vec::new();
     while let Some(node) = pending.pop() {

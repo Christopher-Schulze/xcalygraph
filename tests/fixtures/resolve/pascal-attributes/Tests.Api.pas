@@ -20,8 +20,13 @@ type
 
 implementation
 
+procedure Handle(Req: TObject);
+begin
+end;
+
 procedure TApiTest.TestGet;
 begin
+  Register('/x', [Handle]);
   Stop;
 end;
 

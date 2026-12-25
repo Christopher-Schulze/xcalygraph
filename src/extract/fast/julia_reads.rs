@@ -31,7 +31,7 @@ pub(in crate::extract) fn add(source: &[u8], spans: &Spans, facts: &mut Facts) {
         pass.join_lines();
         pass.read(&mut reader, &mut parts);
     }
-    let found = reader.finish(facts, false);
+    let found = reader.finish(false);
     found.apply(facts);
 }
 

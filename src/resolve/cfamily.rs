@@ -116,42 +116,55 @@ impl Index<'_> {
         let stated = reference.qualifier.as_deref();
         let stated = stated.map(|text| text.trim_start_matches("::").replace("::", "."));
         let mut certain = true;
-        let found: Ids = self
-            .by_name
-            .get(name)?
-            .iter()
-            .copied()
-            .filter(|&symbol| {
-                let own = &self.symbols[symbol as usize];
-                let Some(list) = self.symbols.get(own.parent as usize) else {
-                    return false;
-                };
-                let scoped = ["enum class", "enum struct"]
-                    .iter()
-                    .any(|head| list.signature.contains(head));
-                let place = self.symbols.get(list.parent as usize);
-                own.kind == SymKind::Const
-                    && list.kind == SymKind::Enum
-                    && !scoped
-                    && (own.file == file || self.cfamily_include_visible(file, own.file))
-                    && match (&stated, place) {
-                        (Some(stated), place) => place
-                            .is_some_and(|place| has_qualified_suffix(&place.qualified, stated)),
-                        (None, None) => true,
-                        (None, Some(place)) => {
-                            // `void Reader::Read()` outside of its class.
-                            let inside = around.contains(&list.parent)
-                                || around.iter().any(|&symbol| {
-                                    let own = &self.symbols[symbol as usize];
-                                    own.qualified.contains(place.name.as_str())
-                                });
-                            // Another namespace needs a `using`, which is not read.
-                            certain &= inside;
-                            inside || place.kind == SymKind::Mod
+        let mut listed = |elsewhere: bool| -> Option<Ids> {
+            let found = self
+                .by_name
+                .get(name)?
+                .iter()
+                .copied()
+                .filter(|&symbol| {
+                    let own = &self.symbols[symbol as usize];
+                    let Some(list) = self.symbols.get(own.parent as usize) else {
+                        return false;
+                    };
+                    let scoped = ["enum class", "enum struct"]
+                        .iter()
+                        .any(|head| list.signature.contains(head));
+                    let place = self.symbols.get(list.parent as usize);
+                    own.kind == SymKind::Const
+                        && list.kind == SymKind::Enum
+                        && !scoped
+                        && (own.file == file
+                            || self.cfamily_include_visible(file, own.file)
+                            || elsewhere && is_cfamily(self.file_type(own.file)))
+                        && match (&stated, place) {
+                            (Some(stated), place) => place.is_some_and(|place| {
+                                has_qualified_suffix(&place.qualified, stated)
+                            }),
+                            (None, None) => true,
+                            (None, Some(place)) => {
+                                // `void Reader::Read()` outside of its class.
+                                let inside = around.contains(&list.parent)
+                                    || around.iter().any(|&symbol| {
+                                        let own = &self.symbols[symbol as usize];
+                                        own.qualified.contains(place.name.as_str())
+                                    });
+                                // Another namespace needs a `using`, which is not read.
+                                certain &= inside;
+                                inside || place.kind == SymKind::Mod
+                            }
                         }
-                    }
-            })
-            .collect();
+                })
+                .collect();
+            Some(found)
+        };
+        let mut found = listed(false)?;
+        // `#import <Lib/Lib.h>` names a header that a build lays out: one constant of that name.
+        if found.is_empty() && stated.is_none() {
+            found = listed(true)?;
+            found.truncate(if found.len() == 1 { 1 } else { 0 });
+            certain = false;
+        }
         if found.is_empty()
             || self
                 .binding(file, reference.scope, name, reference.line, reference.byte)

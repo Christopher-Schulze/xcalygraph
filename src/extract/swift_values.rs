@@ -8,7 +8,6 @@ use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
 use crate::domain::facts::{self, Binding, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind};
 use crate::domain::hash::{FastMap, FastSet};
-use crate::domain::name::Name;
 
 /// Methods of a collection that give their closure one element.
 const EACH: &[&str] = &[
@@ -165,12 +164,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         }
     }
     let known: FastSet<u32> = facts.refs.iter().map(|reference| reference.byte).collect();
-    let mut seen: FastSet<(Option<u32>, Name, Option<Name>)> = FastSet::default();
-    members.retain(|member| {
-        !known.contains(&member.byte)
-            && (member.kind == RefKind::Call
-                || seen.insert((member.scope, member.name, member.qualifier)))
-    });
+    members.retain(|member| !known.contains(&member.byte));
     facts.refs.extend(members);
 }
 

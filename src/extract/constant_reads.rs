@@ -80,7 +80,6 @@ pub(super) struct Reader<'s> {
     taken: FastSet<(u32, &'s str)>,
     defined: FastSet<(u32, &'s str)>,
     hidden: FastSet<(Option<u32>, &'s str)>,
-    members: FastSet<(Option<u32>, &'s str, &'s str)>,
     reads: Vec<(usize, &'s str, u32)>,
     scopes: Scopes<'s>,
     found: Found,
@@ -131,7 +130,6 @@ impl<'s> Reader<'s> {
             taken,
             defined,
             hidden,
-            members: FastSet::default(),
             reads: Vec::new(),
             scopes: Scopes::new(spans),
             found: Found::default(),
@@ -173,17 +171,15 @@ impl<'s> Reader<'s> {
             return false;
         }
         let scope = self.scopes.at(start as usize);
-        if self.members.insert((scope, owner, word)) {
-            self.found
-                .refs
-                .push(value(word, Some(owner), scope, line, start));
-        }
+        self.found
+            .refs
+            .push(value(word, Some(owner), scope, line, start));
         true
     }
 
     /// `file_locals_hide`: a local at file level hides its name in the functions too. The word pass
     /// needs it, since it does not know the scope of a block outside functions.
-    pub(super) fn finish(mut self, facts: &Facts, file_locals_hide: bool) -> Found {
+    pub(super) fn finish(mut self, file_locals_hide: bool) -> Found {
         let mut reads = std::mem::take(&mut self.reads);
         reads.retain(|&(start, name, _)| {
             let local = self
@@ -195,23 +191,10 @@ impl<'s> Reader<'s> {
             !local && self.candidate(name)
         });
         let mut found = self.found;
-        let mut seen: FastSet<(Option<u32>, &str)> = facts
-            .refs
-            .iter()
-            .filter(|reference| {
-                reference.kind == RefKind::Value
-                    && reference.qualifier.is_none()
-                    && !found.wrong.contains(&reference.byte)
-            })
-            .map(|reference| (reference.scope, reference.name.as_str()))
-            .collect();
         for (start, name, line) in reads {
             let byte = u32::try_from(start).unwrap_or(NO_BYTE);
             let scope = self.scopes.at(start);
-            if self.taken.contains(&(byte, name))
-                || self.defined.contains(&(line, name))
-                || !seen.insert((scope, name))
-            {
+            if self.taken.contains(&(byte, name)) || self.defined.contains(&(line, name)) {
                 continue;
             }
             found.refs.push(value(name, None, scope, line, byte));

@@ -86,7 +86,7 @@ fn lexer(file_type: FileType, source: &[u8]) -> Option<Lexer<'_>> {
     }
 }
 
-/// Appends a value reference per symbol and name, at its first read, and removes the captured
+/// Appends a value reference for each read of a symbol and removes the captured
 /// ones that name a local or a label.
 pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut Facts) {
     let Some(lexer) = lexer(file_type, source) else {
@@ -178,7 +178,7 @@ fn reads(words: &Words<'_>, spans: &Spans, facts: &Facts) -> Found {
         }
         reader.note(words.role(index), token.start, word, token.line);
     }
-    reader.finish(facts, true)
+    reader.finish(true)
 }
 
 /// The tokens of a PHP file without `#` comments and without the text outside `<?php .. ?>`.

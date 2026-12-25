@@ -140,7 +140,7 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                let found = reader.finish(facts, false);
+                let found = reader.finish(false);
                 found.apply(&mut parsed.facts);
                 return;
             }

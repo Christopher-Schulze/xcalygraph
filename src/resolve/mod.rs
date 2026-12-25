@@ -99,7 +99,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 290;
+pub const RESOLVE_VERSION: u32 = 291;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -204,6 +204,8 @@ struct Index<'a> {
     python_exports: Mutex<PythonExports>,
     /// What each Python file states about its values, read when a receiver needs it.
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
+    /// The modules that the imports of a JavaScript file lead to, found at the first question.
+    js_reached: Vec<std::sync::OnceLock<HashSet<u32>>>,
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
     robot: std::sync::OnceLock<robot::Robot>,
     apex: std::sync::OnceLock<apex::Apex<'a>>,
@@ -875,6 +877,9 @@ impl<'a> Index<'a> {
             function_pointers: function_pointers::FunctionPointers::default(),
             python_import_sources,
             python_files: Self::python_files(input.files.len()),
+            js_reached: std::iter::repeat_with(std::sync::OnceLock::new)
+                .take(input.files.len())
+                .collect(),
             #[cfg(feature = "lang-cpp")]
             cpp_files: Self::cpp_files(input.files.len()),
             python_exports: Mutex::default(),
@@ -4714,7 +4719,21 @@ impl<'a> Index<'a> {
                 .flatten()
                 .copied()
                 .filter(|&symbol| {
-                    self.symbols[symbol as usize].qualified.replace("::", ".") == normalized
+                    let qualified = &self.symbols[symbol as usize].qualified;
+                    let mut rest = normalized.as_str();
+                    // The same name with `.` for each `::`, without a copy per candidate.
+                    qualified.len() >= rest.len()
+                        && qualified.split("::").enumerate().all(|(at, part)| {
+                            let inner = if at == 0 {
+                                Some(rest)
+                            } else {
+                                rest.strip_prefix('.')
+                            };
+                            let behind = inner.and_then(|inner| inner.strip_prefix(part));
+                            rest = behind.unwrap_or("");
+                            behind.is_some()
+                        })
+                        && rest.is_empty()
                 })
                 .collect();
             if let [only] = exact.as_slice() {
@@ -7473,19 +7492,19 @@ impl<'a> Index<'a> {
             return None;
         }
         let wanted = self.module_of(self.symbols[method as usize].file);
-        let mut seen: HashSet<u32> = HashSet::default();
-        let mut open = vec![self.module_of(file)];
-        while let Some(module) = open.pop() {
-            if module == wanted {
-                return Some(method);
-            }
-            if seen.len() < MOST_MODULES && seen.insert(module) {
-                for &file in self.modules.files_of(module) {
-                    open.extend(self.file_imports[file as usize].modules.iter().copied());
+        let reached = self.js_reached[file as usize].get_or_init(|| {
+            let mut seen: HashSet<u32> = HashSet::default();
+            let mut open = vec![self.module_of(file)];
+            while let Some(module) = open.pop() {
+                if seen.len() < MOST_MODULES && seen.insert(module) {
+                    for &file in self.modules.files_of(module) {
+                        open.extend(self.file_imports[file as usize].modules.iter().copied());
+                    }
                 }
             }
-        }
-        None
+            seen
+        });
+        reached.contains(&wanted).then_some(method)
     }
 
     /// Overload selection by argument count: the single candidate accepting `arity` is exact;
