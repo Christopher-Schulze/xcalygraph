@@ -465,6 +465,28 @@ pub fn walk_output(root: &Path, excluded: &[PathBuf]) -> Option<BulkOutput> {
     })
 }
 
+/// Fingerprints for folders that the rules hide, so that the quiet check sees their tracked files.
+/// The index of Git needs none: whoever writes it changes the time of `.git`.
+pub fn watch(root: &Path, folders: Vec<String>, dirs: &mut Vec<DirFingerprint>) {
+    let walked = dirs.len();
+    for path in folders {
+        if dirs[..walked]
+            .binary_search_by(|dir| dir.path.cmp(&path))
+            .is_ok()
+        {
+            continue;
+        }
+        let listing = list(&root.join(&path)).ok();
+        dirs.push(DirFingerprint {
+            path,
+            fingerprint: listing.as_ref().map_or(0, |listing| listing.fingerprint),
+            latest_ns: listing.as_ref().map_or(0, |listing| listing.latest_ns),
+            valid: listing.is_some_and(|listing| !listing.denied),
+        });
+    }
+    dirs.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+}
+
 /// Performance cores of this machine, all logical CPUs where the query fails.
 fn performance_cores() -> usize {
     let mut count: libc::c_int = 0;
@@ -1351,6 +1373,75 @@ mod tests {
         assert!(is_quiet(&root, &output));
         dir.write(".gitignore", "*.log\n")?;
         assert!(!is_quiet(&root, &output));
+        Ok(())
+    }
+
+    /// Tracked files that a rule hides are watched with all that decides about them.
+    #[test]
+    fn hidden_tracked_files_break_quiet() -> io::Result<()> {
+        let dir = TestDir::new("quiet-tracked")?;
+        let root = dir.path();
+        dir.write(".gitignore", "out/\n")?;
+        dir.write("a.go", "x")?;
+        dir.write("out/mid/deep/b.go", "x")?;
+        dir.write("out/mid/gone/d.go", "x")?;
+        dir.write("out/c.go", "x")?;
+        let git = |arguments: &[&str]| -> io::Result<()> {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(arguments)
+                .output()?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("{output:?}")))
+            }
+        };
+        git(&["init", "-q"])?;
+        git(&["add", "-f", "a.go", "out/mid"])?;
+        std::fs::remove_file(root.join("out/mid/gone/d.go"))?;
+        let full = |paths: &[&str]| -> io::Result<BulkOutput> {
+            let output = crate::infra::walk::walk_full(root, &[])?;
+            let found: Vec<&str> = output
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .filter(|path| path.ends_with(".go"))
+                .collect();
+            assert_eq!(found, paths);
+            Ok(BulkOutput {
+                files: output.files,
+                dirs: output.dirs,
+                inputs: output.inputs,
+            })
+        };
+        let mut output = full(&["a.go", "out/mid/deep/b.go"])?;
+        assert!(is_quiet(root, &output));
+        // The file changes, a build writes a tracked one again, a marker and an own rule appear.
+        let steps: [(&str, &str, &[&str]); 4] = [
+            ("out/mid/deep/b.go", "other", &["a.go", "out/mid/deep/b.go"]),
+            (
+                "out/mid/gone/d.go",
+                "x",
+                &["a.go", "out/mid/deep/b.go", "out/mid/gone/d.go"],
+            ),
+            (
+                "out/mid/gone/CACHEDIR.TAG",
+                "x",
+                &["a.go", "out/mid/deep/b.go"],
+            ),
+            ("out/.silphscopeignore", "deep/\n", &["a.go"]),
+        ];
+        for (path, content, found) in steps {
+            dir.write(path, content)?;
+            assert!(!is_quiet(root, &output), "{path}");
+            output = full(found)?;
+            assert!(is_quiet(root, &output), "{path}");
+        }
+        git(&["add", "-f", "out/c.go"])?;
+        assert!(!is_quiet(root, &output));
+        full(&["a.go", "out/c.go"])?;
         Ok(())
     }
 

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use ignore::{DirEntry, WalkBuilder, WalkState};
 
+use super::tracked;
 use crate::domain::corpus::{DirFingerprint, FileIdentity, RuleInput, Stat};
 use crate::infra::store::derived::{DirFpRecord, RuleInputRecord};
 
@@ -37,6 +38,34 @@ pub fn walk(root: &Path, excluded: &[PathBuf]) -> io::Result<Vec<Stat>> {
 
 /// [`walk`] plus the per-directory fingerprints and consulted rule inputs.
 pub fn walk_full(root: &Path, excluded: &[PathBuf]) -> io::Result<WalkOutput> {
+    let mut output = walk_folders(root, excluded)?;
+    let hidden = tracked::hidden(root, excluded, &output.files);
+    #[cfg(target_os = "macos")]
+    if !output.dirs.is_empty() {
+        super::walk_bulk::watch(root, hidden.folders, &mut output.dirs);
+    }
+    if !hidden.files.is_empty() {
+        output.files.extend(hidden.files);
+        output
+            .files
+            .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    }
+    Ok(output)
+}
+
+/// A regular file with its path below the root.
+pub(super) fn walked_path(full: &Path, path: String) -> Option<Stat> {
+    let metadata = std::fs::symlink_metadata(full).ok()?;
+    metadata.is_file().then(|| Stat {
+        path,
+        size: metadata.len(),
+        mtime_ns: mtime_ns(&metadata),
+        identity: identity(&metadata),
+    })
+}
+
+/// What the rules leave of the folders below `root`.
+fn walk_folders(root: &Path, excluded: &[PathBuf]) -> io::Result<WalkOutput> {
     #[cfg(target_os = "macos")]
     if let Some(output) = super::walk_bulk::walk_output(root, excluded) {
         return Ok(WalkOutput {

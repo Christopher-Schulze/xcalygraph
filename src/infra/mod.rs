@@ -9,6 +9,7 @@ pub mod scan;
 pub mod store;
 #[cfg(test)]
 pub mod testdir;
+mod tracked;
 pub mod walk;
 #[cfg(target_os = "macos")]
 mod walk_bulk;
