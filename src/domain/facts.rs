@@ -578,6 +578,9 @@ pub const JINJA_NAME: &str = "silphscope:jinja:";
 /// Prefix of the way COBOL, JCL and CICS look a name up: `data.GROUP`, `label`, `call`, `copy`
 /// (`src/extract/cobol.rs`).
 pub const COBOL_NAME: &str = "silphscope:cobol:";
+/// Prefix of the way a XAML framework looks a name up: `handler`, `resource`, `file`
+/// (`src/extract/xaml.rs`).
+pub const XAML_NAME: &str = "silphscope:xaml:";
 
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -693,6 +696,11 @@ pub enum SourceIdentityKind {
     /// File-level lines of the copybooks that a COBOL source brings in (`src/extract/cobol.rs`):
     /// name, line, item around it and rules of `REPLACING`.
     CobolCopies,
+    /// File-level lines of what a XAML file is for others (`src/extract/xaml.rs`): dictionaries that
+    /// it merges, the application.
+    XamlParts,
+    /// Namespace of a C# type that does not stand in the main namespace of its file.
+    OtherNamespace,
 }
 
 impl SourceIdentityKind {
@@ -771,6 +779,8 @@ impl SourceIdentityKind {
             value if value == Self::EjsViews as u8 => Some(Self::EjsViews),
             value if value == Self::JinjaNames as u8 => Some(Self::JinjaNames),
             value if value == Self::CobolCopies as u8 => Some(Self::CobolCopies),
+            value if value == Self::XamlParts as u8 => Some(Self::XamlParts),
+            value if value == Self::OtherNamespace as u8 => Some(Self::OtherNamespace),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }

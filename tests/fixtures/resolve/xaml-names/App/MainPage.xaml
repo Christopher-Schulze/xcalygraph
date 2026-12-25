@@ -1,0 +1,23 @@
+<Window x:Class="Demo.MainPage" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Demo" xmlns:d="http://schemas.microsoft.com/expression/blend/2008">
+  <Window.Resources>
+    <SolidColorBrush x:Key="Fill" Color="Green" />
+    <Style x:Key="Cell" TargetType="Button"><EventSetter Event="Click" Handler="OnCell" /></Style>
+  </Window.Resources>
+  <!-- <Button Click="OnGone" Background="{StaticResource Edge}" /> -->
+  <StackPanel>
+    <TextBlock x:Name="Heading" Text="{Binding Title}" local:Marker.Kind="Größe" Background="{StaticResource Fill}" />
+    <Button Content="OnSave" Tag="{}{Binding Rows}" Click="OnSave" Command="{Binding Save}" BorderBrush="{DynamicResource Line}" />
+    <ListBox ItemsSource="{Binding Rows}">
+      <ListBox.ItemTemplate>
+        <DataTemplate>
+          <StackPanel>
+            <TextBlock x:Name="Heading" Text="{Binding Parent.Title}" />
+            <TextBlock Text="{Binding Text, ElementName=Heading}" />
+          </StackPanel>
+        </DataTemplate>
+      </ListBox.ItemTemplate>
+    </ListBox>
+    <TextBlock Text="{Binding Text, ElementName=Heading}" ToolTip="{x:Static local:Flag.Text}" />
+  </StackPanel>
+</Window>

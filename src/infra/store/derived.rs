@@ -1881,6 +1881,25 @@ impl Derived {
             ) else {
                 return false;
             };
+            let own = groups
+                .binary_search_by_key(&canonical, |pair| pair[0])
+                .ok()
+                .is_some_and(|position| groups[position][1] == canonical);
+            // The declarations of a `partial` class of .NET share namespace, name and kind.
+            let dotnet = |symbol: &SymbolRecord| {
+                let file = self.files().get(symbol.file as usize)?;
+                let family = file.file_type()?.family();
+                (family == FileType::CSharp).then_some(file.module)
+            };
+            if let (Some(part_module), Some(module)) =
+                (dotnet(part_symbol), dotnet(canonical_symbol))
+            {
+                return own
+                    && part_module == module
+                    && part_symbol.name == canonical_symbol.name
+                    && part_symbol.kind == canonical_symbol.kind
+                    && part_symbol.kind().is_type();
+            }
             let same_file = part_symbol.file == canonical_symbol.file;
             let valid_origin = if same_file {
                 canonical <= part
@@ -1912,10 +1931,7 @@ impl Derived {
                 && part_symbol.kind == SymKind::Iface as u8
                 && canonical_symbol.kind == SymKind::Iface as u8
                 && part_symbol.name == canonical_symbol.name
-                && groups
-                    .binary_search_by_key(&canonical, |pair| pair[0])
-                    .ok()
-                    .is_some_and(|position| groups[position][1] == canonical)
+                && own
         })
     }
 

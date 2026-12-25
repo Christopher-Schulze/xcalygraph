@@ -87,7 +87,6 @@ pub enum FileType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Deep,
-    Structural,
     Config,
     Doc,
     Asset,
@@ -215,7 +214,7 @@ impl FileType {
             JavaScript | Vue | Svelte | Astro | Ejs => TypeScript,
             Cpp | ObjC => C,
             Kotlin | Scala | Groovy => Java,
-            VbNet | Razor => CSharp,
+            VbNet | Razor | Xaml => CSharp,
             Blade => Php,
             other => other,
         }
@@ -334,7 +333,6 @@ impl FileType {
     pub const fn class(self) -> Class {
         use FileType::*;
         match self {
-            Xaml => Class::Structural,
             Json | Yaml | Toml | Xml | Ini | Properties | Proto | GraphQl | Dockerfile | Make
             | EnvExample => Class::Config,
             Markdown | Text | Rst | Org | AsciiDoc | Tex | Html | Pdf | Docx | Xlsx | Pptx
@@ -345,7 +343,7 @@ impl FileType {
     }
 
     pub const fn is_code(self) -> bool {
-        matches!(self.class(), Class::Deep | Class::Structural)
+        matches!(self.class(), Class::Deep)
     }
 }
 
@@ -432,7 +430,7 @@ pub fn detect(name: &str) -> Detection {
         "cbl" | "cob" | "cobol" | "cpy" | "pco" | "sqb" | "cpb" | "dclgen" => Cobol,
         "jcl" => Jcl,
         "bms" => Cics,
-        "xaml" => Xaml,
+        "xaml" | "axaml" => Xaml,
         "json" | "jsonc" => Json,
         "yaml" | "yml" => Yaml,
         "toml" => Toml,

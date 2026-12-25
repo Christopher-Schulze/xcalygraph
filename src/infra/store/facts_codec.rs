@@ -633,6 +633,8 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::EjsViews
             | SourceIdentityKind::JinjaNames
             | SourceIdentityKind::CobolCopies
+            | SourceIdentityKind::XamlParts
+            | SourceIdentityKind::OtherNamespace
             | SourceIdentityKind::PowerShellDeclarations
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire

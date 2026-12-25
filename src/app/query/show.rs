@@ -75,13 +75,16 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions) 
     };
     header(index, filter, &mut writer, node, cap);
     let has_subtypes = if let Node::Symbol(_) = index.node(node) {
-        members(index, filter, &mut writer, node, cap);
+        members(index, filter, &mut writer, node, cap, &HashSet::new());
+        // Methods of a `partial` class belong to each of its parts.
+        let mut listed: HashSet<u32> = index.derived.members(node).collect();
         for part in index.derived.interface_parts(node) {
             if part == node || !filter.node(index, part) {
                 continue;
             }
             header(index, filter, &mut writer, part, cap);
-            members(index, filter, &mut writer, part, cap);
+            members(index, filter, &mut writer, part, cap, &listed);
+            listed.extend(index.derived.members(part));
         }
         let mut supertypes: Vec<_> = index
             .derived
@@ -491,11 +494,18 @@ fn header(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, cap: u
     }
 }
 
-fn members(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, cap: usize) {
+fn members(
+    index: &Index,
+    filter: &Filter,
+    writer: &mut Writer,
+    node: u32,
+    cap: usize,
+    listed: &HashSet<u32>,
+) {
     let members: Vec<u32> = index
         .derived
         .members(node)
-        .filter(|&member| filter.node(index, member))
+        .filter(|&member| filter.node(index, member) && !listed.contains(&member))
         .collect();
     for (shown, member) in members.iter().enumerate() {
         if shown >= cap {

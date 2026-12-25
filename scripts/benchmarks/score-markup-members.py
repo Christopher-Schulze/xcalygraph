@@ -1,5 +1,5 @@
-"""Ask `show FILE::Type.member` for every property and field that Razor files use and compare the lines.
-Usage: score-markup-members.py BINARY ROOT USES
+"""Ask `show FILE::Type.member` for every property and field that Razor or XAML files use and compare the lines.
+Usage: score-markup-members.py BINARY ROOT USES razor|xaml
   USES comes from markup-uses. Writes the summary, the wrong and the missed lines to stdout.
 """
 
@@ -11,22 +11,30 @@ import re
 import subprocess
 import sys
 
-if len(sys.argv) != 4:
+if len(sys.argv) != 5 or sys.argv[4] not in ("razor", "xaml"):
     sys.exit(__doc__)
-BINARY, ROOT, USES = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
-MARKUP = (".razor", ".cshtml")
+BINARY, ROOT, USES, LANGUAGE = sys.argv[1], os.path.realpath(sys.argv[2]), *sys.argv[3:]
+MARKUP, FORMS = {
+    "razor": ((".razor", ".cshtml"), ("member", "parameter")),
+    "xaml": ((".xaml", ".axaml"), ("bind", "binding", "static", "attached", "property")),
+}[LANGUAGE]
 TYPE = re.compile(r"\b(?:class|record(?: struct)?|interface|struct|enum)\s+(\w+)")
 
 
 def owner(path, line):
-    """The last type that starts above a declaration, else the Razor file itself."""
-    found = os.path.basename(path).split(".")[0] if path.endswith(MARKUP) else None
+    """The innermost type around a declaration, else the markup file itself."""
+    found, depth = [(os.path.basename(path).split(".")[0], 0)] if path.endswith(MARKUP) else [], 0
     with open(os.path.join(ROOT, path), encoding="utf-8-sig") as text:
-        for written in list(text)[:line]:
+        for at, written in enumerate(text, 1):
             named = TYPE.search(written)
             if named and not written.strip().startswith(("//", "*")):
-                found = named.group(1)
-    return found
+                found.append((named.group(1), depth))
+            if at == line:
+                return found[-1][0] if found else None
+            depth += written.count("{") - written.count("}")
+            while len(found) > 1 and "}" in written and depth <= found[-1][1]:
+                found.pop()
+    return None
 
 
 def ask(member):
@@ -45,7 +53,7 @@ def ask(member):
 wanted = collections.defaultdict(lambda: collections.defaultdict(set))
 with open(USES, encoding="utf-8") as rows:
     for form, _, source, line, holder, places, name in (row.rstrip("\n").split("\t") for row in rows):
-        if form in ("member", "parameter") and source.endswith(MARKUP):
+        if form in FORMS and source.endswith(MARKUP):
             path, _, at = places.split(";")[0].rsplit(":", 2)
             wanted[path, int(at), name][source, holder].add(int(line))
 

@@ -141,7 +141,7 @@ impl Index<'_> {
 
     /// The folder of the application of a file: the one of its project, else the one that holds
     /// its `Pages`, `Views` or `Areas`.
-    fn application<'p>(&self, path: &'p str) -> &'p str {
+    pub(super) fn application<'p>(&self, path: &'p str) -> &'p str {
         if let Some(project) = folders(path).find(|at| self.dotnet_projects.has_project(at)) {
             return project;
         }

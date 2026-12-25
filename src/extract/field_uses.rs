@@ -46,6 +46,7 @@ pub fn reads_bare_fields(file_type: FileType) -> bool {
         FileType::Java
             | FileType::CSharp
             | FileType::Razor
+            | FileType::Xaml
             | FileType::Kotlin
             | FileType::Scala
             | FileType::Groovy
@@ -236,7 +237,44 @@ impl Words<'_> {
             return None;
         }
         if let Some(end) = self.access_operator(at) {
+            // `Shop.Models.Size size = ..`
+            let next = self.at(at + 1);
+            let typed = self.file_type == FileType::CSharp
+                && self.is_word(at + 1)
+                && !matches!(
+                    next,
+                    "is" | "as"
+                        | "and"
+                        | "or"
+                        | "switch"
+                        | "with"
+                        | "when"
+                        | "in"
+                        | "on"
+                        | "equals"
+                        | "into"
+                        | "select"
+                        | "where"
+                        | "orderby"
+                        | "group"
+                        | "ascending"
+                        | "descending"
+                        | "let"
+                        | "join"
+                        | "from"
+                        | "by"
+                );
+            if typed {
+                return None;
+            }
             let start = self.receiver_start(end)?;
+            // `new Shop.Size()`, `typeof(Shop.Size)`
+            let before = self.before(start, 1);
+            if self.file_type == FileType::CSharp
+                && (before == "new" || before == "(" && self.before(start, 2) == "typeof")
+            {
+                return None;
+            }
             let receiver = self.receiver(start, end);
             return Some(self.found(at, receiver, self.access(start, at)));
         }

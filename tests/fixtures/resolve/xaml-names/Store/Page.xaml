@@ -1,0 +1,15 @@
+<Page x:Class="Store.HomePage" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:Store">
+  <Page.Resources>
+    <DataTemplate x:Key="ItemTemplate" x:DataType="local:Item">
+      <StackPanel><TextBlock x:Name="Label" Text="{x:Bind Title}" /></StackPanel>
+    </DataTemplate>
+  </Page.Resources>
+  <StackPanel>
+    <TextBlock x:Name="Label" Text="{x:Bind Title}" />
+    <TextBlock Text="{x:Bind local:Format.Join(Model.Title, Label.Text, 'Title')}" />
+    <TextBlock Text="{Binding Title}" />
+    <TextBlock Text="{x:Bind ((local:Item)Model.Current).Title}" />
+    <Button Click="{x:Bind Model.Save}" />
+    <ListView ItemTemplate="{StaticResource ItemTemplate}" ItemsSource="{x:Bind Model.Items}" />
+  </StackPanel>
+</Page>

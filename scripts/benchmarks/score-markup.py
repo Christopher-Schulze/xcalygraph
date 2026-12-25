@@ -7,6 +7,7 @@ Usage: score-markup.py razor|xaml USES EDGES INCORRECT MISSED
 
 import collections
 import os
+import re
 import sys
 
 if len(sys.argv) != 6 or sys.argv[1] not in ("razor", "xaml"):
@@ -55,6 +56,8 @@ def stands(key, target, line, name):
 
 edges = {}
 for kind, confidence, source, line, target, target_line, name, _, holder, sort in (row[:10] for row in rows(EDGES)):
+    # The style of a type has the type as its key: `{x:Type Shop.Row}`.
+    name = re.sub(r"^\{x:Type (?:.*\.)?(\w+)\}$", r"\1", name)
     if kind in ("contains", "defines") or not (markup(source) or markup(target)) or name.startswith((".", "#")):
         continue
     if not markup(source) and not source.endswith(".cs"):

@@ -1,5 +1,5 @@
+App.MainWindow -calls-> App.MainWindow.OnSave @2
 App.MainWindow -references-> file:App/MainWindow.xaml.cs @1
-App.MainWindow.SaveButton -calls?-> App.MainWindow.OnSave @2
 Views/Index.cshtml.Index -references-> Views/Shared/_Header.cshtml._Header @2
 cobol.STORE -references-> file:cobol/copybooks/ROWDEF.cpy @5
 cobol.STORE.LOAD-ROWS -uses-> cobol/copybooks.WS-ROW @11

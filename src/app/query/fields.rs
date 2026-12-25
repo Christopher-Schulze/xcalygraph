@@ -35,7 +35,7 @@ pub struct Field {
 
 struct Source {
     file: u32,
-    /// The C# that a Razor file was read as.
+    /// The C# that a Razor or XAML file was read as.
     code: Option<String>,
     text: String,
     uses: Vec<FieldUse>,
@@ -63,9 +63,20 @@ pub fn lookup(index: &Index, filter: &Filter, root: &Path, name: &str) -> Vec<Fi
     let owners: Option<Vec<u32>> = owner.map(|owner| {
         let mut found = super::names::lookup(index, filter, owner);
         found.retain(|&node| {
-            is_type(index, node) && inside.is_none_or(|file| index.file_index_of(node) == file)
+            let held = |file| {
+                let mut parts = index.derived.interface_parts(node);
+                parts.any(|part| index.file_index_of(part) == file)
+            };
+            is_type(index, node) && inside.is_none_or(held)
         });
         found
+    });
+    // The part of a `partial` class that declares the field.
+    let owners = owners.map(|owners| -> BTreeSet<u32> {
+        let parts = owners
+            .iter()
+            .flat_map(|&node| index.derived.interface_parts(node));
+        parts.collect()
     });
     let wanted = |node: u32| match &owners {
         Some(owners) => owners.contains(&node),
@@ -148,7 +159,7 @@ fn sources(
                 return None;
             }
             let text = String::from_utf8(content).ok()?;
-            let code = razor_code(file_type, index.string(record.path), &text);
+            let code = written_code(file_type, index.string(record.path), &text);
             let uses = match &code {
                 Some(code) => uses(FileType::CSharp, code, field),
                 None => uses(file_type, &text, field),
@@ -163,11 +174,15 @@ fn sources(
         .collect()
 }
 
-/// A Razor file as C# on the same lines.
-fn razor_code(file_type: FileType, path: &str, text: &str) -> Option<String> {
+/// A Razor or XAML file as C# on the same lines.
+fn written_code(file_type: FileType, path: &str, text: &str) -> Option<String> {
     #[cfg(feature = "lang-csharp")]
     if file_type == FileType::Razor {
         return Some(crate::extract::razor::code_of(path, text));
+    }
+    #[cfg(feature = "lang-csharp")]
+    if file_type == FileType::Xaml {
+        return Some(crate::extract::xaml::code_of(path, text));
     }
     let _ = (file_type, path, text);
     None
@@ -324,6 +339,26 @@ enum Match {
     Open,
 }
 
+/// `Name` for a field `_name` declared with `[ObservableProperty]`.
+#[cfg(feature = "lang-csharp")]
+fn generated_property(
+    sources: &[Source],
+    declaration: Option<(u32, u32)>,
+    field: &str,
+) -> Option<String> {
+    let (file, line) = declaration?;
+    let source = sources.iter().find(|source| source.file == file)?;
+    let lines: Vec<&str> = source.text.lines().take(line as usize).collect();
+    // The attributes stand between the member before and the field.
+    let marked = lines
+        .iter()
+        .rev()
+        .enumerate()
+        .take_while(|(above, text)| *above == 0 || text.trim_start().starts_with('['))
+        .any(|(_, text)| text.contains("[ObservableProperty"));
+    marked.then(|| crate::extract::property_of(field))
+}
+
 /// The card of a field: declaration, writers, readers.
 pub fn render(
     index: &Index,
@@ -341,12 +376,27 @@ pub fn render(
     }));
     related.extend(views_below(index, field.owner));
     let sources = sources(index, filter, root, &field.name, language);
-    let context = Context::new(index, root, field, related);
-    let found: Vec<(u32, u32, FieldUse, Match)> = sources
+    let context = Context::new(index, root, field, related.clone());
+    let mut found: Vec<(u32, u32, FieldUse, Match)> = sources
         .par_iter()
         .flat_map_iter(|source| context.matches(source))
         .collect();
     let declaration = context.declaration(&sources);
+    // The code reads the property that is generated from the field.
+    #[cfg(feature = "lang-csharp")]
+    if let Some(property) = generated_property(&sources, declaration, &field.name) {
+        let property = Field {
+            owner: field.owner,
+            name: property,
+        };
+        let sources = self::sources(index, filter, root, &property.name, language);
+        let context = Context::new(index, root, &property, related);
+        found.par_extend(
+            sources
+                .par_iter()
+                .flat_map_iter(|source| context.matches(source)),
+        );
+    }
     let mut writer = Writer::new(json, budget);
     let owner_path = index.path_of(field.owner);
     let label = format!("{}.{}", index.label(field.owner), field.name);
@@ -701,17 +751,32 @@ impl<'i> Context<'i> {
                         }
                         Some(_) => continue,
                         None if found.called => continue,
+                        // `Shop.Views.Row.Size`: the type by its name, or a namespace
+                        None if let Some(own) = self.stated_type(file_type, path) => {
+                            if !own {
+                                continue;
+                            }
+                            Match::Exact
+                        }
                         // Ruby writes a method of any object the same way.
                         None if self.unique && file_type != FileType::Ruby => Match::Inferred,
                         None => Match::Open,
                     }
                 }
             };
+            // The context of a page follows from its code (`src/extract/xaml.rs`).
+            let guessed = file_type == FileType::Xaml
+                && matches!(&found.receiver, Receiver::Path(path)
+                    if path.starts_with("guess_") || path.starts_with("page_context"));
             result.push((
                 source.file,
                 node.unwrap_or(u32::MAX),
                 found.clone(),
-                certainty,
+                if guessed {
+                    certainty.max(Match::Inferred)
+                } else {
+                    certainty
+                },
             ));
         }
         result
@@ -728,6 +793,44 @@ impl<'i> Context<'i> {
         let holder = self.facts(source.file, &source.text);
         let written = self.field_type(&holder, source.file, None, tag, parameter);
         Some(written.is_some_and(|(written, _)| written != "string"))
+    }
+
+    /// Whether a path of C# is the owner by its full name; `Some(false)` for a namespace and for
+    /// a type of another one.
+    fn stated_type(&self, file_type: FileType, path: &str) -> Option<bool> {
+        if file_type.family() != FileType::CSharp {
+            return None;
+        }
+        let modules = self.index.derived.modules();
+        let namespace = modules.iter().any(|module| {
+            let name = self.index.string(module.name);
+            name == path
+                || name
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        });
+        if namespace {
+            return Some(false);
+        }
+        let last = path.rsplit('.').next().unwrap_or(path);
+        if !self.names.contains(last) {
+            return None;
+        }
+        if path.contains('.') {
+            return Some(self.has_full_name(path, file_type == FileType::Xaml));
+        }
+        self.others.is_empty().then_some(true)
+    }
+
+    /// Whether the owner or a type related to it has the name with its namespace, which is the
+    /// inner part of one unless it is `whole`.
+    fn has_full_name(&self, written: &str, whole: bool) -> bool {
+        self.related.iter().any(|&node| {
+            let label = self.index.label(node);
+            label
+                .strip_suffix(written)
+                .is_some_and(|before| before.is_empty() || !whole && before.ends_with('.'))
+        })
     }
 
     /// The owner, a type above or below it, or another part of one of them.
@@ -903,7 +1006,21 @@ impl<'i> Context<'i> {
                 if let Some(rows) = binding.type_name.strip_prefix(facts::GO_RANGE_PREFIX) {
                     return self.type_of(facts, rows, place, None, depth + 1);
                 }
-                return here(plain(&binding.type_name)?, binding.declared);
+                let written = plain(&binding.type_name)?;
+                // `Music.Row row` where the owner is `Shop.Row`
+                let path = binding.type_name.trim_end_matches('?');
+                let file_type = self.index.derived.files()[file as usize].file_type();
+                let csharp = file_type.is_some_and(|it| it.family() == FileType::CSharp);
+                let whole = file_type == Some(FileType::Xaml);
+                let plain = path.contains('.') && !path.contains(['<', '[', '(']);
+                if csharp
+                    && plain
+                    && self.names.contains(written.as_str())
+                    && !self.has_full_name(path, whole)
+                {
+                    return here(path.to_owned(), true);
+                }
+                return here(written, binding.declared);
             }
             let Some(at) = scope.map(|scope| scope as usize) else {
                 // `os.Args`: a member of an imported module is no field.

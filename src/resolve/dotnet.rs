@@ -4,8 +4,8 @@
 //! (`static T M(this R r)`) serve member calls on their receiver.
 
 use super::Ids;
-use super::{Imports, Index, Outcome, Target};
-use crate::domain::facts::{self, Binding, Facts, Ref, SymKind};
+use super::{HashMap, Imports, Index, NONE, Outcome, Target};
+use crate::domain::facts::{self, Binding, Facts, Ref, SourceIdentityKind, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::Confidence;
 
@@ -80,7 +80,109 @@ fn lambda_type<'t>(
     (parameter < count).then(|| types[parameter].split('<').next())?
 }
 
+/// How many type parameters a declaration has: 2 for `class Map<K, V>`.
+fn type_parameters(signature: &str, name: &str) -> usize {
+    let stated = signature
+        .match_indices(name)
+        .find_map(|(at, _)| signature[at + name.len()..].strip_prefix('<'));
+    let Some(list) = stated else { return 0 };
+    let mut depth = 1_usize;
+    let mut count = 1;
+    for ch in list.chars() {
+        match ch {
+            '<' | '[' => depth += 1,
+            '>' | ']' => depth -= 1,
+            ',' if depth == 1 => count += 1,
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+    }
+    count
+}
+
 impl Index<'_> {
+    /// The classes that several `partial` declarations of a namespace make up, by each of them.
+    /// The C# behind a page of XAML stands for the page.
+    pub(super) fn dotnet_partials(&self) -> HashMap<u32, std::sync::Arc<[u32]>> {
+        let mut found: HashMap<u32, std::sync::Arc<[u32]>> = HashMap::default();
+        let around = |symbol: u32| {
+            std::iter::successors(Some(symbol), |&symbol| {
+                Some(self.symbols[symbol as usize].parent).filter(|&parent| parent != NONE)
+            })
+            .map(|symbol| self.symbols[symbol as usize].name.as_str())
+        };
+        // The namespace of a type in a file with several.
+        let space = |part: u32| {
+            let outer = std::iter::successors(Some(part), |&symbol| {
+                Some(self.symbols[symbol as usize].parent).filter(|&parent| parent != NONE)
+            });
+            let file = self.symbols[part as usize].file;
+            let top = outer.last().unwrap_or(part) - self.base[file as usize];
+            self.surface(file).and_then(|surface| {
+                surface.source_identity(SourceIdentityKind::OtherNamespace, top)
+            })
+        };
+        for parts in self.types.values().filter(|parts| parts.len() > 1) {
+            // Older Avalonia joins the class of a page without the word.
+            let pages: Vec<&str> = parts
+                .iter()
+                .map(|&part| self.symbols[part as usize].file)
+                .filter(|&file| self.is_xaml(file))
+                .map(|file| self.input.files[file as usize].path.as_str())
+                .collect();
+            let behind = |file: u32| {
+                let path = self.input.files[file as usize].path.as_str();
+                let page = path
+                    .strip_suffix(".cs")
+                    .or_else(|| path.strip_suffix(".vb"));
+                page.is_some_and(|page| pages.contains(&page))
+            };
+            let mut open: Ids = parts
+                .iter()
+                .copied()
+                .filter(|&part| {
+                    let symbol = &self.symbols[part as usize];
+                    let file_type = self.file_type(symbol.file);
+                    let mut words = symbol.signature.split([' ', '\n']);
+                    super::jvm::is_dotnet(file_type)
+                        && (self.is_xaml(symbol.file)
+                            || behind(symbol.file)
+                            || file_type == Some(FileType::Razor)
+                            || words.any(|word| word.eq_ignore_ascii_case("partial")))
+                })
+                .collect();
+            open.sort_by_key(|&part| (self.is_xaml(self.symbols[part as usize].file), part));
+            while open.len() > 1 {
+                let first = open[0];
+                let own = &self.symbols[first as usize];
+                let (names, outer, count) = (
+                    around(first).collect::<Vec<_>>(),
+                    space(first),
+                    type_parameters(&own.signature, &own.name),
+                );
+                let same = |part: &u32| {
+                    let symbol = &self.symbols[*part as usize];
+                    symbol.kind == own.kind
+                        && type_parameters(&symbol.signature, &symbol.name) == count
+                        && self.dotnet_projects.same(own.file, symbol.file)
+                        && around(*part).eq(names.iter().copied())
+                        && space(*part) == outer
+                };
+                let (group, rest): (Vec<u32>, Vec<u32>) = open.iter().partition(|part| same(part));
+                open = Ids::from_vec(rest);
+                if group.len() > 1 {
+                    let group: std::sync::Arc<[u32]> = group.into();
+                    for &part in group.iter() {
+                        found.insert(part, group.clone());
+                    }
+                }
+            }
+        }
+        found
+    }
+
     pub(super) fn dotnet_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
         // Enclosing namespaces: `A.B.C` sees `A.B` and `A`.
         let razor = self.modules.razor_namespaces.get(&file);

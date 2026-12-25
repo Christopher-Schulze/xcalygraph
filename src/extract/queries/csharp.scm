@@ -70,7 +70,7 @@
 (as_expression right: (identifier) @name) @reference.type
 (cast_expression type: (identifier) @name) @reference.type
 (declaration_pattern type: (identifier) @name) @reference.type
-(qualified_name qualifier: (identifier) @qualifier name: (identifier) @name) @reference.type
+(qualified_name qualifier: (_) @qualifier name: (identifier) @name) @reference.type
 (attribute name: (identifier) @name) @reference.type
 
 (parameter type: (_) @binding.type name: (identifier) @binding.name) @binding
@@ -93,10 +93,15 @@
       (invocation_expression function: (identifier) @binding.call)))) @binding
 (foreach_statement type: (_) @binding.type left: (identifier) @binding.name) @binding
 
-(field_declaration
+([(field_declaration
   (variable_declaration
     type: (_) @field.type
-    (variable_declarator name: (identifier) @field.name))) @field
+    (variable_declarator name: (identifier) @field.name)))
+; `public event EventHandler Changed;`
+(event_field_declaration
+  (variable_declaration
+    type: (_) @field.type
+    (variable_declarator name: (identifier) @field.name)))] @field)
 (property_declaration type: (_) @field.type name: (identifier) @field.name) @field
 ; The parameters of `record Row(int Id)` are properties.
 (record_declaration
@@ -111,6 +116,7 @@
 ; Identifiers used as values: arguments, returns, initializers, comparisons, `Type.MEMBER`.
 (argument (identifier) @name @reference.value)
 (return_statement (identifier) @name @reference.value)
+(arrow_expression_clause (identifier) @name @reference.value)
 ; `button.Click += Save`, `Handler = Save`
 (assignment_expression right: (identifier) @name @reference.value)
 (variable_declarator (identifier) @name @reference.value .)
@@ -119,3 +125,8 @@
   expression: (identifier) @qualifier
   name: (identifier) @name
   (#match? @qualifier "^[A-Z]")) @reference.value
+; `Shop.Themes.Brush.Fill`: a type by its full name.
+(member_access_expression
+  expression: (member_access_expression) @qualifier
+  name: (identifier) @name
+  (#match? @qualifier "^[A-Z][A-Za-z0-9_]*(\\.[A-Z][A-Za-z0-9_]*)+$")) @reference.value

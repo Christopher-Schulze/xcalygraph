@@ -26,4 +26,5 @@ App.Web.UsersController.Main -calls-> App.Web.UsersController @25
 App.Web.UsersController.Main -calls-> App.Web.UsersController.Get @27
 App.Web.UsersController.UsersController -uses-> App.Store.IRepository @11
 file:src/App/Web/UsersController.cs -imports-> file:src/App/Store/Repository.cs @2
+file:src/App/Web/UsersController.cs -uses-> App.Store.IRepository @2
 ext App.Tests Xunit 1

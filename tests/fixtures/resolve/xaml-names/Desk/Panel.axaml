@@ -1,0 +1,10 @@
+<UserControl x:Class="Desk.Panel" xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:vm="using:Desk" x:DataType="vm:PanelModel">
+  <StackPanel>
+    <TextBox Name="Search" Text="{Binding Query}" />
+    <TextBlock Text="{Binding #Search.Text}" />
+    <Button Command="{Binding RunCommand}" />
+    <ItemsControl ItemsSource="{Binding Hits}">
+      <ItemsControl.ItemTemplate><DataTemplate><TextBlock Text="{Binding Caption}" /></DataTemplate></ItemsControl.ItemTemplate>
+    </ItemsControl>
+  </StackPanel>
+</UserControl>

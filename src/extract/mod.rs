@@ -26,6 +26,8 @@ mod contracts;
 mod cpp_types;
 #[cfg(feature = "lang-csharp")]
 mod csharp_values;
+#[cfg(feature = "lang-csharp")]
+pub use csharp_values::property_of;
 mod css;
 #[cfg(feature = "lang-dart")]
 mod dart_values;
@@ -168,7 +170,6 @@ mod solidity_types;
 mod sql;
 mod sql_statements;
 mod sql_tokens;
-mod structural;
 #[cfg(feature = "lang-swift")]
 mod swift_values;
 mod tasks;
@@ -200,6 +201,8 @@ mod tree_reads;
 ))]
 mod value_reads;
 pub mod word;
+#[cfg(feature = "lang-csharp")]
+pub mod xaml;
 mod yaml;
 #[cfg(feature = "lang-zig")]
 mod zig_values;
@@ -212,7 +215,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 326;
+const EXTRACTION_VERSION: u32 = 327;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -297,6 +300,12 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         return parsed;
     }
     #[cfg(feature = "lang-csharp")]
+    if record.file_type == Some(FileType::Xaml) && record.role != Role::Gen {
+        let mut parsed = xaml::extract(record, content, capture_identities);
+        parsed.facts.lines = count_lines(content);
+        return parsed;
+    }
+    #[cfg(feature = "lang-csharp")]
     if record.file_type == Some(FileType::Razor) && !matches!(record.role, Role::Gen) {
         let mut parsed = razor::extract(record, content, capture_identities);
         let text = String::from_utf8_lossy(content);
@@ -362,16 +371,6 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             _ => jcl::extract(&record.path, &text),
         };
         facts.lines = count_lines(content);
-        return without_identities(facts, capture_identities);
-    }
-    if let Some(file_type) = record
-        .file_type
-        .filter(|file_type| file_type.class() == crate::domain::filetype::Class::Structural)
-    {
-        let mut facts = structural::extract(file_type, &record.path, content);
-        let text = String::from_utf8_lossy(content);
-        css::class_usages(&record.path, &text, &mut facts);
-        assets::literal_paths(&text, &mut facts);
         return without_identities(facts, capture_identities);
     }
     let document = match record.file_type {
@@ -860,7 +859,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     #[cfg(feature = "lang-csharp")]
     if record.file_type == Some(FileType::CSharp) {
         let text = String::from_utf8_lossy(content);
-        csharp_values::add(&text, &spans, &mut facts);
+        csharp_values::add(&record.path, &text, &spans, &mut facts);
         razor::results(&text, &mut facts);
     }
     #[cfg(feature = "lang-php")]

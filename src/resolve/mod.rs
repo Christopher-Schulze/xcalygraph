@@ -70,6 +70,7 @@ mod typescript_narrowing;
 #[cfg(feature = "lang-typescript")]
 mod typescript_values;
 mod values;
+mod xaml;
 
 use crate::domain::name::Name;
 use std::borrow::Cow;
@@ -97,7 +98,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 285;
+pub const RESOLVE_VERSION: u32 = 286;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -128,6 +129,9 @@ struct Index<'a> {
     applications: Vec<routes::Application<'a>>,
     /// Physical interface declaration to the first declaration of its verified group.
     interface_canonical: HashMap<u32, u32>,
+    /// All parts of each .NET class that several `partial` declarations make up; the one that
+    /// stands for the class is the first.
+    dotnet_parts: HashMap<u32, std::sync::Arc<[u32]>>,
     /// `.d.ts` function declaration to its unique, source-identity-matched implementation.
     #[cfg(feature = "lang-typescript")]
     typescript_declaration_pairs: HashMap<u32, u32>,
@@ -206,6 +210,7 @@ struct Index<'a> {
     ejs: std::sync::OnceLock<ejs::Ejs<'a>>,
     jinja: std::sync::OnceLock<jinja::Jinja<'a>>,
     cobol: std::sync::OnceLock<cobol::Cobol<'a>>,
+    xaml: std::sync::OnceLock<xaml::Xaml<'a>>,
     by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
@@ -913,6 +918,7 @@ impl<'a> Index<'a> {
             ejs: std::sync::OnceLock::new(),
             jinja: std::sync::OnceLock::new(),
             cobol: std::sync::OnceLock::new(),
+            xaml: std::sync::OnceLock::new(),
             by_cics: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
 
@@ -944,6 +950,7 @@ impl<'a> Index<'a> {
             value_names: HashSet::default(),
             returns: HashMap::default(),
             field_types: HashMap::default(),
+            dotnet_parts: HashMap::default(),
             field_owners: HashMap::default(),
             augmentation_field_files: HashMap::default(),
             field_names: HashSet::default(),
@@ -1247,6 +1254,7 @@ impl<'a> Index<'a> {
             owners.sort_unstable();
             owners.dedup();
         }
+        self.dotnet_parts = self.dotnet_partials();
     }
 
     fn canonical_interface(&self, symbol: u32) -> u32 {
@@ -1269,7 +1277,7 @@ impl<'a> Index<'a> {
     /// Blade template a PHP script.
     fn file_type(&self, file: u32) -> Option<FileType> {
         match self.input.files[file as usize].file_type {
-            Some(FileType::Razor) => Some(FileType::CSharp),
+            Some(FileType::Razor | FileType::Xaml) => Some(FileType::CSharp),
             Some(FileType::Blade) => Some(FileType::Php),
             Some(FileType::Ejs) => Some(FileType::JavaScript),
             file_type => file_type,
@@ -1832,6 +1840,14 @@ impl<'a> Index<'a> {
         if found.is_empty() {
             found = self.alias_members(type_symbol, name);
         }
+        // A nested class has its methods by its full name.
+        if found.is_empty()
+            && self.symbols[type_symbol as usize].parent != NONE
+            && let Some(parts) = self.dotnet_parts.get(&type_symbol)
+        {
+            let declared = parts.iter().map(|&part| self.declared_members(part, name));
+            found = declared.flatten().collect();
+        }
         found.sort_unstable();
         found.dedup();
         found
@@ -1981,6 +1997,8 @@ impl<'a> Index<'a> {
     /// The type, what it is an alias of, and its supertypes, nearest first.
     fn declaring_types(&self, type_symbol: u32) -> Ids {
         let mut types: Ids = smallvec::smallvec![type_symbol];
+        // A `partial` class can have hundreds of parts.
+        let mut seen: HashSet<u32> = HashSet::default();
         let mut cursor = 0;
         while cursor < types.len() {
             let current = types[cursor];
@@ -1989,6 +2007,11 @@ impl<'a> Index<'a> {
                 if !types.contains(&parent) {
                     types.push(parent);
                 }
+            }
+            if let Some(parts) = self.dotnet_parts.get(&current)
+                && seen.insert(parts[0])
+            {
+                types.extend(parts.iter().copied().filter(|&part| part != current));
             }
             cursor += 1;
         }
@@ -3395,6 +3418,12 @@ impl<'a> Index<'a> {
                 .and_then(|qualifier| qualifier.strip_prefix(facts::COBOL_NAME))
             {
                 self.cobol_name(file, form, reference)
+            } else if let Some(form) = reference
+                .qualifier
+                .as_deref()
+                .and_then(|qualifier| qualifier.strip_prefix(facts::XAML_NAME))
+            {
+                self.xaml_name(file, form, reference)
             } else if let Some(outcome) = self.php_qualified(file, reference) {
                 outcome
             } else if jvm::is_dotnet(file_type) && self.dotnet_platform(file, reference) {
@@ -3624,6 +3653,9 @@ impl<'a> Index<'a> {
             {
                 outcome = found;
             }
+            if self.is_xaml(file) {
+                outcome = self.xaml_certainty(file, imports, reference, outcome);
+            }
             if self.is_ejs(file) && reference.byte != facts::NO_BYTE {
                 outcome = self.ejs_program(file, reference, outcome);
             }
@@ -3659,7 +3691,7 @@ impl<'a> Index<'a> {
                 && matches!(outcome, Outcome::External | Outcome::Unresolved)
                 && let Some(types) = self.static_owner(file, imports, reference)
             {
-                outcome = pick(&types, Confidence::Exact);
+                outcome = pick(&whole_classes(self, &types), Confidence::Exact);
             }
             // `new Tests.PipelineTests.Logger()`: namespaces and classes around a nested class.
             if reference.kind == RefKind::Call
@@ -3674,7 +3706,7 @@ impl<'a> Index<'a> {
                     &format!("{qualifier}.{}", reference.name),
                 )
             {
-                outcome = pick(&types, confidence);
+                outcome = pick(&whole_classes(self, &types), confidence);
             }
             if file_type == Some(FileType::Swift)
                 && reference.kind == RefKind::Call
@@ -4638,32 +4670,6 @@ impl<'a> Index<'a> {
         if let Some(found) = found.filter(|&found| found != file) {
             return exact(self.symbols.len() as u32 + found);
         }
-        // Structural languages name partials and includes by file name from search
-        // paths the tree does not declare: a unique file of that name, inferred.
-        let structural = self.file_type(file).is_some_and(|file_type| {
-            file_type.class() == crate::domain::filetype::Class::Structural
-        });
-        if structural && !target.contains("://") {
-            let name = target.rsplit('/').next().unwrap_or(target);
-            let mut matches: Ids = self
-                .name_index
-                .get(name)
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect();
-            matches.sort_unstable();
-            matches.dedup();
-            if let [only] = matches.as_slice()
-                && *only != file
-            {
-                let node = self.symbols.len() as u32 + only;
-                return Outcome::Targets(
-                    smallvec::smallvec![(node, Confidence::Inferred)],
-                    Confidence::Inferred,
-                );
-            }
-        }
         Outcome::Unresolved
     }
 
@@ -5394,7 +5400,11 @@ impl<'a> Index<'a> {
                         (self.module_of(symbol.file), symbol.parent)
                     };
                     let parts = types.iter().all(|&part| place(part) == place(types[0]));
-                    pick(if parts { &types[..1] } else { &types }, confidence)
+                    if parts {
+                        pick(&[class_part(self, &types)], confidence)
+                    } else {
+                        pick(&types, confidence)
+                    }
                 });
         }
         let wants_type = reference.kind == RefKind::Type;
@@ -6505,12 +6515,8 @@ impl<'a> Index<'a> {
         } else {
             Reach::Root
         };
-        // Structural templates and markup call methods of their code-behind (XAML handlers).
-        let structural = self.file_type(file).is_some_and(|file_type| {
-            file_type.class() == crate::domain::filetype::Class::Structural
-        });
         self.unique_fallback(imports, name, reach, file, reference.scope, |s| {
-            kind_ok(s) && (structural || self.symbols[s as usize].kind != SymKind::Method)
+            kind_ok(s) && self.symbols[s as usize].kind != SymKind::Method
         })
     }
 
@@ -7940,11 +7946,13 @@ impl<'a> Index<'a> {
             {
                 return Receiver::Known(types, Confidence::Inferred);
             }
-            let same_file_cfamily = cfamily::is_cfamily(self.file_type(owner_file))
-                && self.symbols[type_symbol as usize].file == owner_file;
+            // Types nested in the owner are in sight.
+            let nests = cfamily::is_cfamily(self.file_type(owner_file))
+                || jvm::is_dotnet(self.file_type(owner_file));
+            let same_file_nests = nests && self.symbols[type_symbol as usize].file == owner_file;
             let field_scope = ((self.file_type(owner_file) == Some(FileType::TypeScript)
                 && concrete.is_none())
-                || same_file_cfamily)
+                || same_file_nests)
                 .then(|| type_symbol - self.base[owner_file as usize]);
             #[cfg(feature = "lang-typescript")]
             if self.file_type(owner_file) == Some(FileType::TypeScript)
@@ -8749,10 +8757,7 @@ impl<'a> Index<'a> {
         let caller_is_test = self.caller_is_test(file, scope);
         // A name alone never crosses into another language; markup calls its code-behind and
         // a page's inline scripts are JavaScript.
-        let family = self
-            .file_type(file)
-            .filter(|file_type| file_type.class() != crate::domain::filetype::Class::Structural)
-            .map(FileType::family);
+        let family = self.file_type(file).map(FileType::family);
         let speaks = |symbol: u32| {
             let target = self
                 .file_type(self.symbols[symbol as usize].file)
@@ -9252,6 +9257,11 @@ impl<'a> Index<'a> {
             self.interface_canonical
                 .iter()
                 .map(|(&part, &canonical)| (part, canonical)),
+        );
+        graph.interface_groups.extend(
+            self.dotnet_parts
+                .iter()
+                .map(|(&part, parts)| (part, parts[0])),
         );
         graph.interface_groups.sort_unstable();
         graph.envs.sort();
@@ -9918,6 +9928,23 @@ fn prefer_definitions(index: &Index<'_>, candidates: &[u32]) -> Option<Ids> {
     (retained.len() != candidates.len()).then_some(retained)
 }
 
+/// The classes of `types`, each once, however many `partial` declarations it has.
+fn whole_classes(index: &Index, types: &[u32]) -> Ids {
+    let mut found: Ids = types
+        .iter()
+        .map(|&part| class_part(index, &[part]))
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The part that stands for a `partial` class.
+fn class_part(index: &Index, parts: &[u32]) -> u32 {
+    let known = index.dotnet_parts.get(&parts[0]);
+    known.map_or(parts[0], |known| known[0])
+}
+
 fn pick_members(index: &Index, found: Ids, confidence: Confidence, arity: u8) -> Outcome {
     let mut found = found;
     found.sort_unstable();
@@ -9937,7 +9964,7 @@ fn pick_members(index: &Index, found: Ids, confidence: Confidence, arity: u8) ->
                     && index.module_of(symbol.file) == index.module_of(first.file)
             });
         if partial {
-            found.truncate(1);
+            found = smallvec::smallvec![class_part(index, &found)];
         }
     }
     if found.len() > 1 {

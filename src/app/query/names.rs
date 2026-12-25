@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use super::{Filter, Index, Node};
 use crate::app::error::AppError;
+use crate::domain::facts::SymKind;
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{has_qualified_suffix, path_segment};
 use crate::infra::store::derived::SymbolRecord;
@@ -14,9 +15,18 @@ use crate::infra::store::derived::SymbolRecord;
 pub fn lookup(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
     let mut found = lookup_unfiltered(index, filter, name);
     found.retain(|&node| filter.includes(index, node));
-    let mut seen = std::collections::HashSet::new();
-    found.retain(|&node| seen.insert(index.derived.interface_canonical(node)));
+    one_per_group(index, &mut found);
     found
+}
+
+/// Of several declarations of one type the one that stands for it, else the first.
+fn one_per_group(index: &Index, found: &mut Vec<u32>) {
+    let all = found.clone();
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|&node| {
+        let canonical = index.derived.interface_canonical(node);
+        (node == canonical || !all.contains(&canonical)) && seen.insert(canonical)
+    });
 }
 
 fn lookup_unfiltered(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
@@ -80,10 +90,12 @@ fn lookup_unfiltered(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
         .filter(|&node| dotted(node) == normalized)
         .collect();
     crate::infra::alloc_stats::stage("lookup-exact");
-    if !exact.is_empty() {
+    // A heading of a document names the code it is about, it never hides it.
+    let heading = |&node: &u32| matches!(index.node(node), Node::Symbol(symbol) if symbol.kind() == SymKind::Heading);
+    if !exact.iter().all(heading) {
         return prefer_definitions(index, exact);
     }
-    let found: Vec<u32> = if qualified {
+    let mut found: Vec<u32> = if qualified {
         candidates
             .iter()
             .copied()
@@ -99,6 +111,12 @@ fn lookup_unfiltered(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
             .collect()
     };
     crate::infra::alloc_stats::stage("lookup-fallback");
+    if !exact.is_empty() {
+        found.retain(|node| !heading(node));
+        if found.is_empty() {
+            found = exact;
+        }
+    }
     prefer_definitions(index, found)
 }
 
@@ -134,6 +152,20 @@ fn prefer_definitions(index: &Index, found: Vec<u32>) -> Vec<u32> {
         .filter(|&node| matches!(index.node(node), Node::Symbol(symbol) if symbol.flags & crate::domain::facts::FLAG_TEST == 0))
         .collect();
     let mut kept = if primary.is_empty() { found } else { primary };
+    // `Row` means the class, whose card names its constructors.
+    let canonical = |node: u32| index.derived.interface_canonical(node);
+    let classes: std::collections::HashSet<u32> = kept
+        .iter()
+        .copied()
+        .filter(|&node| matches!(index.node(node), Node::Symbol(symbol) if symbol.kind().is_type()))
+        .map(canonical)
+        .collect();
+    kept.retain(|&node| match index.node(node) {
+        Node::Symbol(symbol) if symbol.parent != u32::MAX => {
+            !classes.contains(&canonical(symbol.parent))
+        }
+        _ => true,
+    });
     // `procedure Clear;` in a class and `procedure TRow.Clear` below it are one routine.
     let paired: Vec<(bool, String)> = kept
         .iter()
@@ -309,8 +341,7 @@ pub fn export_alias(
         }
     }
     found.sort_unstable();
-    let mut seen = std::collections::HashSet::new();
-    found.retain(|&node| seen.insert(index.derived.interface_canonical(node)));
+    one_per_group(index, &mut found);
     resolve_candidates(index, name, json, budget, prefer_definitions(index, found))
 }
 

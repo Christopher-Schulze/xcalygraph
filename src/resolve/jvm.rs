@@ -3,7 +3,7 @@
 //! enclosing class visible without `this`.
 
 use super::Ids;
-use super::{Imports, Index, Target};
+use super::{HashSet, Imports, Index, Target};
 use crate::domain::facts::{Facts, SymKind};
 use crate::domain::filetype::FileType;
 
@@ -27,7 +27,7 @@ pub(super) fn package_key(package: &str) -> String {
 pub(super) fn is_dotnet(file_type: Option<FileType>) -> bool {
     matches!(
         file_type,
-        Some(FileType::CSharp | FileType::VbNet | FileType::Razor)
+        Some(FileType::CSharp | FileType::VbNet | FileType::Razor | FileType::Xaml)
     )
 }
 
@@ -437,11 +437,11 @@ impl Index<'_> {
         let mut types = self.enclosing_type_chain(file, scope)?;
         // `Repository.Find()` with a property of the base class.
         if is_dotnet(self.file_type(file)) {
-            for owner in types.clone() {
-                for above in self.declaring_types(owner) {
-                    if !types.contains(&above) {
-                        types.push(above);
-                    }
+            let mut seen: HashSet<u32> = HashSet::default();
+            for owner in std::mem::take(&mut types) {
+                if !seen.contains(&owner) {
+                    let above = self.declaring_types(owner);
+                    types.extend(above.into_iter().filter(|&above| seen.insert(above)));
                 }
             }
         }
@@ -450,8 +450,9 @@ impl Index<'_> {
             let owner_file = self.symbols[owner as usize].file;
             // C-family field types may name a type nested in the owning class (`Reporter*`,
             // `CleanupNode`, `PosixLockTable`): resolve them in that class's scope.
-            let scope = super::cfamily::is_cfamily(self.file_type(owner_file))
-                .then(|| owner - self.base[owner_file as usize]);
+            let nested = super::cfamily::is_cfamily(self.file_type(owner_file))
+                || is_dotnet(self.file_type(owner_file));
+            let scope = nested.then(|| owner - self.base[owner_file as usize]);
             Some(self.resolve_type(owner_file, None, scope, field_type))
         })
     }

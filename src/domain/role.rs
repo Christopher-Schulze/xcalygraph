@@ -216,7 +216,7 @@ pub fn classify(file: &FileFacts) -> Classification {
         Class::Config => Role::Config,
         Class::Doc => Role::Doc,
         Class::Asset => Role::Asset,
-        Class::Deep | Class::Structural => Role::Src,
+        Class::Deep => Role::Src,
     };
     with(role)
 }

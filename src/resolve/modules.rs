@@ -857,9 +857,9 @@ fn append_rust_module_path(parent: &str, suffix: &str) -> String {
     }
 }
 
-/// A component is a class of its namespace; a view has a class that no C# names.
+/// A component is a class of its namespace; a view and a dictionary of XAML have none that C# names.
 fn razor_module(record: &FileRecord, namespace: &str) -> ModuleInfo {
-    let view = record.path.ends_with(".cshtml");
+    let view = record.path.ends_with(".cshtml") || record.file_type == Some(FileType::Xaml);
     let key = if view {
         format!("razor:{}", record.path)
     } else {
@@ -945,7 +945,11 @@ fn module_of(map: &ModuleMap, record: &FileRecord, facts: Option<&Facts>) -> Mod
                 file_type: record.file_type,
             }
         }
-        Some(FileType::CSharp | FileType::VbNet) if extracted_code => {
+        // A page of XAML is a part of its class; a dictionary without one is no type of C#.
+        Some(FileType::Xaml) if facts.is_none_or(|facts| facts.package.is_none()) => {
+            razor_module(record, "")
+        }
+        Some(FileType::CSharp | FileType::VbNet | FileType::Xaml) if extracted_code => {
             // The namespace declaration, shared across files, directories and both languages.
             let namespace = facts
                 .and_then(|facts| facts.package.clone())

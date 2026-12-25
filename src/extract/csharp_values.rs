@@ -6,7 +6,7 @@ use super::engine::{Spans, type_name};
 use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
 use crate::domain::dotnet_text::gives_its_type;
-use crate::domain::facts::{self, Binding, Facts, RefKind};
+use crate::domain::facts::{self, Binding, Facts, FieldName, Fields, Ref, RefKind};
 use crate::domain::hash::FastMap;
 
 /// Methods of a collection whose result holds the same items.
@@ -43,7 +43,7 @@ impl<'t> std::ops::Deref for Words<'t> {
     }
 }
 
-pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
+pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
     let tokens: Vec<Token> = Lexer::new(source.as_bytes())
         .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
         .collect();
@@ -51,6 +51,9 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         text: source,
         tokens,
     });
+    if path.ends_with("aml.cs") {
+        words.page_elements(&Scopes::new(spans), facts);
+    }
     // `new Row(1)` beside a method `Row`: the class is meant.
     for reference in &mut facts.refs {
         if reference.kind == RefKind::Call
@@ -66,6 +69,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         }
     }
     if let Some(package) = words.main_namespace(spans) {
+        words.other_namespaces(spans, &package, facts);
         facts.package = (!package.is_empty()).then_some(package);
     }
     let scopes = Scopes::new(spans);
@@ -140,9 +144,272 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             None => facts.bindings.push(binding),
         }
     }
+    words.generated(&scopes, facts);
+    words.page_context(&scopes, facts);
 }
 
 impl<'t> Words<'t> {
+    /// Properties that a source generator writes: `Name` for a field `_name` marked with
+    /// `[ObservableProperty]`, `SaveCommand` for a method `Save` marked with `[RelayCommand]`.
+    fn generated(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+        let mut at = 0;
+        while at < self.tokens.len() {
+            if self.at(at) != "[" {
+                at += 1;
+                continue;
+            }
+            // All attribute lists in front of one member.
+            let first = at;
+            while self.at(at) == "[" {
+                let Some(behind) = self.behind(at) else {
+                    return;
+                };
+                at = behind;
+            }
+            let marked = |mark: &str| (first..at).any(|at| self.at(at) == mark);
+            let (field, command) = (marked("ObservableProperty"), marked("RelayCommand"));
+            if !field && !command {
+                continue;
+            }
+            let end = (at..self.tokens.len())
+                .find(|&at| matches!(self.at(at), ";" | "=" | "{" | "("))
+                .unwrap_or(self.tokens.len());
+            let Some(name) = end.checked_sub(1).filter(|&name| self.is_word(name)) else {
+                continue;
+            };
+            let written = self.at(name);
+            if command {
+                let stem = written.strip_suffix("Async").unwrap_or(written);
+                let line = self.tokens[name].line;
+                let method = facts
+                    .symbols
+                    .iter()
+                    .find(|it| *it.name == *written && it.line <= line && line <= it.end_line);
+                if let Some(owner) = method.and_then(|method| method.parent) {
+                    let made = format!("{stem}Command");
+                    add_field(facts, owner, made, "IRelayCommand".to_owned());
+                }
+                continue;
+            }
+            let made = property_of(written);
+            // Two classes of a file can have a field of the same name.
+            let class = scopes.at(self.tokens[name].start as usize);
+            let known = facts.fields.iter().find_map(|group| {
+                let place = group
+                    .names
+                    .iter()
+                    .position(|it| it.text() == Some(written))
+                    .filter(|_| Some(group.owner) == class)?;
+                Some((
+                    group.owner,
+                    group.types.get(place).cloned().unwrap_or_default(),
+                ))
+            });
+            if let Some((owner, type_name)) = known.filter(|_| made != written) {
+                add_field(facts, owner, made, type_name);
+            }
+        }
+    }
+
+    /// Names in the code behind a page that can be elements of its markup: `Title.Text = ""`.
+    fn page_elements(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+        let hidden = self.locals(scopes);
+        let mut initializers: Vec<bool> = Vec::new();
+        for at in 0..self.tokens.len() {
+            match self.at(at) {
+                "{" => initializers.push(self.initializes(at)),
+                "}" => {
+                    initializers.pop();
+                }
+                _ => {}
+            }
+            let before = |steps: usize| at.checked_sub(steps).map_or("", |at| self.at(at));
+            let this = before(1) == "." && before(2) == "this";
+            let next = self.at(at + 1);
+            let read = matches!(next, "." | "?" | "!" | "=" | "," | ")" | ";" | "+");
+            if before(1) == "." && !this || !read || !self.is_word(at) || self.at(at) == "this" {
+                continue;
+            }
+            // `new Card { Title = "" }` sets a member of the card.
+            if next == "=" && initializers.last() == Some(&true) && matches!(before(1), "{" | ",") {
+                continue;
+            }
+            let token = self.tokens[at];
+            let Some(scope) = scopes.at(token.start as usize) else {
+                continue;
+            };
+            if !this && hidden.contains(&(scope, self.at(at))) {
+                continue;
+            }
+            facts.refs.push(Ref {
+                kind: RefKind::Value,
+                name: self.at(at).into(),
+                qualifier: Some(format!("{}element", facts::XAML_NAME).into()),
+                scope: Some(scope),
+                line: token.line,
+                arity: facts::NO_ARITY,
+                byte: token.start,
+            });
+        }
+    }
+
+    /// Whether the brace at `at` opens the initializer of an object: `new Row(1) {`, `row with {`.
+    fn initializes(&self, at: usize) -> bool {
+        let mut at = at;
+        while let Some(before) = at.checked_sub(1) {
+            match self.at(before) {
+                "new" | "with" => return true,
+                ")" | "]" => {
+                    // Back over the arguments.
+                    let mut depth = 0_usize;
+                    let open = (0..=before).rev().find(|&at| {
+                        match self.at(at) {
+                            ")" | "]" => depth += 1,
+                            "(" | "[" => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0
+                    });
+                    let Some(open) = open else { return false };
+                    at = open;
+                }
+                "." | "<" | ">" | "," | "?" => at = before,
+                _ if self.is_word(before) => at = before,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Locals and parameters of each method: `var a`, `out Row a`, `is Row a`, `var (a, b)`,
+    /// `a =>`, `(a, b) =>`.
+    fn locals(&self, scopes: &Scopes<'_>) -> std::collections::HashSet<(u32, &'t str)> {
+        const WORDS: [&str; 18] = [
+            "return", "new", "await", "in", "is", "as", "throw", "yield", "case", "when", "and",
+            "or", "not", "else", "do", "goto", "ref", "out",
+        ];
+        let mut found = std::collections::HashSet::new();
+        let mut open: Vec<usize> = Vec::new();
+        let arrow = |at: usize| self.at(at) == "=>" || self.at(at) == "=" && self.at(at + 1) == ">";
+        let mut note = |at: usize| {
+            if let Some(scope) = scopes.at(self.tokens[at].start as usize) {
+                found.insert((scope, self.at(at)));
+            }
+        };
+        for at in 0..self.tokens.len() {
+            match self.at(at) {
+                "(" => open.push(at),
+                ")" => {
+                    let Some(start) = open.pop() else { continue };
+                    let before = start.checked_sub(1).map_or("", |at| self.at(at));
+                    if before == "var" || arrow(at + 1) {
+                        (start + 1..at)
+                            .filter(|&at| self.is_word(at) && matches!(self.at(at + 1), "," | ")"))
+                            .for_each(&mut note);
+                    }
+                }
+                _ if self.is_word(at) => {
+                    let next = self.at(at + 1);
+                    let ends = matches!(next, "=" | ";" | "in" | "," | ")");
+                    let typed = at.checked_sub(1).is_some_and(|before| {
+                        let word = self.at(before);
+                        self.is_word(before) && !WORDS.contains(&word)
+                            || matches!(word, ">" | "]")
+                            || word == "?" && matches!(next, "=" | ";" | "in")
+                    });
+                    if arrow(at + 1) || ends && typed {
+                        note(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// The type that a container is asked for in the statement at `at`: `Get<Main>();`.
+    fn service(&self, at: usize) -> Option<&'t str> {
+        let end = (at..self.tokens.len()).find(|&at| matches!(self.at(at), ";" | "}" | "="))?;
+        let asked = end.checked_sub(5)?;
+        let shape = [asked, asked + 2, asked + 3, asked + 4].map(|at| self.at(at));
+        (asked > at && shape == ["<", ">", "(", ")"] && self.is_word(asked + 1))
+            .then(|| self.at(asked + 1))
+    }
+
+    /// `DataContext = new Main()` gives the page of a XAML file the start of its bindings: a field
+    /// `page_context` of the class.
+    fn page_context(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+        for at in 0..self.tokens.len() {
+            if !matches!(self.at(at), "DataContext" | "BindingContext")
+                || self.at(at + 1) != "="
+                || self.at(at + 2) == "="
+            {
+                continue;
+            }
+            // `new Window { DataContext = main }` sets that of another page.
+            let mut end = at + 2;
+            while end < self.tokens.len() && !matches!(self.at(end), ";" | "," | "}") {
+                end = match self.at(end) {
+                    "(" | "[" | "{" => self.behind(end).unwrap_or(self.tokens.len()),
+                    _ => end + 1,
+                };
+            }
+            let before = at.checked_sub(1).map_or("", |at| self.at(at));
+            let named = at.checked_sub(2).map_or("", |at| self.at(at));
+            let own = self.at(end) == ";" && (before != "." || named == "this");
+            let Some(scope) = scopes.at(self.tokens[at].start as usize).filter(|_| own) else {
+                continue;
+            };
+            let class =
+                std::iter::successors(Some(scope), |&scope| facts.symbols[scope as usize].parent)
+                    .find(|&scope| facts.symbols[scope as usize].kind().is_type());
+            let value = at + 2;
+            let type_name = if self.at(value) == "new" && self.is_word(value + 1) {
+                let end = (value + 1..self.tokens.len())
+                    .find(|&at| !self.is_word(at) && self.at(at) != ".")
+                    .unwrap_or(value + 1);
+                (value + 1..end).map(|at| self.at(at)).collect::<String>()
+            } else if let Some(service) = self.service(value) {
+                // `Ioc.Default.GetRequiredService<Main>()`
+                service.to_owned()
+            } else if self.is_word(value) && matches!(self.at(value + 1), ";" | "}") {
+                let name = self.at(value);
+                let bound = facts
+                    .bindings
+                    .iter()
+                    .find(|it| it.scope == Some(scope) && *it.name == *name && it.declared);
+                let field = facts.fields.iter().find_map(|group| {
+                    let place = group.names.iter().position(|it| it.text() == Some(name))?;
+                    group.types.get(place).cloned()
+                });
+                match (bound, field) {
+                    (Some(bound), _) => bound.type_name.to_string(),
+                    (None, Some(field)) => field,
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            let Some(class) = class.filter(|_| !type_name.is_empty()) else {
+                continue;
+            };
+            // Two contexts of different types prove none.
+            let known = facts.fields.iter_mut().find_map(|group| {
+                let own = group.owner == class;
+                let place = group
+                    .names
+                    .iter()
+                    .position(|it| it.text() == Some("page_context"));
+                group.types.get_mut(place.filter(|_| own)?)
+            });
+            match known {
+                Some(known) if *known != type_name => known.clear(),
+                Some(_) => {}
+                None => add_field(facts, class, "page_context".to_owned(), type_name),
+            }
+        }
+    }
+
     /// The namespace that holds most symbols of a file with several of them, empty for the global
     /// one: helpers for the compiler (`namespace System.Runtime.CompilerServices`) often stand in front of the code.
     fn main_namespace(&self, spans: &Spans) -> Option<String> {
@@ -182,6 +449,41 @@ impl<'t> Words<'t> {
             .rev()
             .find(|(_, count)| *count == most)
             .map(|(name, _)| name)
+    }
+
+    /// Notes the types that stand in another namespace than the main one of the file.
+    fn other_namespaces(&self, spans: &Spans, main: &str, facts: &mut Facts) {
+        let mut blocks: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        for at in (0..self.tokens.len()).filter(|&at| self.at(at) == "namespace") {
+            let open = (at..self.tokens.len()).find(|&next| matches!(self.at(next), "{" | ";"));
+            let Some(open) = open.filter(|&open| self.at(open) == "{") else {
+                continue;
+            };
+            let end = self.behind(open).unwrap_or(self.tokens.len());
+            let name = (at + 1..open).map(|part| self.at(part)).collect();
+            let bytes = self.tokens[at].start as usize..self.tokens[end - 1].end as usize;
+            blocks.push((bytes, name));
+        }
+        let mut stated: Vec<facts::SourceIdentity> =
+            facts.source_identities.take().map_or(Vec::new(), Vec::from);
+        for (index, (span, symbol)) in (0_u32..).zip(spans.iter().zip(&facts.symbols)) {
+            if symbol.parent.is_some() || !symbol.kind().is_type() {
+                continue;
+            }
+            let around = blocks
+                .iter()
+                .rev()
+                .find(|(bytes, _)| bytes.contains(&span.0));
+            let own = around.map_or("", |(_, name)| name.as_str());
+            if own != main {
+                stated.push(facts::SourceIdentity {
+                    kind: facts::SourceIdentityKind::OtherNamespace,
+                    index,
+                    identity: own.to_owned(),
+                });
+            }
+        }
+        facts.source_identities = (!stated.is_empty()).then(|| stated.into_boxed_slice());
     }
 
     /// The type of the value that starts at `start`, and whether the text states it.
@@ -461,6 +763,36 @@ impl<'t> Words<'t> {
     }
 }
 
+/// `Name`, the property that `[ObservableProperty]` makes of a field `_name`, `m_name` or `name`.
+pub fn property_of(field: &str) -> String {
+    let bare = field.strip_prefix("m_").unwrap_or(field);
+    let mut letters = bare.trim_start_matches('_').chars();
+    letters
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .chain(letters)
+        .collect()
+}
+
+fn add_field(facts: &mut Facts, owner: u32, name: String, type_name: String) {
+    let known = facts.fields.iter_mut().find(|group| group.owner == owner);
+    match known {
+        Some(group) => {
+            if !group.names.iter().any(|it| it.text() == Some(&name)) {
+                group.types.resize(group.names.len(), String::new());
+                group.names.push(FieldName::Text(name));
+                group.types.push(type_name);
+            }
+        }
+        None => facts.fields.push(Fields {
+            owner,
+            names: vec![FieldName::Text(name)],
+            types: vec![type_name],
+        }),
+    }
+}
+
 /// `Row`, `a.Row<Cell>?`, `Row[]`, nothing with an operator or a call.
 fn is_type(text: &str) -> bool {
     let text = text.trim();
@@ -509,7 +841,7 @@ mod tests {
 
     fn types(body: &str) -> Vec<(String, String)> {
         let mut facts = Facts::default();
-        add(body, &Vec::new(), &mut facts);
+        add("", body, &Vec::new(), &mut facts);
         facts
             .bindings
             .iter()

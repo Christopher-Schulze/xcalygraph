@@ -5,6 +5,7 @@ use crate::support;
 
 use std::error::Error;
 use std::fs;
+use std::io;
 use std::path::Path;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
@@ -1205,6 +1206,295 @@ fn cobol_names_that_mean_something_else_reach_nothing() -> TestResult {
         .output()?;
     let map = String::from_utf8(output.stdout)?;
     assert!(map.contains("cobol:5") && map.contains("sql:1"), "{map}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A page of XAML is a part of its class: bindings, handlers, resources and names reach what the
+/// framework finds, and nothing of a neighbour that looks the same.
+#[test]
+fn xaml_pages_follow_their_class_context_and_resources() -> TestResult {
+    let root = support::exclusive_dir("xaml-pages")?;
+    let head = "xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" xmlns:m=\"using:Shop.Models\"";
+    let page = |name: &str, body: &str| {
+        format!("<Page x:Class=\"Shop.Views.{name}\" {head}>\n{body}\n</Page>\n")
+    };
+    write(
+        &root,
+        &[
+            (
+                "Shop.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+            ),
+            (
+                "App.xaml",
+                &format!(
+                    "<Application x:Class=\"Shop.App\" {head}><Application.Resources>\n<Brush x:Key=\"Ink\"/>\n</Application.Resources></Application>\n"
+                ),
+            ),
+            (
+                "Views/Main.xaml",
+                &page(
+                    "Main",
+                    "<Text x:Name=\"Title\" Text=\"{x:Bind Model.Name}\"/>\n<Button Click=\"Save\" Tapped=\"{x:Bind Model.Load}\" Ink=\"{StaticResource Ink}\"/>\n<List ItemsSource=\"{x:Bind Model.Rows}\"><List.ItemTemplate><DataTemplate x:DataType=\"m:Row\">\n<Text Text=\"{x:Bind Name}\"/></DataTemplate></List.ItemTemplate></List>\n<Text Text=\"{x:Static m:Text.Default}\"/>",
+                ),
+            ),
+            (
+                "Views/Main.xaml.cs",
+                "namespace Shop.Views;\npublic sealed partial class Main : Page {\n  public Shop.Models.Basket Model { get; } = new();\n  public Main() { Title.Text = \"\"; }\n  void Save(object sender, object e) { }\n}\n",
+            ),
+            (
+                "Views/Other.xaml",
+                &page(
+                    "Other",
+                    "<Page.Resources><Brush x:Key=\"Own\"/></Page.Resources>\n<Text x:Name=\"Title\" Text=\"{Binding Name}\"/>\n<!-- <Button Click=\"Save\"/> -->\n<Button Content=\"Save\" Ink=\"{StaticResource Gone}\"/>",
+                ),
+            ),
+            (
+                "Views/Other.xaml.cs",
+                "namespace Shop.Views;\npublic partial class Other { void Save(object sender, object e) { } }\n",
+            ),
+            (
+                "Models.cs",
+                "namespace Shop.Models;\npublic class Row {\n  public string Name { get; set; }\n}\npublic class Basket {\n  public string Name { get; set; }\n  public System.Collections.Generic.List<Row> Rows { get; } = new();\n  public void Load() { }\n}\npublic class Text {\n  public static string Default { get; } = \"\";\n}\n",
+            ),
+            (
+                "Far.cs",
+                "namespace Far.Shop.Models;\npublic class Row {\n  public string Name { get; set; }\n}\n",
+            ),
+            ("README.md", "# Guide\n\n## Basket\n\ntext\n"),
+        ],
+    )?;
+    let main = |line: u32| format!("Views/Main.xaml:{line}");
+    users_of(
+        &root,
+        &[
+            ("App.xaml::Ink", &[&main(3)]),
+            ("Views/Main.xaml::Title", &["Views/Main.xaml.cs:4"]),
+            ("Views/Other.xaml::Title", &[]),
+            ("Views/Other.xaml::Own", &[]),
+            ("Views/Main.xaml.cs::Main.Save", &[&main(3)]),
+            ("Views/Other.xaml.cs::Other.Save", &[]),
+            ("Models.cs::Basket.Load", &[&main(3)]),
+        ],
+    )?;
+    let show = |name: &str| -> io::Result<String> {
+        let output = support::command(BINARY, &root)
+            .args(["show", name, "-C"])
+            .arg(&root)
+            .output()?;
+        String::from_utf8(output.stdout).map_err(io::Error::other)
+    };
+    let uses = |card: &str| -> Vec<String> {
+        let lines = card.lines().filter(|line| line.starts_with("r "));
+        lines
+            .filter_map(|line| line.split(' ').next_back().map(str::to_owned))
+            .collect()
+    };
+    for (field, expected) in [
+        ("Models.cs::Basket.Name", vec![main(2)]),
+        ("Models.cs::Basket.Rows", vec![main(4)]),
+        ("Models.cs::Row.Name", vec![main(5)]),
+        ("Models.cs::Text.Default", vec![main(6)]),
+        ("Far.cs::Row.Name", Vec::new()),
+        (
+            "Views/Main.xaml.cs::Main.Model",
+            vec!["Views/Main.xaml:3,4".to_owned(), ":2".to_owned()],
+        ),
+    ] {
+        let card = show(field)?;
+        assert_eq!(uses(&card), expected, "{field}: {card}");
+    }
+    // One card for the class: its code and its markup, no heading instead of it.
+    let card = show("Main")?;
+    assert!(
+        card.starts_with("Views/Main.xaml.cs:2-6 class Main")
+            && card.contains("Views/Main.xaml:1-7 class Main"),
+        "{card}"
+    );
+    assert!(show("Basket")?.starts_with("Models.cs:5-9 class Basket"));
+    // The type of a template moves its bindings at the next question.
+    let markup = root.join("Views/Main.xaml");
+    let changed =
+        fs::read_to_string(&markup)?.replace("x:DataType=\"m:Row\"", "x:DataType=\"m:Basket\"");
+    fs::write(&markup, changed)?;
+    assert_eq!(uses(&show("Models.cs::Row.Name")?), Vec::<String>::new());
+    assert_eq!(
+        uses(&show("Models.cs::Basket.Name")?),
+        ["Views/Main.xaml:5", ":2"]
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The places that read a field or use a symbol, inferred ones with `?`.
+fn readers(root: &Path, name: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let output = support::command(BINARY, root)
+        .args(["show", name, "--all", "-C"])
+        .arg(root)
+        .output()?;
+    let card = String::from_utf8(output.stdout)?;
+    let mut found = Vec::new();
+    let mut path = "";
+    for line in card.lines() {
+        // `r Main A.xaml:3,4?`, then `< Page :7 uses` for the same file.
+        let marked = line.split_once(' ');
+        let Some((_, rest)) = marked.filter(|(mark, _)| matches!(*mark, "r" | "<")) else {
+            continue;
+        };
+        let place = rest.split(' ').find_map(|word| {
+            let (path, lines) = word.rsplit_once(':')?;
+            lines
+                .starts_with(|ch: char| ch.is_ascii_digit())
+                .then_some((path, lines))
+        });
+        let Some((stated, lines)) = place else {
+            continue;
+        };
+        if !stated.is_empty() {
+            path = stated;
+        }
+        let guess = if line.contains('?') { "?" } else { "" };
+        for at in lines.trim_end_matches('?').split(',') {
+            found.push(format!("{path}:{at}{guess}"));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// What looks like a binding, a handler, a resource or an element but is none for the framework.
+#[test]
+fn xaml_lookalikes_mean_what_the_framework_does() -> TestResult {
+    let root = support::exclusive_dir("xaml-lookalikes")?;
+    let avalonia = "xmlns=\"https://github.com/avaloniaui\" xmlns:x=\"x\" xmlns:m=\"using:M\"";
+    let wpf = "xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"x\" xmlns:m=\"clr-namespace:M\" xmlns:d=\"http://schemas.microsoft.com/expression/blend/2008\" xmlns:mc=\"mc\" mc:Ignorable=\"d z\" xmlns:z=\"urn:z\"";
+    write(
+        &root,
+        &[
+            (
+                "A.axaml",
+                &format!(
+                    "<Page x:Class=\"V.A\" {avalonia} x:DataType=\"m:Main\" x:Name=\"Root\">\n<T Text=\"{{Binding Name}}\" DataContext=\"{{Binding Item}}\"/>\n<P><P.DataContext><Binding Path=\"Item\"/></P.DataContext>\n<T Text=\"{{Binding Name}}\"/></P>\n<B x:DataType=\"x:String\"><T Text=\"{{Binding Size}}\"/></B>\n<L><L.ItemTemplate><DataTemplate x:DataType=\"m:Item\">\n<T Command=\"{{Binding DataContext.Save, ElementName=Root}}\" Text=\"{{ReflectionBinding Size}}\"/>\n</DataTemplate></L.ItemTemplate></L>\n<T Text=\"{{x:Bind ((m:Item)Item).Size}}\"/>\n</Page>\n"
+                ),
+            ),
+            (
+                "B.xaml",
+                &format!(
+                    "<Page x:Class=\"V.B\" {wpf}>\n<T Label=\"Save\" CommandParameter=\"Save\" x:Name=\"Head\"/>\n<z:B Click=\"Save\"/><m:Item Name=\"Bob\" Fired=\"Save\" Size=\"Save\"/>\n<Button Click=\"Save\"/>\n<T Text=\"{{Binding Name}}\"/>\n</Page>\n"
+                ),
+            ),
+            (
+                "B.xaml.cs",
+                "namespace V;\npublic partial class B {\n  public B() { Head.Text = \"\"; this.Head.X = 1; }\n  void Local(object a) { var Head = 1; Use(Head); }\n  void Lambda() { Run(Head => Head.X); Use(a is int Head, Head); }\n  void Init() { var d = new Chart { Head = \"x\", DataContext = new M.Main() }; }\n  void Save(object a, object b) { }\n}\nclass Chart { public string Head; string F() { return Head; } }\n",
+            ),
+            (
+                "M.cs",
+                "namespace M;\npublic class Main { public string Name { get; set; } public Item Item { get; } public string Size { get; } public object Save { get; } }\npublic class Item { public string Name { get; set; } public string Size { get; set; } public object Save { get; } public event EventHandler Fired; }\n",
+            ),
+            (
+                "R.xaml",
+                &format!(
+                    "<Page x:Class=\"V.R\" {wpf}>\n<Page.Resources>\n<C x:Key=\"Ink\"/><Style TargetType=\"m:Item\"/>\n</Page.Resources>\n<G><G.Resources><ResourceDictionary><ResourceDictionary.MergedDictionaries>\n<ResourceDictionary Source=\"Dark.xaml\"/>\n</ResourceDictionary.MergedDictionaries></ResourceDictionary></G.Resources>\n<T Ink=\"{{StaticResource Ink}}\"/></G>\n<T Ink=\"{{StaticResource Ink}}\" Only=\"{{StaticResource Only}}\" Style=\"{{StaticResource {{x:Type z:Item}}}}\"/>\n</Page>\n"
+                ),
+            ),
+            (
+                "Dark.xaml",
+                &format!(
+                    "<ResourceDictionary {wpf}>\n<C x:Key=\"Ink\"/>\n<C x:Key=\"Only\"/>\n</ResourceDictionary>\n"
+                ),
+            ),
+        ],
+    )?;
+    for (name, expected) in [
+        // Attribute order means nothing, an element can be a binding, an unknown context hides.
+        (
+            "M.cs::Item.Name",
+            vec!["A.axaml:2", "A.axaml:4", "B.xaml:3"],
+        ),
+        ("M.cs::Main.Name", vec![]),
+        ("M.cs::Main.Size", vec![]),
+        (
+            "M.cs::Item.Size",
+            vec!["A.axaml:7?", "A.axaml:9", "B.xaml:3"],
+        ),
+        ("M.cs::Main.Save", vec!["A.axaml:7"]),
+        ("M.cs::Item.Save", vec![]),
+        // A text is no handler, an event of the project is one.
+        ("B.xaml.cs::B.Save", vec!["B.xaml:3", "B.xaml:4"]),
+        ("B.xaml::Head", vec!["B.xaml.cs:3"]),
+        ("Dark.xaml::Ink", vec!["R.xaml:8"]),
+        ("R.xaml::Ink", vec!["R.xaml:9"]),
+        ("Dark.xaml::Only", vec!["R.xaml:9?"]),
+        ("R.xaml::{x:Type M.Item}", vec![]),
+    ] {
+        assert_eq!(readers(&root, name)?, expected, "{name}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The parts of a `partial` type are one type: of one namespace, project and number of type
+/// parameters.
+#[test]
+fn partial_types_are_joined_where_the_compiler_joins_them() -> TestResult {
+    let root = support::exclusive_dir("partial-types")?;
+    write(
+        &root,
+        &[
+            (
+                "P/P.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+            ),
+            (
+                "Q/Q.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+            ),
+            (
+                "P/A.cs",
+                "namespace N;\npublic partial class Row {\n  string Mine;\n  int F() { return Extra + Inner().Deep; }\n  partial class In { int A() { return B(); } }\n}\n",
+            ),
+            (
+                "P/B.cs",
+                "namespace N;\npublic partial class Row {\n  int Extra;\n  Row Inner() { return this; }\n  partial class In { int B() { return 1; } }\n}\n",
+            ),
+            (
+                "P/C.cs",
+                "namespace N;\npublic partial class Row<T> {\n  int Only;\n  void G() { var a = Extra; }\n}\n",
+            ),
+            (
+                "P/D.cs",
+                "namespace O {\n  partial class Row { int Far; }\n}\nnamespace N {\n  class X { }\n  class Y { }\n}\n",
+            ),
+            (
+                "Q/A.cs",
+                "namespace N;\npublic partial class Row {\n  int Other;\n}\n",
+            ),
+            (
+                "P/Vm.cs",
+                "namespace N;\npartial class Va {\n  [ObservableProperty] string _name;\n  void M() { Name = \"\"; }\n}\npartial class Vb {\n  [ObservableProperty] string _name;\n  string M() { return Name; }\n}\n",
+            ),
+        ],
+    )?;
+    for (name, expected) in [
+        ("P/B.cs::Row.Extra", vec!["P/A.cs:4"]),
+        ("P/B.cs::Row.In.B", vec!["P/A.cs:5"]),
+        ("P/Vm.cs::Vb._name", vec!["P/Vm.cs:8"]),
+    ] {
+        assert_eq!(readers(&root, name)?, expected, "{name}");
+    }
+    let output = support::command(BINARY, &root)
+        .args(["show", "P/A.cs::Row", "-C"])
+        .arg(&root)
+        .output()?;
+    let card = String::from_utf8(output.stdout)?;
+    assert!(
+        card.contains("f Mine") && card.contains("f Extra"),
+        "{card}"
+    );
+    for other in ["f Only", "f Far", "f Other"] {
+        assert!(!card.contains(other), "{other}: {card}");
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }

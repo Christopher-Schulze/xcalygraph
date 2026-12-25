@@ -56,10 +56,8 @@ for corpus in "$@"; do
   SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${name}.edges.tsv" \
     "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
   python3 -I scripts/benchmarks/score-markup.py "${LANGUAGE}" "${name}.uses.tsv" "${name}.edges.tsv" "${name}.incorrect.tsv" "${name}.missed.tsv"
-  if [[ "${LANGUAGE}" == razor ]]; then
-    SILPHSCOPE_INDEX_DIR="${WORK}/index" python3 -I scripts/benchmarks/score-markup-members.py target/debug/silphscope \
-      "${root}" "${name}.uses.tsv" > "${name}.members.txt"
-    grep '^members' "${name}.members.txt"
-  fi
+  SILPHSCOPE_INDEX_DIR="${WORK}/index" python3 -I scripts/benchmarks/score-markup-members.py target/debug/silphscope \
+    "${root}" "${name}.uses.tsv" "${LANGUAGE}" > "${name}.members.txt"
+  grep '^members' "${name}.members.txt"
 done
 rm -rf -- "${WORK}/reader" "${WORK}/index"
