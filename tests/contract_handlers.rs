@@ -153,6 +153,49 @@ fn impact_passes_through_generated_code() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A sender that is taken away and a listener that takes another event change the links after a
+/// refresh as in a fresh build.
+#[test]
+fn messages_follow_an_edit_of_either_end() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("typed-messages")?;
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/resolve/typed-messages/php");
+    copy(&source, &root)?;
+    let callers = |name: &str| -> Result<Vec<String>, Box<dyn Error>> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &root)
+            .args(["show", name, "-C"])
+            .arg(&root)
+            .output()?;
+        let text = String::from_utf8(output.stdout)?;
+        let lines = text.lines().filter(|line| line.starts_with("< "));
+        let names = lines.filter_map(|line| line.split(' ').nth(1));
+        let mut names: Vec<String> = names.map(str::to_owned).collect();
+        names.sort();
+        Ok(names)
+    };
+    assert_eq!(
+        callers("BanUser.handle")?,
+        ["Users.built", "Users.called", "Users.held", "Users.made"]
+    );
+    assert_eq!(callers("TellAdmins.handle")?, ["Users.told"]);
+    let users = root.join("app/Http/Users.php");
+    let text = fs::read_to_string(&users)?;
+    fs::write(
+        &users,
+        text.replace("BanUser::dispatch(1);", "BanUser::class;"),
+    )?;
+    assert_eq!(
+        callers("BanUser.handle")?,
+        ["Users.built", "Users.held", "Users.made"]
+    );
+    let listener = root.join("app/Listeners/TellAdmins.php");
+    let text = fs::read_to_string(&listener)?;
+    fs::write(&listener, text.replace("UserWasBanned", "UserWasFreed"))?;
+    assert!(callers("TellAdmins.handle")?.is_empty());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {

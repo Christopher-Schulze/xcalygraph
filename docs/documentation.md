@@ -475,6 +475,18 @@ With `show NAME --all`, each `@ OWNER path:line+BYTE kind TARGET target_path:tar
 
 `path` uses breadth-first search over `calls`, `uses`, `inherits`, `implements`, `imports`, `embeds` and forward test calls (`tests`). Among shortest directed routes it prefers fewer inferred hops, then adjacency order. The undirected fallback excludes `tests` entirely so a shared test cannot join its callees. A dependency path can include types or imports and proves neither execution nor an assertion. Use `show` on the callee for the call site.
 
+### What a test checks
+
+A direct test (`t`) says what it does with the symbol, read from its source when the card is written (`src/extract/test_checks.rs`): `t TestParse parse_test.go:12 checks result:14`. JSON: `check`, `check_line`.
+
+- `checks result:N`: the value of the call, or a part of it, is an operand of the assertion on line N, directly or through one assignment.
+- `expects error:N`: the call has to fail (`pytest.raises`, `toThrow`, `is_err()`, `if err == nil { t.Fatal() }`).
+- `needs success:N`: only success is required (`if err != nil { t.Fatal(err) }`, `.unwrap()`, `NoError`).
+- `checks receiver:N`: an assertion behind the call reads the object that it was called on, or a value taken from it.
+- No word: nothing is proven, for example a value that goes through a helper, two calls in one `raises` block, a reassigned variable.
+
+Of several lines the strongest claim counts, in this order. A checked result says nothing about which part of the behavior is checked. `impact` lists its tests in the order: they check the change, they need its success, they say nothing, they reach it through others.
+
 ### Conditions of a call
 
 `show` says under which condition a caller gets to the symbol and whether it handles what the call throws (`src/extract/site_guards.rs`): `< Client.send client.py:922 if not stream, caught BaseException, rethrown`. The conditions are read from the lines of the calling function when the card is written; nothing is stored, so they cost no index and no build time.

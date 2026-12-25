@@ -1,6 +1,7 @@
 //! `show`: the card of one symbol or file (`docs/documentation.md`, Query semantics).
 
 use crate::extract::site_guards::guards;
+use crate::extract::test_checks::{Check, check};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -802,6 +803,15 @@ fn write_edge(
     if more > 0 {
         record.push(("more", Value::Int(more as u64)));
     }
+    let check = display
+        .used
+        .filter(|_| edge.kind() == EdgeKind::Tests && display.marker == "t")
+        .and_then(|used| test_check(index, writer, edge.node, used, line, &repeats));
+    let check_line = check.map(|check| u64::from(check.line));
+    if let Some(check) = &check {
+        record.push(("check", Value::Str(check.kind.id())));
+        record.push(("check_line", Value::Int(u64::from(check.line))));
+    }
     let condition = display
         .used
         .filter(|_| edge.kind() == EdgeKind::Calls && more == 0)
@@ -812,7 +822,17 @@ fn write_edge(
     let condition = condition
         .as_ref()
         .map_or(String::new(), |text| format!(" {text}"));
-    let suffix = format!("{suffix}{kind}{inferred}{condition}");
+    // `checks result:14`: the line only where it is another one.
+    let check = check.map_or(String::new(), |check| {
+        let own = check_line == Some(u64::from(line));
+        let at = if own {
+            String::new()
+        } else {
+            format!(":{}", check.line)
+        };
+        format!(" {}{at}", check.kind.text())
+    });
+    let suffix = format!("{suffix}{kind}{inferred}{condition}{check}");
     writer.location_line(&prefix, path, line, &suffix, &record)
 }
 
@@ -867,6 +887,46 @@ pub(super) fn condition_of_all(
         lines.push(u64::from(site.line));
     });
     condition(index, writer, user, used, edge.line, &lines)
+}
+
+/// What a test does with the function it calls: the strongest of its lines counts.
+fn test_check(
+    index: &Index,
+    writer: &mut Writer,
+    test: u32,
+    used: u32,
+    line: u32,
+    repeats: &[u64],
+) -> Option<Check> {
+    let Node::Symbol(used) = index.node(used) else {
+        return None;
+    };
+    let body = match index.node(test) {
+        Node::Symbol(symbol) => symbol.line..symbol.end_line + 1,
+        Node::File(_) => 1..u32::MAX,
+    };
+    let file_type = index.file_of(test).file_type()?;
+    let name = index.string(used.name);
+    let source = writer.source(index.path_of(test))?;
+    let repeats = repeats.iter().filter_map(|&line| u32::try_from(line).ok());
+    std::iter::once(line)
+        .chain(repeats)
+        .filter_map(|line| check(file_type, source, body.clone(), line, name))
+        .min()
+}
+
+/// What a test does with a symbol, over every line that calls it.
+pub(super) fn check_of_all(
+    index: &Index,
+    writer: &mut Writer,
+    (test, used): (u32, u32),
+    edge: &EdgeRecord,
+) -> Option<Check> {
+    let mut lines: Vec<u64> = Vec::new();
+    index.derived.visit_occurrences(test, used, edge, |site| {
+        lines.push(u64::from(site.line));
+    });
+    test_check(index, writer, test, used, edge.line, &lines)
 }
 
 /// Further lines on which `edge.node` uses `used` with the certainty of the written line, and the

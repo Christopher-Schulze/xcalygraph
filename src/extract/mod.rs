@@ -208,6 +208,7 @@ mod swift_values;
 mod tasks;
 mod template;
 mod terms;
+pub mod test_checks;
 #[cfg(any(
     feature = "lang-csharp",
     feature = "lang-dart",

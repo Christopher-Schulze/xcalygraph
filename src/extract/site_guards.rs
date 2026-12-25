@@ -66,7 +66,7 @@ pub fn guards(
     found
 }
 
-fn lexer(file_type: FileType, source: &[u8]) -> Option<Lexer<'_>> {
+pub(super) fn lexer(file_type: FileType, source: &[u8]) -> Option<Lexer<'_>> {
     Some(match file_type {
         FileType::Go
         | FileType::Java

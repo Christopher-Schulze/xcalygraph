@@ -13,6 +13,7 @@ use crate::domain::filetype::FileType;
 use crate::domain::graph::EdgeKind;
 use crate::domain::role::Role;
 use crate::extract;
+use crate::extract::test_checks::{Check, Kind};
 use crate::infra::git;
 use crate::infra::scan::read_source;
 use crate::infra::store::derived::EdgeRecord;
@@ -33,6 +34,9 @@ const AFFECTING: [EdgeKind; 8] = [
 const CHANGED_LINES: usize = 15;
 const AFFECTED_LINES: usize = 25;
 const TEST_LINES: usize = 15;
+/// Tests whose source is read for what they check, and calls of the change per test.
+const CHECKED_TESTS: usize = 300;
+const CHECKED_CALLS: usize = 8;
 /// Further changed definitions named behind a dependent that uses several.
 const MORE_CAUSES: usize = 3;
 /// Test names per run command before it runs the whole package or crate instead.
@@ -1535,6 +1539,8 @@ fn render(
     // Further changed nodes that a direct dependent uses, with the line.
     let mut also: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     let mut tests: BTreeMap<u32, bool> = BTreeMap::new();
+    // What a test calls of the change itself.
+    let mut direct: BTreeMap<u32, Vec<(u32, EdgeRecord)>> = BTreeMap::new();
     let mut generated: BTreeSet<u32> = BTreeSet::new();
     for depth in 1..=options.depth.max(1) {
         let mut layer = Vec::new();
@@ -1604,6 +1610,9 @@ fn render(
                     if filter.edge(edge) && filter.includes(index, edge.node) {
                         let exact = chain_exact && edge.is_exact();
                         if !filter.exact || exact {
+                            if depth == 1 {
+                                direct.entry(edge.node).or_default().push((node, *edge));
+                            }
                             tests
                                 .entry(edge.node)
                                 .and_modify(|previous| *previous |= exact)
@@ -1860,7 +1869,28 @@ fn render(
             ],
         );
     }
-    for (shown, (&test, &exact)) in tests.iter().enumerate() {
+    // The tests that check the change come first, then those that only need it to succeed, that
+    // say nothing, and those that reach it through others.
+    let mut listed: Vec<(u8, u32, bool, Option<Check>)> = Vec::with_capacity(tests.len());
+    for (&test, &exact) in &tests {
+        let calls = direct.get(&test).into_iter().flatten().take(CHECKED_CALLS);
+        let read = listed.len() < CHECKED_TESTS;
+        let check = calls
+            .filter(|_| read)
+            .filter_map(|(used, edge)| {
+                super::show::check_of_all(index, &mut writer, (test, *used), edge)
+            })
+            .min();
+        let order = match check.map(|check| check.kind) {
+            Some(Kind::Result | Kind::Error | Kind::Receiver) => 0,
+            Some(Kind::Success) => 1,
+            None if direct.contains_key(&test) => 2,
+            None => 3,
+        };
+        listed.push((order, test, exact, check));
+    }
+    listed.sort_by_key(|&(order, test, _, _)| (order, test));
+    for (shown, (_, test, exact, check)) in listed.into_iter().enumerate() {
         if shown >= cap(TEST_LINES) {
             more(&mut writer, tests.len() - shown, "tests");
             break;
@@ -1874,20 +1904,21 @@ fn render(
         } else {
             format!("t {}", index.short_label(test))
         };
-        writer.location_line(
-            &name,
-            path,
-            line,
-            mark,
-            &[
-                ("t", Value::Str("edge")),
-                ("rel", Value::Str("test")),
-                ("name", Value::Str(&label)),
-                ("path", Value::Str(path)),
-                ("line", Value::Int(u64::from(line))),
-                ("conf", Value::Str(if exact { "exact" } else { "inferred" })),
-            ],
-        );
+        let mut suffix = mark.to_owned();
+        let mut record = vec![
+            ("t", Value::Str("edge")),
+            ("rel", Value::Str("test")),
+            ("name", Value::Str(&label)),
+            ("path", Value::Str(path)),
+            ("line", Value::Int(u64::from(line))),
+            ("conf", Value::Str(if exact { "exact" } else { "inferred" })),
+        ];
+        if let Some(check) = check {
+            suffix.push_str(&format!(" {}:{}", check.kind.text(), check.line));
+            record.push(("check", Value::Str(check.kind.id())));
+            record.push(("check_line", Value::Int(u64::from(check.line))));
+        }
+        writer.location_line(&name, path, line, &suffix, &record);
     }
     for (path, shared, commits) in co_changed(index, filter, &target_nodes, options.history) {
         writer.line(

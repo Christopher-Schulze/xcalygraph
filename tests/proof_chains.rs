@@ -359,3 +359,41 @@ fn a_bypass_can_load_late_or_run_beside() -> Result<(), Box<dyn Error>> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Tests say what they do with a symbol; weakening the assertion changes the word.
+#[test]
+fn tests_say_what_they_check() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("proof-chains-checks")?;
+    fs::write(
+        root.join("shop.py"),
+        "def total(items):\n    return sum(items)\n",
+    )?;
+    let source = "import pytest\n\nfrom shop import total\n\n\ndef test_value():\n    found = total([1])\n    assert found == 1\n\n\ndef test_fails():\n    with pytest.raises(TypeError):\n        total(None)\n\n\ndef test_runs():\n    total([])\n\n\ndef test_helper():\n    compare(total([1]))\n    assert True\n";
+    fs::write(root.join("test_shop.py"), source)?;
+    let ask = |json: bool| -> Result<String, Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .args(["show", "total", "-C"])
+            .arg(&root)
+            .args(json.then_some("--json"))
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let text = ask(false)?;
+    for line in [
+        "t test_value test_shop.py:7 checks result:8\n",
+        "t test_fails :13 expects error:12\n",
+        "t test_runs :17\n",
+        "t test_helper :21\n",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert!(ask(true)?.contains("\"check\":\"result\",\"check_line\":8"));
+    fs::write(
+        root.join("test_shop.py"),
+        source.replace("    assert found == 1\n", "    print(found)\n"),
+    )?;
+    let text = ask(false)?;
+    assert!(text.contains("t test_value test_shop.py:7\n"), "{text}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
