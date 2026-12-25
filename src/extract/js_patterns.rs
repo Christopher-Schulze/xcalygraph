@@ -7,6 +7,17 @@ use crate::domain::facts::{Facts, NO_BYTE, Ref, SymKind};
 /// A pattern with more names is a list of exports, not a value taken apart.
 const NAMES: usize = 16;
 
+/// `const { a, b } = require('x');`: an import, whose names the module graph resolves.
+fn loads_module(source: &str) -> bool {
+    let Some((_, value)) = source.split_once('=') else {
+        return false;
+    };
+    let value = value.lines().next().unwrap_or("").trim();
+    let call = value.strip_prefix("require(");
+    let name = call.and_then(|call| call.trim_end_matches(';').strip_suffix(')'));
+    name.is_some_and(|name| !name.contains(['(', '`']))
+}
+
 pub(super) fn add(source: &str, facts: &mut Facts) {
     // At the start of a line, where file-level declarations stand.
     let written = ["const {", "const [", "let {", "let [", "var {", "var ["]
@@ -16,7 +27,7 @@ pub(super) fn add(source: &str, facts: &mut Facts) {
                 let before = source[..at]
                     .strip_suffix("export ")
                     .unwrap_or(&source[..at]);
-                before.is_empty() || before.ends_with('\n')
+                (before.is_empty() || before.ends_with('\n')) && !loads_module(&source[at..])
             })
         });
     if !written {

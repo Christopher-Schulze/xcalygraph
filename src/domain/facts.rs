@@ -575,6 +575,9 @@ pub const EJS_NAME: &str = "silphscope:ejs:";
 /// Prefix of the way Jinja and Ansible look a name up: `extends`, `from:TEMPLATE`, `filter`,
 /// `role` (`src/extract/jinja.rs`).
 pub const JINJA_NAME: &str = "silphscope:jinja:";
+/// Prefix of the way COBOL, JCL and CICS look a name up: `data.GROUP`, `label`, `call`, `copy`
+/// (`src/extract/cobol.rs`).
+pub const COBOL_NAME: &str = "silphscope:cobol:";
 
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -687,6 +690,9 @@ pub enum SourceIdentityKind {
     /// File-level lines of what a template or Python states for Jinja (`src/extract/jinja.rs`):
     /// layouts, includes, imported names, registered filters and handed functions.
     JinjaNames,
+    /// File-level lines of the copybooks that a COBOL source brings in (`src/extract/cobol.rs`):
+    /// name, line, item around it and rules of `REPLACING`.
+    CobolCopies,
 }
 
 impl SourceIdentityKind {
@@ -764,6 +770,7 @@ impl SourceIdentityKind {
             value if value == Self::BladeData as u8 => Some(Self::BladeData),
             value if value == Self::EjsViews as u8 => Some(Self::EjsViews),
             value if value == Self::JinjaNames as u8 => Some(Self::JinjaNames),
+            value if value == Self::CobolCopies as u8 => Some(Self::CobolCopies),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }

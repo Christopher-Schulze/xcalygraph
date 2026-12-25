@@ -504,11 +504,6 @@ fn blade_views_reach_their_layout_components_and_routes() -> TestResult {
 }
 
 /// Compares the users of several declarations at once.
-#[cfg(any(
-    feature = "lang-php",
-    feature = "lang-javascript",
-    feature = "lang-python"
-))]
 fn users_of(root: &Path, targets: &[(&str, &[&str])]) -> TestResult {
     let mut wrong = Vec::new();
     for (target, expected) in targets {
@@ -1055,6 +1050,161 @@ fn jinja_names_that_mean_something_else_reach_nothing() -> TestResult {
         .arg(&root)
         .output()?;
     assert!(!missing.status.success());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A job, two programs and a copybook that both rename: which paragraph, item and program a name
+/// reaches, and what moves when a paragraph, a rule or a program changes.
+#[test]
+fn cobol_names_follow_programs_copybooks_and_jobs() -> TestResult {
+    let root = support::exclusive_dir("cobol-names")?;
+    let program = |name: &str, tag: &str, steps: &str| {
+        format!(
+            "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. {name}.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       COPY ROWS REPLACING ==:T:== BY =={tag}==.\n       01  TOTAL PIC 9(5).\n       PROCEDURE DIVISION.\n{steps}"
+        )
+    };
+    let main = |last: &str| {
+        program(
+            "MAINPGM",
+            "WS",
+            &format!(
+                "       START-1.\n           PERFORM STEP-A THRU {last}\n           CALL 'SUBPGM' USING TOTAL.\n      *    PERFORM GHOST\n       STEP-A.\n           ADD WS-COUNT TO TOTAL.\n       STEP-B.\n           DISPLAY 'PERFORM GHOST'.\n       STEP-C.\n           EXIT.\n       GHOST.\n           EXIT.\n"
+            ),
+        )
+    };
+    let sub = program(
+        "SUBPGM",
+        "LK",
+        "       STEP-B.\n           MOVE 1 TO LK-COUNT.\n           MOVE 2 TO TOTAL.\n",
+    );
+    write(
+        &root,
+        &[
+            ("cbl/MAINPGM.cbl", &main("STEP-B")),
+            ("cbl/SUBPGM.cbl", &sub),
+            (
+                "copy/ROWS.cpy",
+                "       01  :T:-ROW.\n           05  :T:-COUNT  PIC 9(4).\n",
+            ),
+            (
+                "jcl/NIGHT.jcl",
+                "//NIGHT   JOB (A),'B'\n//RUN     EXEC PGM=MAINPGM\n//* EXEC PGM=SUBPGM\n",
+            ),
+        ],
+    )?;
+    let at = |line: u32| format!("cbl/MAINPGM.cbl:{line}");
+    users_of(
+        &root,
+        &[
+            ("cbl/MAINPGM.cbl::MAINPGM", &["jcl/NIGHT.jcl:2"]),
+            ("cbl/SUBPGM.cbl::SUBPGM", &[&at(10)]),
+            ("cbl/MAINPGM.cbl::STEP-A", &[&at(9)]),
+            ("cbl/MAINPGM.cbl::STEP-B", &[&at(9)]),
+            ("cbl/SUBPGM.cbl::STEP-B", &[]),
+            ("cbl/MAINPGM.cbl::STEP-C", &[]),
+            ("cbl/MAINPGM.cbl::GHOST", &[]),
+            ("cbl/MAINPGM.cbl::TOTAL", &[&at(10), &at(13)]),
+            ("cbl/SUBPGM.cbl::TOTAL", &["cbl/SUBPGM.cbl:10"]),
+        ],
+    )?;
+    let count = |root: &Path| users(root, "copy/ROWS.cpy:2");
+    assert_eq!(count(&root)?, [at(13), "cbl/SUBPGM.cbl:9".to_owned()]);
+
+    // The range ends one paragraph later, the second program gives the items another name.
+    write(
+        &root,
+        &[
+            ("cbl/MAINPGM.cbl", &main("STEP-C")),
+            ("cbl/SUBPGM.cbl", &sub.replace("BY ==LK==", "BY ==ZZ==")),
+        ],
+    )?;
+    users_of(
+        &root,
+        &[
+            ("cbl/MAINPGM.cbl::STEP-B", &[&at(9)]),
+            ("cbl/MAINPGM.cbl::STEP-C", &[&at(9)]),
+            ("cbl/MAINPGM.cbl::GHOST", &[]),
+        ],
+    )?;
+    assert_eq!(count(&root)?, [at(13)]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Names that only look alike in COBOL and JCL: whole words of a rule, libraries, procedures and
+/// files of another job or program, functions that no linker sees.
+#[test]
+fn cobol_names_that_mean_something_else_reach_nothing() -> TestResult {
+    let root = support::exclusive_dir("cobol-decoys")?;
+    let program = |name: &str, data: &str, steps: &str| {
+        format!(
+            "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. {name}.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n{data}       PROCEDURE DIVISION.\n{steps}"
+        )
+    };
+    let row = "       01  :T:-ROW.\n           05  :T:-ID PIC 9.\n";
+    write(
+        &root,
+        &[
+            (
+                "cbl/ONE.cbl",
+                &program(
+                    "ONE",
+                    "       COPY IDS REPLACING ==ID== BY ==WS-ID==.\n       COPY ROW OF LIBB REPLACING ==:T:== BY ==B==.\n",
+                    "       M.\n           MOVE 1 TO ORDER-ID.\n           MOVE 2 TO WS-ID.\n           MOVE 3 TO ORDER-WS-ID.\n           MOVE 4 TO B-ID.\n           CALL 'init'.\n",
+                ),
+            ),
+            (
+                "cbl/IDS.cpy",
+                "       01  R.\n           05  ID PIC 9.\n           05  ORDER-ID PIC 9.\n",
+            ),
+            ("cbl/ROW.cpy", row),
+            ("libb/ROW.cpy", row),
+            ("c/x.c", "static int init(void) { return 1; }\n"),
+            (
+                "cbl/TWO.cbl",
+                &format!(
+                    "{}{}",
+                    program(
+                        "AA",
+                        "",
+                        "       M.\n           GOBACK.\n       END PROGRAM AA.\n"
+                    ),
+                    "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. BB.\n       ENVIRONMENT DIVISION.\n       INPUT-OUTPUT SECTION.\n       FILE-CONTROL.\n           SELECT INF ASSIGN TO INDD.\n       PROCEDURE DIVISION.\n       M.\n           GOBACK.\n",
+                ),
+            ),
+            (
+                "jcl/A.jcl",
+                "//JOBA JOB (A)\n//INNER PROC\n//S1 EXEC PGM=AA\n//INDD DD DSN=A\n// PEND\n//S2 EXEC INNER\n",
+            ),
+            ("jcl/B.jcl", "//JOBB JOB (A)\n//S3 EXEC INNER\n"),
+            ("other/dialog.dcl", "hello : dialog { label = \"x\"; }\n"),
+            (
+                "other/pay.prc",
+                "CREATE OR REPLACE PROCEDURE payments AS BEGIN NULL; END;\n",
+            ),
+        ],
+    )?;
+    let at = |line: u32| format!("cbl/ONE.cbl:{line}");
+    users_of(
+        &root,
+        &[
+            ("cbl/IDS.cpy:2", &[&at(5), &at(10)]),
+            ("cbl/IDS.cpy:3", &[&at(9)]),
+            ("cbl/ROW.cpy", &[]),
+            ("libb/ROW.cpy", &[&at(6)]),
+            ("libb/ROW.cpy:2", &[&at(12)]),
+            ("c/x.c::init", &[]),
+            ("cbl/TWO.cbl::INF", &[]),
+            ("jcl/A.jcl::INNER", &["jcl/A.jcl:6"]),
+        ],
+    )?;
+    let output = support::command(BINARY, &root)
+        .args(["map", "-C"])
+        .arg(&root)
+        .output()?;
+    let map = String::from_utf8(output.stdout)?;
+    assert!(map.contains("cobol:5") && map.contains("sql:1"), "{map}");
     fs::remove_dir_all(root)?;
     Ok(())
 }

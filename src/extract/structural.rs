@@ -1,5 +1,5 @@
 //! Structural languages (`docs/documentation.md`, Corpus model and Facts): symbols, includes and calls from line
-//! patterns for COBOL and XAML. Includes are path
+//! patterns for XAML. Includes are path
 //! references to the included file; calls resolve by unique name (inferred).
 
 use crate::domain::name::Name;
@@ -7,13 +7,12 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::domain::facts::{self, FLAG_ENTRY, Facts, NO_ARITY, Ref, RefKind, SymKind, Symbol};
+use crate::domain::facts::{self, Facts, NO_ARITY, Ref, RefKind, SymKind, Symbol};
 use crate::domain::filetype::FileType;
 
 pub fn extract(file_type: FileType, path: &str, content: &[u8]) -> Facts {
     let text = String::from_utf8_lossy(content);
     let mut facts = match file_type {
-        FileType::Cobol => cobol(&text),
         FileType::Xaml => xaml(path, &text),
         _ => Facts::default(),
     };
@@ -73,117 +72,6 @@ fn push_ref(facts: &mut Facts, kind: RefKind, name: &str, qualifier: Option<&str
 /// Line (1-based) of a byte offset.
 fn line_of(text: &str, offset: usize) -> u32 {
     text[..offset.min(text.len())].matches('\n').count() as u32 + 1
-}
-
-/// COBOL (fixed or free format): `PROGRAM-ID` as entry, procedure division paragraphs and
-/// sections, `PERFORM` and `CALL 'PROG'` calls, `COPY` copybooks as path references.
-fn cobol(text: &str) -> Facts {
-    static PROGRAM: OnceLock<Option<Regex>> = OnceLock::new();
-    static PARAGRAPH: OnceLock<Option<Regex>> = OnceLock::new();
-    static PERFORM: OnceLock<Option<Regex>> = OnceLock::new();
-    static CALL: OnceLock<Option<Regex>> = OnceLock::new();
-    static COPY: OnceLock<Option<Regex>> = OnceLock::new();
-    let mut facts = Facts::default();
-    let (Some(program), Some(paragraph), Some(perform), Some(call), Some(copy)) = (
-        regex(&PROGRAM, r"(?i)^\s*PROGRAM-ID\.\s*([\w\-]+)"),
-        regex(&PARAGRAPH, r"(?i)^([A-Z0-9][\w\-]*)(\s+SECTION)?\s*\.\s*$"),
-        regex(&PERFORM, r"(?i)\bPERFORM\s+([A-Z0-9][\w\-]*)"),
-        regex(&CALL, r#"(?i)\bCALL\s+['"]([\w\-]+)['"]"#),
-        regex(&COPY, r#"(?i)\bCOPY\s+['"]?([\w\-]+)['"]?"#),
-    ) else {
-        return facts;
-    };
-    let mut in_procedure = false;
-    let mut current: Option<u32> = None;
-    for (index, raw) in text.lines().enumerate() {
-        let number = index as u32 + 1;
-        // Fixed format: columns 1-6 sequence numbers, column 7 indicator (`*`, `/` comments).
-        let fixed = raw.len() > 7 && raw[..6].chars().all(|ch| ch.is_ascii_digit() || ch == ' ');
-        let line = if fixed {
-            if matches!(raw.as_bytes()[6], b'*' | b'/') {
-                continue;
-            }
-            raw.get(7..raw.len().min(72)).unwrap_or_default()
-        } else {
-            if raw.trim_start().starts_with("*>") {
-                continue;
-            }
-            raw
-        };
-        let upper = line.to_ascii_uppercase();
-        if let Some(found) = program.captures(line).and_then(|found| found.get(1)) {
-            let id = push_symbol(
-                &mut facts,
-                SymKind::Mod,
-                &found.as_str().to_ascii_uppercase(),
-                number,
-                line.trim(),
-            );
-            facts.symbols[id as usize].flags |= FLAG_ENTRY;
-            facts.symbols[id as usize].end_line = text.lines().count() as u32;
-            continue;
-        }
-        if upper.contains("PROCEDURE DIVISION") {
-            in_procedure = true;
-            continue;
-        }
-        let area_a =
-            line.starts_with(|ch: char| !ch.is_whitespace()) || !fixed && !line.starts_with("    ");
-        if in_procedure
-            && area_a
-            && let Some(found) = paragraph
-                .captures(line.trim_end())
-                .and_then(|found| found.get(1))
-            && !matches!(
-                found.as_str().to_ascii_uppercase().as_str(),
-                "END-IF" | "END-PERFORM" | "EXIT" | "STOP" | "GOBACK"
-            )
-        {
-            if let Some(previous) = current {
-                facts.symbols[previous as usize].end_line = number
-                    .saturating_sub(1)
-                    .max(facts.symbols[previous as usize].line);
-            }
-            let id = push_symbol(
-                &mut facts,
-                SymKind::Fn,
-                &found.as_str().to_ascii_uppercase(),
-                number,
-                line.trim(),
-            );
-            facts.symbols[id as usize].end_line = text.lines().count() as u32;
-            current = Some(id);
-            continue;
-        }
-        for found in perform.captures_iter(line).filter_map(|found| found.get(1)) {
-            let name = found.as_str().to_ascii_uppercase();
-            if !matches!(
-                name.as_str(),
-                "UNTIL" | "VARYING" | "WITH" | "TEST" | "TIMES"
-            ) {
-                push_ref(&mut facts, RefKind::Call, &name, None, number);
-            }
-        }
-        for found in call.captures_iter(line).filter_map(|found| found.get(1)) {
-            push_ref(
-                &mut facts,
-                RefKind::Call,
-                &found.as_str().to_ascii_uppercase(),
-                None,
-                number,
-            );
-        }
-        for found in copy.captures_iter(line).filter_map(|found| found.get(1)) {
-            push_ref(
-                &mut facts,
-                RefKind::Path,
-                &format!("{}.cpy", found.as_str()),
-                None,
-                number,
-            );
-        }
-    }
-    facts
 }
 
 /// XAML: `x:Class` as the class (its code-behind `.xaml.cs` as a path reference), `x:Name`
@@ -299,24 +187,6 @@ mod tests {
             })
             .collect();
         (symbols, refs)
-    }
-
-    #[test]
-    fn cobol_paragraphs_performs_calls_and_copybooks() {
-        let text = "000100 IDENTIFICATION DIVISION.\n000200 PROGRAM-ID. STORE.\n000300* comment PERFORM NOPE\n000400 PROCEDURE DIVISION.\n000500 MAIN-PARA.\n000600     PERFORM LOAD-ROWS\n000700     CALL 'AUDIT' USING WS-ROW\n000800     STOP RUN.\n000900 LOAD-ROWS.\n001000     COPY ROWDEF.\n";
-        let (symbols, refs) = summary(&cobol(text));
-        assert_eq!(
-            symbols,
-            [
-                "mod STORE 2-10 <- f2",
-                "fn MAIN-PARA 5-8 <STORE f0",
-                "fn LOAD-ROWS 9-10 <STORE f0"
-            ]
-        );
-        assert_eq!(
-            refs,
-            ["6 Call LOAD-ROWS", "7 Call AUDIT", "10 Path ROWDEF.cpy"]
-        );
     }
 
     #[test]

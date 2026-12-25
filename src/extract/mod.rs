@@ -17,6 +17,8 @@ mod c_specifiers;
     feature = "lang-groovy"
 ))]
 pub mod call_arguments;
+mod cobol;
+mod cobol_words;
 mod config;
 mod constant_reads;
 mod contracts;
@@ -95,6 +97,7 @@ pub mod grammars;
 mod hcl;
 mod hcl_syntax;
 mod html;
+mod jcl;
 mod jinja;
 #[cfg(feature = "lang-python")]
 mod jinja_python;
@@ -209,7 +212,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 325;
+const EXTRACTION_VERSION: u32 = 326;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -344,6 +347,20 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         jinja::add(&text, true, &mut facts);
         css::class_usages(&record.path, &text, &mut facts);
         assets::literal_paths(&text, &mut facts);
+        facts.lines = count_lines(content);
+        return without_identities(facts, capture_identities);
+    }
+    if record.role != Role::Gen
+        && matches!(
+            record.file_type,
+            Some(FileType::Cobol | FileType::Jcl | FileType::Cics)
+        )
+    {
+        let text = cobol_words::decoded(content);
+        let mut facts = match record.file_type {
+            Some(FileType::Cobol) => cobol::extract(&text),
+            _ => jcl::extract(&record.path, &text),
+        };
         facts.lines = count_lines(content);
         return without_identities(facts, capture_identities);
     }

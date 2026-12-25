@@ -3,6 +3,7 @@
 use super::Ids;
 use super::modules::ModuleMap;
 use crate::domain::facts::{FLAG_GENERATED, FLAG_TEST, SymKind};
+use crate::domain::filetype::FileType;
 use crate::domain::graph::{Confidence, EdgeKind, Graph, Module, ModuleEdge, is_selector};
 
 const DAMPING: f32 = 0.85;
@@ -150,7 +151,11 @@ fn rank(graph: &mut Graph) {
             // nothing about the code behind them.
             || (edge.kind == EdgeKind::Uses && {
                 let target = &graph.symbols[edge.target as usize];
-                target.kind == SymKind::Op || is_selector(&target.name)
+                // The items of a COBOL program outnumber its paragraphs by far and are read by
+                // nearly each of them.
+                let item = matches!(target.kind, SymKind::Var | SymKind::Const)
+                    && graph.files[target.file as usize].file_type == Some(FileType::Cobol);
+                item || target.kind == SymKind::Op || is_selector(&target.name)
             })
         {
             continue;

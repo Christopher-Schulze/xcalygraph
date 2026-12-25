@@ -715,13 +715,15 @@ impl<'t> Host<'_, 't> {
         if words.tokens[at].kind == Tok::Punct {
             return;
         }
-        let called = words.at(at + 1) == "(" && words.before(at, 1) == ".";
+        let called = || words.at(at + 1) == "(" && words.before(at, 1) == ".";
         match words.at(at) {
-            "set" if called => self.setting(at),
-            "render" if called => self.render(at),
+            "set" if called() => self.setting(at),
+            "render" if called() => self.render(at),
             // `hexo.extend.helper.register('tags', function () {})`
             "register"
-                if called && words.before(at, 2) == "helper" && words.before(at, 4) == "extend" =>
+                if called()
+                    && words.before(at, 2) == "helper"
+                    && words.before(at, 4) == "extend" =>
             {
                 let parts = words.arguments(at + 1);
                 if let [name, value] = parts.as_slice()

@@ -19,19 +19,20 @@ impl<'t> Paired<'t> {
             .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
             .collect();
         let mut partner: Vec<u32> = (0..tokens.len() as u32).collect();
+        let bytes = text.as_bytes();
         let mut open: Vec<usize> = Vec::new();
         for (at, token) in tokens.iter().enumerate() {
-            let word = &text[token.start as usize..token.end as usize];
+            let sign = bytes[token.start as usize];
             let opens = match token.kind {
-                Tok::Punct => matches!(word, "(" | "[" | "{"),
-                Tok::RawStr => word.ends_with("${"),
+                Tok::Punct => matches!(sign, b'(' | b'[' | b'{'),
+                Tok::RawStr => bytes[..token.end as usize].ends_with(b"${"),
                 _ => false,
             };
             if opens {
                 partner[at] = tokens.len() as u32;
                 open.push(at);
             } else if token.kind == Tok::Punct
-                && matches!(word, ")" | "]" | "}")
+                && matches!(sign, b')' | b']' | b'}')
                 && let Some(open) = open.pop()
             {
                 partner[open] = at as u32;

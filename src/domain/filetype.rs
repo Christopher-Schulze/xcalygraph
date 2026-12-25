@@ -47,6 +47,8 @@ pub enum FileType {
     Ejs,
     Jinja,
     Cobol,
+    Jcl,
+    Cics,
     Xaml,
     Json,
     Yaml,
@@ -104,6 +106,9 @@ pub enum Ambiguous {
     Cl,
     /// `.cls`: Apex, else unknown.
     Cls,
+    /// `.dcl`, `.prc`, `.proc`, `.csd`: declarations of COBOL, JCL or CICS, a procedure of SQL,
+    /// else unknown.
+    Mainframe,
     /// `.cmp`, `.page`, `.component`: markup of Salesforce, else unknown.
     SalesforceMarkup,
 }
@@ -119,7 +124,7 @@ pub enum Detection {
 }
 
 /// Every file type in discriminant order (1-based).
-pub const ALL: [FileType; 75] = {
+pub const ALL: [FileType; 77] = {
     use FileType::*;
     [
         Go,
@@ -165,6 +170,8 @@ pub const ALL: [FileType; 75] = {
         Ejs,
         Jinja,
         Cobol,
+        Jcl,
+        Cics,
         Xaml,
         Json,
         Yaml,
@@ -287,6 +294,8 @@ impl FileType {
             Ejs => "ejs",
             Jinja => "jinja",
             Cobol => "cobol",
+            Jcl => "jcl",
+            Cics => "cics",
             Xaml => "xaml",
             Json => "json",
             Yaml => "yaml",
@@ -325,7 +334,7 @@ impl FileType {
     pub const fn class(self) -> Class {
         use FileType::*;
         match self {
-            Cobol | Xaml => Class::Structural,
+            Xaml => Class::Structural,
             Json | Yaml | Toml | Xml | Ini | Properties | Proto | GraphQl | Dockerfile | Make
             | EnvExample => Class::Config,
             Markdown | Text | Rst | Org | AsciiDoc | Tex | Html | Pdf | Docx | Xlsx | Pptx
@@ -412,7 +421,7 @@ pub fn detect(name: &str) -> Detection {
         "sol" => Solidity,
         "ps1" | "psm1" | "psd1" => PowerShell,
         "sh" | "bash" | "bats" => Bash,
-        "sql" => Sql,
+        "sql" | "ddl" => Sql,
         "tf" | "tfvars" | "hcl" => Terraform,
         "robot" | "resource" => Robot,
         // `.apex` is a script that runs once, without a class around it.
@@ -420,7 +429,9 @@ pub fn detect(name: &str) -> Detection {
         "razor" | "cshtml" => Razor,
         "ejs" => Ejs,
         "j2" | "jinja" | "jinja2" => Jinja,
-        "cbl" | "cob" | "cobol" | "cpy" => Cobol,
+        "cbl" | "cob" | "cobol" | "cpy" | "pco" | "sqb" | "cpb" | "dclgen" => Cobol,
+        "jcl" => Jcl,
+        "bms" => Cics,
         "xaml" => Xaml,
         "json" | "jsonc" => Json,
         "yaml" | "yml" => Yaml,
@@ -458,6 +469,7 @@ pub fn detect(name: &str) -> Detection {
         "inc" | "pp" => return Detection::Ambiguous(Ambiguous::PascalInclude),
         "cl" => return Detection::Ambiguous(Ambiguous::Cl),
         "cls" => return Detection::Ambiguous(Ambiguous::Cls),
+        "dcl" | "prc" | "proc" | "csd" => return Detection::Ambiguous(Ambiguous::Mainframe),
         "cmp" | "page" | "component" => {
             return Detection::Ambiguous(Ambiguous::SalesforceMarkup);
         }
@@ -507,6 +519,24 @@ pub fn resolve_ambiguous(ambiguous: Ambiguous, head: &[u8], cpp_sibling: bool) -
                 .then_some(FileType::Pascal)
         }
         Ambiguous::Cl => text.trim_start().starts_with('(').then_some(FileType::Lisp),
+        Ambiguous::Mainframe => {
+            let upper = text.to_ascii_uppercase();
+            let statement = |line: &str| line.starts_with("//") && !line.starts_with("///");
+            if text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .is_some_and(statement)
+            {
+                Some(FileType::Jcl)
+            } else if upper.contains("DEFINE ") && upper.contains("GROUP(") {
+                Some(FileType::Cics)
+            } else if upper.contains("CREATE ") && upper.contains("PROCEDURE") {
+                Some(FileType::Sql)
+            } else {
+                let entry = upper.contains(" PIC ") || upper.contains("EXEC SQL");
+                entry.then_some(FileType::Cobol)
+            }
+        }
         Ambiguous::Cls => declares_apex(&text).then_some(FileType::Apex),
         Ambiguous::SalesforceMarkup => {
             (text.contains("<aura:") || text.contains("<apex:")).then_some(FileType::Xml)
@@ -607,7 +637,9 @@ fn declares_apex(text: &str) -> bool {
 
 /// Language of an extensionless script by its `#!` interpreter: shells, Python, Node, Ruby and Lua.
 pub fn shebang_type(head: &[u8]) -> Option<FileType> {
-    let rest = head.strip_prefix(b"#!")?;
+    let Some(rest) = head.strip_prefix(b"#!") else {
+        return is_cobol_member(head).then_some(FileType::Cobol);
+    };
     let line_end = rest
         .iter()
         .position(|&byte| byte == b'\n')
@@ -630,6 +662,30 @@ pub fn shebang_type(head: &[u8]) -> Option<FileType> {
         "ruby" => Some(FileType::Ruby),
         _ => None,
     }
+}
+
+/// Whether a file without an extension is a copybook of COBOL as libraries of a mainframe hold it:
+/// behind comments a data entry with its level in column 8 or later, and a picture.
+fn is_cobol_member(head: &[u8]) -> bool {
+    let mut lines = head.split(|&byte| byte == b'\n').filter(|line| {
+        !line.iter().all(u8::is_ascii_whitespace) && !matches!(line.get(6), Some(b'*' | b'/'))
+    });
+    let entry = lines.next().is_some_and(|line| {
+        let margin = line
+            .iter()
+            .take(7)
+            .all(|&byte| byte == b' ' || byte.is_ascii_digit());
+        let code = line.get(7..).unwrap_or_default().trim_ascii_start();
+        let level = code.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        margin
+            && (1..3).contains(&level)
+            && code.get(level) == Some(&b' ')
+            && code[level..]
+                .trim_ascii_start()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b':')
+    });
+    entry && memchr::memmem::find(&head.to_ascii_uppercase(), b" PIC").is_some()
 }
 
 /// Whole-word containment over ASCII identifier boundaries.
@@ -802,5 +858,10 @@ mod tests {
         assert_eq!(detect("a b.sh"), Detection::Known(FileType::Bash));
         assert_eq!(detect("notes.draft"), Detection::Unknown);
         assert_eq!(shebang_type(b"echo hi"), None);
+        assert_eq!(
+            shebang_type(b"000100* NOTE\n000200 01  :T:-CODE.\n           05 A PIC X.\n"),
+            Some(FileType::Cobol)
+        );
+        assert_eq!(shebang_type(b"       1  first\n       2  second\n"), None);
     }
 }

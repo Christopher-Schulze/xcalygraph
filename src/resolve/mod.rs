@@ -7,6 +7,7 @@ mod beam;
 mod blade;
 mod cfamily;
 mod chains;
+mod cobol;
 #[cfg(feature = "lang-cpp")]
 mod cpp_values;
 pub mod derive;
@@ -96,7 +97,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 284;
+pub const RESOLVE_VERSION: u32 = 285;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -204,6 +205,8 @@ struct Index<'a> {
     blade: std::sync::OnceLock<blade::Blade<'a>>,
     ejs: std::sync::OnceLock<ejs::Ejs<'a>>,
     jinja: std::sync::OnceLock<jinja::Jinja<'a>>,
+    cobol: std::sync::OnceLock<cobol::Cobol<'a>>,
+    by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
     /// The local module that a `module` block of a file calls.
@@ -909,6 +912,8 @@ impl<'a> Index<'a> {
             blade: std::sync::OnceLock::new(),
             ejs: std::sync::OnceLock::new(),
             jinja: std::sync::OnceLock::new(),
+            cobol: std::sync::OnceLock::new(),
+            by_cics: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
 
             terraform_calls: std::sync::OnceLock::new(),
@@ -3384,6 +3389,12 @@ impl<'a> Index<'a> {
                 .and_then(|qualifier| qualifier.strip_prefix(facts::JINJA_NAME))
             {
                 self.jinja_name(file, form, reference)
+            } else if let Some(form) = reference
+                .qualifier
+                .as_deref()
+                .and_then(|qualifier| qualifier.strip_prefix(facts::COBOL_NAME))
+            {
+                self.cobol_name(file, form, reference)
             } else if let Some(outcome) = self.php_qualified(file, reference) {
                 outcome
             } else if jvm::is_dotnet(file_type) && self.dotnet_platform(file, reference) {
@@ -4442,6 +4453,16 @@ impl<'a> Index<'a> {
         let Some(all) = known.get(&reference.name.to_ascii_lowercase()) else {
             return Outcome::External;
         };
+        // `EXEC SQL DECLARE T TABLE` in COBOL repeats what a `CREATE TABLE` says.
+        let repeats =
+            |id: u32| self.file_type(self.symbols[id as usize].file) == Some(FileType::Cobol);
+        let created: Ids;
+        let all = if all.iter().any(|&id| repeats(id)) && !all.iter().all(|&id| repeats(id)) {
+            created = all.iter().copied().filter(|&id| !repeats(id)).collect();
+            &created
+        } else {
+            all
+        };
         let owned = |schema: &str| -> Ids {
             all.iter()
                 .copied()
@@ -4617,22 +4638,18 @@ impl<'a> Index<'a> {
         if let Some(found) = found.filter(|&found| found != file) {
             return exact(self.symbols.len() as u32 + found);
         }
-        // Structural languages name copybooks, partials and includes by file name from search
+        // Structural languages name partials and includes by file name from search
         // paths the tree does not declare: a unique file of that name, inferred.
         let structural = self.file_type(file).is_some_and(|file_type| {
             file_type.class() == crate::domain::filetype::Class::Structural
         });
         if structural && !target.contains("://") {
             let name = target.rsplit('/').next().unwrap_or(target);
-            // COBOL copybooks differ in case between `COPY` and the file name.
-            let mut matches: Ids = [name.to_owned(), name.to_lowercase(), name.to_uppercase()]
-                .iter()
-                .flat_map(|candidate| {
-                    self.name_index
-                        .get(candidate.as_str())
-                        .into_iter()
-                        .flatten()
-                })
+            let mut matches: Ids = self
+                .name_index
+                .get(name)
+                .into_iter()
+                .flatten()
                 .copied()
                 .collect();
             matches.sort_unstable();

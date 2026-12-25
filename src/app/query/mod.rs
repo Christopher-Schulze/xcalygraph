@@ -541,7 +541,11 @@ impl Index {
         let qualified = self.qualified(symbol);
         match qualified.strip_prefix(module) {
             Some(rest) if !module.is_empty() => {
-                let rest = rest.trim_start_matches(['.', ':', '/', '\\']);
+                // One separator: `:T:-ROW` of a copybook starts with a colon itself.
+                let rest = rest
+                    .strip_prefix("::")
+                    .or_else(|| rest.strip_prefix(['.', ':', '/', '\\']))
+                    .unwrap_or(rest);
                 if rest.is_empty() {
                     qualified
                 } else {
