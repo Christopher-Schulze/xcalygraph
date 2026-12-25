@@ -1,5 +1,6 @@
 //! Fact extraction: content bytes to per-file facts (`docs/documentation.md`, Facts). Pure; no IO.
 
+mod apex;
 mod assets;
 mod bindings;
 mod build_manifests;
@@ -78,7 +79,6 @@ mod fast;
 pub mod field_uses;
 #[cfg(feature = "lang-fortran")]
 mod fortran_values;
-#[cfg(any(feature = "lang-commonlisp", feature = "lang-solidity"))]
 mod found_refs;
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
 mod function_pointers;
@@ -140,6 +140,7 @@ mod route_uses;
 pub(crate) mod routes;
 #[cfg(feature = "lang-ruby")]
 mod ruby_values;
+mod salesforce;
 mod sections;
 pub mod sfc;
 #[cfg(feature = "lang-solidity")]
@@ -191,7 +192,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 318;
+const EXTRACTION_VERSION: u32 = 319;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -437,6 +438,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     });
     #[cfg(not(feature = "lang-vbnet"))]
     let own: Option<engine::Parsed> = None;
+    let own = own.or_else(|| {
+        (record.file_type == Some(FileType::Apex))
+            .then(|| apex::extract(&String::from_utf8_lossy(content)))
+    });
     let parsed_with_grammar = own.is_some() || grammar.is_some();
     let parsed = own
         .or_else(|| {
@@ -900,6 +905,9 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                 env.name = name.trim_matches(['{', '}']).to_owned();
             }
         }
+    }
+    if record.file_type == Some(FileType::Xml) {
+        salesforce::extract(&record.path, &String::from_utf8_lossy(content), &mut facts);
     }
     let mut typescript_candidate = None;
     if matches!(record.role, Role::Config | Role::Manifest)

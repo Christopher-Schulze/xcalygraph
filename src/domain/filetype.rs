@@ -104,6 +104,8 @@ pub enum Ambiguous {
     Cl,
     /// `.cls`: Apex, else unknown.
     Cls,
+    /// `.cmp`, `.page`, `.component`: markup of Salesforce, else unknown.
+    SalesforceMarkup,
 }
 
 /// Result of name-based detection.
@@ -322,7 +324,7 @@ impl FileType {
     pub const fn class(self) -> Class {
         use FileType::*;
         match self {
-            Apex | Razor | Blade | Ejs | Jinja | Cobol | Xaml => Class::Structural,
+            Razor | Blade | Ejs | Jinja | Cobol | Xaml => Class::Structural,
             Json | Yaml | Toml | Xml | Ini | Properties | Proto | GraphQl | Dockerfile | Make
             | EnvExample => Class::Config,
             Markdown | Text | Rst | Org | AsciiDoc | Tex | Html | Pdf | Docx | Xlsx | Pptx
@@ -412,7 +414,8 @@ pub fn detect(name: &str) -> Detection {
         "sql" => Sql,
         "tf" | "tfvars" | "hcl" => Terraform,
         "robot" | "resource" => Robot,
-        "trigger" => Apex,
+        // `.apex` is a script that runs once, without a class around it.
+        "trigger" | "apex" => Apex,
         "razor" | "cshtml" => Razor,
         "ejs" => Ejs,
         "j2" | "jinja" | "jinja2" => Jinja,
@@ -454,6 +457,9 @@ pub fn detect(name: &str) -> Detection {
         "inc" | "pp" => return Detection::Ambiguous(Ambiguous::PascalInclude),
         "cl" => return Detection::Ambiguous(Ambiguous::Cl),
         "cls" => return Detection::Ambiguous(Ambiguous::Cls),
+        "cmp" | "page" | "component" => {
+            return Detection::Ambiguous(Ambiguous::SalesforceMarkup);
+        }
         // Names written as a sentence (`Sourcing nvm.sh with --no-use`, `shows version 0.0.2`)
         // have no extension.
         _ if bytes.contains(&b' ') => return Detection::Shebang,
@@ -500,14 +506,101 @@ pub fn resolve_ambiguous(ambiguous: Ambiguous, head: &[u8], cpp_sibling: bool) -
                 .then_some(FileType::Pascal)
         }
         Ambiguous::Cl => text.trim_start().starts_with('(').then_some(FileType::Lisp),
-        Ambiguous::Cls => {
-            let lower = text.to_ascii_lowercase();
-            let modifier = ["public", "private", "global", "protected"]
-                .iter()
-                .any(|word| contains_word(&lower, word));
-            (modifier && (contains_word(&lower, "class") || contains_word(&lower, "interface")))
-                .then_some(FileType::Apex)
+        Ambiguous::Cls => declares_apex(&text).then_some(FileType::Apex),
+        Ambiguous::SalesforceMarkup => {
+            (text.contains("<aura:") || text.contains("<apex:")).then_some(FileType::Xml)
         }
+    }
+}
+
+/// The text behind blanks and comments; nothing where a comment does not end.
+fn behind_comments(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start();
+    loop {
+        rest = if let Some(comment) = rest.strip_prefix("/*") {
+            comment[comment.find("*/")? + 2..].trim_start()
+        } else if rest.starts_with("//") {
+            rest[rest.find('\n')?..].trim_start()
+        } else {
+            return Some(rest);
+        };
+    }
+}
+
+/// The text behind the bracket that closes the one at the start.
+fn behind_brackets(text: &str) -> Option<&str> {
+    let (mut depth, mut quoted) = (0usize, false);
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&text[at + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a `.cls` file starts with a class, interface or enumeration of Apex behind comments,
+/// annotations and modifiers. Classes of LaTeX, Visual Basic, ObjectScript and OpenEdge do not.
+fn declares_apex(text: &str) -> bool {
+    // The head of a file can end in its first comment.
+    let cut = text.len() >= 8000;
+    let mut rest = text.trim_start_matches('\u{feff}');
+    let (mut declared, mut words) = (false, 0);
+    loop {
+        let Some(next) = behind_comments(rest) else {
+            return cut && (rest.trim_start().starts_with("/*") || declared);
+        };
+        rest = next;
+        if let Some(annotation) = rest.strip_prefix('@') {
+            let name = annotation
+                .find(|ch: char| !ch.is_ascii_alphanumeric())
+                .unwrap_or(annotation.len());
+            rest = &annotation[name..];
+            let bracket = rest.trim_start();
+            if bracket.starts_with('(') {
+                let Some(next) = behind_brackets(bracket) else {
+                    return false;
+                };
+                rest = next;
+            }
+            continue;
+        }
+        let end = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(rest.len());
+        let word = rest[..end].to_ascii_lowercase();
+        if declared {
+            // Behind the name.
+            let Some(next) = behind_comments(&rest[end..]) else {
+                return true;
+            };
+            let base = |word: &str| {
+                let start = next.get(..word.len())?;
+                let own = start.eq_ignore_ascii_case(word);
+                own.then(|| next[word.len()..].trim_start())
+            };
+            let extends = base("extends ")
+                .or_else(|| base("implements "))
+                .is_some_and(|base| base.starts_with(|ch: char| ch.is_ascii_alphabetic()));
+            return word.starts_with(|ch: char| ch.is_ascii_alphabetic())
+                && (next.starts_with('{') || extends || cut && next.is_empty());
+        }
+        match word.as_str() {
+            "class" | "interface" | "enum" => declared = true,
+            "public" | "private" | "protected" | "global" | "virtual" | "abstract" | "with"
+            | "without" | "inherited" | "sharing" | "static"
+                if words < 8 => {}
+            _ => return false,
+        }
+        words += 1;
+        rest = &rest[end..];
     }
 }
 
@@ -578,6 +671,7 @@ mod tests {
             (".env.example", Detection::Known(FileType::EnvExample)),
             ("lib.h", Detection::Ambiguous(Ambiguous::Header)),
             ("x.cls", Detection::Ambiguous(Ambiguous::Cls)),
+            ("setup.apex", Detection::Known(FileType::Apex)),
             ("run", Detection::Shebang),
             (".gitignore", Detection::Unknown),
             ("archive.zip", Detection::Unknown),
@@ -591,7 +685,7 @@ mod tests {
     #[test]
     fn ambiguous_suffixes_follow_content_markers() {
         use Ambiguous::*;
-        let cases: [(Ambiguous, &str, bool, Option<FileType>); 12] = [
+        let cases: [(Ambiguous, &str, bool, Option<FileType>); 23] = [
             (
                 Header,
                 "#import <Foundation/Foundation.h>",
@@ -624,6 +718,52 @@ mod tests {
                 Some(FileType::Apex),
             ),
             (Cls, "\\documentclass{article}", false, None),
+            (
+                Cls,
+                "/* class A { */\n@IsTest(SeeAllData=true)\n// b\nclass Shop_Test{",
+                false,
+                Some(FileType::Apex),
+            ),
+            (Cls, "public enum State { ON }", false, Some(FileType::Apex)),
+            (Cls, "\\ProvidesClass{a} % class b {", false, None),
+            (
+                Cls,
+                "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1\nEND\nPublic Enum A\nEnd Enum",
+                false,
+                None,
+            ),
+            (
+                Cls,
+                "Class Shop.Row Extends %Persistent\n{\nProperty A;\n}",
+                false,
+                None,
+            ),
+            (Cls, "/* never closed", false, None),
+            (
+                Cls,
+                "@RestResource(urlMapping='/a(b)/*') global class Shop// note\n{",
+                false,
+                Some(FileType::Apex),
+            ),
+            (
+                Cls,
+                "public /* x */ class Shop extends Base {",
+                false,
+                Some(FileType::Apex),
+            ),
+            (
+                Cls,
+                "CLASS Order INHERITS Base:\n  {include.i}\nEND CLASS.",
+                false,
+                None,
+            ),
+            (
+                SalesforceMarkup,
+                "<aura:component controller=\"Shop\">",
+                false,
+                Some(FileType::Xml),
+            ),
+            (SalesforceMarkup, "page one", false, None),
         ];
         for (ambiguous, head, sibling, want) in cases {
             assert_eq!(

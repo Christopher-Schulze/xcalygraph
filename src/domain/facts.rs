@@ -239,6 +239,10 @@ impl<'a> TableName<'a> {
     }
 }
 
+/// Qualifier of a name in the metadata of a Salesforce project; what it names stands behind it
+/// (`src/extract/salesforce.rs`).
+pub const SALESFORCE_NAME: &str = "silphscope:salesforce:";
+
 /// Qualifiers of Terraform addresses in another directory: `var.cidr` that an argument of the module
 /// with this source sets, `output.id` that this module block returns.
 pub const MODULE_ARGUMENT: &str = "silphscope:module-argument:";
@@ -654,6 +658,9 @@ pub enum SourceIdentityKind {
     /// File-level lines `line, mark, value` of the decorators that make keywords of Robot Framework
     /// in a Python file (`src/extract/robot.rs`).
     RobotLibrary,
+    /// File-level lines of the classes, methods, fields and triggers of an Apex file
+    /// (`src/extract/apex.rs`).
+    ApexDeclarations,
 }
 
 impl SourceIdentityKind {
@@ -726,6 +733,7 @@ impl SourceIdentityKind {
             value if value == Self::OcamlDeclarations as u8 => Some(Self::OcamlDeclarations),
             value if value == Self::SolidityDeclarations as u8 => Some(Self::SolidityDeclarations),
             value if value == Self::RobotLibrary as u8 => Some(Self::RobotLibrary),
+            value if value == Self::ApexDeclarations as u8 => Some(Self::ApexDeclarations),
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }
@@ -1357,18 +1365,6 @@ impl Facts {
     }
 
     /// Forms of the arguments (`SourceIdentityKind::CallArguments`) per byte of the call.
-    #[cfg(any(
-        feature = "lang-java",
-        feature = "lang-csharp",
-        feature = "lang-kotlin",
-        feature = "lang-scala",
-        feature = "lang-groovy",
-        feature = "lang-julia",
-        feature = "lang-fortran",
-        feature = "lang-pascal",
-        feature = "lang-ocaml",
-        feature = "lang-solidity"
-    ))]
     pub fn call_arguments(&self) -> crate::domain::hash::FastMap<u32, &str> {
         self.source_identity(SourceIdentityKind::CallArguments, 0)
             .unwrap_or_default()

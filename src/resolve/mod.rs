@@ -1,6 +1,7 @@
 //! Global resolution: facts of all files to the symbol graph (`docs/documentation.md`,
 //! Resolution, steps 1 to 8). Pure; recomputed from cached facts on every change (D6).
 
+mod apex;
 mod bash;
 mod beam;
 mod cfamily;
@@ -47,6 +48,7 @@ mod routes;
 mod ruby;
 mod rust;
 mod rust_values;
+mod salesforce;
 #[cfg(feature = "lang-solidity")]
 mod solidity;
 mod surface;
@@ -88,7 +90,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 276;
+pub const RESOLVE_VERSION: u32 = 277;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -192,6 +194,8 @@ struct Index<'a> {
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
     robot: std::sync::OnceLock<robot::Robot>,
+    apex: std::sync::OnceLock<apex::Apex<'a>>,
+
     /// The local module that a `module` block of a file calls.
     terraform_calls: std::sync::OnceLock<HashMap<(u32, &'a str), u32>>,
     r_generics: std::sync::OnceLock<r::RGenerics<'a>>,
@@ -866,6 +870,8 @@ impl<'a> Index<'a> {
             by_module: HashMap::default(),
             ruby: std::sync::OnceLock::new(),
             robot: std::sync::OnceLock::new(),
+            apex: std::sync::OnceLock::new(),
+
             terraform_calls: std::sync::OnceLock::new(),
             r_generics: std::sync::OnceLock::new(),
             #[cfg(feature = "lang-fortran")]
@@ -3152,18 +3158,6 @@ impl<'a> Index<'a> {
         // load for every ref of this file (TASK 223 profile).
         let file_type = self.input.files[file as usize].file_type;
         let _memory = FileMemory::start();
-        #[cfg(any(
-            feature = "lang-java",
-            feature = "lang-csharp",
-            feature = "lang-kotlin",
-            feature = "lang-scala",
-            feature = "lang-groovy",
-            feature = "lang-julia",
-            feature = "lang-fortran",
-            feature = "lang-pascal",
-            feature = "lang-ocaml",
-            feature = "lang-solidity"
-        ))]
         let call_arguments = facts.call_arguments();
         let styled = facts
             .imports
@@ -3751,6 +3745,19 @@ impl<'a> Index<'a> {
             {
                 outcome = chosen;
             }
+            if file_type == Some(FileType::Apex)
+                && let Some(line) = call_arguments.get(&reference.byte)
+            {
+                outcome = self.apex_use(file, reference, line);
+            }
+            if file_type == Some(FileType::Xml)
+                && let Some(form) = reference
+                    .qualifier
+                    .as_deref()
+                    .and_then(|qualifier| qualifier.strip_prefix(facts::SALESFORCE_NAME))
+            {
+                outcome = self.salesforce_name(file, form, &reference.name);
+            }
             #[cfg(feature = "lang-solidity")]
             if file_type == Some(FileType::Solidity)
                 && matches!(reference.kind, RefKind::Call | RefKind::Value)
@@ -3801,9 +3808,14 @@ impl<'a> Index<'a> {
                     .qualifier
                     .as_deref()
                     .is_some_and(|qualifier| qualifier.starts_with(facts::LISP_FUNCTION));
+            // `new Shelf__c()` creates a row of a described object.
+            holds |= file_type == Some(FileType::Apex)
+                && matches!(&outcome, Outcome::Targets(targets, _)
+                    if targets.iter().all(|(target, _)| *target >= self.symbols.len() as u32));
             // Ruby writes a constant like a class: `LIMIT`, `Limits::MAX`. PHP keeps functions and
             // constants apart: `limit()` never names a constant.
-            if ((reference.kind == RefKind::Call && file_type != Some(FileType::Php))
+            if ((reference.kind == RefKind::Call
+                && !matches!(file_type, Some(FileType::Php | FileType::Apex)))
                 || (reference.kind == RefKind::Type && file_type == Some(FileType::Ruby)))
                 && matches!(outcome, Outcome::External | Outcome::Unresolved)
                 && let Some(held) = self.held_function(file, imports, reference)
@@ -5157,7 +5169,10 @@ impl<'a> Index<'a> {
         let method = &self.symbols[source as usize];
         method.parent == target
             || method.kind == SymKind::Method
-                && self.symbols[target as usize].kind.is_type()
+                && self
+                    .symbols
+                    .get(target as usize)
+                    .is_some_and(|target| target.kind.is_type())
                 && self.is_member_direct(target, source)
     }
 

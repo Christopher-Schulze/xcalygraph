@@ -4753,3 +4753,94 @@ fn robot_steps_reach_keywords_and_variables() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn apex_overloads_follow_the_types_of_the_arguments() -> TestResult {
+    let root = support::exclusive_dir("receiver-apex-overloads")?;
+    write(
+        &root,
+        &[(
+            "Kinds.cls",
+            "public virtual class Kinds {\n  public virtual class Base {}\n  public class One extends Base {}\n  public class Two extends Base {}\n  public class Broken extends Exception {}\n}\n",
+        )],
+    )?;
+    // Each pair of overloads stands in the lines 2 and 3; `?` marks a guess.
+    for (first, second, argument, expected) in [
+        ("Integer", "Boolean", "x << 2", &["f use.cls:2"][..]),
+        ("Integer", "Boolean", "x < 2", &["f use.cls:3"]),
+        ("Integer", "Decimal", "b ? 1 : 2.5", &["f use.cls:3"]),
+        (
+            "Kinds.One",
+            "Kinds.Base",
+            "b ? new Kinds.One() : null",
+            &["f use.cls:2"],
+        ),
+        ("Kinds.Base", "Object", "new Kinds.Two()", &["f use.cls:2"]),
+        ("Object", "SObject", "answer", &["f use.cls:2"]),
+        (
+            "Account",
+            "List<SObject>",
+            "[SELECT Id FROM Account]",
+            &["f use.cls:3"],
+        ),
+        (
+            "Account",
+            "Object",
+            "[SELECT Id FROM Account]",
+            &["f use.cls:2"],
+        ),
+        ("PageReference", "Object", "Page.Shelves", &["f use.cls:2"]),
+        (
+            "SObjectField",
+            "DisplayType",
+            "Schema.DisplayType.STRING",
+            &["f use.cls:3"],
+        ),
+        (
+            "SObjectField",
+            "SObjectType",
+            "Account.SObjectType",
+            &["f use.cls:3"],
+        ),
+        ("Double", "Object", "2.5", &["f use.cls:2"]),
+        ("String", "Integer", "s.charAt(0)", &["f use.cls:3"]),
+        (
+            "Iterable<String>",
+            "List<String>",
+            "new List<String>()",
+            &["f use.cls:3"],
+        ),
+        (
+            "String",
+            "Exception",
+            "new Kinds.Broken('x')",
+            &["f use.cls:3"],
+        ),
+        ("String", "Type", "Kinds.One.class", &["f use.cls:3"]),
+        ("Id", "Boolean", "s", &["f use.cls:2"]),
+        ("ns.Part", "Object", "new ns.Whole()", &["f use.cls:2?"]),
+        (
+            "String",
+            "Boolean",
+            "away.load()",
+            &["f use.cls:2?", "f use.cls:3?"],
+        ),
+    ] {
+        let source = format!(
+            "public class Use {{\n  void f({first} v) {{}}\n  void f({second} v) {{}}\n  void run(Integer x, String s, Boolean b, HttpResponse answer) {{\n    f({argument});\n  }}\n}}\n"
+        );
+        write(&root, &[("use.cls", &source)])?;
+        let mut found = spaced_targets(&root, "Use.run")?;
+        found.retain(|target| target.starts_with("f "));
+        assert_eq!(found, expected, "{first}, {second}: {argument}");
+    }
+    // A chain of calls costs its length, not the double for every link.
+    let chain = format!(
+        "public class Use {{\n  void f(String v) {{}}\n  void run(String s) {{\n    f(s{});\n  }}\n}}\n",
+        ".trim()".repeat(70)
+    );
+    write(&root, &[("use.cls", &chain)])?;
+    assert_eq!(targets(&root, "Use.run")?, ["f use.cls:2"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

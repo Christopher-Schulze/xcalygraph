@@ -1,0 +1,6 @@
+{
+  "name": "apex-uses",
+  "private": true,
+  "type": "module",
+  "dependencies": { "@apexdevtools/apex-parser": "5.3.0" }
+}

@@ -1073,7 +1073,28 @@ impl Index<'_> {
                 facts.source_identity(SourceIdentityKind::CommonJsRequire, index)
                     == Some("unshadowed")
             });
-            let Some(selected) = self.js_import_target(file, &import.spec, require) else {
+            let selected = self
+                .js_import_target(file, &import.spec, require)
+                .or_else(|| {
+                    self.component_module(file, &import.spec)
+                        .map(|found| JsImportTarget {
+                            value_file: found,
+                            type_file: found,
+                        })
+                });
+            let Some(selected) = selected else {
+                if import.spec.starts_with("@salesforce/") {
+                    imports.files.extend(
+                        self.component_schema(&import.spec)
+                            .map(|described| (file, described)),
+                    );
+                    let method = self.component_import(file, &import.spec);
+                    if let (Some(method), Some(name)) = (method, import.names.first()) {
+                        let local = import.alias.unwrap_or(*name);
+                        imports.names.insert(local.to_string(), method);
+                        continue;
+                    }
+                }
                 if self
                     .js_tables
                     .deno_may_remap(&self.input.files[file as usize].path, &import.spec)

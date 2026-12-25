@@ -1,0 +1,3 @@
+<apex:page controller="Shop" extensions="Desk,Missing">
+    <apex:outputText value="{!name}"/>
+</apex:page>

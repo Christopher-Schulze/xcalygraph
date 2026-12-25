@@ -6747,7 +6747,7 @@ fn docstring(body: Node, source: &[u8]) -> Option<String> {
     Some(text.trim_matches(|ch| ch == '"' || ch == '\'').to_owned())
 }
 
-fn strip_comment(text: &str) -> String {
+pub(super) fn strip_comment(text: &str) -> String {
     text.lines()
         .map(|line| {
             line.trim()

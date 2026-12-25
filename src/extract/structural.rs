@@ -7,15 +7,12 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::domain::facts::{
-    self, FLAG_ENTRY, FLAG_TEST, Facts, NO_ARITY, Ref, RefKind, SymKind, Symbol,
-};
+use crate::domain::facts::{self, FLAG_ENTRY, Facts, NO_ARITY, Ref, RefKind, SymKind, Symbol};
 use crate::domain::filetype::FileType;
 
 pub fn extract(file_type: FileType, path: &str, content: &[u8]) -> Facts {
     let text = String::from_utf8_lossy(content);
     let mut facts = match file_type {
-        FileType::Apex => apex(&text),
         FileType::Razor => razor(path, &text),
         FileType::Blade => blade(&text),
         FileType::Ejs => ejs(&text),
@@ -109,176 +106,6 @@ const C_LIKE_KEYWORDS: [&str; 16] = [
     "if", "for", "while", "switch", "catch", "return", "new", "else", "do", "try", "when",
     "sizeof", "typeof", "nameof", "using", "lock",
 ];
-
-/// Calls `f(` and `Type.f(` in C-like code between `start` and `end` lines.
-fn c_like_calls(facts: &mut Facts, text: &str, skip_declarations: bool) {
-    static CALL: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(call) = regex(&CALL, r"(?:([A-Za-z_]\w*)\s*\.\s*)?\b([A-Za-z_]\w*)\s*\(") else {
-        return;
-    };
-    for found in call.captures_iter(text) {
-        let (Some(whole), Some(name)) = (found.get(0), found.get(2)) else {
-            continue;
-        };
-        let line = line_of(text, whole.start());
-        let name = name.as_str();
-        let declared_here = skip_declarations
-            && facts
-                .symbols
-                .iter()
-                .any(|symbol| symbol.line == line && *symbol.name == *name);
-        if C_LIKE_KEYWORDS.contains(&name.to_ascii_lowercase().as_str()) || declared_here {
-            continue;
-        }
-        let qualifier = found.get(1).map(|qualifier| qualifier.as_str());
-        push_ref(facts, RefKind::Call, name, qualifier, line);
-    }
-}
-
-struct ApexDeclaration {
-    offset: usize,
-    kind: SymKind,
-    name: String,
-    test: bool,
-    base: Option<String>,
-    supertypes: Vec<String>,
-}
-
-/// Apex: classes, interfaces and enums with supertypes, methods, triggers (entrypoints),
-/// `@isTest` classes and methods, calls.
-fn apex(text: &str) -> Facts {
-    static TYPE: OnceLock<Option<Regex>> = OnceLock::new();
-    static METHOD: OnceLock<Option<Regex>> = OnceLock::new();
-    static TRIGGER: OnceLock<Option<Regex>> = OnceLock::new();
-    let mut facts = Facts::default();
-    let (Some(type_decl), Some(method), Some(trigger)) = (
-        regex(
-            &TYPE,
-            r"(?im)^\s*(@isTest\s+)?(?:(?:public|private|protected|global|virtual|abstract|with sharing|without sharing|inherited sharing|static)\s+)*(class|interface|enum)\s+(\w+)(?:\s+extends\s+(\w+))?(?:\s+implements\s+([\w\s,.]+?))?\s*\{",
-        ),
-        regex(
-            &METHOD,
-            r"(?im)^\s*(@isTest\s+)?(?:(?:public|private|protected|global|static|override|virtual|abstract|testmethod|webservice)\s+)+[\w<>,.\[\]\s]*?\b(\w+)\s*\([^;{]*\)\s*\{",
-        ),
-        regex(&TRIGGER, r"(?im)^\s*trigger\s+(\w+)\s+on\s+(\w+)"),
-    ) else {
-        return facts;
-    };
-    let mut declarations: Vec<ApexDeclaration> = Vec::new();
-    for found in type_decl.captures_iter(text) {
-        let (Some(whole), Some(keyword), Some(name)) = (found.get(0), found.get(2), found.get(3))
-        else {
-            continue;
-        };
-        let kind = match keyword.as_str().to_ascii_lowercase().as_str() {
-            "interface" => SymKind::Iface,
-            "enum" => SymKind::Enum,
-            _ => SymKind::Class,
-        };
-        let supertypes = found
-            .get(5)
-            .map(|list| {
-                list.as_str()
-                    .split(',')
-                    .map(|item| item.trim().to_owned())
-                    .filter(|item| !item.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        declarations.push(ApexDeclaration {
-            offset: whole.start() + whole.as_str().len() - whole.as_str().trim_start().len(),
-            kind,
-            name: name.as_str().to_owned(),
-            test: found.get(1).is_some(),
-            base: found.get(4).map(|base| base.as_str().to_owned()),
-            supertypes,
-        });
-    }
-    for found in method.captures_iter(text) {
-        let (Some(whole), Some(name)) = (found.get(0), found.get(2)) else {
-            continue;
-        };
-        let name = name.as_str();
-        if C_LIKE_KEYWORDS.contains(&name.to_ascii_lowercase().as_str()) {
-            continue;
-        }
-        let test =
-            found.get(1).is_some() || whole.as_str().to_ascii_lowercase().contains("testmethod");
-        declarations.push(ApexDeclaration {
-            offset: whole.start() + whole.as_str().len() - whole.as_str().trim_start().len(),
-            kind: SymKind::Method,
-            name: name.to_owned(),
-            test,
-            base: None,
-            supertypes: Vec::new(),
-        });
-    }
-    declarations.sort_by_key(|declaration| declaration.offset);
-    for ApexDeclaration {
-        offset,
-        kind,
-        name,
-        test,
-        base,
-        supertypes,
-    } in declarations
-    {
-        let line = line_of(text, offset);
-        let header = text[offset..].lines().next().unwrap_or_default();
-        let id = push_symbol(&mut facts, kind, &name, line, header.trim_end_matches('{'));
-        facts.symbols[id as usize].end_line = block_end(text, offset);
-        let inherited_test = facts.symbols[id as usize]
-            .parent
-            .is_some_and(|parent| facts.symbols[parent as usize].flags & FLAG_TEST != 0);
-        if test || inherited_test {
-            facts.symbols[id as usize].flags |= FLAG_TEST;
-        }
-        if kind == SymKind::Method
-            && let Some(parent) = facts.symbols[id as usize].parent
-        {
-            facts.symbols[id as usize].owner = facts.symbols[parent as usize].name;
-        }
-        if let Some(base) = base {
-            push_ref(&mut facts, RefKind::Inherit, &base, None, line);
-        }
-        for supertype in supertypes {
-            push_ref(&mut facts, RefKind::Implement, &supertype, None, line);
-        }
-    }
-    for found in trigger.captures_iter(text) {
-        let (Some(whole), Some(name)) = (found.get(0), found.get(1)) else {
-            continue;
-        };
-        let line = line_of(text, whole.start());
-        let id = push_symbol(
-            &mut facts,
-            SymKind::Fn,
-            name.as_str(),
-            line,
-            whole.as_str().trim(),
-        );
-        facts.symbols[id as usize].end_line = block_end(text, whole.start());
-        facts.symbols[id as usize].flags |= FLAG_ENTRY;
-    }
-    facts.symbols.sort_by_key(|symbol| symbol.line);
-    reparent(&mut facts);
-    c_like_calls(&mut facts, &strip_c_comments(text), true);
-    facts
-}
-
-/// Parents by line containment after symbols were sorted.
-fn reparent(facts: &mut Facts) {
-    for index in 0..facts.symbols.len() {
-        let (line, end) = (facts.symbols[index].line, facts.symbols[index].end_line);
-        facts.symbols[index].parent = (0..index)
-            .rev()
-            .find(|&other| {
-                let other = &facts.symbols[other];
-                other.line <= line && end <= other.end_line && other.kind() != SymKind::Method
-            })
-            .map(|other| other as u32);
-    }
-}
 
 /// Blanks `//` and `/* */` comments and string contents, keeping offsets and lines.
 fn strip_c_comments(text: &str) -> String {
@@ -873,34 +700,6 @@ mod tests {
             })
             .collect();
         (symbols, refs)
-    }
-
-    #[test]
-    fn apex_classes_methods_tests_and_calls() {
-        let text = "@isTest\npublic with sharing class StoreTest extends BaseTest implements Schedulable {\n    static testMethod void opens() {\n        Store s = new Store();\n        s.open('x'); // helper(1)\n        System.assert(StoreService.count() > 0);\n    }\n}\n";
-        let (symbols, refs) = summary(&apex(text));
-        assert_eq!(
-            symbols,
-            [
-                "class StoreTest 1-8 <- f1",
-                "method opens 3-7 <StoreTest f1"
-            ]
-        );
-        assert_eq!(
-            refs,
-            [
-                "1 Inherit BaseTest",
-                "1 Implement Schedulable",
-                "4 Call Store",
-                "5 Call s.open",
-                "6 Call System.assert",
-                "6 Call StoreService.count"
-            ]
-        );
-        let (symbols, _) = summary(&apex(
-            "trigger AccountTrigger on Account (before insert) {\n    AccountService.handle(Trigger.new);\n}\n",
-        ));
-        assert_eq!(symbols, ["fn AccountTrigger 1-3 <- f2"]);
     }
 
     #[test]
