@@ -440,7 +440,7 @@ An agent goes from `find` (ranked hits) over `show` (one card) to reading the so
 6. Identifier lists and explicit requests for both operations favor multiple locations and any connecting paths over a single source excerpt.
 7. Indented source and neighbours stay under the first hit's file in text. When the full signature of a leading hit does not fit, that hit and all after it are named by location only: rank order and the count of omitted hits stay exact, and a larger budget only adds facts.
 
-- Connections (`~` lines without a clear top hit): at most two directed paths of at most 3 edges between the 6 leading hits, over `calls`, `tests`, `inherits`, `implements`, `mentions`, `references`, `runs` and `queries`; those joining most hits come first. `>site` is the line of the relation in the node before. A search visits at most 512 nodes per hit.
+- Connections (`~` lines without a clear top hit): at most two directed paths of at most 3 edges between the 6 leading hits, over `calls`, `tests`, `inherits`, `implements`, `mentions`, `references`, `runs` and `queries`; those joining most hits come first, then the shorter, the more certain and the one between better hits. `>site` is the line of the relation in the node before. A search visits at most 512 nodes per hit.
 - Source of a clear top hit: a body of at most 8 non-empty lines whole, otherwise its first 4 lines and up to 4 lines naming a query word, then `+N lines`. When no later line matches, a three-line `condition`, `?`, `:` sequence can fill the gap. Each line is clipped to 100 characters.
 - Setup evidence (`<t3`): the writer is a unique direct assignment in `before`, `beforeAll` or `beforeEach` of a JavaScript or TypeScript suite that has a name and contains the test.
 

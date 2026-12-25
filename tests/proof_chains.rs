@@ -115,3 +115,96 @@ fn chains_cross_from_configuration_to_scripts() -> Result<(), Box<dyn Error>> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+fn path(root: &std::path::Path, from: &str, to: &str) -> Result<String, Box<dyn Error>> {
+    let output = support::command(BINARY, root)
+        .args(["path", from, to, "-C"])
+        .arg(root)
+        .output()?;
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// A preview in `find` stops after some nodes and three steps; `path` finds what lies behind.
+#[test]
+fn path_reaches_what_the_preview_of_find_leaves_out() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("proof-chains-limits")?;
+    fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.23\n")?;
+    let write = |callees: usize| -> std::io::Result<()> {
+        let mut source = String::from("package app\n\nfunc openIngress() {\n");
+        for index in 0..callees {
+            source.push_str(&format!("\tstep{index}()\n"));
+        }
+        source.push_str("\tcloseEgress()\n}\n\n");
+        for index in 0..callees {
+            source.push_str(&format!("func step{index}() {{}}\n"));
+        }
+        source.push_str("func closeEgress() {}\n");
+        fs::write(root.join("app.go"), source)
+    };
+    let find = || -> Result<String, Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .args(["find", "openIngress", "closeEgress", "-C"])
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let previews = |text: &str| {
+        text.lines()
+            .any(|line| line.starts_with("~ openIngress") && line.contains(" closeEgress "))
+    };
+    // The start counts as visited: the 512th node is the last one a preview sees.
+    for (callees, previewed) in [(509, true), (510, true), (511, false), (512, false)] {
+        write(callees)?;
+        let text = find()?;
+        assert_eq!(previews(&text), previewed, "{callees}: {text}");
+        assert!(!text.contains("no path"), "{text}");
+        let site = callees + 4;
+        assert!(
+            path(&root, "openIngress", "closeEgress")?.contains(&format!(" >{site}\n")),
+            "{callees}"
+        );
+    }
+    fs::write(
+        root.join("app.go"),
+        "package app\n\nfunc openIngress() { a() }\n\nfunc a() { b() }\n\nfunc b() { c() }\n\nfunc c() { closeEgress() }\n\nfunc closeEgress() {}\n",
+    )?;
+    assert!(!previews(&find()?), "four steps are no preview");
+    assert_eq!(
+        path(&root, "openIngress", "closeEgress")?,
+        ". openIngress app.go:3\n> a :5 >3\n> b :7 >5\n> c :9 >7\n> closeEgress :11 >9\n"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The shortest dependency path is no proof of a run: its conditions stand beside each other.
+#[test]
+fn a_path_shows_conditions_that_exclude_each_other() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("proof-chains-guards")?;
+    fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.23\n")?;
+    let short = "func Start(on bool) {\n\tif on {\n\t\tshort(on)\n\t}\n\tlong()\n}\n\nfunc short(on bool) {\n\tif !on {\n\t\tEffect()\n\t}\n}\n\n";
+    let rest = "func long() { longer() }\n\nfunc longer() { Effect() }\n\nfunc Effect() {}\n";
+    fs::write(root.join("app.go"), format!("package app\n\n{short}{rest}"))?;
+    assert_eq!(
+        path(&root, "Start", "Effect")?,
+        ". Start app.go:3\n> short :10 >5 if on\n> Effect :20 >12 if !on\n"
+    );
+    // The longer route stays reachable step by step, and becomes the answer without the short one.
+    assert_eq!(
+        path(&root, "Start", "longer")? + &path(&root, "longer", "Effect")?,
+        ". Start app.go:3\n> long :16 >7\n> longer :18 >16\n. longer app.go:18\n> Effect :20 >18\n"
+    );
+    fs::write(
+        root.join("app.go"),
+        format!(
+            "package app\n\n{}{rest}",
+            short.replace("\t\tEffect()\n", "")
+        ),
+    )?;
+    assert_eq!(
+        path(&root, "Start", "Effect")?,
+        ". Start app.go:3\n> long :15 >7\n> longer :17 >15\n> Effect :19 >17\n"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

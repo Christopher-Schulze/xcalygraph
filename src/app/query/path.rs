@@ -234,7 +234,12 @@ pub fn chains(index: &Index, filter: &Filter, hits: &[u32], limit: usize) -> Vec
             chain.1.len(),
             chain.1.iter().filter(|link| !link.exact).count(),
             rank(chain.0),
-            chain.1.iter().map(|link| link.node).collect::<Vec<_>>(),
+            // The better hit first, declaration order only among equals.
+            chain
+                .1
+                .iter()
+                .map(|link| (rank(link.node), link.node))
+                .collect::<Vec<_>>(),
         )
     });
     let mut chosen: Vec<(u32, Vec<Link>)> = Vec::new();
