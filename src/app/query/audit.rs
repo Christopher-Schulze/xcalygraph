@@ -9,6 +9,7 @@ use crate::domain::facts::Coverage;
 use crate::domain::facts::{
     EnvSource, FLAG_DECLARATION, FLAG_ENTRY, FLAG_GENERATED, FLAG_TEST, SymKind,
 };
+use crate::domain::filetype::FileType;
 use crate::domain::graph::{EdgeKind, is_env_definition, is_env_read};
 use crate::domain::history::History;
 use crate::domain::role::Role;
@@ -217,6 +218,10 @@ fn implicit(name: &str) -> bool {
             | "readResolve"
             | "writeReplace"
             | "readObjectNoData"
+            | "toJSON"
+            | "toString"
+            | "valueOf"
+            | "then"
     ) || (name.starts_with("__") && name.ends_with("__"))
 }
 
@@ -232,7 +237,9 @@ fn called_implicitly(index: &Index, node: u32) -> bool {
     }
     let signature = index.string(symbol.signature);
     if signature.contains("@Override")
-        || signature.split_whitespace().any(|word| word == "override")
+        || signature
+            .split_whitespace()
+            .any(|word| matches!(word, "override" | "abstract"))
     {
         return true;
     }
@@ -262,7 +269,13 @@ pub fn render(
         );
     }
     let owners = member_owners(index);
-    let (dead, unused) = unreferenced(index, filter, &owners);
+    let Unreferenced {
+        mut dead,
+        unused,
+        own_file,
+    } = unreferenced(index, filter, &owners);
+    let mut outer = Outer::new(index, root);
+    dead.retain(|&node| !outer.may_call(node));
     section(
         &mut writer,
         "dead",
@@ -276,6 +289,14 @@ pub fn render(
         unused
             .iter()
             .map(|&node| symbol_fact(index, node, "unused"))
+            .collect(),
+    );
+    section(
+        &mut writer,
+        "own-file",
+        own_file
+            .iter()
+            .map(|&node| symbol_fact(index, node, "own-file"))
             .collect(),
     );
     section(&mut writer, "cycles", cycles(index, filter));
@@ -333,13 +354,165 @@ fn member_owners(index: &Index) -> HashMap<u32, u32> {
     owners
 }
 
-/// Private symbols without any incoming edge (dead candidates) and exported symbols without
-/// incoming edges from other files (unused exports).
-fn unreferenced(
-    index: &Index,
-    filter: &Filter,
-    owners: &HashMap<u32, u32>,
-) -> (Vec<u32>, Vec<u32>) {
+struct Unreferenced {
+    /// Private symbols without any incoming edge.
+    dead: Vec<u32>,
+    /// Exports that nothing uses.
+    unused: Vec<u32>,
+    /// Exports that only their own file uses: the export is needless, not the code.
+    own_file: Vec<u32>,
+}
+
+/// What code outside of the root can call or extend: seen in the source of the few candidates.
+struct Outer<'a> {
+    index: &'a Index,
+    root: &'a std::path::Path,
+    source: Option<(String, Vec<String>)>,
+}
+
+impl<'a> Outer<'a> {
+    fn new(index: &'a Index, root: &'a std::path::Path) -> Self {
+        Self {
+            index,
+            root,
+            source: None,
+        }
+    }
+
+    fn lines(&mut self, node: u32) -> &[String] {
+        let path = self.index.path_of(node);
+        if self.source.as_ref().is_none_or(|(known, _)| known != path) {
+            let content =
+                crate::infra::scan::read_source(&self.root.join(path)).unwrap_or_default();
+            let text = String::from_utf8_lossy(&content);
+            let lines = text.lines().map(str::to_owned).collect();
+            self.source = Some((path.to_owned(), lines));
+        }
+        self.source.as_ref().map_or(&[], |(_, lines)| lines)
+    }
+
+    /// Whether a framework or another package can reach a symbol without a word in the root: a
+    /// method that is not private in a type with a base class or trait from outside may override
+    /// one of it, an interface inside of `declare module` extends a type of another package.
+    fn may_call(&mut self, node: u32) -> bool {
+        let Some(symbol) = self.index.derived.symbol_at(node as usize) else {
+            return false;
+        };
+        let signature = self.index.string(symbol.signature);
+        if symbol.kind() == SymKind::Method {
+            let private = signature
+                .split('(')
+                .next()
+                .is_some_and(|head| head.split_whitespace().any(|word| word == "private"));
+            return !private && symbol.parent != u32::MAX && self.has_outer_base(symbol.parent, 0);
+        }
+        if !matches!(symbol.kind(), SymKind::Iface | SymKind::Alias) {
+            return false;
+        }
+        let line = symbol.line as usize;
+        let lines = self.lines(node);
+        let width = |text: &str| text.len() - text.trim_start().len();
+        let Some(own) = lines.get(line - 1).map(|text| width(text)) else {
+            return false;
+        };
+        let around = lines[..line - 1]
+            .iter()
+            .rev()
+            .find(|text| !text.trim().is_empty() && width(text) < own);
+        around.is_some_and(|text| {
+            text.trim_start().starts_with("declare module")
+                || text.trim_start().starts_with("declare global")
+        })
+    }
+
+    fn has_outer_base(&mut self, class: u32, depth: usize) -> bool {
+        const DEPTH: usize = 8;
+        let index = self.index;
+        let Some(symbol) = index.derived.symbol_at(class as usize) else {
+            return false;
+        };
+        let inner: Vec<u32> = index
+            .derived
+            .outgoing(class)
+            .iter()
+            .filter(|edge| matches!(edge.kind(), EdgeKind::Inherits | EdgeKind::Implements))
+            .map(|edge| edge.node)
+            .collect();
+        let known: HashSet<&str> = inner
+            .iter()
+            .filter_map(|&node| index.derived.symbol_at(node as usize))
+            .map(|symbol| index.string(symbol.name))
+            .collect();
+        let mut bases = base_names(index.string(symbol.signature));
+        if index.file_of(class).file_type() == Some(FileType::Php) {
+            let (from, to) = (symbol.line as usize, symbol.end_line as usize);
+            // `use ResetsPasswords;` inside of the class
+            let traits = self.lines(class).iter().take(to).skip(from);
+            let traits = traits.filter_map(|text| text.trim().strip_prefix("use "));
+            for list in traits.filter(|list| !list.contains('(')) {
+                let names = list.split([';', '{']).next().unwrap_or("").split(',');
+                bases.extend(names.map(|name| last_name(name).to_owned()));
+            }
+        }
+        bases
+            .iter()
+            .any(|base| !known.contains(base.as_str()) && base != "object")
+            || depth < DEPTH
+                && inner
+                    .into_iter()
+                    .any(|base| base != class && self.has_outer_base(base, depth + 1))
+    }
+}
+
+/// `Page` of `\Filament\Pages\Page<T>`
+fn last_name(name: &str) -> &str {
+    let name = name.trim().split(['<', '(', '[', ' ']).next().unwrap_or("");
+    name.rsplit(['\\', '.', ':']).next().unwrap_or(name)
+}
+
+/// The types that the head of a class names behind `extends`, `:`, `<` or in brackets.
+fn base_names(signature: &str) -> Vec<String> {
+    let head = signature.split('{').next().unwrap_or(signature);
+    let mut lists: Vec<&str> = Vec::new();
+    for word in [" extends ", " implements ", " with "] {
+        if let Some((_, rest)) = head.split_once(word) {
+            let end = [" implements ", " with ", " where "]
+                .iter()
+                .filter_map(|word| rest.find(word))
+                .min();
+            lists.push(&rest[..end.unwrap_or(rest.len())]);
+        }
+    }
+    if lists.is_empty() {
+        if let Some((_, rest)) = head.split_once(" : ").or_else(|| head.split_once(": ")) {
+            lists.push(rest.split(" where ").next().unwrap_or(rest));
+        } else if let Some((_, rest)) = head.split_once(" < ") {
+            lists.push(rest);
+        } else if head.trim_start().starts_with("class ")
+            && let Some((_, rest)) = head.split_once('(')
+        {
+            lists.push(rest.rsplit_once(')').map_or(rest, |(list, _)| list));
+        }
+    }
+    // Commas inside of `Map<K, V>` separate no bases.
+    let mut names = Vec::new();
+    for list in lists {
+        let mut depth = 0_i32;
+        for part in list.split(|ch: char| {
+            depth += i32::from(ch == '<') - i32::from(ch == '>');
+            ch == ',' && depth == 0
+        }) {
+            let name = last_name(part);
+            if !name.is_empty() && !part.contains('=') {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> Unreferenced {
+    let mut own_file = Vec::new();
     let mut dead = Vec::new();
     let mut unused = Vec::new();
     let mut seen_interfaces = HashSet::new();
@@ -362,7 +535,7 @@ fn unreferenced(
             )
             || index.file_of(node).role() != Role::Src
             // SQL functions are called from SQL text, which yields no call edges.
-            || index.file_of(node).file_type() == Some(crate::domain::filetype::FileType::Sql)
+            || index.file_of(node).file_type() == Some(FileType::Sql)
             || implicit(index.string(symbol.name))
             || !filter.symbol(index, symbol)
             || implements_supertype(index, node, owners)
@@ -422,7 +595,14 @@ fn unreferenced(
                     })
                 }))
         {
-            unused.push(node);
+            let used = incoming().any(|edge| edge.node != node);
+            // Python has no export: a name of a module is only of interest where nothing uses it.
+            let python = index.file_of(node).file_type() == Some(FileType::Python);
+            match used {
+                false => unused.push(node),
+                true if !python => own_file.push(node),
+                true => {}
+            }
         }
     }
     let by_path = |nodes: &mut Vec<u32>| {
@@ -435,7 +615,12 @@ fn unreferenced(
     };
     by_path(&mut dead);
     by_path(&mut unused);
-    (dead, unused)
+    by_path(&mut own_file);
+    Unreferenced {
+        dead,
+        unused,
+        own_file,
+    }
 }
 
 /// Whether a member of the type is an entrypoint or test (`Program` with `static Main`).
@@ -474,8 +659,7 @@ fn declared_by_abstract_type(index: &Index, node: u32) -> bool {
 }
 
 /// Languages whose `exported` marks a deliberate public API (unused exports make sense).
-fn export_semantics(file_type: Option<crate::domain::filetype::FileType>) -> bool {
-    use crate::domain::filetype::FileType;
+fn export_semantics(file_type: Option<FileType>) -> bool {
     matches!(
         file_type,
         Some(
@@ -528,12 +712,30 @@ fn cycles(index: &Index, filter: &Filter) -> Vec<AuditFact> {
     lines
 }
 
+/// `CHANGELOG.md`, `HISTORY.md`, `docs/MIGRATION.md`: documents about earlier states.
+fn tells_history(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_uppercase();
+    [
+        "CHANGELOG",
+        "CHANGES",
+        "HISTORY",
+        "NEWS",
+        "RELEASE",
+        "MIGRAT",
+        "UPGRAD",
+    ]
+    .iter()
+    .any(|start| name.starts_with(start))
+}
+
 fn stale(index: &Index, filter: &Filter, root: &std::path::Path) -> Vec<AuditFact> {
     let mut lines: Vec<(String, u32, String)> = index
         .derived
         .stale()
         .iter()
         .filter(|record| filter.file(index, index.file_of(record[0])))
+        // What was removed belongs into a change log.
+        .filter(|record| !tells_history(index.path_of(record[0])))
         .map(|record| {
             (
                 index.path_of(record[0]).to_owned(),
@@ -799,4 +1001,27 @@ fn hotspots(index: &Index, filter: &Filter, history: &History) -> Vec<AuditFact>
         .take(HOTSPOTS)
         .map(|(_, _, fact)| fact)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base_names;
+
+    #[test]
+    fn the_bases_of_a_class_are_read() {
+        for (signature, expected) in [
+            (
+                "final class A extends \\X\\Page implements B, C",
+                "Page B C",
+            ),
+            ("class A(Base, metaclass=M):", "Base"),
+            ("public class A : Base<int, K>, IDo", "Base IDo"),
+            ("class A < Base", "Base"),
+            ("class A extends B<K, V> with C", "B C"),
+            ("class A", ""),
+            ("interface A", ""),
+        ] {
+            assert_eq!(base_names(signature).join(" "), expected, "{signature}");
+        }
+    }
 }

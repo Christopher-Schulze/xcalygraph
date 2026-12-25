@@ -126,8 +126,8 @@ fn impact_passes_through_generated_code() -> Result<(), Box<dyn Error>> {
     };
     let text = ask(&["impact", "protos/shop.proto:6"])?;
     for line in [
-        "< 1 chargeCard checkout/main.go:9? >10\n",
-        "< 1 payNow web/main.go:9? >10\n",
+        "< 1 chargeCard checkout/main.go:9? >10 ignores error\n",
+        "< 1 payNow web/main.go:9? >10 ignores error\n",
         "! generated from it: checkout/genproto/shop_grpc.pb.go +1\n",
     ] {
         assert!(text.contains(line), "{line}: {text}");

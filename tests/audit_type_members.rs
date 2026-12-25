@@ -51,17 +51,19 @@ fn exported_type_audit_follows_members_without_hiding_local_only_exports()
                 String::from_utf8_lossy(&output.stderr)
             );
             let text = String::from_utf8(output.stdout)?;
-            for (name, unused) in [
-                ("Used", false),
-                ("LocalOnly", true),
-                ("RecursiveOnly", true),
-                ("Unused", true),
+            for (name, section) in [
+                ("Used", None),
+                ("LocalOnly", Some("own-file")),
+                ("RecursiveOnly", Some("unused")),
+                ("Unused", Some("unused")),
             ] {
-                let found = text.lines().any(|line| {
-                    line.contains("\"rel\":\"unused\"")
-                        && line.contains(&format!("\"name\":\"model.{name}\""))
+                let found = ["dead", "unused", "own-file"].into_iter().find(|section| {
+                    text.lines().any(|line| {
+                        line.contains(&format!("\"rel\":\"{section}\""))
+                            && line.contains(&format!("\"name\":\"model.{name}\""))
+                    })
                 });
-                assert_eq!(found, unused, "{extension} {flags:?} {name}: {text}");
+                assert_eq!(found, section, "{extension} {flags:?} {name}: {text}");
             }
         }
     }

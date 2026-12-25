@@ -397,3 +397,83 @@ fn tests_say_what_they_check() -> Result<(), Box<dyn Error>> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Which caller loses the error? The word follows an edit of the caller.
+#[test]
+fn callers_say_what_they_do_with_a_failure() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("proof-chains-failures")?;
+    fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.23\n")?;
+    let source = "package app\n\nfunc save(a int) error { return nil }\n\nfunc loses(on bool) {\n\tif on {\n\t\t_ = save(1)\n\t}\n}\n\nfunc passes() error {\n\tif err := save(1); err != nil {\n\t\treturn err\n\t}\n\treturn nil\n}\n\nfunc handles() {\n\tif err := save(1); err != nil {\n\t\tprintln(err)\n\t}\n}\n\nfunc both() error {\n\t_ = save(1)\n\treturn save(2)\n}\n";
+    fs::write(root.join("app.go"), source)?;
+    let ask = |args: &[&str]| -> Result<String, Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .args(args)
+            .arg("-C")
+            .arg(&root)
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let text = ask(&["show", "save"])?;
+    for line in [
+        "< loses app.go:7 if on, ignores error\n",
+        "< passes :12\n",
+        "< handles :19 handles error\n",
+        "< both :25,26\n",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert!(ask(&["impact", "save"])?.contains(" >7 if on, ignores error\n"));
+    assert!(path(&root, "loses", "save")?.ends_with(" >7 if on, ignores error\n"));
+    fs::write(
+        root.join("app.go"),
+        source.replace("println(err)", "return"),
+    )?;
+    let text = ask(&["show", "save"])?;
+    assert!(text.contains("< handles :19 handles error\n"), "{text}");
+    fs::write(
+        root.join("app.go"),
+        source.replace("println(err)", "panic(err)"),
+    )?;
+    let text = ask(&["show", "save"])?;
+    assert!(text.contains("< handles :19 exits on error\n"), "{text}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// What code outside of the root can call is no dead code, and an export that its own file uses is
+/// only a needless export.
+#[test]
+fn audit_keeps_what_a_framework_can_call() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("proof-chains-audit")?;
+    fs::write(
+        root.join("Stats.php"),
+        "<?php\nnamespace App;\n\nuse Filament\\Widget;\n\nclass Stats extends Widget\n{\n    protected function getStats(): array { return []; }\n    private function lost(): array { return []; }\n}\n\nclass Own\n{\n    use Outside;\n    protected function rules(): array { return []; }\n}\n\nclass Alone\n{\n    protected function gone(): array { return []; }\n}\n",
+    )?;
+    fs::write(
+        root.join("a.ts"),
+        "export function used() { return inner() }\nexport function inner() { return 1 }\nexport function never() { return 2 }\ndeclare module 'x' {\n  interface Vars { a: string }\n}\ninterface Lost { a: string }\n",
+    )?;
+    fs::write(root.join("b.ts"), "import { used } from './a'\nused()\n")?;
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# 1.0\n\nRemoved `App.oldName()`.\n",
+    )?;
+    fs::write(root.join("README.md"), "# App\n\nCall `App.oldName()`.\n")?;
+    let output = support::command(BINARY, &root)
+        .args(["audit", "-C"])
+        .arg(&root)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    for name in ["Stats.lost", "Alone.gone", "a.Lost"] {
+        assert!(text.contains(name), "{name}: {text}");
+    }
+    for name in ["getStats", "rules", "Vars", "CHANGELOG"] {
+        assert!(!text.contains(name), "{name}: {text}");
+    }
+    assert!(
+        text.contains("unused\na.never a.ts:3\nown-file\na.inner a.ts:2\n"),
+        "{text}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

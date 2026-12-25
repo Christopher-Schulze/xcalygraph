@@ -52,32 +52,14 @@ pub fn check(
     line: u32,
     name: &str,
 ) -> Option<Check> {
-    let lexer = match file_type {
-        #[cfg(feature = "lang-python")]
-        FileType::Python => super::fast::lexer::Lexer::new_py(source.as_bytes()),
-        #[cfg(feature = "lang-ruby")]
-        FileType::Ruby => super::fast::lexer::Lexer::new_rb(source.as_bytes()),
-        _ => site_guards::lexer(file_type, source.as_bytes())?,
-    };
-    let words = Paired::new(source, lexer);
-    let within = (0..words.count()).filter(|&at| body.contains(&words.line(at)));
-    let start = within.clone().next()?;
-    let end = within.max()? + 1;
-    let reader = Reader {
-        words,
-        file_type,
-        start,
-        end,
-    };
-    let sites: Vec<usize> = (start..end)
-        .filter(|&at| reader.words.line(at) == line && reader.words.at(at) == name)
-        .collect();
-    let site = *sites.first()?;
+    let reader = Reader::new(file_type, source, body)?;
+    let site = reader.sites(line, name).next()?;
     let reader = reader.narrowed(site)?;
     reader.read(site)
 }
 
-struct Reader<'t> {
+/// The tokens of a function, for questions about one of its calls.
+pub(super) struct Reader<'t> {
     words: Paired<'t>,
     file_type: FileType,
     start: usize,
@@ -123,8 +105,52 @@ fn throws(word: &str) -> bool {
     lower.contains("raises") || lower.contains("throw") || lower == "raise_error"
 }
 
+impl<'t> Reader<'t> {
+    pub(super) fn new(file_type: FileType, source: &'t str, body: Range<u32>) -> Option<Self> {
+        let lexer = match file_type {
+            #[cfg(feature = "lang-python")]
+            FileType::Python => super::fast::lexer::Lexer::new_py(source.as_bytes()),
+            #[cfg(feature = "lang-ruby")]
+            FileType::Ruby => super::fast::lexer::Lexer::new_rb(source.as_bytes()),
+            _ => site_guards::lexer(file_type, source.as_bytes())?,
+        };
+        let words = Paired::new(source, lexer);
+        let within = (0..words.count()).filter(|&at| body.contains(&words.line(at)));
+        let start = within.clone().next()?;
+        let end = within.max()? + 1;
+        Some(Self {
+            words,
+            file_type,
+            start,
+            end,
+        })
+    }
+
+    /// The tokens of a line that spell a name.
+    pub(super) fn sites(&self, line: u32, name: &str) -> impl Iterator<Item = usize> {
+        (self.start..self.end)
+            .filter(move |&at| self.words.line(at) == line && self.words.at(at) == name)
+    }
+
+    pub(super) fn at(&self, at: usize) -> &'t str {
+        self.words.at(at)
+    }
+
+    pub(super) fn before(&self, at: usize, steps: usize) -> &'t str {
+        self.words.before(at, steps)
+    }
+
+    pub(super) fn behind(&self, at: usize) -> usize {
+        self.words.behind(at)
+    }
+
+    pub(super) fn end(&self) -> usize {
+        self.end
+    }
+}
+
 impl Reader<'_> {
-    fn is(&self, at: usize, words: &[&str]) -> bool {
+    pub(super) fn is(&self, at: usize, words: &[&str]) -> bool {
         words.contains(&self.words.at(at))
     }
 
@@ -151,14 +177,14 @@ impl Reader<'_> {
     }
 
     /// The bracket around a token, inside of the test.
-    fn around(&self, at: usize) -> Option<usize> {
+    pub(super) fn around(&self, at: usize) -> Option<usize> {
         (self.start..at)
             .rev()
             .find(|&open| self.words.opens(open) && self.words.behind(open) > at)
     }
 
     /// The first token of the receiver chain in front of a call: `client` of `client.api.get(`.
-    fn chain_start(&self, site: usize) -> usize {
+    pub(super) fn chain_start(&self, site: usize) -> usize {
         let mut at = site;
         while at > self.start {
             let sign = self.words.at(at - 1);
@@ -188,21 +214,21 @@ impl Reader<'_> {
             }
             at = before;
             // `$client`
-            if at > self.start && self.is(at - 1, &["$", "@"]) {
+            if at > self.start && self.is(at.wrapping_sub(1), &["$", "@"]) {
                 at -= 1;
             }
         }
-        while at > self.start && self.is(at - 1, &PREFIXES) {
+        while at > self.start && self.is(at.wrapping_sub(1), &PREFIXES) {
             at -= 1;
         }
-        if at > self.start && self.is(at - 1, &["new", "$"]) {
+        if at > self.start && self.is(at.wrapping_sub(1), &["new", "$"]) {
             at -= 1;
         }
         at
     }
 
     /// The token behind the call and everything chained to it.
-    fn chain_end(&self, site: usize) -> usize {
+    pub(super) fn chain_end(&self, site: usize) -> usize {
         let mut at = site + 1;
         loop {
             if self.is(at, &["!"]) && self.file_type == FileType::Rust {
@@ -220,7 +246,7 @@ impl Reader<'_> {
     }
 
     /// Whether a statement starts at a token.
-    fn starts(&self, at: usize) -> bool {
+    pub(super) fn starts(&self, at: usize) -> bool {
         at <= self.start
             || matches!(self.words.before(at, 1), ";" | "{" | "}")
             || self.words.line(at) > self.words.line(at - 1)
@@ -229,7 +255,7 @@ impl Reader<'_> {
             || self.words.before(at, 1) == ":" && self.file_type == FileType::Python
     }
 
-    fn ends(&self, at: usize) -> bool {
+    pub(super) fn ends(&self, at: usize) -> bool {
         at >= self.end
             || matches!(self.words.at(at), ";" | "}")
             || self.words.line(at) > self.words.line(at - 1) && self.words.at(at) != "."
@@ -356,7 +382,10 @@ impl Reader<'_> {
                 while let Some(open) = self.around(inner).filter(|&open| open > first) {
                     let callee = self.words.before(open, 1);
                     let called = self.words.is_word(open - 1)
-                        && !self.is(open - 1, &["assert", "not", "and", "or", "in", "is"]);
+                        && !self.is(
+                            open.wrapping_sub(1),
+                            &["assert", "not", "and", "or", "in", "is"],
+                        );
                     if !self.is(open, &["("]) || called && !KEEPERS.contains(&callee) {
                         return Some(None);
                     }
@@ -384,7 +413,9 @@ impl Reader<'_> {
             if !self.is(open, &["("]) {
                 return Some(None);
             }
-            if !self.words.is_word(open - 1 - bang.min(open - 1)) || self.is(open - 1, &["if"]) {
+            if !self.words.is_word(open - 1 - bang.min(open - 1))
+                || self.is(open.wrapping_sub(1), &["if"])
+            {
                 inner = open;
                 continue;
             }
@@ -404,7 +435,7 @@ impl Reader<'_> {
             if self.file_type == FileType::Go
                 && (open..close).any(|at| {
                     self.is(at, &["t", "tb"])
-                        && self.is(at - 1, &["(", ","])
+                        && self.is(at.wrapping_sub(1), &["(", ","])
                         && self.is(at + 1, &[")", ","])
                 })
             {

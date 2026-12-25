@@ -39,6 +39,7 @@ mod csharp_routes;
 mod csharp_values;
 #[cfg(feature = "lang-csharp")]
 pub use csharp_values::property_of;
+pub mod call_outcomes;
 mod css;
 #[cfg(feature = "lang-dart")]
 mod dart_routes;

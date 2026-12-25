@@ -1,5 +1,6 @@
 //! `show`: the card of one symbol or file (`docs/documentation.md`, Query semantics).
 
+use crate::extract::call_outcomes::outcome;
 use crate::extract::site_guards::guards;
 use crate::extract::test_checks::{Check, check};
 use std::collections::{HashMap, HashSet};
@@ -850,7 +851,42 @@ fn condition(
     };
     let repeats = repeats.iter().filter_map(|&line| u32::try_from(line).ok());
     let lines: Vec<u32> = std::iter::once(line).chain(repeats).collect();
-    condition_at(index, writer, caller, &lines, index.string(used.name))
+    let name = index.string(used.name);
+    let condition = condition_at(index, writer, caller, &lines, name);
+    let failure = failure(
+        index,
+        writer,
+        caller,
+        &lines,
+        name,
+        index.string(used.signature),
+    );
+    match (condition, failure) {
+        (Some(condition), Some(failure)) => Some(format!("{condition}, {failure}")),
+        (condition, failure) => condition.or(failure.map(str::to_owned)),
+    }
+}
+
+/// What a caller does with the failure of a call, if all its lines do the same.
+fn failure(
+    index: &Index,
+    writer: &mut Writer,
+    caller: u32,
+    lines: &[u32],
+    name: &str,
+    signature: &str,
+) -> Option<&'static str> {
+    let body = match index.node(caller) {
+        Node::Symbol(symbol) => symbol.line..symbol.end_line + 1,
+        Node::File(_) => 1..u32::MAX,
+    };
+    let file_type = index.file_of(caller).file_type()?;
+    let source = writer.source(index.path_of(caller))?;
+    let mut found = lines
+        .iter()
+        .map(|&line| outcome(file_type, source, body.clone(), line, name, signature));
+    let first = found.next()??;
+    found.all(|other| other == Some(first)).then_some(first)
 }
 
 /// The condition that all these lines of `node`, which name `name`, have in common.

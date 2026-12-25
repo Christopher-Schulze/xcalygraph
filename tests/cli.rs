@@ -1952,7 +1952,7 @@ fn test_owner_dispatch_stays_inferred_and_never_licenses_a_reverse_call() -> Tes
     let result = run_in(&root, &index, &args)?;
     assert_eq!(
         String::from_utf8(result.stdout)?,
-        ". sendFromTest app_test.go:2\n> FileStore.Write app.go:9? >2\n"
+        ". sendFromTest app_test.go:2\n> FileStore.Write app.go:9? >2 ignores error\n"
     );
     let exact = run_in(&root, &index, &[args[0], args[1], args[2], "--exact"])?;
     assert_eq!(exact.status.code(), Some(4));
