@@ -333,11 +333,19 @@ impl Reader<'_> {
                 break;
             }
             next = behind.max(next + 1);
-            // The last statement of the block leaves it.
-            let last = body.clone().rev().find(|&it| {
-                self.is_word(it, &EXITS) && (it == body.start || self.starts_statement(it))
-            });
-            let leaves = last.is_some_and(|last| self.same_statement(last, body.end));
+            // A statement of the block itself leaves it, none behind another condition.
+            let mut inner = body.start;
+            let mut leaves = false;
+            while inner < body.end && !leaves {
+                let alone = !matches!(words.before(inner, 1), ")" | "else");
+                let first = inner == body.start || self.starts_statement(inner);
+                leaves = self.is_word(inner, &EXITS) && first && alone;
+                inner = if words.opens(inner) {
+                    words.behind(inner)
+                } else {
+                    inner + 1
+                };
+            }
             if !leaves || !guard && words.at(behind) == "else" {
                 continue;
             }
@@ -1008,6 +1016,16 @@ mod tests {
             (
                 TypeScript,
                 "function f(s: string) {\n  if (s) return\n  call(s)\n}\n",
+                "",
+            ),
+            (
+                TypeScript,
+                "function f() {\n  if (one === 1) {\n    let x\n    return x\n      ? x.then(\n          y => y)\n      : z\n  }\n  call()\n}\n",
+                "unless one === 1",
+            ),
+            (
+                TypeScript,
+                "function f() {\n  if (many) {\n    if (x)\n      return x\n    y()\n  }\n  call()\n}\n",
                 "",
             ),
             (
