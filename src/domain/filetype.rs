@@ -209,6 +209,7 @@ impl FileType {
             Cpp | ObjC => C,
             Kotlin | Scala | Groovy => Java,
             VbNet | Razor => CSharp,
+            Blade => Php,
             other => other,
         }
     }
@@ -324,7 +325,7 @@ impl FileType {
     pub const fn class(self) -> Class {
         use FileType::*;
         match self {
-            Blade | Ejs | Jinja | Cobol | Xaml => Class::Structural,
+            Ejs | Jinja | Cobol | Xaml => Class::Structural,
             Json | Yaml | Toml | Xml | Ini | Properties | Proto | GraphQl | Dockerfile | Make
             | EnvExample => Class::Config,
             Markdown | Text | Rst | Org | AsciiDoc | Tex | Html | Pdf | Docx | Xlsx | Pptx

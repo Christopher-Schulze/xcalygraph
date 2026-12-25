@@ -3,6 +3,8 @@
 mod apex;
 mod assets;
 mod bindings;
+#[cfg(feature = "lang-php")]
+mod blade;
 mod build_manifests;
 #[cfg(feature = "lang-c")]
 mod c_specifiers;
@@ -195,7 +197,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 322;
+const EXTRACTION_VERSION: u32 = 323;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -247,6 +249,18 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         }
         facts.lines = count_lines(content);
         return without_identities(facts, capture_identities);
+    }
+    #[cfg(feature = "lang-php")]
+    if record.file_type == Some(FileType::Blade) && record.role != Role::Gen {
+        let mut parsed = blade::extract(record, content, capture_identities);
+        let text = String::from_utf8_lossy(content);
+        css::class_usages(&record.path, &text, &mut parsed.facts);
+        // A line with `\App\Row::MAX` can hold a path as well.
+        let imports = std::mem::take(&mut parsed.facts.imports);
+        assets::literal_paths(&text, &mut parsed.facts);
+        parsed.facts.imports = imports;
+        parsed.facts.lines = count_lines(content);
+        return parsed;
     }
     #[cfg(feature = "lang-csharp")]
     if record.file_type == Some(FileType::Razor) && !matches!(record.role, Role::Gen) {
@@ -787,7 +801,9 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     }
     #[cfg(feature = "lang-php")]
     if record.file_type == Some(FileType::Php) {
-        php_values::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+        let text = String::from_utf8_lossy(content);
+        php_values::add(&text, &spans, &mut facts);
+        blade::php(&record.path, &text, &spans, &mut facts);
     }
     #[cfg(feature = "lang-ruby")]
     if record.file_type == Some(FileType::Ruby) {
@@ -974,6 +990,10 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             Some(FileType::C | FileType::Cpp | FileType::ObjC | FileType::CSharp | FileType::Swift)
         );
         terms::add(content, &mut facts, &spans, hash_comments);
+    }
+    #[cfg(feature = "lang-php")]
+    if record.file_type == Some(FileType::Php) {
+        php_values::qualified(&String::from_utf8_lossy(content), &spans, &mut facts);
     }
     facts.lines = count_lines(content);
     if record.role == Role::Manifest

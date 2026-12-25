@@ -8,4 +8,5 @@ file:templates/page.j2 -references-> file:templates/base.html.j2 @1
 force-app/classes.StoreService.count -calls-> force-app/classes.StoreService.helper @3
 force-app/classes.StoreServiceTest.counts -tests-> force-app/classes.StoreService.count @5
 force-app/classes.StoreServiceTest.counts -uses-> force-app/classes.StoreService @5
+resources/views/home.blade.php.content -uses-> resources/views/layouts/app.blade.php.content @2
 templates.content -calls-> templates.card @2

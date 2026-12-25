@@ -412,3 +412,317 @@ fn razor_names_that_mean_something_else_reach_nothing() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Which controller, route and layout stand behind a view, and who fills a place of the layout.
+#[test]
+fn blade_views_reach_their_layout_components_and_routes() -> TestResult {
+    let root = support::exclusive_dir("blade-views")?;
+    let page = "resources/views/orders/show.blade.php";
+    write(
+        &root,
+        &[
+            (
+                "routes/web.php",
+                "<?php\nuse App\\Http\\OrderController;\nRoute::prefix('shop')->name('shop.')->group(function () {\n    Route::get('orders/{order}', [OrderController::class, 'show'])->name('orders.show');\n});\n",
+            ),
+            (
+                "app/Http/OrderController.php",
+                "<?php\nnamespace App\\Http;\nuse App\\Models\\Order;\nclass OrderController\n{\n    public function show(Order $order) { return view('orders.show', compact('order')); }\n}\n",
+            ),
+            (
+                "app/Models/Order.php",
+                "<?php\nnamespace App\\Models;\nclass Order\n{\n    const OPEN = 1;\n    public function total() { return 1; }\n    public static function newest() { return 1; }\n}\n",
+            ),
+            (
+                "app/Models/Bill.php",
+                "<?php\nnamespace App\\Models;\nclass Bill\n{\n    public function total() { return 1; }\n}\n",
+            ),
+            (
+                "app/View/Components/Price.php",
+                "<?php\nnamespace App\\View\\Components;\nclass Price extends Component\n{\n    public function render() { return view('components.price'); }\n}\n",
+            ),
+            ("resources/views/components/price.blade.php", "<b></b>\n"),
+            (
+                page,
+                "{{-- Größe: @include('orders.old') --}}\n@extends('layouts.app')\n@section('main')\n  <x-price :order=\"$order\" />\n  @include('orders.lines')\n  {{ \\App\\Models\\Order::OPEN }} @{{ $order->total() }} me@include.com\n  <a href=\"{{ route('shop.orders.show', $order) }}\">x</a>\n  {{ App\\Models\\Order::newest() }}\n@endsection\n@verbatim @include('orders.old') @endverbatim\n",
+            ),
+            (
+                "resources/views/orders/lines.blade.php",
+                "{{ $order->total() }}\n",
+            ),
+            ("resources/views/orders/old.blade.php", "<p></p>\n"),
+            (
+                "resources/views/layouts/app.blade.php",
+                "<main>\n@yield('main')\n</main>\n",
+            ),
+            (
+                "resources/views/layouts/print.blade.php",
+                "<main>\n@yield('main')\n</main>\n",
+            ),
+        ],
+    )?;
+    let at = |line: u32| format!("{page}:{line}");
+    for (target, expected) in [
+        (page, vec!["app/Http/OrderController.php:6".to_owned()]),
+        ("resources/views/layouts/app.blade.php:2", vec![at(3)]),
+        ("resources/views/layouts/print.blade.php:2", vec![]),
+        ("app/View/Components/Price.php::Price", vec![at(4)]),
+        ("resources/views/orders/lines.blade.php", vec![at(5)]),
+        ("resources/views/orders/old.blade.php", vec![]),
+        ("app/Models/Order.php::OPEN", vec![at(6)]),
+        ("app/Models/Order.php::newest", vec![at(8)]),
+        // The controller hands the order to the page, the page to the partial.
+        (
+            "app/Models/Order.php::total",
+            vec!["resources/views/orders/lines.blade.php:1".to_owned()],
+        ),
+        ("app/Models/Bill.php::total", vec![]),
+        ("route shop.orders.show", vec![at(7)]),
+        (
+            "app/Http/OrderController.php::show",
+            vec!["routes/web.php:4".to_owned()],
+        ),
+    ] {
+        assert_eq!(users(&root, target)?, expected, "{target}");
+    }
+
+    // The class of the variable stands in the controller alone.
+    write(
+        &root,
+        &[(
+            "app/Http/OrderController.php",
+            "<?php\nnamespace App\\Http;\nuse App\\Models\\Bill;\nclass OrderController\n{\n    public function show(Bill $order) { return view('orders.show', compact('order')); }\n}\n",
+        )],
+    )?;
+    assert!(users(&root, "app/Models/Order.php::total")?.is_empty());
+    assert_eq!(
+        users(&root, "app/Models/Bill.php::total")?,
+        ["resources/views/orders/lines.blade.php:1"]
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Compares the users of several declarations at once.
+#[cfg(feature = "lang-php")]
+fn users_of(root: &Path, targets: &[(&str, &[&str])]) -> TestResult {
+    let mut wrong = Vec::new();
+    for (target, expected) in targets {
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        let found = users(root, target)?;
+        if found != expected {
+            wrong.push(format!("{target}: {found:?} instead of {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+/// Two applications in one tree declare the same names; each view means its own.
+#[cfg(feature = "lang-php")]
+#[test]
+fn blade_names_stay_in_their_application() -> TestResult {
+    let root = support::exclusive_dir("blade-applications")?;
+    let mut files: Vec<(String, String)> = Vec::new();
+    for (app, extra) in [("a", "Blade::component('tag', Alert::class);\n"), ("b", "")] {
+        for (path, text) in [
+            (
+                "app/View/Components/Alert.php",
+                "<?php\nnamespace App\\View\\Components;\nclass Alert extends Component {}\n".to_owned(),
+            ),
+            (
+                "app/Livewire/Feed.php",
+                "<?php\nnamespace App\\Livewire;\nclass Feed extends Component {}\n".to_owned(),
+            ),
+            (
+                "app/Boot.php",
+                format!("<?php\nnamespace App;\nuse App\\View\\Components\\Alert;\nBlade::directive('{app}money', fn () => 1);\n{extra}"),
+            ),
+            (
+                "routes/web.php",
+                format!("<?php\nRoute::get('x', [X::class, 'x'])->name('only.{app}');\n"),
+            ),
+            ("resources/views/components/tag.blade.php", "<b></b>\n".to_owned()),
+            (
+                "resources/views/page.blade.php",
+                "<x-alert />\n<livewire:feed />\n@section('t')\n<x-tag />\n@endsection\n{{ route('only.a') }}\n@amoney(1)\n<b @toggle=\"open\"></b>\n".to_owned(),
+            ),
+        ] {
+            files.push((format!("{app}/{path}"), text));
+        }
+    }
+    files.push(("b/a.css".to_owned(), "@keyframes toggle {}\n".to_owned()));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (&**path, &**text))
+        .collect();
+    write(&root, &files)?;
+    let page = |app: &str, line: u32| format!("{app}/resources/views/page.blade.php:{line}");
+    users_of(
+        &root,
+        &[
+            (
+                "a/app/View/Components/Alert.php::Alert",
+                &["a/app/Boot.php:5", &page("a", 1), &page("a", 4)],
+            ),
+            ("b/app/View/Components/Alert.php::Alert", &[&page("b", 1)]),
+            ("b/app/Livewire/Feed.php::Feed", &[&page("b", 2)]),
+            (
+                "b/resources/views/components/tag.blade.php",
+                &[&page("b", 4)],
+            ),
+            ("route only.a", &[&page("a", 6)]),
+            ("@amoney", &[&page("a", 7)]),
+            ("b/a.css::@toggle", &[]),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Names of routes with their groups, resources and handlers.
+#[cfg(feature = "lang-php")]
+#[test]
+fn laravel_routes_have_the_names_of_their_groups() -> TestResult {
+    let root = support::exclusive_dir("laravel-routes")?;
+    write(
+        &root,
+        &[
+            (
+                "routes/web.php",
+                "<?php\nuse App\\C;\nuse App\\Mid;\nRoute::group(['prefix' => 'x'], function () {\n    Route::group(['as' => 'inner.'], function () { Route::get('a', [C::class, 'show'])->name('a'); });\n});\nRoute::name('sub.')->group(__DIR__.'/sub.php');\nRoute::name('adm.')->get('z', [C::class, 'show'])->name('z');\nRoute::resource('admin/films', C::class)->only(['index']);\nRoute::get('cl', function () { return app(Mid::class)->go(); })->name('closure');\nRoute::middleware(Mid::class)->get('m', [C::class, 'mid'])->name('mid');\nRoute::get('d', [C::class, 'index'])->name('dashboard');\nRoute::controller(C::class)->group(function () { Route::get('g', 'grouped')->name('grouped'); });\n",
+            ),
+            (
+                "routes/sub.php",
+                "<?php\nRoute::get('u', [App\\C::class, 'users'])->name('users');\n",
+            ),
+            (
+                "app/C.php",
+                "<?php\nnamespace App;\nclass C\n{\n    function index() {}\n    function show($request) { return $request->route('mid'); }\n    function mid() {}\n    function users() {}\n    function grouped() {}\n    function destroy() {}\n}\n",
+            ),
+            (
+                "app/Mid.php",
+                "<?php\nnamespace App;\nclass Mid\n{\n    function __invoke() {}\n    function go() {}\n}\n",
+            ),
+            (
+                "resources/views/a.blade.php",
+                "{{ route('inner.a') }}\n{{ route('sub.users') }}\n{{ route('users') }}\n{{ route('adm.z') }}\n{{ route('films.index') }}\n{{ route('films.destroy') }}\n{{ route('dashboard.stats') }}\n",
+            ),
+        ],
+    )?;
+    let at = |line: u32| format!("resources/views/a.blade.php:{line}");
+    users_of(
+        &root,
+        &[
+            ("route inner.a", &[&at(1)]),
+            ("routes/sub.php::route users", &[&at(2)]),
+            ("route adm.z", &[&at(4)]),
+            ("route films", &[&at(5)]),
+            ("route dashboard", &[]),
+            ("route mid", &[]),
+            ("app/Mid.php::__invoke", &[]),
+            ("app/C.php::mid", &["routes/web.php:11"]),
+            (
+                "app/C.php::index",
+                &["routes/web.php:9", "routes/web.php:12"],
+            ),
+            ("app/C.php::grouped", &["routes/web.php:13"]),
+            ("app/C.php::destroy", &[]),
+            ("app/C.php::users", &["routes/sub.php:2"]),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Comments, strings and foreign `@` rules of a template move or hide nothing.
+#[cfg(feature = "lang-php")]
+#[test]
+fn blade_code_keeps_its_lines() -> TestResult {
+    let root = support::exclusive_dir("blade-lines")?;
+    write(
+        &root,
+        &[
+            (
+                "app/O.php",
+                "<?php\nnamespace App;\nclass O\n{\n    const K = 1;\n    static function make() {}\n    static function hash() {}\n    static function late() {}\n}\n",
+            ),
+            (
+                "resources/views/a.blade.php",
+                "<a x=\"{{ 'http://a' }}\">{{ \\App\\O::make() }}</a>\n@php $q = 1; # don't @endphp {{ \\App\\O::hash() }}\n@include('b', [\n  'a' => 1, // don't\n  'b' => \\App\\O::K,\n])\n@media (min-width: 100px) { }\n@section('a')\n@pushOnce('js', 'k') x @endPushOnce\n<x-slot :name=\"$n\">x</x-slot>\n{{ \\App\\O::late() }}\n@endsection\n@include('orders.' . ($x ? 'b' : 'c'))\n<x-app-layout>\n@push('scripts') x @endpush\n</x-app-layout>\n",
+            ),
+            ("resources/views/b.blade.php", "<p></p>\n"),
+            (
+                "resources/views/components/app-layout.blade.php",
+                "@stack('scripts')\n",
+            ),
+        ],
+    )?;
+    let at = |line: u32| format!("resources/views/a.blade.php:{line}");
+    users_of(
+        &root,
+        &[
+            ("app/O.php::make", &[&at(1)]),
+            ("app/O.php::hash", &[&at(2)]),
+            ("app/O.php::K", &[&at(5)]),
+            ("resources/views/b.blade.php", &[&at(3)]),
+            (
+                "resources/views/components/app-layout.blade.php:1",
+                &[&at(15)],
+            ),
+        ],
+    )?;
+    let output = support::command(BINARY, &root)
+        .args(["show", "resources/views/a.blade.php::a", "-C"])
+        .arg(&root)
+        .output()?;
+    let shown = String::from_utf8(output.stdout)?;
+    assert!(shown.contains("a.blade.php:8-12"), "{shown}");
+    assert!(shown.contains("late"), "{shown}");
+    assert!(!shown.contains("coverage"), "{shown}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A name that is written out means that class at its own place alone.
+#[cfg(feature = "lang-php")]
+#[test]
+fn full_php_names_hold_for_themselves() -> TestResult {
+    let root = support::exclusive_dir("php-full-names")?;
+    let order = |space: &str| {
+        format!(
+            "<?php\nnamespace {space};\nclass Order\n{{\n    static function make() {{}}\n    function own() {{}}\n}}\nfunction fmt() {{}}\n"
+        )
+    };
+    write(
+        &root,
+        &[
+            ("app/Http/Order.php", &order("App\\Http")),
+            ("app/Other/Order.php", &order("App\\Other")),
+            (
+                "app/Http/C.php",
+                "<?php\nnamespace App\\Http;\nuse App\\Other;\nclass C\n{\n    function e(Order $o) { return $o->own(); }\n    function f(\\App\\Other\\Order $o) { return $o->own(); }\n    function g() { \\App\\Other\\Order::make(); Order::make(); }\n    function h() { \\App\\Other\\fmt(); fmt(); }\n    function i() { Other\\Order::make(); }\n    function j() { return new \\App\\Other\\Order(); }\n}\n",
+            ),
+        ],
+    )?;
+    let at = |line: u32| format!("app/Http/C.php:{line}");
+    users_of(
+        &root,
+        &[
+            ("app/Http/Order.php::own", &[&at(6)]),
+            ("app/Other/Order.php::own", &[&at(7)]),
+            ("app/Http/Order.php::make", &[&at(8)]),
+            ("app/Other/Order.php::make", &[&at(8), &at(10)]),
+            ("app/Http/Order.php::fmt", &[&at(9)]),
+            ("app/Other/Order.php::fmt", &[&at(9)]),
+            ("app/Http/Order.php::Order", &[&at(6), &at(8)]),
+            (
+                "app/Other/Order.php::Order",
+                &[&at(7), &at(8), &at(10), &at(11)],
+            ),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

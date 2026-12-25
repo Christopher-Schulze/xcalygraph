@@ -1,5 +1,5 @@
 //! Structural languages (`docs/documentation.md`, Corpus model and Facts): symbols, includes and calls from line
-//! patterns for Blade, EJS, Jinja, COBOL and XAML. Includes are path
+//! patterns for EJS, Jinja, COBOL and XAML. Includes are path
 //! references to the included file; calls resolve by unique name (inferred).
 
 use crate::domain::name::Name;
@@ -13,7 +13,6 @@ use crate::domain::filetype::FileType;
 pub fn extract(file_type: FileType, path: &str, content: &[u8]) -> Facts {
     let text = String::from_utf8_lossy(content);
     let mut facts = match file_type {
-        FileType::Blade => blade(&text),
         FileType::Ejs => ejs(&text),
         FileType::Jinja => jinja(&text),
         FileType::Cobol => cobol(&text),
@@ -76,78 +75,6 @@ fn push_ref(facts: &mut Facts, kind: RefKind, name: &str, qualifier: Option<&str
 /// Line (1-based) of a byte offset.
 fn line_of(text: &str, offset: usize) -> u32 {
     text[..offset.min(text.len())].matches('\n').count() as u32 + 1
-}
-
-/// Blade view name (`layouts.app`) as a path under `resources/views/`.
-fn blade_view(name: &str) -> String {
-    format!("resources/views/{}.blade.php", name.replace('.', "/"))
-}
-
-/// Blade: `@extends`, `@include*`, `@component`, `@each` views and `<x-name>` components as
-/// path references; `@section`/`@push` blocks as symbols, `@yield`/`@stack` as their uses.
-fn blade(text: &str) -> Facts {
-    static VIEW: OnceLock<Option<Regex>> = OnceLock::new();
-    static SECTION: OnceLock<Option<Regex>> = OnceLock::new();
-    static YIELD: OnceLock<Option<Regex>> = OnceLock::new();
-    static COMPONENT: OnceLock<Option<Regex>> = OnceLock::new();
-    let mut facts = Facts::default();
-    let (Some(view), Some(section), Some(yield_), Some(component)) = (
-        regex(
-            &VIEW,
-            r#"@(?:extends|include|includeIf|includeWhen|includeFirst|includeUnless|component|each)\(\s*(?:\[\s*)?['"]([\w.\-/:]+)['"]"#,
-        ),
-        regex(
-            &SECTION,
-            r#"@(?:section|push|prepend)\(\s*['"]([\w.\-]+)['"]"#,
-        ),
-        regex(&YIELD, r#"@(?:yield|stack)\(\s*['"]([\w.\-]+)['"]"#),
-        regex(&COMPONENT, r"<x-([\w.\-]+)[\s/>]"),
-    ) else {
-        return facts;
-    };
-    for found in section.captures_iter(text) {
-        let Some(name) = found.get(1) else { continue };
-        let line = line_of(text, name.start());
-        push_symbol(
-            &mut facts,
-            SymKind::Const,
-            name.as_str(),
-            line,
-            found.get(0).map_or("", |whole| whole.as_str()),
-        );
-    }
-    for found in view.captures_iter(text) {
-        let Some(name) = found.get(1) else { continue };
-        push_ref(
-            &mut facts,
-            RefKind::Path,
-            &blade_view(name.as_str()),
-            None,
-            line_of(text, name.start()),
-        );
-    }
-    for found in component.captures_iter(text) {
-        let Some(name) = found.get(1) else { continue };
-        let view = format!("components.{}", name.as_str());
-        push_ref(
-            &mut facts,
-            RefKind::Path,
-            &blade_view(&view),
-            None,
-            line_of(text, name.start()),
-        );
-    }
-    for found in yield_.captures_iter(text) {
-        let Some(name) = found.get(1) else { continue };
-        push_ref(
-            &mut facts,
-            RefKind::Value,
-            name.as_str(),
-            None,
-            line_of(text, name.start()),
-        );
-    }
-    facts
 }
 
 /// EJS: `include('partials/header')` (and the legacy `include partials/header`) as path
@@ -502,20 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn blade_ejs_and_jinja_templates() {
-        let (symbols, refs) = summary(&blade(
-            "@extends('layouts.app')\n@section('content')\n@include('partials.nav')\n<x-alert type=\"error\"/>\n@endsection\n@yield('scripts')\n",
-        ));
-        assert_eq!(symbols, ["const content 2-2 <- f0"]);
-        assert_eq!(
-            refs,
-            [
-                "1 Path resources/views/layouts/app.blade.php",
-                "3 Path resources/views/partials/nav.blade.php",
-                "4 Path resources/views/components/alert.blade.php",
-                "6 Value scripts"
-            ]
-        );
+    fn ejs_and_jinja_templates() {
         let (_, refs) = summary(&ejs(
             "<%- include('partials/header') %>\n<% include footer %>\n",
         ));

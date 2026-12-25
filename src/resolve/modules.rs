@@ -1006,6 +1006,17 @@ fn module_of(map: &ModuleMap, record: &FileRecord, facts: Option<&Facts>) -> Mod
                 file_type: Some(FileType::Swift),
             }
         }
+        // A template declares nothing that PHP could name.
+        Some(FileType::Blade) if extracted_code => {
+            let key = format!("blade:{}", record.path);
+            ModuleInfo {
+                name: record.path.clone(),
+                method_scope: key.clone(),
+                key,
+                separator: ".",
+                file_type: record.file_type,
+            }
+        }
         Some(FileType::Php) if extracted_code => {
             // The namespace declaration, independent of directories (PSR-4 maps them anyway).
             let namespace = facts

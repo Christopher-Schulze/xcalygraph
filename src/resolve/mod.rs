@@ -4,6 +4,7 @@
 mod apex;
 mod bash;
 mod beam;
+mod blade;
 mod cfamily;
 mod chains;
 #[cfg(feature = "lang-cpp")]
@@ -40,6 +41,7 @@ mod ocaml;
 mod overloads;
 #[cfg(feature = "lang-pascal")]
 mod pascal;
+mod php;
 mod powershell;
 mod python;
 mod python_types;
@@ -92,7 +94,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 281;
+pub const RESOLVE_VERSION: u32 = 282;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -197,6 +199,7 @@ struct Index<'a> {
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
     robot: std::sync::OnceLock<robot::Robot>,
     apex: std::sync::OnceLock<apex::Apex<'a>>,
+    blade: std::sync::OnceLock<blade::Blade<'a>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
     /// The local module that a `module` block of a file calls.
@@ -899,6 +902,7 @@ impl<'a> Index<'a> {
             ruby: std::sync::OnceLock::new(),
             robot: std::sync::OnceLock::new(),
             apex: std::sync::OnceLock::new(),
+            blade: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
 
             terraform_calls: std::sync::OnceLock::new(),
@@ -1250,10 +1254,12 @@ impl<'a> Index<'a> {
         self.input.surfaces[file as usize].as_ref()
     }
 
-    /// The language whose rules a file follows: a Razor file is a C# class.
+    /// The language whose rules a file follows: a Razor file is a C# class, a
+    /// Blade template a PHP script.
     fn file_type(&self, file: u32) -> Option<FileType> {
         match self.input.files[file as usize].file_type {
             Some(FileType::Razor) => Some(FileType::CSharp),
+            Some(FileType::Blade) => Some(FileType::Php),
             file_type => file_type,
         }
     }
@@ -2271,6 +2277,11 @@ impl<'a> Index<'a> {
                 .owner_type(file, scope)
                 .map(|types| (types, Confidence::Exact));
         }
+        if name.starts_with('\\') && self.file_type(file) == Some(FileType::Php) {
+            let mut types = self.php_absolute(file, name);
+            types.retain(|symbol| self.symbols[*symbol as usize].kind.is_type());
+            return (!types.is_empty()).then_some((types, Confidence::Exact));
+        }
         let module = self.module_of(file);
         // C-family nested types are visible unqualified only inside their enclosing type
         // (`SkipList<K,C>::Iterator` is not `leveldb::Iterator` in an unrelated file).
@@ -3157,7 +3168,7 @@ impl<'a> Index<'a> {
         // Loop-invariant: loading it per reference repeated the bounds check and indexed
         // load for every ref of this file (TASK 223 profile).
         let file_type = self.file_type(file);
-        let razor = self.is_razor(file);
+        let written = self.is_razor(file) || self.is_blade(file);
         let _memory = FileMemory::start();
         let call_arguments = facts.call_arguments();
         let styled = facts
@@ -3224,8 +3235,8 @@ impl<'a> Index<'a> {
         for (reference_index, reference) in references.iter().enumerate() {
             let local_reference = u32::try_from(reference_index).ok();
             let mut source = reference.scope.map_or(file_node, |scope| base + scope);
-            // The bytes of a Razor file count in the C# that was written out from it.
-            let mut byte = if razor {
+            // The bytes of Razor and Blade count in the code that was written out from them.
+            let mut byte = if written {
                 facts::NO_BYTE
             } else {
                 reference.byte
@@ -3348,6 +3359,14 @@ impl<'a> Index<'a> {
                 .and_then(|qualifier| qualifier.strip_prefix(facts::RAZOR_NAME))
             {
                 self.razor_name(file, Some(imports), reference.scope, form, &reference.name)
+            } else if let Some(form) = reference
+                .qualifier
+                .as_deref()
+                .and_then(|qualifier| qualifier.strip_prefix(facts::BLADE_NAME))
+            {
+                self.blade_name(file, form, &reference.name)
+            } else if let Some(outcome) = self.php_qualified(file, reference) {
+                outcome
             } else if jvm::is_dotnet(file_type) && self.dotnet_platform(file, reference) {
                 Outcome::External
             } else if let Some(place) = reference
@@ -5210,6 +5229,9 @@ impl<'a> Index<'a> {
     }
 
     fn resolve_supertype(&self, file: u32, imports: &Imports, reference: &Ref) -> Outcome {
+        if let Some(outcome) = self.php_qualified(file, reference) {
+            return outcome;
+        }
         if self.file_type(file) == Some(FileType::Ruby)
             && let Some(outcome) = self.ruby_class_call(file, reference)
         {
@@ -6808,6 +6830,13 @@ impl<'a> Index<'a> {
             }
             return pick_members(self, static_methods, confidence, reference.arity);
         }
+        if let Some(user) = self.laravel_user(file, qualifier) {
+            let methods = user
+                .iter()
+                .flat_map(|&class| self.members(class, name))
+                .collect();
+            return pick_members(self, methods, Confidence::Inferred, reference.arity);
+        }
         // `((Row) value).name()`: the receiver states its class.
         let stated = self
             .stated_receiver(file, imports, reference, qualifier)
@@ -7335,12 +7364,14 @@ impl<'a> Index<'a> {
         }
         // 7. Unique method name among the modules the file can see, inferred, unless the name is
         // common on builtin types. One rule for every language; receiver evidence above wins.
-        if is_common_member(name) {
+        if is_common_member(name) || self.is_laravel_member(file, name) {
             return Outcome::Unresolved;
         }
         // Go method sets come from the types of imported packages; languages with module rules
         // search the visible modules and languages without them may reach the root.
-        let reach = if has_module_rules(self.file_type(file)) {
+        // A template imports nothing: its variables can be of any class, `Str::limit()` is none.
+        let variable = self.is_blade(file) && !head.starts_with(|ch: char| ch.is_uppercase());
+        let reach = if has_module_rules(self.file_type(file)) && !variable {
             Reach::Imported(self.module_of(file))
         } else {
             Reach::Root
@@ -7699,6 +7730,14 @@ impl<'a> Index<'a> {
                 }
                 None => return Receiver::External,
             }
+        } else if self.is_blade_given(file, head) {
+            return Receiver::External;
+        } else if let Some(types) = self
+            .is_blade(file)
+            .then(|| self.blade_variable(file, head))
+            .flatten()
+        {
+            Some((types, Confidence::Inferred))
         } else if let Some(field) = jvm::has_implicit_this(self.file_type(file))
             .then(|| self.enclosing_field_type(file, scope, head))
             .flatten()
@@ -10204,6 +10243,12 @@ fn split_qualified(name: &str) -> Option<(&str, &str)> {
 }
 
 fn is_identifier(text: &str) -> bool {
+    // `\App\Row` of PHP is one name.
+    if let Some(path) = text.strip_prefix('\\') {
+        return path
+            .split('\\')
+            .all(|part| !part.is_empty() && is_identifier(part));
+    }
     // ECMAScript private names read `#name`.
     let text = text.strip_prefix('#').unwrap_or(text);
     !text.is_empty()

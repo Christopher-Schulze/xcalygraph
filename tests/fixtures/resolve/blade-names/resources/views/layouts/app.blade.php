@@ -1,0 +1,9 @@
+<html>
+<body>
+@yield('content')
+@section('sidebar')
+    <nav></nav>
+@show
+@stack('scripts')
+</body>
+</html>

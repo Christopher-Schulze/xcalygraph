@@ -454,7 +454,7 @@ fn component_tags(text: &str, skipped: &[std::ops::Range<usize>]) -> Vec<(u32, S
 }
 
 /// `my-button` and `my_button` -> `MyButton`; already PascalCase names stay.
-pub(super) fn pascal_case(name: &str) -> String {
+pub(crate) fn pascal_case(name: &str) -> String {
     name.split(['-', '_'])
         .filter(|part| !part.is_empty())
         .map(|part| {

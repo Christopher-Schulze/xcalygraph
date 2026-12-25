@@ -167,7 +167,11 @@ impl Index<'_> {
                     imports.globs.push(module);
                     continue;
                 }
-                let found = self.module_symbol(module, name, None);
+                let mut found = self.module_symbol(module, name, None);
+                if self.file_type(file) == Some(FileType::Php) {
+                    // Applications side by side declare the same `App\Models\User`.
+                    self.retain_nearest(file, &mut found);
+                }
                 if found.is_empty() {
                     // Kotlin top-level functions and Scala objects may live in sub-packages.
                     if let Some(child) = self.modules.get(&namespace_key(

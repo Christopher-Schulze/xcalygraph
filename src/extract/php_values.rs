@@ -6,8 +6,10 @@ use super::constant_reads::Scopes;
 use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
-use crate::domain::facts::{self, Binding, Facts, FieldName, Fields, NO_BYTE};
-use crate::domain::hash::FastMap;
+use crate::domain::facts::{
+    self, Binding, Facts, FieldName, Fields, NO_ARITY, NO_BYTE, Ref, RefKind,
+};
+use crate::domain::hash::{FastMap, FastSet};
 
 struct Words<'t>(TokenText<'t>);
 
@@ -31,7 +33,7 @@ type Elements = FastMap<(Option<u32>, String), Option<String>>;
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let mut tokens: Vec<Token> = Vec::new();
     let mut docs: Vec<Doc<'_>> = Vec::new();
-    for token in Lexer::new(source.as_bytes()) {
+    for token in lex(source) {
         match token.kind {
             Tok::LineComment => {}
             Tok::BlockComment => {
@@ -82,6 +84,170 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     }
 }
 
+/// The tokens of PHP: the lexer of C-like languages without the `# comments`, which it does not
+/// know.
+pub(super) fn lex(source: &str) -> Vec<Token> {
+    let bytes = source.as_bytes();
+    let mut tokens: Vec<Token> = Vec::new();
+    let (mut from, mut line) = (0, 0);
+    'code: loop {
+        for mut token in Lexer::new(&bytes[from..]) {
+            let start = from + token.start as usize;
+            token.start = start as u32;
+            token.end += from as u32;
+            token.line += line;
+            if bytes[start] == b'#' && bytes.get(start + 1) != Some(&b'[') {
+                let Some(end) = memchr::memchr(b'\n', &bytes[start..]) else {
+                    break 'code;
+                };
+                from = start + end;
+                line = token.line - 1;
+                continue 'code;
+            }
+            tokens.push(token);
+        }
+        break;
+    }
+    tokens
+}
+
+/// Names that the code writes out: `\App\Row::MAX`, `Models\Row::all()` behind `use App\Models;`.
+/// Each reference gets the full name, which starts with a backslash; one that ends with a
+/// backslash is the namespace of the name of the reference.
+pub(super) fn qualified(source: &str, spans: &Spans, facts: &mut Facts) {
+    if !source.contains('\\') {
+        return;
+    }
+    let tokens = lex(source)
+        .into_iter()
+        .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
+        .collect();
+    let words = Words(TokenText {
+        text: source,
+        tokens,
+    });
+    words.qualified(&Scopes::new(spans), facts);
+}
+
+impl Words<'_> {
+    fn qualified(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+        let spaces = (0..self.tokens.len())
+            .filter(|&at| self.at(at) == "namespace" && self.is_word(at + 1))
+            .count();
+        // What a path starts with that is not rooted; nothing in a file of several namespaces.
+        let space_of = |first: &str| -> Option<String> {
+            let import = facts
+                .imports
+                .iter()
+                .find(|import| match import.alias.as_deref() {
+                    Some(alias) => alias == first,
+                    None => import.names.iter().any(|known| **known == *first),
+                });
+            let package = facts.package.as_deref().unwrap_or("");
+            let (space, name) = match import {
+                Some(import) => (
+                    &*import.spec,
+                    import.names.first().map_or(first, |name| name),
+                ),
+                None if spaces > 1 => return None,
+                None if first == "namespace" => (package, ""),
+                None => (package, first),
+            };
+            Some(
+                [space, name]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\\"),
+            )
+        };
+        // By the place of the name, and of the member behind its `::`.
+        let mut names: FastMap<u32, String> = FastMap::default();
+        let mut members: FastMap<u32, String> = FastMap::default();
+        let mut written: FastMap<&str, String> = FastMap::default();
+        let read: FastSet<u32> = facts.refs.iter().map(|reference| reference.byte).collect();
+        // `$x instanceof \App\Row`, `\App\Row::$count`: uses that no other reader states.
+        let mut added: Vec<Ref> = Vec::new();
+        let mut at = 0;
+        while at < self.tokens.len() {
+            let start = at;
+            let rooted = self.at(at) == "\\";
+            at += usize::from(rooted);
+            if !self.is_word(at) {
+                at = start + 1;
+                continue;
+            }
+            let first = at;
+            while self.at(at + 1) == "\\" && self.is_word(at + 2) && self.joined(at) {
+                at += 2;
+            }
+            let last = at;
+            at += 1;
+            let declares = start.checked_sub(1).is_some_and(|before| {
+                matches!(self.at(before), "namespace" | "use" | "function" | "const")
+            });
+            if last == first && !rooted || declares {
+                continue;
+            }
+            let path =
+                &self.text[self.tokens[first].start as usize..self.tokens[last].end as usize];
+            let full = if rooted {
+                format!("\\{path}")
+            } else {
+                let Some(space) = space_of(self.at(first)) else {
+                    continue;
+                };
+                let full = format!("\\{space}{}", &path[self.at(first).len()..]);
+                written.insert(path, full.clone());
+                full
+            };
+            let name = self.at(last);
+            names.insert(
+                self.tokens[last].start,
+                full[..full.len() - name.len()].to_owned(),
+            );
+            let known = self.at(last + 1) == "(" || read.contains(&self.tokens[last].start);
+            let space = names[&self.tokens[last].start].clone();
+            if self.at(last + 1) == ":" && self.at(last + 2) == ":" {
+                let member = last + 3 + usize::from(self.at(last + 3) == "$");
+                if let Some(member) = self.tokens.get(member) {
+                    members.insert(member.start, full);
+                }
+            }
+            if !known {
+                added.push(Ref {
+                    kind: RefKind::Type,
+                    name: name.into(),
+                    qualifier: Some(space.into()),
+                    scope: scopes.at(self.tokens[last].start as usize),
+                    line: self.tokens[last].line,
+                    arity: NO_ARITY,
+                    byte: self.tokens[last].start,
+                });
+            }
+        }
+        for reference in &mut facts.refs {
+            let Some(qualifier) = reference.qualifier.as_deref() else {
+                if let Some(space) = names.get(&reference.byte) {
+                    reference.qualifier = Some(space.as_str().into());
+                }
+                continue;
+            };
+            let head = qualifier
+                .find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '\\')))
+                .unwrap_or(qualifier.len());
+            if let Some(full) = written.get(&qualifier[..head]) {
+                reference.qualifier = Some(format!("{full}{}", &qualifier[head..]).into());
+            } else if head == qualifier.len()
+                && let Some(full) = members.get(&reference.byte)
+            {
+                reference.qualifier = Some(full.as_str().into());
+            }
+        }
+        facts.refs.extend(added);
+    }
+}
+
 /// `Row` of `?\Shop\Row`, `Row|null` and `Row<int>`; nothing for a union, an array or a scalar.
 fn class_of(written: &str) -> Option<String> {
     let mut classes = parts(written, '|')
@@ -119,7 +285,8 @@ fn class_of(written: &str) -> Option<String> {
             | "T"
             | "class-string"
     );
-    (!known).then(|| last.to_owned())
+    // `\Shop\Row` says which `Row`.
+    (!known).then(|| if name.starts_with('\\') { name } else { last }.to_owned())
 }
 
 /// `Row` of `Row[]`, `array<string, Row>`, `list<Row>` and `Collection<int, Row>`.
@@ -415,11 +582,19 @@ impl Words<'_> {
         if !starts || self.at(at + 2) != "=" || matches!(self.at(at + 3), "=" | ">" | "&") {
             return None;
         }
-        let (path, end) = self.path(at + 3)?;
+        // `$row = (new Row($id));`
+        let grouped = self.at(at + 3) == "("
+            && self.at(at + 4) == "new"
+            && self
+                .behind(at + 3)
+                .is_some_and(|end| matches!(self.at(end), ";" | "," | ")" | "]"));
+        let (path, end) = self.path(at + 3 + usize::from(grouped))?;
+        let end = end + usize::from(grouped);
         if !matches!(self.at(end), ";" | "," | ")" | "]" | "?") {
             return None;
         }
-        let made = matches!(self.at(at + 3), "new") && !path.contains(['.', '(']);
+        let made =
+            matches!(self.at(at + 3 + usize::from(grouped)), "new") && !path.contains(['.', '(']);
         let written = if made { path } else { type_of(&path)? };
         Some(self.named(scopes, at, written, false, None))
     }
@@ -652,7 +827,13 @@ impl Words<'_> {
         if self.at(at) == "|" {
             return None;
         }
-        Some((class_of(name?)?, at))
+        let class = class_of(name?)?;
+        let first = start + usize::from(self.at(start) == "?");
+        if self.at(first) != "\\" {
+            return Some((class, at));
+        }
+        let full = self.tokens[first].start as usize..self.tokens[at - 1].end as usize;
+        Some((self.text[full].to_owned(), at))
     }
 
     /// The names and calls of the expression at `start` without arguments, joined by dots, and the
@@ -693,6 +874,15 @@ impl Words<'_> {
                     }
                 }
                 at += 1;
+            }
+            // `\App\Row::all()` says which `Row`; `\count()` is what `count()` is.
+            let full = if at > start {
+                &self.text[self.tokens[start].start as usize..self.tokens[at - 1].end as usize]
+            } else {
+                ""
+            };
+            if full.starts_with('\\') && (self.at(at) != "(" || full[1..].contains('\\')) {
+                name = full;
             }
             if name.is_empty()
                 || matches!(
@@ -799,7 +989,7 @@ mod tests {
     #[test]
     fn values_tell_the_type_of_a_name() {
         for (code, expected) in [
-            ("$a = new \\Shop\\Row(1);", &["$a Row"][..]),
+            ("$a = new \\Shop\\Row(1);", &["$a \\Shop\\Row"][..]),
             ("$a = (new Row(1))->load();", &["$a Row.load()"]),
             (
                 "$a = $this->load(1)->next;",
@@ -811,7 +1001,7 @@ mod tests {
             ("$a = $b + 1;", &[]),
             ("$a = $b[0];", &[]),
             ("$a = 5;", &[]),
-            ("catch (\\Err $a) {}", &["$a Err"]),
+            ("catch (\\Err $a) {}", &["$a \\Err"]),
             ("catch (Err | Other $a) {}", &[]),
             ("if ($a instanceof Row) { $a->b(); }", &["$a Row"]),
             ("if (!$a instanceof Row) { return; }", &["$a Row"]),
@@ -822,7 +1012,7 @@ mod tests {
             ),
             (
                 "/** @var array<string, \\Shop\\Row|null> $rows */\nforeach ($rows as $a) {}",
-                &["$a Row"],
+                &["$a \\Shop\\Row"],
             ),
             ("/** @var Row|null $a */\n$a = make();", &["$a Row"]),
         ] {

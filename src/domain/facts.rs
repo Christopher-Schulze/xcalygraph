@@ -566,6 +566,9 @@ pub const JSON_READ: &str = "silphscope:json:";
 /// Prefix of the way ASP.NET Core looks a Razor name up: `view`, `section`, `action:post:Home`
 /// (`src/extract/razor.rs`).
 pub const RAZOR_NAME: &str = "silphscope:razor:";
+/// Prefix of the way Laravel looks a name up: `view`, `section`, `component`, `route`
+/// (`src/extract/blade.rs`).
+pub const BLADE_NAME: &str = "silphscope:blade:";
 
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -669,6 +672,9 @@ pub enum SourceIdentityKind {
     PowerShellDeclarations,
     /// File-level name of the layout that a Razor view states, `-` for none or a computed one.
     RazorLayout,
+    /// File-level lines of what a file states for Blade views (`src/extract/blade.rs`): layouts,
+    /// aliases of components and the variables that a view gets.
+    BladeData,
 }
 
 impl SourceIdentityKind {
@@ -743,6 +749,7 @@ impl SourceIdentityKind {
             value if value == Self::RobotLibrary as u8 => Some(Self::RobotLibrary),
             value if value == Self::ApexDeclarations as u8 => Some(Self::ApexDeclarations),
             value if value == Self::RazorLayout as u8 => Some(Self::RazorLayout),
+            value if value == Self::BladeData as u8 => Some(Self::BladeData),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }
