@@ -302,7 +302,7 @@ fn run_query(
             let to = query::names::resolve_one(index, filter, &args[1], json, ambiguity)?;
             let (note, budget) =
                 query::closing_notes(index, filter, None, args, &[from, to], json, budget(400));
-            match query::path::render(index, filter, from, to, json, budget) {
+            match query::path::render(index, filter, root, from, to, json, budget) {
                 Some(path) => Ok(path + &note),
                 None => Err(AppError::NoMatch(format!(
                     "no path from '{}' to '{}'\n{note}",

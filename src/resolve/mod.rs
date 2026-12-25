@@ -99,7 +99,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 291;
+pub const RESOLVE_VERSION: u32 = 292;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -8531,8 +8531,7 @@ impl<'a> Index<'a> {
     ) -> impl Iterator<Item = (usize, &'f facts::Symbol)> {
         named_indices(
             &self.named[file as usize].symbols,
-            &facts.symbols,
-            |symbol| symbol.name.as_ref(),
+            facts.symbols.len(),
             name,
         )
         .map(|index| (index, &facts.symbols[index]))
@@ -8603,15 +8602,9 @@ impl<'a> Index<'a> {
                 }
             }
         } else {
-            // Sorted by name, scope and position.
-            let start =
-                order.partition_point(|&index| *facts.bindings[index as usize].name < *name);
-            let end = start
-                + order[start..]
-                    .partition_point(|&index| *facts.bindings[index as usize].name == *name);
-            let named = &order[start..end];
+            let named = same_key(order, name);
             if named.len() <= SCANNED_RECORDS {
-                for &index in named {
+                for &(_, index) in named {
                     let binding = &facts.bindings[index as usize];
                     if active(binding)
                         && let Some(rank) = rank_of(binding)
@@ -8626,13 +8619,14 @@ impl<'a> Index<'a> {
                     .map(|(rank, local)| (rank, Some(local)))
                     .chain(std::iter::once((usize::MAX, None)));
                 for (rank, wanted) in scopes {
-                    let from = named
-                        .partition_point(|&index| facts.bindings[index as usize].scope < wanted);
+                    let from = named.partition_point(|&(_, index)| {
+                        facts.bindings[index as usize].scope < wanted
+                    });
                     let to = from
-                        + named[from..].partition_point(|&index| {
+                        + named[from..].partition_point(|&(_, index)| {
                             facts.bindings[index as usize].scope == wanted
                         });
-                    for &index in &named[from..to] {
+                    for &(_, index) in &named[from..to] {
                         let binding = &facts.bindings[index as usize];
                         if active(binding) {
                             consider(binding, rank);
@@ -9600,26 +9594,36 @@ enum Receiver {
     Unknown,
 }
 
-/// A file's bindings and symbols sorted by name, then position. Only large files need it: a linear
-/// comparison per reference made a resolver with long bundles quadratic.
+/// A file's bindings and symbols sorted by [`name_key`]: a search compares numbers, never texts.
+/// Only large files need it: a linear comparison per reference made a resolver with long bundles
+/// quadratic.
 #[derive(Default)]
 struct FileNames {
-    bindings: Box<[u32]>,
-    symbols: Box<[u32]>,
+    /// Within one key by scope (file scope first), then position.
+    bindings: Box<[(u32, u32)]>,
+    /// Within one key by position.
+    symbols: Box<[(u32, u32)]>,
 }
 
 /// Modules that a search over imports looks at.
 const MOST_MODULES: usize = 512;
-/// Records up to which a file is simply scanned.
+/// Records up to which a file is scanned without an order.
+const UNORDERED_RECORDS: usize = 4;
+/// Bindings of one name up to which each is looked at.
 const SCANNED_RECORDS: usize = 32;
 
-fn sorted_by_name<'n>(count: usize, name: impl Fn(usize) -> &'n str) -> Box<[u32]> {
-    if count <= SCANNED_RECORDS {
-        return Box::default();
-    }
-    let mut order: Ids = (0..count as u32).collect();
-    order.sort_by_key(|&index| (name(index as usize), index));
-    order.into_boxed_slice()
+/// Number that stands for a name. Different names may share one, so a reader compares the text.
+fn name_key(name: &str) -> u32 {
+    let mut hasher = crate::domain::hash::FxHasher::default();
+    std::hash::Hasher::write(&mut hasher, name.as_bytes());
+    (std::hash::Hasher::finish(&hasher) >> 32) as u32
+}
+
+/// The part of `order` whose names have the key of `name`.
+fn same_key<'n>(order: &'n [(u32, u32)], name: &str) -> &'n [(u32, u32)] {
+    let key = name_key(name);
+    let named = &order[order.partition_point(|&(other, _)| other < key)..];
+    &named[..named.partition_point(|&(other, _)| other == key)]
 }
 
 /// A name inside more tests than this keeps its declared type.
@@ -9629,48 +9633,43 @@ const MAX_NESTED_TESTS: usize = 32;
 /// Preference of a visible binding: nearest scope, then latest line, then latest value byte.
 type BindingRank = (std::cmp::Reverse<usize>, u32, u32);
 
-/// Bindings ordered by name, scope (file scope first) and position, so a lookup reads one name's
-/// bindings scope by scope; small files are simply scanned.
-fn sorted_surface_bindings(bindings: &[(Name, Option<u32>)]) -> Box<[u32]> {
-    if bindings.len() <= SCANNED_RECORDS {
-        return Box::default();
-    }
-    let mut order: Ids = (0..bindings.len() as u32).collect();
-    order.sort_by(|&a, &b| {
-        let (left, right) = (&bindings[a as usize], &bindings[b as usize]);
-        (left.0.as_str(), left.1, a).cmp(&(right.0.as_str(), right.1, b))
-    });
-    order.into_boxed_slice()
-}
-
 impl FileNames {
     fn from_surface(surface: &Surface<'_>) -> Self {
-        Self {
-            bindings: sorted_surface_bindings(&surface.bindings),
-            symbols: sorted_by_name(surface.symbols.len(), |index| &surface.symbols[index].name),
+        let mut names = Self::default();
+        if surface.bindings.len() > UNORDERED_RECORDS {
+            let keyed = surface.bindings.iter().zip(0..);
+            let mut order: Vec<(u32, u32)> = keyed
+                .map(|((name, _), index)| (name_key(name), index))
+                .collect();
+            order.sort_unstable_by_key(|&(key, index)| {
+                (key, surface.bindings[index as usize].1, index)
+            });
+            names.bindings = order.into_boxed_slice();
         }
+        if surface.symbols.len() > UNORDERED_RECORDS {
+            let keyed = surface.symbols.iter().zip(0..);
+            let mut order: Vec<(u32, u32)> = keyed
+                .map(|(symbol, index)| (name_key(&symbol.name), index))
+                .collect();
+            order.sort_unstable();
+            names.symbols = order.into_boxed_slice();
+        }
+        names
     }
 }
 
-/// Indices of the records named `name`, in position order; a small file yields all of them.
-fn named_indices<'n, T>(
-    order: &'n [u32],
-    records: &'n [T],
-    name_of: impl Fn(&'n T) -> &'n str,
-    name: &str,
-) -> NamedIndices<'n> {
+/// Indices of the records that may be named `name`, in position order; a small file yields all
+/// of its `count` records.
+fn named_indices<'n>(order: &'n [(u32, u32)], count: usize, name: &str) -> NamedIndices<'n> {
     if order.is_empty() {
-        return NamedIndices::All(0..records.len() as u32);
+        return NamedIndices::All(0..count as u32);
     }
-    let start = order.partition_point(|&index| name_of(&records[index as usize]) < name);
-    let end =
-        start + order[start..].partition_point(|&index| name_of(&records[index as usize]) == name);
-    NamedIndices::Sorted(order[start..end].iter())
+    NamedIndices::Sorted(same_key(order, name).iter())
 }
 
 enum NamedIndices<'n> {
     All(std::ops::Range<u32>),
-    Sorted(std::slice::Iter<'n, u32>),
+    Sorted(std::slice::Iter<'n, (u32, u32)>),
 }
 
 impl Iterator for NamedIndices<'_> {
@@ -9679,7 +9678,7 @@ impl Iterator for NamedIndices<'_> {
     fn next(&mut self) -> Option<usize> {
         match self {
             Self::All(range) => range.next().map(|index| index as usize),
-            Self::Sorted(indices) => indices.next().map(|&index| index as usize),
+            Self::Sorted(indices) => indices.next().map(|&(_, index)| index as usize),
         }
     }
 }

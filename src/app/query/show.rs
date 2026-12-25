@@ -817,7 +817,7 @@ fn write_edge(
 }
 
 /// Under which condition a caller runs the used symbol, if all its lines have the same one.
-fn condition(
+pub(super) fn condition(
     index: &Index,
     writer: &mut Writer,
     caller: u32,

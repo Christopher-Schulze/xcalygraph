@@ -67,6 +67,28 @@ fn leading_hits_show_their_source_located_connections() -> Result<(), Box<dyn Er
     Ok(())
 }
 
+/// Two routes of one length: the one without a guess is shown although the other stands first.
+#[test]
+fn a_chain_prefers_the_route_without_a_guess() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("proof-chains-certainty")?;
+    fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.23\n")?;
+    fs::write(
+        root.join("app.go"),
+        "package app\n\ntype Store interface{ Put() }\n\ntype Disk struct{}\n\nfunc (Disk) Put() {}\n\nfunc guess(s Store) { s.Put() }\n\nfunc sure() { Disk{}.Put() }\n\nfunc Handle() {\n\tguess(Disk{})\n\tsure()\n}\n",
+    )?;
+    let output = support::command(BINARY, &root)
+        .args(["find", "Handle", "Disk.Put", "-C"])
+        .arg(&root)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(
+        text.contains("~ Handle app.go:13 >15 sure :11 >11 Disk.Put :7\n"),
+        "{text}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn chains_cross_from_configuration_to_scripts() -> Result<(), Box<dyn Error>> {
     let root = support::exclusive_dir("proof-chains-artifacts")?;

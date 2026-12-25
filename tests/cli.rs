@@ -1889,17 +1889,17 @@ fn test_calls_are_directed_dependencies_even_through_a_test_helper() -> TestResu
     assert!(direct.status.success());
     assert_eq!(
         String::from_utf8(direct.stdout)?,
-        ". TestCache api_test.go:3\n> Load api.go:3\n"
+        ". TestCache api_test.go:3\n> Load api.go:3 >5\n"
     );
     let via = path("TestCache", "api.go:2", &["--exact"])?;
     assert_eq!(
         String::from_utf8(via.stdout)?,
-        ". TestCache api_test.go:3\n> prepare helper_test.go:2\n> Save api.go:2\n"
+        ". TestCache api_test.go:3\n> prepare helper_test.go:2 >5\n> Save api.go:2 >2\n"
     );
-    let cut = path("TestCache", "api.go:2", &["-b", "22"])?;
+    let cut = path("TestCache", "api.go:2", &["-b", "24"])?;
     assert_eq!(
         String::from_utf8(cut.stdout)?,
-        ". TestCache api_test.go:3\n> prepare helper_test.go:2\n+1 more\n"
+        ". TestCache api_test.go:3\n> prepare helper_test.go:2 >5\n+1 more\n"
     );
     for (from, to, flags) in [
         ("TestCache", "Cache.Save", &[][..]),
@@ -1952,7 +1952,7 @@ fn test_owner_dispatch_stays_inferred_and_never_licenses_a_reverse_call() -> Tes
     let result = run_in(&root, &index, &args)?;
     assert_eq!(
         String::from_utf8(result.stdout)?,
-        ". sendFromTest app_test.go:2\n> FileStore.Write app.go:9?\n"
+        ". sendFromTest app_test.go:2\n> FileStore.Write app.go:9? >2\n"
     );
     let exact = run_in(&root, &index, &[args[0], args[1], args[2], "--exact"])?;
     assert_eq!(exact.status.code(), Some(4));
@@ -1960,10 +1960,34 @@ fn test_owner_dispatch_stays_inferred_and_never_licenses_a_reverse_call() -> Tes
     let reversed = run_in(&root, &index, &[args[0], args[2], args[1]])?;
     assert_eq!(
         String::from_utf8(reversed.stdout)?,
-        ". FileStore.Write app.go:9\n< Send :13?\n> Store :3\n< sendFromTest app_test.go:2?\n"
+        ". FileStore.Write app.go:9\n< Send :13? >14\n> Store :3 >13 uses\n< sendFromTest app_test.go:2? >2 uses\n"
     );
     let strict = run_in(&root, &index, &[args[0], args[2], args[1], "--exact"])?;
     assert_eq!(strict.status.code(), Some(4));
+    Ok(())
+}
+
+#[test]
+fn a_path_from_a_split_class_names_the_file_of_the_line() -> TestResult {
+    let dir = TempDir::new("path-split-class")?;
+    let root = dir.0.join("repo");
+    dir.write("repo/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"/>\n")?;
+    dir.write("repo/Base.cs", "namespace App;\npublic class Base { }\n")?;
+    dir.write(
+        "repo/A.cs",
+        "namespace App;\npublic partial class Part { int left; }\n",
+    )?;
+    dir.write(
+        "repo/B.cs",
+        "namespace App;\n\npublic partial class Part : Base { int right; }\n",
+    )?;
+    let index = dir.0.join("index");
+    let output = run_in(&root, &index, &["path", "A.cs:2", "Base"])?;
+    let text = String::from_utf8(output.stdout)?;
+    assert_eq!(text, ". Part A.cs:2\n> Base Base.cs:2 >B.cs:3 inherits\n");
+    let output = run_in(&root, &index, &["path", "A.cs:2", "Base", "--json"])?;
+    let json = String::from_utf8(output.stdout)?;
+    assert!(json.contains("\"site_path\":\"B.cs\",\"site\":3"), "{json}");
     Ok(())
 }
 
@@ -1982,7 +2006,7 @@ fn path_and_impact_keep_inferred_dispatch_inferred_on_every_hop() -> TestResult 
     assert!(show.contains("> FileStore.Write :9?\n"), "{show}");
     // Directed path through interface dispatch: the dispatch hop is inferred in text and JSON.
     let (_, text) = query(&["path", "Send", "FileStore.Write"])?;
-    assert_eq!(text, ". Send app.go:13\n> FileStore.Write :9?\n");
+    assert_eq!(text, ". Send app.go:13\n> FileStore.Write :9? >14\n");
     let (_, json) = query(&["path", "Send", "FileStore.Write", "--json"])?;
     assert!(
         json.contains(
@@ -1994,23 +2018,23 @@ fn path_and_impact_keep_inferred_dispatch_inferred_on_every_hop() -> TestResult 
     let (_, text) = query(&["path", "Top", "FileStore.Write"])?;
     assert_eq!(
         text,
-        ". Top app.go:31\n> Run :27\n> Send :13\n> FileStore.Write :9?\n"
+        ". Top app.go:31\n> Run :27 >32\n> Send :13 >28\n> FileStore.Write :9? >14\n"
     );
     // An equally short all-exact route wins over an inferred one listed first in source.
     let (_, text) = query(&["path", "Both", "FileStore.Write"])?;
     assert_eq!(
         text,
-        ". Both app.go:22\n> Direct :17\n> FileStore.Write :9\n"
+        ". Both app.go:22\n> Direct :17 >24\n> FileStore.Write :9 >19\n! 1 of 2 paths of this length\n"
     );
     // --exact drops the inferred dispatch and never falls back to an undirected path.
     let (code, text) = query(&["path", "Send", "FileStore.Write", "--exact"])?;
     assert_eq!((code, text.as_str()), (Some(4), ""));
     // Undirected fallback: the reversed hop is inferred.
     let (_, text) = query(&["path", "FileStore.Write", "Direct"])?;
-    assert_eq!(text, ". FileStore.Write app.go:9\n< Direct :17?\n");
+    assert_eq!(text, ". FileStore.Write app.go:9\n< Direct :17? >19\n");
     // Cycles terminate and stay exact.
     let (_, text) = query(&["path", "Ping", "Pong"])?;
-    assert_eq!(text, ". Ping app.go:35\n> Pong :39\n");
+    assert_eq!(text, ". Ping app.go:35\n> Pong :39 >36\n");
     // Impact: uncertainty propagates downstream; an exact chain at the same depth wins.
     let (_, text) = query(&["impact", "FileStore.Write"])?;
     for line in [
@@ -2981,7 +3005,7 @@ fn every_query_stage_obeys_the_shared_filters() -> TestResult {
     git(&root, &["init", "-q"])?;
     let index = dir.0.join("index");
     let cases: &[FilterCase] = &[
-        (&["path", "a.A", "c.C"], 0, &["> B b/b.go:5\n"], &[]),
+        (&["path", "a.A", "c.C"], 0, &["> B b/b.go:5 >6\n"], &[]),
         (
             &["path", "a.A", "c.C", "-p", "a/", "-p", "c/"],
             4,

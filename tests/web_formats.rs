@@ -1524,6 +1524,12 @@ fn callers_name_their_conditions() -> TestResult {
     assert_eq!(ask(&[])?, card);
     fs::write(&file, source.replace("if ready", "if !ready"))?;
     assert!(ask(&[])?.contains("< run shop.go:8 if !ready\n"));
+    let route = support::command(BINARY, &root)
+        .args(["path", "run", "stop", "-C"])
+        .arg(&root)
+        .output()?;
+    let route = String::from_utf8(route.stdout).map_err(io::Error::other)?;
+    assert_eq!(route, ". run shop.go:5\n> stop :3 >8 if !ready\n");
     fs::remove_dir_all(root)?;
     Ok(())
 }

@@ -1,10 +1,13 @@
 //! `path`: shortest dependency path between two nodes (`docs/documentation.md`, Query semantics).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use super::output::{Value, Writer};
+use super::show::condition;
 use super::{Filter, Index};
 use crate::domain::graph::EdgeKind;
+use crate::infra::store::derived::EdgeRecord;
 
 const KINDS: [EdgeKind; 6] = [
     EdgeKind::Calls,
@@ -22,6 +25,8 @@ pub struct Hop {
     pub node: u32,
     pub reversed: bool,
     pub exact: bool,
+    /// Paths of this length from the start to this node.
+    pub ways: u32,
 }
 
 /// Shortest path from `from` to `to`; among equally short paths the one with the fewest
@@ -41,6 +46,9 @@ pub fn shortest(
     // node -> (inferred hops so far, predecessor, reversed, exact)
     let mut best: HashMap<u32, (u32, u32, bool, bool)> = HashMap::new();
     best.insert(from, (0, from, false, true));
+    let mut ways: HashMap<u32, u32> = HashMap::from([(from, 1)]);
+    // Two relations of one pair are one step.
+    let mut stepped: HashSet<(u32, u32)> = HashSet::new();
     let mut layer = vec![from];
     while !layer.is_empty() && !best.contains_key(&to) {
         let mut next: Vec<u32> = Vec::new();
@@ -76,6 +84,11 @@ pub fn shortest(
                 if best.contains_key(&target) || !filter.includes(index, edge.node) {
                     continue;
                 }
+                if stepped.insert((node, target)) {
+                    let before = ways.get(&node).copied().unwrap_or(1);
+                    let own = ways.entry(target).or_default();
+                    *own = own.saturating_add(before);
+                }
                 let exact = edge.is_exact() && !reversed;
                 let candidate = (inferred_so_far + u32::from(!exact), node, reversed, exact);
                 match found.get(&target) {
@@ -104,6 +117,7 @@ pub fn shortest(
             node: current,
             reversed,
             exact,
+            ways: ways.get(&current).copied().unwrap_or(1),
         });
         current = before;
     }
@@ -111,6 +125,7 @@ pub fn shortest(
         node: from,
         reversed: false,
         exact: true,
+        ways: 1,
     });
     hops.reverse();
     if let Some(first) = hops.first_mut() {
@@ -150,36 +165,54 @@ pub struct Link {
 /// first, at most `limit`. Every link is an emitted edge; nothing connects by name or rank.
 pub fn chains(index: &Index, filter: &Filter, hits: &[u32], limit: usize) -> Vec<(u32, Vec<Link>)> {
     let mut found: Vec<(u32, Vec<Link>)> = Vec::new();
+    let inferred = |links: &[Link]| links.iter().filter(|link| !link.exact).count();
     for &start in hits {
         let mut visited = 1;
         let mut seen = vec![start];
         let mut layer: Vec<(u32, Vec<Link>)> = vec![(start, Vec::new())];
         for _ in 0..CHAIN_DEPTH {
-            let mut next = Vec::new();
+            let mut next: Vec<(u32, Vec<Link>)> = Vec::new();
             for (node, links) in &layer {
                 for edge in index.derived.outgoing(*node) {
                     if !CHAIN_KINDS.contains(&edge.kind())
                         || !filter.edge(edge)
                         || !filter.includes(index, edge.node)
-                        || seen.contains(&edge.node)
-                        || visited >= CHAIN_VISITS
                     {
+                        continue;
+                    }
+                    let extended = || {
+                        let mut extended = links.clone();
+                        extended.push(Link {
+                            node: edge.node,
+                            site: edge.line,
+                            exact: edge.is_exact(),
+                        });
+                        extended
+                    };
+                    if seen.contains(&edge.node) {
+                        // As short, but with fewer guesses.
+                        let guesses = inferred(links) + usize::from(!edge.is_exact());
+                        let known = next.iter_mut().find(|(known, _)| *known == edge.node);
+                        if let Some((_, known)) = known
+                            && guesses < inferred(known)
+                        {
+                            *known = extended();
+                        }
+                        continue;
+                    }
+                    if visited >= CHAIN_VISITS {
                         continue;
                     }
                     visited += 1;
                     seen.push(edge.node);
-                    let mut extended = links.clone();
-                    extended.push(Link {
-                        node: edge.node,
-                        site: edge.line,
-                        exact: edge.is_exact(),
-                    });
-                    if hits.contains(&edge.node) {
-                        found.push((start, extended.clone()));
-                    }
-                    next.push((edge.node, extended));
+                    next.push((edge.node, extended()));
                 }
             }
+            found.extend(
+                next.iter()
+                    .filter(|(node, _)| hits.contains(node))
+                    .map(|(_, links)| (start, links.clone())),
+            );
             layer = next;
         }
     }
@@ -274,9 +307,44 @@ pub fn write_chain(index: &Index, writer: &mut Writer, start: u32, links: &[Link
     );
 }
 
+/// The relation that a step takes and the declaration of the using side that holds it. The
+/// strongest one counts, then a call, then the first in the file.
+fn step<'a>(
+    index: &'a Index,
+    filter: &Filter,
+    from: u32,
+    to: u32,
+    exact: bool,
+) -> Option<(u32, &'a EdgeRecord)> {
+    let to = index.derived.interface_canonical(to);
+    let parts = index
+        .derived
+        .interface_parts(index.derived.interface_canonical(from));
+    let edges = parts
+        .filter(|&part| filter.includes(index, part))
+        .flat_map(|part| {
+            index
+                .derived
+                .outgoing(part)
+                .iter()
+                .map(move |edge| (part, edge))
+        });
+    let known = edges.filter(|(_, edge)| {
+        (KINDS.contains(&edge.kind()) || edge.kind() == EdgeKind::Tests)
+            && index.derived.interface_canonical(edge.node) == to
+            && filter.edge(edge)
+            && (!exact || edge.is_exact())
+    });
+    known.min_by_key(|&(part, edge)| {
+        let calls = matches!(edge.kind(), EdgeKind::Calls | EdgeKind::Tests);
+        (!edge.is_exact(), !calls, part != from, edge.line)
+    })
+}
+
 pub fn render(
     index: &Index,
     filter: &Filter,
+    root: &Path,
     from: u32,
     to: u32,
     json: bool,
@@ -286,6 +354,7 @@ pub fn render(
     let hops = shortest(index, filter, from, to, false)
         .or_else(|| (!filter.exact).then(|| shortest(index, filter, from, to, true))?)?;
     let mut writer = Writer::new(json, budget);
+    writer.read_sources(root);
     for (position, hop) in hops.iter().enumerate() {
         let marker = if position == 0 {
             "."
@@ -298,7 +367,35 @@ pub fn render(
         let label = index.label(hop.node);
         let path = index.path_of(hop.node);
         let line = index.line_of(hop.node);
-        let record = [
+        // `>47 if ready`: where and when the node before (behind, for `<`) uses the other one.
+        let before = position.checked_sub(1).map(|before| hops[before].node);
+        let pair = before.map(|before| match hop.reversed {
+            true => (hop.node, before),
+            false => (before, hop.node),
+        });
+        let taken = pair.and_then(|(user, used)| {
+            let (part, edge) = step(index, filter, user, used, hop.exact)?;
+            let calls = matches!(edge.kind(), EdgeKind::Calls | EdgeKind::Tests);
+            let when = calls.then(|| condition(index, &mut writer, part, used, edge.line, &[]));
+            // A class in several parts can hold the line in another file than the one shown.
+            let elsewhere = index.path_of(part) != index.path_of(user);
+            let file = elsewhere.then(|| index.path_of(part));
+            Some((file, edge.line, edge.kind(), when.flatten()))
+        });
+        let site = taken
+            .as_ref()
+            .map_or(String::new(), |(file, line, kind, when)| {
+                let kind = match kind {
+                    EdgeKind::Calls | EdgeKind::Tests => String::new(),
+                    kind => format!(" {}", kind.id()),
+                };
+                let when = when
+                    .as_ref()
+                    .map_or(String::new(), |when| format!(" {when}"));
+                let file = file.map_or(String::new(), |file| format!("{file}:"));
+                format!(" >{file}{line}{kind}{when}")
+            });
+        let mut record = vec![
             ("t", Value::Str("edge")),
             ("rel", Value::Str(if hop.reversed { "in" } else { "out" })),
             ("name", Value::Str(&label)),
@@ -309,17 +406,37 @@ pub fn render(
                 Value::Str(if hop.exact { "exact" } else { "inferred" }),
             ),
         ];
+        if let Some((file, line, kind, when)) = &taken {
+            if let Some(file) = file {
+                record.push(("site_path", Value::Str(file)));
+            }
+            record.push(("site", Value::Int(u64::from(*line))));
+            record.push(("kind", Value::Str(kind.id())));
+            if let Some(when) = when {
+                record.push(("when", Value::Str(when)));
+            }
+        }
         if label == path {
-            writer.line(&format!("{marker} {path}{mark}"), &record);
+            writer.line(&format!("{marker} {path}{mark}{site}"), &record);
         } else {
             writer.location_line(
                 &format!("{marker} {}", index.short_label(hop.node)),
                 path,
                 line,
-                mark,
+                &format!("{mark}{site}"),
                 &record,
             );
         }
+    }
+    let ways = hops.last().map_or(1, |hop| hop.ways);
+    if ways > 1 {
+        writer.line(
+            &format!("! 1 of {ways} paths of this length"),
+            &[
+                ("t", Value::Str("note")),
+                ("paths", Value::Int(u64::from(ways))),
+            ],
+        );
     }
     Some(writer.finish())
 }

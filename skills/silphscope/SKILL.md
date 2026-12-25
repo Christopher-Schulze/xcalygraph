@@ -15,7 +15,7 @@ Queries build and refresh a central temporary graph on demand. Check `path:line`
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - Field or property: `show Type.field`: `w` writes, `r` reads, `rw` both.
 - New codebase or directory: `map` first.
-- Who breaks? `impact NAME`, `impact FILE`, `impact --diff`. Review with `audit`. `path FROM TO` follows dependencies, `<` reversed.
+- Who breaks? `impact NAME`, `impact FILE`, `impact --diff`. Review with `audit`. `path FROM TO`: hops with line and condition, `<` reversed.
 - Inside documents (Markdown, PDF, Office): `find`; hits name section or page.
 
 ## Commands

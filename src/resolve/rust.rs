@@ -846,20 +846,15 @@ impl<'a> Index<'a> {
     /// The module `name` written with its body at the top level of `file`.
     fn rust_inline_item(&self, file: u32, name: &str) -> Option<u32> {
         let symbols = &self.facts(file)?.symbols;
-        named_indices(
-            &self.named[file as usize].symbols,
-            symbols,
-            |item| &item.name,
-            name,
-        )
-        .find(|&index| {
-            let item = &symbols[index];
-            item.name.as_str() == name
-                && item.parent.is_none()
-                && item.kind() == SymKind::Mod
-                && item.flags & FLAG_DECLARATION == 0
-        })
-        .map(|index| self.base[file as usize] + index as u32)
+        named_indices(&self.named[file as usize].symbols, symbols.len(), name)
+            .find(|&index| {
+                let item = &symbols[index];
+                item.name.as_str() == name
+                    && item.parent.is_none()
+                    && item.kind() == SymKind::Mod
+                    && item.flags & FLAG_DECLARATION == 0
+            })
+            .map(|index| self.base[file as usize] + index as u32)
     }
 
     /// Resolves a Rust path prefix (`crate::a::b`, `super::x`, `other_crate::y`).
@@ -1001,19 +996,15 @@ impl<'a> Index<'a> {
                 let child = match self.modules.files_of(*module) {
                     &[root] if self.rust_suite_roots.get(&root) == Some(&Some(root)) => {
                         let symbols = &self.surface(root)?.symbols;
-                        let mut declarations = named_indices(
-                            &self.named[root as usize].symbols,
-                            symbols,
-                            |item| &item.name,
-                            name,
-                        )
-                        .filter(|&index| {
-                            let item = &symbols[index];
-                            item.name.as_str() == name
-                                && item.parent.is_none()
-                                && item.kind() == SymKind::Mod
-                                && item.flags & FLAG_DECLARATION != 0
-                        });
+                        let mut declarations =
+                            named_indices(&self.named[root as usize].symbols, symbols.len(), name)
+                                .filter(|&index| {
+                                    let item = &symbols[index];
+                                    item.name.as_str() == name
+                                        && item.parent.is_none()
+                                        && item.kind() == SymKind::Mod
+                                        && item.flags & FLAG_DECLARATION != 0
+                                });
                         match declarations.next() {
                             Some(index) if declarations.next().is_none() => {
                                 self.rust_declared_child(root, index as u32, name)
@@ -1351,7 +1342,7 @@ impl<'a> Index<'a> {
                 let symbols = &self.surface(target.file)?.symbols;
                 let named = &self.named[target.file as usize].symbols;
                 found.extend(
-                    named_indices(named, symbols, |item| &item.name, name)
+                    named_indices(named, symbols.len(), name)
                         .filter(|&local| {
                             let symbol = &symbols[local];
                             symbol.name == name
