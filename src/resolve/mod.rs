@@ -51,6 +51,7 @@ mod python_types;
 mod r;
 mod razor;
 mod registrations;
+mod requests;
 mod robot;
 mod routes;
 mod ruby;
@@ -99,7 +100,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 292;
+pub const RESOLVE_VERSION: u32 = 293;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -214,6 +215,7 @@ struct Index<'a> {
     jinja: std::sync::OnceLock<jinja::Jinja<'a>>,
     cobol: std::sync::OnceLock<cobol::Cobol<'a>>,
     xaml: std::sync::OnceLock<xaml::Xaml<'a>>,
+    config_keys: std::sync::OnceLock<HashSet<&'a str>>,
     by_cics: std::sync::OnceLock<HashMap<String, Ids>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
@@ -389,6 +391,8 @@ type RustUseLine = (u32, Target);
 
 struct Resolved {
     edges: Vec<Edge>,
+    /// Requests whose route is only known when all routers are joined.
+    requests: Vec<requests::Request>,
     evidence: Vec<(u32, u32, Name, SiteKind)>,
     ambiguous_names: Vec<Name>,
     stale: Vec<(u32, u32, Name)>,
@@ -489,6 +493,8 @@ pub trait CleanResolution: Send + Sync {
 fn clean_resolved(file: u32, imports: &Imports, clean: &dyn CleanResolution) -> Resolved {
     Resolved {
         edges: clean.edges(file),
+        // Their relations stand among the edges: a changed route resolves every file again.
+        requests: Vec::new(),
         evidence: clean.evidence(file),
         ambiguous_names: clean.ambiguous_names(file),
         stale: clean.stale(file),
@@ -573,6 +579,16 @@ fn resolve(
 }
 
 impl<'a> Index<'a> {
+    /// The key paths of all configuration files.
+    fn config_keys(&self) -> &HashSet<&'a str> {
+        self.config_keys.get_or_init(|| {
+            let files = self.input.files.iter().zip(self.input.surfaces);
+            let configured = files.filter(|(file, _)| file.role != Role::Doc);
+            let keys = configured.filter_map(|(_, surface)| Some(surface.as_ref()?.config_keys));
+            keys.flatten().map(|key| key.path.as_str()).collect()
+        })
+    }
+
     #[cfg(feature = "lang-typescript")]
     fn rebuild_tables_and_imports(&mut self) {
         self.by_module.clear();
@@ -926,6 +942,7 @@ impl<'a> Index<'a> {
             jinja: std::sync::OnceLock::new(),
             cobol: std::sync::OnceLock::new(),
             xaml: std::sync::OnceLock::new(),
+            config_keys: std::sync::OnceLock::new(),
             by_cics: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
 
@@ -3195,6 +3212,7 @@ impl<'a> Index<'a> {
     fn resolve_file(&self, file: u32, imports: &Imports) -> Resolved {
         let mut resolved = Resolved {
             edges: Vec::new(),
+            requests: Vec::new(),
             evidence: Vec::new(),
             ambiguous_names: Vec::new(),
             stale: Vec::new(),
@@ -3338,6 +3356,13 @@ impl<'a> Index<'a> {
                 }
                 continue;
             }
+            if reference.qualifier.as_deref() == Some(facts::CONFIG_READ) {
+                if self.config_keys().contains(reference.name.as_str()) {
+                    let site = (source, reference.line, reference.name, SiteKind::NamedRead);
+                    resolved.evidence.push(site);
+                }
+                continue;
+            }
             let source_rust_cfg =
                 if file_type == Some(FileType::Rust) && source < self.symbols.len() as u32 {
                     self.symbols[source as usize].flags
@@ -3394,7 +3419,20 @@ impl<'a> Index<'a> {
                 .as_deref()
                 .and_then(|qualifier| qualifier.strip_prefix(facts::ROUTE_USE))
             {
-                self.route_use(file, reference, purpose)
+                let outcome = self.route_use(file, reference, purpose);
+                if matches!(outcome, Outcome::External)
+                    && !matches!(purpose, "" | "?" | "page" | "page?")
+                {
+                    resolved.requests.push(requests::Request {
+                        source,
+                        line: reference.line,
+                        byte: reference.byte,
+                        test: file_is_test || (source < file_node && self.is_test(source)),
+                        method: purpose.into(),
+                        path: reference.name,
+                    });
+                }
+                outcome
             } else if let Some(form) = reference
                 .qualifier
                 .as_deref()

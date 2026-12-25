@@ -121,7 +121,7 @@ impl<'a> Chain<'a> {
 
 impl<'a> Index<'a> {
     /// The file that shares most folders with another one, if one alone does.
-    fn nearest(&self, file: u32, others: impl Iterator<Item = u32>) -> Option<u32> {
+    pub(super) fn nearest(&self, file: u32, others: impl Iterator<Item = u32>) -> Option<u32> {
         let path = &self.input.files[file as usize].path;
         let shared = |other: u32| {
             let other = &self.input.files[other as usize].path;
@@ -153,6 +153,7 @@ impl<'a> Index<'a> {
             });
         }
         let mut named: Vec<(u32, String, String)> = Vec::new();
+        let mut others: Vec<(u32, String)> = Vec::new();
         for &Registered {
             symbol,
             holder,
@@ -289,6 +290,7 @@ impl<'a> Index<'a> {
             let mut signature = signature(&notes.join(", "), before.iter().copied());
             // Another address may have other guards.
             for other in &answers[1..] {
+                others.push((symbol, other.address.clone()));
                 let guards = texts(other);
                 let text = match (guards == before, guards.is_empty()) {
                     (true, _) => format!("also {}", other.address),
@@ -342,6 +344,7 @@ impl<'a> Index<'a> {
             own.qualified = own.name;
             own.signature = signature.as_str().into();
         }
+        self.join_requests(&others, resolved);
     }
 
     /// A class that answers does it with its methods: `get` of a Django view, `list` of a view set.
@@ -443,7 +446,7 @@ impl<'a> Index<'a> {
             .next()
             .filter(|ch| matches!(ch, '"' | '\'' | '`'))?;
         let text = value.strip_prefix(quote)?.split(quote).next()?;
-        (!text.is_empty()).then(|| text.to_owned())
+        Some(text.to_owned())
     }
 
     /// The relations of an operation to what a router runs before it.
@@ -1139,7 +1142,7 @@ fn stated(before: String, text: &str) -> String {
 }
 
 /// Whether the kind of an operation is a method of HTTP.
-fn is_method(kind: &str) -> bool {
+pub(super) fn is_method(kind: &str) -> bool {
     matches!(kind, "ANY" | "REST" | "WS") || crate::extract::routes::METHODS.contains(&kind)
 }
 

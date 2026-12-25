@@ -85,6 +85,11 @@ pub(super) fn find(
                 continue;
             }
         };
+        // `"/users/" + id` has one more part.
+        let path = path.map(|path| {
+            let more = path.len() > 1 && path.ends_with('/') && reader.follows(end, "+");
+            if more { path + "*" } else { path }
+        });
         if let Some(path) = path
             && let Some(purpose) = reader.purpose(at)
             // `/` alone is a separator more often than a path.
@@ -126,6 +131,12 @@ impl<'a> Reader<'a> {
         self.tokens.get(at).map_or("", |token| {
             &self.source[token.start as usize..token.end as usize]
         })
+    }
+
+    /// Whether `sign` is the next text behind a byte.
+    fn follows(&self, end: usize, sign: &str) -> bool {
+        let rest = self.source.get(end..).unwrap_or_default();
+        rest.trim_start().starts_with(sign)
     }
 
     fn is_comment(&self, at: usize) -> bool {

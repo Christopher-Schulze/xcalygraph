@@ -16,6 +16,8 @@ pub enum SiteKind {
     Document = 2,
     /// A script reads the key through an import of its file.
     Read = 3,
+    /// Code names the key in a string, whatever loads the file.
+    NamedRead = 4,
 }
 
 impl SiteKind {
@@ -24,6 +26,7 @@ impl SiteKind {
             1 => Some(Self::Definition),
             2 => Some(Self::Document),
             3 => Some(Self::Read),
+            4 => Some(Self::NamedRead),
             _ => None,
         }
     }

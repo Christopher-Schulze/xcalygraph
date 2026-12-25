@@ -7,6 +7,7 @@ use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok};
 use super::paired::Paired;
 use super::registrations::{Named, Operation, Parts, adopt};
+use super::routes::CONSTANT;
 use crate::domain::facts::{Facts, SymKind};
 use crate::domain::hash::FastMap;
 use std::ops::Range;
@@ -200,6 +201,36 @@ impl<'t> Reader<'t, '_> {
             .filter(|_| given.len() == 1)?;
         matches!(token.kind, Tok::Str | Tok::RawStr)
             .then(|| self.words.quoted(given.start).map_or("", |(_, text)| text))
+    }
+
+    /// `baseURL + "/users/" + id`: the texts with the constants between them.
+    fn joined(&self, given: &Range<usize>) -> Option<String> {
+        let mut whole = String::new();
+        let mut at = given.start;
+        let mut literal = false;
+        while at < given.end {
+            if let Some(text) = self.text(&(at..at + 1)) {
+                whole.push_str(text);
+                literal = true;
+                at += 1;
+            } else {
+                let (name, behind) = self.path(at);
+                if !self.words.is_word(at) || self.words.at(behind) == "(" {
+                    return None;
+                }
+                whole.push(CONSTANT);
+                whole.push_str(&name);
+                whole.push(CONSTANT);
+                at = behind;
+            }
+            if at < given.end {
+                if self.words.at(at) != "+" {
+                    return None;
+                }
+                at += 1;
+            }
+        }
+        literal.then_some(whole)
     }
 
     /// Routers that a constructor makes or a function gets, before their first use.
@@ -586,7 +617,13 @@ impl<'t> Reader<'t, '_> {
                 constant = format!("={}", self.path(first.start).0);
                 &constant
             }
-            None => return,
+            None => {
+                let Some(joined) = self.joined(first) else {
+                    return;
+                };
+                constant = joined;
+                &constant
+            }
         };
         let mut verb = verb;
         // `"GET example.com/users/{id}"` of net/http

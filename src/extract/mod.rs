@@ -124,6 +124,7 @@ mod markup;
 mod narrowing;
 #[cfg(feature = "lang-ocaml")]
 mod ocaml_scopes;
+mod outside_names;
 mod paired;
 #[cfg(feature = "lang-pascal")]
 mod pascal_values;
@@ -236,7 +237,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 333;
+const EXTRACTION_VERSION: u32 = 334;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -1075,6 +1076,20 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         let text = String::from_utf8_lossy(content);
         routes::add(&record.path, &text, None, &mut facts);
         css::class_usages(&record.path, &text, &mut facts);
+    }
+    // After every reader of routes: what declares an address asks for none.
+    if let Some(file_type) = record.file_type
+        && file_type.is_code()
+        && record.role != Role::Gen
+        && parsed_with_grammar
+        && !incomplete
+    {
+        outside_names::add(
+            file_type,
+            &String::from_utf8_lossy(content),
+            &spans,
+            &mut facts,
+        );
     }
     #[cfg(feature = "lang-lua")]
     if toc {

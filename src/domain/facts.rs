@@ -563,6 +563,8 @@ pub const ROUTE_USE: &str = "silphscope:route:";
 
 /// Qualifier of a key path read from an imported JSON file, followed by the name of the import.
 pub const JSON_READ: &str = "silphscope:json:";
+/// Qualifier of a string that is written like the key path of a configuration file.
+pub const CONFIG_READ: &str = "silphscope:key";
 /// Prefix of the way ASP.NET Core looks a Razor name up: `view`, `section`, `action:post:Home`
 /// (`src/extract/razor.rs`).
 pub const RAZOR_NAME: &str = "silphscope:razor:";

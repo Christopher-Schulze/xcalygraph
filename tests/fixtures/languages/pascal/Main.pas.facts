@@ -14,6 +14,7 @@ ref 20 Call Load qualifier=FRows scope=OpenButtonClick args=1
 ref 21 Call Refresh qualifier=- scope=OpenButtonClick
 ref 26 Call Count qualifier=FRows scope=Refresh
 ref 26 Value FRows qualifier=- scope=Refresh
+ref 20 Value rows.db qualifier=silphscope:key scope=OpenButtonClick
 bind 12 "Sender": TObject declared scope=OpenButtonClick
 bind 18 "Sender": TObject declared scope=OpenButtonClick
 fields TMainForm FRows:TRepo

@@ -1,0 +1,28 @@
+GET /api/users/me -calls-> py.app.me @8
+GET /api/users/{user_id} -calls-> py.app.show @13
+GET /api/{rest:path} -calls-> py.app.anything @18
+GET /products/{id} -calls-> go.showProduct @13
+POST /cart -calls-> go.addToCart @14
+file:py/app.py -uses-> py.app.app @22
+file:py/app.py -uses-> py.app.router @22
+file:py/test_app.py -imports-> file:py/app.py @3
+go.TestCart -tests?-> POST /cart @16
+go.TestProduct -tests?-> GET /products/{id} @11
+go.main -uses-> go.addToCart @14
+go.main -uses-> go.baseURL @13
+go.main -uses-> go.showProduct @13
+load.locust.add -calls?-> POST /cart @9
+load.locust.browse -calls?-> GET /products/{id} @5
+py.app.anything -uses-> py.app.router @17
+py.app.me -uses-> py.app.router @7
+py.app.show -uses-> py.app.router @12
+py.test_app.client -uses-> py.app.app @5
+py.test_app.test_me -tests?-> GET /api/users/me @9
+py.test_app.test_me -uses-> py.test_app.client @9
+py.test_app.test_show -tests?-> GET /api/users/{user_id} @13
+py.test_app.test_show -uses-> py.test_app.client @13
+web/client.addProduct -calls?-> POST /cart @6
+web/client.loadProduct -calls?-> GET /products/{id} @2
+ext go github.com/gorilla/mux 1
+ext py.app fastapi 1
+ext py.test_app fastapi 1

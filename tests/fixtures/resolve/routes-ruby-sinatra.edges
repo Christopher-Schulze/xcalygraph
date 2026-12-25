@@ -1,4 +1,5 @@
 Api -calls-> Api.authenticate @4
+Client.load -calls?-> GET /orders/:id @16
 GET /orders/:id -calls-> Api.show_order @7
 file:config.ru -imports-> file:app.rb @1
 file:config.ru -uses-> Api @2

@@ -79,7 +79,11 @@ impl OutputFact for Bundle<'_> {
             ),
             (
                 "read",
-                "<read",
+                if self.read.as_ref().is_some_and(|site| !site.exact) {
+                    "<read?"
+                } else {
+                    "<read"
+                },
                 self.read.as_ref().map(|site| (site.path, site.line)),
             ),
             (
@@ -281,6 +285,10 @@ fn has_default(line: &str, name: &str) -> bool {
         return false;
     };
     let rest = &line[at + last.len()..];
+    // `${server.port:80}`
+    if rest.starts_with(':') && !rest.starts_with(":-") && line[..at].contains("${") {
+        return true;
+    }
     let quoted = rest.starts_with(['"', '\'', '`']);
     let rest = rest.trim_start_matches(['"', '\'', '`']).trim_start();
     if quoted && rest.starts_with(',') {
@@ -425,13 +433,20 @@ fn bundles<'a>(
             })
             .map(|env| (env.node, env.line))
             .collect();
-        if reads.is_empty() {
+        let mut certain = true;
+        for (kind, proven) in [(SiteKind::Read, true), (SiteKind::NamedRead, false)] {
+            if !reads.is_empty() || filter.exact && !proven {
+                continue;
+            }
+            certain = proven;
             let named = sites
                 .iter()
                 .take_while(|site| index.string(site.name) == name);
             reads = named
                 .filter(|site| {
-                    site.kind() == Some(SiteKind::Read) && filter.includes(index, site.node)
+                    site.kind() == Some(kind)
+                        && filter.includes(index, site.node)
+                        && index.file_of(site.node).role() != Role::Test
                 })
                 .map(|site| (site.node, site.line))
                 .collect();
@@ -454,7 +469,7 @@ fn bundles<'a>(
         let read = first.map(|(node, line)| Site {
             path: index.path_of(node),
             line,
-            exact: true,
+            exact: certain,
         });
         let document = (!filter.exact)
             .then(|| {
@@ -607,6 +622,8 @@ mod tests {
             ("if (process.env.KEY && b) {", false),
             ("A=${KEY:-x}", true),
             ("A=$KEY", false),
+            ("@Value(\"${KEY:80}\") int a;", true),
+            ("@Value(\"${KEY}\") int a;", false),
             ("a = ENV.fetch('KEY',)", false),
         ] {
             assert_eq!(super::has_default(line, "KEY"), expected, "{line}");

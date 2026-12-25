@@ -178,6 +178,72 @@ fn a_lossy_html_script_proves_no_receiver() -> TestResult {
     Ok(())
 }
 
+/// A key of a configuration file names the code that spells it, whatever loads the file.
+#[test]
+fn a_configuration_key_names_the_code_that_spells_it() -> TestResult {
+    let root = support::exclusive_dir("config-spelled")?;
+    write(
+        &root,
+        &[
+            (
+                "src/main/resources/application.yml",
+                b"server:\n  portNumber: 1\nclient:\n  portNumber: 2\n",
+            ),
+            (
+                "src/main/Conf.java",
+                b"package a;\npublic class Conf {\n  @Value(\"${server.portNumber:80}\") int port;\n}\n",
+            ),
+            (
+                "appsettings.json",
+                b"{\n  \"Mail\": { \"HostName\": \"x\", \"UserName\": \"y\" }\n}\n",
+            ),
+            (
+                "Start.cs",
+                b"class Start {\n  string Host(IConfiguration c) { return c[\"Mail:HostName\"]; }\n}\n",
+            ),
+            (
+                "tests/StartTest.cs",
+                b"class StartTest {\n  void Test(IConfiguration c) { c[\"Mail:UserName\"] = \"z\"; }\n}\n",
+            ),
+            ("py/settings.toml", b"[app]\nretryCount = 3\n"),
+            (
+                "py/load.py",
+                b"def load(data, on):\n    if on:\n        return data[\"app\"][\"retryCount\"]\n",
+            ),
+        ],
+    )?;
+    for (key, expected) in [
+        (
+            "server.portNumber",
+            "<definition src/main/resources/application.yml:2 <read? src/main/Conf.java:3 default -write",
+        ),
+        ("client.portNumber", ".yml:4 -read"),
+        (
+            "Mail.HostName",
+            "<definition appsettings.json:2 <read? Start.cs:2 -write",
+        ),
+        ("Mail.UserName", "<definition appsettings.json:2 -read"),
+        (
+            "app.retryCount",
+            "<definition py/settings.toml:2 <read? py/load.py:3 if on -write",
+        ),
+    ] {
+        let text = query(&root, &["find", key])?;
+        assert!(text.contains(expected), "{key}: {text}");
+        let exact = query(&root, &["find", key, "--exact"])?;
+        assert!(!exact.contains("<read"), "{key}: {exact}");
+    }
+    // The key moves to another section: the old reading finds nothing any more.
+    write(&root, &[("py/settings.toml", b"[tool]\nretryCount = 3\n")])?;
+    let text = query(&root, &["find", "tool.retryCount"])?;
+    assert!(
+        text.contains("<definition py/settings.toml:2 -read"),
+        "{text}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// `env('NAME')` of Laravel reads what `.env.example` defines.
 #[test]
 fn the_env_helper_of_php_reads_a_setting() -> TestResult {
