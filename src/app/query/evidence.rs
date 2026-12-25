@@ -15,6 +15,8 @@ use crate::domain::role::Role;
 use crate::infra::store::derived::{EdgeRecord, EnvRecord};
 
 const MAX_BUNDLES: usize = 2;
+/// Words of a query that are looked up as settings.
+const MAX_NAMES: usize = 16;
 const RANKED_HITS: usize = 32;
 
 struct Site<'a> {
@@ -51,6 +53,12 @@ struct Bundle<'a> {
     name: &'a str,
     definition: Option<Site<'a>>,
     read: Option<Site<'a>>,
+    /// When the shown line reads: `else of os.environ.get("A")` says that A wins.
+    when: Option<String>,
+    /// The read names a value for the case that the setting is missing.
+    default: bool,
+    /// Files with further readers.
+    more_readers: usize,
     writer: Option<Site<'a>>,
     test: Option<Test<'a>>,
     document: Option<Site<'a>>,
@@ -88,6 +96,17 @@ impl OutputFact for Bundle<'_> {
             match site {
                 Some((path, line)) => text.push_str(&format!(" {marker} {path}:{line}")),
                 None => text.push_str(&format!(" -{role}")),
+            }
+            if role == "read" {
+                if self.more_readers > 0 {
+                    text.push_str(&format!(" +{} files", self.more_readers));
+                }
+                if self.default {
+                    text.push_str(" default");
+                }
+                if let Some(when) = &self.when {
+                    text.push_str(&format!(" {when}"));
+                }
             }
         }
         match &self.test {
@@ -131,7 +150,7 @@ impl OutputFact for Bundle<'_> {
             ("write", self.writer.as_ref()),
         ] {
             if let Some(site) = site {
-                roles.push(vec![
+                let mut fields = vec![
                     ("role", Value::Str(role)),
                     ("path", Value::Str(site.path)),
                     ("line", Value::Int(u64::from(site.line))),
@@ -139,7 +158,19 @@ impl OutputFact for Bundle<'_> {
                         "confidence",
                         Value::Str(if site.exact { "exact" } else { "inferred" }),
                     ),
-                ]);
+                ];
+                if role == "read" {
+                    if self.more_readers > 0 {
+                        fields.push(("more_files", Value::Int(self.more_readers as u64)));
+                    }
+                    if self.default {
+                        fields.push(("default", Value::Str("yes")));
+                    }
+                    if let Some(when) = &self.when {
+                        fields.push(("when", Value::Str(when)));
+                    }
+                }
+                roles.push(fields);
             }
         }
         if let Some(test) = &self.test {
@@ -234,11 +265,31 @@ fn names(query: &str) -> Vec<&str> {
         if valid && !found.contains(&word) {
             found.push(word);
         }
-        if found.len() == MAX_BUNDLES {
+        if found.len() == MAX_NAMES {
             break;
         }
     }
     found
+}
+
+/// Whether a line that reads a setting names what counts without it: `get("KEY", x)`,
+/// `env.KEY || x`, `env.KEY ?? x`, `get("KEY") or x`, `${KEY:-x}`. The value is not shown.
+fn has_default(line: &str, name: &str) -> bool {
+    // `server.port` is written with its last part.
+    let last = name.rsplit('.').next().unwrap_or(name);
+    let Some(at) = line.find(last) else {
+        return false;
+    };
+    let rest = &line[at + last.len()..];
+    let quoted = rest.starts_with(['"', '\'', '`']);
+    let rest = rest.trim_start_matches(['"', '\'', '`']).trim_start();
+    if quoted && rest.starts_with(',') {
+        return !rest[1..].trim_start().starts_with(')');
+    }
+    let rest = rest.trim_start_matches([')', ']']).trim_start();
+    ["||", "??", "?:", "or ", ":-", ":="]
+        .iter()
+        .any(|sign| rest.starts_with(sign))
 }
 
 /// Setup is inferred from framework syntax. Only a unique writer in the test's own suite
@@ -288,7 +339,13 @@ fn setup_test<'a>(
     })
 }
 
-fn bundles<'a>(index: &'a Index, filter: &Filter, query: &'a str, hits: &[Hit]) -> Vec<Bundle<'a>> {
+fn bundles<'a>(
+    index: &'a Index,
+    filter: &Filter,
+    writer: &mut Writer,
+    query: &'a str,
+    hits: &[Hit],
+) -> Vec<Bundle<'a>> {
     let rank = |node| {
         hits.iter()
             .take(RANKED_HITS)
@@ -344,7 +401,7 @@ fn bundles<'a>(index: &'a Index, filter: &Filter, query: &'a str, hits: &[Hit]) 
             .filter(|site| {
                 site.kind() == Some(SiteKind::Definition) && filter.includes(index, site.node)
             });
-        let definition = if envs.count() != 0 {
+        let definition = if envs.clone().count() != 0 {
             definitions
                 .next()
                 .filter(|_| definitions.next().is_none())
@@ -361,23 +418,44 @@ fn bundles<'a>(index: &'a Index, filter: &Filter, query: &'a str, hits: &[Hit]) 
             line,
             exact: reader.is_none(),
         });
-        let read = reader
-            .map(|env| (env.node, env.line))
-            .or_else(|| {
-                sites
-                    .iter()
-                    .take_while(|site| index.string(site.name) == name)
-                    .filter(|site| {
-                        site.kind() == Some(SiteKind::Read) && filter.includes(index, site.node)
-                    })
-                    .map(|site| (site.node, site.line))
-                    .min_by_key(|&(node, line)| (rank(node), index.path_of(node), line))
+        let mut reads: Vec<(u32, u32)> = envs
+            .clone()
+            .filter(|env| {
+                is_env_read(env.source) && filter.includes(index, env.node) && application(env)
             })
-            .map(|(node, line)| Site {
-                path: index.path_of(node),
-                line,
-                exact: true,
-            });
+            .map(|env| (env.node, env.line))
+            .collect();
+        if reads.is_empty() {
+            let named = sites
+                .iter()
+                .take_while(|site| index.string(site.name) == name);
+            reads = named
+                .filter(|site| {
+                    site.kind() == Some(SiteKind::Read) && filter.includes(index, site.node)
+                })
+                .map(|site| (site.node, site.line))
+                .collect();
+        }
+        let first = reads
+            .iter()
+            .copied()
+            .min_by_key(|&(node, line)| (rank(node), index.path_of(node), line));
+        let reading: std::collections::BTreeSet<u32> = reads
+            .iter()
+            .map(|&(node, _)| index.file_index_of(node))
+            .collect();
+        let when =
+            first.and_then(|(node, line)| show::condition_at(index, writer, node, &[line], name));
+        let default = first.is_some_and(|(node, line)| {
+            let source = writer.source(index.path_of(node));
+            let text = source.and_then(|source| source.lines().nth(line as usize - 1));
+            text.is_some_and(|text| has_default(text, name))
+        });
+        let read = first.map(|(node, line)| Site {
+            path: index.path_of(node),
+            line,
+            exact: true,
+        });
         let document = (!filter.exact)
             .then(|| {
                 let mentions = sites
@@ -488,11 +566,17 @@ fn bundles<'a>(index: &'a Index, filter: &Filter, query: &'a str, hits: &[Hit]) 
             name,
             definition,
             read,
+            when,
+            default,
+            more_readers: reading.len().saturating_sub(1),
             writer: writer_site,
             test,
             document,
         });
     }
+    // A word that only heads a section never takes the place of a setting of the code.
+    found.sort_by_key(|it| it.definition.is_none() && it.read.is_none() && it.writer.is_none());
+    found.truncate(MAX_BUNDLES);
     found
 }
 
@@ -503,7 +587,7 @@ pub(super) fn write_bundles(
     query: &str,
     hits: &[Hit],
 ) {
-    for bundle in bundles(index, filter, query, hits) {
+    for bundle in bundles(index, filter, writer, query, hits) {
         writer.fact(&bundle);
     }
 }
@@ -511,11 +595,36 @@ pub(super) fn write_bundles(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_default_is_seen_but_no_other_argument() {
+        for (line, expected) in [
+            ("a = os.environ.get(\"KEY\", \"x\")", true),
+            ("a = os.environ.get('KEY') or x", true),
+            ("a = os.environ[\"KEY\"]", false),
+            ("a = f(os.getenv(\"KEY\"), b)", false),
+            ("const a = process.env.KEY || 1", true),
+            ("const a = process.env['KEY'] ?? 1", true),
+            ("f(process.env.KEY, 1)", false),
+            ("if (process.env.KEY && b) {", false),
+            ("A=${KEY:-x}", true),
+            ("A=$KEY", false),
+            ("a = ENV.fetch('KEY',)", false),
+        ] {
+            assert_eq!(super::has_default(line, "KEY"), expected, "{line}");
+        }
+        assert!(super::has_default(
+            "open(config.server.port || 1)",
+            "server.port"
+        ));
+    }
+
+    #[test]
     fn names_are_bounded() {
         assert_eq!(
             super::names("APP_TOKEN APP_TOKEN OTHER_KEY"),
             ["APP_TOKEN", "OTHER_KEY"]
         );
+        let many: Vec<String> = (0..40).map(|index| format!("KEY_{index}")).collect();
+        assert_eq!(super::names(&many.join(" ")).len(), super::MAX_NAMES);
         assert!(super::names("app_token _ 123").is_empty());
     }
 }

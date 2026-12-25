@@ -125,6 +125,7 @@ fn braced(
         let opened = reader.around(at, start);
         let from = opened.map_or(start, |open| open + 1);
         found.extend(reader.in_front(at, from));
+        found.extend(reader.tried_before(at, from, start));
         found.extend(reader.exits(from, at));
         let Some(open) = opened else { break };
         if words.at(open) == "{" {
@@ -625,6 +626,37 @@ impl Reader<'_> {
     }
 
     /// The condition whose other branch an `else` opens.
+    /// The site stands in the condition of an `else if`: the branch before it did not hold.
+    fn tried_before(&self, at: usize, from: usize, start: usize) -> Option<String> {
+        let words = &self.words;
+        let mut head = at;
+        // `{`: the site stands in the branch, not in its condition.
+        if words.at(at) == "{" {
+            return None;
+        }
+        while head > from {
+            head -= 1;
+            if matches!(words.at(head), ")" | "]") {
+                head = (from..head)
+                    .rev()
+                    .find(|&open| words.opens(open) && words.behind(open) == head + 1)?;
+                continue;
+            }
+            if matches!(words.at(head), ";" | "{" | "}") {
+                return None;
+            }
+            if self.is_word(head, &["if"]) {
+                // `else if (a) call()` runs behind the condition, not in it.
+                let inside = words.at(head + 1) != "(" || head + 1 == at;
+                let other = head.checked_sub(1).filter(|&it| words.at(it) == "else");
+                return other
+                    .filter(|_| inside)
+                    .map(|other| self.otherwise(other, start));
+            }
+        }
+        None
+    }
+
     fn otherwise(&self, at: usize, start: usize) -> String {
         let words = &self.words;
         let close = at.checked_sub(1).filter(|&close| words.at(close) == "}");
@@ -722,7 +754,33 @@ enum Head {
 }
 
 /// What a line opens; none for a plain statement.
+/// A line without the comment behind its code.
+fn code_of(file_type: FileType, text: &str) -> &str {
+    let sign = if file_type == FileType::Lua {
+        "--"
+    } else {
+        "#"
+    };
+    let mut quote = None;
+    let mut before = b' ';
+    for (at, byte) in text.bytes().enumerate() {
+        match quote {
+            Some(open) if byte == open && before != b'\\' => quote = None,
+            Some(_) => {}
+            None if matches!(byte, b'"' | b'\'') => quote = Some(byte),
+            // `${#name}` and `$#` of a shell are no comments.
+            None if before.is_ascii_whitespace() && text[at..].starts_with(sign) => {
+                return text[..at].trim_end();
+            }
+            None => {}
+        }
+        before = byte;
+    }
+    text
+}
+
 fn head(file_type: FileType, text: &str) -> Option<Head> {
+    let text = code_of(file_type, text);
     let word = text
         .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
         .next()
@@ -836,6 +894,24 @@ fn indented(
         }
     }
     let mut depth = width(own);
+    // The branch in front of the one at a line: a later one is only tried if it did not hold.
+    let before = |at: usize, depth: usize| {
+        let other = lines[..at].iter().rev();
+        let other = other
+            .clone()
+            .find(|it| !comment(it) && width(it) <= depth)
+            .and_then(|it| head(file_type, it.trim()));
+        match other {
+            Some(Head::If(condition) | Head::ElseIf(condition)) => {
+                Some(format!("else of {}", clipped(&condition)))
+            }
+            _ => None,
+        }
+    };
+    let tried = matches!(head(file_type, own.trim()), Some(Head::ElseIf(_)));
+    if tried {
+        found.extend(before(line as usize - 1, depth));
+    }
     // Levels whose nearest exit is named.
     let mut named: Vec<usize> = Vec::new();
     let mut above = line as usize - 1;
@@ -861,7 +937,9 @@ fn indented(
                 EXITS.contains(&last.trim().split([' ', '(']).next().unwrap_or(""))
             });
             let other = inside.get(end).and_then(|it| head(file_type, it.trim()));
-            let other = matches!(other, Some(Head::Else | Head::ElseIf(_)));
+            // The site itself can be the next branch.
+            let next = end == inside.len() && tried;
+            let other = next || matches!(other, Some(Head::Else | Head::ElseIf(_)));
             if leaves && !other && says_when(&condition) {
                 named.push(depth);
                 found.push(format!("unless {}", clipped(&condition)));
@@ -927,16 +1005,7 @@ fn indented(
                     found.push(caught(&errors, passes));
                 }
             }
-            Head::Else => {
-                let other = lines[..above]
-                    .iter()
-                    .rev()
-                    .find(|it| !comment(it) && width(it) <= depth);
-                let other = other.and_then(|it| head(file_type, it.trim()));
-                if let Some(Head::If(condition) | Head::ElseIf(condition)) = other {
-                    found.push(format!("else of {}", clipped(&condition)));
-                }
-            }
+            Head::Else => found.extend(before(above, depth)),
             Head::Function => break,
         }
     }
@@ -1022,6 +1091,56 @@ mod tests {
                 TypeScript,
                 "function f() {\n  if (one === 1) {\n    let x\n    return x\n      ? x.then(\n          y => y)\n      : z\n  }\n  call()\n}\n",
                 "unless one === 1",
+            ),
+            (
+                Python,
+                "def f():\n    if tag == '# x':  # why: so\n        a()\n    elif call():  # b\n        b()\n",
+                "else of tag == '# x'",
+            ),
+            (
+                Ruby,
+                "def f\n  if ready # now\n    call()\n  end\nend\n",
+                "if ready",
+            ),
+            (
+                Bash,
+                "f() {\n  if [ \"${#a}\" = 1 ]; then # one\n    call()\n  fi\n}\n",
+                "if [ \"${#a}\" = 1 ]",
+            ),
+            (
+                Python,
+                "def f():\n    if first:\n        a()\n    elif call():\n        b()\n",
+                "else of first",
+            ),
+            (
+                Python,
+                "def f():\n    if call():\n        a()\n    elif second:\n        b()\n",
+                "",
+            ),
+            (
+                TypeScript,
+                "function f() {\n  if (first) {\n    a()\n  } else if (call()) {\n    b()\n  }\n}\n",
+                "else of first",
+            ),
+            (
+                TypeScript,
+                "function f() {\n  if (first) {\n    a()\n  } else if (x && call()) {\n    b()\n  }\n}\n",
+                "else of first, if x",
+            ),
+            (
+                TypeScript,
+                "function f() {\n  if (first) {\n    a()\n  } else if (second) call()\n}\n",
+                "else if second",
+            ),
+            (
+                Go,
+                "func f() {\n\tif first {\n\t\ta()\n\t} else if call() {\n\t\tb()\n\t}\n}\n",
+                "else of first",
+            ),
+            (
+                Go,
+                "func f() {\n\tif first {\n\t\ta()\n\t} else if second {\n\t\tcall()\n\t}\n}\n",
+                "else if second",
             ),
             (
                 TypeScript,

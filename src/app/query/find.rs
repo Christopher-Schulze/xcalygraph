@@ -581,6 +581,7 @@ pub fn render_answer(
     budget: usize,
 ) -> String {
     let mut probe = Writer::new(json, budget);
+    probe.read_sources(root);
     if exact_symbol_name(query).is_none() {
         evidence::write_bundles(index, filter, &mut probe, query, hits);
     }

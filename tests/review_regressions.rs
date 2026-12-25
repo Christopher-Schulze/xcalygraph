@@ -178,6 +178,99 @@ fn a_lossy_html_script_proves_no_receiver() -> TestResult {
     Ok(())
 }
 
+/// `env('NAME')` of Laravel reads what `.env.example` defines.
+#[test]
+fn the_env_helper_of_php_reads_a_setting() -> TestResult {
+    let root = support::exclusive_dir("env-php")?;
+    write(
+        &root,
+        &[
+            (".env.example", b"APP_DEBUG=true\nOTHER_KEY=1\n"),
+            (
+                "config/app.php",
+                b"<?php\n\nreturn [\n    'debug' => (bool) env('APP_DEBUG', false),\n    'other' => $app->env('OTHER_KEY'),\n];\n",
+            ),
+        ],
+    )?;
+    let text = query(&root, &["find", "APP_DEBUG"])?;
+    assert!(
+        text.contains("~ APP_DEBUG <definition? .env.example:1 <read config/app.php:4 default "),
+        "{text}"
+    );
+    let text = query(&root, &["find", "OTHER_KEY"])?;
+    assert!(text.contains(".env.example:2 -read"), "{text}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Two settings of one decision and a word that is none: the order of the words does not matter,
+/// and the condition of the read says which setting wins.
+#[test]
+fn settings_name_the_condition_that_decides_between_them() -> TestResult {
+    let root = support::exclusive_dir("env-precedence")?;
+    let reader: &[u8] = b"import os\n\ndef load(trust):\n    if trust:\n        if os.environ.get(\"CERT_FILE\"):  # first\n            return 1\n        elif os.environ.get(\"CERT_DIR\"):\n            return 2\n    return 0\n";
+    write(
+        &root,
+        &[
+            ("cfg.py", reader),
+            (
+                "more.py",
+                b"import os\n\nDIR = os.environ.get(\"CERT_DIR\")\nMODE = os.environ.get(\"CERT_MODE\", \"strict\")\n",
+            ),
+            ("README.md", b"# TOOLX\n\n## CERT_DIR\n\nThe directory.\n"),
+        ],
+    )?;
+    let bundles = |words: &[&str]| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let text = query(&root, &[&["find"], words].concat())?;
+        let lines = text.lines().filter(|line| line.contains(" <read "));
+        Ok(lines.map(str::to_owned).collect())
+    };
+    let file = "~ CERT_FILE -definition <read cfg.py:5 if trust ";
+    let dir = "~ CERT_DIR -definition <read cfg.py:7 +1 files if trust, else of os.environ.get(\"CERT_FILE\") ";
+    for words in [
+        ["TOOLX", "CERT_FILE", "CERT_DIR"],
+        ["TOOLX", "CERT_DIR", "CERT_FILE"],
+        ["CERT_FILE", "TOOLX", "CERT_DIR"],
+        ["CERT_DIR", "TOOLX", "CERT_FILE"],
+        ["CERT_FILE", "CERT_DIR", "TOOLX"],
+        ["CERT_DIR", "CERT_FILE", "TOOLX"],
+    ] {
+        let found = bundles(&words)?;
+        assert_eq!(found.len(), 2, "{words:?}: {found:?}");
+        for expected in [file, dir] {
+            assert!(
+                found.iter().any(|line| line.starts_with(expected)),
+                "{words:?}: {found:?}"
+            );
+        }
+    }
+    let json = query(&root, &["find", "CERT_FILE", "CERT_DIR", "--json"])?;
+    assert!(
+        json.contains("\"more_files\":1,\"when\":\"if trust, else of"),
+        "{json}"
+    );
+    // A value for the missing setting is named as such and never shown.
+    let mode = bundles(&["CERT_MODE"])?;
+    assert!(
+        mode[0].starts_with("~ CERT_MODE -definition <read more.py:4 default -write"),
+        "{mode:?}"
+    );
+    // Without the setting in front, the other one decides alone.
+    let alone = String::from_utf8(reader.to_vec())?.replace(
+        "        if os.environ.get(\"CERT_FILE\"):  # first\n            return 1\n        elif",
+        "        if",
+    );
+    write(&root, &[("cfg.py", alone.as_bytes())])?;
+    let found = bundles(&["CERT_DIR", "CERT_FILE"])?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("~ CERT_DIR ") && !found[0].contains("else of"),
+        "{found:?}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn a_named_environment_variable_shows_its_reader_test_and_document() -> TestResult {
     let root = support::exclusive_dir("env-star")?;

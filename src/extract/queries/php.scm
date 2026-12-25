@@ -38,6 +38,12 @@
   function: (name) @_getenv
   arguments: (arguments . (argument (string (string_content) @env.name)))
   (#eq? @_getenv "getenv")) @env
+; Laravel and Symfony.
+(function_call_expression
+  function: (name) @_getenv
+  arguments: (arguments . (argument (string (string_content) @env.name)))
+  (#eq? @_getenv "env")
+  (#match? @env.name "^[A-Z][A-Z0-9_]*$")) @env
 (subscript_expression
   (variable_name (name) @_env)
   (string (string_content) @env.name)

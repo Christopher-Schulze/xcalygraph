@@ -2014,15 +2014,23 @@ impl<'a> Skim<'a> {
             line: self.tok(index).line,
             arity: self.count_args(open)?,
         });
-        if name == "getenv" {
+        // `env('NAME')` is the reader of Laravel and Symfony.
+        if matches!(name.as_str(), "getenv" | "env") {
             let first = open + 1;
             if first < self.sig.len() && matches!(self.tok(first).kind, Tok::Str | Tok::Rune) {
                 let text = self.string_content(first);
-                self.envs.push(RawEnv {
-                    text,
-                    byte: self.tok(index).start as usize,
-                    line: self.tok(index).line,
-                });
+                let upper =
+                    |byte: u8| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_';
+                if name == "getenv"
+                    || text.starts_with(|first: char| first.is_ascii_uppercase())
+                        && text.bytes().all(upper)
+                {
+                    self.envs.push(RawEnv {
+                        text,
+                        byte: self.tok(index).start as usize,
+                        line: self.tok(index).line,
+                    });
+                }
             }
         }
         Ok(())
@@ -3976,7 +3984,7 @@ mod tests {
         ),
         (
             "x.php",
-            "<?php\n$x = getenv('APP_ENV');\n$y = $_ENV['DEBUG'];\n$z = $_SERVER['REQUEST_METHOD'];\n",
+            "<?php\n$x = getenv('APP_ENV');\n$y = $_ENV['DEBUG'];\n$z = $_SERVER['REQUEST_METHOD'];\n$d = (bool) env('APP_DEBUG', false);\n$e = env('lower.name');\n$f = $app->env('NOT_THIS');\n",
         ),
         (
             "x.php",

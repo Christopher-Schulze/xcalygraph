@@ -825,20 +825,32 @@ fn condition(
     line: u32,
     repeats: &[u64],
 ) -> Option<String> {
-    let (body, name) = match (index.node(caller), index.node(used)) {
-        (Node::Symbol(caller), Node::Symbol(used)) => {
-            (caller.line..caller.end_line, index.string(used.name))
-        }
-        (Node::File(_), Node::Symbol(used)) => (1..u32::MAX, index.string(used.name)),
-        _ => return None,
+    let Node::Symbol(used) = index.node(used) else {
+        return None;
     };
-    let file_type = index.file_of(caller).file_type()?;
-    let source = writer.source(index.path_of(caller))?;
+    let repeats = repeats.iter().filter_map(|&line| u32::try_from(line).ok());
+    let lines: Vec<u32> = std::iter::once(line).chain(repeats).collect();
+    condition_at(index, writer, caller, &lines, index.string(used.name))
+}
+
+/// The condition that all these lines of `node`, which name `name`, have in common.
+pub(super) fn condition_at(
+    index: &Index,
+    writer: &mut Writer,
+    node: u32,
+    lines: &[u32],
+    name: &str,
+) -> Option<String> {
+    let body = match index.node(node) {
+        Node::Symbol(symbol) => symbol.line..symbol.end_line,
+        Node::File(_) => 1..u32::MAX,
+    };
+    let file_type = index.file_of(node).file_type()?;
+    let source = writer.source(index.path_of(node))?;
     let at = |line: u32| guards(file_type, source, body.clone(), line, name);
-    let first = at(line);
-    let same = repeats
-        .iter()
-        .all(|&line| u32::try_from(line).is_ok_and(|line| at(line) == first));
+    let (&first, others) = lines.split_first()?;
+    let first = at(first);
+    let same = others.iter().all(|&line| at(line) == first);
     (same && !first.is_empty()).then(|| first.join(", "))
 }
 
