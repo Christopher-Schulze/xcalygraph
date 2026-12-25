@@ -1,0 +1,20 @@
+GET /admin/accounts -calls-> listAccounts @12
+GET /admin/accounts -uses-> adminOnly @12
+GET /admin/accounts -uses-> logger @12
+GET /articles/ -calls-> listArticles @13
+GET /articles/ -uses-> logger @13
+GET /articles/ -uses-> paginate @13
+GET /ghost -calls-> ghost @18
+PUT /articles/{articleID}/ -calls-> updateArticle @16
+PUT /articles/{articleID}/ -uses-> articleCtx @16
+PUT /articles/{articleID}/ -uses-> logger @16
+adminRouter -uses-> adminOnly @11
+adminRouter -uses-> listAccounts @12
+main -calls-> adminRouter @19
+main -uses-> articleCtx @15
+main -uses-> listArticles @13
+main -uses-> logger @11
+main -uses-> paginate @13
+main -uses-> updateArticle @16
+unusedRouter -uses-> ghost @18
+ext . github.com/go-chi/chi/v5 2

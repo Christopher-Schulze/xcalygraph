@@ -1498,3 +1498,85 @@ fn partial_types_are_joined_where_the_compiler_joins_them() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// An address is the one that a client writes: it follows the routers over files, and what hangs
+/// nowhere says so.
+#[test]
+fn registered_addresses_follow_their_routers() -> TestResult {
+    let root = support::exclusive_dir("registrations")?;
+    write(
+        &root,
+        &[
+            (
+                "main.js",
+                "const express = require('express');\nconst users = require('./users');\nconst { auth } = require('./auth');\nconst app = express();\napp.use('/api/users', auth, users);\napp.get('title');\n",
+            ),
+            (
+                "users.js",
+                "const { Router } = require('express');\nconst service = require('./service');\nconst router = Router();\nconst spare = Router();\nrouter.get('/:id', service.show);\nrouter.delete('/:id', async (req, res) => {\n  await service.remove(req.params.id);\n});\nspare.get('/ghost', service.ghost);\nconst cache = new Map();\ncache.get('/:id', service.ghost);\nmodule.exports = router;\n",
+            ),
+            ("auth.js", "exports.auth = (req, res, next) => next();\n"),
+            (
+                "service.js",
+                "exports.show = (req, res) => {};\nexports.remove = async (id) => id;\nexports.ghost = () => {};\n",
+            ),
+            (
+                "Order.java",
+                "package demo;\n@Entity\npublic class Order {\n  @Column\n  String name;\n}\n",
+            ),
+            (
+                "app/controllers/orders_controller.rb",
+                "class OrdersController < Base\n  def index\n  end\n\n  private\n\n  def load\n  end\nend\n",
+            ),
+        ],
+    )?;
+    let ask = |arguments: &[&str]| -> io::Result<String> {
+        let output = support::command(BINARY, &root)
+            .args(arguments)
+            .arg("-C")
+            .arg(&root)
+            .output()?;
+        String::from_utf8(output.stdout).map_err(io::Error::other)
+    };
+    let card = ask(&["show", "service.js::show"])?;
+    assert!(card.contains("< GET /api/users/:id users.js:5"), "{card}");
+    let card = ask(&["show", "DELETE /api/users/:id"])?;
+    for line in [
+        "users.js:6-8 op",
+        "behind auth",
+        "> remove service.js:2",
+        "> auth auth.js:1",
+    ] {
+        assert!(card.contains(line), "{line}: {card}");
+    }
+    let map = ask(&["map"])?;
+    assert!(
+        map.contains("GET /ghost registered with no application users.js:9"),
+        "{map}"
+    );
+    // A map of the program is no router.
+    let card = ask(&["show", "service.js::ghost"])?;
+    assert_eq!(card.matches("< GET").count(), 1, "{card}");
+    let entries = map.split_once("\nentry\n").map_or("", |(_, rest)| rest);
+    let entries = entries.split("\nhubs\n").next().unwrap_or("");
+    assert_eq!(
+        entries.trim(),
+        "app/controllers.OrdersController.index app/controllers/orders_controller.rb:2"
+    );
+    // The mount moves the address of a file that did not change.
+    let main = root.join("main.js");
+    fs::write(
+        &main,
+        fs::read_to_string(&main)?.replace("/api/users", "/v2"),
+    )?;
+    let card = ask(&["show", "service.js::show"])?;
+    assert!(card.contains("< GET /v2/:id users.js:5"), "{card}");
+    fs::write(
+        &main,
+        fs::read_to_string(&main)?.replace("auth, users", "auth"),
+    )?;
+    let card = ask(&["show", "service.js::show"])?;
+    assert!(card.contains("< GET /:id users.js:5"), "{card}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

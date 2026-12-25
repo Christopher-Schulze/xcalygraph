@@ -433,6 +433,16 @@ fn identifier(text: &str) -> Option<&str> {
 /// Pushes the route symbol on the handler's lines with a call to the handler and returns its
 /// index; an anonymous handler (`export default NextAuth(options)`) leaves the route on the
 /// export line.
+/// `alias stop, behind auth, limit`: the guards in the order in which they run.
+pub fn signature<'a>(note: &str, guards: impl Iterator<Item = &'a str>) -> String {
+    let guards: Vec<&str> = guards.collect();
+    match (note.is_empty(), guards.is_empty()) {
+        (_, true) => note.to_owned(),
+        (true, false) => format!("behind {}", guards.join(", ")),
+        (false, false) => format!("{note}, behind {}", guards.join(", ")),
+    }
+}
+
 fn push(facts: &mut Facts, name: String, handler: Option<&str>, line: u32) -> u32 {
     let (line, end_line) = facts
         .symbols

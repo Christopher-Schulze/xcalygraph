@@ -403,7 +403,7 @@ fn nested_event(text: &str, at: usize) -> Option<usize> {
 }
 
 /// The tokens of a script with the partner of every bracket.
-struct Script<'t>(Paired<'t>);
+pub(super) struct Script<'t>(Paired<'t>);
 
 impl<'t> std::ops::Deref for Script<'t> {
     type Target = Paired<'t>;
@@ -414,7 +414,7 @@ impl<'t> std::ops::Deref for Script<'t> {
 }
 
 impl<'t> Script<'t> {
-    fn new(text: &'t str) -> Self {
+    pub(super) fn new(text: &'t str) -> Self {
         Self(Paired::new(text, Lexer::new_ts(text.as_bytes())))
     }
 
@@ -672,11 +672,16 @@ fn is_host(source: &str) -> bool {
 
 /// What a script states for templates: its applications with their view folders, engines and
 /// layouts, the views that it renders, and functions of `locals`.
-pub(super) fn host(source: &str, spans: &Spans, facts: &mut Facts) {
+pub(super) fn host<'t>(
+    source: &str,
+    lexed: &dyn Fn() -> &'t Script<'t>,
+    spans: &Spans,
+    facts: &mut Facts,
+) {
     if !is_host(source) {
         return;
     }
-    let words = Script::new(source);
+    let words = lexed();
     // `const admin = express()`
     let mut applications: Vec<&str> = (3..words.count())
         .filter(|&at| {
@@ -690,7 +695,7 @@ pub(super) fn host(source: &str, spans: &Spans, facts: &mut Facts) {
     }
     let mut host = Host {
         scopes: Scopes::new(spans),
-        words: &words,
+        words,
         applications: &applications,
         facts,
         stated: &mut stated,
@@ -903,7 +908,8 @@ mod tests {
 
     fn stated(source: &str) -> (Vec<String>, String) {
         let mut facts = Facts::default();
-        host(source, &Spans::default(), &mut facts);
+        let script = Script::new(source);
+        host(source, &|| &script, &Spans::default(), &mut facts);
         let symbols = facts
             .symbols
             .iter()

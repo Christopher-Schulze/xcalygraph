@@ -701,6 +701,9 @@ pub enum SourceIdentityKind {
     XamlParts,
     /// Namespace of a C# type that does not stand in the main namespace of its file.
     OtherNamespace,
+    /// File-level lines of the routers and command trees of a file
+    /// (`src/extract/registrations.rs`).
+    Registrations,
 }
 
 impl SourceIdentityKind {
@@ -781,6 +784,7 @@ impl SourceIdentityKind {
             value if value == Self::CobolCopies as u8 => Some(Self::CobolCopies),
             value if value == Self::XamlParts as u8 => Some(Self::XamlParts),
             value if value == Self::OtherNamespace as u8 => Some(Self::OtherNamespace),
+            value if value == Self::Registrations as u8 => Some(Self::Registrations),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }

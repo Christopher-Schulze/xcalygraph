@@ -1,0 +1,12 @@
+ANY /admin/ -calls-> admin @8
+ANY /admin/ -uses-> requireAdmin @8
+GET /users/{id} -calls-> showUser @7
+POST /api/orders -calls-> createOrder @10
+main -calls-> cache.Get @14
+main -calls-> newCache @13
+main -calls-> requireAdmin @8
+main -uses-> admin @8
+main -uses-> createOrder @10
+main -uses-> missing @14
+main -uses-> showUser @7
+newCache -uses-> cache @15

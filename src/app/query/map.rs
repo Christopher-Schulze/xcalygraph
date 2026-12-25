@@ -640,14 +640,28 @@ fn symbol_line(index: &Index, node: u32, rel: &'static str) -> SymbolFact {
     }
 }
 
+/// Programs first, then what a framework calls, the most used first. Tests start by themselves, and
+/// an annotated class starts nothing: its methods do.
 fn entrypoints(index: &Index, filter: &Filter) -> Vec<MapFact> {
-    let mut lines: Vec<MapFact> = Vec::new();
+    let mut found: Vec<(bool, f32, u32)> = Vec::new();
     for (id, symbol) in index.derived.symbols_iter().enumerate() {
-        let task = matches!(symbol.kind(), SymKind::Task | SymKind::Svc);
-        let rust_test = index.file_of(id as u32).file_type() == Some(FileType::Rust)
-            && symbol.flags & FLAG_TEST != 0;
-        if symbol.flags & FLAG_ENTRY != 0 && !task && !rust_test && filter.symbol(index, symbol) {
-            lines.push(MapFact::Symbol(symbol_line(index, id as u32, "entry")));
+        let id = id as u32;
+        let kind = symbol.kind();
+        let file = index.file_of(id);
+        // `@main struct Tool` of Swift is a program.
+        let class = kind.is_type() && file.file_type() != Some(FileType::Swift);
+        // Rails calls the public methods of a controller.
+        let hidden = file.file_type() == Some(FileType::Ruby) && symbol.exported == 0;
+        let starts = symbol.flags & FLAG_ENTRY != 0
+            && symbol.flags & FLAG_TEST == 0
+            && file.role() != Role::Test
+            && !matches!(kind, SymKind::Task | SymKind::Svc)
+            && !class
+            && !hidden;
+        if starts && filter.symbol(index, symbol) {
+            let name = index.string(symbol.name);
+            let called = kind.is_callable() && !name.eq_ignore_ascii_case("main");
+            found.push((called, symbol.rank, id));
         }
     }
     for (id, file) in index.derived.files().iter().enumerate() {
@@ -660,14 +674,14 @@ fn entrypoints(index: &Index, filter: &Filter) -> Vec<MapFact> {
                 .is_some_and(|symbol| symbol.flags & FLAG_ENTRY != 0)
         });
         if file.entry != 0 && !entry_symbol && filter.file(index, file) {
-            lines.push(MapFact::Symbol(symbol_line(
-                index,
-                index.symbol_count() + id as u32,
-                "entry",
-            )));
+            found.push((false, 0.0, index.symbol_count() + id as u32));
         }
     }
-    lines
+    found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    found
+        .into_iter()
+        .map(|(_, _, node)| MapFact::Symbol(symbol_line(index, node, "entry")))
+        .collect()
 }
 
 /// Makefile targets, package scripts, CI jobs and services with what they run:

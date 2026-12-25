@@ -1,0 +1,14 @@
+GET /api/users/:id -calls-> app.show @6
+GET /api/users/:id -uses-> app.auth @6
+GET /api/users/:id -uses-> app.log @6
+GET /ghost -calls-> app.ghost @14
+file:app.js -uses-> app.api @8
+file:app.js -uses-> app.app @9
+file:app.js -uses-> app.auth @6
+file:app.js -uses-> app.ghost @14
+file:app.js -uses-> app.log @9
+file:app.js -uses-> app.router @6
+file:app.js -uses-> app.show @6
+file:app.js -uses-> app.spare @14
+ext app @koa/router 1
+ext app koa 1

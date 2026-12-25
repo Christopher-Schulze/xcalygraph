@@ -1,0 +1,21 @@
+DELETE /api/<int:id> -calls-> shop.orders.order @24
+DELETE /api/<int:id> -uses-> shop.orders.load_user @22
+DELETE /api/<int:id> -uses-> shop.orders.login_required @23
+GET /api/<int:id> -calls-> shop.orders.order @24
+GET /api/<int:id> -uses-> shop.orders.load_user @22
+GET /api/<int:id> -uses-> shop.orders.login_required @23
+GET /ghost -calls-> shop.orders.ghost @34
+GET /health -calls-> app.health @9
+POST /api/ -calls-> shop.orders.create @29
+POST /api/ -uses-> shop.orders.load_user @28
+app.create_app -uses-> app.health @9
+app.create_app -uses-> shop.orders.bp @8
+file:app.py -imports-> file:shop/orders.py @3
+shop.orders.create -uses-> shop.orders.bp @28
+shop.orders.ghost -uses-> shop.orders.spare @33
+shop.orders.load_user -uses-> shop.orders.bp @17
+shop.orders.login_required -uses-> shop.orders.login_required.wrapped @14
+shop.orders.order -calls-> shop.orders.login_required @23
+shop.orders.order -uses-> shop.orders.bp @22
+ext app flask 1
+ext shop.orders flask 1

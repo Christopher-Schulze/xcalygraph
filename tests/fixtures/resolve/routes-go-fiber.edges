@@ -1,0 +1,6 @@
+POST /api/v1/users -calls-> createUser @8
+POST /api/v1/users -uses-> auth @8
+main -uses-> auth @7
+main -uses-> createUser @8
+main -uses-> notFound @10
+ext . github.com/gofiber/fiber/v2 1

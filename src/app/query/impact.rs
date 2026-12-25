@@ -997,7 +997,9 @@ fn collect_changes(
                     };
                     let special = symbol.kind() == SymKind::Heading
                         || (symbol.kind() == SymKind::Op && symbol.name.contains(' '));
-                    if index.string(derived.name) != &*symbol.name
+                    // A registered address has the name of its routers in front.
+                    let renamed = special && symbol.kind() == SymKind::Op;
+                    if !renamed && index.string(derived.name) != &*symbol.name
                         || derived.kind() != symbol.kind()
                         || derived.line != symbol.line
                         || derived.end_line != symbol.end_line

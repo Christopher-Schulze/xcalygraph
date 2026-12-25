@@ -635,6 +635,7 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::CobolCopies
             | SourceIdentityKind::XamlParts
             | SourceIdentityKind::OtherNamespace
+            | SourceIdentityKind::Registrations
             | SourceIdentityKind::PowerShellDeclarations
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire

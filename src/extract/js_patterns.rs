@@ -1,7 +1,8 @@
 //! `export const { useUser, useLogin } = configureAuth(config)`: every name of a file-level
 //! pattern comes from the value behind it, so what the value uses belongs to each of them.
 
-use super::fast::lexer::{Lexer, Tok, Token};
+use super::fast::lexer::Tok;
+use super::paired::Paired;
 use crate::domain::facts::{Facts, NO_BYTE, Ref, SymKind};
 
 /// A pattern with more names is a list of exports, not a value taken apart.
@@ -18,7 +19,7 @@ fn loads_module(source: &str) -> bool {
     name.is_some_and(|name| !name.contains(['(', '`']))
 }
 
-pub(super) fn add(source: &str, facts: &mut Facts) {
+pub(super) fn add<'t>(source: &str, lexed: &dyn Fn() -> &'t Paired<'t>, facts: &mut Facts) {
     // At the start of a line, where file-level declarations stand.
     let written = ["const {", "const [", "let {", "let [", "var {", "var ["]
         .iter()
@@ -33,9 +34,7 @@ pub(super) fn add(source: &str, facts: &mut Facts) {
     if !written {
         return;
     }
-    let tokens: Vec<Token> = Lexer::new_ts(source.as_bytes())
-        .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
-        .collect();
+    let tokens = &lexed().tokens;
     let text = |at: usize| {
         tokens
             .get(at)

@@ -1,0 +1,22 @@
+command ghost -calls-> shop.cli.ghost @20
+command items add-item -calls-> shop.stock.add_item @9
+command items add-item -uses-> shop.stock.setup @8
+command sync-all -calls-> shop.cli.sync_all_cmd @15
+command sync-all -uses-> shop.cli.cli @14
+command task cancel -calls-> shop.tasks.cancel_task @11
+command task cancel -uses-> shop.cli.cli @9
+command task cancel -uses-> shop.tasks.task @9
+file:shop/cli.py -imports-> file:shop/tasks.py @3
+file:shop/cli.py -uses-> shop.cli.cli @11
+file:shop/cli.py -uses-> shop.tasks.task @11
+file:shop/stock.py -uses-> shop.stock.app @5
+file:shop/stock.py -uses-> shop.stock.items @5
+shop.cli.sync_all_cmd -uses-> shop.cli.cli @14
+shop.stock.add_item -uses-> shop.stock.items @8
+shop.stock.setup -uses-> shop.stock.app @13
+shop.tasks.cancel_task -uses-> shop.tasks.task @9
+entry shop/cli.py
+entry shop/stock.py
+ext shop.cli click 1
+ext shop.stock typer 1
+ext shop.tasks click 1

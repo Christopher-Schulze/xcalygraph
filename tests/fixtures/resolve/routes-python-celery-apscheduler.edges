@@ -1,0 +1,13 @@
+file:shop/celery.py -uses-> shop.celery.app @5
+file:shop/clock.py -imports-> file:shop/tasks.py @3
+file:shop/clock.py -uses-> shop.clock.scheduler @6
+file:shop/clock.py -uses-> shop.tasks.signup @6
+job mail.send -calls-> shop.tasks.send_mail @10
+job shop.tasks.cleanup -calls-> shop.tasks.cleanup @5
+schedule cron hour=4 -calls-> shop.clock.report @10
+schedule interval minutes=5 -calls-> shop.tasks.signup @6
+shop.clock.report -uses-> shop.clock.scheduler @9
+shop.tasks.signup -uses-> shop.tasks.send_mail @15
+ext shop.celery celery 1
+ext shop.clock apscheduler 1
+ext shop.tasks celery 1

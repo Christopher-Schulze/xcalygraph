@@ -1,0 +1,14 @@
+DELETE /api/profiles/:name/follow -calls-> users.Unfollow @10
+DELETE /api/profiles/:name/follow -uses-> users.Auth @10
+DELETE /api/profiles/:name/follow -uses-> users.limit @10
+GET /never -calls-> users.Ghost @14
+POST /api/users/login -calls-> users.Login @6
+main -calls-> users.Auth @13
+main -calls-> users.Profile @14
+main -calls-> users.Register @12
+users.Never -uses-> users.Ghost @14
+users.Profile -uses-> users.Unfollow @10
+users.Profile -uses-> users.limit @10
+users.Register -uses-> users.Login @6
+ext . github.com/gin-gonic/gin 1
+ext users github.com/gin-gonic/gin 1

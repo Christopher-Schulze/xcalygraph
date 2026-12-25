@@ -1,3 +1,5 @@
+GET / -calls-> web.app.home @23
+GET /page/<name> -calls-> web.app.page @28
 file:roles/db/tasks/main.yml -references-> file:roles/db/templates/site.conf.j2 @3
 file:roles/db/templates/site.conf.j2 -uses-> roles/db/defaults.port @1
 file:roles/web/tasks/main.yml -references-> file:roles/web/templates/limits.j2 @13

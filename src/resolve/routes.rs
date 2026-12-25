@@ -3,7 +3,7 @@
 //! fixed segment wins over `[id]`, and `[id]` over `[...rest]`.
 
 use super::{Index, Input, Outcome};
-use crate::domain::facts::{Ref, SymKind};
+use crate::domain::facts::{Ref, SourceIdentityKind, SymKind};
 use crate::domain::graph::Confidence;
 use crate::extract::routes;
 
@@ -32,8 +32,14 @@ pub(super) fn applications<'a>(input: &'a Input<'a>) -> Vec<Application<'a>> {
     let mut operations: Vec<(u32, &str, &str)> = Vec::new();
     for (record, surface) in input.files.iter().zip(input.surfaces) {
         let symbols = surface.as_ref().map_or(&[][..], |surface| &surface.symbols);
+        // Addresses that code registers follow the code, not the folders.
+        let registered = surface.as_ref().is_some_and(|surface| {
+            surface
+                .source_identity(SourceIdentityKind::Registrations, 0)
+                .is_some()
+        });
         for (symbol, at) in symbols.iter().zip(first..) {
-            if symbol.kind() == SymKind::Op {
+            if symbol.kind() == SymKind::Op && !registered {
                 operations.push((at, symbol.name.as_str(), &record.path));
             }
         }

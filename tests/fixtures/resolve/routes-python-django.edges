@@ -1,0 +1,20 @@
+ANY /api/tags/(?P<name>\w+) -calls-> shop.views.tag @12
+GET /api/feed/ -calls-> shop.views.Feed @11
+GET /api/feed/ -calls-> shop.views.Feed.get @11
+REST /api/articles/ -calls-> shop.views.ArticleViewSet @7
+REST /api/articles/ -calls-> shop.views.ArticleViewSet.favorite @7
+REST /api/articles/ -calls-> shop.views.ArticleViewSet.retrieve @7
+command manage.py reindex -calls-> shop.management.commands.reindex.Command.handle @4
+file:shop/urls.py -imports-> file:shop/views.py @4
+file:shop/urls.py -uses-> shop.urls.router @7
+file:shop/urls.py -uses-> shop.views.ArticleViewSet @7
+shop.urls.urlpatterns -uses-> shop.urls.router @10
+shop.urls.urlpatterns -uses-> shop.views.Feed @11
+shop.urls.urlpatterns -uses-> shop.views.tag @12
+ext manage django 1
+ext shop.management.commands.reindex django 1
+ext shop.urls django 1
+ext shop.urls rest_framework 1
+ext shop.views django 1
+ext shop.views rest_framework 1
+ext site_.urls django 1

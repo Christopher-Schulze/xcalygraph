@@ -1,0 +1,16 @@
+GET /ghost -calls-> src/books.ghost @7
+GET /v1/admin/stats -calls-> src/index.stats @8
+GET /v1/admin/stats -uses-> src/auth.auth @8
+GET /v1/books/:id -calls-> src/books.show @4
+POST /v1/books -calls-> src/books.create @5
+file:src/index.ts -imports-> file:src/auth.ts @3
+file:src/index.ts -imports-> file:src/books.ts @2
+file:src/index.ts -uses-> src/auth.auth @6
+file:src/index.ts -uses-> src/books.books @7
+file:src/index.ts -uses-> src/index.app @6
+file:src/index.ts -uses-> src/index.stats @8
+src/books.books -uses-> src/books.create @5
+src/books.books -uses-> src/books.show @4
+src/books.drafts -uses-> src/books.ghost @7
+ext src/books hono 1
+ext src/index hono 1

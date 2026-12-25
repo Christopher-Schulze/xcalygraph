@@ -1,0 +1,15 @@
+cmd.Execute -uses-> cmd.rootCmd @7
+cmd.ghostCmd -uses-> cmd.ghost @19
+cmd.init -calls-> cmd.newRunCmd @7
+cmd.init -uses-> cmd.rootCmd @6
+cmd.init -uses-> cmd.taskCancelCmd @7
+cmd.init -uses-> cmd.taskCmd @6
+cmd.rootCmd -uses-> cmd.loadConfig @5
+cmd.taskCancelCmd -uses-> cmd.cancelTask @16
+command ghost -calls-> cmd.ghost @19
+command shop task cancel -calls-> cmd.cancelTask @16
+command shop task cancel -uses-> cmd.loadConfig @13
+command shop task run -calls-> cmd.runTask @23
+command shop task run -uses-> cmd.loadConfig @22
+main -calls-> cmd.Execute @5
+ext cmd github.com/spf13/cobra 2

@@ -1,0 +1,7 @@
+[project]
+name = "shop"
+version = "1"
+
+[project.scripts]
+shop = "shop.cli:cli"
+stock = "shop.stock:app"

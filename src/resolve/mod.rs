@@ -50,6 +50,7 @@ mod python;
 mod python_types;
 mod r;
 mod razor;
+mod registrations;
 mod robot;
 mod routes;
 mod ruby;
@@ -98,7 +99,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 286;
+pub const RESOLVE_VERSION: u32 = 287;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -550,7 +551,7 @@ fn resolve(
         index.function_pointers = index.function_pointers();
     }
     crate::infra::alloc_stats::stage("resolve-link");
-    let resolved: Vec<Resolved> = (0..input.files.len())
+    let mut resolved: Vec<Resolved> = (0..input.files.len())
         .into_par_iter()
         .map(|file| {
             let file = file as u32;
@@ -562,6 +563,7 @@ fn resolve(
             }
         })
         .collect();
+    index.join_registrations(&mut resolved);
     crate::infra::alloc_stats::stage("resolve-files");
     let graph = index.into_graph(resolved);
     crate::infra::alloc_stats::stage("resolve-graph");

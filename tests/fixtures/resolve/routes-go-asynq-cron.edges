@@ -1,0 +1,7 @@
+job email:send -calls-> sendEmail @12
+main -uses-> TypeEmail @12
+main -uses-> cleanup @14
+main -uses-> sendEmail @12
+schedule 0 3 * * * -calls-> cleanup @14
+ext . github.com/hibiken/asynq 1
+ext . github.com/robfig/cron/v3 1

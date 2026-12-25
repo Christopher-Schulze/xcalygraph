@@ -93,6 +93,8 @@ mod found_refs;
 mod function_pointers;
 #[cfg(feature = "lang-go")]
 mod go_embed;
+#[cfg(feature = "lang-go")]
+mod go_routes;
 #[cfg(test)]
 mod golden;
 pub mod grammars;
@@ -107,6 +109,8 @@ mod jinja_python;
 mod js_parts;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod js_patterns;
+#[cfg(feature = "lang-javascript")]
+mod js_routes;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod js_types;
 pub mod json;
@@ -127,10 +131,21 @@ mod narrowing;
 #[cfg(feature = "lang-ocaml")]
 mod ocaml_scopes;
 #[cfg(any(
+    feature = "lang-go",
     feature = "lang-javascript",
     feature = "lang-php",
-    feature = "lang-python"
+    feature = "lang-python",
+    feature = "lang-typescript"
 ))]
+#[cfg_attr(
+    not(any(
+        feature = "lang-go",
+        feature = "lang-javascript",
+        feature = "lang-php",
+        feature = "lang-python"
+    )),
+    expect(dead_code, reason = "patterns need the tokens alone")
+)]
 mod paired;
 #[cfg(feature = "lang-pascal")]
 mod pascal_values;
@@ -146,6 +161,8 @@ pub mod powershell;
 mod preprocessor;
 mod prose;
 #[cfg(feature = "lang-python")]
+mod python_routes;
+#[cfg(feature = "lang-python")]
 pub mod python_types;
 #[cfg(test)]
 mod query_cost;
@@ -153,6 +170,20 @@ mod query_cost;
 mod r_values;
 #[cfg(feature = "lang-csharp")]
 pub mod razor;
+#[cfg(any(
+    feature = "lang-go",
+    feature = "lang-javascript",
+    feature = "lang-python"
+))]
+#[cfg_attr(
+    not(all(
+        feature = "lang-go",
+        feature = "lang-javascript",
+        feature = "lang-python"
+    )),
+    expect(dead_code, reason = "each language uses a part")
+)]
+mod registrations;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod require;
 pub mod robot;
@@ -215,7 +246,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 327;
+const EXTRACTION_VERSION: u32 = 328;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -948,6 +979,15 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     {
         marked_constants::add(file_type, content, &spans, &mut facts);
     }
+    #[cfg(feature = "lang-python")]
+    if record.file_type == Some(FileType::Python) && record.role == Role::Src {
+        let text = String::from_utf8_lossy(content);
+        python_routes::add(&record.path, &text, &spans, &mut facts);
+    }
+    #[cfg(feature = "lang-go")]
+    if record.file_type == Some(FileType::Go) && record.role == Role::Src {
+        go_routes::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+    }
     let is_script = matches!(
         record.file_type,
         Some(FileType::TypeScript | FileType::JavaScript)
@@ -955,10 +995,29 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     if is_script && record.role != Role::Gen {
         let text = String::from_utf8_lossy(content);
-        js_patterns::add(&text, &mut facts);
+        // The readers share the tokens; most files need none.
         #[cfg(feature = "lang-javascript")]
-        ejs::host(&text, &spans, &mut facts);
+        let lexed = std::cell::OnceCell::new();
+        #[cfg(feature = "lang-javascript")]
+        let script = || lexed.get_or_init(|| ejs::Script::new(&text));
+        #[cfg(feature = "lang-javascript")]
+        js_patterns::add(&text, &|| &**script(), &mut facts);
+        #[cfg(not(feature = "lang-javascript"))]
+        let lexed = std::cell::OnceCell::new();
+        #[cfg(not(feature = "lang-javascript"))]
+        let script = || {
+            let tokens = || fast::lexer::Lexer::new_ts(text.as_bytes());
+            lexed.get_or_init(|| paired::Paired::new(&text, tokens()))
+        };
+        #[cfg(not(feature = "lang-javascript"))]
+        js_patterns::add(&text, &script, &mut facts);
+        #[cfg(feature = "lang-javascript")]
+        ejs::host(&text, &script, &spans, &mut facts);
         json_reads::add(&text, &mut facts);
+        #[cfg(feature = "lang-javascript")]
+        if record.role == Role::Src {
+            js_routes::add(&text, &|| &**script(), &spans, &mut facts);
+        }
     }
     if is_script && matches!(record.role, Role::Src | Role::Gen) {
         let text = String::from_utf8_lossy(content);

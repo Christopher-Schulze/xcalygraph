@@ -1,0 +1,25 @@
+DELETE /api/articles/:slug/favorite -calls-> src/service.unfavorite @7
+DELETE /api/articles/:slug/favorite -uses-> src/auth.required @6
+GET /api/articles/:slug -calls-> src/service.show @5
+GET /api/articles/:slug -uses-> src/auth.required @5
+POST /api/articles -calls-> src/service.create @9
+POST /api/articles -uses-> src/auth.required @9
+file:src/articles.js -imports-> file:src/service.js @2
+file:src/articles.js -uses-> src/articles.cache @12
+file:src/articles.js -uses-> src/articles.router @5
+file:src/articles.js -uses-> src/service.create @9
+file:src/articles.js -uses-> src/service.old @12
+file:src/articles.js -uses-> src/service.show @5
+file:src/main.js -imports-> file:src/auth.js @3
+file:src/main.js -imports-> file:src/routes.js @2
+file:src/main.js -uses-> src/auth.errors @10
+file:src/main.js -uses-> src/main.app @6
+file:src/main.js -uses-> src/routes.router @7
+file:src/routes.js -imports-> file:src/articles.js @2
+file:src/routes.js -imports-> file:src/auth.js @3
+file:src/routes.js -uses-> src/articles.router @6
+file:src/routes.js -uses-> src/auth.required @6
+file:src/routes.js -uses-> src/routes.router @6
+ext src/articles express 1
+ext src/main express 1
+ext src/routes express 1

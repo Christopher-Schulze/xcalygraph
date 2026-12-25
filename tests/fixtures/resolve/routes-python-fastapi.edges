@@ -1,0 +1,20 @@
+DELETE /api/articles/{slug} -calls-> app.articles.delete_article @16
+DELETE /api/articles/{slug} -uses-> app.articles.owner @15
+DELETE /api/articles/{slug} -uses-> app.articles.user @15
+DELETE /api/articles/{slug} -uses-> app.main.timing @15
+GET /ghost -calls-> app.articles.ghost @21
+app.articles.delete_article -uses-> app.articles.owner @15
+app.articles.delete_article -uses-> app.articles.router @15
+app.articles.ghost -uses-> app.articles.spare @20
+app.articles.owner -uses-> app.articles.user @11
+app.main.timing -uses-> app.main.app @9
+file:app/api.py -imports-> file:app/articles.py @3
+file:app/api.py -uses-> app.api.router @6
+file:app/api.py -uses-> app.articles.router @6
+file:app/api.py -uses-> app.articles.user @6
+file:app/main.py -imports-> file:app/api.py @3
+file:app/main.py -uses-> app.api.router @6
+file:app/main.py -uses-> app.main.app @6
+ext app.api fastapi 1
+ext app.articles fastapi 1
+ext app.main fastapi 1

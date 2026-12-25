@@ -1,0 +1,4 @@
+command shop cancel -calls-> shop.cancel_task @9
+shop.main -calls-> shop.report @13
+shop.main -uses-> shop.cancel_task @9
+entry shop.py

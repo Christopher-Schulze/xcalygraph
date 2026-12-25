@@ -49,6 +49,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         }
     }
     let scopes = Scopes::new(spans);
+    words.hidden(&scopes, facts);
     words.calls(facts);
     words.defined_methods(&scopes, facts);
     words.supers(&scopes, facts);
@@ -183,6 +184,55 @@ impl Words<'_> {
     fn value(&self, start: usize) -> Option<String> {
         let (path, end) = self.path(start)?;
         (self.ends_statement(end) || self.at(end) == "do").then(|| type_of(&path))
+    }
+
+    /// Rails calls the public methods of a controller only: `private` alone, before a method or
+    /// before names takes the others out.
+    fn hidden(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+        let mut closed: Vec<Option<u32>> = Vec::new();
+        for at in 0..self.tokens.len() {
+            let token = self.tokens[at];
+            let scope = scopes.at(token.start as usize);
+            let hides = match self.at(at) {
+                "private" | "protected" => true,
+                "public" => false,
+                "def" => {
+                    let method = scope.and_then(|scope| facts.symbols.get_mut(scope as usize));
+                    if let Some(method) = method
+                        && closed.contains(&method.parent)
+                    {
+                        method.flags &= !facts::FLAG_ENTRY;
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let before = at.checked_sub(1).map_or("", |at| self.at(at));
+            if before == "." || before == ":" {
+                continue;
+            }
+            // `private def load`, `private :load, :check`
+            let named: Vec<&str> = (at + 1..self.tokens.len())
+                .take_while(|&at| self.tokens[at].line == token.line)
+                .map(|at| self.at(at).trim_start_matches(':'))
+                .filter(|word| !word.trim_matches([';', '\n']).is_empty())
+                .collect();
+            if named.is_empty() {
+                closed.retain(|known| *known != scope);
+                if hides {
+                    closed.push(scope);
+                }
+                continue;
+            }
+            if !hides {
+                continue;
+            }
+            for method in &mut facts.symbols {
+                if method.parent == scope && named.contains(&&*method.name) {
+                    method.flags &= !facts::FLAG_ENTRY;
+                }
+            }
+        }
     }
 
     /// Calls as Ruby reads them: `row.etag = 1` calls `etag=`, `request.GET` is no constant, and
