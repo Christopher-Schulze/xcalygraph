@@ -12,6 +12,7 @@ use crate::domain::facts::{
 use crate::domain::graph::{EdgeKind, is_env_definition, is_env_read};
 use crate::domain::history::History;
 use crate::domain::role::Role;
+use crate::infra::scan::read_source;
 
 const SECTION_LINES: usize = 15;
 const HOTSPOTS: usize = 10;
@@ -694,7 +695,7 @@ fn quoted_in_code<'a>(
     paths
         .par_iter()
         .flat_map_iter(|path| {
-            let text = std::fs::read(root.join(path)).unwrap_or_default();
+            let text = read_source(&root.join(path)).unwrap_or_default();
             let text = String::from_utf8_lossy(&text).into_owned();
             candidates
                 .iter()

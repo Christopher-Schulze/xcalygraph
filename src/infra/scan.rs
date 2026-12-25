@@ -1,6 +1,7 @@
 //! Freshness check: walk, stat comparison, parallel hashing and classification. A writing scan
 //! also extracts changed files from the bytes it hashed, so every source is read once.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -13,6 +14,7 @@ use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::domain::corpus::{self, ChangeSet, Decision, FileRecord, Stat};
+use crate::domain::encoding;
 use crate::domain::facts::Facts;
 use crate::domain::filetype::FileType;
 use crate::domain::role::{self, ContentNeed, FileFacts, Role};
@@ -270,6 +272,11 @@ fn finish(
     (record, changed, facts.map(Box::new))
 }
 
+/// A source file as extraction reads it; every hash and line of the index refers to these bytes.
+pub fn read_source(path: &Path) -> io::Result<Vec<u8>> {
+    std::fs::read(path).map(encoding::text_bytes)
+}
+
 /// The file in the worker's buffer, taken out so a nested job cannot share it; `Head` stops after
 /// the bytes classification looks at unless they make the file extracted.
 fn read_file(
@@ -323,7 +330,7 @@ fn inspect(root: &Path, stat: &Stat, cpp_sibling: bool) -> io::Result<(FileRecor
         role::classify(&FileFacts {
             path: &stat.path,
             size: stat.size,
-            content: Some(head),
+            content: Some(&encoding::text_head(head)),
             cpp_sibling,
         })
         .role
@@ -335,6 +342,7 @@ fn inspect(root: &Path, stat: &Stat, cpp_sibling: bool) -> io::Result<(FileRecor
         match read_file(root, &stat.path, stat.size, need, head_extracted) {
             Ok((content, true)) => {
                 alloc_stats::read(content.len());
+                let content = encoding::text_bytes(content);
                 (xxh3_128(&content), Content::Read(content))
             }
             Ok((head, false)) => {
@@ -352,14 +360,15 @@ fn inspect(root: &Path, stat: &Stat, cpp_sibling: bool) -> io::Result<(FileRecor
         }
     };
     let bytes = match &content {
-        Content::Read(bytes) | Content::Head(bytes) => Some(&bytes[..]),
-        Content::Denied => Some(&[][..]),
+        Content::Read(bytes) => Some(Cow::Borrowed(&bytes[..])),
+        Content::Head(bytes) => Some(encoding::text_head(bytes)),
+        Content::Denied => Some(Cow::Borrowed(&[][..])),
         Content::NotRead => None,
     };
     let classification = role::classify(&FileFacts {
         path: &stat.path,
         size: stat.size,
-        content: bytes,
+        content: bytes.as_deref(),
         cpp_sibling,
     });
     let record = FileRecord {

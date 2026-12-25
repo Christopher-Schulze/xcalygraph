@@ -87,11 +87,13 @@ pub fn diff(root: &Path, rev: &str) -> Option<Vec<FileDiff>> {
     Some(diffs)
 }
 
-/// Changed new-side line ranges for the exact root-relative paths that may be read.
+/// Changed new-side line ranges for the exact root-relative paths that may be read; `as_text`
+/// also compares files that git takes for binary.
 pub fn ranges(
     root: &Path,
     rev: &str,
     paths: &[String],
+    as_text: bool,
 ) -> Option<HashMap<String, Vec<(u32, u32)>>> {
     if paths.is_empty() {
         return Some(HashMap::new());
@@ -108,9 +110,11 @@ pub fn ranges(
         "--src-prefix=a/",
         "--dst-prefix=b/",
         "--unified=0",
-        rev,
-        "--",
     ]);
+    if as_text {
+        command.arg("--text");
+    }
+    command.args([rev, "--"]);
     for path in paths {
         command.arg(format!(":(top,literal){prefix}{path}"));
     }

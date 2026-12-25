@@ -177,3 +177,70 @@ fn json_keys_name_their_readers() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+fn utf16(text: &str, unit: fn(u16) -> [u8; 2]) -> Vec<u8> {
+    "\u{feff}"
+        .encode_utf16()
+        .chain(text.encode_utf16())
+        .flat_map(unit)
+        .collect()
+}
+
+/// Windows tools write UTF-16: its files answer like the same text in UTF-8, with their lines and
+/// their source, also against a revision.
+#[test]
+fn files_in_utf16_are_read_like_utf8() -> TestResult {
+    let root = support::exclusive_dir("utf16-sources")?;
+    let git = |arguments: &[&str]| -> TestResult {
+        let output = support::command("git", &root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
+            .args(arguments)
+            .current_dir(&root)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(())
+    };
+    let ask = |arguments: &[&str]| -> Result<String, Box<dyn Error>> {
+        let output = support::command(BINARY, &root)
+            .args(arguments)
+            .arg("-C")
+            .arg(&root)
+            .output()?;
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let manifest = "@{\r\n  # Größe 𝄞\r\n  RootModule = 'Shop.psm1'\r\n  FunctionsToExport = 'Get-Order'\r\n}\r\n";
+    let module = "# Bestellungen\nfunction Get-Order {\n  Get-Hidden\n}\nfunction Get-Hidden {\n  'hidden'\n}\n";
+    write(
+        &root,
+        &[("use.ps1", "Import-Module ./Shop.psd1\nGet-Order\n")],
+    )?;
+    fs::write(root.join("Shop.psd1"), utf16(manifest, u16::to_le_bytes))?;
+    fs::write(root.join("Shop.psm1"), utf16(module, u16::to_be_bytes))?;
+    fs::write(
+        root.join("LICENSE"),
+        utf16("Free to use.\n", u16::to_le_bytes),
+    )?;
+    git(&["init", "-q"])?;
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "start"])?;
+
+    // The export list of the manifest names the function, on its own line.
+    assert_eq!(users(&root, "Get-Order")?, ["Shop.psd1:4", "use.ps1:2"]);
+    assert_eq!(users(&root, "Get-Hidden")?, ["Shop.psm1:3"]);
+    let found = ask(&["find", "Get-Hidden"])?;
+    assert!(
+        found.contains("Shop.psm1\n  5 function Get-Hidden\n    6   'hidden'\n"),
+        "{found}"
+    );
+    let license = ask(&["find", "free use"])?;
+    assert!(license.contains("LICENSE"), "{license}");
+
+    let edited = module.replace("'hidden'", "'shown'");
+    fs::write(root.join("Shop.psm1"), utf16(&edited, u16::to_be_bytes))?;
+    let changed = ask(&["impact", "--diff"])?;
+    assert!(changed.contains("Get-Hidden Shop.psm1:5"), "{changed}");
+    assert!(!changed.contains("~ fn Get-Order"), "{changed}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

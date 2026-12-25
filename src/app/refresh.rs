@@ -810,7 +810,7 @@ fn extract_source(record: &FileRecord, content: Option<&[u8]>) -> Facts {
 
 /// Reads and extracts a file a stored shard could not provide.
 fn extract_file(workspace: &Workspace, record: &FileRecord) -> Result<Facts, AppError> {
-    let content = match std::fs::read(workspace.root.join(&record.path)) {
+    let content = match scan::read_source(&workspace.root.join(&record.path)) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             return Ok(extract_source(record, None));

@@ -7,6 +7,7 @@ use std::path::Path;
 use super::{Index, Node};
 use crate::domain::facts::SymKind;
 use crate::domain::role::Role;
+use crate::infra::scan::read_source;
 
 /// Shorter declarations agree by chance: a getter, a forwarding call.
 const LEAST_LINES: u32 = 4;
@@ -22,7 +23,7 @@ pub fn of(index: &Index, root: &Path, node: u32) -> Vec<u32> {
     let Node::Symbol(symbol) = index.node(node) else {
         return Vec::new();
     };
-    let Ok(content) = std::fs::read(root.join(index.path_of(node))) else {
+    let Ok(content) = read_source(&root.join(index.path_of(node))) else {
         return Vec::new();
     };
     let Some(code) = fingerprint(&content, symbol.kind(), symbol.line, symbol.end_line) else {
@@ -71,7 +72,7 @@ pub fn with_code(index: &Index, root: &Path, codes: &[Code]) -> Vec<u32> {
             let Node::Symbol(symbol) = index.node(node) else {
                 return false;
             };
-            std::fs::read(root.join(index.path_of(node)))
+            read_source(&root.join(index.path_of(node)))
                 .ok()
                 .and_then(|content| fingerprint(&content, kind, symbol.line, symbol.end_line))
                 .is_some_and(|code| codes.contains(&code))

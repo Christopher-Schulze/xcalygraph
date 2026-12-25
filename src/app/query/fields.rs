@@ -14,6 +14,7 @@ use crate::domain::filetype::FileType;
 use crate::domain::graph::EdgeKind;
 use crate::domain::role::Role;
 use crate::extract::field_uses::{Access, FieldUse, Receiver, reads_bare_fields, uses};
+use crate::infra::scan::read_source;
 
 /// Lines per section without `--all`.
 const SECTION_LINES: usize = 10;
@@ -126,7 +127,7 @@ fn sources(
             if !related || !filter.file(index, record) || !has_fields(file_type) {
                 return None;
             }
-            let content = std::fs::read(root.join(index.string(record.path))).ok()?;
+            let content = read_source(&root.join(index.string(record.path))).ok()?;
             let written = memchr::memmem::find(&content, field.as_bytes()).is_some()
                 // `setSize:` of Objective-C
                 || file_type == FileType::ObjC;
@@ -807,7 +808,8 @@ impl<'i> Context<'i> {
         if holders.next().is_some() {
             return None;
         }
-        let text = std::fs::read_to_string(self.root.join(self.index.path_of(holder))).ok()?;
+        let content = read_source(&self.root.join(self.index.path_of(holder))).ok()?;
+        let text = String::from_utf8(content).ok()?;
         stated(&self.facts(self.index.file_index_of(holder), &text))
     }
 }

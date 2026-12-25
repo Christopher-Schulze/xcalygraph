@@ -7,11 +7,13 @@ use super::output::{Value, Writer};
 use super::{Filter, Index, Node, copies, creation};
 use crate::app::error::AppError;
 use crate::domain::corpus::FileRecord as CorpusRecord;
+use crate::domain::encoding;
 use crate::domain::facts::{FLAG_ENTRY, FLAG_TEST, Facts, RefKind, SourceIdentityKind, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::EdgeKind;
 use crate::extract;
 use crate::infra::git;
+use crate::infra::scan::read_source;
 use crate::infra::store::derived::EdgeRecord;
 
 const AFFECTING: [EdgeKind; 8] = [
@@ -257,8 +259,18 @@ pub fn render_diff(
     let revision_sizes = revision_sizes(options.root, &diffs, &indexed_paths)?;
     let path_only_current = path_only_current_paths(&diffs, &records, &indexed_paths);
     let paths = patch_paths(&diffs, &records, &indexed_paths, &revision_sizes);
-    let ranges = git::ranges(options.root, rev, &paths)
-        .ok_or_else(|| AppError::Invalid(format!("git diff ranges against '{rev}' unavailable")))?;
+    let ranges_of = |paths: &[String], as_text| {
+        git::ranges(options.root, rev, paths, as_text).ok_or_else(|| {
+            AppError::Invalid(format!("git diff ranges against '{rev}' unavailable"))
+        })
+    };
+    let mut ranges = ranges_of(&paths, false)?;
+    // Git gives no lines for UTF-16 and for the attribute `-diff`; the index has their text.
+    let unlisted: Vec<String> = paths
+        .into_iter()
+        .filter(|path| !ranges.contains_key(path) && has_lines(&records, path))
+        .collect();
+    ranges.extend(ranges_of(&unlisted, true)?);
     for diff in &mut diffs {
         if !diff.deleted
             && let Some(ranges) = ranges.get(&diff.path)
@@ -474,7 +486,7 @@ fn left_copies(index: &Index, root: &Path, changes: &[Change]) -> Vec<u32> {
         let (Some(previous), Some(current)) = (&change.previous, &change.current) else {
             continue;
         };
-        let Ok(content) = std::fs::read(root.join(&current.path)) else {
+        let Ok(content) = read_source(&root.join(&current.path)) else {
             continue;
         };
         let file = &index.derived.files()[current.file as usize];
@@ -693,17 +705,18 @@ fn revision_file(
             "revision blob for '{path}' changed size during diff analysis"
         )));
     }
+    let content = encoding::text_bytes(content);
     // A file deleted since REV has no current record; classify it from its REV content.
     let classification = crate::domain::role::classify(&crate::domain::role::FileFacts {
         path,
-        size: content.len() as u64,
+        size,
         content: Some(&content),
         cpp_sibling: false,
     });
     let file_type = file_type.or(classification.file_type);
     let record = CorpusRecord {
         path: path.to_owned(),
-        size: content.len() as u64,
+        size,
         mtime_ns: 0,
         identity: None,
         hash: 0,
@@ -790,6 +803,18 @@ fn path_only_current_paths(
         }
     }
     paths
+}
+
+/// Whether the index reads the file as lines of text.
+fn has_lines(records: &[CorpusRecord], path: &str) -> bool {
+    records
+        .binary_search_by(|record| record.path.as_str().cmp(path))
+        .is_ok_and(|position| {
+            let record = &records[position];
+            record.role.is_extracted()
+                && record.role != crate::domain::role::Role::Asset
+                && !record.file_type.is_some_and(FileType::is_binary_document)
+        })
 }
 
 fn patch_paths(
@@ -916,7 +941,7 @@ fn collect_changes(
                 let source = source.ok_or_else(|| {
                     AppError::Invalid(format!("index file record missing for '{}'", diff.path))
                 })?;
-                let content = std::fs::read(root.join(&diff.path))
+                let content = read_source(&root.join(&diff.path))
                     .map_err(AppError::io(format!("read source '{}'", diff.path)))?;
                 if xxhash_rust::xxh3::xxh3_128(&content) != source.hash {
                     return Err(AppError::Invalid(format!(
@@ -1299,7 +1324,7 @@ fn match_moves(
                         let bytes = match content.entry(current.path.clone()) {
                             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                             std::collections::hash_map::Entry::Vacant(entry) => {
-                                let bytes = std::fs::read(root.join(&current.path)).map_err(
+                                let bytes = read_source(&root.join(&current.path)).map_err(
                                     AppError::io(format!("cannot read '{}'", current.path)),
                                 )?;
                                 if Some(xxhash_rust::xxh3::xxh3_128(&bytes)) != current.hash {

@@ -106,6 +106,7 @@ Every file below the root gets one role:
 | `binary` | NUL byte in the first 8 KiB of a file without another role | path only |
 | `other` | everything else; JavaScript whose lines of at least 4 KiB hold 90 % of its bytes (bundles) | path only |
 
+- UTF-16 text with a byte order mark is read as UTF-8, in every language and for every excerpt; the marks before anything that is no UTF-16 text (UTF-32 included) leave the file as it is. Hashes and lines refer to the converted text. `impact --diff` names the changed lines of such a file, and of one with the Git attribute `-diff`, although `git diff` calls it binary.
 - Role precedence, first match wins: `sensitive`, `fixture`, `large`, `manifest`, `gen`, `test`, `src`, `config`, `doc`, `asset`, `binary`, `other`.
 - Language depth: `structural` are Razor, Blade, EJS, Jinja, COBOL and XAML, all other languages are `deep`. `deep` means facts from a grammar or a dedicated parser, module-aware import resolution and the full resolution order, a test map and run commands where a runner is known. `structural` means symbols, includes and calls from line patterns, imports by literal path and calls by unique name, inferred.
 

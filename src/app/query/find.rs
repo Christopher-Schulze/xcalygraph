@@ -7,6 +7,7 @@ use super::output::{Value, Writer};
 use super::{Filter, Index, Node, evidence, path, show};
 use crate::domain::filetype::FileType;
 use crate::domain::search::{self, B, FIELD_WEIGHTS, FIELDS, K1};
+use crate::infra::scan::read_source;
 use crate::infra::store::derived::PostingRecord;
 
 const EXACT_NAME_BONUS: f32 = 5.0;
@@ -700,7 +701,7 @@ fn excerpt(index: &Index, root: &Path, node: u32, query: &str) -> Vec<(Option<u3
     if binary || symbol.end_line <= symbol.line {
         return Vec::new();
     }
-    let Ok(content) = std::fs::read(root.join(index.path_of(node))) else {
+    let Ok(content) = read_source(&root.join(index.path_of(node))) else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&content);
