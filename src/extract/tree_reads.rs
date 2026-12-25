@@ -19,7 +19,7 @@ pub(super) fn hook(file_type: FileType) -> Option<PostParse> {
         FileType::Zig => add::<{ FileType::Zig as u8 }>,
         FileType::R => add::<{ FileType::R as u8 }>,
         FileType::Fortran => add::<{ FileType::Fortran as u8 }>,
-        FileType::PowerShell => add::<{ FileType::PowerShell as u8 }>,
+
         _ => return None,
     };
     Some(hook)
@@ -61,10 +61,7 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
         return;
     }
     let is = |file_type: FileType| FILE_TYPE == file_type as u8;
-    let folds_case = is(FileType::Pascal)
-        || is(FileType::Lisp)
-        || is(FileType::Fortran)
-        || is(FileType::PowerShell);
+    let folds_case = is(FileType::Pascal) || is(FileType::Lisp) || is(FileType::Fortran);
     let role: fn(&Place) -> Use = if is(FileType::OCaml) {
         ocaml
     } else if is(FileType::Pascal) {
@@ -79,13 +76,11 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
         r
     } else if is(FileType::Fortran) {
         fortran
-    } else if is(FileType::PowerShell) {
-        powershell
     } else {
         lisp
     };
     let (spans, facts) = (&parsed.spans, &mut parsed.facts);
-    for language in [FileType::OCaml, FileType::Lua, FileType::PowerShell] {
+    for language in [FileType::OCaml, FileType::Lua] {
         if is(language) {
             super::declared_names::add(language, source, spans, facts);
         }
@@ -112,17 +107,7 @@ fn add<const FILE_TYPE: u8>(source: &[u8], root: Node, parsed: &mut Parsed, _: b
             && let Some(&parent) = ancestors.last()
         {
             let mut word = &text[node.byte_range()];
-            let mut start = node.start_byte();
-            if is(FileType::PowerShell) {
-                // The grammar takes `0..$limit` for the name of a command.
-                if node.kind() == "command_name"
-                    && let Some((low, high)) = word.split_once("..")
-                {
-                    start += low.len() + 2;
-                    word = high;
-                }
-                word = powershell_variable(word).unwrap_or_default();
-            }
+            let start = node.start_byte();
             if !spellings.is_empty()
                 && let Some(spelling) = spellings.get(&word.to_ascii_lowercase())
             {
@@ -389,50 +374,4 @@ fn fortran(place: &Place) -> Use {
         | ("base_type_specifier" | "ERROR", _) => OTHER,
         _ => READ,
     }
-}
-
-fn powershell(place: &Place) -> Use {
-    if !matches!(place.kind, "variable" | "braced_variable" | "command_name") {
-        return OTHER;
-    }
-    if matches!(place.parent_kind, "script_parameter" | "foreach_statement") {
-        return DECLARED;
-    }
-    // Every level of precedence is a node: an assigned variable stands alone below all of them.
-    let assigned = place
-        .ancestors
-        .iter()
-        .rev()
-        .take_while(|node| node.end_byte() == place.node.end_byte())
-        .any(|node| node.kind() == "left_assignment_expression");
-    // `$script:limit = 1` in a function writes the variable of the file.
-    if assigned && !place.text.contains(':') && place.inside("script_block") {
-        DECLARED
-    } else {
-        READ
-    }
-}
-
-/// The name of `$limit`, `${limit}`, `@limit` and `$script:limit`.
-pub(super) fn powershell_variable(text: &str) -> Option<&str> {
-    let name = text.rsplit_once(']').map_or(text, |(_, name)| name).trim();
-    let name = name.strip_prefix(['$', '@'])?;
-    let name = name
-        .strip_prefix('{')
-        .and_then(|name| name.strip_suffix('}'))
-        .unwrap_or(name);
-    let name = match name.split_once(':') {
-        Some((scope, name))
-            if scope.eq_ignore_ascii_case("script") || scope.eq_ignore_ascii_case("global") =>
-        {
-            name
-        }
-        Some(_) => return None,
-        None => name,
-    };
-    let is_name = !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    is_name.then_some(name)
 }

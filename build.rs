@@ -100,11 +100,6 @@ const GRAMMARS: &[GrammarCfg] = &[
         parser_rel: "php/src/parser.c",
     },
     GrammarCfg {
-        id: "powershell",
-        krate: "tree-sitter-powershell",
-        parser_rel: "src/parser.c",
-    },
-    GrammarCfg {
         id: "r",
         krate: "tree-sitter-r",
         parser_rel: "src/parser.c",

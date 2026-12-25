@@ -3,7 +3,6 @@
 
 use super::constant_reads::{is_constant_name, remove};
 use super::engine::Spans;
-use super::tree_reads::powershell_variable;
 use crate::domain::facts::{Facts, RefKind, SymKind, Symbol};
 use crate::domain::filetype::FileType;
 use crate::domain::hash::FastSet;
@@ -85,11 +84,6 @@ fn list(file_type: FileType, declaration: &str) -> Vec<(usize, &str)> {
             .find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '!' | '\'' | '$' | ':')))
             .unwrap_or(rest.len());
         let word = &rest[..end];
-        let name = if file_type == FileType::PowerShell {
-            powershell_variable(word)
-        } else {
-            Some(word)
-        };
         rest = &rest[end..];
         // `LOW <const>, HIGH <const>` of Lua.
         let behind = rest.trim_start();
@@ -106,11 +100,10 @@ fn list(file_type: FileType, declaration: &str) -> Vec<(usize, &str)> {
         let ends = behind.starts_with('=')
             || file_type == FileType::Go && !behind.starts_with([',', '.', '[', '(']);
         if (ends || behind.starts_with(','))
-            && let Some(name) = name.filter(|name| {
-                *name != "_" && name.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
-            })
+            && word != "_"
+            && word.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
         {
-            names.push((at, name));
+            names.push((at, word));
         }
         if ends {
             return names;

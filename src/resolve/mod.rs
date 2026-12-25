@@ -40,6 +40,7 @@ mod ocaml;
 mod overloads;
 #[cfg(feature = "lang-pascal")]
 mod pascal;
+mod powershell;
 mod python;
 mod python_types;
 mod r;
@@ -90,7 +91,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 277;
+pub const RESOLVE_VERSION: u32 = 278;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -195,6 +196,7 @@ struct Index<'a> {
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
     robot: std::sync::OnceLock<robot::Robot>,
     apex: std::sync::OnceLock<apex::Apex<'a>>,
+    powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
     /// The local module that a `module` block of a file calls.
     terraform_calls: std::sync::OnceLock<HashMap<(u32, &'a str), u32>>,
@@ -871,6 +873,7 @@ impl<'a> Index<'a> {
             ruby: std::sync::OnceLock::new(),
             robot: std::sync::OnceLock::new(),
             apex: std::sync::OnceLock::new(),
+            powershell: std::sync::OnceLock::new(),
 
             terraform_calls: std::sync::OnceLock::new(),
             r_generics: std::sync::OnceLock::new(),
@@ -1269,7 +1272,7 @@ impl<'a> Index<'a> {
             Some(FileType::Pascal) => self.pascal_imports(file, facts, &mut imports),
             Some(FileType::Lisp) => self.lisp_imports(file, facts, &mut imports),
             Some(FileType::Solidity) => self.solidity_imports(file, facts, &mut imports),
-            Some(FileType::PowerShell) => self.script_imports(file, facts, &mut imports),
+            Some(FileType::PowerShell) => self.powershell_imports(file, &mut imports),
             Some(FileType::Robot) => self.robot_imports(file, facts, &mut imports),
             Some(
                 FileType::TypeScript
@@ -1363,43 +1366,6 @@ impl<'a> Index<'a> {
                         .copied()
                 })
             })
-    }
-
-    /// Path imports of PowerShell modules and dot-sourced scripts: relative to the file, then the
-    /// root; module names by name anywhere in the root.
-    fn script_imports(&self, file: u32, facts: &Facts, imports: &mut Imports) {
-        for import in &facts.imports {
-            let spec = import
-                .spec
-                .trim_matches(['"', '\'', '<', '>'])
-                .trim_start_matches("$PSScriptRoot/")
-                .trim_start_matches("$PSScriptRoot\\")
-                .replace('\\', "/");
-            let mut target = self.file_by_path(file, &spec);
-            if target.is_none() && !spec.contains('/') {
-                // `Import-Module Store` -> a `Store.psm1` or `Store.psd1` of the root.
-                target = self
-                    .input
-                    .files
-                    .iter()
-                    .position(|record| {
-                        let name = record.path.rsplit('/').next().unwrap_or(&record.path);
-                        name.eq_ignore_ascii_case(&format!("{spec}.psm1"))
-                            || name.eq_ignore_ascii_case(&format!("{spec}.psd1"))
-                    })
-                    .map(|index| index as u32);
-            }
-            match target.filter(|&target| target != file) {
-                Some(target) => {
-                    imports.files.push((file, target));
-                    let module = self.module_of(target);
-                    imports.globs.push(module);
-                    imports.modules.push(module);
-                }
-                None if !spec.contains('/') && !spec.contains('.') => imports.externals.push(spec),
-                None => {}
-            }
-        }
     }
 
     /// `use m` makes the procedures of module `m` visible; `include` files likewise.
@@ -3749,6 +3715,11 @@ impl<'a> Index<'a> {
                 && let Some(line) = call_arguments.get(&reference.byte)
             {
                 outcome = self.apex_use(file, reference, line);
+            }
+            if file_type == Some(FileType::PowerShell)
+                && let Some(line) = call_arguments.get(&reference.byte)
+            {
+                outcome = self.powershell_use(file, line);
             }
             if file_type == Some(FileType::Xml)
                 && let Some(form) = reference

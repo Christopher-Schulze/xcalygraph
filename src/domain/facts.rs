@@ -661,6 +661,9 @@ pub enum SourceIdentityKind {
     /// File-level lines of the classes, methods, fields and triggers of an Apex file
     /// (`src/extract/apex.rs`).
     ApexDeclarations,
+    /// File-level lines of the scopes, functions, classes, variables and imports of a PowerShell
+    /// file (`src/extract/powershell.rs`).
+    PowerShellDeclarations,
 }
 
 impl SourceIdentityKind {
@@ -734,6 +737,9 @@ impl SourceIdentityKind {
             value if value == Self::SolidityDeclarations as u8 => Some(Self::SolidityDeclarations),
             value if value == Self::RobotLibrary as u8 => Some(Self::RobotLibrary),
             value if value == Self::ApexDeclarations as u8 => Some(Self::ApexDeclarations),
+            value if value == Self::PowerShellDeclarations as u8 => {
+                Some(Self::PowerShellDeclarations)
+            }
             value if value == Self::JavaScriptDefaultObject as u8 => {
                 Some(Self::JavaScriptDefaultObject)
             }

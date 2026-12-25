@@ -47,8 +47,6 @@ pub mod ocaml;
 pub mod pascal;
 #[cfg(feature = "lang-php")]
 pub mod php;
-#[cfg(feature = "lang-powershell")]
-pub mod powershell;
 #[cfg(feature = "lang-python")]
 pub mod python;
 #[cfg(feature = "lang-r")]
@@ -150,8 +148,6 @@ const PACKS: &[&Pack] = &[
     &commonlisp::PACK,
     #[cfg(feature = "lang-solidity")]
     &solidity::PACK,
-    #[cfg(feature = "lang-powershell")]
-    &powershell::PACK,
 ];
 
 /// One lazily compiled query per pack: a refresh compiles only the languages it extracts.

@@ -116,7 +116,6 @@ pub struct FileContext<'a> {
     feature = "lang-pascal",
     feature = "lang-solidity",
     feature = "lang-swift",
-    feature = "lang-powershell",
     feature = "lang-elixir",
     feature = "lang-erlang",
     feature = "lang-ruby",
@@ -4582,13 +4581,7 @@ fn normalize_captured_name(path: &str, node: Node, name: &str) -> Option<Name> {
     if super::lang::typescript::is_typescript_path(path) && node.kind() == "property_identifier" {
         return super::lang::typescript::normalize_identifier_name(name).map(Name::from);
     }
-    // `$script:Cache = 1` defines `Cache`; `$row.Name = 1` defines nothing.
-    if node.kind() == "left_assignment_expression" {
-        // `$low, $high = 1, 9`: `declared_names` takes the names apart.
-        return super::tree_reads::powershell_variable(name.rsplit(',').next()?.trim())
-            .map(Name::new);
-    }
-    let _ = path;
+    let _ = (path, node);
     Some(Name::new(name))
 }
 
@@ -6927,8 +6920,7 @@ mod tests {
         feature = "lang-elixir",
         feature = "lang-julia",
         feature = "lang-r",
-        feature = "lang-commonlisp",
-        feature = "lang-powershell"
+        feature = "lang-commonlisp"
     ))]
     fn leading_shebang_comments_do_not_displace_real_documentation()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6980,12 +6972,6 @@ mod tests {
                 "lisp",
                 "probe.lisp",
                 &b"#!/usr/bin/env sbcl --script\n;; Retain this comment.\n(defun cleanup () nil)\n"[..],
-            ),
-            #[cfg(feature = "lang-powershell")]
-            (
-                "powershell",
-                "probe.ps1",
-                &b"#!/usr/bin/env pwsh\n# Retain this comment.\nfunction Cleanup { }\n"[..],
             ),
         ];
 

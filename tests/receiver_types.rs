@@ -4844,3 +4844,270 @@ fn apex_overloads_follow_the_types_of_the_arguments() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Lines of the targets that `Use` in `use.ps1` reaches by a name, with `?` for a guessed call.
+fn powershell_targets(root: &Path, source: &str, name: &str) -> Result<String, Box<dyn Error>> {
+    write(root, &[("use.ps1", source)])?;
+    let found = spaced_targets(root, "Use")?;
+    let wanted = format!("{name} ");
+    let mut lines: Vec<&str> = found
+        .iter()
+        .filter(|target| target.to_lowercase().starts_with(&wanted.to_lowercase()))
+        .filter_map(|target| target.rsplit('/').next()?.split(' ').next_back())
+        .collect();
+    lines.sort_unstable();
+    Ok(lines.join(" "))
+}
+
+const SHELL_CLASSES: &str = "class Item {
+  [string]$Name
+  [void]Go() { }
+}
+class Box {
+  [Item[]]$Items
+  [int]$Count
+  [void]Go() { }
+}
+class Base {
+  [void]Put([int]$n) { }
+  [void]Put([object]$n) { }
+}
+class Kid : Base {
+  [void]Put([string]$n) { }
+  [void]Size([int32]$n) { }
+  [void]Size([long]$n) { }
+  [void]Many([object]$a) { }
+  [void]Many([object]$a, [object]$b) { }
+}
+";
+
+#[test]
+fn powershell_values_keep_their_type_on_the_way() -> TestResult {
+    let root = support::exclusive_dir("receiver-powershell-values")?;
+    for (body, name, expected) in [
+        ("$boxes | % { $_.Go() }", "Go", "use.ps1:8"),
+        (
+            "$boxes | % { [Item]::new() } | % { $_.Go() }",
+            "Go",
+            "use.ps1:3",
+        ),
+        ("$boxes | % { $_.Items } | % { $_.Go() }", "Go", "use.ps1:3"),
+        ("$boxes | % Items | % { $_.Go() }", "Go", "use.ps1:3"),
+        (
+            "$boxes | Select-Object -ExpandProperty Items | % { $_.Go() }",
+            "Go",
+            "use.ps1:3",
+        ),
+        (
+            "$boxes | Select-Object -First 1 | % { $_.Go() }",
+            "Go",
+            "use.ps1:8",
+        ),
+        ("$boxes | Select-Object Name | % { $_.Go() }", "Go", ""),
+        // Blocks that set `$_` to something else.
+        ("$boxes | % { try { } catch { $_.Go() } }", "Go", ""),
+        ("$boxes | % { switch ($x) { 1 { $_.Go() } } }", "Go", ""),
+        ("$boxes | % { $x | Sort-Object { $_.Go() } }", "Go", ""),
+        (
+            "$boxes | % { $x | Select-Object @{ e = { $_.Go() } } }",
+            "Go",
+            "",
+        ),
+        (
+            "$boxes | % { $_.Items.Where({ $_.Go() }) }",
+            "Go",
+            "use.ps1:3",
+        ),
+        ("$box.Items.ForEach{ $_.Go() }", "Go", "use.ps1:3"),
+        // A list has members of its own.
+        ("$boxes.Count", "Count", ""),
+        ("$boxes[0].Count", "Count", "use.ps1:7"),
+        ("$boxes.Items.Go()", "Go", "use.ps1:3"),
+        ("[Box].Count", "Count", ""),
+        // Overloads of the class and its bases, in every spelling of a type.
+        ("[Kid]::new().Put(1)", "Put", "use.ps1:11"),
+        ("[Kid]::new().Put('x')", "Put", "use.ps1:15"),
+        ("[Kid]::new().Put($box)", "Put", "use.ps1:12"),
+        ("[Kid]::new().Size(5)", "Size", "use.ps1:16"),
+        ("[Kid]::new().Size(5L)", "Size", "use.ps1:17"),
+        ("[Kid]::new().Size(3000000000)", "Size", "use.ps1:17"),
+        (
+            "[Kid]::new().Many($s -replace 'a', 'b')",
+            "Many",
+            "use.ps1:19",
+        ),
+        (
+            "$s = Get-Raw; $s = $s.Replace('a', 'b'); $s = $s.Trim(); $s = $s.ToLower(); $s = $s.Trim(); $s = $s.Trim(); $s = $s.Trim(); $s.Go()",
+            "Go",
+            "",
+        ),
+        (
+            "$b = [Item]::new(); [Dictionary[string, int]]$b = @{}; $b.Go()",
+            "Go",
+            "",
+        ),
+        (
+            "$b = New-Object Item(1, 2)\n  $b.\n    Go()",
+            "Go",
+            "use.ps1:3",
+        ),
+        ("$button.Add_Click({ $this.Go() })", "Go", ""),
+    ] {
+        let source =
+            format!("{SHELL_CLASSES}function Use([Box[]]$boxes, [Box]$box) {{\n  {body}\n}}\n");
+        let found = powershell_targets(&root, &source, name)?;
+        assert_eq!(found, expected, "{body}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn powershell_commands_come_from_the_session() -> TestResult {
+    let root = support::exclusive_dir("receiver-powershell-commands")?;
+    write(
+        &root,
+        &[
+            ("a.ps1", "function Get-Conf { }\nfunction Get-One { }\n"),
+            ("b.ps1", "function Get-Conf { }\n"),
+            (
+                "Shop.psd1",
+                "@{ ModuleVersion = '1'; RootModule = 'Shop.psm1'; FunctionsToExport = '*' }\n",
+            ),
+            (
+                "Shop.psm1",
+                "function Get-Order { }\nfunction Get-Rest { }\nfunction Get-Hidden { }\nExport-ModuleMember -Function Get-Order, Get-Rest\n",
+            ),
+            (
+                "None.psd1",
+                "@{ ModuleVersion = '1'; RootModule = 'None.psm1'; FunctionsToExport = @() }\n",
+            ),
+            ("None.psm1", "function Get-None { }\n"),
+        ],
+    )?;
+    for (head, body, name, expected) in [
+        // The last one stays.
+        (". ./a.ps1; . ./b.ps1", "Get-Conf", "Get-Conf", "b.ps1:1"),
+        ("function A {}\nfunction A {}", "A", "A", "use.ps1:2"),
+        (
+            "if ($x) { function A {} }\nelse { function A {} }",
+            "A",
+            "A",
+            "use.ps1:1? use.ps1:2?",
+        ),
+        (
+            "Import-Module ./Shop.psd1",
+            "Get-Order",
+            "Get-Order",
+            "Shop.psm1:1",
+        ),
+        ("Import-Module ./Shop.psd1", "Get-Hidden", "Get-Hidden", ""),
+        (
+            "Import-Module ./Shop.psd1 -Function Get-Order",
+            "Get-Order",
+            "Get-Order",
+            "Shop.psm1:1",
+        ),
+        (
+            "Import-Module ./Shop.psd1 -Prefix My",
+            "Get-MyOrder",
+            "Get-Order",
+            "Shop.psm1:1",
+        ),
+        ("Import-Module ./None.psd1", "Get-None", "Get-None", ""),
+        ("", "Write-Host x(Get-One)", "Get-One", "a.ps1:2?"),
+        (
+            "",
+            "Write-Host \u{201c}don't stop\u{201d}; Get-One",
+            "Get-One",
+            "a.ps1:2?",
+        ),
+        (
+            "",
+            "Should -Invoke Get-One -Exactly 1",
+            "Get-One",
+            "a.ps1:2",
+        ),
+        ("", "Mock -Verifiable Get-One { }", "Get-One", "a.ps1:2"),
+        ("", ". Get-One", "Get-One", "a.ps1:2?"),
+        (
+            "[ValidateSet('a', 'b')]$script:Kinds = 'a'",
+            "$script:Kinds",
+            "Kinds",
+            "use.ps1:1",
+        ),
+        (
+            "[Dictionary[string,  Menü]]::new()\nfunction Later { }",
+            "Later",
+            "Later",
+            "use.ps1:2",
+        ),
+        (
+            "function Set-It {\n  [Alias('si2')]\n  param()\n  [void]$x.Foo()\n}",
+            "si2",
+            "Set-It",
+            "use.ps1:1",
+        ),
+    ] {
+        let source = format!("{head}\nfunction Use {{\n  {body}\n}}\n");
+        let found = powershell_targets(&root, &source, name)?;
+        assert_eq!(found, expected, "{head}: {body}");
+    }
+    // A stub of a test is no answer for the script that it loads.
+    write(
+        &root,
+        &[
+            ("Stamp.ps1", "function Get-Stamp { Get-Clock }\n"),
+            (
+                "Stamp.Tests.ps1",
+                "function Get-Clock { }\n. $PSScriptRoot/Stamp.ps1\n",
+            ),
+        ],
+    )?;
+    assert!(spaced_targets(&root, "Get-Stamp")?.is_empty());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn powershell_modules_of_many_files_stay_fast() -> TestResult {
+    let root = support::exclusive_dir("receiver-powershell-many")?;
+    fs::create_dir_all(root.join("parts"))?;
+    for number in 0..800 {
+        let calls: String = (0..40)
+            .map(|call| {
+                format!(
+                    "  Get-Part{} -A 1\n  Write-Host {call}\n",
+                    (number + call) % 800
+                )
+            })
+            .collect();
+        fs::write(
+            root.join(format!("parts/p{number}.ps1")),
+            format!("function Get-Part{number} {{\n{calls}}}\n"),
+        )?;
+    }
+    let assignments: String = (0..8_000)
+        .map(|number| format!("$v{number} = {number}\n$x = $v{number}\n"))
+        .collect();
+    write(
+        &root,
+        &[
+            (
+                "all.psm1",
+                "Get-ChildItem $PSScriptRoot/parts/*.ps1 | ForEach-Object { . $_.FullName }\n",
+            ),
+            ("values.ps1", &assignments),
+        ],
+    )?;
+    let start = std::time::Instant::now();
+    let found = spaced_targets(&root, "Get-Part7")?;
+    assert!(
+        found.contains(&"Get-Part8 parts/p8.ps1:1".to_owned()),
+        "{found:?}"
+    );
+    // A debug build under load needs a few seconds; the square of the files took minutes.
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
