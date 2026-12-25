@@ -113,13 +113,14 @@ def sites_of(answer, files):
     return found
 
 
-def shown(answer):
+def shown(answer, files):
     """Every place with a path that a default answer of either tool names."""
     found, path = set(), ""
     for line in answer.splitlines():
-        for place in re.finditer(r"([\w@./+-]*):L?(\d+(?:,\d+)*)", line):
-            path = place.group(1) or path
-            found |= {(path, int(number)) for number in place.group(2).split(",")}
+        for place in re.finditer(r":L?(\d+(?:,\d+)*)", line):
+            words = line[:place.start()].split(" ")
+            path = next((it for it in (" ".join(words[at:]) for at in range(len(words))) if it in files), path)
+            found |= {(path, int(number)) for number in place.group(1).split(",")}
     return found
 
 
@@ -216,7 +217,7 @@ for line in (repo / ".cache/edge-baseline/roots.tsv").read_text().splitlines():
                            run(["graphify", "explain", known[0]], theirs)[1].stdout if known else ""]
                 for tool, answer in zip(("our", "their"), answers):
                     row[f"{tool} bytes"] += len(answer.encode())
-                    row[f"{tool} shown"] += len(uses & shown(answer))
+                    row[f"{tool} shown"] += len(uses & shown(answer, texts))
                 row["asked"] += len(uses)
     # The same edit for both: a body, then a declaration of its own.
     largest = max((path for path in texts if languages[path] not in {None, "markdown", "json", "yaml"}
