@@ -26,28 +26,6 @@ pub mod julia;
 pub mod julia_reads;
 #[cfg(feature = "lang-kotlin")]
 pub mod kotlin;
-#[cfg(any(
-    feature = "lang-c",
-    feature = "lang-cpp",
-    feature = "lang-csharp",
-    feature = "lang-dart",
-    feature = "lang-erlang",
-    feature = "lang-go",
-    feature = "lang-groovy",
-    feature = "lang-java",
-    feature = "lang-javascript",
-    feature = "lang-kotlin",
-    feature = "lang-objc",
-    feature = "lang-php",
-    feature = "lang-python",
-    feature = "lang-ruby",
-    feature = "lang-rust",
-    feature = "lang-scala",
-    feature = "lang-swift",
-    feature = "lang-typescript",
-    feature = "lang-vbnet",
-    feature = "lang-zig"
-))]
 pub mod lexer;
 #[cfg(feature = "lang-php")]
 pub mod php;

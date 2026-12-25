@@ -1,0 +1,9 @@
+file:worker.ts -uses-> worker.cleanup @5
+job mail -calls-> worker.send @4
+queue.enqueue -calls-> job mail @4
+queue.enqueue -uses-> queue.mail @4
+schedule 0 3 * * * -calls-> worker.cleanup @5
+worker.worker -uses-> worker.send @4
+ext queue bullmq 1
+ext worker bullmq 1
+ext worker node-cron 1

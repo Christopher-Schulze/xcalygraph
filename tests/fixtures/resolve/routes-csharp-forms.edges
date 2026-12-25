@@ -1,0 +1,12 @@
+GET /api/Items/list -calls-> Shop.Web.ItemsController.List @14
+GET /api/Items/{id} -calls-> Shop.Web.ItemsController.Show @10
+GET /api/v1/health -calls-> Shop.Program.Health @15
+GET /api/v1/items -calls-> Shop.Program.List @14
+GET /both -calls-> Shop.Program.List @16
+GET /old -calls-> Shop.Program.List @17
+GET /top/Items -calls-> Shop.Web.ItemsController.Top @17
+HEAD /both -calls-> Shop.Program.List @16
+POST /Account/Logout -calls-> Shop.Web.AccountController.Logout @23
+Shop.Program.Main -uses-> Shop.Program.Health @15
+Shop.Program.Main -uses-> Shop.Routes.Base @13
+Shop.Web.ItemsController -inherits-> Shop.Web.ApiBase @7

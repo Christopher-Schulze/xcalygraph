@@ -1,0 +1,6 @@
+GET /orders/:id -calls-> controllers.OrderController.show @2
+GET /v1/posts/$id -calls-> posts.PostController.show @9
+POST /orders -calls-> controllers.OrderController.create @3
+posts.PostRouter -uses-> posts.PostController @7
+ext controllers play.api 1
+ext posts play.api 1

@@ -12,17 +12,17 @@ Queries build and refresh a central temporary graph on demand. Check `path:line`
 - Behavior in words: `silphscope find WORDS`. Answer from a clear top hit with source and neighbours. Otherwise `~` links hits (`>line` locates the relation).
 - Where/how: name the symbol that performs the behavior, not its constructor, helper or callee.
 - Known caller, symbol or test: `silphscope show NAME`. `--all` lists every use (`@`, `+N` file byte).
+- Route, command, job: `show "GET /users/:id"`, `show "command task add"`: handler, `behind` guards.
 - Field or property: `show Type.field`: `w` writes, `r` reads, `rw` both.
 - New codebase or directory: `map` first.
-- Who breaks? `impact NAME`, `impact FILE`, `impact --diff`. Review with `audit`. `path FROM TO` follows dependencies (test calls too). `<` is reverse.
+- Who breaks? `impact NAME`, `impact FILE`, `impact --diff`. Review with `audit`. `path FROM TO` follows dependencies, `<` reversed.
 - Inside documents (Markdown, PDF, Office): `find`; hits name section or page.
-- Exact text, config values, logs: `rg` or a read.
 
 ## Commands
 
-`map`, `find TERMS...`, `show NAME`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; housekeeping: `index`, `ls [--json]` (graph browser or JSON Lines), `clean [ROOT...] [--missing]` (all idle by default, totals and skips), `install`, `update [--check]` (repairs a missing Claude link, check only reports), `version`; `help [COMMAND]` for every flag.
+`map`, `find TERMS...`, `show NAME`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; housekeeping: `index`, `ls [--json]` (browser or JSON Lines), `clean [ROOT...] [--missing]` (all idle by default), `install`, `update [--check]` (repairs a missing Claude link, check only reports), `version`; `help [COMMAND]` for every flag.
 
-NAME: `pkg.Type.Method`, `crate::mod::fn`, `Store.Get`, `path:line`, `path::name`, a file path or a unique bare name.
+NAME: `pkg.Type.Method`, `crate::mod::fn`, `Store.Get`, `path:line`, `path::name`, a file path or a bare name.
 
 Flags: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,method`, `--exact` (drop inferred `?` facts), `-b N` (token cap), `-C DIR` (other repository).
 

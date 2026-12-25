@@ -99,7 +99,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 288;
+pub const RESOLVE_VERSION: u32 = 289;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -8476,8 +8476,8 @@ impl<'a> Index<'a> {
         // A Go local is visible behind its declaration: `x := x.Next()` reads the outer `x`.
         let go = self.file_type(file) == Some(FileType::Go);
         let active = |binding: &Binding| {
-            *binding.name == *name
-                && binding.line <= line
+            binding.line <= line
+                && *binding.name == *name
                 && (!go || byte == facts::NO_BYTE || binding.value_byte < byte)
                 && (!ordered_writes
                     || byte == facts::NO_BYTE

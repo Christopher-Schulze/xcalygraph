@@ -1,0 +1,24 @@
+POST /items -calls-> web::create @6
+command git http_server -calls-> forms::serve @43
+command git stash push -calls-> forms::push @41
+forms::Cli -uses-> forms::Commands @7
+forms::Commands::Stash -uses-> forms::StashArgs @13
+forms::StashArgs -uses-> forms::StashCommands @23
+forms::describe -calls-> forms::explain @33
+forms::describe -uses-> forms::Commands @31
+forms::describe -uses-> forms::Commands::Sync @33
+forms::main -calls-> forms::push @41
+forms::main -calls-> forms::serve @43
+forms::main -calls-> forms::sync @44
+forms::main -uses-> forms::Cli @39
+forms::main -uses-> forms::Commands @40
+forms::main -uses-> forms::Commands::External @45
+forms::main -uses-> forms::Commands::HTTPServer @43
+forms::main -uses-> forms::Commands::Stash @40
+forms::main -uses-> forms::Commands::Sync @44
+forms::main -uses-> forms::StashCommands @41
+forms::main -uses-> forms::StashCommands::Push @41
+web::app -uses-> web::create @6
+web::app -uses-> web::lost @5
+ext forms clap 1
+ext web actix_web 1

@@ -1,0 +1,16 @@
+PATCH /api/tasks/:id -calls-> src/routes/api/tasks/index.update @4
+POST /admin/ban -calls-> src/admin.ban @5
+POST /admin/ban -uses-> src/admin.audit @5
+POST /admin/ban -uses-> src/admin.onlyAdmins @5
+file:src/app.ts -imports-> file:src/admin.ts @4
+src/admin.admin -uses-> src/admin.audit @5
+src/admin.admin -uses-> src/admin.ban @5
+src/admin.admin -uses-> src/admin.onlyAdmins @4
+src/app.app -uses-> src/admin.admin @7
+src/routes/api/tasks/index.tasks -uses-> src/routes/api/tasks/index.update @4
+ext src/admin fastify 1
+ext src/app @fastify/autoload 1
+ext src/app fastify 1
+ext src/app path 1
+ext src/routes/api/autohooks fastify 1
+ext src/routes/api/tasks/index fastify 1

@@ -6,6 +6,7 @@ use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok};
 use super::paired::Paired;
 use super::registrations::{Named, Operation, Parts, adopt};
+use super::route_reader::kebab;
 use crate::domain::facts::{Facts, SymKind};
 use crate::domain::hash::FastMap;
 use std::ops::Range;
@@ -266,7 +267,7 @@ impl<'t> Reader<'t, '_> {
                     }
                 }
                 // `web::resource("/x").route(web::get().to(show))`
-                ("route" | "to" | "default_service", [handler]) => {
+                ("route" | "to", [handler]) => {
                     self.handlers(&holder, "", handler.clone(), at + 1..end)
                 }
                 ("nest" | "nest_service", [_, child]) => {
@@ -381,6 +382,15 @@ impl<'t> Reader<'t, '_> {
                     Some(handler) => found.push((upper, handler.clone())),
                     // `web::get().to(show)`
                     None => {
+                        // `web::route().guard(guard::Post()).to(create)`
+                        let guard = (end..given.end).find_map(|at| {
+                            let verb = self.words.at(at).to_ascii_lowercase();
+                            (VERBS.contains(&verb.as_str())
+                                && self.words.before(at, 1) == ":"
+                                && self.words.before(at, 3) == "guard")
+                                .then(|| verb.to_ascii_uppercase())
+                        });
+                        let upper = guard.filter(|_| kind == "route").unwrap_or(upper);
                         let mut next = end;
                         while self.words.at(next) == "." && self.words.at(next + 2) == "(" {
                             if matches!(self.words.at(next + 1), "to" | "to_async") {
@@ -495,15 +505,18 @@ impl<'t> Reader<'t, '_> {
             let end = self.words.behind(at + 1);
             let derives = |name: &str| (at + 2..end).any(|at| self.words.at(at) == name);
             let (parser, tree) = (derives("Parser"), derives("Subcommand"));
-            if !parser && !tree {
+            // `#[derive(Args)] struct StashArgs { #[command(subcommand)] command: .. }`
+            if !parser && !tree && !derives("Args") {
                 continue;
             }
             // Attributes between the derive and the declaration.
             let mut next = end + 1;
             let mut name = None;
+            let mut style = "kebab-case";
             while self.words.at(next) == "#" {
                 let close = self.words.behind(next + 1);
-                name = self.stated_name(next + 1..close).or(name);
+                name = self.stated("name", next + 1..close).or(name);
+                style = self.stated("rename_all", next + 1..close).unwrap_or(style);
                 next = close;
             }
             let head = (next..next + 6).find(|&at| matches!(self.words.at(at), "enum" | "struct"));
@@ -531,7 +544,7 @@ impl<'t> Reader<'t, '_> {
             };
             for part in self.words.arguments(open) {
                 if self.words.at(head) == "enum" {
-                    self.variant(&holder, word, part);
+                    self.variant(&holder, word, style, part);
                 } else {
                     self.subcommands(&holder, part);
                 }
@@ -540,16 +553,17 @@ impl<'t> Reader<'t, '_> {
     }
 
     /// `name = "sync"` of an attribute.
-    fn stated_name(&self, range: Range<usize>) -> Option<&'t str> {
+    fn stated(&self, key: &str, range: Range<usize>) -> Option<&'t str> {
         range
             .clone()
-            .find(|&at| self.words.at(at) == "name" && self.words.at(at + 1) == "=")
+            .find(|&at| self.words.at(at) == key && self.words.at(at + 1) == "=")
             .and_then(|at| self.text(&(at + 2..at + 3)))
     }
 
     /// A field with `#[command(subcommand)]`: the commands of its type hang here.
     fn subcommands(&mut self, holder: &str, field: Range<usize>) {
-        let marked = field.clone().any(|at| self.words.at(at) == "subcommand");
+        let marks = |at: usize| matches!(self.words.at(at), "subcommand" | "flatten");
+        let marked = field.clone().any(marks);
         let sign = field.clone().rev().find(|&at| {
             self.words.at(at) == ":"
                 && self.words.before(at, 1) != ":"
@@ -567,19 +581,23 @@ impl<'t> Reader<'t, '_> {
         }
     }
 
-    fn variant(&mut self, holder: &str, tree: &str, part: Range<usize>) {
+    fn variant(&mut self, holder: &str, tree: &str, style: &str, part: Range<usize>) {
         let mut at = part.start;
         let mut name = None;
         while self.words.at(at) == "#" {
             let close = self.words.behind(at + 1);
-            name = self.stated_name(at + 1..close).or(name);
+            name = self.stated("name", at + 1..close).or(name);
+            // `#[command(external_subcommand)]` takes what no command is.
+            if (at..close).any(|at| self.words.at(at) == "external_subcommand") {
+                return;
+            }
             at = close;
         }
         if !self.words.is_word(at) {
             return;
         }
         let variant = self.words.at(at);
-        let command = name.map_or_else(|| kebab(variant), str::to_owned);
+        let command = name.map_or_else(|| cased(variant, style), str::to_owned);
         let body = at + 1..part.end;
         if body.clone().any(|at| self.words.at(at) == "subcommand") {
             let inner = self.nameless();
@@ -589,15 +607,34 @@ impl<'t> Reader<'t, '_> {
             }
             return;
         }
-        // `Commands::Sync(args) => sync(args)`
-        let arm = (0..self.words.count()).find(|&at| {
+        // `Stash(StashArgs)`: the commands of its arguments hang below it.
+        if self.words.at(at + 1) == "(" && self.words.is_word(at + 2) {
+            let inner = self.nameless();
+            self.parts.mount(holder, &command, &inner);
+            let named = self.named(at + 2);
+            self.parts.mount_named(&inner, "", &named);
+        }
+        // `Commands::Sync(args) => sync(args)`; with several of them nothing says which one runs.
+        let arrow_of = |arm: usize| {
+            let end = (arm + 40).min(self.words.count());
+            let mut next = arm + 1;
+            if self.words.opens(next) {
+                next = self.words.behind(next);
+            }
+            (next..end)
+                .take_while(|&at| !matches!(self.words.at(at), "," | ";" | "}" | "{"))
+                .find(|&at| self.words.at(at) == "=" && self.words.at(at + 1) == ">")
+        };
+        let arms = (0..self.words.count()).filter(|&at| {
             self.words.at(at) == variant
                 && self.words.before(at, 1) == ":"
                 && matches!(self.words.before(at, 3), word if word == tree || word == "Self")
+                && arrow_of(at).is_some()
         });
+        let arms: Vec<usize> = arms.collect();
+        let arm = arms.first().copied().filter(|_| arms.len() == 1);
         let handler = arm.and_then(|arm| {
-            let arrow = (arm..(arm + 40).min(self.words.count()))
-                .find(|&at| self.words.at(at) == "=" && self.words.at(at + 1) == ">")?;
+            let arrow = arrow_of(arm)?;
             let start = (arrow + 2..arrow + 12).find(|&at| {
                 self.words.is_word(at) && !matches!(self.words.at(at), "return" | "match" | "await")
             })?;
@@ -620,14 +657,15 @@ impl<'t> Reader<'t, '_> {
     }
 }
 
-/// `cancel-now` of `CancelNow`.
-fn kebab(name: &str) -> String {
-    let mut made = String::new();
-    for ch in name.chars() {
-        if ch.is_uppercase() && !made.is_empty() {
-            made.push('-');
-        }
-        made.extend(ch.to_lowercase());
+/// The name of a variant as clap writes it.
+fn cased(name: &str, style: &str) -> String {
+    let kebab = kebab(name);
+    match style {
+        "snake_case" => kebab.replace('-', "_"),
+        "lowercase" | "lower" => name.to_lowercase(),
+        "UPPERCASE" | "upper" => name.to_uppercase(),
+        "SCREAMING_SNAKE_CASE" => kebab.replace('-', "_").to_uppercase(),
+        "PascalCase" | "verbatim" => name.to_owned(),
+        _ => kebab,
     }
-    made
 }

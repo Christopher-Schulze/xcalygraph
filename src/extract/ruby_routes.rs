@@ -34,7 +34,9 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
     let sidekiq = states("Sidekiq")
         || states("perform_async")
         || states("perform_later")
-        || states("perform_in");
+        || states("perform_in")
+        || states("ApplicationJob")
+        || states("ActiveJob::Base");
     if !(rails || filters || sinatra || rake || thor || sidekiq) {
         return;
     }
@@ -78,10 +80,22 @@ struct Place {
     module: String,
     /// The controller of the resource around it.
     controller: String,
-    /// The path of one member of the resource, for nested ones and `member do`.
+    /// The path of one member of the resource around it: `/photos/:id` for `member do`.
     member: String,
+    /// The same for what stands inside of the resource: `/photos/:photo_id`.
+    nested: String,
     /// What `get :feed` means here: `member`, `collection` or nothing.
     on: &'static str,
+}
+
+impl Place {
+    /// Below which path a statement without `on:` answers.
+    fn inside(&self) -> &str {
+        match self.nested.is_empty() {
+            true => &self.path,
+            false => &self.nested,
+        }
+    }
 }
 
 struct Reader<'t, 'f> {
@@ -232,7 +246,14 @@ impl<'t> Reader<'t, '_> {
             match self.text(at) {
                 Some((text, behind)) => {
                     // `%i[show index]`
-                    found.extend(text.split_whitespace());
+                    let inner = text.strip_prefix('%').map_or(text, |list| {
+                        let list = list.trim_start_matches(|ch: char| ch.is_ascii_alphabetic());
+                        let mut letters = list.chars();
+                        letters.next();
+                        letters.next_back();
+                        letters.as_str()
+                    });
+                    found.extend(inner.split_whitespace());
                     at = behind;
                 }
                 None => at += 1,
@@ -294,8 +315,10 @@ impl<'t> Reader<'t, '_> {
                 "namespace" | "scope" => {
                     let mut inner = place.clone();
                     let path = text_of("path").or(first).unwrap_or("");
+                    inner.path = place.inside().to_owned();
+                    inner.nested.clear();
                     if !path.is_empty() {
-                        inner.path = format!("{}/{}", place.path, path.trim_matches('/'));
+                        inner.path = format!("{}/{}", inner.path, path.trim_matches('/'));
                     }
                     let module = if word == "namespace" { first } else { None };
                     if let Some(module) = text_of("module").or(module) {
@@ -366,8 +389,9 @@ impl<'t> Reader<'t, '_> {
         };
         let on = text_of("on").unwrap_or(place.on);
         let base = match on {
-            "member" => &place.member,
-            _ => &place.path,
+            "member" => place.member.as_str(),
+            "collection" => &place.path,
+            _ => place.inside(),
         };
         let action = text_of("action")
             .unwrap_or(path)
@@ -388,7 +412,10 @@ impl<'t> Reader<'t, '_> {
             ("match", Some(via)) => self
                 .texts(via)
                 .iter()
-                .map(|verb| verb.to_ascii_uppercase())
+                .map(|verb| match *verb {
+                    "all" => "ANY".to_owned(),
+                    verb => verb.to_ascii_uppercase(),
+                })
                 .collect(),
             ("match", None) => vec!["ANY".to_owned()],
             (verb, _) => vec![verb.to_ascii_uppercase()],
@@ -434,11 +461,7 @@ impl<'t> Reader<'t, '_> {
         );
         let parameter = text_of("param").unwrap_or("id");
         // Inside of another resource it answers below one member of that.
-        let outer = if place.member.is_empty() {
-            &place.path
-        } else {
-            &place.member
-        };
+        let outer = place.inside();
         let base = format!("{outer}/{segment}");
         let member = if single {
             base.clone()
@@ -460,10 +483,10 @@ impl<'t> Reader<'t, '_> {
         }
         Place {
             path: base.clone(),
-            member: if single {
-                base
-            } else {
-                format!("{base}/:{}_{parameter}", singular(name))
+            member,
+            nested: match single {
+                true => base,
+                false => format!("{base}/:{}_{parameter}", singular(name)),
             },
             controller,
             module: own.module,
@@ -546,6 +569,11 @@ impl<'t> Reader<'t, '_> {
         }
     }
 
+    /// The first argument of a statement: `get '/x' do`, `get('/x') { .. }`.
+    fn first(&self, at: usize) -> Option<(&'t str, usize)> {
+        self.text(at + 1 + usize::from(self.words.at(at + 1) == "("))
+    }
+
     /// `get '/orders/:id' do .. end` in an application of Sinatra.
     fn sinatra(&mut self) {
         let modular = self
@@ -554,7 +582,20 @@ impl<'t> Reader<'t, '_> {
             .iter()
             .any(|it| it.signature.contains("Sinatra::"));
         let mut at = 0;
+        // `namespace '/api' do` with its end.
+        let mut spaces: Vec<(usize, String)> = Vec::new();
         while at < self.words.count() {
+            spaces.retain(|(end, _)| at < *end);
+            if self.starts(at)
+                && self.words.at(at) == "namespace"
+                && let (_, Some(block)) = self.statement(at)
+                && let Some((path, _)) = self.first(at)
+            {
+                let above = spaces.last().map_or("", |(_, path)| path.as_str());
+                spaces.push((block.end, format!("{above}/{}", path.trim_matches('/'))));
+                at = block.start;
+                continue;
+            }
             if !self.starts(at) || !VERBS.contains(&self.words.at(at)) {
                 at += 1;
                 continue;
@@ -566,15 +607,15 @@ impl<'t> Reader<'t, '_> {
                     .contains("Sinatra::")
             });
             let (end, block) = self.statement(at);
-            if let (Some((path, _)), Some(block), true) = (
-                self.text(at + 1),
-                block,
-                own && (class.is_some() || !modular),
-            ) {
+            if let (Some((path, _)), Some(block), true) =
+                (self.first(at), block, own && (class.is_some() || !modular))
+            {
                 let holder = class.map_or("app".to_owned(), |class| format!("class:{class}"));
                 self.parts.either(&holder);
                 let verb = self.words.at(at).to_ascii_uppercase();
-                self.block(&holder, &verb, path, at, block.clone());
+                let above = spaces.last().map_or("", |(_, path)| path.as_str());
+                let path = format!("{above}{path}");
+                self.block(&holder, &verb, &path, at, block.clone());
                 at = block.end;
                 continue;
             }
@@ -726,17 +767,31 @@ impl<'t> Reader<'t, '_> {
                 && worker
                 && let Some(class) = self.class_around(at)
             {
-                let own = &self.facts.symbols[class as usize];
-                let (name, line) = (own.name.to_string(), own.line);
-                self.job(&name, line);
+                self.job(class);
             }
             if matches!(
                 word,
                 "perform_async" | "perform_later" | "perform_in" | "perform_at"
             ) && self.words.before(at, 1) == "."
             {
-                let class = at.checked_sub(2).filter(|&at| self.words.is_word(at));
-                if let Some(class) = class.map(|at| self.words.at(at)) {
+                let end = at.saturating_sub(2);
+                let mut start = end;
+                // `Billing::SyncJob`
+                loop {
+                    let sign = start.saturating_sub(1);
+                    let first = match self.words.at(sign) {
+                        "::" => sign,
+                        ":" if self.words.before(sign, 1) == ":" => sign - 1,
+                        _ => break,
+                    };
+                    let Some(name) = first.checked_sub(1).filter(|&at| self.words.is_word(at))
+                    else {
+                        break;
+                    };
+                    start = name;
+                }
+                if self.words.is_word(end) {
+                    let class: String = (start..=end).map(|at| self.words.at(at)).collect();
                     let scope = self.scopes.at(self.words.start(at));
                     self.parts
                         .raise(&format!("job {class}"), scope, self.words.line(at));
@@ -744,23 +799,38 @@ impl<'t> Reader<'t, '_> {
             }
         }
         // `class SendMail < ApplicationJob` of Active Job
-        let jobs: Vec<(String, u32)> = self
-            .facts
-            .symbols
-            .iter()
-            .filter(|it| {
+        let jobs: Vec<u32> = (0_u32..)
+            .zip(&self.facts.symbols)
+            .filter(|(_, it)| {
                 it.kind().is_type()
                     && (it.signature.ends_with("ApplicationJob")
                         || it.signature.contains("ActiveJob::Base"))
             })
-            .map(|it| (it.name.to_string(), it.line))
+            .map(|(symbol, _)| symbol)
             .collect();
-        for (name, line) in jobs {
-            self.job(&name, line);
+        for class in jobs {
+            self.job(class);
         }
     }
 
-    fn job(&mut self, class: &str, line: u32) {
+    /// A class that performs; a base of the project does not.
+    fn job(&mut self, class: u32) {
+        let symbols = &self.facts.symbols;
+        let performs = symbols
+            .iter()
+            .any(|it| it.parent == Some(class) && *it.name == *"perform");
+        if !performs {
+            return;
+        }
+        let line = symbols[class as usize].line;
+        let mut names = Vec::new();
+        let mut around = Some(class);
+        while let Some(symbol) = around {
+            names.push(symbols[symbol as usize].name.to_string());
+            around = symbols[symbol as usize].parent;
+        }
+        names.reverse();
+        let class = &names.join("::");
         self.parts.root("jobs");
         let handler = Named {
             path: format!("{class}.perform"),

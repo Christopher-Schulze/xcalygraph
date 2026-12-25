@@ -1,0 +1,5 @@
+DELETE /api/orders/{id} -calls-> demo.remove @9
+GET /api/me -calls-> demo.me @12
+GET /ghost -calls-> demo.remove @14
+demo.module -calls-> demo.orders @10
+ext demo io.ktor 2

@@ -1,0 +1,4 @@
+# Orders
+GET     /orders/:id         controllers.OrderController.show(id: Long)
+POST    /orders             controllers.OrderController.create()
+->      /v1/posts           posts.PostRouter

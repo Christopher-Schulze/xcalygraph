@@ -66,12 +66,15 @@ impl<'t> Paired<'t> {
         index.checked_sub(steps).map_or("", |index| self.at(index))
     }
 
+    /// Where a token starts; the last one for what stands behind the end of a cut file.
     pub(super) fn start(&self, index: usize) -> usize {
-        self.tokens[index].start as usize
+        let token = self.tokens.get(index).or(self.tokens.last());
+        token.map_or(0, |token| token.start as usize)
     }
 
     pub(super) fn line(&self, index: usize) -> u32 {
-        self.tokens[index].line
+        let token = self.tokens.get(index).or(self.tokens.last());
+        token.map_or(1, |token| token.line)
     }
 
     pub(super) fn opens(&self, index: usize) -> bool {

@@ -1,0 +1,40 @@
+GET /api/orders/{id} -calls-> web.show @27
+GET /api/orders/{id} -uses-> web.auth @27
+GET /users -calls-> web.listUsers @24
+POST /b -calls-> web.show @34
+cmd.Execute -calls-> cmd.newRoot @32
+cmd.initBench -uses-> cmd.bench @29
+cmd.more -calls-> cmd.newLate @21
+cmd.newLate -uses-> cmd.bench @25
+cmd.newRoot -calls-> cmd.initBench @9
+cmd.newRoot -calls-> cmd.more @10
+cmd.newRoot -calls-> cmd.newUser @8
+cmd.newRoot -uses-> cmd.inline @7
+cmd.newRoot -uses-> cmd.setup @6
+cmd.newUser -uses-> cmd.add @16
+cmd.newUser -uses-> cmd.login @15
+command shop bench -calls-> cmd.bench @29
+command shop bench -uses-> cmd.setup @29
+command shop inline -calls-> cmd.inline @7
+command shop inline -uses-> cmd.setup @7
+command shop late -calls-> cmd.bench @25
+command shop late -uses-> cmd.setup @25
+command shop user add -calls-> cmd.add @16
+command shop user add -uses-> cmd.login @16
+command tool clean -calls-> tool.clean @8
+command tool serve -calls-> tool.serve @5
+tool.cleanCmd -uses-> tool.clean @8
+tool.main -calls-> tool.cleanCmd @12
+tool.main -uses-> tool.serveCmd @12
+tool.serveCmd -uses-> tool.serve @5
+web.Gorilla -uses-> web.show @34
+web.NewStore -uses-> web.Store @11
+web.Routes -calls-> web.NewStore @24
+web.Routes -calls-> web.auth @28
+web.Routes -calls-> web.listUsers @24
+web.Routes -uses-> web.show @27
+web.listUsers -uses-> web.Store @13
+web.main -calls-> web.Gorilla @38
+ext cmd github.com/spf13/cobra 1
+ext tool github.com/urfave/cli/v3 1
+ext web github.com/gorilla/mux 1

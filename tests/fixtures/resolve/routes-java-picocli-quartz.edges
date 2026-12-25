@@ -1,0 +1,9 @@
+command ghost -calls-> demo.Ghost.run @5
+command shop cancel -calls-> demo.Cancel.run @5
+command shop report -calls-> demo.Shop.report @11
+demo.Jobs.start -uses-> demo.Cleanup @10
+demo.Shop -uses-> demo.Cancel @6
+demo.Shop.main -calls-> demo.Shop @8
+ext demo org.quartz 2
+ext demo picocli 1
+ext demo picocli.CommandLine 3

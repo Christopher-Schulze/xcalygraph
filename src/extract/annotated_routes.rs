@@ -57,6 +57,7 @@ pub(super) fn add(file_type: FileType, source: &str, spans: &Spans, facts: &mut 
         parts: Parts::default(),
         facts,
         micronaut: states("io.micronaut"),
+        jaxrs: states("ws.rs"),
     };
     reader.read();
     let Reader { parts, .. } = reader;
@@ -79,6 +80,8 @@ struct Class {
     router: Option<String>,
     guards: Vec<Named>,
     name: String,
+    /// Whether it states its own route.
+    routed: bool,
 }
 
 struct Reader<'t, 'f> {
@@ -90,6 +93,7 @@ struct Reader<'t, 'f> {
     parts: Parts,
     facts: &'f mut Facts,
     micronaut: bool,
+    jaxrs: bool,
 }
 
 impl<'t> Reader<'t, '_> {
@@ -98,9 +102,16 @@ impl<'t> Reader<'t, '_> {
         while at < self.words.count() {
             let Some((marks, behind)) = self.marks(at) else {
                 if self.words.at(at) == "setGlobalPrefix" && self.words.at(at + 1) == "(" {
-                    let prefix = self.words.arguments(at + 1).into_iter().next();
-                    if let Some(prefix) = prefix.map(|it| self.address(&it)) {
-                        self.parts.own("*nest", &prefix);
+                    self.global_prefix(at + 1);
+                }
+                if self.words.at(at) == "enableVersioning" && self.words.at(at + 1) == "(" {
+                    let given = self.words.arguments(at + 1);
+                    let by_header = given
+                        .into_iter()
+                        .flatten()
+                        .any(|at| matches!(self.words.at(at), "HEADER" | "MEDIA_TYPE" | "CUSTOM"));
+                    if !by_header {
+                        self.parts.option("versioning", "*nest", "v");
                     }
                 }
                 if self.words.at(at) == "forRoutes" && self.words.at(at + 1) == "(" {
@@ -115,6 +126,53 @@ impl<'t> Reader<'t, '_> {
             self.marked(&marks, behind);
             at = behind.max(at + 1);
         }
+    }
+
+    /// `setGlobalPrefix('api', { exclude: ['health', { path: 'info', method: .. }] })`.
+    fn global_prefix(&mut self, open: usize) {
+        let given = self.words.arguments(open);
+        let Some(prefix) = given.first() else { return };
+        self.parts.own("*nest", &self.address(prefix));
+        let Some(options) = given.get(1) else { return };
+        for field in self.words.arguments(options.start) {
+            if self.words.at(field.start) != "exclude" || self.words.at(field.start + 2) != "[" {
+                continue;
+            }
+            for one in self.words.arguments(field.start + 2) {
+                let path = match self.words.at(one.start) {
+                    "{" => {
+                        let fields = self.words.arguments(one.start).into_iter();
+                        let mut path = fields.filter(|it| self.words.at(it.start) == "path");
+                        path.next().map(|it| it.start + 2..it.end)
+                    }
+                    _ => Some(one),
+                };
+                if let Some(path) = path {
+                    let path = self.address(&path);
+                    self.parts.option("exclude", "*nest", &path);
+                }
+            }
+        }
+    }
+
+    /// `version: '1'` of `@Controller({ .. })`, `@Version('1')`.
+    fn version(&self, marks: &[Mark<'t>]) -> Option<String> {
+        for mark in marks {
+            let Some((_, value)) = mark.given.first() else {
+                continue;
+            };
+            if mark.name == "Version" {
+                return Some(self.address(value));
+            }
+            if mark.name == "Controller" && self.words.at(value.start) == "{" {
+                let fields = self.words.arguments(value.start).into_iter();
+                let mut version = fields.filter(|it| self.words.at(it.start) == "version");
+                return version
+                    .next()
+                    .map(|it| self.address(&(it.start + 2..it.end)));
+            }
+        }
+        None
     }
 
     /// The marks in front of one declaration, and the first token of the declaration.
@@ -332,6 +390,7 @@ impl<'t> Reader<'t, '_> {
             router: None,
             guards: self.guards(marks),
             name: name.clone(),
+            routed: true,
         };
         // A client sends the requests that its interface describes.
         let client = of(&[
@@ -352,6 +411,10 @@ impl<'t> Reader<'t, '_> {
                     let prefix = self.stated(mark, &[""]).swap_remove(0);
                     self.parts.own(&holder, &prefix);
                     self.parts.names(&holder, symbol);
+                    if let Some(version) = self.version(marks) {
+                        self.parts
+                            .option("version", &holder, &format!("v{version}"));
+                    }
                     self.parts.root("*nest");
                     class.router = Some(holder);
                 }
@@ -366,9 +429,20 @@ impl<'t> Reader<'t, '_> {
                         let prefix = self.stated(mark, &["", "template"]).swap_remove(0);
                         self.parts.own(&holder, &self.replaced(&prefix, &name, ""));
                     }
+                    #[cfg(feature = "lang-csharp")]
+                    if let Some(above) = self.above(symbol).filter(|_| route.is_none()) {
+                        self.parts.inherits(&holder, &above);
+                    }
                     self.parts.root(&holder);
                     class.router = Some(holder);
                 }
+                // `abstract class ApiBase : ControllerBase`
+                #[cfg(feature = "lang-csharp")]
+                if let Some(mark) = route {
+                    let template = self.stated(mark, &["", "template"]).swap_remove(0);
+                    self.parts.template(symbol, &template);
+                }
+                class.routed = route.is_some();
             }
             FileType::Php => {
                 if let Some(mark) = of(&["AsCommand"]) {
@@ -392,6 +466,15 @@ impl<'t> Reader<'t, '_> {
                 }
                 if let Some(mark) = of(&["Route"]) {
                     let prefix = self.stated(mark, &["path", ""]).swap_remove(0);
+                    // A class that is called answers itself.
+                    if self.has(symbol, "__invoke") {
+                        self.parts.root("symfony");
+                        for (verb, address) in self.verbs(marks, &name, "") {
+                            let handler = handler("__invoke", lines.start);
+                            let (guards, lines) = (class.guards.clone(), lines.start..lines.start);
+                            self.operation("symfony", &verb, &address, handler, guards, lines);
+                        }
+                    }
                     self.parts.own(&holder, &prefix);
                 }
                 self.parts.root(&holder);
@@ -444,6 +527,15 @@ impl<'t> Reader<'t, '_> {
         self.classes.insert(symbol, class);
     }
 
+    /// The class that a class of C# inherits: `class ItemsController : ApiBase`.
+    #[cfg(feature = "lang-csharp")]
+    fn above(&self, class: u32) -> Option<String> {
+        let signature = &self.facts.symbols[class as usize].signature;
+        let (_, above) = signature.rsplit_once(" : ")?;
+        let name = above.split([',', ' ', '<']).next().unwrap_or("");
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+
     fn has(&self, class: u32, method: &str) -> bool {
         let known = self.facts.symbols.iter();
         known
@@ -493,14 +585,18 @@ impl<'t> Reader<'t, '_> {
             .filter(|it| words.is_word(it.start))
             .map(|it| self.named(it.start))
             .collect();
+        // With its method in front if one is stated: `GET users/:id`.
         let mut below: Vec<String> = Vec::new();
         for given in self.words.arguments(at + 1) {
             if self.words.at(given.start) == "{" {
                 let fields = self.words.arguments(given.start);
-                let path = fields
-                    .into_iter()
-                    .find(|it| self.words.at(it.start) == "path");
-                below.extend(path.map(|it| self.address(&(it.start + 2..it.end))));
+                let of = |name: &str| fields.iter().find(|it| self.words.at(it.start) == name);
+                let verb = of("method").map(|it| self.words.at(it.end - 1));
+                let verb = verb.filter(|verb| VERBS.contains(verb));
+                below.extend(of("path").map(|it| {
+                    let path = self.address(&(it.start + 2..it.end));
+                    verb.map_or(path.clone(), |verb| format!("{verb} {path}"))
+                }));
             } else if !self.words.is_word(given.start) {
                 below.push(self.address(&given));
             }
@@ -560,6 +656,30 @@ impl<'t> Reader<'t, '_> {
         }
     }
 
+    /// An operation that the method `handler` states, with the line where it starts.
+    fn answer(
+        &mut self,
+        holder: &str,
+        kind: &str,
+        path: &str,
+        handler: (u32, u32),
+        guards: Vec<Named>,
+        lines: Range<u32>,
+    ) -> u32 {
+        let made = Operation {
+            kind,
+            path,
+            holder,
+            handler: None,
+            guards,
+            note: String::new(),
+            lines,
+        };
+        let symbol = self.parts.operation(self.facts, made);
+        self.parts.direct(symbol, handler.0, handler.1);
+        symbol
+    }
+
     fn operation(
         &mut self,
         holder: &str,
@@ -568,7 +688,7 @@ impl<'t> Reader<'t, '_> {
         handler: Named,
         guards: Vec<Named>,
         lines: Range<u32>,
-    ) {
+    ) -> u32 {
         self.parts.operation(
             self.facts,
             Operation {
@@ -580,11 +700,11 @@ impl<'t> Reader<'t, '_> {
                 note: String::new(),
                 lines,
             },
-        );
+        )
     }
 
     /// Verbs and addresses that the marks of a method state.
-    fn verbs(&self, marks: &[Mark<'t>], method: &str) -> Vec<(String, String)> {
+    fn verbs(&self, marks: &[Mark<'t>], class: &str, method: &str) -> Vec<(String, String)> {
         let mut found: Vec<(String, String)> = Vec::new();
         let path = marks.iter().find(|mark| mark.name == "Path");
         for mark in marks {
@@ -607,7 +727,16 @@ impl<'t> Reader<'t, '_> {
                     let verb = upper
                         .strip_prefix("HTTP")
                         .filter(|verb| VERBS.contains(verb));
-                    if let Some(verb) = verb {
+                    // `[HttpGet, Route("list")]`
+                    let route = marks.iter().find(|mark| mark.name == "Route");
+                    let bare = !mark
+                        .given
+                        .iter()
+                        .any(|(key, _)| matches!(*key, "" | "template"));
+                    if let Some((verb, route)) = verb.zip(route).filter(|_| bare) {
+                        let templates = self.stated(route, &["", "template"]);
+                        found.extend(templates.into_iter().map(|it| (verb.to_owned(), it)));
+                    } else if let Some(verb) = verb {
                         found.extend(all(verb, &["", "template"]));
                     } else if mark.name == "Route"
                         && !marks.iter().any(|mark| mark.name.starts_with("Http"))
@@ -649,7 +778,7 @@ impl<'t> Reader<'t, '_> {
                         && mark.name != upper
                     {
                         found.extend(all(&upper, &["", "value", "uri"]));
-                    } else if VERBS.contains(&mark.name) {
+                    } else if self.jaxrs && VERBS.contains(&mark.name) && mark.given.is_empty() {
                         // `@GET @Path("/{id}")` of JAX-RS
                         let address = path.map_or(String::new(), |path| {
                             self.stated(path, &["", "value"]).swap_remove(0)
@@ -660,7 +789,7 @@ impl<'t> Reader<'t, '_> {
             }
         }
         for (_, address) in &mut found {
-            *address = self.replaced(address, "", method);
+            *address = self.replaced(address, class, method);
         }
         found
     }
@@ -672,17 +801,32 @@ impl<'t> Reader<'t, '_> {
         };
         let method = own.name.to_string();
         let line = own.line;
+        // A controller of Symfony or ASP.NET Core needs no mark of its own.
+        let bare = matches!(self.file_type, FileType::Php | FileType::CSharp)
+            && !self.classes.contains_key(&parent)
+            && marks
+                .iter()
+                .any(|mark| mark.name == "Route" || mark.name.starts_with("Http"));
+        if bare {
+            self.class(&[], parent);
+        }
         let class = self.classes.get(&parent).cloned().unwrap_or_else(|| Class {
             name: self.facts.symbols[parent as usize].name.to_string(),
             ..Class::default()
         });
-        let handler = Named {
-            path: format!("{}.{method}", class.name),
-            scope: None,
-            line: self.words.line(behind),
-        };
+        let at = self.words.line(behind);
         let first = marks.first().map_or(line, |mark| self.words.line(mark.at));
         let lines = first..line.max(first);
+        // `@Command(name = "report") void report()` of picocli
+        let command = marks.iter().find(|mark| {
+            mark.name == "Command" && mark.given.iter().any(|(key, _)| *key == "name")
+        });
+        if let Some(mark) = command {
+            let name = self.stated(mark, &["name"]).swap_remove(0);
+            let holder = format!("class:{}", class.name);
+            self.answer(&holder, "command", &name, (symbol, at), Vec::new(), lines);
+            return;
+        }
         // `@Scheduled(cron = "0 0 3 * * *")`, `@Cron('0 3 * * *')`
         for mark in marks
             .iter()
@@ -706,17 +850,20 @@ impl<'t> Reader<'t, '_> {
                 })
                 .collect();
             self.parts.root("schedule");
-            self.operation(
+            self.answer(
                 "schedule",
                 "schedule",
                 &when.join(" "),
-                handler.clone(),
+                (symbol, at),
                 Vec::new(),
                 lines.clone(),
             );
         }
         // A resource that another one of JAX-RS leads to.
-        let answers = marks.iter().any(|mark| VERBS.contains(&mark.name));
+        let answers = self.jaxrs
+            && marks
+                .iter()
+                .any(|mark| VERBS.contains(&mark.name) && mark.given.is_empty());
         let router = class.router.clone().or_else(|| {
             let known = self.classes.contains_key(&parent);
             (answers && !known).then(|| format!("class:{}", class.name))
@@ -761,7 +908,7 @@ impl<'t> Reader<'t, '_> {
             class.guards.clone()
         };
         guards.extend(self.guards(marks));
-        let mut verbs = self.verbs(marks, &method);
+        let mut verbs = self.verbs(marks, &class.name, &method);
         verbs.dedup();
         for (verb, address) in verbs {
             // A template with `/` in front stands for the whole address in ASP.NET Core.
@@ -775,19 +922,38 @@ impl<'t> Reader<'t, '_> {
                 self.parts.root("aspnet");
             }
             let address = address.trim_start_matches('~');
+            // Without any template the routes of the application say where it answers.
+            let conventional = self.file_type == FileType::CSharp && address.is_empty();
+            if conventional && !class.routed {
+                let controller = class.name.strip_suffix("Controller").unwrap_or(&class.name);
+                let path = format!("?/{controller}/{method}");
+                self.answer(
+                    &holder,
+                    &verb,
+                    &path,
+                    (symbol, at),
+                    guards.clone(),
+                    lines.clone(),
+                );
+                continue;
+            }
             let address = if address.starts_with('/') || address.is_empty() {
                 address.to_owned()
             } else {
                 format!("/{address}")
             };
-            self.operation(
+            let made = self.answer(
                 &holder,
                 &verb,
                 &address,
-                handler.clone(),
+                (symbol, at),
                 guards.clone(),
                 lines.clone(),
             );
+            if let Some(version) = self.version(marks) {
+                self.parts
+                    .option("version", &format!("op:{made}"), &format!("v{version}"));
+            }
         }
     }
 }

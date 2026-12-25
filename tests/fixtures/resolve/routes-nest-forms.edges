@@ -1,0 +1,24 @@
+GET /api-a/v1/cats-a -calls-> apps/a/src/app.module.Catsa.list @11
+GET /api-a/v1/cats-a -uses-> apps/a/src/app.module.Loga @10
+GET /api-b/v1/cats-b -calls-> apps/b/src/app.module.Catsb.list @11
+GET /api-b/v1/cats-b -uses-> apps/b/src/app.module.Logb @10
+GET /health -calls-> apps/a/src/app.module.Healtha.check @20
+GET /health -calls-> apps/b/src/app.module.Healthb.check @20
+POST /api-a/v1/cats-a -calls-> apps/a/src/app.module.Catsa.create @14
+POST /api-b/v1/cats-b -calls-> apps/b/src/app.module.Catsb.create @14
+apps/a/src/app.module.AppModule.configure -uses-> apps/a/src/app.module.Loga @26
+apps/a/src/main.bootstrap -uses-> apps/a/src/app.module.AppModule @5
+apps/b/src/app.module.AppModule.configure -uses-> apps/b/src/app.module.Logb @26
+apps/b/src/main.bootstrap -uses-> apps/b/src/app.module.AppModule @5
+file:apps/a/src/app.module.ts -uses-> apps/a/src/app.module.Catsa @23
+file:apps/a/src/app.module.ts -uses-> apps/a/src/app.module.Healtha @23
+file:apps/a/src/main.ts -calls-> apps/a/src/main.bootstrap @10
+file:apps/a/src/main.ts -imports-> file:apps/a/src/app.module.ts @2
+file:apps/b/src/app.module.ts -uses-> apps/b/src/app.module.Catsb @23
+file:apps/b/src/app.module.ts -uses-> apps/b/src/app.module.Healthb @23
+file:apps/b/src/main.ts -calls-> apps/b/src/main.bootstrap @10
+file:apps/b/src/main.ts -imports-> file:apps/b/src/app.module.ts @2
+ext apps/a/src/app.module @nestjs/common 1
+ext apps/a/src/main @nestjs/core 1
+ext apps/b/src/app.module @nestjs/common 1
+ext apps/b/src/main @nestjs/core 1

@@ -1,0 +1,5 @@
+GET /one/things -calls-> one.Things.list @14
+GET /two/things -calls-> two.Things.list @14
+ext one jakarta.ws 1
+ext one retrofit2.http 1
+ext two jakarta.ws 1

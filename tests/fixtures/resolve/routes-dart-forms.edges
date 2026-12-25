@@ -1,0 +1,1 @@
+moves.MoveCommand -inherits-> moves.Command @5

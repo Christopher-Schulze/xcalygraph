@@ -325,10 +325,19 @@ impl<'t> Reader<'t, '_> {
         let parameter = of("param")
             .and_then(|texts| texts.first().copied())
             .unwrap_or("id");
+        // `singleton: true`: the one resource that the address means.
+        let singleton = options.iter().any(|it| {
+            let start = it.clone().find(|&at| !self.is_end(at)).unwrap_or(it.start);
+            self.words.at(start) == "singleton" && self.words.at(start + 2) == "true"
+        });
         for (action, verb, rest) in ACTIONS {
             let listed = only.as_ref().is_none_or(|only| only.contains(&action));
-            if listed && !except.contains(&action) {
-                let address = format!("{path}{}", rest.replace("{}", parameter));
+            if listed && !except.contains(&action) && !(singleton && action == "index") {
+                let rest = match singleton {
+                    true => rest.replace("/:{}", ""),
+                    false => rest.replace("{}", parameter),
+                };
+                let address = format!("{path}{rest}");
                 self.route(
                     verb,
                     &address,
@@ -345,12 +354,12 @@ impl<'t> Reader<'t, '_> {
             || last.strip_suffix('s').unwrap_or(last).to_owned(),
             |stem| format!("{stem}y"),
         );
+        let base = format!("{}/{}", place.path, path.trim_matches('/'));
         Place {
-            path: format!(
-                "{}/{}/:{single}_{parameter}",
-                place.path,
-                path.trim_matches('/')
-            ),
+            path: match singleton {
+                true => base,
+                false => format!("{base}/:{single}_{parameter}"),
+            },
             ..place.clone()
         }
     }

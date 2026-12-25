@@ -63,6 +63,8 @@ struct Registrations<'a> {
     filters: HashMap<u32, Vec<Filter<'a>>>,
     /// Who starts an operation by its name: file, symbol and line.
     raised: Vec<(u32, &'a str, Option<u32>, u32)>,
+    /// Operations and the declarations that state them: file, both symbols and the line.
+    direct: Vec<(u32, u32, u32, u32)>,
     roots: HashSet<Holder<'a>>,
     either: Vec<Holder<'a>>,
     own: HashMap<Holder<'a>, &'a str>,
@@ -75,6 +77,16 @@ struct Registrations<'a> {
     names: HashMap<u32, Holder<'a>>,
     exports: HashMap<(u32, &'a str), Holder<'a>>,
     keeps: Vec<u32>,
+    /// Guards that an operation takes back.
+    lifted: HashMap<u32, Vec<&'a str>>,
+    /// What each application states for its router `*nest`: a prefix, with its file.
+    applications: HashMap<&'a str, Vec<(u32, &'a str)>>,
+    /// Paths of an application that stay without its prefix.
+    excluded: Vec<(u32, &'a str)>,
+    /// `enableVersioning()`.
+    versioned: bool,
+    versions: HashMap<Holder<'a>, &'a str>,
+    operation_versions: HashMap<u32, &'a str>,
     /// Every router that a file registers something with.
     routers: HashSet<Holder<'a>>,
     /// Names in a file that turned out to be routers: they guard nothing.
@@ -84,16 +96,62 @@ struct Registrations<'a> {
 /// An address from the root of the application, and the guards on the way.
 #[derive(Clone, Default)]
 struct Chain<'a> {
+    /// The router of the application.
+    root: Option<Holder<'a>>,
     /// With the file that states them.
     parts: Vec<(u32, &'a str)>,
     /// Each with the number of parts in front of its router.
     guards: Vec<(Guard<'a>, usize)>,
 }
 
+/// One address of an operation with what runs in front of it there.
+struct Answer<'a> {
+    address: String,
+    guards: Vec<Guard<'a>>,
+}
+
+impl<'a> Chain<'a> {
+    fn lead(&mut self, file: u32, part: &'a str) {
+        self.parts.insert(0, (file, part));
+        for (_, outer) in &mut self.guards {
+            *outer += 1;
+        }
+    }
+}
+
 impl<'a> Index<'a> {
+    /// The file that shares most folders with another one, if one alone does.
+    fn nearest(&self, file: u32, others: impl Iterator<Item = u32>) -> Option<u32> {
+        let path = &self.input.files[file as usize].path;
+        let shared = |other: u32| {
+            let other = &self.input.files[other as usize].path;
+            let folders = path.split('/').zip(other.split('/'));
+            folders.take_while(|(own, other)| own == other).count()
+        };
+        let mut others: Vec<(usize, u32)> = others.map(|other| (shared(other), other)).collect();
+        others.sort_unstable_by(|left, right| right.cmp(left));
+        others.dedup();
+        match others.as_slice() {
+            [(first, _), (second, _), ..] if first == second => None,
+            [(_, nearest), ..] => Some(*nearest),
+            [] => None,
+        }
+    }
+
     /// Names the operations by their whole address and adds the guards of their routers.
     pub(super) fn join_registrations(&mut self, resolved: &mut [Resolved]) {
         let known = self.read_registrations(resolved);
+        for &(file, source, target, line) in &known.direct {
+            resolved[file as usize].edges.push(Edge {
+                source,
+                target,
+                kind: EdgeKind::Calls,
+                confidence: Confidence::Exact,
+                line,
+                byte: NO_BYTE,
+                owner: 0,
+            });
+        }
         let mut named: Vec<(u32, String, String)> = Vec::new();
         for &Registered {
             symbol,
@@ -103,55 +161,81 @@ impl<'a> Index<'a> {
         } in &known.operations
         {
             let mut chains = Vec::new();
-            known.chains(holder, order, 0, &mut chains);
             let name = self.symbols[symbol as usize].name.as_str();
             let file = self.symbols[symbol as usize].file;
+            known.chains(holder, order, 0, &mut chains);
             let (kind, path) = name.split_once(' ').unwrap_or((name, ""));
-            let constant = path
-                .strip_prefix('=')
-                .map(|path| self.text_of(file, path).unwrap_or_else(|| path.to_owned()));
+            let mut notes: Vec<String> = Vec::new();
+            // Without a template of the class the conventional route of ASP.NET Core answers.
+            let path = match path.strip_prefix('?') {
+                Some(_) if known.own.contains_key(&holder) => "",
+                Some(conventional) => {
+                    notes.push("by the conventional route".to_owned());
+                    conventional
+                }
+                None => path,
+            };
+            let constant = path.strip_prefix('=').map(|path| {
+                self.text_of(file, path)
+                    .unwrap_or_else(|| format!("{{{path}}}"))
+            });
             let path = constant.as_deref().unwrap_or(path);
             let (sign, keep) = match path.starts_with('/') || is_method(kind) {
                 true => ('/', known.keeps.contains(&holder.0)),
                 false => (' ', false),
             };
             let path = &*self.filled(file, path);
-            let filled: Vec<Vec<String>> = chains
-                .iter()
-                .map(|chain| {
-                    let parts = chain.parts.iter();
-                    parts
-                        .map(|&(file, part)| self.filled(file, part).into_owned())
-                        .collect()
-                })
-                .collect();
-            let all: Vec<String> = filled
-                .iter()
-                .map(|parts| join(parts, path, sign, keep))
-                .collect();
-            let mut addresses: Vec<String> = all
-                .iter()
-                .map(|address| format!("{kind} {address}"))
-                .collect();
-            addresses.dedup();
-            let mut guards: Vec<Guard<'a>> = Vec::new();
-            for ((chain, parts), address) in chains.iter().zip(&filled).zip(&all) {
-                for &(guard, outer) in &chain.guards {
-                    let base = join(
-                        &parts[..outer],
-                        guard.below.trim_end_matches('*'),
-                        sign,
-                        false,
-                    );
+            let version = known.version(symbol, holder);
+            let class = holder.1.strip_prefix("class:").unwrap_or("");
+            let class = class.strip_suffix("Controller").unwrap_or(class);
+            let mut answers: Vec<Answer<'a>> = Vec::new();
+            for mut chain in chains {
+                known.enter(self, file, &mut chain, version, path);
+                let parts = chain
+                    .parts
+                    .iter()
+                    .map(|&(file, part)| self.filled(file, part).replace("[controller]", class));
+                let parts: Vec<String> = parts.collect();
+                let address = join(&parts, path, sign, keep);
+                let guards = chain.guards.into_iter().filter(|&(guard, outer)| {
+                    let (verb, below) = match guard.below.split_once(' ') {
+                        Some((verb, below)) => (verb, below),
+                        None => ("", guard.below),
+                    };
+                    let base = join(&parts[..outer], below.trim_end_matches('*'), sign, false);
                     let rest = address.strip_prefix(base.trim_end_matches('/'));
-                    let runs = guard.below.is_empty()
-                        || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-                    if runs {
-                        guards.push(guard);
+                    (verb.is_empty() || verb == kind)
+                        && (below.is_empty()
+                            || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+                });
+                // From the outermost router to this one; `^auth` takes back what stands above.
+                let mut running: Vec<Guard<'a>> = Vec::new();
+                for (guard, _) in guards {
+                    match guard.path.strip_prefix('^') {
+                        Some("*") => running.clear(),
+                        Some(lifted) => {
+                            running.retain(|it| it.path.trim_start_matches('\'') != lifted)
+                        }
+                        None => running.push(guard),
                     }
                 }
+                for lifted in known.lifted.get(&symbol).into_iter().flatten() {
+                    running.retain(|it| it.path.trim_start_matches('\'') != *lifted);
+                }
+                running.sort_by_key(|guard| (guard.file, guard.order));
+                let mut address = format!("{kind} {address}");
+                // A program that gives itself no name has that of its file.
+                if address == "command " {
+                    let name = self.input.files[file as usize].path.rsplit('/').next();
+                    address.push_str(name.and_then(|name| name.split('.').next()).unwrap_or(""));
+                }
+                if answers.iter().all(|it| it.address != address) {
+                    answers.push(Answer {
+                        address,
+                        guards: running,
+                    });
+                }
             }
-            guards.sort_by_key(|guard| (guard.file, guard.order));
             let filters = self.member_edges(&known, symbol, member, &mut resolved[file as usize]);
             // What the routers run stands before what the registration names.
             let local = (symbol - self.base[file as usize]) as usize;
@@ -162,44 +246,58 @@ impl<'a> Index<'a> {
                 Some((note, guards)) => (note.trim_end_matches(", "), guards),
                 None => (own, ""),
             };
-            let mut texts: Vec<&str> = Vec::new();
-            let routers = guards.iter().map(|guard| guard.path);
-            let routers = routers.map(|text| text.trim_start_matches('\''));
-            let filters = filters.into_iter();
-            for text in routers
-                .chain(filters)
-                .chain(named_guards.split(", "))
-                .filter(|it| !it.is_empty())
-            {
-                if !texts.contains(&text) {
-                    texts.push(text);
+            if !note.is_empty() {
+                notes.insert(0, note.to_owned());
+            }
+            let texts = |answer: &Answer<'a>| {
+                let mut texts: Vec<&str> = Vec::new();
+                let routers = answer.guards.iter().map(|guard| guard.path);
+                let routers = routers.map(|text| text.trim_start_matches('\''));
+                for text in routers
+                    .chain(filters.iter().copied())
+                    .chain(named_guards.split(", "))
+                    .filter(|it| !it.is_empty())
+                {
+                    if !texts.contains(&text) {
+                        texts.push(text);
+                    }
                 }
+                texts
+            };
+            for guard in answers.iter().flat_map(|answer| &answer.guards) {
+                self.guard_edges(symbol, *guard, &mut resolved[file as usize]);
             }
-            let mut signature = signature(note, texts.into_iter());
-            for guard in guards {
-                self.guard_edges(
-                    symbol,
-                    guard,
-                    &mut resolved[self.symbols[symbol as usize].file as usize],
-                );
-            }
-            let Some(first) = addresses.first().cloned() else {
-                let own = known.own.get(&holder).into_iter();
+            let Some(first) = answers.first() else {
+                let own = known.loose(holder).into_iter();
                 let own: Vec<String> = own
-                    .map(|own| self.filled(file, own.trim_start_matches('?')).into_owned())
+                    .map(|(file, own)| {
+                        self.filled(file, own.trim_start_matches(['?', '!']))
+                            .into_owned()
+                    })
                     .collect();
                 let name = format!("{kind} {}", join(&own, path, sign, keep));
-                named.push((
-                    symbol,
-                    name,
-                    stated(signature, "registered with no application"),
-                ));
+                let alone = Answer {
+                    address: String::new(),
+                    guards: Vec::new(),
+                };
+                let signature = signature(&notes.join(", "), texts(&alone).into_iter());
+                let signature = stated(signature, "no mount found");
+                named.push((symbol, name, signature));
                 continue;
             };
-            if let others @ [_, ..] = &addresses[1..] {
-                signature = stated(signature, &format!("also {}", others.join(", ")));
+            let before = texts(first);
+            let mut signature = signature(&notes.join(", "), before.iter().copied());
+            // Another address may have other guards.
+            for other in &answers[1..] {
+                let guards = texts(other);
+                let text = match (guards == before, guards.is_empty()) {
+                    (true, _) => format!("also {}", other.address),
+                    (_, true) => format!("also {} behind nothing", other.address),
+                    _ => format!("also {} behind {}", other.address, guards.join(" and ")),
+                };
+                signature = stated(signature, &text);
             }
-            named.push((symbol, first, signature));
+            named.push((symbol, first.address.clone(), signature));
         }
         for (symbol, name, _) in &mut named {
             self.class_methods(
@@ -210,7 +308,23 @@ impl<'a> Index<'a> {
         }
         for &(file, name, scope, line) in &known.raised {
             let source = scope.unwrap_or(self.symbols.len() as u32 + file);
-            for (symbol, _, _) in named.iter().filter(|(_, stated, _)| stated == name) {
+            let mut started: Vec<u32> = named
+                .iter()
+                .filter(|(_, stated, _)| stated == name)
+                .map(|(symbol, _, _)| *symbol)
+                .collect();
+            // `SyncJob.perform_later` inside of the module that declares it.
+            if let (true, Some(class)) = (started.is_empty(), name.strip_prefix("job ")) {
+                let ends = format!("::{class}");
+                let inner = named
+                    .iter()
+                    .filter(|(_, stated, _)| stated.starts_with("job ") && stated.ends_with(&ends));
+                started.extend(inner.map(|(symbol, _, _)| *symbol));
+                if started.len() > 1 {
+                    started.clear();
+                }
+            }
+            for symbol in &started {
                 resolved[file as usize].edges.push(Edge {
                     source,
                     target: *symbol,
@@ -257,7 +371,9 @@ impl<'a> Index<'a> {
             .map(|edge| (edge.target, edge.line, edge.confidence))
             .collect();
         let mut verbs: Vec<String> = Vec::new();
+        let mut plain = true;
         for (class, line, confidence) in classes {
+            plain &= dispatches(&self.symbols[class as usize].signature);
             let file = self.symbols[class as usize].file;
             let base = self.base[file as usize];
             let count = self.surface(file).map_or(0, |it| it.symbols.len()) as u32;
@@ -283,8 +399,10 @@ impl<'a> Index<'a> {
                 });
             }
         }
-        if let ([verb], false) = (verbs.as_slice(), set) {
-            *name = format!("{verb} {address}");
+        // A base class with more than a dispatcher may answer other methods too.
+        if !verbs.is_empty() && !set && plain {
+            verbs.dedup();
+            *name = format!("{} {address}", verbs.join("|"));
         }
     }
 
@@ -375,25 +493,21 @@ impl<'a> Index<'a> {
             return Vec::new();
         };
         let own = &self.symbols[symbol as usize];
-        let types = self.resolve_type(own.file, None, None, class);
-        let named = || {
-            // Rails loads classes by their name from anywhere.
-            let last = class.rsplit("::").next().unwrap_or(class);
-            let known = self.by_name.get(last).into_iter().flatten().copied();
-            let found: Vec<u32> = known
-                .filter(|&it| {
-                    let it = &self.symbols[it as usize];
-                    let whole = it.qualified.replace('.', "::");
-                    it.kind.is_type()
-                        && self.file_type(it.file) == self.file_type(own.file)
-                        && (whole == class || whole.ends_with(&format!("::{class}")))
-                })
-                .collect();
-            (found.len() == 1).then(|| found[0])
+        // The names of Rails and Play are whole.
+        let whole = matches!(
+            self.file_type(own.file),
+            Some(FileType::Ruby | FileType::Text)
+        );
+        let types = |class: &str| {
+            let found = self.resolve_type(own.file, None, None, class);
+            found.and_then(|(types, _)| types.first().copied())
         };
-        let class = types
-            .and_then(|(types, _)| types.first().copied())
-            .or_else(named);
+        let near = (!whole).then(|| types(class)).flatten();
+        // `class Admin::UsersController` in a module that is no declaration of its own.
+        let nested = whole && class.matches("::").count() < 6;
+        let class = near
+            .or_else(|| self.class_named(own.file, class))
+            .or_else(|| nested.then(|| types(class)).flatten());
         let Some(class) = class else {
             return Vec::new();
         };
@@ -438,6 +552,43 @@ impl<'a> Index<'a> {
         running
     }
 
+    /// The one class of that name: Rails loads classes by their name from anywhere, the
+    /// configuration of Play names those of Scala and Java.
+    fn class_named(&self, file: u32, class: &str) -> Option<u32> {
+        let own = self.file_type(file);
+        let class = class.replace('.', "::");
+        let last = class.rsplit("::").next().unwrap_or(&class);
+        let known = self.by_name.get(last).into_iter().flatten().copied();
+        let found = known.filter(|&it| {
+            let it = &self.symbols[it as usize];
+            let other = self.file_type(it.file);
+            let reached = match own {
+                Some(FileType::Text) => {
+                    matches!(
+                        other,
+                        Some(FileType::Scala | FileType::Java | FileType::Kotlin)
+                    )
+                }
+                own => own == other,
+            };
+            it.kind.is_type() && reached
+        });
+        let named = |it: &u32| self.symbols[*it as usize].qualified.replace('.', "::");
+        let found: Vec<(u32, String)> = found.map(|it| (it, named(&it))).collect();
+        let ends = format!("::{class}");
+        // `ArticlesController` is not the one of a module beside it.
+        let shortest = found
+            .iter()
+            .filter(|(_, whole)| *whole == class || whole.ends_with(&ends))
+            .map(|(_, whole)| whole.matches("::").count())
+            .min()?;
+        let mut found = found.iter().filter(|(_, whole)| {
+            (*whole == class || whole.ends_with(&ends)) && whole.matches("::").count() == shortest
+        });
+        let first = found.next();
+        first.filter(|_| found.next().is_none()).map(|(it, _)| *it)
+    }
+
     /// What a name of a file means.
     fn stated(&self, file: u32, scope: Option<u32>, path: &str) -> Outcome {
         let split = path.rsplit_once('.').or_else(|| path.rsplit_once("::"));
@@ -466,6 +617,9 @@ impl<'a> Index<'a> {
             .collect();
         let mut known = Registrations::default();
         let mut named: Vec<(u32, [&'a str; 5])> = Vec::new();
+        let mut folders: Vec<(Holder<'a>, [&'a str; 3])> = Vec::new();
+        let mut templates: HashMap<u32, &'a str> = HashMap::default();
+        let mut inherits: Vec<(Holder<'a>, &'a str)> = Vec::new();
         for file in 0..self.input.files.len() as u32 {
             let Some(lines) = self
                 .surface(file)
@@ -498,12 +652,59 @@ impl<'a> Index<'a> {
                     "own" => {
                         let holder = holder_of(file, field());
                         known.routers.insert(holder);
-                        known.own.insert(holder, field());
+                        let prefix = field();
+                        if holder.0 == NONE {
+                            let stated = known.applications.entry(holder.1).or_default();
+                            stated.push((file, prefix));
+                        } else {
+                            known.own.insert(holder, prefix);
+                        }
+                    }
+                    "direct" => {
+                        let stated = [field(), field(), field()].map(str::parse::<u32>);
+                        if let [Ok(operation), Ok(handler), Ok(line)] = stated {
+                            let own = (file, base + operation, base + handler, line);
+                            known.direct.push(own);
+                        }
+                    }
+                    "lift" => {
+                        if let Ok(symbol) = field().parse::<u32>() {
+                            known.lifted.entry(base + symbol).or_default().push(field());
+                        }
+                    }
+                    "template" => {
+                        if let Ok(class) = field().parse::<u32>() {
+                            templates.insert(base + class, field());
+                        }
+                    }
+                    "inherits" => inherits.push((holder_of(file, field()), field())),
+                    "exclude" => {
+                        field();
+                        known.excluded.push((file, field()));
+                    }
+                    "versioning" => known.versioned = true,
+                    "version" => {
+                        let holder = field();
+                        match holder
+                            .strip_prefix("op:")
+                            .and_then(|it| it.parse::<u32>().ok())
+                        {
+                            Some(symbol) => {
+                                known.operation_versions.insert(base + symbol, field());
+                            }
+                            None => {
+                                known.versions.insert(holder_of(file, holder), field());
+                            }
+                        }
                     }
                     "mount" => {
                         let stated = [field(), field(), field(), field(), field()];
                         known.routers.insert(holder_of(file, stated[0]));
                         named.push((file, stated));
+                    }
+                    "folder" => {
+                        let holder = holder_of(file, field());
+                        folders.push((holder, [field(), field(), field()]));
                     }
                     "guard" => {
                         let holder = holder_of(file, field());
@@ -577,20 +778,110 @@ impl<'a> Index<'a> {
                 known.mounts.entry(child).or_default().push(mount);
             }
         }
+        for (holder, above) in inherits {
+            let class = self.resolve_type(holder.0, None, None, above);
+            let class = class.and_then(|(types, _)| types.first().copied());
+            let lines = class.map(|class| self.declaring_types(class));
+            let template = lines
+                .into_iter()
+                .flatten()
+                .find_map(|class| templates.get(&class));
+            if let Some(template) = template {
+                known.own.insert(holder, template);
+            }
+        }
+        for (parent, [prefix, folder, cascade]) in folders {
+            self.mount_folder(&mut known, parent, prefix, folder, cascade == "cascade");
+        }
         for holder in std::mem::take(&mut known.roots) {
             if let Some(holder) = self.holder(&known, holder) {
                 known.roots.insert(holder);
             }
         }
+        // `app.mount("/sub", sub)`: an application inside of another one.
+        let mounts = &known.mounts;
+        known.roots.retain(|holder| !mounts.contains_key(holder));
+        for at in 0..known.operations.len() {
+            let holder = known.operations[at].holder;
+            if let Some(other) = self.holder(&known, holder) {
+                known.operations[at].holder = other;
+            }
+        }
         for holder in std::mem::take(&mut known.either) {
             // What a function returns starts there if somebody calls it.
             let maker = known.functions.iter().find(|(_, made)| **made == holder);
-            let used = maker.is_none_or(|(function, _)| called.contains(function));
+            let exported = known.exports.values().any(|made| *made == holder);
+            let used = exported || maker.is_none_or(|(function, _)| called.contains(function));
             if used && !known.mounts.contains_key(&holder) {
                 known.roots.insert(holder);
             }
         }
         known
+    }
+
+    /// Every module below a folder answers below the names of its folders; `autohooks` states what
+    /// runs before those beside it.
+    fn mount_folder(
+        &self,
+        known: &mut Registrations<'a>,
+        parent: Holder<'a>,
+        prefix: &'a str,
+        folder: &str,
+        cascade: bool,
+    ) {
+        let folder_of = |path: &'a str| path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let above = folder_of(&self.input.files[parent.0 as usize].path);
+        let start = match above.is_empty() {
+            true => format!("{}/", folder.trim_matches(['.', '/'])),
+            false => format!("{above}/{}/", folder.trim_matches(['.', '/'])),
+        };
+        let mut plugins: Vec<(Holder<'a>, &'a str, bool)> = Vec::new();
+        for (&(file, name), &holder) in &known.exports {
+            let path: &'a str = &self.input.files[file as usize].path;
+            if let Some(inner) = path
+                .strip_prefix(start.as_str())
+                .filter(|_| name == "default")
+            {
+                let stem = inner.rsplit('/').next().unwrap_or(inner);
+                plugins.push((holder, folder_of(inner), stem.starts_with("autohooks.")));
+            }
+        }
+        plugins.sort_unstable();
+        for &(hooks, around, _) in plugins.iter().filter(|(_, _, hooks)| *hooks) {
+            let guards = known.guards.get(&hooks).cloned().unwrap_or_default();
+            for &(holder, folder, _) in plugins.iter().filter(|(_, _, hooks)| !hooks) {
+                let below = around.is_empty()
+                    || folder
+                        .strip_prefix(around)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                if folder == around || cascade && below {
+                    known.guards.entry(holder).or_default().extend(&guards);
+                }
+            }
+        }
+        let mount = |parent, prefix| Mount {
+            parent,
+            prefix,
+            order: u32::MAX,
+            file: NONE,
+        };
+        // The prefix of the registration stands in front.
+        let mut above = parent;
+        if !prefix.is_empty() {
+            above = (parent.0, prefix);
+            known
+                .mounts
+                .entry(above)
+                .or_default()
+                .push(mount(parent, prefix));
+        }
+        for (holder, folder, _) in plugins {
+            known
+                .mounts
+                .entry(holder)
+                .or_default()
+                .push(mount(above, folder));
+        }
     }
 
     /// A router of the file itself, or of another one by its name: `@rootCmd`.
@@ -602,17 +893,17 @@ impl<'a> Index<'a> {
     }
 
     /// The file of a Python module that a text names: `shop.urls`.
-    fn module_named(&self, module: &str) -> Option<u32> {
+    fn module_named(&self, from: u32, module: &str) -> Option<u32> {
         let path = module.replace('.', "/");
         let ends = [format!("{path}.py"), format!("{path}/__init__.py")];
-        let mut found = (0_u32..).zip(self.input.files).filter(|(_, file)| {
+        let found = (0_u32..).zip(self.input.files).filter(|(_, file)| {
             ends.iter().any(|end| {
                 let before = file.path.strip_suffix(end.as_str());
                 before.is_some_and(|before| before.is_empty() || before.ends_with('/'))
             })
         });
-        let (first, _) = found.next()?;
-        found.next().is_none().then_some(first)
+        // Two projects of one repository may have a module of that name each.
+        self.nearest(from, found.map(|(file, _)| file))
     }
 
     /// The router that a name of a file means.
@@ -623,8 +914,13 @@ impl<'a> Index<'a> {
         scope: Option<u32>,
         path: &str,
     ) -> Option<Holder<'a>> {
+        // `app.use('/api', require('./api'))`
+        if let Some(module) = path.strip_prefix("require:") {
+            let module = self.js_module(file, module)?;
+            return known.exports.get(&(module, "default")).copied();
+        }
         if let Some(module) = path.strip_prefix("module:") {
-            let holder = (self.module_named(module)?, "urlpatterns");
+            let holder = (self.module_named(file, module)?, "urlpatterns");
             return Some(holder);
         }
         // `api.MapOrders()` of C#: a method that extends the router.
@@ -643,10 +939,15 @@ impl<'a> Index<'a> {
             if found.iter().any(own) {
                 found.retain(own);
             }
-            let &[found] = found.as_slice() else {
-                return None;
-            };
-            return known.functions.get(&found).copied();
+            match found.as_slice() {
+                [] => {}
+                [found] => return known.functions.get(found).copied(),
+                _ => return None,
+            }
+        }
+        // `-> /v1/posts v1.post.PostRouter` of Play
+        if self.file_type(file) == Some(FileType::Text) {
+            return known.names.get(&self.class_named(file, path)?).copied();
         }
         let Outcome::Targets(targets, Confidence::Exact) = self.stated(file, scope, path) else {
             // `export default Router().use(..)` has no name that an import could reach.
@@ -681,12 +982,82 @@ impl<'a> Index<'a> {
         exported.or_else(|| {
             let variable = matches!(symbol.kind, SymKind::Var | SymKind::Const);
             let holder = (symbol.file, name);
-            (variable && symbol.parent == NONE && known.routers.contains(&holder)).then_some(holder)
+            let stated = known.routers.contains(&holder) || known.roots.contains(&holder);
+            (variable && symbol.parent == NONE && stated).then_some(holder)
         })
     }
 }
 
 impl<'a> Registrations<'a> {
+    fn version(&self, symbol: u32, holder: Holder<'a>) -> Option<&'a str> {
+        let own = self.operation_versions.get(&symbol);
+        let stated = own.or_else(|| self.versions.get(&holder)).copied();
+        stated.filter(|_| self.versioned)
+    }
+
+    /// Puts what its application states in front of the way to an operation. A repository with
+    /// several applications has one prefix for each: the nearest one counts.
+    fn enter(
+        &self,
+        index: &Index<'a>,
+        file: u32,
+        chain: &mut Chain<'a>,
+        version: Option<&'a str>,
+        path: &str,
+    ) {
+        let Some((name, stated)) = chain
+            .root
+            .and_then(|(_, name)| self.applications.get_key_value(name))
+        else {
+            if let Some(version) = version {
+                chain.lead(file, version);
+            }
+            return;
+        };
+        let nearest = |file: u32| index.nearest(file, stated.iter().map(|(file, _)| *file));
+        let application = match stated.as_slice() {
+            [(only, _)] => Some(*only),
+            _ => nearest(file),
+        };
+        if stated.len() > 1 {
+            chain
+                .guards
+                .retain(|(guard, _)| nearest(guard.file) == application);
+        }
+        if let Some(version) = version {
+            chain.lead(file, version);
+        }
+        let own: Vec<String> = chain
+            .parts
+            .iter()
+            .map(|(_, part)| (*part).to_owned())
+            .collect();
+        let whole = join(&own, path, '/', false);
+        let excluded = self.excluded.iter().any(|(other, path)| {
+            Some(*other) == application && whole.trim_start_matches('/') == path.trim_matches('/')
+        });
+        let prefix = stated.iter().find(|(file, _)| Some(*file) == application);
+        if let Some(&(file, prefix)) = prefix.filter(|_| !excluded && !name.is_empty()) {
+            chain.lead(file, prefix);
+        }
+    }
+
+    /// What is known of the way to a router that hangs in no application.
+    fn loose(&self, holder: Holder<'a>) -> Vec<(u32, &'a str)> {
+        let mut parts = Vec::new();
+        let mut holder = holder;
+        for _ in 0..DEEPEST {
+            parts.extend(self.own.get(&holder).map(|own| (holder.0, *own)));
+            let Some(mount) = self.mounts.get(&holder).and_then(|mounts| mounts.first()) else {
+                break;
+            };
+            parts.push((mount.file, mount.prefix));
+            holder = mount.parent;
+        }
+        parts.reverse();
+        parts
+    }
+
     /// The ways from a root of the application to a router, with the guards that stand before
     /// `order` in each.
     fn chains(&self, holder: Holder<'a>, order: u32, depth: usize, found: &mut Vec<Chain<'a>>) {
@@ -708,7 +1079,12 @@ impl<'a> Registrations<'a> {
                 .into_iter()
                 .collect();
             let guards = guards.iter().map(|&guard| (guard, parts.len())).collect();
-            found.push(Chain { parts, guards });
+            let root = Some(holder);
+            found.push(Chain {
+                root,
+                parts,
+                guards,
+            });
         }
         for mount in self.mounts.get(&holder).into_iter().flatten() {
             let mut above = Vec::new();
@@ -739,6 +1115,20 @@ impl<'a> Registrations<'a> {
             }
         }
     }
+}
+
+/// Whether the bases of a view hand requests to its methods and answer nothing themselves:
+/// `class Articles(LoginRequiredMixin, APIView)`.
+fn dispatches(signature: &str) -> bool {
+    let bases = signature.split_once('(').map_or("", |(_, bases)| bases);
+    let bases = bases.split(')').next().unwrap_or("");
+    bases.split(',').map(str::trim).all(|base| {
+        let name = base.rsplit('.').next().unwrap_or(base);
+        matches!(
+            name,
+            "View" | "APIView" | "MethodView" | "Resource" | "GenericAPIView"
+        ) || name.ends_with("Mixin") && !base.contains("mixins.") && !base.ends_with("ModelMixin")
+    })
 }
 
 fn stated(before: String, text: &str) -> String {

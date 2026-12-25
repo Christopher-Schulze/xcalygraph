@@ -62,6 +62,7 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
         facts,
         made: 0,
         module: module(path),
+        typer: Vec::new(),
     };
     if let Some(name) = path
         .rsplit_once("/management/commands/")
@@ -74,6 +75,7 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
     while at < reader.words.count() {
         at = reader.read(at).max(at + 1);
     }
+    reader.single_commands();
     reader.parts.keep_slash();
     let Reader { parts, .. } = reader;
     parts.store(facts);
@@ -96,6 +98,8 @@ struct Reader<'t, 'f> {
     facts: &'f mut Facts,
     made: usize,
     module: String,
+    /// Commands of typer with their application.
+    typer: Vec<(String, u32)>,
 }
 
 /// An argument with its name.
@@ -206,6 +210,27 @@ impl<'t> Reader<'t, '_> {
         })
     }
 
+    /// `app()` with one command and no callback runs that command without its name.
+    fn single_commands(&mut self) {
+        for at in 0..self.words.count() {
+            let Some((holder, Kind::Typer, behind)) = self.router(at) else {
+                continue;
+            };
+            let own: Vec<u32> = self
+                .typer
+                .iter()
+                .filter(|(it, _)| *it == holder)
+                .map(|(_, symbol)| *symbol)
+                .collect();
+            if self.words.at(behind) == "("
+                && let &[command] = own.as_slice()
+                && command != u32::MAX
+            {
+                self.facts.symbols[command as usize].name = "command ".into();
+            }
+        }
+    }
+
     /// Reads what starts at a token; returns the token to go on with.
     fn read(&mut self, at: usize) -> usize {
         match self.words.at(at) {
@@ -266,7 +291,9 @@ impl<'t> Reader<'t, '_> {
             return;
         }
         let first = self.words.arguments(open).into_iter().next();
-        let Some(first) = first.filter(|given| given.len() == 1) else {
+        // `build(parser.add_subparsers())`
+        let tree = |given: &Range<usize>| self.words.at(given.start + 2) == "add_subparsers";
+        let Some(first) = first.filter(|given| given.len() == 1 || tree(given)) else {
             return;
         };
         if let Some((holder, ..)) = self.router(first.start) {
@@ -317,6 +344,7 @@ impl<'t> Reader<'t, '_> {
             _ if last.ends_with("Scheduler") => Kind::Scheduler,
             "add_subparsers" | "add_parser" | "add_argument_group" => {
                 // The same tree goes on under another name.
+                self.parameter(at + 1);
                 let Some((parent, Kind::Parser, _)) = self.router(at + 1) else {
                     return;
                 };
@@ -427,11 +455,31 @@ impl<'t> Reader<'t, '_> {
                     self.parts.guard_all(holder, &named);
                 }
             }
-            (Kind::Flask, "add_url_rule") => {
-                let handler = of("view_func").or_else(|| given.get(2).map(|it| it.value.clone()));
+            // `app.mount("/subapi", subapi)`
+            (Kind::FastApi, "mount") => {
+                let child = of("app").or_else(|| given.get(1).map(|it| it.value.clone()));
+                if let (Some(path), Some(child)) = (first, child)
+                    && self.words.is_word(child.start)
+                {
+                    let prefix = self.prefix(&path);
+                    match self.router(child.start) {
+                        Some((inner, ..)) => self.parts.mount(holder, &prefix, &inner),
+                        None => {
+                            let named = self.named(child.start);
+                            self.parts.mount_named(holder, &prefix, &named);
+                        }
+                    }
+                }
+            }
+            (Kind::Flask, "add_url_rule") | (Kind::FastApi, "add_api_route") => {
+                let place = if kind == Kind::Flask { 2 } else { 1 };
+                let handler = of("view_func").or_else(|| of("endpoint"));
+                let handler = handler.or_else(|| given.get(place).map(|it| it.value.clone()));
                 if let (Some(path), Some(handler)) = (first.and_then(|it| self.text(&it)), handler)
                 {
-                    for verb in self.verbs(of("methods"), "GET") {
+                    // A class answers with its methods.
+                    let class = self.path(handler.start).0.ends_with(".as_view");
+                    for verb in self.verbs(of("methods"), if class { "ANY" } else { "GET" }) {
                         self.operation(
                             holder,
                             &verb,
@@ -460,9 +508,13 @@ impl<'t> Reader<'t, '_> {
             (Kind::Click, "add_command") => {
                 if let Some(child) = first {
                     let named = self.named(child.start);
+                    // Another name replaces that of the command.
+                    let name = of("name").or_else(|| given.get(1).map(|it| it.value.clone()));
+                    let name = name.and_then(|it| self.text(&it));
+                    let name = name.map_or(String::new(), |name| format!("!{name}"));
                     match self.router(child.start) {
-                        Some((inner, ..)) => self.parts.mount(holder, "", &inner),
-                        None => self.parts.mount_named(holder, "", &named),
+                        Some((inner, ..)) => self.parts.mount(holder, &name, &inner),
+                        None => self.parts.mount_named(holder, &name, &named),
                     }
                 }
             }
@@ -484,7 +536,10 @@ impl<'t> Reader<'t, '_> {
                 let run = ["func", "handler", "command", "cmd", "run"]
                     .iter()
                     .find_map(|name| of(name));
-                if let Some(run) = run.filter(|run| self.words.is_word(run.start)) {
+                let value = |at: usize| matches!(self.words.at(at), "True" | "False" | "None");
+                if let Some(run) =
+                    run.filter(|run| self.words.is_word(run.start) && !value(run.start))
+                {
                     self.operation(
                         holder,
                         "command",
@@ -568,7 +623,7 @@ impl<'t> Reader<'t, '_> {
         handler: Option<Named>,
         guards: Vec<Named>,
         lines: Range<u32>,
-    ) {
+    ) -> u32 {
         self.parts.operation(
             self.facts,
             Operation {
@@ -580,7 +635,7 @@ impl<'t> Reader<'t, '_> {
                 note: String::new(),
                 lines,
             },
-        );
+        )
     }
 
     /// Decorators and the function below them: `@bp.route("/x")`, `@task.command("cancel")`.
@@ -632,10 +687,12 @@ impl<'t> Reader<'t, '_> {
                     .map(|(at, ..)| self.named(*at))
                     .collect()
             };
-            let Some((holder, kind, _)) = self
+            let stated = of("name").and_then(|it| self.text(&it));
+            let known = self
                 .router(first)
                 .filter(|(_, _, behind)| self.words.at(*behind) == ".")
-            else {
+                .or_else(|| self.imported(first, &path, method, text));
+            let Some((holder, kind, _)) = known else {
                 self.alone(&path, &given, &handler, function, lines);
                 continue;
             };
@@ -678,11 +735,14 @@ impl<'t> Reader<'t, '_> {
                 | (Kind::FastApi, "middleware")
                 | (Kind::Typer, "callback") => {
                     self.parts.guard_all(&holder, &handler);
+                    // With a callback the application is a group.
+                    self.typer.push((holder, u32::MAX));
                 }
                 (Kind::Click | Kind::Typer, "command")
                 | (Kind::Flask, "cli.command" | "command") => {
-                    let name = text.map_or_else(|| command_name(function, kind), str::to_owned);
-                    self.operation(
+                    let name = text.or(stated);
+                    let name = name.map_or_else(|| command_name(function, kind), str::to_owned);
+                    let symbol = self.operation(
                         &holder,
                         "command",
                         &name,
@@ -690,9 +750,11 @@ impl<'t> Reader<'t, '_> {
                         Vec::new(),
                         lines,
                     );
+                    self.typer.push((holder, symbol));
                 }
                 (Kind::Click, "group") => {
-                    let name = text.map_or_else(|| command_name(function, kind), str::to_owned);
+                    let name = text.or(stated);
+                    let name = name.map_or_else(|| command_name(function, kind), str::to_owned);
                     self.group(function, &name, &handler);
                     self.parts.mount(&holder, "", function);
                 }
@@ -714,6 +776,28 @@ impl<'t> Reader<'t, '_> {
         start
     }
 
+    /// `from shop import app`, then `@app.route("/x")`: a router of another file.
+    fn imported(
+        &self,
+        at: usize,
+        path: &str,
+        method: &str,
+        text: Option<&str>,
+    ) -> Option<(String, Kind, usize)> {
+        let word = self.words.at(at);
+        let address = text.is_some_and(|text| text.starts_with('/'));
+        let kind = match method {
+            "route" if address => Kind::Flask,
+            verb if address && METHODS.contains(&verb) => Kind::FastApi,
+            "task" => Kind::Celery,
+            _ => return None,
+        };
+        let known = self.facts.imports.iter().any(|import| {
+            import.alias.as_deref() == Some(word) || import.names.iter().any(|name| **name == *word)
+        });
+        (known && path.split('.').count() == 2).then(|| (format!("@{word}"), kind, at + 1))
+    }
+
     /// A decorator that needs no router of the file.
     fn alone(
         &mut self,
@@ -727,6 +811,8 @@ impl<'t> Reader<'t, '_> {
             .first()
             .filter(|it| it.name.is_empty())
             .and_then(|it| self.text(&it.value));
+        let stated = given.iter().find(|it| it.name == "name");
+        let text = text.or_else(|| stated.and_then(|it| self.text(&it.value)));
         match path {
             "click.group" | "group" => {
                 let name = text.map_or_else(|| command_name(function, Kind::Click), str::to_owned);
@@ -741,10 +827,11 @@ impl<'t> Reader<'t, '_> {
                 if let Some(symbol) = self.declared(function) {
                     self.parts.function(&holder, symbol);
                 }
+                self.parts.own(&holder, &name);
                 self.operation(
                     &holder,
                     "command",
-                    &name,
+                    "",
                     Some(handler.clone()),
                     Vec::new(),
                     lines,

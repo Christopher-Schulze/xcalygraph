@@ -1,0 +1,1 @@
+GET /services/apexrest/orders/* -calls-> classes.OrderApi.show @4

@@ -1,0 +1,48 @@
+ANY /api-one/list/ -calls-> one.users.views.list_users @5
+ANY /api-two/list/ -calls-> two.users.views.list_users @5
+GET /about -calls-> flaskapp.views.about @7
+GET /sub/items -calls-> api.main.items @9
+GET|DELETE /items -calls-> flaskapp.views.Items @6
+GET|DELETE /items -calls-> flaskapp.views.Items.delete @6
+GET|DELETE /items -calls-> flaskapp.views.Items.get @6
+POST /show -calls-> api.main.show @17
+api.main.items -uses-> api.main.sub @8
+cli.main.build -uses-> cli.main.run_first @27
+cli.main.build -uses-> cli.main.run_second @29
+cli.main.list_things -uses-> cli.main.cli @12
+cli.main.main -calls-> cli.main.build @42
+cli.single.main -uses-> cli.single.app @6
+command list -calls-> cli.main.list_things @13
+command list -uses-> cli.main.cli @12
+command renamed -calls-> cli.main.orphan @18
+command renamed -uses-> cli.main.cli @17
+command shop first -calls-> cli.main.run_first @27
+command shop second -calls-> cli.main.run_second @29
+command single -calls-> cli.single.main @7
+file:api/main.py -uses-> api.main.app @5
+file:api/main.py -uses-> api.main.show @17
+file:api/main.py -uses-> api.main.sub @5
+file:cli/main.py -calls-> cli.main.cli @47
+file:cli/main.py -uses-> cli.main.cli @22
+file:cli/main.py -uses-> cli.main.orphan @22
+file:flaskapp/__init__.py -imports-> file:flaskapp/views.py @5
+file:flaskapp/rules.py -imports-> file:flaskapp/views.py @3
+file:flaskapp/rules.py -uses-> flaskapp.rules.site @6
+file:flaskapp/rules.py -uses-> flaskapp.views.Items @6
+file:flaskapp/views.py -imports-> file:flaskapp/__init__.py @3
+file:one/users/urls.py -imports-> file:one/users/views.py @3
+file:two/users/urls.py -imports-> file:two/users/views.py @3
+flaskapp.views.about -uses-> flaskapp.app @6
+one.users.urls.urlpatterns -uses-> one.users.views.list_users @5
+two.users.urls.urlpatterns -uses-> two.users.views.list_users @5
+ext api.main fastapi 1
+ext cli.main click 1
+ext cli.main typer 1
+ext cli.single typer 1
+ext flaskapp flask 1
+ext flaskapp.rules flask 1
+ext flaskapp.views flask 1
+ext one.urls django 1
+ext one.users.urls django 1
+ext two.urls django 1
+ext two.users.urls django 1

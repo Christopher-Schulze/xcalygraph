@@ -1,0 +1,19 @@
+ANY /any -calls-> app/controllers.BooksController.index @7
+GET /api/users -calls-> Api.list @8
+GET /books -calls-> app/controllers.BooksController.index @2
+GET /books/:book_slug/pages -calls-> app/controllers.PagesController.index @5
+GET /books/:book_slug/preview -calls-> app/controllers.BooksController.preview @4
+GET /books/:book_slug/preview -uses-> app/controllers.BooksController.auth @4
+GET /books/:slug -calls-> app/controllers.BooksController.show @2
+GET /books/:slug/read -calls-> app/controllers.BooksController.read @3
+GET /books/:slug/read -uses-> app/controllers.BooksController.auth @3
+app/controllers.BooksController -calls-> app/controllers.BooksController.auth @2
+app/jobs.Billing.SyncJob -inherits-> app/jobs.ApplicationJob @5
+app/jobs.Search.SyncJob -inherits-> app/jobs.ApplicationJob @11
+app/jobs.start -calls-> job Billing::SyncJob @17
+app/jobs.start -uses-> app/jobs.Billing @17
+app/jobs.start -uses-> app/jobs.Billing.SyncJob @17
+job Billing::SyncJob -calls-> app/jobs.Billing.SyncJob.perform @5
+job Search::SyncJob -calls-> app/jobs.Search.SyncJob.perform @11
+ambiguous app/jobs/jobs.rb 1
+ext . sinatra 1

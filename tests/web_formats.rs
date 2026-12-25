@@ -1521,6 +1521,14 @@ fn registered_addresses_follow_their_routers() -> TestResult {
                 "exports.show = (req, res) => {};\nexports.remove = async (id) => id;\nexports.ghost = () => {};\n",
             ),
             (
+                "worker.js",
+                "const { Worker } = require('bullmq');\nmodule.exports = new Worker('mail', deliver);\nfunction deliver() {}\n",
+            ),
+            (
+                "queue.js",
+                "const { Queue } = require('bullmq');\nconst mail = new Queue('mail');\nexports.signup = () => mail.add('welcome', {});\n",
+            ),
+            (
                 "Order.java",
                 "package demo;\n@Entity\npublic class Order {\n  @Column\n  String name;\n}\n",
             ),
@@ -1551,7 +1559,7 @@ fn registered_addresses_follow_their_routers() -> TestResult {
     }
     let map = ask(&["map"])?;
     assert!(
-        map.contains("GET /ghost registered with no application users.js:9"),
+        map.contains("GET /ghost no mount found users.js:9"),
         "{map}"
     );
     // A map of the program is no router.
@@ -1563,6 +1571,11 @@ fn registered_addresses_follow_their_routers() -> TestResult {
         entries.trim(),
         "app/controllers.OrdersController.index app/controllers/orders_controller.rb:2"
     );
+    // Who puts a job into the queue starts its handler.
+    let card = ask(&["show", "deliver"])?;
+    for line in ["< job mail worker.js:2", "< signup queue.js:3"] {
+        assert!(card.contains(line), "{line}: {card}");
+    }
     // The mount moves the address of a file that did not change.
     let main = root.join("main.js");
     fs::write(

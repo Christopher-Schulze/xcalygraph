@@ -1,0 +1,3 @@
+GET /api/orders/:id -calls-> Shop.Shop.ShowOrder @11
+Shop.Shop -uses-> Shop.Shop.ShowOrder @11
+ext Shop Horse 1

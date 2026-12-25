@@ -1,3 +1,5 @@
+GET /Home/Edit -calls-> Shop.Web.HomeController.Edit @6
+POST /Home/Edit -calls-> Shop.Web.HomeController.Edit @8
 Shop.Admin/Pages/Index.cshtml.Index -uses?-> Shop.Admin.IndexModel @2
 Shop.Web.CartSummaryViewComponent.Invoke -references-> Shop.Web/Pages/Shared/Components/CartSummary/Default.cshtml.Default @12
 Shop.Web.Components.Create -uses-> Shop.Web.Components.Create.Pick @6

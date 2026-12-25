@@ -1,0 +1,16 @@
+cli.report -uses-> cli.print @13
+cli.task -uses-> cli.program @7
+cli.unused -uses-> cli.ghost @10
+command ghost -calls-> cli.ghost @10
+command shop report -calls-> cli.print @13
+command shop report -uses-> cli.load @13
+command shop task cancel -calls-> tasks.cancel @8
+command shop task cancel -uses-> cli.load @8
+file:cli.js -calls-> cli.report @9
+file:cli.js -imports-> file:tasks.js @3
+file:cli.js -uses-> cli.load @6
+file:cli.js -uses-> cli.program @6
+file:cli.js -uses-> cli.task @8
+file:cli.js -uses-> tasks.cancel @8
+entry cli.js
+ext cli commander 1

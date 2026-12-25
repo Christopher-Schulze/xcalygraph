@@ -32,12 +32,16 @@ mod contracts;
 #[cfg(feature = "lang-cpp")]
 mod cpp_types;
 #[cfg(feature = "lang-csharp")]
+mod csharp_commands;
+#[cfg(feature = "lang-csharp")]
 mod csharp_routes;
 #[cfg(feature = "lang-csharp")]
 mod csharp_values;
 #[cfg(feature = "lang-csharp")]
 pub use csharp_values::property_of;
 mod css;
+#[cfg(feature = "lang-dart")]
+mod dart_routes;
 #[cfg(feature = "lang-dart")]
 mod dart_values;
 mod declared_names;
@@ -62,31 +66,6 @@ mod ejs;
 #[cfg(feature = "lang-elixir")]
 mod elixir_routes;
 pub mod engine;
-#[cfg(any(
-    feature = "lang-bash",
-    feature = "lang-c",
-    feature = "lang-cpp",
-    feature = "lang-csharp",
-    feature = "lang-dart",
-    feature = "lang-elixir",
-    feature = "lang-erlang",
-    feature = "lang-go",
-    feature = "lang-groovy",
-    feature = "lang-java",
-    feature = "lang-javascript",
-    feature = "lang-julia",
-    feature = "lang-kotlin",
-    feature = "lang-objc",
-    feature = "lang-php",
-    feature = "lang-python",
-    feature = "lang-ruby",
-    feature = "lang-rust",
-    feature = "lang-scala",
-    feature = "lang-swift",
-    feature = "lang-typescript",
-    feature = "lang-vbnet",
-    feature = "lang-zig"
-))]
 mod fast;
 #[cfg(any(
     feature = "lang-csharp",
@@ -116,6 +95,8 @@ mod jcl;
 mod jinja;
 #[cfg(feature = "lang-python")]
 mod jinja_python;
+#[cfg(feature = "lang-javascript")]
+mod js_commands;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod js_parts;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
@@ -129,6 +110,8 @@ pub mod json;
 mod json_reads;
 #[cfg(feature = "lang-julia")]
 mod julia_values;
+#[cfg(feature = "lang-kotlin")]
+mod kotlin_routes;
 pub mod lang;
 #[cfg(feature = "lang-commonlisp")]
 mod lisp_forms;
@@ -141,34 +124,6 @@ mod markup;
 mod narrowing;
 #[cfg(feature = "lang-ocaml")]
 mod ocaml_scopes;
-#[cfg(any(
-    feature = "lang-csharp",
-    feature = "lang-elixir",
-    feature = "lang-go",
-    feature = "lang-java",
-    feature = "lang-javascript",
-    feature = "lang-php",
-    feature = "lang-python",
-    feature = "lang-ruby",
-    feature = "lang-rust",
-    feature = "lang-ruby",
-    feature = "lang-typescript"
-))]
-#[cfg_attr(
-    not(any(
-        feature = "lang-csharp",
-        feature = "lang-elixir",
-        feature = "lang-go",
-        feature = "lang-java",
-        feature = "lang-javascript",
-        feature = "lang-php",
-        feature = "lang-python",
-        feature = "lang-ruby",
-        feature = "lang-rust",
-        feature = "lang-ruby"
-    )),
-    expect(dead_code, reason = "patterns need the tokens alone")
-)]
 mod paired;
 #[cfg(feature = "lang-pascal")]
 mod pascal_values;
@@ -195,18 +150,6 @@ mod query_cost;
 mod r_values;
 #[cfg(feature = "lang-csharp")]
 pub mod razor;
-#[cfg(any(
-    feature = "lang-csharp",
-    feature = "lang-elixir",
-    feature = "lang-go",
-    feature = "lang-java",
-    feature = "lang-javascript",
-    feature = "lang-php",
-    feature = "lang-python",
-    feature = "lang-ruby",
-    feature = "lang-rust",
-    feature = "lang-typescript"
-))]
 #[cfg_attr(
     not(all(
         feature = "lang-csharp",
@@ -226,6 +169,7 @@ mod registrations;
 mod require;
 pub mod robot;
 pub mod robot_words;
+mod route_reader;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 mod route_uses;
 pub(crate) mod routes;
@@ -238,11 +182,14 @@ mod rust_routes;
 mod salesforce;
 mod sections;
 pub mod sfc;
+mod small_routes;
 #[cfg(feature = "lang-solidity")]
 mod solidity_types;
 mod sql;
 mod sql_statements;
 mod sql_tokens;
+#[cfg(feature = "lang-swift")]
+mod swift_routes;
 #[cfg(feature = "lang-swift")]
 mod swift_values;
 mod tasks;
@@ -288,7 +235,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 329;
+const EXTRACTION_VERSION: u32 = 330;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -420,6 +367,9 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
             }
         } else {
             sections::index_lines(&mut facts, &text);
+        }
+        if small_routes::is_play(&record.path) {
+            small_routes::play(&text, &mut facts);
         }
         return without_identities(facts, capture_identities);
     }
@@ -956,15 +906,26 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     }
     #[cfg(feature = "lang-dart")]
     if record.file_type == Some(FileType::Dart) {
-        dart_values::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+        let text = String::from_utf8_lossy(content);
+        dart_values::add(&text, &spans, &mut facts);
+        if record.role == Role::Src {
+            dart_routes::add(&text, &spans, &mut facts);
+        }
     }
     #[cfg(feature = "lang-swift")]
     if record.file_type == Some(FileType::Swift) {
-        swift_values::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+        let text = String::from_utf8_lossy(content);
+        swift_values::add(&text, &spans, &mut facts);
+        if record.role == Role::Src {
+            swift_routes::add(&text, &spans, &mut facts);
+        }
     }
     #[cfg(feature = "lang-kotlin")]
     if record.file_type == Some(FileType::Kotlin) {
         lang::kotlin::receiver_lambda_bindings(content, &mut facts);
+        if record.role == Role::Src {
+            kotlin_routes::add(&String::from_utf8_lossy(content), &spans, &mut facts);
+        }
     }
     #[cfg(feature = "lang-cpp")]
     if record.file_type == Some(FileType::Cpp) {
@@ -1044,6 +1005,7 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         #[cfg(feature = "lang-csharp")]
         if file_type == FileType::CSharp {
             csharp_routes::add(&text, &spans, &mut facts);
+            csharp_commands::add(&text, &spans, &mut facts);
         }
     }
     #[cfg(feature = "lang-python")]
@@ -1073,6 +1035,9 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     if record.file_type == Some(FileType::Go) && record.role == Role::Src {
         go_routes::add(&String::from_utf8_lossy(content), &spans, &mut facts);
     }
+    if let Some(file_type) = record.file_type.filter(|_| record.role == Role::Src) {
+        small_routes::add(file_type, content, &spans, &mut facts);
+    }
     let is_script = matches!(
         record.file_type,
         Some(FileType::TypeScript | FileType::JavaScript)
@@ -1101,7 +1066,8 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         json_reads::add(&text, &mut facts);
         #[cfg(feature = "lang-javascript")]
         if record.role == Role::Src {
-            js_routes::add(&text, &|| &**script(), &spans, &mut facts);
+            js_routes::add(&record.path, &text, &|| &**script(), &spans, &mut facts);
+            js_commands::add(&text, &|| &**script(), &spans, &mut facts);
         }
     }
     if is_script && matches!(record.role, Role::Src | Role::Gen) {

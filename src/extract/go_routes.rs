@@ -265,7 +265,10 @@ impl<'t> Reader<'t, '_> {
 
     /// `func Register(r *gin.RouterGroup)`.
     fn typed(&mut self, at: usize, kind: Kind) {
-        let name = at - 1 - usize::from(self.words.before(at, 1) == "*");
+        let steps = 1 + usize::from(self.words.before(at, 1) == "*");
+        let Some(name) = at.checked_sub(steps) else {
+            return;
+        };
         let word = self.words.at(name);
         let before = self.words.before(name, 1);
         if !self.words.is_word(name) || !matches!(before, "(" | ",") {
@@ -465,6 +468,30 @@ impl<'t> Reader<'t, '_> {
                     self.guard(&inner, &given[1..]);
                     holder = inner;
                 }
+                // `r.Methods("POST").Path("/b").HandlerFunc(create)`
+                (Kind::Gorilla, "Methods" | "Path") => {
+                    let (mut path, mut verbs, mut answer) = (None, vec!["ANY"], None);
+                    let mut next = at;
+                    while self.words.at(next) == "." && self.words.at(next + 2) == "(" {
+                        let given = self.words.arguments(next + 2);
+                        match self.words.at(next + 1) {
+                            "Methods" => {
+                                verbs = given.iter().filter_map(|it| self.method(it)).collect();
+                            }
+                            "Path" => path = given.first().cloned(),
+                            "HandlerFunc" | "Handler" => answer = given.first().cloned(),
+                            _ => {}
+                        }
+                        next = self.words.behind(next + 2);
+                    }
+                    if let (Some(path), Some(answer)) = (path, answer) {
+                        for verb in verbs {
+                            let given = [path.clone(), answer.clone()];
+                            self.handle(&holder, kind, verb, &given, at + 1..next);
+                        }
+                    }
+                    return (holder, next);
+                }
                 (Kind::Gorilla, "PathPrefix") => {
                     let Some(prefix) = first else {
                         return (holder, end);
@@ -585,21 +612,40 @@ impl<'t> Reader<'t, '_> {
         let mut guards: Vec<Named> = before.iter().filter_map(|it| self.callee(it)).collect();
         // `mux.Handle("/api/", http.StripPrefix("/api", api))`, `mux.Handle("/api/", api)`
         if matches!(kind, Kind::Http | Kind::Chi | Kind::Gorilla) {
-            let (path_of, open) = self.path(handler.start);
-            let stripped = self.words.arguments(open);
-            if path_of == "http.StripPrefix"
-                && let [prefix, child] = stripped.as_slice()
-                && let (Some(prefix), Some((inner, ..))) =
-                    (self.text(prefix), self.router(child.start))
-            {
-                self.parts.mount(holder, prefix, &inner);
-                return;
-            }
-            if let Some((inner, _, behind)) = self.router(handler.start)
-                && behind >= handler.end
-            {
-                self.parts.mount(holder, "", &inner);
-                return;
+            // `auth(http.StripPrefix("/api", api))`: a router inside of what runs before it.
+            let mut wrapped = handler.clone();
+            let mut prefix = "";
+            let mut around: Vec<Named> = Vec::new();
+            loop {
+                if let Some((inner, _, behind)) = self.router(wrapped.start)
+                    && behind >= wrapped.end
+                {
+                    let mut child = inner;
+                    if !around.is_empty() {
+                        let guarded = self.nameless();
+                        for guard in &around {
+                            self.parts.guard(&guarded, guard, "");
+                        }
+                        self.parts.mount(&guarded, "", &child);
+                        child = guarded;
+                    }
+                    self.parts.mount(holder, prefix, &child);
+                    return;
+                }
+                let (name, open) = self.path(wrapped.start);
+                let inner = self.words.arguments(open);
+                let Some(last) = inner
+                    .last()
+                    .filter(|_| self.words.at(open) == "(" && open < wrapped.end)
+                else {
+                    break;
+                };
+                if name == "http.StripPrefix" {
+                    prefix = self.text(&inner[0]).unwrap_or("");
+                } else {
+                    around.push(self.named(wrapped.start));
+                }
+                wrapped = last.clone();
             }
         }
         let named = self.handler(handler.clone(), &mut guards);
@@ -619,6 +665,29 @@ impl<'t> Reader<'t, '_> {
             let body =
                 self.words.start(handler.start) as u32..self.words.tokens[handler.end - 1].end;
             adopt(self.facts, symbol, body, around);
+        }
+    }
+
+    /// Whether an argument passes a function: `show`, `auth(show)`, none that is called.
+    fn is_function(&self, given: Range<usize>) -> bool {
+        let mut given = given;
+        loop {
+            if self.words.at(given.start) == "func" {
+                return true;
+            }
+            let (name, behind) = self.path(given.start);
+            if behind >= given.end {
+                let last = name.rsplit('.').next().unwrap_or(&name);
+                return self.facts.symbols.iter().any(|symbol| {
+                    *symbol.name == *last && matches!(symbol.kind(), SymKind::Fn | SymKind::Method)
+                });
+            }
+            let inner = self.words.arguments(behind);
+            match inner.last().filter(|_| self.words.at(behind) == "(") {
+                Some(_) if name == "http.HandlerFunc" => return true,
+                Some(last) => given = last.clone(),
+                None => return false,
+            }
         }
     }
 
@@ -647,13 +716,7 @@ impl<'t> Reader<'t, '_> {
             return Some(self.named(given.start));
         };
         // `auth(show)` wraps a function, `show(db)` makes one.
-        let (name, behind) = self.path(single.start);
-        let last = name.rsplit('.').next().unwrap_or(&name);
-        let function = behind < single.end && self.words.at(behind) == "("
-            || self.facts.symbols.iter().any(|symbol| {
-                *symbol.name == *last && matches!(symbol.kind(), SymKind::Fn | SymKind::Method)
-            });
-        if !convert && !function {
+        if !convert && !self.is_function(single.clone()) {
             return Some(self.named(given.start));
         }
         if !convert {
@@ -691,7 +754,10 @@ impl<'t> Reader<'t, '_> {
                 self.nameless()
             };
             let word = if assigned { self.words.at(name) } else { "" };
-            let hands = |at: usize| self.words.at(at) == "return" && self.words.at(at + 1) == word;
+            let hands = |at: usize| {
+                let value = at + 1 + usize::from(self.words.at(at + 1) == "&");
+                self.words.at(at) == "return" && self.words.at(value) == word
+            };
             if let Some(function) = scope
                 && (returned
                     || (at..self.words.count())
@@ -702,10 +768,50 @@ impl<'t> Reader<'t, '_> {
             }
             literals.push((at + 3, holder));
         }
-        for (open, holder) in literals {
+        // `func initBench(root *cobra.Command)`
+        for at in 0..self.words.count() {
+            let typed = self.words.at(at) == "cobra"
+                && self.words.at(at + 2) == "Command"
+                && self.words.before(at, 1) == "*"
+                && matches!(self.words.at(at + 3), ")" | ",")
+                && at >= 3
+                && matches!(self.words.before(at, 3), "(" | ",");
+            if let Some(function) = self.function(at).filter(|_| typed) {
+                let word = self.words.at(at - 2);
+                let own = &self.facts.symbols[function as usize];
+                // `func(cmd *cobra.Command, args []string)` runs a command.
+                if self.words.at(at + 3) == ")"
+                    && own.signature.contains(&format!("{word} *cobra.Command"))
+                {
+                    let holder = holder_name(Some(function), word);
+                    self.parts.function(&holder, function);
+                    holders.insert((Some(function), word), holder);
+                }
+            }
+        }
+        // `func commands() []*cobra.Command { return []*cobra.Command{newUser(), syncCmd} }`
+        for at in 0..self.words.count() {
+            let list = self.words.at(at) == "cobra"
+                && self.words.at(at + 2) == "Command"
+                && self.words.at(at + 3) == "{"
+                && self.words.before(at, 2) == "]"
+                && self.words.before(at, 4) == "return";
+            if let Some(function) = self.function(at).filter(|_| list) {
+                let holder = self.nameless();
+                self.parts.function(&holder, function);
+                for given in self.words.arguments(at + 3) {
+                    if let Some(child) = self.literal(&holders, given.start) {
+                        self.parts.mount(&holder, "", &child);
+                    } else if let Some(named) = self.callee(&given) {
+                        self.parts.mount_named(&holder, "", &named);
+                    }
+                }
+            }
+        }
+        for (open, holder) in &literals {
             self.command(
-                open,
-                &holder,
+                *open,
+                holder,
                 "Use",
                 &["PersistentPreRun", "PersistentPreRunE"],
                 &["PreRun", "PreRunE"],
@@ -714,7 +820,29 @@ impl<'t> Reader<'t, '_> {
         }
         for at in 0..self.words.count() {
             let method = self.words.at(at);
+            // `initBench(rootCmd)`
+            if self.words.is_word(at)
+                && self.words.at(at + 1) == "("
+                && !matches!(self.words.before(at, 1), "." | "func")
+                && let [only] = self.words.arguments(at + 1).as_slice()
+                && let Some(parent) = self.literal(&holders, only.end - 1)
+                && (only.len() == 1 || only.len() == 2 && self.words.at(only.start) == "&")
+            {
+                let named = self.named(at);
+                self.parts.mount_named(&parent, "", &named);
+                continue;
+            }
             if self.words.before(at, 1) != "." || self.words.at(at + 1) != "(" {
+                continue;
+            }
+            // `newRoot().Execute()`
+            if method.starts_with("Execute") && self.words.before(at, 2) == ")" {
+                let made = (0..at)
+                    .rev()
+                    .find(|&open| self.words.at(open) == "(" && self.words.behind(open) == at - 1);
+                if let Some(name) = made.and_then(|open| open.checked_sub(1)) {
+                    self.parts.root(&format!("@{}", self.words.at(name)));
+                }
                 continue;
             }
             let mut start = at.saturating_sub(2);
@@ -731,7 +859,12 @@ impl<'t> Reader<'t, '_> {
             match method {
                 "AddCommand" => {
                     for given in self.words.arguments(at + 1) {
-                        if let Some(child) = self
+                        let inline = literals
+                            .iter()
+                            .find(|(open, _)| given.contains(open) && *open <= given.start + 4);
+                        if let Some((_, child)) = inline {
+                            self.parts.mount(&parent, "", child);
+                        } else if let Some(child) = self
                             .literal(&holders, given.start)
                             .filter(|_| given.len() == 1)
                         {
@@ -784,6 +917,14 @@ impl<'t> Reader<'t, '_> {
                 self.parts.own(holder, word.unwrap_or(""));
             } else if persistent.contains(&key) {
                 if let Some(named) = self.callee(&value) {
+                    // The nearest one of cobra replaces those above.
+                    if key.starts_with("Persistent") {
+                        let above = Named {
+                            path: "^*".to_owned(),
+                            ..named.clone()
+                        };
+                        self.parts.guard(holder, &above, "");
+                    }
                     self.parts.guard(holder, &named, "");
                 }
             } else if before.contains(&key) {
@@ -824,18 +965,45 @@ impl<'t> Reader<'t, '_> {
 
     /// `cli.Command{Name: "x", Commands: []*cli.Command{{..}}}`: a tree in one literal.
     fn urfave(&mut self) {
+        let mut holders: FastMap<&'t str, String> = FastMap::default();
+        let literal = |reader: &Self, at: usize| {
+            let words = &reader.words;
+            let star = usize::from(words.before(at, 1) == "*");
+            words.at(at) == "cli"
+                && matches!(words.at(at + 2), "Command" | "App")
+                && words.at(at + 3) == "{"
+                // `[]*cli.Command{..}`, `func serve() *cli.Command {`
+                && !matches!(words.before(at, 1 + star), "]" | ")")
+        };
+        // `var serveCmd = &cli.Command{..}`
+        for at in 0..self.words.count() {
+            if literal(self, at) {
+                let start = at - usize::from(self.words.before(at, 1) == "&");
+                let name = start.checked_sub(if self.words.before(start, 2) == ":" {
+                    3
+                } else {
+                    2
+                });
+                let name = name.filter(|&name| {
+                    matches!(self.words.before(start, 1), "=" | ":=") && self.words.is_word(name)
+                });
+                if let Some(name) = name {
+                    holders.insert(self.words.at(name), format!("var:{at}"));
+                }
+            }
+        }
         let mut at = 0;
         while at < self.words.count() {
-            let path =
-                self.words.at(at) == "cli" && matches!(self.words.at(at + 2), "Command" | "App");
-            if path
-                && self.words.at(at + 3) == "{"
-                && self.words.before(at, 1) != "]"
-                && self.words.before(at, 2) != "]"
-            {
-                let holder = self.nameless();
+            if literal(self, at) {
+                let holder = format!("var:{at}");
                 self.parts.either(&holder);
-                self.tree(at + 3, &holder, 0);
+                let start = at - usize::from(self.words.before(at, 1) == "&");
+                if self.words.before(start, 1) == "return"
+                    && let Some(function) = self.function(at)
+                {
+                    self.parts.function(&holder, function);
+                }
+                self.tree(at + 3, &holder, 0, &holders);
                 at = self.words.behind(at + 3);
             } else {
                 at += 1;
@@ -843,7 +1011,13 @@ impl<'t> Reader<'t, '_> {
         }
     }
 
-    fn tree(&mut self, open: usize, holder: &str, depth: usize) {
+    fn tree(
+        &mut self,
+        open: usize,
+        holder: &str,
+        depth: usize,
+        holders: &FastMap<&'t str, String>,
+    ) {
         let children = self.command(open, holder, "Name", &["Before"], &[], &["Action"]);
         let Some(children) = children.filter(|_| depth < 12) else {
             return;
@@ -852,12 +1026,23 @@ impl<'t> Reader<'t, '_> {
             return;
         };
         for child in self.words.arguments(list) {
-            let Some(open) = child.clone().find(|&at| self.words.at(at) == "{") else {
+            // `serveCmd`, `serve()`
+            if let Some(known) = holders.get(self.words.at(child.start)) {
+                self.parts.mount(holder, "", known);
+                continue;
+            }
+            let open = child.clone().find(|&at| self.words.at(at) == "{");
+            let Some(open) = open.filter(|_| {
+                !self.words.is_word(child.start) || self.words.at(child.start) == "cli"
+            }) else {
+                if let Some(named) = self.callee(&child) {
+                    self.parts.mount_named(holder, "", &named);
+                }
                 continue;
             };
             let inner = self.nameless();
             self.parts.mount(holder, "", &inner);
-            self.tree(open, &inner, depth + 1);
+            self.tree(open, &inner, depth + 1, holders);
         }
     }
 }

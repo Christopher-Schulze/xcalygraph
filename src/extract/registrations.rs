@@ -63,6 +63,7 @@ impl Parts {
                 &made.note,
                 made.guards
                     .iter()
+                    .filter(|guard| !guard.path.starts_with('^'))
                     .map(|guard| guard.path.trim_start_matches('\'').trim_end_matches("()")),
             )
             .into(),
@@ -79,7 +80,25 @@ impl Parts {
         }
         let order = self.next().to_string();
         self.state(&["op", &symbol.to_string(), made.holder, &order]);
+        // `^auth`: a guard of a router that this one takes back.
+        for lifted in made
+            .guards
+            .iter()
+            .filter_map(|guard| guard.path.strip_prefix('^'))
+        {
+            self.state(&["lift", &symbol.to_string(), lifted]);
+        }
         symbol
+    }
+
+    /// The handler of an operation is the declaration that states it.
+    pub(super) fn direct(&mut self, operation: u32, handler: u32, line: u32) {
+        self.state(&[
+            "direct",
+            &operation.to_string(),
+            &handler.to_string(),
+            &line.to_string(),
+        ]);
     }
 
     /// An operation whose handler is a method that the framework calls on an object of the class:
@@ -87,12 +106,33 @@ impl Parts {
     pub(super) fn member(&mut self, facts: &mut Facts, mut made: Operation<'_>) {
         let handler = made.handler.take();
         let symbol = self.operation(facts, made);
-        if let (Some(handler), Some(line)) = (handler, self.lines.last_mut())
-            && line.starts_with(&format!("op\t{symbol}\t"))
-        {
+        let stated = format!("op\t{symbol}\t");
+        let line = self
+            .lines
+            .iter_mut()
+            .rev()
+            .find(|line| line.starts_with(&stated));
+        if let (Some(handler), Some(line)) = (handler, line) {
             line.push('\t');
             line.push_str(&handler.path);
         }
+    }
+
+    /// The template that a class gives to those that inherit it: `[Route("api/[controller]")]`.
+    #[cfg(feature = "lang-csharp")]
+    pub(super) fn template(&mut self, class: u32, template: &str) {
+        self.state(&["template", &class.to_string(), template]);
+    }
+
+    /// A router without an own prefix takes the template of the class above it.
+    #[cfg(feature = "lang-csharp")]
+    pub(super) fn inherits(&mut self, holder: &str, class: &str) {
+        self.state(&["inherits", holder, class]);
+    }
+
+    /// An option of the application or of a router of NestJS: `exclude`, `version`, `versioning`.
+    pub(super) fn option(&mut self, kind: &str, holder: &str, value: &str) {
+        self.state(&[kind, holder, value]);
     }
 
     /// `before_action :load, only: [:show]` of a class.
@@ -126,6 +166,14 @@ impl Parts {
     pub(super) fn mount(&mut self, parent: &str, prefix: &str, child: &str) {
         let order = self.next().to_string();
         self.state(&["mount", parent, prefix, &order, "=", child]);
+    }
+
+    /// What the modules of a folder export answers below the names of their folders: autoload of
+    /// Fastify. Hooks of a folder run for those inside of it too if they `cascade`.
+    #[cfg(feature = "lang-javascript")]
+    pub(super) fn folder(&mut self, parent: &str, prefix: &str, folder: &str, cascade: bool) {
+        let cascade = if cascade { "cascade" } else { "" };
+        self.state(&["folder", parent, prefix, folder, cascade]);
     }
 
     /// The same for one that another declaration makes.
@@ -203,7 +251,7 @@ impl Parts {
 /// `users.Login` as a reference of the operation.
 fn refer(facts: &mut Facts, kind: RefKind, named: &Named, symbol: u32) {
     // A name of the configuration is no symbol.
-    if named.path.starts_with('\'') {
+    if named.path.starts_with(['\'', '^']) {
         return;
     }
     // A function that a text names is found as a call is.

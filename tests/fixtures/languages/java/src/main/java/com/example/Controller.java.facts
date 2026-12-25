@@ -30,7 +30,6 @@ ref 39 Call Controller qualifier=- scope=main args=1
 ref 39 Call UserService qualifier=- scope=main args=0
 ref 39 Call list qualifier=new Controller(new UserService()) scope=main args=0
 ref 20 Value PREFIX qualifier=- scope=list
-ref 21 Call list qualifier=Controller scope=GET /PREFIX
 bind 15 "users": UserService declared scope=Controller
 bind 20 "": List declared scope=list
 bind 25 "": String declared scope=toString

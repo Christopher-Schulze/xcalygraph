@@ -193,3 +193,41 @@ fn golden_facts_match() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+/// Every file that registers something, cut in the middle: the readers walk over what is missing.
+#[test]
+fn cut_registrations_are_read() -> Result<(), Box<dyn std::error::Error>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resolve");
+    let all = cases(&root);
+    let known = all.iter().filter(|case| {
+        let inner = case.strip_prefix(&root).unwrap_or(case);
+        inner.to_string_lossy().starts_with("routes-")
+    });
+    let mut read = 0;
+    for case in known {
+        let content = fs::read(case)?;
+        let path = case.strip_prefix(&root)?.to_string_lossy().into_owned();
+        let classification = role::classify(&FileFacts {
+            path: &path,
+            size: content.len() as u64,
+            content: Some(&content),
+            cpp_sibling: false,
+        });
+        let record = FileRecord {
+            path,
+            size: content.len() as u64,
+            mtime_ns: 0,
+            identity: None,
+            hash: 0,
+            role: classification.role,
+            file_type: classification.file_type,
+        };
+        for end in (0..content.len()).step_by(content.len() / 60 + 1) {
+            let facts = extract(&record, &content[..end]);
+            assert!(facts.symbols.len() <= content.len(), "{}", record.path);
+            read += 1;
+        }
+    }
+    assert!(read > 1000, "{read}");
+    Ok(())
+}

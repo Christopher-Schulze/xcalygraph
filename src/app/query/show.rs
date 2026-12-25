@@ -676,12 +676,16 @@ fn is_selector(index: &Index, node: u32) -> bool {
         if crate::domain::graph::is_selector(index.string(symbol.name)))
 }
 
-/// A route of a framework (`POST /api/posts`) stands for its handler: whoever uses it, uses the
-/// handler.
+/// What a framework calls by a name (`POST /api/posts`, `job mail.send`) stands for its handler:
+/// whoever uses it, uses the handler.
 fn is_route(index: &Index, node: u32) -> bool {
     matches!(index.node(node), Node::Symbol(symbol)
-        if symbol.kind() == crate::domain::facts::SymKind::Op
-            && index.label(node).contains(" /"))
+    if symbol.kind() == crate::domain::facts::SymKind::Op
+        && {
+            let label = index.label(node);
+            let named = ["command ", "hook ", "job ", "schedule "];
+            label.contains(" /") || named.iter().any(|kind| label.starts_with(kind))
+        })
 }
 
 fn relation(

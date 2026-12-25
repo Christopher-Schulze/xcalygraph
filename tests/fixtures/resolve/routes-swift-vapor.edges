@@ -1,0 +1,5 @@
+App.routes -calls-> App.Auth @5
+App.routes -calls-> App.OrderController @5
+DELETE /api/orders/:id -calls-> App.OrderController.remove @7
+DELETE /api/orders/:id -uses-> App.Auth @7
+ext App Vapor 2

@@ -1,0 +1,11 @@
+GET /api/orders/<id> -calls-> bin/main.Orders._show @19
+GET /api/orders/<id> -uses-> bin/main.auth @19
+bin/main.main -calls-> bin/main.CancelCommand @10
+bin/main.main -calls-> bin/main.Orders @7
+bin/main.main -uses-> bin/main.auth @8
+command ghost -calls-> bin/main.GhostCommand.run @39
+command shop cancel -calls-> bin/main.CancelCommand.run @32
+entry bin/main.dart
+ext bin/main args 1
+ext bin/main shelf 1
+ext bin/main shelf_router 1

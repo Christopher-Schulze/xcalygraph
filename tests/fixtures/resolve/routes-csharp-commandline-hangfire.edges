@@ -1,0 +1,6 @@
+Shop.Program.Main -calls-> Shop.Jobs.Cancel @19
+Shop.Program.Main -uses-> Shop.Mailer @18
+command task cancel -calls-> Shop.Jobs.Cancel @13
+schedule 0 3 * * * -calls-> Shop.Jobs.Cleanup @17
+schedule Cron.Daily -calls-> Shop.Mailer.Send @18
+ext Shop Hangfire 1

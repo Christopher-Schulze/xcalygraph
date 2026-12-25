@@ -6,6 +6,7 @@ use super::engine::Spans;
 use super::fast::lexer::{Lexer, Tok};
 use super::paired::Paired;
 use super::registrations::{Named, Operation, Parts, adopt};
+use super::routes::CONSTANT;
 use crate::domain::facts::{Facts, SymKind};
 use crate::domain::hash::FastMap;
 use std::ops::Range;
@@ -31,6 +32,8 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let states = |word: &str| memchr::memmem::find(source.as_bytes(), word.as_bytes()).is_some();
     if ![
         "MapGet",
+        "MapMethods",
+        "UseEndpoints",
         "MapPost",
         "MapPut",
         "MapDelete",
@@ -96,6 +99,18 @@ impl<'t> Reader<'t, '_> {
             .then(|| text.trim_start_matches(['@', '$']).trim_matches('"'))
     }
 
+    /// `"/items"`, `Routes.Items`; what the program computes stands in braces.
+    fn address(&self, given: &Range<usize>) -> String {
+        if let Some(text) = self.text(given) {
+            return text.to_owned();
+        }
+        let path = self.named(given.start).path;
+        match given.len() == path.split('.').count() * 2 - 1 {
+            true => format!("{CONSTANT}{path}{CONSTANT}"),
+            false => format!("{{{path}}}"),
+        }
+    }
+
     fn named(&self, at: usize) -> Named {
         let mut end = at;
         while self.words.at(end + 1) == "." && self.words.is_word(end + 2) {
@@ -139,6 +154,13 @@ impl<'t> Reader<'t, '_> {
                     self.parts.root(&holder);
                 }
             }
+            // `app.UseEndpoints(endpoints => { endpoints.MapGet(..) })`
+            if self.words.at(at) == "UseEndpoints" && self.words.is_word(at + 2) {
+                let (scope, name) = (self.function(at), self.words.at(at + 2));
+                let holder = self.nameless();
+                self.parts.root(&holder);
+                self.routers.insert((scope, name), holder);
+            }
             if self.words.at(at + 1) == "."
                 && let Some(holder) = self.router(at)
             {
@@ -158,6 +180,9 @@ impl<'t> Reader<'t, '_> {
         let typed = ROUTERS.contains(&self.words.at(at))
             && self.words.is_word(at + 1)
             && matches!(self.words.at(at + 2), "," | ")");
+        if !typed {
+            return;
+        }
         let line = self.words.line(at);
         // An expression body starts behind the parameters: its method by the line.
         let known = (0_u32..).zip(&self.facts.symbols);
@@ -167,7 +192,7 @@ impl<'t> Reader<'t, '_> {
             })
             .map(|(at, _)| at)
             .last();
-        if let Some(method) = method.filter(|_| typed) {
+        if let Some(method) = method {
             let name = self.words.at(at + 1);
             let holder = holder_name(Some(method), name);
             self.routers.insert((Some(method), name), holder.clone());
@@ -200,17 +225,29 @@ impl<'t> Reader<'t, '_> {
                 .find(|(name, _)| *name == method)
                 .map(|(_, verb)| *verb);
             if let (Some(verb), [path, handler, ..]) = (verb, given.as_slice()) {
-                if let Some(path) = self.text(path) {
+                if self.text(path).is_some() || self.words.is_word(path.start) {
+                    let path = self.address(path);
                     // What follows guards this address alone.
                     let (guards, behind) = self.after(end);
-                    self.operation(&holder, verb, path, handler.clone(), guards, at + 1..end);
+                    self.operation(&holder, verb, &path, handler.clone(), guards, at + 1..end);
                     at = behind;
                     continue;
                 }
+            } else if let ("MapMethods", [path, verbs, handler, ..]) = (method, given.as_slice()) {
+                // `MapMethods("/x", new[] { "GET", "HEAD" }, handler)`
+                let path = self.address(path);
+                let (guards, behind) = self.after(end);
+                let verbs = verbs.clone().filter_map(|at| self.text(&(at..at + 1)));
+                for verb in verbs.collect::<Vec<_>>() {
+                    let call = at + 1..end;
+                    self.operation(&holder, verb, &path, handler.clone(), guards.clone(), call);
+                }
+                at = behind;
+                continue;
             } else if method == "MapGroup" {
-                let prefix = given.first().and_then(|it| self.text(it)).unwrap_or("");
+                let prefix = given.first().map_or(String::new(), |it| self.address(it));
                 let inner = self.nameless();
-                self.parts.mount(&holder, prefix, &inner);
+                self.parts.mount(&holder, &prefix, &inner);
                 let (guards, behind) = self.after(end);
                 for guard in guards {
                     self.parts.guard_all(&inner, &guard);
@@ -267,6 +304,12 @@ impl<'t> Reader<'t, '_> {
                     .find(|&at| self.words.at(at) == "(");
                 let Some(next) = near else { break };
                 open = next;
+            } else if method == "AllowAnonymous" {
+                found.push(Named {
+                    path: "^RequireAuthorization".to_owned(),
+                    scope: None,
+                    line: self.words.line(at + 1),
+                });
             } else if method.starts_with("Require") {
                 found.push(Named {
                     path: method.to_owned(),

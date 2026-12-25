@@ -1,0 +1,3 @@
+GET /profile -calls-> lib/router.ShopWeb.ProfileController.show @5
+GET /profile/edit -calls-> lib/router.ShopWeb.ProfileController.edit @5
+ext lib/router Phoenix 1

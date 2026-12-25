@@ -1,0 +1,1 @@
+{"name":"demo","bin":{"shop":"cli.mjs"},"dependencies":{"yargs":"^18"}}

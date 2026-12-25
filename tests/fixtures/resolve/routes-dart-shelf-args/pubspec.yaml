@@ -1,0 +1,6 @@
+name: shop
+executables:
+  shop: main
+dependencies:
+  shelf_router: ^1.1.0
+  args: ^2.5.0

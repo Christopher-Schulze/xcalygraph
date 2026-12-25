@@ -7,7 +7,6 @@ use super::fast::lexer::{Lexer, Tok};
 use super::paired::Paired;
 use super::registrations::{Named, Operation, Parts, adopt};
 use crate::domain::facts::Facts;
-use crate::domain::hash::FastMap;
 use std::ops::Range;
 
 const VERBS: [&str; 7] = ["get", "post", "put", "patch", "delete", "options", "any"];
@@ -33,16 +32,27 @@ const RESOURCE: [(&str, &str, &str); 7] = [
     ("update", "PUT", "/{}"),
     ("destroy", "DELETE", "/{}"),
 ];
+/// The same of the one resource that a name means: `Route::singleton('profile', ..)`.
+const SINGLETON: [(&str, &str, &str); 6] = [
+    ("create", "GET", "/create"),
+    ("store", "POST", ""),
+    ("show", "GET", ""),
+    ("edit", "GET", "/edit"),
+    ("update", "PUT", ""),
+    ("destroy", "DELETE", ""),
+];
 
 pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
     let states = |word: &str| memchr::memmem::find(source.as_bytes(), word.as_bytes()).is_some();
     if !SIGNALS.iter().any(|word| states(word)) && !states("apply_filters") {
         return;
     }
+    let blanked = without_comments(source);
+    let source = blanked.as_str();
     let mut reader = Reader {
         words: Paired::new(source, Lexer::new(source.as_bytes())),
         scopes: Scopes::new(spans),
-        routers: FastMap::default(),
+        routers: Vec::new(),
         parts: Parts::default(),
         facts,
         made: 0,
@@ -67,7 +77,8 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
 struct Reader<'t, 'f> {
     words: Paired<'t>,
     scopes: Scopes<'f>,
-    routers: FastMap<&'t str, String>,
+    /// Variables of Slim with the tokens in which they mean their router.
+    routers: Vec<(&'t str, Range<usize>, String)>,
     parts: Parts,
     facts: &'f mut Facts,
     made: usize,
@@ -216,7 +227,20 @@ impl<'t> Reader<'t, '_> {
         let mut found = Vec::new();
         for it in given {
             if self.words.at(it.start) == "[" {
-                found.extend(self.guards(&self.words.arguments(it.start)));
+                let mut at = it.start + 1;
+                while at < it.end {
+                    let one = at..at + 1;
+                    let class = self.class_of(&(at..it.end));
+                    if self.text(&one).is_some() {
+                        found.extend(self.guards(&[one]));
+                    } else if let Some(class) = class {
+                        found.push(self.named(class, at));
+                        while at < it.end && self.words.at(at) != "," {
+                            at += 1;
+                        }
+                    }
+                    at += 1;
+                }
             } else if let Some(class) = self.class_of(it) {
                 found.push(self.named(class, it.start));
             } else if let Some(text) = self.text(it) {
@@ -287,11 +311,20 @@ impl<'t> Reader<'t, '_> {
                 .map(|link| self.words.arguments(link.open))
         };
         let mut guards: Vec<Named> = Vec::new();
-        for link in links
-            .iter()
-            .filter(|link| link.name == "middleware" || link.name == "can")
-        {
-            guards.extend(self.guards(&self.words.arguments(link.open)));
+        for link in links {
+            let given = self.words.arguments(link.open);
+            match link.name {
+                "middleware" => guards.extend(self.guards(&given)),
+                // An ability, then its model.
+                "can" => guards.extend(self.guards(&given[..given.len().min(1)])),
+                "withoutMiddleware" => {
+                    guards.extend(self.guards(&given).into_iter().map(|mut guard| {
+                        guard.path = format!("^{}", guard.path.trim_start_matches('\''));
+                        guard
+                    }));
+                }
+                _ => {}
+            }
         }
         let prefix = of("prefix")
             .and_then(|given| self.text(given.first()?))
@@ -403,9 +436,28 @@ impl<'t> Reader<'t, '_> {
                     }
                     base.push_str(part);
                 }
-                for (method, verb, rest) in RESOURCE {
+                let has = |name: &str| links.iter().any(|link| link.name == name);
+                let single = link.name == "singleton";
+                let (creates, destroys) =
+                    (has("creatable"), has("creatable") || has("destroyable"));
+                let shallow = has("shallow");
+                let table = if single { &SINGLETON[..] } else { &RESOURCE };
+                for &(method, verb, rest) in table {
                     let listed = only.as_ref().is_none_or(|only| only.contains(&method));
+                    let asked = match method {
+                        "create" | "store" => creates,
+                        "destroy" => destroys,
+                        _ => true,
+                    };
+                    // One member of a shallow resource needs nothing in front.
+                    let one = matches!(method, "show" | "edit" | "update" | "destroy");
+                    let base = if shallow && one {
+                        nested[nested.len() - 1].as_str()
+                    } else {
+                        base.as_str()
+                    };
                     if !listed
+                        || single && !asked
                         || except.contains(&method)
                         || api && matches!(method, "create" | "edit")
                     {
@@ -484,20 +536,26 @@ impl<'t> Reader<'t, '_> {
                 });
                 if makes {
                     self.parts.root(name);
-                    self.routers.insert(name, name.to_owned());
+                    let known = self.routers.iter().any(|(known, ..)| *known == name);
+                    if !known {
+                        let whole = 0..self.words.count();
+                        self.routers.push((name, whole, name.to_owned()));
+                    }
                 }
             } else if self.words.at(at + 2) == "-"
-                && let Some(holder) = self.routers.get(name).cloned()
+                && let Some(holder) = self.router(name, at)
             {
                 self.slim_calls(&holder, at + 2, at);
-            } else if matches!(
-                self.words.before(at, 1),
-                "RouteCollectorProxy" | "RouteCollectorProxyInterface" | "App"
-            ) && !self.routers.contains_key(name)
-            {
-                // The parameter of a group is known when its group is read.
             }
         }
+    }
+
+    /// The router that a variable means at a token: that of the innermost group.
+    fn router(&self, name: &str, at: usize) -> Option<String> {
+        let mut known = self.routers.iter().rev();
+        known
+            .find(|(own, range, _)| *own == name && range.contains(&at))
+            .map(|(.., holder)| holder.clone())
     }
 
     fn slim_calls(&mut self, holder: &str, behind: usize, start: usize) {
@@ -530,7 +588,7 @@ impl<'t> Reader<'t, '_> {
                     .find(|&at| self.words.at(at) == "$")
                     .map(|at| self.words.at(at + 1));
                 if let Some(parameter) = parameter.filter(|_| self.is_code(body)) {
-                    self.routers.insert(parameter, inner);
+                    self.routers.push((parameter, body.clone(), inner));
                 }
             }
             "map" => {
@@ -575,6 +633,7 @@ impl<'t> Reader<'t, '_> {
     /// Hooks, shortcodes and REST routes of WordPress; commands and schedules of Laravel.
     fn calls(&mut self, signatures: bool) {
         let mut rooted = false;
+        let mut scheduled: Vec<&str> = Vec::new();
         for at in 0..self.words.count() {
             if signatures
                 && self.words.at(at) == "signature"
@@ -583,8 +642,16 @@ impl<'t> Reader<'t, '_> {
             {
                 self.artisan(at);
             }
-            if self.words.at(at) == "Schedule"
-                && self.words.at(at + 1) == ":"
+            // `Schedule::command(..)`, `$schedule->command(..)` with `Schedule $schedule`
+            let facade = self.words.at(at) == "Schedule" && self.words.at(at + 1) == ":";
+            let handed = self.words.before(at, 1) == "$"
+                && self.words.at(at + 1) == "-"
+                && scheduled.contains(&self.words.at(at));
+            if self.words.at(at) == "Schedule" && self.words.at(at + 1) == "$" {
+                scheduled.push(self.words.at(at + 2));
+            }
+            if (facade || handed)
+                && matches!(self.words.at(at + 3), "command" | "job")
                 && self.words.at(at + 4) == "("
             {
                 self.schedule(at);
@@ -682,16 +749,25 @@ impl<'t> Reader<'t, '_> {
                     guard
                 })
                 .collect();
-            let methods = of("methods").map_or(vec!["GET"], |value| match self.text(&value) {
-                Some(text) => text.split([',', '|']).map(str::trim).collect(),
-                None => match self.words.at(value.end - 1) {
-                    "READABLE" => vec!["GET"],
-                    "CREATABLE" => vec!["POST"],
-                    "EDITABLE" => vec!["PUT"],
-                    "DELETABLE" => vec!["DELETE"],
-                    _ => vec!["ANY"],
-                },
-            });
+            let mut methods = Vec::new();
+            for at in of("methods").unwrap_or(0..0) {
+                match (self.text(&(at..at + 1)), self.words.at(at)) {
+                    (Some(text), _) => methods.extend(text.split([',', '|']).map(str::trim)),
+                    (None, "READABLE") => methods.push("GET"),
+                    (None, "CREATABLE") => methods.push("POST"),
+                    (None, "EDITABLE") => methods.extend(["POST", "PUT", "PATCH"]),
+                    (None, "DELETABLE") => methods.push("DELETE"),
+                    (None, "ALLMETHODS") => methods.push("ANY"),
+                    _ => {}
+                }
+            }
+            if methods.is_empty() {
+                methods.push(if of("methods").is_some() {
+                    "ANY"
+                } else {
+                    "GET"
+                });
+            }
             for method in methods {
                 let path = format!(
                     "/{}/{}",
@@ -713,7 +789,23 @@ impl<'t> Reader<'t, '_> {
         let name = self
             .text(&(at + 2..at + 3))
             .and_then(|text| text.split_whitespace().next());
-        if let (Some(name), Some(class)) = (name, self.own_class(at)) {
+        // A property of a command, no local of a method.
+        let mut scope = self.scopes.at(self.words.start(at));
+        while let Some(symbol) =
+            scope.filter(|&it| !self.facts.symbols[it as usize].kind().is_type())
+        {
+            if self.facts.symbols[symbol as usize].kind().is_callable() {
+                return;
+            }
+            scope = self.facts.symbols[symbol as usize].parent;
+        }
+        let commands = scope.is_some_and(|class| {
+            let above = self.facts.symbols[class as usize]
+                .signature
+                .split_once("extends");
+            above.is_some_and(|(_, above)| above.contains("Command"))
+        });
+        if let (Some(name), Some(class)) = (name.filter(|_| commands), self.own_class(at)) {
             let handler = self.named(format!("{class}.handle"), at);
             let line = self.words.line(at);
             self.parts.root("artisan");
@@ -736,9 +828,19 @@ impl<'t> Reader<'t, '_> {
     /// `Schedule::command(Cleanup::class)->dailyAt('03:00')`.
     fn schedule(&mut self, at: usize) {
         let given = self.words.arguments(at + 4);
-        let Some(class) = given.first().and_then(|it| self.class_of(it)) else {
+        let Some(first) = given.first() else { return };
+        let class = self.class_of(first).or_else(|| {
+            // `new SendReport`
+            let start = first.start + 1;
+            (self.words.at(first.start) == "new" && self.words.is_word(start))
+                .then(|| self.class(start).0)
+        });
+        let command = self
+            .text(first)
+            .and_then(|text| text.split_whitespace().next());
+        if class.is_none() && command.is_none() {
             return;
-        };
+        }
         let (links, end) = self.links(self.words.behind(at + 4));
         let when: Vec<String> = links
             .iter()
@@ -750,22 +852,48 @@ impl<'t> Reader<'t, '_> {
                     .to_owned()
             })
             .collect();
-        let handler = self.named(format!("{class}.handle"), at);
+        let handler = class.map(|class| self.named(format!("{class}.handle"), at));
         let lines = self.words.line(at)..self.words.line(end - 1);
+        let line = lines.start;
         self.parts.root("schedule");
-        self.parts.operation(
+        let symbol = self.parts.operation(
             self.facts,
             Operation {
                 kind: "schedule",
                 path: &when.join(" "),
                 holder: "schedule",
-                handler: Some(handler),
+                handler,
                 guards: Vec::new(),
                 note: String::new(),
                 lines,
             },
         );
+        if let Some(command) = command {
+            let name = format!("command artisan {command}");
+            self.parts.raise(&name, Some(symbol), line);
+        }
     }
+}
+
+/// The source with blanks for its `#` comments, which only PHP has; `#[` opens an attribute.
+fn without_comments(source: &str) -> String {
+    let mut made = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let comment = memchr::memchr_iter(b'#', line.as_bytes()).find(|&at| {
+            let before = line[..at].trim_end();
+            !line[at..].starts_with("#[")
+                && (before.is_empty() || before.ends_with([';', '{', '}', ',', '(']))
+        });
+        match comment {
+            Some(at) => {
+                made.push_str(&line[..at]);
+                let rest = line[at..].bytes();
+                made.extend(rest.map(|byte| if byte == b'\n' { '\n' } else { ' ' }));
+            }
+            None => made.push_str(line),
+        }
+    }
+    made
 }
 
 /// An operation whose handler and lines follow.

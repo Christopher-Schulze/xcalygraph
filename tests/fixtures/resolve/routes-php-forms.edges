@@ -1,0 +1,30 @@
+App.Console.Kernel.schedule -uses-> App.Console.Cleanup @23
+GET /comments/{comment} -calls-> App.Http.PageController.show @12
+GET /open -calls-> App.Http.PageController.show @8
+GET /photos/{photo}/comments -calls-> App.Http.PageController.index @12
+GET /profile -calls-> App.Http.PageController.show @11
+GET /profile/edit -calls-> App.Http.PageController.edit @11
+GET /users/outer -calls-> list_users @11
+GET /users/{id}/inner -calls-> show_user @9
+GET /wp-json/shop/v1/orders -calls-> show_user @19
+PATCH /wp-json/shop/v1/edit -calls-> list_users @23
+POST /wp-json/shop/v1/edit -calls-> list_users @23
+POST /wp-json/shop/v1/orders -calls-> show_user @19
+PUT /pages/{page} -calls-> App.Http.PageController.update @9
+PUT /profile -calls-> App.Http.PageController.update @11
+PUT /wp-json/shop/v1/edit -calls-> list_users @23
+command artisan shop:cleanup -calls-> App.Console.Cleanup.handle @11
+file:routes/web.php -imports-> file:app/Http/PageController.php @3
+file:routes/web.php -uses-> App.Http.PageController @8
+route photos.comments -calls-> App.Http.PageController.index @12
+route photos.comments -calls-> App.Http.PageController.show @12
+route profile -calls-> App.Http.PageController.edit @11
+route profile -calls-> App.Http.PageController.show @11
+route profile -calls-> App.Http.PageController.update @11
+schedule daily -calls-> App.Console.Cleanup.handle @23
+schedule hourly -calls-> command artisan shop:cleanup @24
+ext App.Console Illuminate\Console 1
+ext App.Console Illuminate\Console\Scheduling 1
+ext . Illuminate\Support\Facades 1
+ext . Slim\Factory 1
+ext . Slim\Routing 1

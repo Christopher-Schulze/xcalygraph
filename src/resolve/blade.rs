@@ -408,6 +408,9 @@ impl<'a> Index<'a> {
     /// The class of the signed-in user, `Auth::user()` and `$request->user()`: `User` of the
     /// application.
     pub(super) fn laravel_user(&self, file: u32, receiver: &str) -> Option<Ids> {
+        if self.file_type(file) != Some(FileType::Php) {
+            return None;
+        }
         let written: String = receiver
             .chars()
             .filter(|ch| !matches!(ch, ' ' | '?' | '\\' | '\n'))
@@ -416,7 +419,7 @@ impl<'a> Index<'a> {
             written.as_str(),
             "Auth::user()" | "auth()->user()" | "request()->user()" | "$request->user()"
         );
-        if !user || self.file_type(file) != Some(FileType::Php) {
+        if !user {
             return None;
         }
         let mut found: Ids = self

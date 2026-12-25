@@ -13,7 +13,7 @@ namespace App.Web
             this.repository = repository;
         }
 
-        [HttpGet]
+        [HttpGet("users")]
         public string Get(int id)
         {
             Row? row = repository.Find(id);

@@ -340,13 +340,11 @@ pub fn literal_paths(text: &str, facts: &mut Facts) {
         .collect();
     for (index, line) in text.lines().enumerate() {
         let number = index as u32 + 1;
-        if imported.contains(&number) {
+        // Every path has an extension.
+        if memchr::memchr(b'.', line.as_bytes()).is_none() || imported.contains(&number) {
             continue;
         }
         let mut path_literal = |literal: &str| {
-            if !is_path_literal(literal) {
-                return;
-            }
             let scope = facts
                 .symbols
                 .iter()
@@ -371,7 +369,12 @@ pub fn literal_paths(text: &str, facts: &mut Facts) {
             if is_path_literal(literal) {
                 path_literal(literal);
             } else {
-                for_each_quoted(literal, |nested, _| path_literal(nested.trim()));
+                for_each_quoted(literal, |nested, _| {
+                    let nested = nested.trim();
+                    if is_path_literal(nested) {
+                        path_literal(nested);
+                    }
+                });
             }
         });
     }
@@ -384,7 +387,7 @@ fn for_each_quoted(line: &str, mut emit: impl FnMut(&str, &str)) {
     while index < bytes.len() {
         let byte = bytes[index];
         if matches!(byte, b'"' | b'\'' | b'`') {
-            if let Some(end) = line[index + 1..].find(byte as char) {
+            if let Some(end) = memchr::memchr(byte, &bytes[index + 1..]) {
                 emit(&line[index + 1..index + 1 + end], &line[..index]);
                 index += end + 2;
                 continue;
@@ -411,16 +414,14 @@ fn is_path_literal(literal: &str) -> bool {
     let Some((stem, extension)) = literal.rsplit_once('.') else {
         return false;
     };
-    let plain = literal
-        .chars()
-        .all(|ch| ch.is_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '@' | '+'));
+    let plain = |ch: char| ch.is_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-' | '@' | '+');
     (3..=200).contains(&literal.len())
-        && plain
         && !stem.is_empty()
         && !stem.ends_with('/')
         && (1..=5).contains(&extension.len())
         && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
         && extension.chars().any(|ch| ch.is_ascii_alphabetic())
+        && literal.chars().all(plain)
         && (stem.contains('/')
             || REFERENCED_EXTENSIONS
                 .iter()

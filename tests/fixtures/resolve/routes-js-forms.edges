@@ -1,0 +1,61 @@
+GET /admin/panel -calls-> express/app.home @12
+GET /admin/panel -uses-> express/auth.auth @12
+GET /api/items -calls-> hono/app.list @6
+GET /api/v1/users -calls-> express/users.show @12
+GET /files/:name -calls-> express/files.read @2
+GET /ghost -calls-> express/users.show @7
+GET /health -calls-> hono/app.health @5
+GET /late -calls-> express/late.late @3
+GET /public -calls-> express/app.home @11
+GET /v1/orders -calls-> fastify/app.show @9
+GET /x -calls-> fastify/app.show @5
+GET /x -uses-> fastify/app.auth @5
+POST /api/items -calls-> hono/app.create @6
+POST /api/v1/users -calls-> express/users.create @13
+PURGE /cache -calls-> hono/app.purge @7
+cli/cli.worker -uses-> cli/cli.jobs @11
+command tool sync -calls-> cli/cli.sync @7
+command tool sync -uses-> cli/cli.load @7
+express/late.module.exports -uses-> express/late.late @3
+express/users.Users.constructor -uses-> express/users.show @7
+fastify/app.orders -uses-> fastify/app.show @9
+file:cli/cli.js -calls-> cli/cli.wrap @7
+file:cli/cli.js -uses-> cli/cli.load @6
+file:cli/cli.js -uses-> cli/cli.program @6
+file:cli/cli.js -uses-> cli/cli.report @6
+file:cli/cli.js -uses-> cli/cli.sync @7
+file:express/app.js -imports-> file:express/auth.js @4
+file:express/app.js -imports-> file:express/paths.js @2
+file:express/app.js -imports-> file:express/users.js @3
+file:express/app.js -uses-> express/app.app @8
+file:express/app.js -uses-> express/app.home @11
+file:express/app.js -uses-> express/app.v @9
+file:express/app.js -uses-> express/auth.auth @10
+file:express/app.js -uses-> express/paths.API_PREFIX @8
+file:express/app.js -uses-> express/users.router @8
+file:express/files.js -uses-> express/files.router @2
+file:express/paths.js -uses-> express/paths.API_PREFIX @2
+file:express/users.js -calls-> express/users.show @12
+file:express/users.js -calls-> express/users.wrap @13
+file:express/users.js -imports-> file:express/db.js @2
+file:express/users.js -uses-> express/users.create @13
+file:express/users.js -uses-> express/users.router @12
+file:fastify/app.js -uses-> fastify/app.PREFIX @6
+file:fastify/app.js -uses-> fastify/app.auth @5
+file:fastify/app.js -uses-> fastify/app.fastify @4
+file:fastify/app.js -uses-> fastify/app.orders @6
+file:fastify/app.js -uses-> fastify/app.shape @4
+file:fastify/app.js -uses-> fastify/app.show @5
+file:hono/app.ts -uses-> hono/app.api @6
+file:hono/app.ts -uses-> hono/app.app @5
+file:hono/app.ts -uses-> hono/app.create @6
+file:hono/app.ts -uses-> hono/app.health @5
+file:hono/app.ts -uses-> hono/app.list @6
+file:hono/app.ts -uses-> hono/app.purge @7
+hono/app.api -uses-> hono/app.app @4
+ext cli/cli bullmq 1
+ext cli/cli commander 1
+ext cli/cli worker_threads 1
+ext express/app express 1
+ext express/users express 1
+ext hono/app hono 1
