@@ -63,7 +63,7 @@ pub(super) fn extract(
     parsed
 }
 
-fn script_blocks(text: &str) -> Vec<Range<usize>> {
+pub(super) fn script_blocks(text: &str) -> Vec<Range<usize>> {
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
     let mut blocks = Vec::new();
@@ -276,7 +276,7 @@ fn is_javascript_mime_type(value: &str) -> bool {
         .any(|mime_type| essence.eq_ignore_ascii_case(mime_type))
 }
 
-fn merge_script(
+pub(super) fn merge_script(
     parsed: &mut engine::Parsed,
     mut script: engine::Parsed,
     line_offset: u32,
@@ -394,7 +394,7 @@ fn offset_byte(byte: u32, offset: u32) -> u32 {
         .unwrap_or(crate::domain::facts::NO_BYTE)
 }
 
-fn line_offset(text: &str, byte_offset: usize) -> u32 {
+pub(super) fn line_offset(text: &str, byte_offset: usize) -> u32 {
     u32::try_from(
         text.as_bytes()[..byte_offset]
             .iter()

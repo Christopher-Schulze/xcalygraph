@@ -7,9 +7,9 @@
 
 use super::engine::Parsed;
 use super::engine::Spans;
-use super::fast::lexer::{Tok, Token};
+use super::fast::lexer::Tok;
+use super::paired::Paired;
 use super::php_values::lex;
-use super::token_text::TokenText;
 use crate::domain::corpus::FileRecord;
 use crate::domain::facts::{
     BLADE_NAME, Facts, NO_ARITY, NO_BYTE, Ref, RefKind, SourceIdentity, SourceIdentityKind,
@@ -465,7 +465,7 @@ impl<'t> Reader<'t> {
     /// Arguments or a bound attribute, as far as they are PHP.
     fn value(&mut self, from: usize, to: usize) {
         let code = Code::new(self.text.get(from..to).unwrap_or(""));
-        if Arguments::new(&code, 0..code.words.tokens.len()).is_php() {
+        if Arguments::all(&code).is_php() {
             self.copy(" [", from, to, "];");
         }
     }
@@ -616,7 +616,7 @@ impl<'t> Reader<'t> {
     fn called(&mut self, name: &str, at: usize, from: usize, to: usize) {
         let text = &self.text[from..to];
         let code = Code::new(text);
-        let arguments = Arguments::new(&code, 0..code.words.tokens.len());
+        let arguments = Arguments::all(&code);
         let first = arguments.text(0);
         let line = |start: usize| from + start;
         // `Blade::directive('include', ..)` can replace one of Laravel.
@@ -712,73 +712,33 @@ fn camel_case(name: &str) -> String {
 }
 
 /// PHP code with the partner of every bracket.
-struct Code<'t> {
-    words: TokenText<'t>,
-    /// Index of the other bracket of a pair; the end for one that nothing closes.
-    partner: Vec<u32>,
+struct Code<'t>(Paired<'t>);
+
+impl<'t> std::ops::Deref for Code<'t> {
+    type Target = Paired<'t>;
+
+    fn deref(&self) -> &Paired<'t> {
+        &self.0
+    }
 }
 
 impl<'t> Code<'t> {
     fn new(text: &'t str) -> Self {
-        let tokens: Vec<Token> = lex(text)
-            .into_iter()
-            .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
-            .collect();
-        let mut partner = vec![tokens.len() as u32; tokens.len()];
-        let mut open: Vec<usize> = Vec::new();
-        for (at, token) in tokens.iter().enumerate() {
-            match text.as_bytes()[token.start as usize] {
-                _ if token.kind != Tok::Punct => {}
-                b'(' | b'[' | b'{' => open.push(at),
-                b')' | b']' | b'}' => {
-                    if let Some(open) = open.pop() {
-                        partner[open] = at as u32;
-                        partner[at] = open as u32;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Self {
-            words: TokenText { text, tokens },
-            partner,
-        }
-    }
-
-    fn at(&self, index: usize) -> &'t str {
-        self.words.at(index)
-    }
-
-    fn before(&self, index: usize, steps: usize) -> &'t str {
-        index.checked_sub(steps).map_or("", |index| self.at(index))
-    }
-
-    fn start(&self, index: usize) -> usize {
-        self.words.tokens[index].start as usize
-    }
-
-    /// Behind the bracket that closes the one at `open`.
-    fn behind(&self, open: usize) -> usize {
-        self.partner
-            .get(open)
-            .map_or(self.words.tokens.len(), |&close| close as usize + 1)
-            .min(self.words.tokens.len())
+        Self(Paired::new(text, lex(text).into_iter()))
     }
 
     /// The arguments of the call with its `(` at `open`.
     fn arguments(&self, open: usize) -> Arguments<'_, 't> {
-        let close = self.partner.get(open).map_or(open, |&at| at as usize);
-        Arguments::new(self, open + 1..close)
+        Arguments {
+            code: self,
+            parts: self.0.arguments(open),
+        }
     }
 
     /// The text of a plain string token.
     fn string(&self, index: usize) -> Option<&'t str> {
-        let word = self.at(index);
-        let quoted = |mark: char| {
-            word.strip_prefix(mark)
-                .and_then(|rest| rest.strip_suffix(mark))
-        };
-        quoted('\'').or_else(|| quoted('"').filter(|text| !text.contains(['$', '{'])))
+        let (quote, text) = self.quoted(index)?;
+        (quote == '\'' || quote == '"' && !text.contains(['$', '{'])).then_some(text)
     }
 }
 
@@ -790,24 +750,12 @@ struct Arguments<'c, 't> {
 }
 
 impl<'c, 't> Arguments<'c, 't> {
-    fn new(code: &'c Code<'t>, range: std::ops::Range<usize>) -> Self {
-        let mut parts = Vec::new();
-        let (mut start, mut at) = (range.start, range.start);
-        while at < range.end {
-            match code.at(at) {
-                "(" | "[" | "{" => at = code.behind(at),
-                "," => {
-                    parts.push(start..at);
-                    at += 1;
-                    start = at;
-                }
-                _ => at += 1,
-            }
+    /// The arguments that the whole code is.
+    fn all(code: &'c Code<'t>) -> Self {
+        Self {
+            code,
+            parts: code.parts(0..code.count()),
         }
-        if start < range.end {
-            parts.push(start..range.end);
-        }
-        Self { code, parts }
     }
 
     fn at(&self, index: usize) -> &'t str {
@@ -837,7 +785,7 @@ impl<'c, 't> Arguments<'c, 't> {
                 "(" | "[" | "{" => {
                     // `f('a')`, `$rows['a']`, `'a.' . ($x ? 'b' : 'c')`
                     let word = at > part.start
-                        && self.code.words.is_word(at - 1)
+                        && self.code.is_word(at - 1)
                         && !matches!(before, "match" | "return");
                     let behind = self.code.behind(at);
                     let value = word
@@ -949,7 +897,7 @@ impl<'c, 't> Arguments<'c, 't> {
         let part = self.parts.get(index)?;
         (part.len() > 3 && self.at(part.end - 1) == "class" && self.at(part.end - 2) == ":").then(
             || {
-                let text = self.code.words.text;
+                let text = self.code.text;
                 text[self.code.start(part.start)..self.code.start(part.end - 3)].trim()
             },
         )
@@ -995,7 +943,7 @@ impl<'c, 't> Arguments<'c, 't> {
         self.parts.iter().all(|part| {
             let mut at = part.start;
             while at < part.end {
-                let word = |at: usize| at < part.end && self.code.words.is_word(at);
+                let word = |at: usize| at < part.end && self.code.is_word(at);
                 let known = |at: usize| KEYWORDS.contains(&self.at(at));
                 match self.at(at) {
                     "{" if at == part.start => return false,
@@ -1033,7 +981,7 @@ pub(super) fn php(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
         declares: path.starts_with("routes/") || path.contains("/routes/"),
     };
     let mut data = Vec::new();
-    let count = code.words.tokens.len();
+    let count = code.count();
     for at in 0..count {
         if code.at(at + 1) == "(" {
             code.call(at, facts, &mut data);
@@ -1121,7 +1069,7 @@ impl<'t> Php<'t> {
     }
 
     fn line(&self, byte: usize) -> u32 {
-        let tokens = &self.words.tokens;
+        let tokens = &self.tokens;
         let known = &tokens[tokens
             .partition_point(|token| (token.start as usize) <= byte)
             .saturating_sub(1)];

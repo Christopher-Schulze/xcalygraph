@@ -889,7 +889,8 @@ fn module_of(map: &ModuleMap, record: &FileRecord, facts: Option<&Facts>) -> Mod
             | FileType::JavaScript
             | FileType::Vue
             | FileType::Svelte
-            | FileType::Astro,
+            | FileType::Astro
+            | FileType::Ejs,
         ) if extracted_code => {
             let key = super::js::module_key(&record.path);
             ModuleInfo {

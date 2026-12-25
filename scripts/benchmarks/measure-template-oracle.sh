@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
 # Measure the relations of templates against readers that use the parser of their language.
-# Usage: scripts/benchmarks/measure-template-oracle.sh blade CORPUS_OR_DIRECTORY...
+# Usage: scripts/benchmarks/measure-template-oracle.sh blade|ejs CORPUS_OR_DIRECTORY...
 #   CORPUS: a name in .cache/edge-baseline/roots.tsv (laravel.io for Blade). `blade-uses.php` reads
-#   the views and the PHP around them with nikic/php-parser and the rules of Laravel, nothing of the
-#   project runs; `score-templates.py` compares the relations.
+#   the views and the PHP around them with nikic/php-parser and the rules of Laravel, `ejs-uses.mjs`
+#   the templates with the tokenizer of EJS and the scripts with Babel; nothing of the project runs.
+#   `score-templates.py` compares the relations.
 #   Output: .cache/template-oracle/run.*/ with NAME.uses.tsv, NAME.edges.tsv, NAME.incorrect.tsv and
 #   NAME.missed.tsv; the summary goes to stdout. The parsers stay in .cache/template-oracle/tools.
-# Requires: PHP with Composer, python3 and Cargo for the edge dumper.
+# Requires: python3, Cargo for the edge dumper, PHP with Composer for Blade, Bun for EJS.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
-if (( $# < 2 )) || [[ "$1" != blade ]]; then
-  echo "usage: measure-template-oracle.sh blade CORPUS_OR_DIRECTORY..." >&2
+if (( $# < 2 )) || [[ "$1" != blade && "$1" != ejs ]]; then
+  echo "usage: measure-template-oracle.sh blade|ejs CORPUS_OR_DIRECTORY..." >&2
   exit 2
 fi
 readonly LANGUAGE="$1"
 shift
-for tool in php composer; do
+needed=(php composer)
+[[ "${LANGUAGE}" == ejs ]] && needed=(bun)
+for tool in "${needed[@]}"; do
   [[ -n "$(command -v "${tool}")" ]] || { echo "measure-template-oracle.sh: ${tool} is required" >&2; exit 1; }
 done
 cd "${REPO_ROOT}"
@@ -32,7 +35,11 @@ print(found[0] if len(found) == 1 else "")')"
 
 readonly TOOLS="${REPO_ROOT}/.cache/template-oracle/tools/${LANGUAGE}"
 mkdir -p "${TOOLS}"
-if [[ ! -f "${TOOLS}/vendor/autoload.php" ]]; then
+if [[ "${LANGUAGE}" == ejs ]]; then
+  if [[ ! -d "${TOOLS}/node_modules/@babel/parser" ]]; then
+    (cd "${TOOLS}" && bun add --exact --ignore-scripts --silent ejs@7.0.2 @babel/parser@8.1.9)
+  fi
+elif [[ ! -f "${TOOLS}/vendor/autoload.php" ]]; then
   composer --working-dir="${TOOLS}" --no-interaction --quiet --no-scripts --no-plugins require \
     nikic/php-parser:5.10.0 illuminate/view:13.49.0 illuminate/database:13.49.0 illuminate/pagination:13.49.0
 fi
@@ -49,9 +56,15 @@ for corpus in "$@"; do
   root="$(cd "${root}" && /bin/pwd -P)"
   name="${WORK}/$(basename "${corpus}")"
   echo "${corpus}"
-  php scripts/benchmarks/blade-uses.php "${TOOLS}/vendor/autoload.php" "${root}" "${name}" > "${name}.log"
+  if [[ "${LANGUAGE}" == ejs ]]; then
+    suffix=.ejs
+    bun scripts/benchmarks/ejs-uses.mjs "${TOOLS}/node_modules" "${root}" "${name}" > "${name}.log"
+  else
+    suffix=.blade.php
+    php scripts/benchmarks/blade-uses.php "${TOOLS}/vendor/autoload.php" "${root}" "${name}" > "${name}.log"
+  fi
   SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${name}.edges.tsv" \
     "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
-  python3 -I scripts/benchmarks/score-templates.py "${name}.uses.tsv" "${name}.edges.tsv" .blade.php \
+  python3 -I scripts/benchmarks/score-templates.py "${name}.uses.tsv" "${name}.edges.tsv" "${suffix}" \
     "${name}.incorrect.tsv" "${name}.missed.tsv" lang,config
 done

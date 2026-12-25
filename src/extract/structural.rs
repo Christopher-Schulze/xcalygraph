@@ -1,5 +1,5 @@
 //! Structural languages (`docs/documentation.md`, Corpus model and Facts): symbols, includes and calls from line
-//! patterns for EJS, Jinja, COBOL and XAML. Includes are path
+//! patterns for Jinja, COBOL and XAML. Includes are path
 //! references to the included file; calls resolve by unique name (inferred).
 
 use crate::domain::name::Name;
@@ -13,7 +13,6 @@ use crate::domain::filetype::FileType;
 pub fn extract(file_type: FileType, path: &str, content: &[u8]) -> Facts {
     let text = String::from_utf8_lossy(content);
     let mut facts = match file_type {
-        FileType::Ejs => ejs(&text),
         FileType::Jinja => jinja(&text),
         FileType::Cobol => cobol(&text),
         FileType::Xaml => xaml(path, &text),
@@ -75,32 +74,6 @@ fn push_ref(facts: &mut Facts, kind: RefKind, name: &str, qualifier: Option<&str
 /// Line (1-based) of a byte offset.
 fn line_of(text: &str, offset: usize) -> u32 {
     text[..offset.min(text.len())].matches('\n').count() as u32 + 1
-}
-
-/// EJS: `include('partials/header')` (and the legacy `include partials/header`) as path
-/// references relative to the template, `.ejs` implied.
-fn ejs(text: &str) -> Facts {
-    static INCLUDE: OnceLock<Option<Regex>> = OnceLock::new();
-    let mut facts = Facts::default();
-    let Some(include) = regex(&INCLUDE, r#"include\(?\s*['"]?([\w./\-]+)['"]?"#) else {
-        return facts;
-    };
-    for found in include.captures_iter(text) {
-        let Some(name) = found.get(1) else { continue };
-        let target = if name.as_str().ends_with(".ejs") {
-            name.as_str().to_owned()
-        } else {
-            format!("{}.ejs", name.as_str())
-        };
-        push_ref(
-            &mut facts,
-            RefKind::Path,
-            &target,
-            None,
-            line_of(text, name.start()),
-        );
-    }
-    facts
 }
 
 struct Opening {
@@ -429,11 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn ejs_and_jinja_templates() {
-        let (_, refs) = summary(&ejs(
-            "<%- include('partials/header') %>\n<% include footer %>\n",
-        ));
-        assert_eq!(refs, ["1 Path partials/header.ejs", "2 Path footer.ejs"]);
+    fn jinja_templates() {
         let (symbols, refs) = summary(&jinja(
             "{% extends \"base.html\" %}\n{% import 'macros.html' as m %}\n{% block content %}\n{{ m.card(item) }}\n{% macro row(x) %}{{ x }}{% endmacro %}\n{% endblock %}\n",
         ));

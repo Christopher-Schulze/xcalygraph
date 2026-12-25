@@ -1,0 +1,13 @@
+<%- include('partials/header', { title: `${title} äöü` }) %>
+<%# include('partials/footer') %>
+<%% include('partials/footer') %>
+<% if (names.includes('partials/footer')) { %><b><%= format.price(items[0]) %></b><% } %>
+<%_ function twice(value) { return value * 2; } _%>
+<%= twice(4) %> <%= locals.shout('a') -%>
+<% items.forEach((shout) => { %><%= shout('x') %><% }) %>
+<%- include(dynamic) %>
+<button onclick="toggle()">x</button>
+<script>
+  function toggle() { show(<%= items.length %>); }
+  const show = (count) => count;
+</script>

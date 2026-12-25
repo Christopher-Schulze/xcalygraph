@@ -1,0 +1,1 @@
+{"name": "cases", "dependencies": {"express": "^5.0.0", "ejs": "^3.1.10", "express-ejs-layouts": "^2.5.1"}}

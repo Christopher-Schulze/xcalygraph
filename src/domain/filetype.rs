@@ -205,7 +205,7 @@ impl FileType {
     pub const fn family(self) -> Self {
         use FileType::*;
         match self {
-            JavaScript | Vue | Svelte | Astro => TypeScript,
+            JavaScript | Vue | Svelte | Astro | Ejs => TypeScript,
             Cpp | ObjC => C,
             Kotlin | Scala | Groovy => Java,
             VbNet | Razor => CSharp,
@@ -325,7 +325,7 @@ impl FileType {
     pub const fn class(self) -> Class {
         use FileType::*;
         match self {
-            Ejs | Jinja | Cobol | Xaml => Class::Structural,
+            Jinja | Cobol | Xaml => Class::Structural,
             Json | Yaml | Toml | Xml | Ini | Properties | Proto | GraphQl | Dockerfile | Make
             | EnvExample => Class::Config,
             Markdown | Text | Rst | Org | AsciiDoc | Tex | Html | Pdf | Docx | Xlsx | Pptx

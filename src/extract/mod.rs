@@ -43,6 +43,8 @@ mod declared_names;
 ))]
 mod declared_parts;
 mod documents;
+#[cfg(feature = "lang-javascript")]
+mod ejs;
 pub mod engine;
 #[cfg(any(
     feature = "lang-bash",
@@ -115,6 +117,8 @@ mod markup;
 mod narrowing;
 #[cfg(feature = "lang-ocaml")]
 mod ocaml_scopes;
+#[cfg(any(feature = "lang-javascript", feature = "lang-php"))]
+mod paired;
 #[cfg(feature = "lang-pascal")]
 mod pascal_values;
 #[cfg(feature = "lang-php")]
@@ -197,7 +201,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 323;
+const EXTRACTION_VERSION: u32 = 324;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -259,6 +263,15 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         let imports = std::mem::take(&mut parsed.facts.imports);
         assets::literal_paths(&text, &mut parsed.facts);
         parsed.facts.imports = imports;
+        parsed.facts.lines = count_lines(content);
+        return parsed;
+    }
+    #[cfg(feature = "lang-javascript")]
+    if record.file_type == Some(FileType::Ejs) && record.role != Role::Gen {
+        let mut parsed = ejs::extract(record, content, capture_identities);
+        let text = String::from_utf8_lossy(content);
+        css::class_usages(&record.path, &text, &mut parsed.facts);
+        assets::literal_paths(&text, &mut parsed.facts);
         parsed.facts.lines = count_lines(content);
         return parsed;
     }
@@ -893,6 +906,8 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     if is_script && record.role != Role::Gen {
         let text = String::from_utf8_lossy(content);
         js_patterns::add(&text, &mut facts);
+        #[cfg(feature = "lang-javascript")]
+        ejs::host(&text, &spans, &mut facts);
         json_reads::add(&text, &mut facts);
     }
     if is_script && matches!(record.role, Role::Src | Role::Gen) {

@@ -12,6 +12,7 @@ mod cpp_values;
 pub mod derive;
 mod dotnet;
 mod dotnet_projects;
+mod ejs;
 #[cfg(feature = "lang-fortran")]
 mod fortran;
 #[cfg(any(feature = "lang-c", feature = "lang-cpp", feature = "lang-objc"))]
@@ -94,7 +95,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 282;
+pub const RESOLVE_VERSION: u32 = 283;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -200,6 +201,7 @@ struct Index<'a> {
     robot: std::sync::OnceLock<robot::Robot>,
     apex: std::sync::OnceLock<apex::Apex<'a>>,
     blade: std::sync::OnceLock<blade::Blade<'a>>,
+    ejs: std::sync::OnceLock<ejs::Ejs<'a>>,
     powershell: std::sync::OnceLock<powershell::PowerShell<'a>>,
 
     /// The local module that a `module` block of a file calls.
@@ -903,6 +905,7 @@ impl<'a> Index<'a> {
             robot: std::sync::OnceLock::new(),
             apex: std::sync::OnceLock::new(),
             blade: std::sync::OnceLock::new(),
+            ejs: std::sync::OnceLock::new(),
             powershell: std::sync::OnceLock::new(),
 
             terraform_calls: std::sync::OnceLock::new(),
@@ -1260,6 +1263,7 @@ impl<'a> Index<'a> {
         match self.input.files[file as usize].file_type {
             Some(FileType::Razor) => Some(FileType::CSharp),
             Some(FileType::Blade) => Some(FileType::Php),
+            Some(FileType::Ejs) => Some(FileType::JavaScript),
             file_type => file_type,
         }
     }
@@ -3365,6 +3369,12 @@ impl<'a> Index<'a> {
                 .and_then(|qualifier| qualifier.strip_prefix(facts::BLADE_NAME))
             {
                 self.blade_name(file, form, &reference.name)
+            } else if let Some(form) = reference
+                .qualifier
+                .as_deref()
+                .and_then(|qualifier| qualifier.strip_prefix(facts::EJS_NAME))
+            {
+                self.ejs_name(file, form, &reference.name)
             } else if let Some(outcome) = self.php_qualified(file, reference) {
                 outcome
             } else if jvm::is_dotnet(file_type) && self.dotnet_platform(file, reference) {
@@ -3593,6 +3603,9 @@ impl<'a> Index<'a> {
                 && let Some(found) = self.module_method(file, &reference.name)
             {
                 outcome = found;
+            }
+            if self.is_ejs(file) && reference.byte != facts::NO_BYTE {
+                outcome = self.ejs_program(file, reference, outcome);
             }
             // `new Shop.Row(1)` names the class, not its constructor.
             if reference.kind == RefKind::Call

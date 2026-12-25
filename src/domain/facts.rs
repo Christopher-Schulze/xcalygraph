@@ -569,6 +569,9 @@ pub const RAZOR_NAME: &str = "silphscope:razor:";
 /// Prefix of the way Laravel looks a name up: `view`, `section`, `component`, `route`
 /// (`src/extract/blade.rs`).
 pub const BLADE_NAME: &str = "silphscope:blade:";
+/// Prefix of the way EJS and Express look a name up: `view`, `include`, `layout`
+/// (`src/extract/ejs.rs`).
+pub const EJS_NAME: &str = "silphscope:ejs:";
 
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -675,6 +678,9 @@ pub enum SourceIdentityKind {
     /// File-level lines of what a file states for Blade views (`src/extract/blade.rs`): layouts,
     /// aliases of components and the variables that a view gets.
     BladeData,
+    /// File-level lines of what a file states for EJS views (`src/extract/ejs.rs`): folders,
+    /// layouts, rendered and included views.
+    EjsViews,
 }
 
 impl SourceIdentityKind {
@@ -750,6 +756,7 @@ impl SourceIdentityKind {
             value if value == Self::ApexDeclarations as u8 => Some(Self::ApexDeclarations),
             value if value == Self::RazorLayout as u8 => Some(Self::RazorLayout),
             value if value == Self::BladeData as u8 => Some(Self::BladeData),
+            value if value == Self::EjsViews as u8 => Some(Self::EjsViews),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }

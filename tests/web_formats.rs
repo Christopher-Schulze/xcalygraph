@@ -504,7 +504,7 @@ fn blade_views_reach_their_layout_components_and_routes() -> TestResult {
 }
 
 /// Compares the users of several declarations at once.
-#[cfg(feature = "lang-php")]
+#[cfg(any(feature = "lang-php", feature = "lang-javascript"))]
 fn users_of(root: &Path, targets: &[(&str, &[&str])]) -> TestResult {
     let mut wrong = Vec::new();
     for (target, expected) in targets {
@@ -721,6 +721,137 @@ fn full_php_names_hold_for_themselves() -> TestResult {
                 "app/Other/Order.php::Order",
                 &[&at(7), &at(8), &at(10), &at(11)],
             ),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Two Express applications with views of equal names: each render call, include and layout stays
+/// in its own, and the functions of a page are found in what the page shows and loads.
+#[cfg(feature = "lang-javascript")]
+#[test]
+fn ejs_views_stay_in_their_application() -> TestResult {
+    let root = support::exclusive_dir("ejs-applications")?;
+    write(
+        &root,
+        &[
+            (
+                "shop/app.js",
+                "const path = require('path');\nconst views = path.join(__dirname, 'views');\napp.set('views', [views]);\napp.locals.format = { price(value) { return value; } };\napp.get('/', function home(req, res) {\n  res.status(200).render('page', { title: 'x' });\n});\n",
+            ),
+            (
+                "admin/app.js",
+                "import layouts from 'express-ejs-layouts';\napp.set('views', path.join(import.meta.dirname, 'pages'));\napp.set('layout', 'frame');\nexport function start(req, res) { res.render('page'); }\nchart.render('page');\n",
+            ),
+            (
+                "shop/views/page.ejs",
+                "Größe <%# include('old') %>\n<%- include('parts/head') %>\n<%= format.price(1) %>\n<p onclick=\"toggle('<%= id %>')\"></p>\n<script>\n  const row = `<b onclick=\"remove('${id}')\">`;\n  function remove(id) {}\n</script>\n",
+            ),
+            (
+                "shop/views/parts/head.ejs",
+                "<script src=\"/js/page.min.js?v=1\"></script>\n<%- include('foot') %>\n",
+            ),
+            ("shop/views/foot.ejs", "<i></i>\n"),
+            ("shop/views/old.ejs", "<i></i>\n"),
+            ("shop/public/js/page.js", "function toggle(id) {}\n"),
+            ("shop/public/js/page.min.js", "function toggle(a) {}\n"),
+            ("other/public/js/page.js", "function toggle(id) {}\n"),
+            ("admin/pages/page.ejs", "<b></b>\n"),
+            ("admin/pages/frame.ejs", "<%- body %>\n"),
+        ],
+    )?;
+    let page = "shop/views/page.ejs";
+    let at = |line: u32| format!("{page}:{line}");
+    let targets = |root: &Path, home: &str, foot: &[&str]| {
+        users_of(
+            root,
+            &[
+                (page, &[home]),
+                ("admin/pages/page.ejs", &["admin/app.js:4"]),
+                ("admin/pages/frame.ejs", &["admin/pages/page.ejs:1"]),
+                ("shop/views/parts/head.ejs", &[&at(2)]),
+                ("shop/views/old.ejs", &[]),
+                ("shop/views/foot.ejs", foot),
+                ("shop/app.js::price", &[&at(3)]),
+                ("shop/public/js/page.js::toggle", &[&at(4)]),
+                ("other/public/js/page.js::toggle", &[]),
+                ("shop/views/page.ejs::remove", &[&at(6)]),
+            ],
+        )
+    };
+    targets(&root, "shop/app.js:6", &["shop/views/parts/head.ejs:2"])?;
+
+    // One folder instead of a list: EJS looks for an include beside the template alone.
+    write(
+        &root,
+        &[(
+            "shop/app.js",
+            "const path = require('path');\napp.set('views', path.join(__dirname, 'views'));\napp.locals.format = { price(value) { return value; } };\napp.get('/', function home(req, res) {\n  res.render('page');\n});\n",
+        )],
+    )?;
+    targets(&root, "shop/app.js:5", &[])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Names that mean something else: other applications and engines, the other program of a
+/// template, values that a render call hands over.
+#[cfg(feature = "lang-javascript")]
+#[test]
+fn ejs_names_that_mean_something_else_reach_nothing() -> TestResult {
+    let root = support::exclusive_dir("ejs-decoys")?;
+    write(
+        &root,
+        &[
+            (
+                "admin/app.js",
+                "app.set('views', path.join(__dirname, 'views'));\napp.locals.fmt = (x) => x;\nres.render('index');\n",
+            ),
+            (
+                "shop/app.js",
+                "app.set('views', __dirname + '/views');\nres.render('index', { fmt: q.fmt });\n$(x).render('two');\nchart(x).render('two');\n",
+            ),
+            (
+                "plain/server.js",
+                "const app = express();\napp.get('/', (req, res) => { res.render('index'); });\n",
+            ),
+            (
+                "pug/app.js",
+                "app.set('views', `${__dirname}/views`);\napp.set('view engine', 'pug');\nres.render('index');\n",
+            ),
+            (
+                "pair/app.js",
+                "const one = express();\nconst two = express();\none.set('views', path.join(__dirname, 'one'));\ntwo.set('views', path.join(__dirname, 'two'));\none.get('/', (req, res) => { res.render('index'); });\ntwo.get('/', (req, res) => { res.render('index'); });\n",
+            ),
+            ("admin/views/index.ejs", "<i></i>\n"),
+            (
+                "shop/views/index.ejs",
+                "<%= fmt(1) %>\n<% function both(a) {} %>\n<%= save() %>\n<script>\nfunction save() { return u.replace(/^https?:\\/\\//, ''); }\nfunction include(n) {}\ninclude('two'); both(2);\n</script>\n<b onclick=\"both(1)\" data-once=\"nav {menu\"></b>\n<% // note %><%= both(3) %>\n",
+            ),
+            ("shop/views/two.ejs", "<i></i>\n"),
+            ("plain/views/index.ejs", "<i></i>\n"),
+            ("pug/views/index.ejs", "<i></i>\n"),
+            ("pair/one/index.ejs", "<i></i>\n"),
+            ("pair/two/index.ejs", "<i></i>\n"),
+        ],
+    )?;
+    let page = "shop/views/index.ejs";
+    let at = |line: u32| format!("{page}:{line}");
+    users_of(
+        &root,
+        &[
+            ("admin/views/index.ejs", &["admin/app.js:3"]),
+            (page, &["shop/app.js:2"]),
+            ("plain/views/index.ejs", &["plain/server.js:2"]),
+            ("pug/views/index.ejs", &[]),
+            ("pair/one/index.ejs", &["pair/app.js:5"]),
+            ("pair/two/index.ejs", &["pair/app.js:6"]),
+            ("shop/views/two.ejs", &[]),
+            ("admin/app.js::fmt", &[]),
+            ("shop/views/index.ejs::both", &[&at(10)]),
+            ("shop/views/index.ejs::save", &[]),
+            ("shop/views/index.ejs::include", &[&at(7)]),
         ],
     )?;
     fs::remove_dir_all(root)?;
