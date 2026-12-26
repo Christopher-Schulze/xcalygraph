@@ -117,6 +117,12 @@ fn paired_request(query: &str) -> bool {
     false
 }
 
+fn joined_query(query: &str) -> bool {
+    query
+        .split_whitespace()
+        .any(|w| w.eq_ignore_ascii_case("and") || w.eq_ignore_ascii_case("together"))
+}
+
 /// Compare normalized names without changing the indexed vocabulary.
 /// Stemming leaves an extra doubled consonant in scanning and the
 /// nominal suffix in inspection.
@@ -130,9 +136,11 @@ fn operation_term(term: &str, token: &str) -> bool {
     term == token
         || (token.len() >= 4
             && (term.strip_suffix("ion") == Some(token)
-                || (term.len() == token.len() + 1
-                    && term.starts_with(token)
-                    && token.as_bytes().last() == term.as_bytes().last())))
+                || term.strip_suffix("ation") == Some(token)))
+        || (token.len() >= 3
+            && term.len() == token.len() + 1
+            && term.starts_with(token)
+            && token.as_bytes().last() == term.as_bytes().last())
 }
 
 const PAIR_WINDOW: usize = 512;
@@ -309,10 +317,7 @@ fn complementary_hits(
     }
     let limit = hits.len().min(PAIR_WINDOW);
     let hits = &mut hits[..limit];
-    if !query
-        .split_whitespace()
-        .any(|w| w.eq_ignore_ascii_case("and") || w.eq_ignore_ascii_case("together"))
-    {
+    if !joined_query(query) {
         if terms.len() > 1
             && terms
                 .iter()
@@ -472,19 +477,22 @@ fn complementary_hits(
             candidates.push((pos, symbol.file, mask, complete));
         }
     }
-    let pair = best.map(|(_, a, b)| (a, b)).or(caller_pair).or_else(|| {
-        if !independent {
-            return None;
-        }
-        called_pair(index, terms, clauses, hits)
-            .filter(|&(_, b)| b > DETAILED_HITS)
-            .or_else(|| {
-                let [Some((a, left)), Some((b, right))] = separate else {
-                    return None;
-                };
-                (left || right).then_some((a.min(b), a.max(b)))
-            })
-    });
+    let distinct = match separate {
+        [Some((a, left)), Some((b, right))] if left || right => Some((a.min(b), a.max(b))),
+        _ => None,
+    };
+    let pair = best
+        .filter(|((covered, ..), _, _)| *covered || distinct.is_none())
+        .map(|(_, a, b)| (a, b))
+        .or(caller_pair)
+        .or_else(|| {
+            if !independent {
+                return None;
+            }
+            called_pair(index, terms, clauses, hits)
+                .filter(|&(_, b)| b > DETAILED_HITS)
+                .or(distinct)
+        });
     if let Some((a, b)) = pair {
         if a > 0 {
             hits[1..=a].rotate_right(1);
@@ -547,6 +555,18 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
                     return (exact, verb);
                 }
             }
+            if expanded.is_empty()
+                && term.ends_with("tion")
+                && !term.ends_with("ation")
+                && let Some(base) = term.strip_suffix("ion").filter(|base| base.len() >= 4)
+            {
+                let mut root = base.to_owned();
+                search::canonicalize(&mut root);
+                let verb = derived.postings(&root);
+                if verb.iter().any(|p| p.tf(search::NAME) > 0) {
+                    return (exact, verb);
+                }
+            }
             (exact, expanded)
         })
         .collect();
@@ -558,7 +578,12 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
     candidates.dedup();
     candidates.retain(|&node| filter.node(index, node));
     crate::infra::alloc_stats::stage("find-candidates");
-    let raw = query.trim().to_lowercase().replace([' ', '_', '-'], "");
+    let lowercase = query.trim().to_lowercase();
+    // Bare keyword lists can name a whole chain, even without a conjunction.
+    let descriptive = terms.len() >= 3
+        && !joined_query(query)
+        && lowercase.split_whitespace().any(search::is_stopword);
+    let raw = lowercase.replace([' ', '_', '-'], "");
     let ascii_query = raw.is_ascii();
     let multi_word = query.split_whitespace().nth(1).is_some();
     let identifiers: HashSet<&str> = if identifier_list(query) {
@@ -695,10 +720,17 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
                 }
                 rank = (1.0 + symbol.rank * node_count).ln() / max_log_rank;
             }
+            // Popularity alone must not outweigh the words of a descriptive query.
+            let lexical = score * index.role_weight(node);
+            let popularity = RANK_WEIGHT * rank;
             Hit {
                 node,
-                score: score * index.role_weight(node)
-                    + RANK_WEIGHT * rank
+                score: lexical
+                    + if descriptive {
+                        popularity.min(lexical)
+                    } else {
+                        popularity
+                    }
                     + if named { EXACT_NAME_BONUS } else { 0.0 },
             }
         })
@@ -920,7 +952,17 @@ fn render_answer_body(
     }
     // The details of one hit never hide that there are others.
     let held = writer.reserve(if json {
-        next_hits_bytes(index, hits)
+        let named = index.name_line(first.node).is_some_and(|(_, name)| {
+            query
+                .split_whitespace()
+                .any(|word| exact_name_token(word).eq_ignore_ascii_case(name))
+        });
+        let space = if !named && query.split_whitespace().nth(2).is_some() {
+            writer.remaining() / 2
+        } else {
+            0
+        };
+        next_hits_bytes(index, hits, space)
     } else {
         0
     });
@@ -936,16 +978,19 @@ fn render_answer_body(
 }
 
 /// Bytes that the hits behind the first one take as JSON locators.
-fn next_hits_bytes(index: &Index, hits: &[Hit]) -> usize {
-    const NAMED: usize = 4;
+fn next_hits_bytes(index: &Index, hits: &[Hit], space: usize) -> usize {
     // `{"t":"hits","hits":[]}`, then `"path:line name",` for each.
     const RECORD: usize = 24;
     const LOCATOR: usize = 12;
-    let names = hits.iter().skip(1).take(NAMED).map(|hit| {
+    let mut names = hits.iter().skip(1).map(|hit| {
         let name = index.name_line(hit.node).map_or(0, |(_, name)| name.len());
         LOCATOR + index.path_of(hit.node).len() + name
     });
-    RECORD + names.sum::<usize>()
+    let minimum = RECORD + names.by_ref().take(4).sum::<usize>();
+    if space <= minimum {
+        return minimum;
+    }
+    space.min(minimum + names.take(12).sum::<usize>())
 }
 
 /// The excerpt, one line each; JSON joins adjacent source lines in one record.

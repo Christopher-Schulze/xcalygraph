@@ -740,12 +740,14 @@ fn find_recovers_verbs_when_the_regular_noun_stem_is_missing() -> Result<(), Box
     fs::create_dir(&root)?;
     fs::write(
         root.join("actions.py"),
-        "def filter(items): return list(dict.fromkeys(items))\ndef administer(grant): return grant.apply()\ndef orchestrate(plan): return plan.run()\n",
+        "def filter(items): return list(dict.fromkeys(items))\ndef administer(grant): return grant.apply()\ndef orchestrate(plan): return plan.run()\ndef delete(item): return item.remove()\ndef inspect(item): return item.check()\n",
     )?;
     for (noun, verb) in [
         ("filtration", "filter"),
         ("administration", "administer"),
         ("orchestration", "orchestrate"),
+        ("deletion", "delete"),
+        ("inspection", "inspect"),
     ] {
         let names = hit_names(&work, "root", noun)?;
         assert_eq!(names.first().map(String::as_str), Some(verb));
@@ -970,5 +972,38 @@ fn json_details_never_hide_that_there_are_other_hits() -> Result<(), Box<dyn Err
     let names = hit_names(&work, "root", "rotate archive")?;
     assert_eq!(names.first().map(String::as_str), Some("rotate_archive"));
     assert!(names.len() >= 4, "{names:?}");
+    let prose = hit_names(&work, "root", "rotate the old archive nightly")?;
+    assert!(prose.len() >= 6, "{prose:?}");
+    Ok(())
+}
+
+#[test]
+fn independent_names_beat_a_link_on_only_one_side() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    let mut source = String::from(
+        "def restore_view_direction(view): return view.reverse()\ndef load_view(view): return restore_view_direction(view)\n",
+    );
+    for n in 0..24 {
+        source.push_str(&format!("def preview_{n}(view): return load_view(view) # view direction restoration query logging\n"));
+    }
+    fs::write(root.join("views.py"), source)?;
+    fs::write(
+        root.join("events.py"),
+        "def log_query(value): return save(value)\n",
+    )?;
+    for query in [
+        "find both query logging and view direction restoration",
+        "find both view direction restoration and query logging",
+    ] {
+        let names = hit_names(&work, "root", query)?;
+        for expected in ["restore_view_direction", "log_query"] {
+            assert!(
+                names.iter().take(3).any(|name| name == expected),
+                "{names:?}"
+            );
+        }
+    }
     Ok(())
 }
