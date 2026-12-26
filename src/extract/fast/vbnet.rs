@@ -286,6 +286,95 @@ fn tokens(text: &str) -> (Vec<Token>, FastMap<u32, &str>) {
     (lexer.tokens, lexer.docs)
 }
 
+/// Cited-line query only. A complete statement owns each delimiter, even
+/// when several statements share a line. Never pair through a broken block.
+pub(crate) fn finalizers(text: &str, line: u32) -> Vec<crate::extract::site_guards::Finalizer<'_>> {
+    use crate::extract::site_guards::Finalizer;
+    let (words, _) = tokens(text);
+    // XML text can contain entire lines of apparent statements. The lexical
+    // reader has no XML mode. Reject closing tags, comments and CDATA outside
+    // strings and comments rather than reading that text as code.
+    if words.iter().any(|t| {
+        t.kind == Tok::Punct
+            && matches!(
+                text.as_bytes().get(t.start..t.start + 2),
+                Some(b"</" | b"<!" | b"<?")
+            )
+    }) {
+        return Vec::new();
+    }
+    let mut stack = Vec::new();
+    let mut found = Vec::new();
+    let keyword = |t: &Token, name: &str| {
+        t.kind == Tok::Word
+            && !text[..t.start].ends_with('[')
+            && text[t.start..t.end].eq_ignore_ascii_case(name)
+    };
+    let mut statements = words
+        .split(|t| t.kind == Tok::Break)
+        .filter(|s| !s.is_empty())
+        .peekable();
+    while let Some(statement) = statements.next() {
+        match statement {
+            [start] if keyword(start, "Try") => stack.push((start, None)),
+            [cleanup] if keyword(cleanup, "Finally") => {
+                let Some((_, slot)) = stack.last_mut() else {
+                    return Vec::new();
+                };
+                if slot.is_some() {
+                    return Vec::new();
+                }
+                *slot = Some((cleanup, statements.peek().copied()));
+            }
+            [end, kind] if keyword(end, "End") && keyword(kind, "Try") => {
+                let Some((start, clause)) = stack.pop() else {
+                    return Vec::new();
+                };
+                let Some((cleanup, Some(action))) = clause else {
+                    continue;
+                };
+                if start.line != line && cleanup.line != line {
+                    continue;
+                }
+                if let (Some(first), Some(last)) = (action.first(), action.last())
+                    && first.start < end.start
+                {
+                    if text[start.start..end.start]
+                        .lines()
+                        .any(|s| s.trim_start().starts_with('#'))
+                    {
+                        continue;
+                    }
+                    // The lexer strips identifier brackets for name lookup.
+                    let from = first.start
+                        - usize::from(
+                            first.kind == Tok::Word && text[..first.start].ends_with('['),
+                        );
+                    let to = last.end
+                        + usize::from(last.kind == Tok::Word && text[last.end..].starts_with(']'));
+                    found.push(Finalizer {
+                        byte: if start.line == line {
+                            start.start
+                        } else {
+                            cleanup.start
+                        },
+                        entry: start.line,
+                        cleanup: cleanup.line,
+                        line: first.line,
+                        action: &text[from..to],
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Vec::new();
+    }
+    found.sort_unstable_by_key(|row| row.byte);
+    found
+}
+
 struct Lexer<'t> {
     text: &'t str,
     tokens: Vec<Token>,

@@ -177,6 +177,8 @@ pub fn render(
                     | FileType::Kotlin
                     | FileType::Scala
                     | FileType::Groovy
+                    | FileType::Apex
+                    | FileType::VbNet
                     | FileType::Pascal
                     | FileType::Julia
                     | FileType::Lisp

@@ -90,9 +90,8 @@ pub(super) fn lexer(file_type: FileType, source: &[u8]) -> Option<Lexer<'_>> {
     })
 }
 
-/// Direct Groovy block boundaries for a cited keyword. The grammar loses
-/// entire methods on optional semicolons. Keep the original byte offsets.
-pub struct GroovyFinally<'a> {
+/// Direct block boundaries for a cited keyword, preserving source offsets.
+pub struct Finalizer<'a> {
     pub byte: usize,
     pub entry: u32,
     pub cleanup: u32,
@@ -100,8 +99,21 @@ pub struct GroovyFinally<'a> {
     pub action: &'a str,
 }
 
-pub fn groovy_finalizers(source: &str, line: u32) -> Vec<GroovyFinally<'_>> {
-    let tokens = Paired::new(source, Lexer::groovy_blocks(source.as_bytes()));
+pub fn token_finalizers(language: FileType, source: &str, line: u32) -> Vec<Finalizer<'_>> {
+    let tokens = match language {
+        #[cfg(feature = "lang-vbnet")]
+        FileType::VbNet => return super::fast::vbnet::finalizers(source, line),
+        // Groovy's grammar loses entire methods on optional semicolons.
+        FileType::Groovy => Paired::new(source, Lexer::groovy_blocks(source.as_bytes())),
+        FileType::Apex if !source.contains("'''") => {
+            Paired::new(source, Lexer::new(source.as_bytes()))
+        }
+        _ => return Vec::new(),
+    };
+    let keyword = |at, word| {
+        let text = tokens.at(at);
+        text == word || (language == FileType::Apex && text.eq_ignore_ascii_case(word))
+    };
     let mut found = Vec::new();
     if tokens.tokens.iter().enumerate().any(|(i, t)| {
         let partner = tokens.partner[i] as usize;
@@ -118,19 +130,19 @@ pub fn groovy_finalizers(source: &str, line: u32) -> Vec<GroovyFinally<'_>> {
     }
     let after = |at, open| (tokens.at(at) == open).then(|| tokens.behind(at));
     for start in 0..tokens.count() {
-        if tokens.at(start) != "try" || tokens.before(start, 1) == "." {
+        if !keyword(start, "try") || tokens.before(start, 1) == "." {
             continue;
         }
         let Some(mut end) = after(start + 1, "{") else {
             continue;
         };
-        while tokens.at(end) == "catch" {
+        while keyword(end, "catch") {
             let Some(next) = after(end + 1, "(").and_then(|i| after(i, "{")) else {
                 break;
             };
             end = next;
         }
-        if tokens.at(end) != "finally" || (tokens.line(start) != line && tokens.line(end) != line) {
+        if !keyword(end, "finally") || (tokens.line(start) != line && tokens.line(end) != line) {
             continue;
         }
         let Some(stop) = after(end + 1, "{") else {
@@ -138,7 +150,7 @@ pub fn groovy_finalizers(source: &str, line: u32) -> Vec<GroovyFinally<'_>> {
         };
         let first = end + 2;
         if first < stop - 1 {
-            found.push(GroovyFinally {
+            found.push(Finalizer {
                 byte: tokens.start(if tokens.line(start) == line {
                     start
                 } else {

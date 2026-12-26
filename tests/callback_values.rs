@@ -354,6 +354,93 @@ void run(BOOL ok) {
             "{answer}"
         );
     }
+    fs::write(
+        root.join("Job.vb"),
+        r#"Module Job
+    Sub Run()
+        tRy
+            Try : Work() : Finally : Restore() : End Try
+        Catch ex As Exception
+            Report(ex)
+        FINALLY
+            ' comment
+            Release()
+        End Try
+        [Try]() : [Finally]()
+        REM Try : Finally
+        Dim text = "Try : Finally"
+    End Sub
+End Module"#,
+    )?;
+    fs::write(
+        root.join("Job.cls"),
+        r#"public class Job {
+    public void run() {
+        TrY { work(); }
+        catch (Exception ex) { report(ex); }
+        FINALLY { release(); }
+        String text = 'try { fake(); } finally { fake(); }';
+        // try {} finally { wrong(); }
+    }
+}"#,
+    )?;
+    for (name, want) in [
+        ("Job.vb:3", "try :3 finally :7 :9 Release()"),
+        ("Job.vb:4", "try :4 finally :4 :4 Restore()"),
+        ("Job.vb:7", "try :3 finally :7 :9 Release()"),
+        ("Job.cls:3", "try :3 finally :5 :5 release();"),
+        ("Job.cls:5", "try :3 finally :5 :5 release();"),
+    ] {
+        let answer = show(name)?;
+        assert_eq!(answer.matches("scope ").count(), 1, "{answer}");
+        assert!(answer.contains(want), "{answer}");
+    }
+    for name in [
+        "Job.vb:11",
+        "Job.vb:12",
+        "Job.vb:13",
+        "Job.cls:6",
+        "Job.cls:7",
+    ] {
+        let answer = show(name)?;
+        assert!(!answer.contains("scope "), "{answer}");
+    }
+    let boundaries = [
+        (
+            "Escaped",
+            "Try\nWork()\nFinally\n[Close]()\nEnd Try",
+            5,
+            "try :3 finally :5 :6 [Close]()",
+        ),
+        (
+            "Xml",
+            "Dim text = <root>\nTry\nFinally\nfake()\nEnd Try\n</root>",
+            4,
+            "",
+        ),
+        ("Partial", "Try\nWork()\nFinally\nClose()", 3, ""),
+        (
+            "Conditional",
+            "#If FEATURE Then\nTry\nWork()\n#Else\nOther()\n#End If\nFinally\nClose()\nEnd Try",
+            4,
+            "",
+        ),
+    ];
+    for (name, body, _, _) in boundaries {
+        fs::write(
+            root.join(format!("{name}.vb")),
+            format!("Module {name}\nSub Run()\n{body}\nEnd Sub\nEnd Module\n"),
+        )?;
+    }
+    for (name, _, line, want) in boundaries {
+        let answer = show(&format!("{name}.vb:{line}"))?;
+        let scope = answer
+            .lines()
+            .find(|row| row.starts_with("scope "))
+            .unwrap_or_default();
+        assert_eq!(scope.is_empty(), want.is_empty(), "{answer}");
+        assert!(scope.ends_with(want), "{answer}");
+    }
     for line in [3, 4] {
         let answer = show(&format!("Job.scala:{line}"))?;
         assert!(

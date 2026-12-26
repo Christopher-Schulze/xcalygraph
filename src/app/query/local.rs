@@ -122,23 +122,27 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
     {
         return;
     }
-    if language == FileType::Groovy {
+    if matches!(
+        language,
+        FileType::Groovy | FileType::Apex | FileType::VbNet
+    ) {
         if !source.contains('\u{fffd}') {
-            let rows: Vec<_> = crate::extract::site_guards::groovy_finalizers(source, line)
-                .into_iter()
-                .map(|row| {
-                    (
-                        row.byte,
-                        format!(
-                            "try :{} finally :{} :{} {}",
-                            row.entry,
-                            row.cleanup,
-                            row.line,
-                            super::show::abbreviated(row.action)
-                        ),
-                    )
-                })
-                .collect();
+            let rows: Vec<_> =
+                crate::extract::site_guards::token_finalizers(language, source, line)
+                    .into_iter()
+                    .map(|row| {
+                        (
+                            row.byte,
+                            format!(
+                                "try :{} finally :{} :{} {}",
+                                row.entry,
+                                row.cleanup,
+                                row.line,
+                                super::show::abbreviated(row.action)
+                            ),
+                        )
+                    })
+                    .collect();
             for (byte, detail) in rows {
                 super::show::write_scope(writer, path, line, byte, &detail);
             }
