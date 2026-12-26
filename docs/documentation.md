@@ -482,6 +482,8 @@ On Java, JavaScript and TypeScript, `show path:line` adds `scope` for a `return`
 
 In C, `show path:line` adds `scope` at a direct `goto`. The row gives enclosing `if` arms, the unique same-function label and up to three statements starting there in source order. `…` indicates abbreviated evidence. This describes syntax only. A jump can bypass a guard and a statement can redirect execution. Macro expansion, active build branches, computed jumps and GNU local labels are outside this lookup. JSON uses the same fields as Python.
 
+In C++, `show path:line` on `return` lists preceding single-name `decl` statements with parentheses or braces in the enclosing blocks, nearest first. Bare names inside parentheses can denote either arguments or parameter types. This is declaration syntax, including ambiguous prototypes. It proves neither construction nor that a lock is still held. Sibling blocks and outer functions beyond a lambda are excluded. Storage class specifiers, assignment initializers, implicit exits and declarations in loop headers are outside the lookup. JSON uses the same fields as Python.
+
 On Rust, `show path:line` adds `scope` at a standalone statement calling `drop`, `std::mem::drop` or `core::mem::drop` on that line. For a simple argument it cites a preceding same-name `let` in an enclosing block, including direct tuple elements and direct return arms of a match initializer. `let?` marks an unavailable declaration. Enclosing `if` branches are shown up to the nearest closure, async block or function. `next` cites the next sibling, looking into a following unsafe block for its first statement. Names and source order are syntax only. They do not prove which function runs, object identity, destruction or reachability. Macro token trees and implicit drops are outside this lookup. JSON uses the same fields as Python.
 
 On shell files, `show path:line` adds `scope` for a literal `trap` command with simple signal operands. `set`, `reset`, `ignore` and `action?` distinguish literal actions, restoration, an empty action and uncertain expansions. `0` is displayed as `EXIT`. In scripts, brace groups and subshells, `earlier` and `later` cite the nearest recognized sibling trap in each direction sharing any displayed event spelling. `before` and `after` cite adjacent simple commands at a reset. This is source order only. It cannot establish the active handler, shell environment, aliases between signal names, valid signal numbers or execution. Queries such as `trap -p` and ambiguous leading signal numbers can be omitted. JSON uses the same fields as Python.
@@ -630,7 +632,7 @@ Text markers:
 | `m`, `f` | member, field names |
 | `local` | nested TypeScript callable and enclosing function at a cited declaration |
 | `defer` | Go registration, enclosing guards and earlier return sites |
-| `scope` | Go return registrations, Python field transitions, Python, Java and JS/TS cleanup scopes, C jumps, Rust drop sites, shell traps and conditional definitions |
+| `scope` | Go return registrations, Python field transitions, Python, Java and JS/TS cleanup scopes, C jumps, C++ declarations, Rust drop sites, shell traps and conditional definitions |
 | `t`, `t2`, `t3` | test direct, through one caller, through two. In `impact`, `t` means reachable |
 | `@`, `@2` | direct site, test site calling an intervening caller |
 | `e`, `w` | environment variable read, written |

@@ -1,19 +1,33 @@
-//! Direct C jumps. Labels are function-local even when nested in a block.
+//! Function-local C labels and block-local C++ declarations at a cited exit.
 
 use super::super::show::snippet;
 use tree_sitter::Node;
 
-pub(super) fn jump(site: Node<'_>, source: &str) -> Option<String> {
-    let name = source.get(site.child_by_field_name("label")?.byte_range())?;
-    if site.has_error() || name.is_empty() {
+pub(super) fn exit_scope(site: Node<'_>, source: &str) -> Option<String> {
+    if site.has_error() {
         return None;
     }
+    let returning = site.kind() == "return_statement";
+    let mut locals = Vec::new();
     let mut guards = Vec::new();
     let mut node = site;
     let owner = loop {
         let parent = node.parent()?;
         match parent.kind() {
-            "function_definition" => break parent,
+            "function_definition" | "lambda_expression" => break parent,
+            "compound_statement" if returning => {
+                for decl in
+                    std::iter::successors(node.prev_named_sibling(), Node::prev_named_sibling)
+                {
+                    if local_declaration(decl) {
+                        locals.push(format!(
+                            "decl :{} {}",
+                            decl.start_position().row + 1,
+                            snippet(decl, source)
+                        ));
+                    }
+                }
+            }
             "ERROR" => return None,
             "if_statement" => {
                 let branch = if parent.child_by_field_name("alternative") == Some(node) {
@@ -44,6 +58,19 @@ pub(super) fn jump(site: Node<'_>, source: &str) -> Option<String> {
         }
         node = parent;
     };
+    guards.reverse();
+    if returning {
+        return (!locals.is_empty())
+            .then(|| format!("return{} | {}", guards.concat(), locals.join(" > ")));
+    }
+    jump(site, owner, &guards.concat(), source)
+}
+
+fn jump(site: Node<'_>, owner: Node<'_>, guards: &str, source: &str) -> Option<String> {
+    let name = source.get(site.child_by_field_name("label")?.byte_range())?;
+    if name.is_empty() {
+        return None;
+    }
     let body = owner.child_by_field_name("body")?;
     let text = source.get(body.byte_range())?;
     if text.contains("__label__") {
@@ -66,10 +93,8 @@ pub(super) fn jump(site: Node<'_>, source: &str) -> Option<String> {
     if labels.next().is_some() || label.has_error() {
         return None;
     }
-    guards.reverse();
     let mut result = format!(
-        "goto {name}{} | label :{}",
-        guards.concat(),
+        "goto {name}{guards} | label :{}",
         label.start_position().row + 1
     );
     let first = label
@@ -96,4 +121,52 @@ pub(super) fn jump(site: Node<'_>, source: &str) -> Option<String> {
         }
     }
     Some(result)
+}
+
+// Keep the declaration as evidence. Its type alone cannot prove ownership.
+fn local_declaration(decl: Node<'_>) -> bool {
+    if decl.kind() != "declaration"
+        || decl.has_error()
+        || decl
+            .named_children(&mut decl.walk())
+            .any(|n| n.kind() == "storage_class_specifier")
+    {
+        return false;
+    }
+    let mut cursor = decl.walk();
+    let mut bindings = decl.children_by_field_name("declarator", &mut cursor);
+    let Some(binding) = bindings.next() else {
+        return false;
+    };
+    if bindings.next().is_some()
+        || binding
+            .child_by_field_name("declarator")
+            .is_none_or(|id| id.kind() != "identifier")
+    {
+        return false;
+    }
+    match binding.kind() {
+        "init_declarator" => {
+            binding
+                .child_by_field_name("value")
+                .is_some_and(|v| matches!(v.kind(), "argument_list" | "initializer_list"))
+                && !binding
+                    .children(&mut binding.walk())
+                    .any(|n| n.kind() == "=")
+        }
+        // Guard g(p) can be parsed as a prototype until p is resolved.
+        "function_declarator" => binding
+            .child_by_field_name("parameters")
+            .is_some_and(|params| {
+                params.named_child_count() > 0
+                    && params.named_children(&mut params.walk()).all(|arg| {
+                        arg.kind() == "parameter_declaration"
+                            && arg.named_child_count() == 1
+                            && arg
+                                .child_by_field_name("type")
+                                .is_some_and(|t| t.kind() == "type_identifier")
+                    })
+            }),
+        _ => false,
+    }
 }

@@ -143,6 +143,7 @@ pub fn render(
             Some(
                 FileType::Go
                     | FileType::C
+                    | FileType::Cpp
                     | FileType::Java
                     | FileType::TypeScript
                     | FileType::JavaScript

@@ -90,6 +90,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
     if (language == FileType::JavaScript && !source.contains("finally"))
         || (language == FileType::Java && !source.contains("try"))
         || (language == FileType::C && !source.contains("goto"))
+        || (language == FileType::Cpp && !source.contains("return"))
         || (language == FileType::Rust && !source.contains("drop"))
         || (language == FileType::Bash
             && !source.contains("trap")
@@ -122,9 +123,9 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
             if node.start_position().row == row
                 && let Some(detail) = match (language, node.kind()) {
-                    (FileType::C, "goto_statement") => {
-                        writer.source(path).and_then(|text| c::jump(node, text))
-                    }
+                    (FileType::C, "goto_statement") | (FileType::Cpp, "return_statement") => writer
+                        .source(path)
+                        .and_then(|text| c::exit_scope(node, text)),
                     (FileType::Bash, "command") => writer
                         .source(path)
                         .and_then(|text| bash::command_site(node, text)),

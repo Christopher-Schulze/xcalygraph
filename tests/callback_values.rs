@@ -15,6 +15,55 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn cpp_return_keeps_enclosing_declarations_in_reverse_order() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("cpp-return")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let code = r#"struct Guard { explicit Guard(int*); ~Guard(); };
+int run(int* p) {
+    Guard outer(p);
+    static Guard shared(p);
+    { Guard sibling(p); }
+    Guard function(); Guard prototype(int value);
+    auto callback = [] { return 0; };
+    if (p) {
+        Guard inner{p};
+        return 1;
+    }
+    return 2;
+}"#;
+    let show = |source: &str, line: u32| -> std::io::Result<String> {
+        fs::write(root.join("job.cpp"), source)?;
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", &format!("job.cpp:{line}"), "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let card = String::from_utf8(output.stdout).map_err(std::io::Error::other)?;
+        Ok(card
+            .lines()
+            .find(|row| row.starts_with("scope "))
+            .unwrap_or_default()
+            .to_owned())
+    };
+    let nested = show(code, 10)?;
+    assert!(
+        nested.ends_with("return if :8 (p) | decl :9 Guard inner{p}; > decl :3 Guard outer(p);"),
+        "{nested}"
+    );
+    assert!(show(code, 12)?.ends_with("return | decl :3 Guard outer(p);"));
+    assert!(show(code, 7)?.is_empty());
+    let changed = show(&code.replace("Guard inner{p};", "{ Guard inner{p}; }"), 10)?;
+    assert!(
+        changed.ends_with("return if :8 (p) | decl :3 Guard outer(p);"),
+        "{changed}"
+    );
+    Ok(())
+}
+
+#[test]
 fn c_jumps_keep_their_own_label_and_guard() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("c-jumps")?);
     let root = fixture.0.join("repo");
