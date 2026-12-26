@@ -136,17 +136,29 @@ pub fn render(
         SECTION_LINES
     };
     header(index, &mut writer, node);
-    deferred::write(index, &mut writer, node, options.sites);
-    let returned = returned::write_scopes(index, &mut writer, node, options.sites);
-    if name.contains(':')
-        && let Some(
-            language @ (FileType::TypeScript
-            | FileType::JavaScript
-            | FileType::Rust
-            | FileType::Bash),
-        ) = index.file_of(node).file_type()
+    let language = index.file_of(node).file_type();
+    let selected = if name.contains(':')
+        && matches!(
+            language,
+            Some(
+                FileType::Go
+                    | FileType::TypeScript
+                    | FileType::JavaScript
+                    | FileType::Rust
+                    | FileType::Bash
+            )
+        )
         && let Some((file, line)) = super::names::cited_line(index, name)
         && index.string(index.derived.files()[file as usize].path) == index.path_of(node)
+    {
+        Some(line)
+    } else {
+        None
+    };
+    deferred::write(index, &mut writer, node, selected, options.sites);
+    let returned = returned::write_scopes(index, &mut writer, node, options.sites);
+    if let (Some(line), Some(language)) = (selected, language)
+        && language != FileType::Go
     {
         super::local::write(&mut writer, index.path_of(node), line, language);
     }

@@ -1500,6 +1500,75 @@ fn partial_types_are_joined_where_the_compiler_joins_them() -> TestResult {
 }
 
 #[test]
+fn go_return_distinguishes_registered_skipped_and_unresolved_sites() -> io::Result<()> {
+    let root = support::exclusive_dir("go-exit")?;
+    let code = "package flow\nfunc run(ok bool) {\n defer first()\n if ok { defer second() } else { return }\n return\n}\nfunc first() {}\nfunc second() {}\n";
+    let show = |source: &str, name: &str| -> io::Result<String> {
+        fs::write(root.join("run.go"), source)?;
+        let output = support::command(BINARY, &root)
+            .args(["show", name, "-C"])
+            .arg(&root)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(io::Error::other)
+    };
+    let other = show(code, "run.go:4")?;
+    assert!(
+        other.contains("return unless :4 ok | skipped :4+") && other.contains("| registered :3+"),
+        "{other}"
+    );
+    let joined = show(&code.replace(" else { return }", ""), "run.go:5")?;
+    assert!(
+        joined.contains("return | unknown :4+") && joined.contains("| registered :3+"),
+        "{joined}"
+    );
+    let moved = show(
+        &code.replace("defer second() } else { return", "defer second(); return"),
+        "run.go:4",
+    )?;
+    assert!(
+        moved.contains("return if :4 ok | registered :4+") && !moved.contains("skipped"),
+        "{moved}"
+    );
+    let repeated = show(
+        &code.replace(
+            "if ok { defer second() } else { return }",
+            "for { if ok { return }; defer second() }",
+        ),
+        "run.go:4",
+    )?;
+    assert!(
+        repeated.contains("return in loop if :4 ok | unknown :4+"),
+        "{repeated}"
+    );
+    let ambiguous = show(
+        &code.replace("defer second() }", "defer second(); return }"),
+        "run.go:4",
+    )?;
+    assert!(!ambiguous.contains("scope "), "{ambiguous}");
+    let closed = code.replace(
+        "if ok { defer second() } else { return }",
+        "for ok { defer second(); return }",
+    );
+    let terminal = show(&closed, "run.go:5")?;
+    assert!(
+        terminal.contains("return | skipped :4+") && terminal.contains(" ends :4+"),
+        "{terminal}"
+    );
+    for jump in ["break", "continue"] {
+        let open = show(
+            &closed.replace(
+                "second(); return",
+                &format!("second(); if ok {{ {jump} }}; return"),
+            ),
+            "run.go:5",
+        )?;
+        assert!(open.contains("return | unknown :4+"), "{open}");
+    }
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn go_deferred_calls_follow_registration_and_return_sites() -> io::Result<()> {
     let root = support::exclusive_dir("go-defer")?;
     let file = root.join("run.go");

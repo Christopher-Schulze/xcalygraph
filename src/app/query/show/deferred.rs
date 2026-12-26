@@ -7,13 +7,19 @@ use crate::extract::lang;
 use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
-struct Registration {
+struct Site {
     line: u32,
     byte: usize,
     detail: String,
 }
 
-pub(super) fn write(index: &Index, writer: &mut Writer, node: u32, all: bool) {
+pub(super) fn write(
+    index: &Index,
+    writer: &mut Writer,
+    node: u32,
+    selected: Option<u32>,
+    all: bool,
+) {
     let Subject::Symbol(symbol) = index.node(node) else {
         return;
     };
@@ -31,10 +37,19 @@ pub(super) fn write(index: &Index, writer: &mut Writer, node: u32, all: bool) {
     }) else {
         return;
     };
-    let Some(entries) = registrations(source, index.string(symbol.name), symbol.line, offset, all)
-    else {
+    let Some((entries, exit)) = registrations(
+        source,
+        index.string(symbol.name),
+        symbol.line,
+        offset,
+        all,
+        selected,
+    ) else {
         return;
     };
+    if let Some(exit) = exit {
+        super::write_scope(writer, path, exit.line, exit.byte, &exit.detail);
+    }
     for entry in entries {
         writer.location_line(
             "defer",
@@ -59,7 +74,8 @@ fn registrations(
     line: u32,
     offset: usize,
     all: bool,
-) -> Option<Vec<Registration>> {
+    selected: Option<u32>,
+) -> Option<(Vec<Site>, Option<Site>)> {
     if !source.contains("defer") || source.contains('\u{fffd}') {
         return None;
     }
@@ -85,6 +101,7 @@ fn registrations(
     let mut calls = Vec::new();
     let mut bindings = Bindings::default();
     let mut returns = Vec::new();
+    let mut jumps = Vec::new();
     let mut uncertain = false;
     let mut cursor = body.walk();
     'visit: loop {
@@ -111,6 +128,7 @@ fn registrations(
                 }
             }
             "return_statement" => returns.push(node),
+            "break_statement" | "continue_statement" => jumps.push(node.start_byte()),
             "goto_statement" | "fallthrough_statement" => uncertain = true,
             "func_literal" => {}
             _ if cursor.goto_first_child() => continue,
@@ -125,6 +143,43 @@ fn registrations(
     if calls.is_empty() {
         return None;
     }
+    let exit = selected.and_then(|selected| {
+        let mut matches = returns
+            .iter()
+            .copied()
+            .filter(|r| line + r.start_position().row as u32 == selected);
+        let exit = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let (guard, _) = context(exit, source, line)?;
+        let mut detail = format!("return{guard}");
+        for (call, _, _) in calls.iter().rev() {
+            let (state, end) = if uncertain {
+                ("unknown", None)
+            } else {
+                registration_at(*call, exit, &jumps)
+            };
+            detail.push_str(&format!(
+                " | {state} :{}+{}",
+                line + call.start_position().row as u32,
+                offset + call.start_byte()
+            ));
+            if let Some(last) = end {
+                detail.push_str(&format!(
+                    " ends :{}+{}",
+                    line + last.start_position().row as u32,
+                    offset + last.start_byte()
+                ));
+            }
+        }
+        Some(Site {
+            line: selected,
+            byte: offset + exit.start_byte(),
+            detail,
+        })
+    });
+    let cite_guards = all || exit.is_none();
     let mut entries = Vec::with_capacity(calls.len());
     // Each return belongs to one source interval, never to every later defer.
     // Keeping alternatives separate also avoids a quadratic answer for --all.
@@ -153,7 +208,11 @@ fn registrations(
                 detail.push_str(&format!(" +{}", first - previous));
             }
             for &exit in &returns[first..before] {
-                let (guard, _) = context(exit, source, line)?;
+                let guard = if cite_guards {
+                    context(exit, source, line)?.0
+                } else {
+                    String::new()
+                };
                 detail.push_str(&format!(
                     " :{}+{}{guard}",
                     line + exit.start_position().row as u32,
@@ -169,7 +228,7 @@ fn registrations(
                 snippet(write, source)
             ));
         }
-        entries.push(Registration {
+        entries.push(Site {
             line: line + call.start_position().row as u32,
             byte: offset + call.start_byte(),
             detail,
@@ -182,7 +241,63 @@ fn registrations(
     } else {
         entries.reverse();
     }
-    Some(entries)
+    Some((entries, exit))
+}
+
+// Conditional on reaching this return in this frame. A preceding sibling of
+// the return or its ancestor has already executed, even in a loop iteration.
+fn registration_at<'t>(
+    call: Node<'t>,
+    exit: Node<'t>,
+    jumps: &[usize],
+) -> (&'static str, Option<Node<'t>>) {
+    let before = call.start_byte() < exit.start_byte();
+    // A block ending in return cannot carry this registration past the
+    // block or into a later iteration unless a branch escapes it first.
+    if let Some(list) = call.parent()
+        && list.kind() == "statement_list"
+        && (exit.start_byte() >= list.end_byte()
+            || (!before
+                && list.byte_range().contains(&exit.start_byte())
+                && std::iter::successors(list.parent(), Node::parent)
+                    .any(|p| p.kind() == "for_statement")))
+        && let Some(last) = list.named_child(list.named_child_count().saturating_sub(1) as u32)
+        && last.kind() == "return_statement"
+        && jumps
+            .get(jumps.partition_point(|&b| b < call.end_byte()))
+            .is_none_or(|&b| b >= list.end_byte())
+    {
+        return ("skipped", Some(last));
+    }
+    let mut branch = call;
+    while let Some(parent) = branch.parent() {
+        if parent.byte_range().contains(&exit.start_byte()) {
+            if before && branch == call && parent.kind() == "statement_list" {
+                return ("registered", None);
+            }
+            // A previous iteration may have registered even a later site or
+            // one in a mutually exclusive arm.
+            if std::iter::successors(Some(parent), Node::parent)
+                .any(|p| p.kind() == "for_statement")
+            {
+                return ("unknown", None);
+            }
+            if !before
+                || matches!(
+                    parent.kind(),
+                    "if_statement"
+                        | "expression_switch_statement"
+                        | "type_switch_statement"
+                        | "select_statement"
+                )
+            {
+                return ("skipped", None);
+            }
+            return ("unknown", None);
+        }
+        branch = parent;
+    }
+    ("unknown", None)
 }
 
 // Latest visible := syntax per root name, never a claim about the current value.
