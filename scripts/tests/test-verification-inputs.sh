@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix="verification-inputs.", dir=repo / ".cac
     environment.update(HOME=str(home), TMPDIR=str(work), XDG_CONFIG_HOME=str(home / "config"),
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
                        CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
-                       CARGO_TARGET_DIR=str(targets), CARGO_NET_OFFLINE="true",
+                       CARGO_TARGET_DIR=str(targets), CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="2",
                        GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     subprocess.run(["git", "init", "-q", str(root)], env=environment, check=True)
     selected = subprocess.run(["bash", str(root / "scripts/utils/verification-target.sh")], cwd=root,
@@ -50,14 +50,19 @@ with tempfile.TemporaryDirectory(prefix="verification-inputs.", dir=repo / ".cac
     environment.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(target))
     helper = root / "scripts/utils/verification-source.sh"
 
-    def build(guarded=True):
+    def build(guarded=True, fail=False):
         subprocess.run(["df", "-h", "/"], check=True, stdout=subprocess.DEVNULL)
         assert shutil.disk_usage(root).free > 2 * 1024**3 + 128 * 1024**2
         command = ["cargo", "build", "--locked", "-v"]
+        if fail:
+            command.extend(["--bin", "missing"])
         if guarded:
             command = ["bash", str(helper), *command]
         result = subprocess.run(command, cwd=root, env=environment, capture_output=True, text=True)
-        assert result.returncode == 0, result.stderr
+        if fail:
+            assert result.returncode != 0 and "missing" in result.stderr, result.stderr
+        else:
+            assert result.returncode == 0, result.stderr
         return result
 
     def output():
@@ -86,5 +91,30 @@ with tempfile.TemporaryDirectory(prefix="verification-inputs.", dir=repo / ".cac
     replace_preserving_mtime(main, main.read_text().replace("{}", "<{}", 1).replace("; }", ";}"))
     build()
     assert output() == "<OTHER" and script_runs() == runs
-    print("PASS: a changed build script runs again, a changed source alone does not run it")
+    # A failed check invalidates the application but carries forward verified grammar units.
+    build(fail=True)
+    recovered = build()
+    assert "Compiling silphscope" in recovered.stderr and output() == "<OTHER" and script_runs() == runs
+
+    # A build outside the guard must not inherit that proof after inputs are restored.
+    build(fail=True)
+    stamp = script.stat().st_mtime_ns
+    script.write_text(first)
+    build(guarded=False)
+    assert output() == "<FIRST"
+    script.write_text(first.replace("FIRST", "OTHER"))
+    os.utime(script, ns=(stamp, stamp))
+    build()
+    assert output() == "<OTHER" and script_runs() != runs
+
+    runs = script_runs()
+    with (target / ".silphscope-verification-source").open("ab") as state:
+        state.write(b"incomplete")
+    build()
+    assert output() == "<OTHER" and script_runs() != runs
+    build(fail=True)
+    replace_preserving_mtime(script, first)
+    build()
+    assert output() == "<FIRST"
+    print("PASS: build script inputs, failure recovery, foreign builds and interrupted records")
 PYTHON

@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
     environment.update(HOME=str(home), TMPDIR=str(tmp), XDG_CONFIG_HOME=str(home / "config"),
                        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
                        CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
-                       CARGO_TARGET_DIR=str(targets), CARGO_NET_OFFLINE="true",
+                       CARGO_TARGET_DIR=str(targets), CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="2",
                        GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
     subprocess.run(["git", "init", "-q", str(root)], check=True, env=environment)
     subprocess.run(["git", "-C", str(root), "add", "-f", "README.md"], check=True, env=environment)
@@ -123,6 +123,7 @@ with tempfile.TemporaryDirectory(prefix="verification-source.", dir=repo / ".cac
     assert "Compiling silphscope" in recovered.stderr and binary_output() == "OTHER dependency"
     # A failed command could have rebuilt a changed local package; its artifact is not trusted.
     assert dependency.is_file()
+    assert "Compiling fixture-dep" in recovered.stderr
 
     def replace_local(content):
         before = local_source.stat()

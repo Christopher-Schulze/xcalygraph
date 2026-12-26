@@ -188,9 +188,10 @@ with os.fdopen(descriptor, "r+b") as state:
         encoded = json.dumps(current, sort_keys=True, separators=(",", ":")).encode()
         lines = data.splitlines() if data.endswith(b"\n") else []
         previous = None
-        if len(lines) >= 3 and lines[-1].startswith(b"ok ") and lines[-2] == b"start " + lines[-1][3:]:
+        outcome, _, payload = lines[-1].partition(b" ") if lines else (b"", b"", b"")
+        if len(lines) >= 3 and outcome in (b"ok", b"failed") and lines[-2] == b"start " + payload:
             try:
-                previous = json.loads(lines[-1][3:])
+                previous = json.loads(payload)
                 if (not isinstance(previous, dict) or set(previous) != {"source", "root", "packages", "build"}
                         or previous["root"] != current["root"] or not isinstance(previous["source"], str)
                         or not isinstance(previous["build"], str)
@@ -200,6 +201,12 @@ with os.fdopen(descriptor, "r+b") as state:
                     previous = None
             except (json.JSONDecodeError, UnicodeDecodeError):
                 pass
+        # A normal failure can carry forward only the last successful build script proof.
+        # Always invalidate application and local dependency units after a failed command.
+        keep_build = (previous is not None and previous["build"] == current["build"]
+                      and previous["packages"] == current["packages"])
+        if outcome == b"failed":
+            previous = None
         reusable = previous == current
         if not data.endswith(b"\n"):
             append(state, b"")
@@ -212,7 +219,6 @@ with os.fdopen(descriptor, "r+b") as state:
         # The build script compiles whole grammars and names every file it reads, so it runs again
         # only for a change of its own source, the dependencies or the toolchain. A unit another
         # build wrote since the last verified command is never trusted.
-        keep_build = previous is not None and not changed and previous["build"] == current["build"]
         verified = verified_fingerprints()
         stale = []
         for name, record in fingerprints(current["root"]).items():
@@ -240,6 +246,11 @@ with os.fdopen(descriptor, "r+b") as state:
             if export_lock:
                 os.close(child_fd)
         if result.returncode != 0:
+            if result.returncode > 0 and keep_build:
+                try:
+                    append(state, b"failed " + encoded)
+                except OSError as error:
+                    print("verification-source.sh: could not record failure: " + str(error), file=sys.stderr)
             raise SystemExit(result.returncode if result.returncode > 0 else 128 - result.returncode)
         if snapshot() != current:
             raise ValueError("verification inputs changed during the gate")
