@@ -1534,6 +1534,45 @@ func save(open bool, write, close func() error) (a, b int, result error) {
             && !early.contains("pending result = write()"),
         "{early}"
     );
+    let joined = code.replace(
+        "return 1, /* offset */ 2, write()",
+        "return 1, 2, errors.Join(\n        write(),\n        close(),\n    )",
+    );
+    let both = show(&joined, "save.go:6", false)?;
+    assert!(
+        both.contains(
+            "pending result = :6 errors.Join( :7 write(), :8 close(), :9 ) | registered :5+"
+        ),
+        "{both}"
+    );
+    let converted = r#"package flow
+import "fmt"
+func save(write, close func() error) (result error) {
+    result = write()
+    if secondary := close(); secondary != nil && result != nil {
+        return fmt.Errorf(
+            "release: %w", result)
+    }
+    return result
+}
+"#;
+    let wrapped = show(converted, "save.go:6", false)?;
+    assert!(wrapped.contains("pending result = :6 fmt.Errorf( :7 \"release: %w\", result) | init :5 secondary := close()") && !wrapped.contains("registered "), "{wrapped}");
+    let swapped = converted.replace("%w\", result)", "%w\", secondary)");
+    let revised = show(&swapped, "save.go:6", true)?;
+    assert!(
+        revised.contains("secondary) | init :5 secondary := close()")
+            && !revised.contains(", result)"),
+        "{revised}"
+    );
+    let updated = converted
+        .replace("        return fmt.Errorf(", "        result = fmt.Errorf(")
+        .replace("result)\n    }", "result)\n        return\n    }");
+    let bare = show(&updated, "save.go:8", false)?;
+    assert!(
+        bare.contains("pending result :6 result = fmt.Errorf( :7 \"release: %w\", result)"),
+        "{bare}"
+    );
     let replaced = code.replace("errors.Join(result, close())", "close()");
     let changed = show(&replaced, "save.go:6", true)?;
     assert!(

@@ -76,8 +76,14 @@ fn registrations(
     all: bool,
     selected: Option<u32>,
 ) -> Option<(Vec<Site>, Option<Site>)> {
-    if !source.contains("defer") || source.contains('\u{fffd}') {
+    if source.contains('\u{fffd}') {
         return None;
+    }
+    if !source.contains("defer") {
+        let row = selected?.checked_sub(line)?;
+        if !source.contains("error") || !source.lines().nth(row as usize)?.contains("return") {
+            return None;
+        }
     }
     let pack = lang::all_packs()
         .iter()
@@ -140,7 +146,7 @@ fn registrations(
             }
         }
     }
-    if calls.is_empty() {
+    if calls.is_empty() && selected.is_none() {
         return None;
     }
     let exit = (|| {
@@ -175,7 +181,7 @@ fn registrations(
         if let Some(pending) = pending_error(function, exit, source, line) {
             detail.push_str(" | ");
             detail.push_str(&pending);
-        } else if selected.is_none() {
+        } else if selected.is_none() || calls.is_empty() {
             return None;
         }
         for (call, _, _) in calls.iter().rev() {
@@ -316,6 +322,16 @@ fn pending_error(function: Node<'_>, exit: Node<'_>, source: &str, line: u32) ->
     }
     let (position, name) = slot?;
     let mut detail = format!("pending {name}");
+    let initializer = || {
+        let block = exit.parent()?.parent()?;
+        let branch = block.parent()?;
+        if branch.kind() == "if_statement"
+            && branch.child_by_field_name("consequence") == Some(block)
+        {
+            return branch.child_by_field_name("initializer");
+        }
+        None
+    };
     if let Some(list) = exit
         .named_children(&mut exit.walk())
         .find(|child| child.kind() == "expression_list")
@@ -329,8 +345,22 @@ fn pending_error(function: Node<'_>, exit: Node<'_>, source: &str, line: u32) ->
             return None;
         }
         if &source[value.byte_range()] != name {
-            detail.push_str(" = ");
-            detail.push_str(&snippet(value, source));
+            let raw = &source[value.byte_range()];
+            if value.start_position().row == exit.start_position().row && !raw.contains('\n') {
+                detail.push_str(" = ");
+                detail.push_str(&super::abbreviated(raw));
+            } else {
+                detail.push_str(" =");
+                super::source_lines(&mut detail, raw, line + value.start_position().row as u32);
+            }
+            if let Some(init) = initializer() {
+                detail.push_str(" | init");
+                super::source_lines(
+                    &mut detail,
+                    &source[init.byte_range()],
+                    line + init.start_position().row as u32,
+                );
+            }
             return Some(detail);
         }
     }
@@ -340,16 +370,7 @@ fn pending_error(function: Node<'_>, exit: Node<'_>, source: &str, line: u32) ->
                 .any(|target| target.kind() == "identifier" && &source[target.byte_range()] == name)
         })
     };
-    let mut previous = exit.prev_named_sibling().or_else(|| {
-        let block = exit.parent()?.parent()?;
-        let branch = block.parent()?;
-        if branch.kind() == "if_statement"
-            && branch.child_by_field_name("consequence") == Some(block)
-        {
-            return branch.child_by_field_name("initializer");
-        }
-        None
-    });
+    let mut previous = exit.prev_named_sibling().or_else(initializer);
     // Quote a conditional rewrite together with its guard. An initializer or a
     // short declaration in the branch could instead introduce a different name.
     let mut rewrite = None;
@@ -374,11 +395,11 @@ fn pending_error(function: Node<'_>, exit: Node<'_>, source: &str, line: u32) ->
         )
         && assigns(write)
     {
-        detail.push_str(&format!(
-            " :{} {}",
+        super::source_lines(
+            &mut detail,
+            &source[write.byte_range()],
             line + write.start_position().row as u32,
-            snippet(write, source)
-        ));
+        );
     }
     if let Some(branch) = rewrite {
         super::source_lines(
