@@ -178,7 +178,7 @@ fn registrations(
         };
         let (guard, _) = context(exit, source, line)?;
         let mut detail = format!("return{guard}");
-        if let Some(pending) = pending_error(function, exit, source, line) {
+        if let Some(pending) = pending_error(function, exit, source, line, selected.is_some()) {
             detail.push_str(" | ");
             detail.push_str(&pending);
         } else if selected.is_none() || calls.is_empty() {
@@ -299,29 +299,44 @@ fn registrations(
 
 // Pair a return with one declared error slot before any deferred calls run.
 // Count grouped names separately. A multi-result call has no per-slot syntax.
-fn pending_error(function: Node<'_>, exit: Node<'_>, source: &str, line: u32) -> Option<String> {
+fn pending_error(
+    function: Node<'_>,
+    exit: Node<'_>,
+    source: &str,
+    line: u32,
+    selected: bool,
+) -> Option<String> {
     let results = function.child_by_field_name("result")?;
     let mut slot = None;
     let mut count = 0;
-    for parameter in results.named_children(&mut results.walk()) {
-        if parameter.kind() == "comment" {
-            continue;
-        }
-        let ty = parameter.child_by_field_name("type")?;
-        parameter.child_by_field_name("name")?;
-        for id in parameter.children_by_field_name("name", &mut parameter.walk()) {
+    if results.kind() == "parameter_list" {
+        for parameter in results.named_children(&mut results.walk()) {
+            if parameter.kind() == "comment" {
+                continue;
+            }
+            let ty = parameter.child_by_field_name("type")?;
+            let mut cursor = parameter.walk();
+            let mut names = parameter.children_by_field_name("name", &mut cursor);
+            let name = names.next().map(|id| &source[id.byte_range()]);
+            let width = 1 + names.count();
             if &source[ty.byte_range()] == "error" {
-                let name = &source[id.byte_range()];
-                if slot.is_some() || name == "_" {
+                if slot.is_some() || width != 1 || name == Some("_") {
                     return None;
                 }
                 slot = Some((count, name));
             }
-            count += 1;
+            count += width;
         }
+    } else if &source[results.byte_range()] == "error" {
+        slot = Some((0, None));
+        count = 1;
     }
     let (position, name) = slot?;
-    let mut detail = format!("pending {name}");
+    let mut detail = match name {
+        Some(name) => format!("pending {name}"),
+        None if selected => format!("pending #{}", position + 1),
+        None => return None,
+    };
     let initializer = || {
         let block = exit.parent()?.parent()?;
         let branch = block.parent()?;
@@ -344,7 +359,7 @@ fn pending_error(function: Node<'_>, exit: Node<'_>, source: &str, line: u32) ->
         if values.count() + position + 1 != count {
             return None;
         }
-        if &source[value.byte_range()] != name {
+        if Some(&source[value.byte_range()]) != name {
             let raw = &source[value.byte_range()];
             if value.start_position().row == exit.start_position().row && !raw.contains('\n') {
                 detail.push_str(" = ");
@@ -364,6 +379,7 @@ fn pending_error(function: Node<'_>, exit: Node<'_>, source: &str, line: u32) ->
             return Some(detail);
         }
     }
+    let name = name?;
     let assigns = |node: Node<'_>| {
         node.child_by_field_name("left").is_some_and(|left| {
             left.named_children(&mut left.walk())

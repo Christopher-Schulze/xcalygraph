@@ -1613,10 +1613,51 @@ func save(write, close func() error) (result error) {
         card.contains("pending result :4 result := read() | skipped"),
         "{card}"
     );
+    let unnamed = r#"package flow
+import "fmt"
+func save(write func() error) error {
+    if err := write(); err != nil {
+        return fmt.Errorf("save: %v", err)
+    }
+    return nil
+}
+"#;
+    let message = show(unnamed, "save.go:5", false)?;
+    assert!(
+        message.contains(r#"pending #1 = fmt.Errorf("save: %v", err) | init :4 err := write()"#),
+        "{message}"
+    );
+    let cause = show(&unnamed.replace("%v", "%w"), "save.go:5", true)?;
+    assert!(
+        cause.contains("save: %w") && !cause.contains("%v"),
+        "{cause}"
+    );
+    let tuple = r#"package flow
+func save(write func() error) (int, error, func() error) {
+    return 0, /* value */ write(), write
+}
+"#;
+    let second = show(tuple, "save.go:3", true)?;
+    assert!(second.contains("pending #2 = write()"), "{second}");
+    for other in [
+        tuple.replace("0, /* value */ write(), write", "allResults()"),
+        tuple.replace("int, error,", "error, error,"),
+        tuple.replace("int, error,", "int, int,"),
+    ] {
+        let card = show(&other, "save.go:3", false)?;
+        assert!(!card.contains("pending "), "{card}");
+    }
+    let unnamed = code
+        .replace("a, b int, result error", "int, int, error")
+        .replace("result = errors.Join(result, close())", "close()");
+    let card = show(&unnamed, "save.go:6", false)?;
+    assert!(
+        card.contains("pending #3 = write() | registered :5+") && !card.contains("pending result"),
+        "{card}"
+    );
     for other in [
         code.replace("1, /* offset */ 2, write()", "allResults()"),
         code.replace("a, b int, result error", "a int, b, result error"),
-        code.replace("a, b int, result error", "int, int, error"),
     ] {
         let ambiguous = show(&other, "save.go:6", false)?;
         assert!(
