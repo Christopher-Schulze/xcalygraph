@@ -384,6 +384,170 @@ fn audit_counts_omitted_findings_once_even_without_history() -> TestResult {
 }
 
 #[test]
+fn audit_checks_swift_synthesis_against_the_owning_type() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("Model.swift", "struct Model: Codable {\n  var key: Int\n  enum CodingKeys: String, CodingKey { case key }\n}\n@resultBuilder\nstruct Builder {\n  static func buildBlock(_ values: Int...) -> Int { values.count }\n  static func buildUnused() -> Int { 42 }\n}\nstruct Plain {\n  static func buildBlock() {}\n  enum CodingKeys { case spare }\n}\n")?;
+    let audit = fixture.query(&["audit"])?;
+    assert!(
+        audit.contains("Builder.buildUnused")
+            && audit.contains("Plain.buildBlock")
+            && audit.contains("Plain.CodingKeys"),
+        "{audit}"
+    );
+    assert!(
+        !audit.contains("Builder.buildBlock") && !audit.contains("Model.CodingKeys"),
+        "{audit}"
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_checks_qualified_swift_calls_beyond_the_declaration_folder() -> TestResult {
+    let fixture = Fixture::new()?;
+    fs::create_dir(fixture.root.join("Adapters"))?;
+    fixture.write("Adapters/Registration.swift", "protocol Plugin: ExternalPlugin {}\nextension Plugin {\n  static func stale() {}\n  fileprivate static func unusedLocal() {}\n  static func validate() {}\n}\n")?;
+    fixture.write(
+        "Boot.swift",
+        "func start(_ type: Plugin.Type) { type.validate() }\n",
+    )?;
+    let audit = fixture.query(&["audit", "-p", "Adapters/"])?;
+    assert!(
+        audit.contains("stale") && audit.contains("unusedLocal") && !audit.contains("validate"),
+        "{audit}"
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_checks_the_resolved_owner_of_an_extension() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("Plugin.swift", "import PackagePlugin\nprotocol Generator: CommandPlugin {}\nextension Generator {\n  func performCommand(context: PluginContext, arguments: [String]) async throws {}\n  private func discarded() {}\n}\nstruct Plain {}\nextension Plain {\n  func orphan() {}\n}\n")?;
+    let audit = fixture.query(&["audit"])?;
+    assert!(
+        audit.contains("discarded") && audit.contains("orphan"),
+        "{audit}"
+    );
+    assert!(!audit.contains("performCommand"), "{audit}");
+    Ok(())
+}
+
+#[test]
+fn audit_checks_generated_reflection_and_plugin_settings_outside_scope() -> TestResult {
+    let fixture = Fixture::new()?;
+    let source = "def _generated_hook(): pass\ndef _configured_hook(): pass\ndef _only_test(): pass\ndef _orphan(): pass\n";
+    let registry = "# @generated\nimport hooks\ngetattr(hooks, '_generated_hook')()\n";
+    let settings = r#"{"plugin":"hooks._configured_hook"}"#;
+    let test = "import hooks\ndef test_run(): hooks._only_test()\n";
+    let populate = |target: &Fixture| -> io::Result<()> {
+        target.write("hooks.py", source)?;
+        target.write("registry.py", registry)?;
+        target.write("plugins.json", settings)?;
+        target.write("test_hooks.py", test)
+    };
+    populate(&fixture)?;
+    let args = ["audit", "--no-tests", "-p", "hooks.py"];
+    let initial = fixture.query(&args)?;
+    assert!(
+        initial.contains("_orphan") && !initial.contains("_only_test"),
+        "{initial}"
+    );
+    assert!(
+        !initial.contains("_configured_hook") && !initial.contains("_generated_hook"),
+        "{initial}"
+    );
+    fixture.write("plugins.json", "{}")?;
+    fixture.write("registry.py", "# @generated\n")?;
+    let removed = fixture.query(&args)?;
+    assert!(
+        removed.contains("_generated_hook") && removed.contains("_configured_hook"),
+        "{removed}"
+    );
+    fixture.write("plugins.json", settings)?;
+    fixture.write("registry.py", registry)?;
+    let fresh = Fixture::new()?;
+    populate(&fresh)?;
+    assert_eq!(fixture.query(&args)?, initial);
+    assert_eq!(fresh.query(&args)?, initial);
+    Ok(())
+}
+
+#[test]
+fn audit_checks_blade_icon_registration_and_keeps_unrelated_assets() -> TestResult {
+    let fixture = Fixture::new()?;
+    for folder in ["config", "icons", "elsewhere"] {
+        fs::create_dir(fixture.root.join(folder))?;
+    }
+    for asset in ["icons/edit", "icons/save", "icons/news", "elsewhere/edit"] {
+        fixture.write(&format!("{asset}.svg"), "<svg/>")?;
+    }
+    fixture.write(
+        "config/blade-icons.php",
+        "<?php return [\n'sets' => [\n'default' => [\n'path' => 'icons',\n'prefix' => 'tool',\n],\n],\n];\n",
+    )?;
+    let template = "<x-tool-edit />\n<livewire:editor buttonIcon=\"save\" />\n<x-other-news />\n";
+    fixture.write("menu.blade.php", template)?;
+    let full = fixture.query(&["audit", "--all"])?;
+    assert!(
+        full.contains("icons/news.svg") && full.contains("elsewhere/edit.svg"),
+        "{full}"
+    );
+    assert!(
+        !full.contains("icons/edit.svg") && !full.contains("icons/save.svg"),
+        "{full}"
+    );
+    let args = ["audit", "--json", "-p", "icons/"];
+    let scoped = fixture.query(&args)?;
+    assert!(
+        scoped.contains("icons/news.svg") && !scoped.contains("icons/edit.svg"),
+        "{scoped}"
+    );
+    fixture.write("menu.blade.php", "<x-other-edit />\n")?;
+    let removed = fixture.query(&args)?;
+    assert!(
+        removed.contains("icons/edit.svg") && removed.contains("icons/save.svg"),
+        "{removed}"
+    );
+    fixture.write("menu.blade.php", template)?;
+    assert_eq!(fixture.query(&args)?, scoped);
+    Ok(())
+}
+
+#[test]
+fn audit_disambiguates_identical_asset_names_before_filtering() -> TestResult {
+    let fixture = Fixture::new()?;
+    for folder in ["used", "other"] {
+        fs::create_dir(fixture.root.join(folder))?;
+        fixture.write(&format!("{folder}/logo.svg"), "<svg/>")?;
+    }
+    fixture.write("index.html", "<img src=\"used/logo.svg\">\n")?;
+    for args in [vec!["audit"], vec!["audit", "--json", "-p", "other/"]] {
+        let audit = fixture.query(&args)?;
+        assert!(
+            audit.contains("other/logo.svg") && !audit.contains("used/logo.svg"),
+            "{audit}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_separates_file_references_from_symbol_uses() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("types.ts", "type PublicOnly = number;\ntype Input = string;\nexport type { PublicOnly, Input };\nfunction read(value: Input) { return value; }\n")?;
+    let text = fixture.query(&["audit", "--all"])?;
+    assert!(
+        text.contains("types.ts:1 ref:3") && text.contains("types.ts:2 used:4"),
+        "{text}"
+    );
+    let json = fixture.query(&["audit", "--all", "--json"])?;
+    assert!(
+        json.contains("\"ref_line\":3") && json.contains("\"use_line\":4"),
+        "{json}"
+    );
+    Ok(())
+}
+
+#[test]
 fn audit_explains_local_use_and_the_external_boundary() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write(

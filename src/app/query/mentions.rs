@@ -47,13 +47,34 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
     let candidates = candidates(index, wanted);
     let mut assets: HashMap<String, Vec<&'a str>> = HashMap::new();
     let mut spaced: Vec<&'a str> = Vec::new();
+    // A filtered or already referenced sibling still disambiguates a literal path.
     for &path in &wanted.assets {
         let name = last(path);
+        assets.entry(unscaled(name)).or_default();
         if name.contains(' ') {
             spaced.push(path);
         }
-        assets.entry(unscaled(name)).or_default().push(path);
     }
+    if !assets.is_empty() {
+        for file in index
+            .derived
+            .files()
+            .iter()
+            .filter(|file| file.role() == Role::Asset)
+        {
+            let path = index.string(file.path);
+            let name = last(path);
+            let group = if name.contains(".scale-") || name.contains(".targetsize-") {
+                assets.get_mut(&unscaled(name))
+            } else {
+                assets.get_mut(name)
+            };
+            if let Some(group) = group {
+                group.push(path);
+            }
+        }
+    }
+    let icons = blade_icons(index, root, &wanted.assets);
     if candidates.is_empty() && assets.is_empty() && wanted.settings.is_empty() {
         return Named::default();
     }
@@ -89,6 +110,9 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
         let text = String::from_utf8_lossy(&content);
         if !assets.is_empty() {
             images(path, &text, &assets, &mut found.assets);
+            if !icons.is_empty() && path.ends_with(".blade.php") {
+                blade_mentions(&text, &icons, &mut found.assets);
+            }
             found.assets.extend(
                 spaced
                     .iter()
@@ -98,7 +122,7 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
         }
         if !matches!(
             role,
-            Role::Src | Role::Test | Role::Config | Role::Manifest | Role::Other
+            Role::Src | Role::Test | Role::Gen | Role::Config | Role::Manifest | Role::Other
         ) {
             return found;
         }
@@ -133,9 +157,16 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
                 // `impl Idle {` adds to the type.
                 let start = code.trim_start();
                 let adds = start.starts_with("impl") || start.starts_with("extension ");
+                // Swift source folders can share a module. A call through a metatype may
+                // reach an extension in another folder even without a resolved edge.
+                let at = word.as_ptr() as usize - code.as_ptr() as usize;
+                let swift_call = file_type == Some(FileType::Swift)
+                    && code[..at].ends_with('.')
+                    && code[at + word.len()..].trim_start().starts_with('(');
                 let uses = named.iter().filter(|one| {
                     let other = if one.is_type { adds } else { hidden };
-                    !other && one.is_used_at(path, line, markup)
+                    let qualified = swift_call && one.path.ends_with(".swift") && !one.is_type;
+                    !other && one.is_used_at(path, line, markup || qualified)
                 });
                 found.symbols.extend(uses.map(|one| one.node));
             }
@@ -203,6 +234,87 @@ fn candidates<'a>(index: &'a Index, wanted: &Wanted<'a>) -> HashMap<String, Vec<
     found
 }
 
+/// A literal Blade Icons set registers SVGs as prefixed components. The default set also
+/// accepts the bare stem as an icon argument. Leave computed configurations unresolved.
+fn blade_icons<'a>(index: &Index, root: &Path, paths: &[&'a str]) -> HashMap<String, &'a str> {
+    let mut icons = HashMap::new();
+    let config = "config/blade-icons.php";
+    if !paths.iter().any(|path| path.ends_with(".svg"))
+        || !index
+            .derived
+            .files()
+            .iter()
+            .any(|file| index.string(file.path) == config)
+    {
+        return icons;
+    }
+    let Ok(bytes) = read_source(&root.join(config)) else {
+        return icons;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut directory = None;
+    let mut default = false;
+    for (_, line) in code_lines(&text, true) {
+        let Some((key, value)) = line.split_once("=>") else {
+            continue;
+        };
+        let key = key.trim().trim_matches(['\'', '"']);
+        let value = value.trim().trim_end_matches(',').trim();
+        if value == "[" {
+            default = key == "default";
+            directory = None;
+            continue;
+        }
+        let Some(value) = value
+            .strip_prefix('\'')
+            .and_then(|v| v.strip_suffix('\''))
+            .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
+        else {
+            continue;
+        };
+        if key == "path" {
+            directory = Some(value.trim_end_matches('/'));
+        } else if key == "prefix"
+            && let Some(base) = directory.take()
+        {
+            for &path in paths {
+                if folder(path) == base
+                    && let Some(stem) = last(path).strip_suffix(".svg")
+                {
+                    icons.insert(format!("x-{value}-{stem}"), path);
+                    if default {
+                        icons.insert(stem.to_owned(), path);
+                    }
+                }
+            }
+        }
+    }
+    icons
+}
+
+fn blade_mentions<'a>(text: &str, icons: &HashMap<String, &'a str>, found: &mut HashSet<&'a str>) {
+    for tag in text.split('<').skip(1) {
+        if !tag.starts_with("x-") && !tag.starts_with("livewire:") {
+            continue;
+        }
+        let Some((body, _)) = tag.split_once('>') else {
+            continue;
+        };
+        let mut parts = body.trim_end_matches('/').split_whitespace();
+        if let Some(path) = parts.next().and_then(|name| icons.get(name)) {
+            found.insert(*path);
+        }
+        for part in parts {
+            if let Some((key, value)) = part.split_once('=')
+                && (key == "icon" || key.ends_with("Icon") || key.ends_with("-icon"))
+                && let Some(path) = icons.get(value.trim_matches(['\'', '"']))
+            {
+                found.insert(*path);
+            }
+        }
+    }
+}
+
 /// Marks the images whose path or name stands in the text. Of several with one name the folder in
 /// front or the folder of the text decides.
 fn images<'a>(
@@ -224,17 +336,16 @@ fn images<'a>(
             continue;
         };
         // One name, or the scales of one image in its folder.
-        if same.iter().all(|asset| folder(asset) == folder(same[0])) {
+        if part.strip_prefix('/') == Some(name)
+            || same.iter().all(|asset| folder(asset) == folder(same[0]))
+        {
             found.extend(same);
             continue;
         }
         let parent = last(folder(part));
-        let by_parent = same
-            .iter()
-            .filter(|asset| !matches!(parent, "" | "." | "..") && last(folder(asset)) == parent);
-        let before = found.len();
-        found.extend(by_parent);
-        if found.len() == before {
+        if !matches!(parent, "" | "." | "..") {
+            found.extend(same.iter().filter(|asset| last(folder(asset)) == parent));
+        } else {
             found.extend(same.iter().filter(|asset| folder(asset) == folder(path)));
         }
     }

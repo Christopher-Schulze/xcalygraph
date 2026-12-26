@@ -25,6 +25,13 @@ enum DriftKind {
     Defined,
 }
 
+/// Prefer a consumer over a file-level reference such as an export list.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LocalSite {
+    Consumer(u32),
+    File(u32),
+}
+
 enum AuditFact {
     Section(&'static str, &'static str),
     Symbol {
@@ -32,7 +39,7 @@ enum AuditFact {
         name: String,
         path: String,
         line: u32,
-        use_line: Option<u32>,
+        site: Option<LocalSite>,
     },
     Cycle(Vec<String>),
     Stale {
@@ -72,10 +79,11 @@ impl OutputFact for AuditFact {
                 name,
                 path,
                 line,
-                use_line,
+                site,
                 ..
-            } => match use_line {
-                Some(site) => format!("{name} {path}:{line} used:{site}"),
+            } => match site {
+                Some(LocalSite::Consumer(at)) => format!("{name} {path}:{line} used:{at}"),
+                Some(LocalSite::File(at)) => format!("{name} {path}:{line} ref:{at}"),
                 None => format!("{name} {path}:{line}"),
             },
             Self::Cycle(members) => members.join(" <-> "),
@@ -122,7 +130,7 @@ impl OutputFact for AuditFact {
                 name,
                 path,
                 line,
-                use_line,
+                site,
             } => {
                 fields.extend([
                     ("t", Value::Str("note")),
@@ -131,8 +139,12 @@ impl OutputFact for AuditFact {
                     ("path", Value::Str(path)),
                     ("line", Value::Int(u64::from(*line))),
                 ]);
-                if let Some(site) = use_line {
-                    fields.push(("use_line", Value::Int(u64::from(*site))));
+                if let Some(site) = site {
+                    let (key, at) = match site {
+                        LocalSite::Consumer(at) => ("use_line", at),
+                        LocalSite::File(at) => ("ref_line", at),
+                    };
+                    fields.push((key, Value::Int(u64::from(*at))));
                 }
             }
             Self::Cycle(members) => {
@@ -310,7 +322,7 @@ pub fn render(
         mut own_file,
     } = unreferenced(index, filter, &owners);
     let mut outer = Outer::new(index, root);
-    dead.retain(|&node| !outer.may_call(node));
+    dead.retain(|&node| !outer.may_call(node, &owners));
     unused.retain(|&node| !outer.is_registered(node));
     let mut drift = drift(index, filter, root);
     let mut assets = unreferenced_assets(index, filter);
@@ -348,7 +360,7 @@ pub fn render(
         ),
         (
             "own-file",
-            "local use only, check external clients before hiding export",
+            "local references only, check external clients before hiding export",
             own_file,
         ),
     ] {
@@ -430,20 +442,23 @@ fn write_section(
 }
 
 fn symbol_fact(index: &Index, node: u32, section: &'static str, all: bool) -> AuditFact {
-    let use_line = if all && section == "own-file" {
+    let site = if all && section == "own-file" {
         index
             .derived
             .interface_parts(node)
             .flat_map(|part| index.derived.incoming(part))
             .filter(|edge| edge.is_exact() && edge.line > 0 && !own_use(index, node, edge.node))
-            .map(|edge| edge.line)
+            .map(|edge| match index.node(edge.node) {
+                Node::Symbol(_) => LocalSite::Consumer(edge.line),
+                Node::File(_) => LocalSite::File(edge.line),
+            })
             .min()
     } else {
         None
     };
     AuditFact::Symbol {
         section,
-        use_line,
+        site,
         name: index.label(node).into_owned(),
         path: index.path_of(node).to_owned(),
         line: index.line_of(node),
@@ -502,7 +517,7 @@ impl<'a> Outer<'a> {
     /// Whether a framework or another package can reach a symbol without a word in the root: a
     /// method that is not private in a type with a base class or trait from outside may override
     /// one of it, an interface inside of `declare module` extends a type of another package.
-    fn may_call(&mut self, node: u32) -> bool {
+    fn may_call(&mut self, node: u32, owners: &HashMap<u32, u32>) -> bool {
         let Some(symbol) = self.index.derived.symbol_at(node as usize) else {
             return false;
         };
@@ -510,16 +525,30 @@ impl<'a> Outer<'a> {
             return true;
         }
         let signature = self.index.string(symbol.signature);
+        let language = self.index.file_of(node).file_type();
+        let mut owner = symbol.parent;
+        if language == Some(FileType::Swift) {
+            // Extension methods belong to the extended type, outside their lexical scope.
+            if owner == u32::MAX
+                && !signature.split_whitespace().any(|word| word == "static")
+                && let Some(&resolved) = owners.get(&node)
+            {
+                owner = resolved;
+            }
+            if self.swift_synthesized(symbol, owner) {
+                return true;
+            }
+        }
         if symbol.kind() == SymKind::Method {
             let private = signature.split('(').next().is_some_and(|head| {
                 head.split_whitespace()
-                    .any(|word| word.eq_ignore_ascii_case("private"))
+                    .any(|word| word.eq_ignore_ascii_case("private") || word == "fileprivate")
             });
             // An anonymous PHP class has no named parent symbol to inspect for overrides.
-            if symbol.parent == u32::MAX {
-                return !private && self.index.file_of(node).file_type() == Some(FileType::Php);
+            if owner == u32::MAX {
+                return !private && language == Some(FileType::Php);
             }
-            return !private && self.has_outer_base(symbol.parent, 0);
+            return !private && self.has_outer_base(owner, 0);
         }
         if !matches!(symbol.kind(), SymKind::Iface | SymKind::Alias) {
             return false;
@@ -538,6 +567,42 @@ impl<'a> Outer<'a> {
             text.trim_start().starts_with("declare module")
                 || text.trim_start().starts_with("declare global")
         })
+    }
+
+    /// Swift inserts these references while synthesizing Codable and lowering result builders.
+    fn swift_synthesized(&mut self, symbol: &SymbolRecord, owner: u32) -> bool {
+        let Some(parent) = self.index.derived.symbol_at(owner as usize) else {
+            return false;
+        };
+        let name = self.index.string(symbol.name);
+        let signature = self.index.string(symbol.signature);
+        if symbol.kind() == SymKind::Enum && name == "CodingKeys" {
+            return base_names(signature).iter().any(|base| base == "CodingKey")
+                && base_names(self.index.string(parent.signature))
+                    .iter()
+                    .any(|base| matches!(base.as_str(), "Codable" | "Decodable" | "Encodable"));
+        }
+        if !matches!(
+            name,
+            "buildBlock"
+                | "buildExpression"
+                | "buildEither"
+                | "buildOptional"
+                | "buildArray"
+                | "buildPartialBlock"
+                | "buildFinalResult"
+                | "buildLimitedAvailability"
+        ) || !signature.split_whitespace().any(|word| word == "static")
+        {
+            return false;
+        }
+        let line = parent.line as usize;
+        self.lines(owner)
+            .iter()
+            .take(line)
+            .rev()
+            .take(2)
+            .any(|text| text.split_whitespace().any(|word| word == "@resultBuilder"))
     }
 
     /// `#[bench]`, `@UIApplicationMain`, `{ onVisitLine(node) {} }`: an attribute hands the
