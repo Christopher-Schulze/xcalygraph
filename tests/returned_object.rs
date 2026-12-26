@@ -18,6 +18,39 @@ fn card(name: &str, body: &str, flags: &[&str]) -> io::Result<String> {
 }
 
 #[test]
+fn cited_argument_pairs_the_value_with_its_recipient() -> io::Result<()> {
+    let code = "class Channel:\n    def start(self, loop):\n        if self.ready:\n            loop.schedule(\n                self.retry, owner=self.handle)\n        loop.run(self.retry())\n        # loop.schedule(self.retry)\n        return lambda: loop.run(self.retry)\n";
+    let text = card("flow.py:5", code, &["--exact"])?;
+    for piece in [
+        "pass self.retry to :4 loop.schedule :3 if self.ready:",
+        "pass self.handle to :4 loop.schedule owner= :3 if self.ready:",
+    ] {
+        assert!(text.contains(piece), "{text}");
+    }
+    let edit = code.replace("loop.schedule", "loop.cancel");
+    let json = card("flow.py:5", &edit, &["--json"])?;
+    assert!(
+        json.contains("pass self.retry to :4 loop.cancel") && !json.contains("loop.schedule"),
+        "{json}"
+    );
+    for line in [4, 6, 7, 8] {
+        let other = card(&format!("flow.py:{line}"), code, &[])?;
+        assert!(!other.contains("pass self."), "{other}");
+    }
+    let expanded = code.replace(
+        "self.retry, owner=self.handle",
+        "*self.args, **self.options",
+    );
+    let text = card("flow.py:5", &expanded, &[])?;
+    assert!(
+        text.contains("pass *self.args to :4 loop.schedule")
+            && text.contains("pass **self.options to :4 loop.schedule"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
 fn python_suspension_keeps_pending_cleanup_distinct_from_exit() -> io::Result<()> {
     let source = "async def stream(client):\n    async with client as owner:\n        try:\n            if owner.ready:\n                yield owner\n        finally:\n            await owner.close()\n            yield\n";
     let answer = card("flow.py:5", source, &["--exact"])?;

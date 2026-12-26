@@ -7,6 +7,7 @@ use crate::domain::{facts::SymKind, filetype::FileType};
 use tree_sitter::Node;
 
 const LIMIT: usize = 128;
+const SELF_PREFIX: &str = "self.";
 
 pub(super) struct Returned<'a> {
     path: &'a str,
@@ -46,13 +47,18 @@ pub(super) fn write_scopes<'a>(
         && (body.contains("return") || body.contains("raise") || body.contains("yield"));
     let values = symbol.is_some() && all && body.contains("return ");
     let handlers = selected.is_some() && body.contains("except");
+    let argument_line = selected
+        .filter(|_| symbol.is_some_and(|s| s.kind() == SymKind::Method))
+        .and_then(|at| at.checked_sub(line))
+        .and_then(|row| super::function_lines(body, row + 1, row + 1))
+        .filter(|(_, text)| text.contains(SELF_PREFIX));
     let guards = selected.is_some()
         && symbol.is_some_and(|s| s.kind() == SymKind::Method)
         && body.contains("self")
         && body.contains("if")
         && (body.contains("raise") || body.contains("return"));
     if (symbol.is_some() && body.len() > 32768)
-        || !(scopes || values || handlers || guards)
+        || !(scopes || values || handlers || guards || argument_line.is_some())
         || source[..offset].contains('\u{fffd}')
     {
         return None;
@@ -86,7 +92,7 @@ pub(super) fn write_scopes<'a>(
     } else {
         None
     };
-    if scopes || handlers || guards {
+    if scopes || handlers || guards || argument_line.is_some() {
         let mut shown = std::collections::HashMap::new();
         let mut rows = Vec::new();
         if guards
@@ -106,6 +112,14 @@ pub(super) fn write_scopes<'a>(
                     && let Some(detail) = protected(site, source, line)
                 {
                     rows.push((at, start + site.start_byte(), detail));
+                }
+            }
+        }
+        if let Some((at, text)) = argument_line {
+            for (i, _) in text.match_indices(SELF_PREFIX) {
+                let byte = offset + at + i;
+                if let Some(detail) = passed_attribute(suite, source, byte - start, line) {
+                    rows.push((selected?, byte, detail));
                 }
             }
         }
@@ -255,6 +269,14 @@ fn header<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     })
 }
 
+fn guarded_block(node: Node<'_>, parent: Node<'_>) -> bool {
+    node.kind() == "block"
+        && matches!(
+            parent.kind(),
+            "if_statement" | "elif_clause" | "else_clause" | "except_clause" | "finally_clause"
+        )
+}
+
 // Only the protected suite enters these handlers. In particular a failure in
 // the cleanup itself can escape to an outer handler, never to its siblings.
 fn protected(mut node: Node<'_>, source: &str, line: u32) -> Option<String> {
@@ -299,9 +321,7 @@ fn protected(mut node: Node<'_>, source: &str, line: u32) -> Option<String> {
                     frames.push(format!("try :{}{frame}", at(parent)));
                 }
             }
-            "if_statement" | "elif_clause" | "else_clause" | "except_clause" | "finally_clause"
-                if node.kind() == "block" =>
-            {
+            _ if guarded_block(node, parent) => {
                 guards.push(format!(" :{} {}", at(parent), header(parent, source)?));
             }
             "function_definition" | "class_definition" => break,
@@ -311,6 +331,62 @@ fn protected(mut node: Node<'_>, source: &str, line: u32) -> Option<String> {
     }
     guards.reverse();
     (!frames.is_empty()).then(|| format!("protected{} | {}", guards.concat(), frames.join(" > ")))
+}
+
+// A method or field passed as a value is not a call to that method.
+fn passed_attribute(suite: Node<'_>, source: &str, byte: usize, line: u32) -> Option<String> {
+    let value = suite.named_descendant_for_byte_range(byte, byte + SELF_PREFIX.len())?;
+    if value.kind() != "attribute"
+        || value.start_byte() != byte
+        || value.child_by_field_name("object")?.kind() != "identifier"
+    {
+        return None;
+    }
+    let mut args = value.parent()?;
+    let (expansion, keyword) = match args.kind() {
+        "keyword_argument" => (
+            "",
+            format!(
+                " {}=",
+                super::snippet(args.child_by_field_name("name")?, source)
+            ),
+        ),
+        "list_splat" => ("*", String::new()),
+        "dictionary_splat" => ("**", String::new()),
+        "argument_list" => ("", String::new()),
+        _ => return None,
+    };
+    if args.kind() != "argument_list" {
+        args = args.parent()?;
+    }
+    let mut node = args.parent()?;
+    if args.kind() != "argument_list" || node.kind() != "call" {
+        return None;
+    }
+    let at = |n: Node<'_>| line + n.start_position().row as u32;
+    let recipient = node.child_by_field_name("function")?;
+    let mut detail = format!(
+        "pass {expansion}{} to :{} {}{keyword}",
+        super::snippet(value, source),
+        at(node),
+        super::snippet(recipient, source)
+    );
+    let mut guards = Vec::new();
+    while node != suite {
+        let parent = node.parent()?;
+        match parent.kind() {
+            "class_definition" | "function_definition" | "lambda" => return None,
+            _ if guarded_block(node, parent) => {
+                guards.push(format!(" :{} {}", at(parent), header(parent, source)?));
+            }
+            _ => {}
+        }
+        node = parent;
+    }
+    for guard in guards.into_iter().rev() {
+        detail.push_str(&guard);
+    }
+    Some(detail)
 }
 
 fn is_yield(site: Node<'_>) -> bool {

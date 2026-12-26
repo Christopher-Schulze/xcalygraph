@@ -10,8 +10,8 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 ## Pick the command
 
 - Behavior: `find WORDS`. `~` links hits (`>line` relation site).
-- Name the operation. Avoid constructors, helpers, callees.
-- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, exits, closures. `scope` syntax, Py `suspend` still inside. Line: Py guards/handlers (`~:N` same), Java/JS/TS/C#/PHP, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial` subset).
+- Use operations over helpers/constructors/callees.
+- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, exits, closures. `scope` syntax, Py `suspend` inside. Line: Py `pass`/guards/handlers (`~:N` same), Java/JS/TS/C#/PHP, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial` subset).
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` write, `r` read, `rw` both. `--all`: `value` inputs, Py `scope` guard/next, bool writes→exit, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - Orient: `map`.
