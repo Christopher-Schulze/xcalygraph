@@ -43,7 +43,7 @@ pub(super) fn write_scopes<'a>(
     let stop = offset + body.len();
     let scopes = symbol.is_some()
         && (body.contains("with") || body.contains("finally"))
-        && (body.contains("return") || body.contains("raise"));
+        && (body.contains("return") || body.contains("raise") || body.contains("yield"));
     let values = symbol.is_some() && all && body.contains("return ");
     let handlers = selected.is_some() && body.contains("except");
     let guards = selected.is_some()
@@ -110,6 +110,19 @@ pub(super) fn write_scopes<'a>(
             }
         }
         if scopes && complete {
+            // Give the cited suspension its full witnesses before abbreviating
+            // repeated scopes. Keep other suspensions behind exits on tight cards.
+            if body.contains("yield") {
+                statements.sort_by_key(|site| {
+                    if !is_yield(*site) {
+                        1
+                    } else if Some(line + site.start_position().row as u32) == selected {
+                        0
+                    } else {
+                        2
+                    }
+                });
+            }
             for site in statements {
                 if let Some(detail) = exit_scope(site, source, line, &mut shown) {
                     rows.push((
@@ -291,16 +304,25 @@ fn protected(mut node: Node<'_>, source: &str, line: u32) -> Option<String> {
     (!frames.is_empty()).then(|| format!("protected{} | {}", guards.concat(), frames.join(" > ")))
 }
 
-// Lexical nesting only. A raise may be caught before leaving a scope.
+fn is_yield(site: Node<'_>) -> bool {
+    site.kind() == "expression_statement"
+        && site
+            .named_child(0)
+            .is_some_and(|expr| expr.kind() == "yield")
+}
+
+// Lexical nesting only. A raise may be caught and a yield suspends in place.
 fn exit_scope(
     mut node: Node<'_>,
     source: &str,
     line: u32,
     shown: &mut std::collections::HashMap<u32, usize>,
 ) -> Option<String> {
-    let kind = match node.kind() {
+    let site = node;
+    let kind = match site.kind() {
         "return_statement" => "return",
         "raise_statement" => "raise",
+        _ if is_yield(site) => "suspend",
         _ => return None,
     };
     let at = |n: Node<'_>| line + n.start_position().row as u32;
@@ -371,6 +393,10 @@ fn exit_scope(
         return None;
     }
     let mut detail = kind.to_owned();
+    if kind == "suspend" {
+        detail.push(' ');
+        detail.push_str(&super::snippet(site, source));
+    }
     for guard in guards.into_iter().rev() {
         detail.push_str(&format!(" :{}", at(guard)));
         if !repeated(guard) {

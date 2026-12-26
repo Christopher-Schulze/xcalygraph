@@ -18,6 +18,32 @@ fn card(name: &str, body: &str, flags: &[&str]) -> io::Result<String> {
 }
 
 #[test]
+fn python_suspension_keeps_pending_cleanup_distinct_from_exit() -> io::Result<()> {
+    let source = "async def stream(client):\n    async with client as owner:\n        try:\n            if owner.ready:\n                yield owner\n        finally:\n            await owner.close()\n            yield\n";
+    let answer = card("flow.py:5", source, &["--exact"])?;
+    assert!(
+        answer.contains("suspend yield owner :4 if owner.ready: | finally :6 :7 await owner.close() > async with :2 client as owner"),
+        "{answer}"
+    );
+    let inside = card("flow.py:8", source, &["--json"])?;
+    assert!(
+        inside.contains("suspend yield | async with :2 client as owner"),
+        "{inside}"
+    );
+    assert!(!inside.contains("suspend yield | finally"), "{inside}");
+    let delegated = "def stream(source):\n    with source:\n        yield from source\n";
+    let answer = card("stream", delegated, &[])?;
+    assert!(
+        answer.contains("suspend yield from source | with :2 source"),
+        "{answer}"
+    );
+    let moved = delegated.replace("        yield", "        prepare()\n    yield");
+    let outside = card("stream", &moved, &[])?;
+    assert!(!outside.contains("suspend "), "{outside}");
+    Ok(())
+}
+
+#[test]
 fn python_state_guards_keep_refusal_order_before_a_write() -> io::Result<()> {
     let source = "class Channel:\n    def start(self):\n        if self.used:\n            raise Used()\n        if self.closed:\n            raise Closed()\n        self.used = True\n";
     let expected = "guards :3 if self.used: :4 raise Used() :5 if self.closed: :6 raise Closed() | next :7 self.used = True";
