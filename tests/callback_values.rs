@@ -102,6 +102,78 @@ fn block_defers_stop_at_the_selected_exit_and_callable() -> std::io::Result<()> 
 }
 
 #[test]
+fn after_distinguishes_cleanup_from_receive_timeout() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("after")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("job.erl"),
+        r#"-module(job).
+run(T) ->
+    try
+        receive ok -> ok
+        after T -> cancel() end
+    after
+        release()
+    end.
+"#,
+    )?;
+    fs::write(
+        root.join("job.ex"),
+        r#"defmodule Job do
+  def run(t) do
+    receive after: (t -> cancel())
+    try do
+      work()
+    after
+      unlock()
+    end
+  after
+    release()
+  end
+  def text, do: "receive after: (0 -> fake())"
+end"#,
+    )?;
+    for (path, want) in [
+        ("job.erl:3", "try :3 after :6 :7 release()"),
+        ("job.erl:6", "try :3 after :6 :7 release()"),
+        (
+            "job.erl:4",
+            "receive :4 after :5 timeout :5 T -> :5 cancel()",
+        ),
+        (
+            "job.erl:5",
+            "receive :4 after :5 timeout :5 T -> :5 cancel()",
+        ),
+        ("job.ex:2", "def :2 after :9 :10 release()"),
+        (
+            "job.ex:3",
+            "receive :3 after :3 timeout :3 t -> :3 cancel()",
+        ),
+        ("job.ex:6", "try :4 after :6 :7 unlock()"),
+        ("job.ex:12", ""),
+    ] {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", path, "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).map_err(std::io::Error::other)?;
+        let mut rows = text.lines().filter(|row| row.starts_with("scope "));
+        if !want.is_empty() {
+            assert!(
+                rows.next().is_some_and(|r| r.ends_with(want)),
+                "{path}: {text}"
+            );
+        }
+        assert!(rows.next().is_none(), "{path}: {text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn finalizers_pair_both_ends_and_stop_at_nested_functions() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("paired-finally")?);
     let root = fixture.0.join("repo");

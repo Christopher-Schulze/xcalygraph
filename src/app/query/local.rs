@@ -96,6 +96,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             | FileType::Groovy
     ) && !source.contains("finally"))
         || (language == FileType::Java && !source.contains("try"))
+        || (matches!(language, FileType::Elixir | FileType::Erlang) && !source.contains("after"))
         || (language == FileType::C && !source.contains("goto"))
         || (language == FileType::Cpp && !source.contains("return"))
         || (language == FileType::Ruby && !source.contains("ensure"))
@@ -158,6 +159,11 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
             if node.start_position().row == row
                 && let Some(detail) = match (language, node.kind()) {
+                    (FileType::Elixir, "call" | "after_block" | "pair")
+                    | (
+                        FileType::Erlang,
+                        "try_expr" | "try_after" | "receive_expr" | "receive_after",
+                    ) => writer.source(path).and_then(|text| after_scope(node, text)),
                     (FileType::Pascal, "try" | "kFinally")
                     | (
                         FileType::Kotlin | FileType::Scala,
@@ -387,6 +393,87 @@ fn condition(branch: Node<'_>, source: &str, language: FileType) -> Option<Strin
     let start = children.find(|n| n.kind() == "(")?.start_byte();
     let end = children.find(|n| n.kind() == ")")?.end_byte();
     Some(super::show::abbreviated(&source[start..end]))
+}
+
+// A receive timeout runs on a different path from a try cleanup. Keep the
+// immediate syntactic owner even when one sits inside the other.
+fn after_scope(site: Node<'_>, source: &str) -> Option<String> {
+    let owner = match site.kind() {
+        "try_after" | "receive_after" => site.parent()?,
+        "after_block" => site.parent()?.parent()?,
+        "pair" => site.parent()?.parent()?.parent()?,
+        _ => site,
+    };
+    let line = |n: Node<'_>| n.start_position().row + 1;
+    if site != owner && line(site) == line(owner) {
+        return None;
+    }
+    fn child<'tree>(n: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
+        n.named_children(&mut n.walk()).find(|c| c.kind() == kind)
+    }
+    let (kind, clause) = match owner.kind() {
+        "try_expr" => ("try", owner.child_by_field_name("after")?),
+        "receive_expr" => ("receive", owner.child_by_field_name("after")?),
+        "call" => {
+            let target = owner.child_by_field_name("target")?;
+            let kind = source.get(target.byte_range())?;
+            if !matches!(kind, "try" | "receive" | "def" | "defp" | "test") {
+                return None;
+            }
+            let clause = if let Some(block) = child(owner, "do_block") {
+                child(block, "after_block")?
+            } else if kind == "receive" {
+                let keys = child(child(owner, "arguments")?, "keywords")?;
+                keys.named_children(&mut keys.walk()).find(|p| {
+                    p.child_by_field_name("key")
+                        .is_some_and(|key| source[key.byte_range()].trim() == "after:")
+                })?
+            } else {
+                return None;
+            };
+            (kind, clause)
+        }
+        _ => return None,
+    };
+    if (site != owner && site != clause) || clause.has_error() {
+        return None;
+    }
+    let mut frame = format!("{kind} :{} after :{}", line(owner), line(clause));
+    let action = if kind == "receive" {
+        let (timeout, action) = if clause.kind() == "receive_after" {
+            (
+                clause.child_by_field_name("expr")?,
+                clause
+                    .child_by_field_name("body")?
+                    .child_by_field_name("exprs")?,
+            )
+        } else {
+            let block = clause.child_by_field_name("value").unwrap_or(clause);
+            let arm = child(block, "stab_clause")?;
+            let body = arm.child_by_field_name("right")?;
+            (
+                arm.child_by_field_name("left")?,
+                body.named_children(&mut body.walk())
+                    .find(|c| !c.is_extra())?,
+            )
+        };
+        frame.push_str(&format!(
+            " timeout :{} {} ->",
+            line(timeout),
+            super::show::snippet(timeout, source)
+        ));
+        action
+    } else {
+        clause
+            .named_children(&mut clause.walk())
+            .find(|c| !c.is_extra())?
+    };
+    frame.push_str(&format!(
+        " :{} {}",
+        line(action),
+        super::show::snippet(action, source)
+    ));
+    Some(frame)
 }
 
 // Expression bodies need no return token. Pair either keyword with its
