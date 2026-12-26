@@ -291,6 +291,76 @@ fn nested_unpacking_preserves_the_local_slot_and_exclusions() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn selected_entry_follows_one_alias_until_rebound() -> TestResult {
+    let root = support::exclusive_dir("field-entries")?;
+    let code = "class State:\n    def save(self, data, raw):\n        draft = {**data}\n        draft['safe'] = raw\n        draft['peer'] = raw\n        alias = draft\n        alias[\"safe\"] = clean(raw)\n        alias = {}\n        alias['safe'] = raw\n        self.item = {'renamed': draft['safe']}\n";
+    fs::write(root.join("state.py"), code)?;
+    let text = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        text.contains(
+            "writes :3 draft = {**data} :6 alias = draft :7 alias[\"safe\"] = clean(raw)"
+        ),
+        "{text}"
+    );
+    for wrong in [":4 draft", ":5 draft", ":9 alias"] {
+        assert!(!text.contains(wrong), "{text}");
+    }
+    let other = code.replace("renamed': draft['safe']", "renamed': draft['peer']");
+    fs::write(root.join("state.py"), other)?;
+    let selected = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        selected.contains(":5 draft['peer'] = raw") && !selected.contains("clean(raw)"),
+        "{selected}"
+    );
+    fs::write(
+        root.join("state.py"),
+        code.replace("'renamed'", "mutate(draft)"),
+    )?;
+    let dynamic = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        dynamic.contains("<- ?") && !dynamic.contains("clean(raw)"),
+        "{dynamic}"
+    );
+    for opaque in ["mutate(draft)", "draft[key] = raw", "draft.update(data)"] {
+        fs::write(root.join("state.py"), code.replace("alias = {}", opaque))?;
+        let unknown = answer(&root, &["show", "State.item", "--all"])?;
+        assert!(
+            unknown.contains("<- ?") && !unknown.contains("clean(raw)"),
+            "{unknown}"
+        );
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn aggregate_entries_are_specific_to_the_receiver_and_write_order() -> TestResult {
+    let root = support::exclusive_dir("field-entry-order")?;
+    let code = "class State {\n  item: object\n  save(input: Info, raw: string) {\n    const draft = {...input}\n    const other = {...input}\n    draft.name = clean(raw)\n    other.name = raw\n    draft.count = 1\n    draft['name'] = raw\n    this.item = draft\n  }\n}\n";
+    fs::write(root.join("state.ts"), code)?;
+    let text = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        text.contains(":8 draft.count = 1 :9 draft['name'] = raw")
+            && !text.contains("clean(raw)")
+            && !text.contains("other.name"),
+        "{text}"
+    );
+    fs::write(
+        root.join("state.ts"),
+        code.replace("draft['name'] = raw", "other['name'] = raw"),
+    )?;
+    let json = answer(&root, &["show", "State.item", "--all", "--json"])?;
+    assert!(
+        json.contains(":6 draft.name = clean(raw)")
+            && json.contains(":8 draft.count = 1")
+            && !json.contains("other["),
+        "{json}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Values of C# whose type stands in another file, and two types of one name.
 #[test]
 fn fields_of_csharp_are_followed_through_records_and_collections() -> TestResult {

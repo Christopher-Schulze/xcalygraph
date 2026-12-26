@@ -10,6 +10,8 @@ use crate::domain::filetype::FileType;
 use crate::domain::graph::{Confidence, EdgeKind};
 use crate::extract::lang;
 
+mod slots;
+
 const STEPS: usize = 6;
 const WIDTH: usize = 160;
 
@@ -175,6 +177,10 @@ fn inputs<'t>(
                 return detail;
             };
             value = actual;
+        }
+        if let Some(writes) = slots::evidence(value, source) {
+            detail.push_str(&writes);
+            return detail;
         }
         let Some(input) = operand(value) else {
             if !matches!(
@@ -665,27 +671,13 @@ fn binding<'t>(
             if prev.kind() == "if_statement" {
                 return Some(Binding::Branch(prev));
             }
-            let assign = match prev.kind() {
-                "expression_statement" | "lexical_declaration" | "variable_declaration"
-                    if prev.named_child_count() == 1 =>
-                {
-                    prev.named_child(0)?
-                }
-                _ => return None,
-            };
-            let (left, right) = match assign.kind() {
-                "assignment" | "assignment_expression" => ("left", "right"),
-                "variable_declarator" => ("name", "value"),
-                _ => return None,
-            };
-            let target = assign.child_by_field_name(left)?;
+            let (target, rhs) = assigned(prev)?;
             // Storing a projection of the input in a sibling field is not
             // a new binding of the input. Stop at calls or computed targets.
             if matches!(target.kind(), "member_expression" | "attribute")
                 && target
                     .child_by_field_name("object")
                     .is_some_and(|object| matches!(&source[object.byte_range()], "this" | "self"))
-                && let Some(rhs) = assign.child_by_field_name(right)
                 && ((matches!(rhs.kind(), "member_expression" | "attribute")
                     && rhs
                         .child_by_field_name("object")
@@ -704,7 +696,7 @@ fn binding<'t>(
             if target.kind() != "identifier" || &source[target.byte_range()] != word {
                 return None;
             }
-            return Some(Binding::Write(target, assign.child_by_field_name(right)?));
+            return Some(Binding::Write(target, rhs));
         }
         if parent.kind() == "if_statement"
             && let Some(condition) = parent.child_by_field_name("condition")
@@ -735,4 +727,25 @@ fn binding<'t>(
         }
     }
     None
+}
+
+fn assigned(statement: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    if statement.named_child_count() != 1
+        || !matches!(
+            statement.kind(),
+            "expression_statement" | "lexical_declaration" | "variable_declaration"
+        )
+    {
+        return None;
+    }
+    let assign = statement.named_child(0)?;
+    let (left, right) = match assign.kind() {
+        "assignment" | "assignment_expression" => ("left", "right"),
+        "variable_declarator" => ("name", "value"),
+        _ => return None,
+    };
+    Some((
+        assign.child_by_field_name(left)?,
+        assign.child_by_field_name(right)?,
+    ))
 }
