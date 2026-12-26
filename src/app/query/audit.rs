@@ -26,12 +26,13 @@ enum DriftKind {
 }
 
 enum AuditFact {
-    Section(String),
+    Section(&'static str, &'static str),
     Symbol {
         section: &'static str,
         name: String,
         path: String,
         line: u32,
+        use_line: Option<u32>,
     },
     Cycle(Vec<String>),
     Stale {
@@ -65,10 +66,18 @@ enum AuditFact {
 impl OutputFact for AuditFact {
     fn text(&self) -> String {
         match self {
-            Self::Section(name) => name.clone(),
+            Self::Section(name, "") => (*name).to_owned(),
+            Self::Section(name, reason) => format!("{name}: {reason}"),
             Self::Symbol {
-                name, path, line, ..
-            } => format!("{name} {path}:{line}"),
+                name,
+                path,
+                line,
+                use_line,
+                ..
+            } => match use_line {
+                Some(site) => format!("{name} {path}:{line} used:{site}"),
+                None => format!("{name} {path}:{line}"),
+            },
             Self::Cycle(members) => members.join(" <-> "),
             Self::Stale {
                 reference,
@@ -103,21 +112,29 @@ impl OutputFact for AuditFact {
         };
         let mut fields = Vec::new();
         match self {
-            Self::Section(name) => {
-                fields.extend([("t", Value::Str("sec")), ("name", Value::Str(name))])
-            }
+            Self::Section(name, reason) => fields.extend([
+                ("t", Value::Str("sec")),
+                ("name", Value::Str(name)),
+                ("reason", Value::Str(reason)),
+            ]),
             Self::Symbol {
                 section,
                 name,
                 path,
                 line,
-            } => fields.extend([
-                ("t", Value::Str("note")),
-                ("rel", Value::Str(section)),
-                ("name", Value::Str(name)),
-                ("path", Value::Str(path)),
-                ("line", Value::Int(u64::from(*line))),
-            ]),
+                use_line,
+            } => {
+                fields.extend([
+                    ("t", Value::Str("note")),
+                    ("rel", Value::Str(section)),
+                    ("name", Value::Str(name)),
+                    ("path", Value::Str(path)),
+                    ("line", Value::Int(u64::from(*line))),
+                ]);
+                if let Some(site) = use_line {
+                    fields.push(("use_line", Value::Int(u64::from(*site))));
+                }
+            }
             Self::Cycle(members) => {
                 fields.extend([
                     ("t", Value::Str("note")),
@@ -316,33 +333,82 @@ pub fn render(
     }
     assets.retain(|path| !named.assets.contains(path));
     drift.retain(|one| !one.read || !named.settings.contains(one.name));
-    let limit = if all { usize::MAX } else { SECTION_LINES };
-    let mut section = |keyword: &str, lines| write_section(&mut writer, keyword, lines, limit);
-    for (name, nodes) in [("dead", dead), ("unused", unused), ("own-file", own_file)] {
-        let facts = nodes.into_iter().map(|node| symbol_fact(index, node, name));
-        section(name, facts.collect());
+    let mut section =
+        |keyword, reason, lines| write_section(&mut writer, keyword, reason, lines, all);
+    for (name, reason, nodes) in [
+        (
+            "dead",
+            "no indexed outside use, check dynamic dispatch",
+            dead,
+        ),
+        (
+            "unused",
+            "no indexed outside use, check external clients",
+            unused,
+        ),
+        (
+            "own-file",
+            "local use only, check external clients before hiding export",
+            own_file,
+        ),
+    ] {
+        let facts = nodes
+            .into_iter()
+            .map(|node| symbol_fact(index, node, name, all));
+        section(name, reason, facts.collect());
     }
-    section("cycles", cycles(index, filter));
-    section("stale", stale(index, filter, root));
-    section("drift", drift.iter().map(Drift::fact).collect());
+    section(
+        "cycles",
+        "static groups, check type-only or lazy links",
+        cycles(index, filter),
+    );
+    section(
+        "stale",
+        "target unresolved, check generated docs",
+        stale(index, filter, root),
+    );
+    section(
+        "drift",
+        "no indexed counterpart, check deployment settings",
+        drift.iter().map(Drift::fact).collect(),
+    );
     let assets = assets
         .into_iter()
         .map(|path| AuditFact::Asset(path.to_owned()));
-    section("assets", assets.collect());
+    section(
+        "assets",
+        "no indexed reference, check dynamic paths",
+        assets.collect(),
+    );
     if let Some(history) = history {
-        section("coupling", coupling(index, filter, history));
-        section("hotspots", hotspots(index, filter, history));
+        section(
+            "coupling",
+            "shared commits without a static link, check bulk edits",
+            coupling(index, filter, history),
+        );
+        section(
+            "hotspots",
+            "top 10 by rank-weighted churn, renames split counts",
+            hotspots(index, filter, history),
+        );
     }
     writer.finish()
 }
 
-fn write_section(writer: &mut Writer, keyword: &str, lines: Vec<AuditFact>, limit: usize) {
+fn write_section(
+    writer: &mut Writer,
+    keyword: &'static str,
+    reason: &'static str,
+    lines: Vec<AuditFact>,
+    all: bool,
+) {
     if lines.is_empty() {
         return;
     }
     // Writer counts a rejected record once. Charge only findings, including the ones
     // represented by a section summary that itself no longer fits.
-    if !writer.fact(&AuditFact::Section(keyword.to_owned())) {
+    let limit = if all { usize::MAX } else { SECTION_LINES };
+    if !writer.fact(&AuditFact::Section(keyword, if all { reason } else { "" })) {
         writer.skip(lines.len() - 1);
         return;
     }
@@ -363,9 +429,21 @@ fn write_section(writer: &mut Writer, keyword: &str, lines: Vec<AuditFact>, limi
     }
 }
 
-fn symbol_fact(index: &Index, node: u32, section: &'static str) -> AuditFact {
+fn symbol_fact(index: &Index, node: u32, section: &'static str, all: bool) -> AuditFact {
+    let use_line = if all && section == "own-file" {
+        index
+            .derived
+            .interface_parts(node)
+            .flat_map(|part| index.derived.incoming(part))
+            .filter(|edge| edge.is_exact() && edge.line > 0 && !own_use(index, node, edge.node))
+            .map(|edge| edge.line)
+            .min()
+    } else {
+        None
+    };
     AuditFact::Symbol {
         section,
+        use_line,
         name: index.label(node).into_owned(),
         path: index.path_of(node).to_owned(),
         line: index.line_of(node),
@@ -390,7 +468,7 @@ struct Unreferenced {
     dead: Vec<u32>,
     /// Exports that nothing uses.
     unused: Vec<u32>,
-    /// Exports that only their own file uses: the export is needless, not the code.
+    /// Exports with uses only in their own file within this index.
     own_file: Vec<u32>,
 }
 
@@ -433,11 +511,15 @@ impl<'a> Outer<'a> {
         }
         let signature = self.index.string(symbol.signature);
         if symbol.kind() == SymKind::Method {
-            let private = signature
-                .split('(')
-                .next()
-                .is_some_and(|head| head.split_whitespace().any(|word| word == "private"));
-            return !private && symbol.parent != u32::MAX && self.has_outer_base(symbol.parent, 0);
+            let private = signature.split('(').next().is_some_and(|head| {
+                head.split_whitespace()
+                    .any(|word| word.eq_ignore_ascii_case("private"))
+            });
+            // An anonymous PHP class has no named parent symbol to inspect for overrides.
+            if symbol.parent == u32::MAX {
+                return !private && self.index.file_of(node).file_type() == Some(FileType::Php);
+            }
+            return !private && self.has_outer_base(symbol.parent, 0);
         }
         if !matches!(symbol.kind(), SymKind::Iface | SymKind::Alias) {
             return false;
@@ -639,6 +721,17 @@ fn base_names(signature: &str) -> Vec<String> {
     names
 }
 
+fn own_use(index: &Index, node: u32, user: u32) -> bool {
+    index.derived.interface_parts(node).any(|part| {
+        user == part
+            || index
+                .derived
+                .symbol_at(part as usize)
+                .is_some_and(|symbol| symbol.kind().is_type())
+                && index.derived.members(part).any(|member| member == user)
+    })
+}
+
 fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> Unreferenced {
     let mut own_file = Vec::new();
     let mut dead = Vec::new();
@@ -741,13 +834,7 @@ fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> U
             {
                 continue;
             }
-            let own = |user: u32| {
-                parts().any(|part| {
-                    user == part
-                        || kind.is_type()
-                            && index.derived.members(part).any(|member| member == user)
-                })
-            };
+            let own = |user| own_use(index, node, user);
             let used = incoming().any(|edge| !own(edge.node));
             // Another export shows the type: it has to be one, too.
             let shown = kind.is_type()

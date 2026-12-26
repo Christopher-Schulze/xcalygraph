@@ -148,7 +148,8 @@ fn flags(definition: &Definition, context: &FileContext) -> u8 {
     let test_entry = attributes.contains("#[test]")
         || attributes.contains("::test]")
         || attributes.contains("#[rstest");
-    if test_entry || attributes.contains("#[cfg(test)]") {
+    // The test harness owns benchmarks, but they are not runnable test cases.
+    if test_entry || attributes.contains("#[cfg(test)]") || attributes.contains("#[bench]") {
         flags |= FLAG_TEST;
     }
     if test_entry && definition.kind == SymKind::Fn {

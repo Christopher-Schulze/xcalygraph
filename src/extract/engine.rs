@@ -4414,32 +4414,7 @@ fn assemble(assembly: Assembly) -> Parsed {
     } else {
         Spans::new()
     };
-    // `export { local }` exports a declaration as firmly as `export class local`.
-    for import in facts_imports
-        .iter()
-        .filter(|import| import.spec.is_empty() && import.reexport)
-    {
-        for name in &import.names {
-            let declared: Vec<usize> = symbols
-                .iter()
-                .enumerate()
-                .filter(|(_, symbol)| symbol.parent.is_none() && *symbol.name == **name)
-                .map(|(index, _)| index)
-                .collect();
-            for index in declared {
-                symbols[index].exported = true;
-                for member in &mut symbols {
-                    if member.parent == Some(index as u32)
-                        && !member.name.starts_with('#')
-                        && !member.signature.starts_with("private")
-                        && !member.signature.starts_with("protected")
-                    {
-                        member.exported = true;
-                    }
-                }
-            }
-        }
-    }
+    mark_local_exports(&facts_imports, &mut symbols);
     Parsed {
         facts: Facts {
             package,
@@ -4458,6 +4433,36 @@ fn assemble(assembly: Assembly) -> Parsed {
         spans,
         identities,
         incomplete: false,
+    }
+}
+
+pub(super) fn mark_local_exports(imports: &[Import], symbols: &mut [Symbol]) {
+    // `export { local }` exports a declaration as firmly as `export class local`.
+    for import in imports
+        .iter()
+        .filter(|import| import.spec.is_empty() && import.reexport)
+    {
+        for name in &import.names {
+            for index in 0..symbols.len() {
+                if symbols[index].parent.is_some() || *symbols[index].name != **name {
+                    continue;
+                }
+                symbols[index].exported = true;
+                // A function's local declarations are not members of its public API.
+                if symbols[index].kind().is_callable() {
+                    continue;
+                }
+                for member in symbols.iter_mut() {
+                    if member.parent == Some(index as u32)
+                        && !member.name.starts_with('#')
+                        && !member.signature.starts_with("private")
+                        && !member.signature.starts_with("protected")
+                    {
+                        member.exported = true;
+                    }
+                }
+            }
+        }
     }
 }
 

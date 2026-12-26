@@ -384,6 +384,78 @@ fn audit_counts_omitted_findings_once_even_without_history() -> TestResult {
 }
 
 #[test]
+fn audit_explains_local_use_and_the_external_boundary() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "module.ts",
+        "export function consume() {\n  helper();\n}\nexport function helper() {}\n",
+    )?;
+    for json in [false, true] {
+        let mut args = vec!["audit", "--all", "-p", "module.ts"];
+        if json {
+            args.push("--json");
+        }
+        let audit = fixture.query(&args)?;
+        assert!(audit.contains("external clients"), "{audit}");
+        let witness = if json {
+            "\"use_line\":2"
+        } else {
+            "module.ts:4 used:2"
+        };
+        assert!(audit.contains(witness), "{audit}");
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_keeps_private_orphans_beside_anonymous_overrides() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "plugin.php",
+        "<?php\n$plugin = new class extends ExternalPlugin {\n    protected function onLoad() {}\n    private function forgotten() {}\n};\nclass Local {\n    protected function redundant() {}\n}\n",
+    )?;
+    let audit = fixture.query(&["audit"])?;
+    assert!(
+        audit.contains("forgotten") && audit.contains("redundant"),
+        "{audit}"
+    );
+    assert!(!audit.contains("onLoad"), "{audit}");
+    Ok(())
+}
+
+#[test]
+fn audit_distinguishes_local_functions_from_exports() -> TestResult {
+    for (path, name) in [("entry.js", "buildPath"), ("entry.tsx", "abortHandler")] {
+        let fixture = Fixture::new()?;
+        fixture.write(path, &format!(
+            "export default function run() {{\n  function {name}() {{}}\n  {name}();\n  helper();\n}}\nexport function helper() {{}}\n"
+        ))?;
+        let audit = fixture.query(&["audit", "-p", path])?;
+        assert!(
+            audit.contains("own-file") && audit.contains("helper"),
+            "{audit}"
+        );
+        assert!(!audit.contains(name), "{audit}");
+    }
+    Ok(())
+}
+
+#[test]
+fn audit_protects_benchmarks_but_not_ordinary_macro_functions() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "work.rs",
+        "macro_rules! measure { ($name:ident) => { #[bench] fn $name(b: &mut test::Bencher) {} }; }\nmeasure!(registered);\nmacro_rules! declare { ($name:ident) => { fn $name() {} }; }\ndeclare!(orphan);\n",
+    )?;
+    let audit = fixture.query(&["audit"])?;
+    assert!(
+        audit.contains("orphan") && !audit.contains("registered"),
+        "{audit}"
+    );
+    Ok(())
+}
+
+#[test]
 fn audit_checks_hidden_declarations_and_unresolved_export_names() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write("tsconfig.json", r#"{"include":["**/*.ts"]}"#)?;

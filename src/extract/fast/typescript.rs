@@ -7139,31 +7139,7 @@ impl<'a> Skim<'a> {
                 b.type_only,
             ))
         });
-        for import in facts_imports
-            .iter()
-            .filter(|import| import.spec.is_empty() && import.reexport)
-        {
-            for name in &import.names {
-                let declared: Vec<usize> = symbols
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, symbol)| symbol.parent.is_none() && *symbol.name == **name)
-                    .map(|(index, _)| index)
-                    .collect();
-                for index in declared {
-                    symbols[index].exported = true;
-                    for member in &mut symbols {
-                        if member.parent == Some(index as u32)
-                            && !member.name.starts_with('#')
-                            && !member.signature.starts_with("private")
-                            && !member.signature.starts_with("protected")
-                        {
-                            member.exported = true;
-                        }
-                    }
-                }
-            }
-        }
+        engine::mark_local_exports(&facts_imports, &mut symbols);
         let mut stated = super::super::js_types::read(
             self.path,
             self.src.as_bytes(),
