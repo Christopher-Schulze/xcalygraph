@@ -142,6 +142,7 @@ pub fn render(
             language,
             Some(
                 FileType::Go
+                    | FileType::C
                     | FileType::Java
                     | FileType::TypeScript
                     | FileType::JavaScript

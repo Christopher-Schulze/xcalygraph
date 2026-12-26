@@ -9,6 +9,7 @@ use crate::extract::lang;
 use tree_sitter::{Node, Parser, Tree};
 
 mod bash;
+mod c;
 mod rust;
 
 fn parse(path: &str, source: &str, language: FileType) -> Option<Tree> {
@@ -88,6 +89,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
     };
     if (language == FileType::JavaScript && !source.contains("finally"))
         || (language == FileType::Java && !source.contains("try"))
+        || (language == FileType::C && !source.contains("goto"))
         || (language == FileType::Rust && !source.contains("drop"))
         || (language == FileType::Bash
             && !source.contains("trap")
@@ -120,6 +122,9 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
             if node.start_position().row == row
                 && let Some(detail) = match (language, node.kind()) {
+                    (FileType::C, "goto_statement") => {
+                        writer.source(path).and_then(|text| c::jump(node, text))
+                    }
                     (FileType::Bash, "command") => writer
                         .source(path)
                         .and_then(|text| bash::command_site(node, text)),

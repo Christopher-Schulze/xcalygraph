@@ -15,6 +15,64 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn c_jumps_keep_their_own_label_and_guard() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("c-jumps")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let path = root.join("job.c");
+    let code = r#"int first(void) { done: return 0; }
+int run(int valid) {
+    if (valid) return 1;
+    else goto done;
+    /* done: return 2; */
+retry:
+    return run(1);
+done:
+    /* restore */
+    valid = 0;
+    return valid;
+}"#;
+    let show = |source: &str| -> std::io::Result<String> {
+        fs::write(&path, source)?;
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", "job.c:4", "--exact", "--json", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let done = show(code)?;
+    assert!(
+        done.contains("goto done unless :3 (valid) | label :8 :10 valid = 0; :11 return valid;"),
+        "{done}"
+    );
+    let wrapped = show(&code.replace(
+        "if (valid) return 1;\n    else",
+        "if (valid\n        == -1)",
+    ))?;
+    assert!(
+        wrapped.contains("goto done if :3 (valid == -1) | label :8"),
+        "{wrapped}"
+    );
+    let retry = show(&code.replace("goto done", "goto retry"))?;
+    assert!(
+        retry.contains("goto retry unless :3 (valid) | label :6 :7 return run(1);")
+            && !retry.contains("label :8"),
+        "{retry}"
+    );
+    for changed in [
+        code.replace("goto done", "goto missing"),
+        code.replace("retry:", "done:"),
+    ] {
+        let ambiguous = show(&changed)?;
+        assert!(!ambiguous.contains(r#""t":"scope""#), "{ambiguous}");
+    }
+    Ok(())
+}
+
+#[test]
 fn java_resources_belong_only_to_the_protected_body() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("java-resources")?);
     let root = fixture.0.join("repo");
