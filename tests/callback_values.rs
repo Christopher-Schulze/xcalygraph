@@ -102,6 +102,103 @@ fn block_defers_stop_at_the_selected_exit_and_callable() -> std::io::Result<()> 
 }
 
 #[test]
+fn jvm_finalizers_pair_both_ends_and_stop_at_nested_functions() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("jvm-finally")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let show = |target: &str| -> std::io::Result<String> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", target, "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    fs::write(
+        root.join("Job.scala"),
+        "object Job {\n  def run() = try {\n    try work()\n    finally inner()\n  } finally outer()\n}\n",
+    )?;
+    fs::write(
+        root.join("Job.kt"),
+        "fun run() {\n  try {\n    later {\n      try { work() }\n      finally { inner() }\n    }\n  } finally { outer() }\n}\n",
+    )?;
+    fs::write(
+        root.join("Job.groovy"),
+        "class Job {\n  def run() {\n    try { work() } finally { clean() }\n  }\n}\n",
+    )?;
+    for line in [3, 4] {
+        let answer = show(&format!("Job.scala:{line}"))?;
+        assert!(
+            answer.contains("try :3 finally :4 :4 inner() > try :2 finally :5 :5 outer()"),
+            "{answer}"
+        );
+    }
+    let nested = show("Job.kt:5")?;
+    assert!(
+        nested.contains("try :4 finally :5 :5 inner()") && !nested.contains("> try :2"),
+        "{nested}"
+    );
+    let flat = show("Job.groovy:3")?;
+    assert_eq!(
+        flat.matches("try :3 finally :3 :3 clean()").count(),
+        1,
+        "{flat}"
+    );
+    let literals = r#"def run() {
+    def script = '''
+        try { work() } finally { fake() }
+    '''
+    def pattern = /try { one() } finally { fake() }/
+    // try { two() } finally { fake() }
+    try { work() } catch (Exception ex) { log(ex) }
+    finally { release() }
+}"#;
+    fs::write(root.join("Literal.groovy"), literals)?;
+    for line in [3, 5, 6] {
+        let answer = show(&format!("Literal.groovy:{line}"))?;
+        assert!(
+            !answer.lines().any(|row| row.starts_with("scope ")),
+            "{answer}"
+        );
+    }
+    let valid = show("Literal.groovy:8")?;
+    assert!(valid.contains("try :7 finally :8 :8 release()"), "{valid}");
+    fs::write(
+        root.join("Nested.groovy"),
+        r#"def text = "${"try { run() } finally { fake() }"}"
+try { run() } finally { release() }"#,
+    )?;
+    let string = show("Nested.groovy:1")?;
+    assert!(
+        !string.lines().any(|row| row.starts_with("scope ")),
+        "{string}"
+    );
+    let real = show("Nested.groovy:2")?;
+    assert!(real.contains("try :2 finally :2 :2 release()"), "{real}");
+    fs::write(
+        root.join("Broken.groovy"),
+        "try { run() } finally { if (ready) { clean() }",
+    )?;
+    let broken = show("Broken.groovy:1")?;
+    assert!(
+        !broken.lines().any(|row| row.starts_with("scope ")),
+        "{broken}"
+    );
+    fs::write(
+        root.join("Lock.kt"),
+        "fun guarded() {\n  try { run() } finally {\n    @Suppress(\"INVISIBLE_MEMBER\")\n    release()\n  }\n}\n",
+    )?;
+    let annotated = show("Lock.kt:2")?;
+    assert!(
+        annotated.contains("try :2 finally :2 :4 release()"),
+        "{annotated}"
+    );
+    Ok(())
+}
+
+#[test]
 fn dart_finalizers_distinguish_typed_handlers_and_callbacks() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("dart-finally")?);
     let root = fixture.0.join("repo");

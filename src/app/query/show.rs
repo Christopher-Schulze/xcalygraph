@@ -173,6 +173,9 @@ pub fn render(
                     | FileType::Swift
                     | FileType::Zig
                     | FileType::Java
+                    | FileType::Kotlin
+                    | FileType::Scala
+                    | FileType::Groovy
                     | FileType::TypeScript
                     | FileType::JavaScript
                     | FileType::Rust

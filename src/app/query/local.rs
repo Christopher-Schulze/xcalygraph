@@ -87,7 +87,14 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
     let Some(source) = writer.source(path) else {
         return;
     };
-    if (matches!(language, FileType::JavaScript | FileType::Dart) && !source.contains("finally"))
+    if (matches!(
+        language,
+        FileType::JavaScript
+            | FileType::Dart
+            | FileType::Scala
+            | FileType::Kotlin
+            | FileType::Groovy
+    ) && !source.contains("finally"))
         || (language == FileType::Java && !source.contains("try"))
         || (language == FileType::C && !source.contains("goto"))
         || (language == FileType::Cpp && !source.contains("return"))
@@ -102,6 +109,29 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             && !source.contains('(')
             && !source.contains("function"))
     {
+        return;
+    }
+    if language == FileType::Groovy {
+        if !source.contains('\u{fffd}') {
+            let rows: Vec<_> = crate::extract::site_guards::groovy_finalizers(source, line)
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.byte,
+                        format!(
+                            "try :{} finally :{} :{} {}",
+                            row.entry,
+                            row.cleanup,
+                            row.line,
+                            super::show::abbreviated(row.action)
+                        ),
+                    )
+                })
+                .collect();
+            for (byte, detail) in rows {
+                super::show::write_scope(writer, path, line, byte, &detail);
+            }
+        }
         return;
     }
     let Some(tree) = parse(path, source, language) else {
@@ -128,6 +158,12 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
             if node.start_position().row == row
                 && let Some(detail) = match (language, node.kind()) {
+                    (
+                        FileType::Kotlin | FileType::Scala,
+                        "try_expression" | "finally_clause" | "finally_block",
+                    ) => writer
+                        .source(path)
+                        .and_then(|text| paired_finalizers(node, text, language)),
                     (FileType::Zig, "try_expression" | "return_expression")
                     | (FileType::Swift, "control_transfer_statement") => writer
                         .source(path)
@@ -352,6 +388,54 @@ fn condition(branch: Node<'_>, source: &str, language: FileType) -> Option<Strin
     Some(super::show::abbreviated(&source[start..end]))
 }
 
+// Expression bodies need no return token. Pair either keyword with its
+// own frame, then walk outward without re-entering a running finalizer.
+fn paired_finalizers(site: Node<'_>, source: &str, language: FileType) -> Option<String> {
+    let is_finally = |n: Node<'_>| matches!(n.kind(), "finally_clause" | "finally_block");
+    let first = if is_finally(site) {
+        let owner = site.parent()?;
+        if owner.start_position().row == site.start_position().row {
+            return None;
+        }
+        owner
+    } else {
+        site
+    };
+    let mut frames = Vec::new();
+    let mut child = None;
+    for node in std::iter::successors(Some(first), Node::parent) {
+        match node.kind() {
+            "try_expression" => {
+                if node.has_error() {
+                    break;
+                }
+                if let Some(clause) = node
+                    .named_children(&mut node.walk())
+                    .find(|n| is_finally(*n))
+                    && Some(clause) != child
+                {
+                    frames.push(finalizer(node, clause, source, language)?);
+                } else if node == first {
+                    return None;
+                }
+            }
+            "class_body"
+            | "template_body"
+            | "closure"
+            | "lambda_literal"
+            | "lambda_expression"
+            | "anonymous_function"
+            | "function_definition"
+            | "function_declaration"
+            | "method_declaration"
+            | "ERROR" => break,
+            _ => {}
+        }
+        child = Some(node);
+    }
+    (!frames.is_empty()).then(|| frames.join(" > "))
+}
+
 fn finalizer(
     statement: Node<'_>,
     clause: Node<'_>,
@@ -359,16 +443,36 @@ fn finalizer(
     language: FileType,
 ) -> Option<String> {
     let at = |n: Node<'_>| n.start_position().row + 1;
-    let body = clause.child_by_field_name("body").or_else(|| {
-        clause
-            .named_children(&mut clause.walk())
-            .find(|n| n.kind() == "block")
-    })?;
+    let body = clause
+        .child_by_field_name("body")
+        .or_else(|| {
+            clause
+                .named_children(&mut clause.walk())
+                .find(|n| n.kind() == "block")
+        })
+        .or_else(|| (language == FileType::Scala).then_some(clause))?;
     let mut frame = format!("try :{} finally :{}", at(statement), at(clause));
     let mut cursor = body.walk();
     let mut actions = body
         .named_children(&mut cursor)
         .filter(|n| !n.is_extra())
+        .filter_map(|mut action| {
+            while language == FileType::Kotlin && action.kind() == "annotated_expression" {
+                let annotation = action.named_child(0)?;
+                let inner = action
+                    .named_children(&mut action.walk())
+                    .find(|n| !n.is_extra() && n.kind() != "annotation")?;
+                // Kotlin's grammar can split @Name("value") at the opening
+                // parenthesis. The adjacent argument is not a cleanup action.
+                if inner.kind() == "parenthesized_expression"
+                    && annotation.end_byte() == inner.start_byte()
+                {
+                    return None;
+                }
+                action = inner;
+            }
+            Some(action)
+        })
         .peekable();
     for action in actions.by_ref().take(2) {
         if action.kind() == "if_statement"

@@ -90,6 +90,70 @@ pub(super) fn lexer(file_type: FileType, source: &[u8]) -> Option<Lexer<'_>> {
     })
 }
 
+/// Direct Groovy block boundaries for a cited keyword. The grammar loses
+/// entire methods on optional semicolons. Keep the original byte offsets.
+pub struct GroovyFinally<'a> {
+    pub byte: usize,
+    pub entry: u32,
+    pub cleanup: u32,
+    pub line: u32,
+    pub action: &'a str,
+}
+
+pub fn groovy_finalizers(source: &str, line: u32) -> Vec<GroovyFinally<'_>> {
+    let tokens = Paired::new(source, Lexer::groovy_blocks(source.as_bytes()));
+    let mut found = Vec::new();
+    if tokens.tokens.iter().enumerate().any(|(i, t)| {
+        let partner = tokens.partner[i] as usize;
+        t.bad
+            || match tokens.at(i) {
+                "{" => tokens.at(partner) != "}",
+                "[" => tokens.at(partner) != "]",
+                "(" => tokens.at(partner) != ")",
+                "}" | ")" | "]" => partner == i,
+                _ => false,
+            }
+    }) {
+        return found;
+    }
+    let after = |at, open| (tokens.at(at) == open).then(|| tokens.behind(at));
+    for start in 0..tokens.count() {
+        if tokens.at(start) != "try" || tokens.before(start, 1) == "." {
+            continue;
+        }
+        let Some(mut end) = after(start + 1, "{") else {
+            continue;
+        };
+        while tokens.at(end) == "catch" {
+            let Some(next) = after(end + 1, "(").and_then(|i| after(i, "{")) else {
+                break;
+            };
+            end = next;
+        }
+        if tokens.at(end) != "finally" || (tokens.line(start) != line && tokens.line(end) != line) {
+            continue;
+        }
+        let Some(stop) = after(end + 1, "{") else {
+            continue;
+        };
+        let first = end + 2;
+        if first < stop - 1 {
+            found.push(GroovyFinally {
+                byte: tokens.start(if tokens.line(start) == line {
+                    start
+                } else {
+                    end
+                }),
+                entry: tokens.line(start),
+                cleanup: tokens.line(end),
+                line: tokens.line(first),
+                action: source[tokens.start(first)..tokens.start(stop - 1)].trim_end(),
+            });
+        }
+    }
+    found
+}
+
 struct Reader<'t> {
     words: Paired<'t>,
     file_type: FileType,

@@ -168,6 +168,39 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Query-only Groovy block lookup. Reuse Kotlin's interpolation stack and accept
+    /// slash literals only at unambiguous operand starts. Reject division,
+    /// dollar-slashy and multiline slash syntax rather than pairing across it.
+    pub fn groovy_blocks(src: &'a [u8]) -> impl Iterator<Item = Token> + 'a {
+        let mut lexer = Self {
+            kt: true,
+            ..Self::new(src)
+        };
+        let mut operand = true;
+        std::iter::from_fn(move || {
+            let mut token = lexer.next()?;
+            let start = token.start as usize;
+            match token.kind {
+                Tok::LineComment | Tok::BlockComment => return Some(token),
+                Tok::Rune if src[start..].starts_with(b"'''") => {
+                    lexer.pos = start;
+                    token = lexer.py_string(start, false, false);
+                }
+                Tok::Punct if src[start] == b'/' => {
+                    if operand {
+                        lexer.pos = start;
+                        token = lexer.regex_token();
+                    } else {
+                        token.bad = true;
+                    }
+                }
+                _ => {}
+            }
+            operand = matches!(src[start], b'=' | b'(' | b'[' | b',' | b':');
+            Some(token)
+        })
+    }
+
     /// Python mode: `#` line comments, string prefixes (`r`, `b`, `u`, `f` and
     /// their pairs), triple-quoted literals, and f-strings split into literal
     /// segments (`Tok::Str`, the opening `{` rides at the end of its segment),

@@ -11,16 +11,15 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 
 - Behavior: `find WORDS`. `~` links hits (`>line` relation site).
 - Use operations over helpers/constructors/callees.
-- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, exits, closures. `scope` syntax, Py `suspend` inside. Line: Py `pass`/guards/handlers (`~:N` same), Java/JS/TS/C#/PHP/Dart, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial` subset).
+- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, exits, closures. `scope` syntax, Py `suspend` inside. Line: Py `pass`/guards/handlers (`~:N` same), Java/JS/TS/C#/PHP/Dart, Kotlin/Scala/Groovy `try`, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial` subset).
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` write, `r` read, `rw` both. `--all`: `value` inputs, Py `scope` guard/next, bool writes→exit, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
-- Orient: `map`.
 - Who breaks? `impact` NAME, FILE, `--diff`. `audit` review. `path FROM TO`: hops with line, condition, `<` reversed; `--without CHECK` bypass.
 - Markdown, PDF, Office: `find`; section/page.
 
 ## Commands
 
-`map`, `find TERMS...`, `show NAME`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; `index`, `ls [--json]`, `clean [ROOT...] [--missing]` (all idle by default), `install`, `update [--check]` (check only reports), `version`; `help [COMMAND]` for every flag.
+`map`, `find TERMS...`, `show NAME`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; `index`, `ls [--json]`, `clean [ROOT...] [--missing]` (all idle), `install`, `update [--check]` (check only reports), `version`; `help [COMMAND]` flags.
 
 NAME: `pkg.Type.Method`, `crate::mod::fn`, `path:line`, `path::name`, path or name.
 
