@@ -12,7 +12,21 @@ use super::{Filter, Index, Node};
 use crate::domain::graph::{EdgeKind, is_env_write};
 use crate::infra::store::derived::EdgeRecord;
 
+mod deferred;
 mod returned;
+
+/// Absolute byte offset and complete source lines of an indexed function.
+fn function_lines(source: &str, line: u32, end: u32) -> Option<(usize, &str)> {
+    let row = line.checked_sub(1)? as usize;
+    let mut starts =
+        std::iter::once(0).chain(memchr::memchr_iter(b'\n', source.as_bytes()).map(|at| at + 1));
+    let offset = starts.nth(row)?;
+    let stop = starts
+        .nth(end.checked_sub(line)? as usize)
+        .unwrap_or(source.len());
+    let body = source.get(offset..stop)?;
+    Some((offset, body))
+}
 
 /// Lines per section unless `--all`.
 const SECTION_LINES: usize = 10;
@@ -88,6 +102,7 @@ pub fn render(
         SECTION_LINES
     };
     header(index, &mut writer, node);
+    deferred::write(index, &mut writer, node, options.sites);
     if name.contains(':')
         && index.file_of(node).file_type() == Some(crate::domain::filetype::FileType::TypeScript)
         && let Some((file, line)) = super::names::cited_line(index, name)

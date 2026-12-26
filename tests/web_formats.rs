@@ -1499,6 +1499,79 @@ fn partial_types_are_joined_where_the_compiler_joins_them() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn go_deferred_calls_follow_registration_and_return_sites() -> io::Result<()> {
+    let root = support::exclusive_dir("go-defer")?;
+    let file = root.join("run.go");
+    let code = "package flow\nfunc run(ok bool) {\n defer first()\n if !ok { return }\n defer second()\n f := func() { defer inner(); return }\n f()\n if ok { defer third() }\n}\nfunc first() { println(\"first\") }\nfunc second() { println(\"second\") }\nfunc third() { println(\"third\") }\nfunc inner() { println(\"inner\") }\n";
+    let show = |source: &str, args: &[&str]| -> io::Result<String> {
+        fs::write(&file, source)?;
+        let output = support::command(BINARY, &root)
+            .args(["show", "run.go::run", "-C"])
+            .arg(&root)
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(io::Error::other)
+    };
+    let card = show(code, &[])?;
+    let calls: Vec<_> = card.lines().filter(|s| s.starts_with("defer ")).collect();
+    assert_eq!(calls.len(), 3, "{card}");
+    assert!(
+        calls[0].contains("third() if :8 ok") && !calls[0].contains("return"),
+        "{card}"
+    );
+    assert!(
+        calls[1].contains("second() | earlier return :4+") && calls[1].ends_with("if :4 !ok"),
+        "{card}"
+    );
+    assert!(calls[2].ends_with("first()"), "{card}");
+    let flipped = show(&code.replace("if !ok", "if ok"), &["--json", "--exact"])?;
+    assert!(
+        flipped.contains("if :4 ok") && !flipped.contains("if :4 !ok"),
+        "{flipped}"
+    );
+    let moved = show(
+        &code.replace(
+            "if !ok { return }\n defer second()",
+            "defer second()\n if !ok { return }",
+        ),
+        &[],
+    )?;
+    assert!(
+        moved.contains("second()\n") && moved.contains("third() if :8 ok | earlier return :5+"),
+        "{moved}"
+    );
+    let repeated = show(
+        &code.replace("if ok { defer third()", "for ok { defer third(); break"),
+        &[],
+    )?;
+    assert!(repeated.contains("third() in loop | order?"), "{repeated}");
+    let many = code.replace("if !ok { return }", &"if !ok { return }\n".repeat(4));
+    let brief = show(&many, &[])?;
+    assert!(
+        brief.contains("earlier return +1 :5+") && !brief.contains("return :4+"),
+        "{brief}"
+    );
+    let full = show(&many, &["--all"])?;
+    assert!(
+        full.contains("earlier return :4+") && !full.contains("return +1"),
+        "{full}"
+    );
+    let branch = show(
+        &code.replace(
+            "if ok { defer third() }",
+            "if ok { return } else { defer func() { third() }() }",
+        ),
+        &[],
+    )?;
+    assert!(
+        branch.contains("closure to :8 unless :8 ok | earlier return :8+"),
+        "{branch}"
+    );
+    fs::remove_dir_all(root)
+}
+
 /// The card names the condition under which a caller runs the symbol; it follows the source.
 #[test]
 fn callers_name_their_conditions() -> TestResult {

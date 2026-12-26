@@ -48,14 +48,9 @@ pub(super) fn write(index: &Index, writer: &mut Writer, node: u32) {
 }
 
 fn events(source: &str, path: &str, name: &str, line: u32, end: u32) -> Option<(usize, String)> {
-    let row = line.checked_sub(1)? as usize;
-    let mut starts =
-        std::iter::once(0).chain(memchr::memchr_iter(b'\n', source.as_bytes()).map(|at| at + 1));
-    let offset = starts.nth(row)?;
-    let stop = starts
-        .nth(end.checked_sub(line)? as usize)
-        .unwrap_or(source.len());
-    let body = source.get(offset..stop)?;
+    let (offset, body) = super::function_lines(source, line, end)?;
+    let row = line as usize - 1;
+    let stop = offset + body.len();
     if body.len() > 32768 || !body.contains("return ") || body.contains('\u{fffd}') {
         return None;
     }

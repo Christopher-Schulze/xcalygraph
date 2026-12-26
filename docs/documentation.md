@@ -470,6 +470,8 @@ A conditional binding can show `?name if :line condition then :line expression e
 
 `writes` cites the initializer and last explicit assignments to up to eight distinct local entries in the preceding 32 sibling statements. A literal subscript or property selects one entry, including under a single literal output key. A single optional overwrite under a named Python condition can show both writes. A local supplying an entry can include its last simple assignment. A direct alias contributes only until rebound. A dynamic key, escape or unsupported use of the object cuts earlier evidence (`?`). These source sites do not describe the complete object or rule out side effects.
 
+On Go functions and methods, `show` lists `defer path:line+byte action` with enclosing branch syntax. Offsets are zero-based file bytes. A deferred literal cites its closing line. On normal return, read the reached registrations in the order shown (last registered first). `order?` marks source order when a loop can repeat a registration or the function contains `goto` or `fallthrough`. `earlier return` lists explicit returns between the preceding registration in source order (or function start) and this one, once each, excluding nested functions. The last three per interval appear by default, `+N` counts earlier ones and `--all` removes that cap within the token budget. Guards and exits are lexical evidence. They establish neither path feasibility nor successful cleanup. Arguments are evaluated at registration, while a closure can observe later bindings. Missing or malformed source may yield no records. JSON `defer` uses `path`, `line`, `byte`, `text` and `conf`.
+
 For TypeScript and TSX, `show path:line` adds `local NAME path:line+byte in :owner_line+owner_byte` for nested function declarations and local variables directly initialized with a function expression or arrow on the cited name line. The second location starts the nearest enclosing function, including anonymous callbacks. Both offsets are zero-based file bytes. JSON `local` records carry `name`, `path`, `line`, `byte`, `owner_line`, `owner_byte` and `conf`. This is syntax evidence. The card and its edges still describe the indexed symbol or file. A local record establishes neither module visibility nor call resolution. Missing or malformed source can leave the record out.
 
 A single case-sensitive identifier in `find` can bring these `local` records ahead of the ranked hits, source files before tests. `-k` restricts the search to graph symbols and disables local lookup. File postings for likely TypeScript declarations in source and test files use a separate `@` prefix and do not affect BM25F lengths. The parser verifies each candidate against the file before display. The screen covers simple `const`, `let`, `var` and named function forms. Unusual spacing, intervening comments, escaped names and complex initializers can evade it. A bare `+` or JSON `more` without a count before ranked hits means more local evidence may exist. Narrow with `-p` or raise `-b`.
@@ -611,6 +613,7 @@ Text markers:
 | `v` | subtype or implementation |
 | `m`, `f` | member, field names |
 | `local` | nested TypeScript callable and enclosing function at a cited declaration |
+| `defer` | Go registration, enclosing guards and earlier return sites |
 | `t`, `t2`, `t3` | test direct, through one caller, through two. In `impact`, `t` means reachable |
 | `@`, `@2` | direct site, test site calling an intervening caller |
 | `e`, `w` | environment variable read, written |
@@ -625,7 +628,7 @@ JSON Lines (`--json`), one object per line, absent fields omitted:
 
 | field | type | description |
 |-------|------|-------------|
-| `t` | string | record type: `sym`, `local`, `file`, `hits`, `source`, `edge`, `site`, `via`, `chain`, `evidence`, `sec`, `note`, `more`, `root`, `mod`, `cycle`, `layer`, `ext`, `env` |
+| `t` | string | record type: `sym`, `local`, `defer`, `file`, `hits`, `source`, `edge`, `site`, `via`, `chain`, `evidence`, `sec`, `note`, `more`, `root`, `mod`, `cycle`, `layer`, `ext`, `env` |
 | `path` | string | root-relative path |
 | `text` | string | source line, or adjacent lines from `line` on joined by `\n` (`source` records) |
 | `hits` | string[] | `find`: further hits in rank order as `path:line name` |
