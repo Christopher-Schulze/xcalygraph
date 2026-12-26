@@ -1,6 +1,6 @@
 ---
 name: silphscope
-description: Code graph CLI, no setup. Before source reads run `silphscope find WORDS` (top hit has source, neighbours), `show NAME` (callers, callees, tests), `impact NAME`, `map`. rg/reads for exact text, known files, logs, non-code.
+description: Code graph CLI, no setup. Before reads use `silphscope find WORDS` (top source + links), `show NAME` (callers/callees/tests), `impact NAME`, `map`. rg/read exact text, known files, logs, non-code.
 ---
 
 # SilphScope
@@ -27,7 +27,7 @@ Flags: `-p GLOB` (path), `-l go,rust`, `-k fn,method`, `--exact` (omit inferred)
 ## Output
 
 - `<line> <signature>` to `<line> <name>` after hit 2. `:N` same file. `:5,9+2`: 9 plus 2. Top: `<line> <code>`, `+N lines` omitted, `<` caller, `>` callee, `t` test, `r` command.
-- `< f a.go:8 if x, caught E`: f calls only if x (innermost two; `unless`: behind an exit), handles E.
+- `< f a.go:8 if x, caught E`: f calls only if x (inner two; `unless` after exit), catches E. Go `returns call/slot` pre-defer.
 - Card: `m` member, `<m` its user, `f` fields, `^` supertype, `v` implementation, `t` test (`checks result:9`), `t2` via caller (`@2` to caller, `@` to target), `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
 - `coverage` `path-only`/`metadata`/failure: no counts.
 - `impact`: `>8 f` uses f there, `t` test, `r` its command, `c` changed file, no edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` inferred.

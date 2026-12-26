@@ -1960,7 +1960,7 @@ fn test_owner_dispatch_stays_inferred_and_never_licenses_a_reverse_call() -> Tes
     let reversed = run_in(&root, &index, &[args[0], args[2], args[1]])?;
     assert_eq!(
         String::from_utf8(reversed.stdout)?,
-        ". FileStore.Write app.go:9\n< Send :13? >14\n> Store :3 >13 uses\n< sendFromTest app_test.go:2? >2 uses\n"
+        ". FileStore.Write app.go:9\n< Send :13? >14 returns call\n> Store :3 >13 uses\n< sendFromTest app_test.go:2? >2 uses\n"
     );
     let strict = run_in(&root, &index, &[args[0], args[2], args[1], "--exact"])?;
     assert_eq!(strict.status.code(), Some(4));
@@ -2006,7 +2006,10 @@ fn path_and_impact_keep_inferred_dispatch_inferred_on_every_hop() -> TestResult 
     assert!(show.contains("> FileStore.Write :9?\n"), "{show}");
     // Directed path through interface dispatch: the dispatch hop is inferred in text and JSON.
     let (_, text) = query(&["path", "Send", "FileStore.Write"])?;
-    assert_eq!(text, ". Send app.go:13\n> FileStore.Write :9? >14\n");
+    assert_eq!(
+        text,
+        ". Send app.go:13\n> FileStore.Write :9? >14 returns call\n"
+    );
     let (_, json) = query(&["path", "Send", "FileStore.Write", "--json"])?;
     assert!(
         json.contains(
@@ -2018,28 +2021,31 @@ fn path_and_impact_keep_inferred_dispatch_inferred_on_every_hop() -> TestResult 
     let (_, text) = query(&["path", "Top", "FileStore.Write"])?;
     assert_eq!(
         text,
-        ". Top app.go:31\n> Run :27 >32\n> Send :13 >28\n> FileStore.Write :9? >14\n"
+        ". Top app.go:31\n> Run :27 >32 returns call\n> Send :13 >28 returns call\n> FileStore.Write :9? >14 returns call\n"
     );
     // An equally short all-exact route wins over an inferred one listed first in source.
     let (_, text) = query(&["path", "Both", "FileStore.Write"])?;
     assert_eq!(
         text,
-        ". Both app.go:22\n> Direct :17 >24\n> FileStore.Write :9 >19\n! 1 of 2 paths of this length\n"
+        ". Both app.go:22\n> Direct :17 >24 returns call\n> FileStore.Write :9 >19 returns call\n! 1 of 2 paths of this length\n"
     );
     // --exact drops the inferred dispatch and never falls back to an undirected path.
     let (code, text) = query(&["path", "Send", "FileStore.Write", "--exact"])?;
     assert_eq!((code, text.as_str()), (Some(4), ""));
     // Undirected fallback: the reversed hop is inferred.
     let (_, text) = query(&["path", "FileStore.Write", "Direct"])?;
-    assert_eq!(text, ". FileStore.Write app.go:9\n< Direct :17? >19\n");
+    assert_eq!(
+        text,
+        ". FileStore.Write app.go:9\n< Direct :17? >19 returns call\n"
+    );
     // Cycles terminate and stay exact.
     let (_, text) = query(&["path", "Ping", "Pong"])?;
-    assert_eq!(text, ". Ping app.go:35\n> Pong :39 >36\n");
+    assert_eq!(text, ". Ping app.go:35\n> Pong :39 >36 returns call\n");
     // Impact: uncertainty propagates downstream; an exact chain at the same depth wins.
     let (_, text) = query(&["impact", "FileStore.Write"])?;
     for line in [
-        "< 1 Send app.go:13? >14\n",
-        "< 1 Direct :17 >19\n",
+        "< 1 Send app.go:13? >14 returns call\n",
+        "< 1 Direct :17 >19 returns call\n",
         "< 2 Both :22 >24 Direct\n",
         "< 2 Run :27? >28 Send\n",
         "< 3 Top :31? >32 Run\n",
@@ -2062,7 +2068,7 @@ fn path_and_impact_keep_inferred_dispatch_inferred_on_every_hop() -> TestResult 
     let (_, text) = query(&["impact", "Send", "Direct"])?;
     for line in [
         "< 1 Both :22 >23 Send, >24 Direct\n",
-        "< 1 Run app.go:27 >28 Send\n",
+        "< 1 Run app.go:27 >28 Send returns call\n",
         "< 2 Top :31 >32 Run\n",
     ] {
         assert!(text.contains(line), "{line}{text}");
@@ -2090,7 +2096,10 @@ fn impact_stops_after_reachable_frontiers_are_exhausted() -> TestResult {
     )?;
     assert_eq!(bounded.status.code(), Some(0));
     let bounded = String::from_utf8(bounded.stdout)?;
-    assert!(bounded.contains("< 1 Send app.go:13? >14\n"), "{bounded}");
+    assert!(
+        bounded.contains("< 1 Send app.go:13? >14 returns call\n"),
+        "{bounded}"
+    );
     assert!(bounded.contains("< 3 Top :31? >32 Run\n"), "{bounded}");
     assert_impact_large_depth_matches(
         &root,
@@ -2102,7 +2111,10 @@ fn impact_stops_after_reachable_frontiers_are_exhausted() -> TestResult {
     let cycle = run_in(&root, &index, &["impact", "Pong", "--depth", "3"])?;
     assert_eq!(cycle.status.code(), Some(0));
     let cycle = String::from_utf8(cycle.stdout)?;
-    assert!(cycle.contains("< 1 Ping app.go:35 >36\n"), "{cycle}");
+    assert!(
+        cycle.contains("< 1 Ping app.go:35 >36 returns call\n"),
+        "{cycle}"
+    );
     assert_impact_large_depth_matches(
         &root,
         &index,

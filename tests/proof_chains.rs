@@ -416,7 +416,7 @@ fn callers_say_what_they_do_with_a_failure() -> Result<(), Box<dyn Error>> {
     let text = ask(&["show", "save"])?;
     for line in [
         "< loses app.go:7 if on, ignores error\n",
-        "< passes :12\n",
+        "< passes :12 returns slot\n",
         "< handles :19 handles error\n",
         "< both :25,26\n",
     ] {
@@ -436,6 +436,45 @@ fn callers_say_what_they_do_with_a_failure() -> Result<(), Box<dyn Error>> {
     )?;
     let text = ask(&["show", "save"])?;
     assert!(text.contains("< handles :19 exits on error\n"), "{text}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A log inside the guard and an actual return can coexist.
+#[test]
+fn go_routes_distinguish_logging_from_the_returned_slot() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("go-error-routes")?;
+    fs::write(root.join("go.mod"), "module example.com/flow\n\ngo 1.23\n")?;
+    let source = "package flow\n\nimport \"errors\"\n\nfunc read(ok bool) (int, error) {\n    if !ok {\n        return 0, errors.New(\"bad\")\n    }\n    return 7, nil\n}\n\nfunc forward(ok bool) (int, error) {\n    return read(ok)\n}\n\nfunc logged(ok bool) (int, error) {\n    n, err := forward(ok)\n    if err != nil {\n        println(err.Error())\n    }\n    return n, err\n}\n\nfunc masked(ok bool) (int, error) {\n    n, err := forward(ok)\n    if err != nil {\n        println(err.Error())\n    }\n    return n, nil\n}\n\nfunc mixed(ok bool) (int, error) {\n    if ok {\n        return forward(ok)\n    }\n    _, _ = forward(ok)\n    return 0, nil\n}\n\nfunc replaced(ok bool) (int, error) {\n    n, err := forward(ok)\n    if err != nil {\n        err = errors.New(\"other\")\n    }\n    return n, err\n}\n";
+    fs::write(root.join("flow.go"), source)?;
+    let route = path(&root, "logged", "read")?;
+    assert!(
+        route.contains(">17 returns slot\n") && route.contains(">13 returns call\n"),
+        "{route}"
+    );
+    let masked = path(&root, "masked", "forward")?;
+    assert!(masked.contains(">25 handles error\n"), "{masked}");
+    let replaced = path(&root, "replaced", "forward")?;
+    assert!(
+        replaced.contains(">41")
+            && !replaced.contains("handles error")
+            && !replaced.contains("returns slot"),
+        "{replaced}"
+    );
+    let mixed = path(&root, "mixed", "forward")?;
+    assert!(
+        mixed.contains(">34")
+            && !mixed.contains("returns call")
+            && !mixed.contains("ignores error"),
+        "{mixed}"
+    );
+    let changed = source.replacen("return n, err", "return n, nil", 1);
+    fs::write(root.join("flow.go"), changed)?;
+    let updated = path(&root, "logged", "read")?;
+    assert!(
+        updated.contains(">17 handles error\n") && updated.contains(">13 returns call\n"),
+        "{updated}"
+    );
     fs::remove_dir_all(root)?;
     Ok(())
 }

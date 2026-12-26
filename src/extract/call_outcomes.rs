@@ -1,13 +1,13 @@
-//! What a caller does with the failure of a call, where that is not the usual way on: it ignores
-//! the error, handles it without passing it on, ends the program, or does not wait for the work.
-//! Read from the source when somebody asks for the callers of a symbol. A caller that passes the
-//! error on gets no word, and neither does one where nothing is proven.
+//! Source evidence for a caller's handling of a failure. A return describes
+//! the expression before deferred actions, not the final result.
 
 use std::ops::Range;
 
 use super::test_checks::Reader;
 use crate::domain::filetype::FileType;
 
+const RETURN_CALL: &str = "returns call";
+const RETURN_SLOT: &str = "returns slot";
 const IGNORES: &str = "ignores error";
 const HANDLES: &str = "handles error";
 const ENDS: &str = "exits on error";
@@ -94,17 +94,39 @@ impl Reader<'_> {
         range.into_iter().any(|at| self.is(at, words))
     }
 
+    // Only the last bare operand of a simple return list. A conversion, a
+    // selector or an intervening operation needs its own evidence.
+    fn returns_slot(&self, at: usize, name: &str) -> bool {
+        if self.at(at) != "return" || self.ends(at + 1) {
+            return false;
+        }
+        let mut value = at + 1;
+        while value < self.end() && self.at(value + 1) == "," {
+            value += 2;
+        }
+        value < self.end() && self.at(value) == name && self.ends(value + 1)
+    }
+
     fn go_error(&self, site: usize) -> Option<&'static str> {
         let (start, end) = (self.chain_start(site), self.chain_end(site));
-        // `defer file.Close()` stands as a condition already.
-        if self.is_before(start, 1, &["defer", "go"]) || self.has(start..site, &["return"]) {
+        // Do not attribute a later method's result to the receiver call.
+        if self.is_before(start, 1, &["defer", "go"])
+            || self.at(site + 1) != "("
+            || self.behind(site + 1) != end
+            || self.before(end, 1) != ")"
+            || !self.ends(end)
+        {
             return None;
         }
-        if self.starts(start) && self.ends(end) {
+        if self.at(start) == "return" {
+            return (!self.ends(start + 1) && !self.is(start + 1, &["*", "&", "!"]))
+                .then_some(RETURN_CALL);
+        }
+        if self.starts(start) {
             return Some(IGNORES);
         }
         let sign = start.checked_sub(1)?;
-        if !self.is(sign, &["=", ":="]) || !self.ends(end) {
+        if !self.is(sign, &["=", ":="]) {
             return None;
         }
         // The error is the last of `got, err := `; `:=` can be two tokens.
@@ -113,7 +135,15 @@ impl Reader<'_> {
         if name == "_" {
             return Some(IGNORES);
         }
-        let checked = (end..self.end()).find(|&at| self.at(at) == name)?;
+        let binding = last.checked_sub(1)?;
+        if !(self.starts(binding) || self.is_before(binding, 1, &[",", "if"])) {
+            return None;
+        }
+        let next = end + usize::from(self.at(end) == ";");
+        if self.returns_slot(next, name) {
+            return Some(RETURN_SLOT);
+        }
+        let checked = (next..self.end()).find(|&at| self.at(at) == name)?;
         let compared =
             self.is(checked + 1, &["!=", "!"]) && self.has(checked + 1..checked + 4, &["nil"]);
         if !compared {
@@ -121,6 +151,20 @@ impl Reader<'_> {
         }
         let open = (checked..self.end()).find(|&at| self.is(at, &["{"]))?;
         let close = self.behind(open);
+        // Only a short declaration in the initializer shadows an outer
+        // name. An assignment there still reaches a subsequent return.
+        let separate = self.at(next) == "if" && checked == next + 1;
+        let initializer = self.at(end) == ";" && checked == next;
+        let scoped = initializer && (self.at(sign) == ":=" || last != sign);
+        let simple = self.before(open, 1) == "nil"
+            && match self.at(checked + 1) {
+                "!=" => open == checked + 3,
+                "!" => open == checked + 4 && self.at(checked + 2) == "=",
+                _ => false,
+            };
+        if simple && (separate || initializer) && self.returns_slot(open + 1, name) {
+            return Some(RETURN_SLOT);
+        }
         if self.has(
             open..close,
             &[
@@ -128,6 +172,27 @@ impl Reader<'_> {
             ],
         ) {
             return Some(ENDS);
+        }
+        // Logging does not consume an error that the caller returns later.
+        // Leave replacements, nonlocal jumps and disputed bindings open.
+        if (separate || initializer && !scoped)
+            && simple
+            && self.returns_slot(close + usize::from(self.at(close) == ";"), name)
+            && !self.has(
+                open + 1..close,
+                &["=", ":=", "{", "return", "goto", "continue", "break", "&"],
+            )
+        {
+            return Some(RETURN_SLOT);
+        }
+        // A return in the guard's own block cuts off later uses. A return
+        // inside a nested branch or function does not.
+        let returns = self.has(open..close, &["return"]);
+        let stops = returns
+            && (open..close).any(|at| self.at(at) == "return" && self.around(at) == Some(open));
+        let continues = !scoped && !stops;
+        if continues && (close..self.end()).any(|at| self.at(at) == name) {
+            return None;
         }
         // `return err`, `return fmt.Errorf("..: %w", err)`, `result = err`, `errs <- err`
         let leaves = (open..close).any(|at| {
@@ -157,15 +222,17 @@ impl Reader<'_> {
         if collected {
             return None;
         }
-        let returns = self.has(open..close, &["return"]);
         let other = returns
             && !(open..close).any(|at| {
                 self.is(at, &["return"])
                     && (self.is(at + 1, &["}", ";", "nil", "false", "true"]) || self.starts(at + 1))
             });
         // `func load() (err error) { .. return }` gives the error back without its name.
-        let named = (0..self.end()).any(|at| self.at(at) == name && self.is(at + 1, &["error"]));
-        (!leaves && !kept && !other && !(returns && named)).then_some(HANDLES)
+        let bare =
+            continues && (close..self.end()).any(|at| self.at(at) == "return" && self.ends(at + 1));
+        let named = (returns || bare)
+            && (0..site).any(|at| self.at(at) == name && self.at(at + 1) == "error");
+        (!leaves && !kept && !other && !named).then_some(HANDLES)
     }
 
     fn rust_result(&self, site: usize) -> Option<&'static str> {
@@ -260,7 +327,7 @@ mod tests {
                 Go,
                 go,
                 "x, err := f()\nif err != nil {\n\treturn err\n}",
-                "",
+                RETURN_SLOT,
             ),
             (
                 Go,
@@ -304,8 +371,62 @@ mod tests {
                 "if err := f(); err != nil {\n\tlog.Fatal(err)\n}",
                 ENDS,
             ),
-            (Go, go, "x, err := f()\nreturn x, err", ""),
-            (Go, go, "return f()", ""),
+            (Go, go, "x, err := f()\nreturn x, err", RETURN_SLOT),
+            (Go, go, "return f()", RETURN_CALL),
+            (Go, go, "return c.store.f()", RETURN_CALL),
+            (
+                Go,
+                go,
+                "x, err := f()\nif err != nil { log.Print(err); return }\nif err := other(); err != nil { return }",
+                HANDLES,
+            ),
+            (
+                Go,
+                go,
+                "x, err := f()\nif err != nil { if skip { return } }\nreturn x, err",
+                "",
+            ),
+            (
+                Go,
+                go,
+                "if err = f(); err != nil { log.Print(err) }\nreturn err",
+                RETURN_SLOT,
+            ),
+            (
+                Go,
+                go,
+                "func run() (err error) { err = f()\nif err != nil { log.Print(err) }\nreturn }",
+                "",
+            ),
+            (Go, go, "return\nf()", ""),
+            (Go, go, "return f().value()", ""),
+            (Go, go, "return f(), nil", ""),
+            (Go, go, "return wrap(f())", ""),
+            (Go, go, "x, err := f()\nreturn x, other.err", ""),
+            (
+                Go,
+                go,
+                "x, err := f()\nif err != nil { log.Print(err) }\nreturn x, err",
+                RETURN_SLOT,
+            ),
+            (
+                Go,
+                go,
+                "if err := f(); err != nil { log.Print(err) }\nreturn err",
+                HANDLES,
+            ),
+            (
+                Go,
+                go,
+                "x, err := f()\nif err != nil { err = nil }\nreturn x, err",
+                "",
+            ),
+            (
+                Go,
+                go,
+                "x, err := f()\nif err != nil { log.Print(err) }\nflush()\nreturn x, err",
+                "",
+            ),
             (Go, go, "defer f()", ""),
             (Go, go, "g(f())", ""),
             (Go, go, "if err := f(); err != nil {\n\tresult = err\n}", ""),
