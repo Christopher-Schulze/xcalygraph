@@ -102,8 +102,8 @@ fn block_defers_stop_at_the_selected_exit_and_callable() -> std::io::Result<()> 
 }
 
 #[test]
-fn jvm_finalizers_pair_both_ends_and_stop_at_nested_functions() -> std::io::Result<()> {
-    let fixture = Fixture(support::exclusive_dir("jvm-finally")?);
+fn finalizers_pair_both_ends_and_stop_at_nested_functions() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("paired-finally")?);
     let root = fixture.0.join("repo");
     fs::create_dir(&root)?;
     let show = |target: &str| -> std::io::Result<String> {
@@ -194,6 +194,77 @@ try { run() } finally { release() }"#,
     assert!(
         annotated.contains("try :2 finally :2 :4 release()"),
         "{annotated}"
+    );
+    fs::write(
+        root.join("Job.pas"),
+        r#"program Job;
+begin
+  Try
+    try
+      Work;
+    finally
+      Unlock;
+    end;
+  Finally
+    try WaitFor;
+    finally Free; end;
+  end;
+  try Work; except Recover; end;
+  try Work; finally end;
+  try
+    Value := {$IFDEF FPC}Obj.AsJSON{$ELSE}Obj.ToJSON{$ENDIF};
+  finally
+    {$IFDEF FPC}Obj.Free;{$ENDIF}
+  end;
+end."#,
+    )?;
+    for line in [4, 6] {
+        let nested = show(&format!("Job.pas:{line}"))?;
+        assert!(
+            nested.contains("try :4 finally :6 :7 Unlock")
+                && nested.contains(" > try :3 finally :9 :10 try"),
+            "{nested}"
+        );
+    }
+    let active = show("Job.pas:11")?;
+    assert!(
+        active.contains("try :10 finally :11 :11 Free") && !active.contains("> try :3"),
+        "{active}"
+    );
+    let handler = show("Job.pas:13")?;
+    assert!(
+        !handler.lines().any(|row| row.starts_with("scope ")),
+        "{handler}"
+    );
+    let empty = show("Job.pas:14")?;
+    assert!(empty.contains("try :14 finally :14 empty"), "{empty}");
+    let conditional = show("Job.pas:15")?;
+    assert!(
+        conditional.contains("try :15 finally :17 :18 {$IFDEF FPC} :18 Obj.Free"),
+        "{conditional}"
+    );
+    fs::write(
+        root.join("Guard.pas"),
+        r#"program Guard;
+begin
+  try
+    try
+      try Work;
+      finally Done; end;
+    except
+      on E: Exception do
+      begin
+        if not E.InheritsFrom(Interrupted) then
+          raise;
+      end;
+    end;
+  finally Release; end;
+end."#,
+    )?;
+    let reraised = show("Guard.pas:5")?;
+    assert!(
+        reraised.contains("try :5 finally :6 :6 Done; > try :3 finally :14 :14 Release"),
+        "{reraised}"
     );
     Ok(())
 }

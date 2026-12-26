@@ -176,6 +176,7 @@ pub fn render(
                     | FileType::Kotlin
                     | FileType::Scala
                     | FileType::Groovy
+                    | FileType::Pascal
                     | FileType::TypeScript
                     | FileType::JavaScript
                     | FileType::Rust

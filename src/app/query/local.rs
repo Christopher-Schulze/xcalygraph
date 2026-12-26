@@ -158,7 +158,8 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
             if node.start_position().row == row
                 && let Some(detail) = match (language, node.kind()) {
-                    (
+                    (FileType::Pascal, "try" | "kFinally")
+                    | (
                         FileType::Kotlin | FileType::Scala,
                         "try_expression" | "finally_clause" | "finally_block",
                     ) => writer
@@ -391,7 +392,8 @@ fn condition(branch: Node<'_>, source: &str, language: FileType) -> Option<Strin
 // Expression bodies need no return token. Pair either keyword with its
 // own frame, then walk outward without re-entering a running finalizer.
 fn paired_finalizers(site: Node<'_>, source: &str, language: FileType) -> Option<String> {
-    let is_finally = |n: Node<'_>| matches!(n.kind(), "finally_clause" | "finally_block");
+    let is_finally =
+        |n: Node<'_>| matches!(n.kind(), "finally_clause" | "finally_block" | "kFinally");
     let first = if is_finally(site) {
         let owner = site.parent()?;
         if owner.start_position().row == site.start_position().row {
@@ -405,21 +407,36 @@ fn paired_finalizers(site: Node<'_>, source: &str, language: FileType) -> Option
     let mut child = None;
     for node in std::iter::successors(Some(first), Node::parent) {
         match node.kind() {
-            "try_expression" => {
-                if node.has_error() {
+            "try_expression" | "try" => {
+                if node.has_error() && language != FileType::Pascal {
                     break;
                 }
                 if let Some(clause) = node
                     .named_children(&mut node.walk())
                     .find(|n| is_finally(*n))
-                    && Some(clause) != child
+                    && child.is_none_or(|part: Node<'_>| part.start_byte() < clause.start_byte())
                 {
-                    frames.push(finalizer(node, clause, source, language)?);
+                    // A Delphi directive can split an expression in the protected
+                    // body. Require intact delimiters and cleanup statements.
+                    if node.has_error() {
+                        let protected = node.child_by_field_name("try");
+                        if node.children(&mut node.walk()).any(|part| {
+                            part.has_error() && (part.is_missing() || Some(part) != protected)
+                        }) {
+                            break;
+                        }
+                    }
+                    let mut frame = finalizer(node, clause, source, language)?;
+                    if node.has_error() {
+                        frame.push_str(" partial");
+                    }
+                    frames.push(frame);
                 } else if node == first {
                     return None;
                 }
             }
             "class_body"
+            | "lambda"
             | "template_body"
             | "closure"
             | "lambda_literal"
@@ -443,15 +460,38 @@ fn finalizer(
     language: FileType,
 ) -> Option<String> {
     let at = |n: Node<'_>| n.start_position().row + 1;
-    let body = clause
-        .child_by_field_name("body")
-        .or_else(|| {
-            clause
-                .named_children(&mut clause.walk())
-                .find(|n| n.kind() == "block")
-        })
-        .or_else(|| (language == FileType::Scala).then_some(clause))?;
     let mut frame = format!("try :{} finally :{}", at(statement), at(clause));
+    let body = if language == FileType::Pascal {
+        let mut siblings =
+            std::iter::successors(clause.next_named_sibling(), Node::next_named_sibling)
+                .filter(|n| !n.is_extra() || n.kind() == "pp");
+        let mut next = siblings.next()?;
+        if next.kind() == "pp" {
+            frame.push_str(&format!(
+                " :{} {}",
+                at(next),
+                super::show::snippet(next, source)
+            ));
+            next = siblings.next()?;
+            if next.kind() != "statements" {
+                return Some(format!("{frame} …"));
+            }
+        }
+        match next.kind() {
+            "kEnd" => return Some(format!("{frame} empty")),
+            "statements" => next,
+            _ => return None,
+        }
+    } else {
+        clause
+            .child_by_field_name("body")
+            .or_else(|| {
+                clause
+                    .named_children(&mut clause.walk())
+                    .find(|n| n.kind() == "block")
+            })
+            .or_else(|| (language == FileType::Scala).then_some(clause))?
+    };
     let mut cursor = body.walk();
     let mut actions = body
         .named_children(&mut cursor)
