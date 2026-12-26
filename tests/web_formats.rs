@@ -1500,6 +1500,95 @@ fn partial_types_are_joined_where_the_compiler_joins_them() -> TestResult {
 }
 
 #[test]
+fn go_return_separates_the_pending_error_from_deferred_writes() -> io::Result<()> {
+    let root = support::exclusive_dir("go-pending-error")?;
+    let code = r#"package flow
+import "errors"
+func save(open bool, write, close func() error) (a, b int, result error) {
+    if !open { return 0, 0, errors.New("closed") }
+    defer func() { result = errors.Join(result, close()) }()
+    return 1, /* offset */ 2, write()
+}
+"#;
+    let show = |source: &str, name: &str, json: bool| -> io::Result<String> {
+        fs::write(root.join("save.go"), source)?;
+        let mut command = support::command(BINARY, &root);
+        command.args(["show", name, "--exact", "-C"]).arg(&root);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(io::Error::other)
+    };
+    let card = show(code, "save", false)?;
+    assert!(
+        card.contains("scope save.go:6+")
+            && card.contains("return | pending result = write() | registered :5+")
+            && card.contains("result = errors.Join(result, close())"),
+        "{card}"
+    );
+    let early = show(code, "save.go:4", false)?;
+    assert!(
+        early.contains("pending result = errors.New(\"closed\") | skipped :5+")
+            && !early.contains("pending result = write()"),
+        "{early}"
+    );
+    let replaced = code.replace("errors.Join(result, close())", "close()");
+    let changed = show(&replaced, "save.go:6", true)?;
+    assert!(
+        changed.contains("pending result = write() | registered :5+")
+            && changed.contains("result = close()")
+            && !changed.contains("errors.Join"),
+        "{changed}"
+    );
+    let bare = code.replace(
+        "return 1, /* offset */ 2, write()",
+        "result = write()\n    return",
+    );
+    let previous = show(&bare, "save.go:7", false)?;
+    assert!(
+        previous.contains("pending result :6 result = write()"),
+        "{previous}"
+    );
+    let wrapped = bare.replace(
+        "    return\n",
+        "    if result != nil { result = translate(result) }\n    return\n",
+    );
+    let card = show(&wrapped, "save", false)?;
+    assert!(
+        card.contains(
+            "pending result :6 result = write() :7 if result != nil { result = translate(result) }"
+        ),
+        "{card}"
+    );
+    let local = wrapped.replace("if result != nil", "if result := read(); result != nil");
+    let card = show(&local, "save", false)?;
+    assert!(!card.contains("translate(result)"), "{card}");
+    let early = code.replace(
+        "if !open { return 0, 0, errors.New(\"closed\") }",
+        "if result := read(); result != nil { return 0, 0, result }",
+    );
+    let card = show(&early, "save.go:4", true)?;
+    assert!(
+        card.contains("pending result :4 result := read() | skipped"),
+        "{card}"
+    );
+    for other in [
+        code.replace("1, /* offset */ 2, write()", "allResults()"),
+        code.replace("a, b int, result error", "a int, b, result error"),
+        code.replace("a, b int, result error", "int, int, error"),
+    ] {
+        let ambiguous = show(&other, "save.go:6", false)?;
+        assert!(
+            ambiguous.contains("registered :5+") && !ambiguous.contains("pending "),
+            "{ambiguous}"
+        );
+    }
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn go_return_distinguishes_registered_skipped_and_unresolved_sites() -> io::Result<()> {
     let root = support::exclusive_dir("go-exit")?;
     let code = "package flow\nfunc run(ok bool) {\n defer first()\n if ok { defer second() } else { return }\n return\n}\nfunc first() {}\nfunc second() {}\n";

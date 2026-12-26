@@ -143,17 +143,41 @@ fn registrations(
     if calls.is_empty() {
         return None;
     }
-    let exit = selected.and_then(|selected| {
-        let mut matches = returns
-            .iter()
-            .copied()
-            .filter(|r| line + r.start_position().row as u32 == selected);
-        let exit = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
+    let exit = (|| {
+        let exit = if let Some(selected) = selected {
+            let mut matches = returns
+                .iter()
+                .copied()
+                .filter(|r| line + r.start_position().row as u32 == selected);
+            let exit = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            exit
+        } else {
+            // On a symbol card show only the outer trailing return, never an arbitrary arm.
+            let exit = *returns.last()?;
+            let list = exit.parent()?;
+            if list.parent()? != body
+                || list.named_child(list.named_child_count().checked_sub(1)? as u32)? != exit
+                || !calls.iter().any(|(_, action, _)| {
+                    action
+                        .child_by_field_name("function")
+                        .is_some_and(|f| f.kind() == "func_literal")
+                })
+            {
+                return None;
+            }
+            exit
+        };
         let (guard, _) = context(exit, source, line)?;
         let mut detail = format!("return{guard}");
+        if let Some(pending) = pending_error(function, exit, source, line) {
+            detail.push_str(" | ");
+            detail.push_str(&pending);
+        } else if selected.is_none() {
+            return None;
+        }
         for (call, _, _) in calls.iter().rev() {
             let (state, end) = if uncertain {
                 ("unknown", None)
@@ -174,12 +198,12 @@ fn registrations(
             }
         }
         Some(Site {
-            line: selected,
+            line: line + exit.start_position().row as u32,
             byte: offset + exit.start_byte(),
             detail,
         })
-    });
-    let cite_guards = all || exit.is_none();
+    })();
+    let cite_guards = all || selected.is_none() || exit.is_none();
     let mut entries = Vec::with_capacity(calls.len());
     // Each return belongs to one source interval, never to every later defer.
     // Keeping alternatives separate also avoids a quadratic answer for --all.
@@ -265,6 +289,105 @@ fn registrations(
         entries.reverse();
     }
     Some((entries, exit))
+}
+
+// Pair a return with one declared error slot before any deferred calls run.
+// Count grouped names separately. A multi-result call has no per-slot syntax.
+fn pending_error(function: Node<'_>, exit: Node<'_>, source: &str, line: u32) -> Option<String> {
+    let results = function.child_by_field_name("result")?;
+    let mut slot = None;
+    let mut count = 0;
+    for parameter in results.named_children(&mut results.walk()) {
+        if parameter.kind() == "comment" {
+            continue;
+        }
+        let ty = parameter.child_by_field_name("type")?;
+        parameter.child_by_field_name("name")?;
+        for id in parameter.children_by_field_name("name", &mut parameter.walk()) {
+            if &source[ty.byte_range()] == "error" {
+                let name = &source[id.byte_range()];
+                if slot.is_some() || name == "_" {
+                    return None;
+                }
+                slot = Some((count, name));
+            }
+            count += 1;
+        }
+    }
+    let (position, name) = slot?;
+    let mut detail = format!("pending {name}");
+    if let Some(list) = exit
+        .named_children(&mut exit.walk())
+        .find(|child| child.kind() == "expression_list")
+    {
+        let mut walk = list.walk();
+        let mut values = list
+            .named_children(&mut walk)
+            .filter(|n| n.kind() != "comment");
+        let value = values.nth(position)?;
+        if values.count() + position + 1 != count {
+            return None;
+        }
+        if &source[value.byte_range()] != name {
+            detail.push_str(" = ");
+            detail.push_str(&snippet(value, source));
+            return Some(detail);
+        }
+    }
+    let assigns = |node: Node<'_>| {
+        node.child_by_field_name("left").is_some_and(|left| {
+            left.named_children(&mut left.walk())
+                .any(|target| target.kind() == "identifier" && &source[target.byte_range()] == name)
+        })
+    };
+    let mut previous = exit.prev_named_sibling().or_else(|| {
+        let block = exit.parent()?.parent()?;
+        let branch = block.parent()?;
+        if branch.kind() == "if_statement"
+            && branch.child_by_field_name("consequence") == Some(block)
+        {
+            return branch.child_by_field_name("initializer");
+        }
+        None
+    });
+    // Quote a conditional rewrite together with its guard. An initializer or a
+    // short declaration in the branch could instead introduce a different name.
+    let mut rewrite = None;
+    if let Some(branch) = previous
+        && branch.kind() == "if_statement"
+        && branch.child_by_field_name("initializer").is_none()
+        && branch.child_by_field_name("alternative").is_none()
+        && let Some(list) = branch.child_by_field_name("consequence")?.named_child(0)
+        && list.kind() == "statement_list"
+        && list.named_child_count() == 1
+        && let Some(write) = list.named_child(0)
+        && write.kind() == "assignment_statement"
+        && assigns(write)
+    {
+        rewrite = Some(branch);
+        previous = branch.prev_named_sibling();
+    }
+    if let Some(write) = previous
+        && matches!(
+            write.kind(),
+            "assignment_statement" | "short_var_declaration"
+        )
+        && assigns(write)
+    {
+        detail.push_str(&format!(
+            " :{} {}",
+            line + write.start_position().row as u32,
+            snippet(write, source)
+        ));
+    }
+    if let Some(branch) = rewrite {
+        super::source_lines(
+            &mut detail,
+            &source[branch.byte_range()],
+            line + branch.start_position().row as u32,
+        );
+    }
+    Some(detail)
 }
 
 // Conditional on reaching this return in this frame. A preceding sibling of
