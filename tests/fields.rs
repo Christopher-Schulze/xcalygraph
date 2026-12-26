@@ -213,6 +213,84 @@ fn field_returns_use_the_requested_slot_of_the_actual_call() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn field_alternatives_keep_bypasses_and_early_exits() -> TestResult {
+    let root = support::exclusive_dir("field-branches")?;
+    let code = "class State:\n    def save(self, raw, allowed, bypass):\n        value = validate(raw)\n        if not allowed:\n            raise ValueError()\n        if bypass:\n            value = normalize(raw)\n            value = raw\n        self.item = value\n";
+    fs::write(root.join("state.py"), code)?;
+    let expected = "unless :4 not allowed, if :6 bypass then :8 raw else :3 validate(raw)";
+    let shown = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        shown.contains(expected) && !shown.contains("normalize(raw)"),
+        "{shown}"
+    );
+    let json = answer(&root, &["show", "State.item", "--all", "--json"])?;
+    assert!(json.contains(expected), "{json}");
+    fs::write(
+        root.join("state.py"),
+        code.replace("value = raw", "mutate(value)"),
+    )?;
+    let unknown = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        unknown.contains("<- ?value") && !unknown.contains("validate(raw)"),
+        "{unknown}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn both_arms_of_a_field_write_share_one_condition() -> TestResult {
+    let root = support::exclusive_dir("field-alternatives")?;
+    let code = "class State {\n  item: string\n  save(input: string, safe: boolean) {\n    let value = input\n    if (safe) { value = clean(input) } else { value = input }\n    this.item = value\n  }\n}\n";
+    fs::write(root.join("state.ts"), code)?;
+    let shown = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        shown.contains("if :5 (safe) then :5 clean(input) else :5 input"),
+        "{shown}"
+    );
+    fs::write(
+        root.join("state.ts"),
+        code.replace("(safe)", "(safe === true)"),
+    )?;
+    let compared = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        compared.contains("if :5 (safe === true) then :5 clean(input)"),
+        "{compared}"
+    );
+    fs::write(
+        root.join("state.ts"),
+        code.replace("clean(input)", "clean(input); input = (value = input)"),
+    )?;
+    let changed = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        changed.contains("<- ?value") && !changed.contains("then :5 clean"),
+        "{changed}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn nested_unpacking_preserves_the_local_slot_and_exclusions() -> TestResult {
+    let root = support::exclusive_dir("field-unpack")?;
+    let code = "class Choice:\n    def save(self, data, pair, flip):\n        if pair:\n            if flip:\n                result, other = data\n            else:\n                other, result = data\n        else:\n            result = data\n        if result is None:\n            raise ValueError()\n        self.item = result\n";
+    fs::write(root.join("choice.py"), code)?;
+    let shown = answer(&root, &["show", "Choice.item", "--all"])?;
+    assert!(shown.contains("unless :10 result is None, if :3 pair then (if :4 flip then :5 unpack data[0] else :7 unpack data[1]) else :9 data"), "{shown}");
+    fs::write(
+        root.join("choice.py"),
+        code.replace("other, result", "*other, result"),
+    )?;
+    let unknown = answer(&root, &["show", "Choice.item", "--all"])?;
+    assert!(
+        unknown.contains("<- ?result") && !unknown.contains("unpack"),
+        "{unknown}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Values of C# whose type stands in another file, and two types of one name.
 #[test]
 fn fields_of_csharp_are_followed_through_records_and_collections() -> TestResult {

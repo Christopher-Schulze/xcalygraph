@@ -190,7 +190,7 @@ fn inputs<'t>(
             return detail;
         }
         match binding(input, params, word, source, calls) {
-            Some((site, Some(rhs))) => {
+            Some(Binding::Write(site, rhs)) => {
                 let Some(text) = expression(rhs, source) else {
                     detail.push_str(" <- ?");
                     return detail;
@@ -201,7 +201,7 @@ fn inputs<'t>(
                 ));
                 value = rhs;
             }
-            Some((site, None)) => {
+            Some(Binding::Param(site)) => {
                 detail.push_str(&format!(
                     " <- :{} param {word}",
                     site.start_position().row + 1
@@ -212,6 +212,13 @@ fn inputs<'t>(
                 {
                     detail.push_str(" default ");
                     detail.push_str(expression(default, source).unwrap_or("?"));
+                }
+                return detail;
+            }
+            Some(Binding::Branch(branch)) => {
+                detail.push_str(&format!(" <- ?{word}"));
+                if let Some(arms) = alternatives(branch, params, word, source, calls) {
+                    detail.push_str(&arms);
                 }
                 return detail;
             }
@@ -386,7 +393,11 @@ fn returned<'t>(
         let actual = expression(arg, source)?;
         if result.kind() == "identifier" && &source[result.byte_range()] == formal {
             direct = Some((format!(" arg{}={actual}", i + 1), arg));
-        } else if args.named_child_count() == 1 && mentions(result, formal, source) {
+        } else if args.named_child_count() == 1
+            && contains_node(result, |node| {
+                node.kind() == "identifier" && &source[node.byte_range()] == formal
+            }) == Some(true)
+        {
             operand = Some(arg);
         }
         mapping.push(format!("{formal}={actual}"));
@@ -407,23 +418,37 @@ fn returned<'t>(
     ))
 }
 
-fn mentions(result: Node<'_>, formal: &str, source: &str) -> bool {
+fn contains_node(result: Node<'_>, matches: impl Fn(Node<'_>) -> bool) -> Option<bool> {
     let mut cursor = result.walk();
     for _ in 0..128 {
         let node = cursor.node();
-        if node.kind() == "identifier" && &source[node.byte_range()] == formal {
-            return true;
+        if matches(node) {
+            return Some(true);
         }
         if cursor.goto_first_child() {
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return false;
+                return Some(false);
             }
         }
     }
-    false
+    None
+}
+
+fn may_bind(node: Node<'_>) -> bool {
+    contains_node(node, |n| {
+        matches!(
+            n.kind(),
+            "named_expression"
+                | "assignment"
+                | "assignment_expression"
+                | "augmented_assignment"
+                | "augmented_assignment_expression"
+                | "update_expression"
+        )
+    }) != Some(false)
 }
 
 fn expression<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
@@ -454,6 +479,170 @@ fn operand(mut node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+fn exit_test(branch: Node<'_>, source: &str) -> Option<String> {
+    if branch.kind() != "if_statement" || branch.child_by_field_name("alternative").is_some() {
+        return None;
+    }
+    let body = branch.child_by_field_name("consequence")?;
+    if body.named_child_count() != 1
+        || !matches!(
+            body.named_child(0)?.kind(),
+            "raise_statement" | "throw_statement" | "return_statement"
+        )
+    {
+        return None;
+    }
+    let condition = branch.child_by_field_name("condition")?;
+    let test = expression(condition, source)?;
+    if may_bind(condition) {
+        return None;
+    }
+    Some(format!(
+        " unless :{} {test},",
+        branch.start_position().row + 1
+    ))
+}
+
+fn nested_choice(branch: Node<'_>, word: &str, source: &str) -> Option<String> {
+    let mut parts = String::new();
+    let mut cursor = branch.walk();
+    let choices =
+        std::iter::once(branch).chain(branch.children_by_field_name("alternative", &mut cursor));
+    for part in choices.take(4) {
+        if part.kind() == "else_clause" {
+            let other = arm(part.child_by_field_name("body")?, word, source)?;
+            return Some(format!("({parts}{other})"));
+        }
+        let condition = part.child_by_field_name("condition")?;
+        let guard = expression(condition, source)?;
+        if may_bind(condition) {
+            return None;
+        }
+        let yes = arm(part.child_by_field_name("consequence")?, word, source)?;
+        parts.push_str(&format!(
+            "if :{} {guard} then {yes} else ",
+            condition.start_position().row + 1
+        ));
+    }
+    None
+}
+
+/// Distinct reaching definitions for one simple join. A second independent join,
+/// loop, shadow or unmodelled statement leaves the original unknown intact.
+fn alternatives(
+    branch: Node<'_>,
+    params: Node<'_>,
+    word: &str,
+    source: &str,
+    calls: &BTreeMap<usize, Node<'_>>,
+) -> Option<String> {
+    let mut branch = branch;
+    let mut exits = String::new();
+    for _ in 0..2 {
+        let Some(test) = exit_test(branch, source) else {
+            break;
+        };
+        exits.push_str(&test);
+        let Binding::Branch(prev) = binding(branch, params, word, source, calls)? else {
+            return None;
+        };
+        branch = prev;
+    }
+    let condition = branch.child_by_field_name("condition")?;
+    let guard = expression(condition, source)?;
+    if may_bind(condition) {
+        return None;
+    }
+    let block = branch.child_by_field_name("consequence")?;
+    let yes = if block.named_child_count() == 1 && block.named_child(0)?.kind() == "if_statement" {
+        nested_choice(block.named_child(0)?, word, source)?
+    } else {
+        arm(block, word, source)?
+    };
+    let mut before = branch;
+    if let Some(prev) = branch.prev_named_sibling()
+        && let Some(test) = exit_test(prev, source)
+    {
+        exits.push_str(&test);
+        before = prev;
+    }
+    let no = if let Some(other) = branch.child_by_field_name("alternative") {
+        if other.kind() != "else_clause" {
+            return None;
+        }
+        arm(other.named_child(0)?, word, source)?
+    } else {
+        match binding(before, params, word, source, calls)? {
+            Binding::Param(site) => format!(":{} param {word}", site.start_position().row + 1),
+            Binding::Write(site, rhs) => format!(
+                ":{} {}",
+                site.start_position().row + 1,
+                expression(rhs, source)?
+            ),
+            Binding::Branch(_) => return None,
+        }
+    };
+    Some(format!(
+        "{exits} if :{} {guard} then {yes} else {no}",
+        condition.start_position().row + 1
+    ))
+}
+
+fn arm(block: Node<'_>, word: &str, source: &str) -> Option<String> {
+    if !matches!(block.kind(), "block" | "statement_block") || block.named_child_count() > 16 {
+        return None;
+    }
+    let mut cursor = block.walk();
+    let mut last = None;
+    for stmt in block.named_children(&mut cursor).filter(|n| !n.is_extra()) {
+        if stmt.kind() != "expression_statement" || stmt.named_child_count() != 1 {
+            return None;
+        }
+        let assign = stmt.named_child(0)?;
+        if !matches!(assign.kind(), "assignment" | "assignment_expression") {
+            return None;
+        }
+        let target = assign.child_by_field_name("left")?;
+        let rhs = assign.child_by_field_name("right")?;
+        if target.kind() == "pattern_list" && rhs.kind() == "identifier" {
+            let mut cursor = target.walk();
+            for (slot, part) in target.named_children(&mut cursor).enumerate() {
+                if part.kind() != "identifier" {
+                    return None;
+                }
+                if &source[part.byte_range()] == word {
+                    last = Some(format!(
+                        ":{} unpack {}[{slot}]",
+                        part.start_position().row + 1,
+                        expression(rhs, source)?
+                    ));
+                }
+            }
+            continue;
+        }
+        if target.kind() != "identifier" {
+            return None;
+        }
+        if may_bind(rhs) {
+            return None;
+        }
+        if &source[target.byte_range()] == word {
+            last = Some(format!(
+                ":{} {}",
+                target.start_position().row + 1,
+                expression(rhs, source)?
+            ));
+        }
+    }
+    last
+}
+
+enum Binding<'t> {
+    Param(Node<'t>),
+    Write(Node<'t>, Node<'t>),
+    Branch(Node<'t>),
+}
+
 /// Stop at an earlier mention we cannot classify. In particular never jump
 /// over a branch write, alias escape, shadowing declaration or update.
 fn binding<'t>(
@@ -462,7 +651,7 @@ fn binding<'t>(
     word: &str,
     source: &str,
     calls: &BTreeMap<usize, Node<'_>>,
-) -> Option<(Node<'t>, Option<Node<'t>>)> {
+) -> Option<Binding<'t>> {
     let mut node = input;
     for _ in 0..64 {
         let parent = node.parent()?;
@@ -472,6 +661,9 @@ fn binding<'t>(
             node = prev;
             if prev.is_extra() || !source[prev.byte_range()].contains(word) {
                 continue;
+            }
+            if prev.kind() == "if_statement" {
+                return Some(Binding::Branch(prev));
             }
             let assign = match prev.kind() {
                 "expression_statement" | "lexical_declaration" | "variable_declaration"
@@ -512,11 +704,11 @@ fn binding<'t>(
             if target.kind() != "identifier" || &source[target.byte_range()] != word {
                 return None;
             }
-            return Some((target, Some(assign.child_by_field_name(right)?)));
+            return Some(Binding::Write(target, assign.child_by_field_name(right)?));
         }
         if parent.kind() == "if_statement"
             && let Some(condition) = parent.child_by_field_name("condition")
-            && source[condition.byte_range()].contains('=')
+            && may_bind(condition)
         {
             return None;
         }
@@ -536,7 +728,7 @@ fn binding<'t>(
                     _ => continue,
                 };
                 if &source[id.byte_range()] == word {
-                    return Some((id, None));
+                    return Some(Binding::Param(id));
                 }
             }
             break;
