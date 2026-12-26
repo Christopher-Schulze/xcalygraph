@@ -48,7 +48,10 @@ pub(super) fn source_lines(detail: &mut String, text: &str, first: u32) {
 }
 
 pub(super) fn snippet(node: tree_sitter::Node<'_>, source: &str) -> String {
-    let raw = &source[node.byte_range()];
+    abbreviated(&source[node.byte_range()])
+}
+
+pub(super) fn abbreviated(raw: &str) -> String {
     if raw.len() > 120 || raw.contains(['\n', '\r']) {
         return format!(
             "{}…",
@@ -165,6 +168,7 @@ pub fn render(
                     | FileType::C
                     | FileType::Cpp
                     | FileType::CSharp
+                    | FileType::Dart
                     | FileType::Php
                     | FileType::Swift
                     | FileType::Zig

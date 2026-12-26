@@ -87,7 +87,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
     let Some(source) = writer.source(path) else {
         return;
     };
-    if (language == FileType::JavaScript && !source.contains("finally"))
+    if (matches!(language, FileType::JavaScript | FileType::Dart) && !source.contains("finally"))
         || (language == FileType::Java && !source.contains("try"))
         || (language == FileType::C && !source.contains("goto"))
         || (language == FileType::Cpp && !source.contains("return"))
@@ -144,7 +144,8 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
                     (FileType::Rust, "call_expression") => writer
                         .source(path)
                         .and_then(|text| rust::drop_site(node, text)),
-                    (FileType::Php, "return_statement" | "throw_expression")
+                    (FileType::Php | FileType::Dart, "return_statement" | "throw_expression")
+                    | (FileType::Dart, "rethrow_statement")
                     | (FileType::CSharp, "local_declaration_statement" | "expression_statement")
                     | (
                         FileType::Java
@@ -336,7 +337,27 @@ fn callable(kind: &str) -> bool {
     )
 }
 
-fn finalizer(statement: Node<'_>, clause: Node<'_>, source: &str) -> Option<String> {
+fn condition(branch: Node<'_>, source: &str, language: FileType) -> Option<String> {
+    if language != FileType::Dart {
+        return Some(super::show::snippet(
+            branch.child_by_field_name("condition")?,
+            source,
+        ));
+    }
+    // Include Dart case patterns, which are outside the condition field.
+    let mut walk = branch.walk();
+    let mut children = branch.children(&mut walk);
+    let start = children.find(|n| n.kind() == "(")?.start_byte();
+    let end = children.find(|n| n.kind() == ")")?.end_byte();
+    Some(super::show::abbreviated(&source[start..end]))
+}
+
+fn finalizer(
+    statement: Node<'_>,
+    clause: Node<'_>,
+    source: &str,
+    language: FileType,
+) -> Option<String> {
     let at = |n: Node<'_>| n.start_position().row + 1;
     let body = clause.child_by_field_name("body").or_else(|| {
         clause
@@ -363,11 +384,10 @@ fn finalizer(statement: Node<'_>, clause: Node<'_>, source: &str) -> Option<Stri
             && let Some(only) = block.named_child(0)
             && only.kind() == "expression_statement"
         {
-            let test = action.child_by_field_name("condition")?;
             frame.push_str(&format!(
                 " :{} if {} :{} {}",
                 at(action),
-                super::show::snippet(test, source),
+                condition(action, source, language)?,
                 at(only),
                 super::show::snippet(only, source)
             ));
@@ -413,6 +433,7 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
     while let Some(parent) = node.parent() {
         match parent.kind() {
             kind if callable(kind) => break,
+            "function_body" if language == FileType::Dart => break,
             "lambda_expression"
             | "anonymous_function"
             | "function_definition"
@@ -458,13 +479,27 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
                     scopes[start..].reverse();
                 }
                 let handlers = guards.len();
-                for clause in parent.named_children(&mut parent.walk()) {
+                // Dart places each optional type, catch header and block side by side.
+                let mut dart_handler = None;
+                for clause in parent.children(&mut parent.walk()) {
                     match clause.kind() {
+                        "on" | "catch_clause" if language == FileType::Dart => {
+                            dart_handler.get_or_insert(at(clause));
+                        }
+                        "block" if language == FileType::Dart => {
+                            if let Some(line) = dart_handler.take() {
+                                if protected {
+                                    guards.push(format!(" handler :{line}"));
+                                } else if clause == node {
+                                    guards.push(format!(" catch :{line}"));
+                                }
+                            }
+                        }
                         "catch_clause" if protected => {
                             guards.push(format!(" handler :{}", at(clause)))
                         }
                         "finally_clause" if clause != node => {
-                            scopes.push(finalizer(parent, clause, source)?)
+                            scopes.push(finalizer(parent, clause, source, language)?)
                         }
                         _ => {}
                     }
@@ -472,6 +507,10 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
                 guards[handlers..].reverse();
             }
             "catch_clause" => guards.push(format!(" catch :{}", at(parent))),
+            "if_statement"
+                if language == FileType::Dart
+                    && parent.child_by_field_name("consequence") != Some(node)
+                    && parent.child_by_field_name("alternative") != Some(node) => {}
             // A Java switch expression can throw while evaluating the test itself.
             "if_statement" | "else_if_clause"
                 if parent.child_by_field_name("condition") == Some(node) => {}
@@ -497,11 +536,10 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
                 } else {
                     "if"
                 };
-                let test = parent.child_by_field_name("condition")?;
                 guards.push(format!(
                     " {branch} :{} {}",
                     at(parent),
-                    super::show::snippet(test, source)
+                    condition(parent, source, language)?
                 ));
             }
             _ => {}
@@ -514,6 +552,7 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
     let mut detail = match site.kind() {
         "return_statement" => "return",
         "throw_statement" | "throw_expression" => "throw",
+        "rethrow_statement" => "rethrow",
         _ => "statement",
     }
     .to_owned();
@@ -523,7 +562,13 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
         .named_children(&mut operand.walk())
         .find(|n| n.kind() != "comment")
     {
-        if child.kind() == "await_expression" {
+        if child.kind() == "await_expression"
+            || (language == FileType::Dart
+                && child.kind() == "unary_expression"
+                && child
+                    .named_child(0)
+                    .is_some_and(|n| n.kind() == "await_expression"))
+        {
             detail.push_str(" await");
         }
         if child.kind() != "parenthesized_expression" {

@@ -102,6 +102,51 @@ fn block_defers_stop_at_the_selected_exit_and_callable() -> std::io::Result<()> 
 }
 
 #[test]
+fn dart_finalizers_distinguish_typed_handlers_and_callbacks() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("dart-finally")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let code = r#"Future<int> fetch(Client client) async {
+  try {
+    client.listen(() {
+      return;
+    });
+    if (client.ready) return await client.read();
+    throw StateError('closed');
+  } on StateError catch (error) {
+    rethrow;
+  } on Exception {
+    return -1;
+  } finally {
+    await client.close();
+    if (client.owner case final owner?) { owner.release(); }
+  }
+}"#;
+    fs::write(root.join("job.dart"), code)?;
+    let show = |line: u32| -> std::io::Result<String> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", &format!("job.dart:{line}"), "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let result = show(6)?;
+    assert!(result.contains("return await handler :8 handler :10 if :6 (client.ready) | try :2 finally :12 :13 await client.close();"), "{result}");
+    assert!(
+        result.contains(":14 if (client.owner case final owner?) :14 owner.release();"),
+        "{result}"
+    );
+    assert!(show(7)?.contains("throw handler :8 handler :10 | try :2 finally :12"));
+    assert!(show(9)?.contains("rethrow catch :8 | try :2 finally :12"));
+    assert!(show(11)?.contains("return catch :10 | try :2 finally :12"));
+    assert!(!show(4)?.contains("scope "));
+    Ok(())
+}
+
+#[test]
 fn php_finally_excludes_nested_functions_and_keeps_elseif() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("php-finally")?);
     let root = fixture.0.join("repo");
