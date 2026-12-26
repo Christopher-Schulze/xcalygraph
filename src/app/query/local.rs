@@ -96,14 +96,16 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
     };
     if (matches!(
         language,
-        FileType::JavaScript
-            | FileType::ObjC
+        FileType::ObjC
             | FileType::Dart
             | FileType::Julia
             | FileType::Scala
             | FileType::Kotlin
             | FileType::Groovy
     ) && !source.contains("finally"))
+        || (language == FileType::JavaScript
+            && !source.contains("catch")
+            && !source.contains("finally"))
         || (language == FileType::Java && !source.contains("try"))
         || (language == FileType::R && !source.contains("on.exit"))
         || (matches!(language, FileType::Elixir | FileType::Erlang) && !source.contains("after"))
@@ -215,7 +217,19 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
                     (FileType::Rust, "call_expression") => writer
                         .source(path)
                         .and_then(|text| rust::drop_site(node, text)),
-                    (FileType::Php | FileType::Dart, "return_statement" | "throw_expression")
+                    (FileType::JavaScript | FileType::TypeScript, "property_identifier")
+                        if writer.source(path).and_then(|s| s.get(node.byte_range()))
+                            == Some("catch") =>
+                    {
+                        writer
+                            .source(path)
+                            .and_then(|text| exit_scope(node, text, language))
+                    }
+                    (
+                        FileType::JavaScript | FileType::TypeScript,
+                        "expression_statement" | "lexical_declaration" | "variable_declaration",
+                    )
+                    | (FileType::Php | FileType::Dart, "return_statement" | "throw_expression")
                     | (FileType::Dart, "rethrow_statement")
                     | (FileType::CSharp, "local_declaration_statement" | "expression_statement")
                     | (
@@ -834,7 +848,100 @@ fn using_scope(statement: Node<'_>, source: &str) -> Option<String> {
     ))
 }
 
+// Only the statement's own operation counts. A call in a callback has a different frame.
+fn script_operation(statement: Node<'_>) -> Option<Node<'_>> {
+    let mut value = statement.named_child(0)?;
+    if value.kind() == "variable_declarator" {
+        if statement.named_child_count() != 1 {
+            return None;
+        }
+        value = value.child_by_field_name("value")?;
+    } else if value.kind() == "assignment_expression" {
+        value = value.child_by_field_name("right")?;
+    }
+    matches!(
+        value.kind(),
+        "call_expression" | "await_expression" | "new_expression"
+    )
+    .then_some(value)
+}
+
+// A method named catch is source evidence only, even when preceded by then.
+fn catch_method<'t>(call: Node<'t>, source: &str) -> Option<Node<'t>> {
+    if call.kind() != "call_expression"
+        || call.has_error()
+        || call.child_by_field_name("arguments")?.kind() != "arguments"
+    {
+        return None;
+    }
+    let member = call.child_by_field_name("function")?;
+    let property = member.child_by_field_name("property")?;
+    (member.kind() == "member_expression" && &source[property.byte_range()] == "catch")
+        .then_some(property)
+}
+
+fn catch_choice<'t>(site: Node<'t>, source: &str) -> Option<[Node<'t>; 3]> {
+    let choice = site.named_child(0)?;
+    if choice.kind() != "ternary_expression" {
+        return None;
+    }
+    let yes = choice.child_by_field_name("consequence")?;
+    let no = choice.child_by_field_name("alternative")?;
+    catch_method(yes, source).or_else(|| catch_method(no, source))?;
+    Some([choice.child_by_field_name("condition")?, yes, no])
+}
+
+fn append_handler(detail: &mut String, clause: Node<'_>, source: &str) -> Option<()> {
+    let body = clause.child_by_field_name("body")?;
+    detail.push_str(" > ");
+    detail.push_str(&super::show::abbreviated(
+        source[clause.start_byte()..body.start_byte()].trim_end(),
+    ));
+    let mut cursor = body.walk();
+    if let Some(first) = body
+        .named_children(&mut cursor)
+        .find(|child| !child.is_extra())
+    {
+        // Bound the excerpt without traversing the rest of a long handler.
+        let text = source[first.start_byte()..body.end_byte()].strip_suffix('}')?;
+        super::show::source_lines(
+            detail,
+            text.trim_end(),
+            first.start_position().row as u32 + 1,
+        );
+    } else {
+        detail.push_str(" empty");
+    }
+    Some(())
+}
+
 fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String> {
+    let script = matches!(language, FileType::JavaScript | FileType::TypeScript);
+    let operation = if script
+        && matches!(
+            site.kind(),
+            "expression_statement" | "lexical_declaration" | "variable_declaration"
+        ) {
+        Some(script_operation(site)?)
+    } else {
+        None
+    };
+    let catch_call = if site.kind() == "property_identifier" {
+        let call = site.parent()?.parent()?;
+        if catch_method(call, source)? != site {
+            return None;
+        }
+        Some(call)
+    } else {
+        None
+    };
+    let choice = if script && site.kind() == "return_statement" {
+        catch_choice(site, source)
+    } else {
+        None
+    };
+    let mut handler = None;
+    let mut in_catch = false;
     let mut node = site;
     let mut scopes = Vec::new();
     let mut guards = Vec::new();
@@ -905,6 +1012,9 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
                             }
                         }
                         "catch_clause" if protected => {
+                            if script && handler.is_none() {
+                                handler = Some(clause);
+                            }
                             guards.push(format!(" handler :{}", at(clause)))
                         }
                         "finally_clause" if clause != node => {
@@ -915,7 +1025,25 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
                 }
                 guards[handlers..].reverse();
             }
-            "catch_clause" => guards.push(format!(" catch :{}", at(parent))),
+            "catch_clause" => {
+                in_catch = script;
+                guards.push(format!(" catch :{}", at(parent)));
+            }
+            "ternary_expression"
+                if catch_call.is_some()
+                    && parent.child_by_field_name("condition") != Some(node) =>
+            {
+                let branch = if parent.child_by_field_name("alternative") == Some(node) {
+                    "unless"
+                } else {
+                    "if"
+                };
+                guards.push(format!(
+                    " {branch} :{} {}",
+                    at(parent),
+                    condition(parent, source, language)?
+                ));
+            }
             "if_statement"
                 if language == FileType::Dart
                     && parent.child_by_field_name("consequence") != Some(node)
@@ -955,10 +1083,12 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
         }
         node = parent;
     }
-    if scopes.is_empty() || site.has_error() {
+    let witness = handler.is_some() || in_catch || catch_call.is_some() || choice.is_some();
+    if site.has_error() || (!witness && (scopes.is_empty() || operation.is_some())) {
         return None;
     }
     let mut detail = match site.kind() {
+        "property_identifier" => "call",
         "return_statement" => "return",
         "throw_statement" | "throw_expression" => "throw",
         "rethrow_statement" => "rethrow",
@@ -967,6 +1097,11 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
     .to_owned();
     // An await in a callback cannot establish that the outer operand is awaited.
     let mut operand = site;
+    if operation
+        .is_some_and(|value| value.kind() == "await_expression" && value.parent() != Some(site))
+    {
+        detail.push_str(" await");
+    }
     while let Some(child) = operand
         .named_children(&mut operand.walk())
         .find(|n| n.kind() != "comment")
@@ -986,11 +1121,31 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
         operand = child;
     }
     guards.reverse();
-    Some(format!(
-        "{detail}{} | {}",
-        guards.concat(),
-        scopes.join(" > ")
-    ))
+    detail.push_str(&guards.concat());
+    if !scopes.is_empty() {
+        detail.push_str(" | ");
+        detail.push_str(&scopes.join(" > "));
+    }
+    if witness {
+        detail.push_str(" |");
+        if let Some([test, yes, no]) = choice {
+            for (separator, part) in [("", test), (" then", yes), (" else", no)] {
+                detail.push_str(separator);
+                super::show::source_lines(&mut detail, &source[part.byte_range()], at(part) as u32);
+            }
+        } else {
+            let end = catch_call.unwrap_or(site).end_byte();
+            super::show::source_lines(
+                &mut detail,
+                &source[site.start_byte()..end],
+                at(site) as u32,
+            );
+        }
+        if let Some(clause) = handler {
+            append_handler(&mut detail, clause, source)?;
+        }
+    }
+    Some(detail)
 }
 
 pub(super) fn refusal(branch: Node<'_>) -> Option<Node<'_>> {

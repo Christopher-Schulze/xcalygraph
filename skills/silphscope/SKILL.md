@@ -10,7 +10,7 @@ Auto-index in shared temp. Check `path:line`. `?` inferred, else source-based. V
 ## Choose
 
 - `find` behavior. `~` links hits (`>line` site). Prefer operations to helpers/constructors/callees.
-- `show NAME`: Go `defer` LIFO if reached, `pending` pre-defer, `order?` unclear, `:=` write. `scope` syntax, Py `suspend`. Line: Py `pass`/guards/handlers (`~:N` same), Java/JS/TS/C#/PHP/Dart, Kotlin/Scala/Groovy/Pascal/Julia/ObjC/Apex/VB.NET `try`, Erlang/Elixir `after`, R `on.exit`, Lisp `unwind-protect`, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial` subset).
+- `show NAME`: Go `defer` LIFO if reached, `pending` pre-defer, `order?` unclear, `:=`. `scope` syntax, Py `suspend`. Line: Py `pass`/guards/handlers (`~:N` same), JS/TS catch/.catch, Java/C#/PHP/Dart/Kotlin/Scala/Groovy/Pascal/Julia/ObjC/Apex/VB.NET `try`, Erlang/Elixir `after`, R `on.exit`, Lisp `unwind-protect`, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial` subset).
 - Route/cmd/job: `show "GET /users/:id"` handler, `behind` guards.
 - `show Type.field`: `w` write, `r` read, `rw` both. `--all`: `value` inputs, Py `scope` guard/next, bool writes→exit, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - `impact` file/symbol/`--diff`. `audit` review. `path FROM TO`: hops, line, guard, `<` reversed; `--without CHECK` bypass.

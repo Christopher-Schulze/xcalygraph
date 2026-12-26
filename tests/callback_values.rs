@@ -1047,6 +1047,67 @@ fn cited_exits_bind_finalizers_to_the_current_frame() -> std::io::Result<()> {
                 && thrown.contains(":13 if (ok) :13 cleanup()"),
             "{thrown}"
         );
+        let dispatch = r#"export async function dispatch(one, handler, respond) {
+    if (one) {
+        try {
+            const nested = () => { throw handler() }
+            const result = await handler()
+            return result
+        } catch (error) {
+            if (error instanceof Error) return respond(error)
+            throw error
+        }
+    }
+    return one === false
+        ? handler().then(respond)
+            .catch(error => respond(error))
+        : handler()
+}"#;
+        let awaited = show(dispatch, 5, &["--exact"])?;
+        assert!(
+            awaited.contains(
+                "statement await if :2 (one) handler :7 | :5 const result = await handler()"
+            ) && awaited.contains(
+                "catch (error) :8 if (error instanceof Error) return respond(error) :9 throw error"
+            ),
+            "{awaited}"
+        );
+        let rethrow = show(dispatch, 9, &["--json"])?;
+        assert!(
+            rethrow.contains("throw if :2 (one) catch :7 | :9 throw error")
+                && !rethrow.contains("handler :7"),
+            "{rethrow}"
+        );
+        let nested = show(dispatch, 4, &[])?;
+        assert!(
+            !nested.lines().any(|row| row.starts_with("scope ")),
+            "{nested}"
+        );
+        let chained = show(dispatch, 14, &["--exact"])?;
+        assert!(
+            chained.contains("call if :12 one === false | :14 catch(error => respond(error))"),
+            "{chained}"
+        );
+        let choice = show(dispatch, 12, &[])?;
+        assert!(
+            choice.contains("return | :12 one === false then :13 handler().then(respond) :14 .catch(error => respond(error)) else :15 handler()") && !choice.contains("if :2 (one)"),
+            "{choice}"
+        );
+        let uncalled = dispatch.replace(".catch(error => respond(error))", ".catch");
+        let no_choice = show(&uncalled, 12, &[])?;
+        assert!(!no_choice.contains("scope "), "{no_choice}");
+        let removed = show(&uncalled, 14, &["--json"])?;
+        assert!(!removed.contains("\"t\":\"scope\""), "{removed}");
+        let changed = dispatch
+            .replace("await handler()", "handler()")
+            .replace("return respond(error)", "throw error");
+        let direct = show(&changed, 5, &[])?;
+        assert!(
+            direct.contains("statement if :2 (one) handler :7")
+                && direct.contains(":8 if (error instanceof Error) throw error")
+                && !direct.contains("statement await"),
+            "{direct}"
+        );
     }
     Ok(())
 }
