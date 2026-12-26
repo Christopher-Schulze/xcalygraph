@@ -1,6 +1,6 @@
 ---
 name: silphscope
-description: Code graph CLI, no setup. Before source reads run `silphscope find WORDS` (where is X; top hit includes source and neighbours), `show NAME` (callers, callees, tests), `impact NAME`, `map`. Use rg or reads for exact text, known files, logs, non-code.
+description: Code graph CLI, no setup. Before source reads run `silphscope find WORDS` (top hit has source, neighbours), `show NAME` (callers, callees, tests), `impact NAME`, `map`. rg/reads for exact text, known files, logs, non-code.
 ---
 
 # SilphScope
@@ -13,7 +13,7 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 - Where/how: name the operation. Avoid constructors, helpers, callees.
 - `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write. `scope` (Python, JS/TS at line) inner first, Rust `drop`/shell `trap` at line: syntax. `find NAME`/`show path:line`: TS `local` in parent fn. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax).
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
-- `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
+- `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, Python `scope` guard/next, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - Orient: `map`.
 - Who breaks? `impact NAME`, `impact FILE`, `impact --diff`. Review with `audit`. `path FROM TO`: hops with line, condition, `<` reversed; `--without CHECK` finds a bypass.
 - Docs (Markdown, PDF, Office): `find`; section/page.

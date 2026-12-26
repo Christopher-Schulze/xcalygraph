@@ -710,11 +710,23 @@ fn write_card(
         note("! no use in the indexed sources, reflection and external use unknown".to_owned());
     }
     // Keep every existing use and uncertainty notice ahead of local value evidence.
+    let mut transitions = Vec::new();
     for source in &sources {
         let Some(lines) = writes.get(&source.file) else {
             continue;
         };
-        values::write(&mut writer, index, filter, source, &field.name, lines);
+        values::write(
+            &mut writer,
+            index,
+            filter,
+            source,
+            &field.name,
+            lines,
+            &mut transitions,
+        );
+    }
+    for site in transitions {
+        super::show::write_scope(&mut writer, site.path, site.line, site.byte, &site.context);
     }
     writer.finish()
 }

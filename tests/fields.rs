@@ -145,6 +145,49 @@ fn field_values_keep_the_last_local_binding_and_stop_at_a_merge() -> TestResult 
 }
 
 #[test]
+fn field_state_cites_refusal_and_following_call() -> TestResult {
+    let root = support::exclusive_dir("field-state")?;
+    let code = "class Gate:\n    def start(self):\n        if self.ready:\n            reason = \"busy\"\n            raise RuntimeError(reason)\n        self.ready = True\n        with self.context():\n            self.run()\n    def reset(self):\n        if not self.ready:\n            return\n        self.ready = False\n        self.close()\n    def other(self, other):\n        if other.ready:\n            return\n        self.ready = True\n        other.close()\n";
+    let file = root.join("gate.py");
+    fs::write(&file, code)?;
+    let shown = answer(&root, &["show", "Gate.ready", "--all"])?;
+    assert!(
+        shown.contains("if :3 self.ready -> :5 raise | next :7 with :8 self.run()"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("if :10 not self.ready -> :11 return | next :13 self.close()"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("other.close()") && !shown.contains("if :15"),
+        "{shown}"
+    );
+    fs::write(&file, code.replace("if self.ready:", "if not self.ready:"))?;
+    let changed = answer(&root, &["show", "Gate.ready", "--all", "--json"])?;
+    assert!(
+        changed.contains("if :3 not self.ready -> :5 raise")
+            && !changed.contains("if :3 self.ready"),
+        "{changed}"
+    );
+    let branches = "class Gate:\n    async def open(self, other):\n        if other.ready:\n            return\n        elif not self.ready:\n            self.ready = (\n                create(\n                    other\n                )\n            )\n            await self.notify()\n    def idle(self):\n        if self.ready:\n            return\n        else:\n            self.wait()\n        self.ready = False\n";
+    fs::write(&file, branches)?;
+    let nested = answer(&root, &["show", "Gate.ready", "--all"])?;
+    assert!(
+        nested.contains(
+            "self.ready = create(… | elif :5 not self.ready | next :11 await self.notify()"
+        ),
+        "{nested}"
+    );
+    assert!(
+        !nested.contains("-> :14") && !nested.contains("-> :4"),
+        "{nested}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn field_values_distinguish_same_line_writes_and_guards() -> TestResult {
     let root = support::exclusive_dir("field-guards")?;
     let code = "class RecordData {\n  label: string\n  set(input: Options, fallback: string = 'none') {\n    if (input) {\n      this.extra = input.extra\n      this.label = input.label; this.label = fallback\n    }\n  }\n}\nclass Other { label: string; set() { this.label = 'wrong' } }\n";

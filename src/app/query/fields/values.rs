@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
 
+use super::super::show::snippet;
 use super::{Filter, Index, Source};
 use crate::app::query::output::{Value, Writer};
 use crate::domain::filetype::FileType;
@@ -15,13 +16,21 @@ mod slots;
 const STEPS: usize = 6;
 const WIDTH: usize = 160;
 
-pub(super) fn write(
+pub(super) struct Transition<'a> {
+    pub path: &'a str,
+    pub line: u32,
+    pub byte: usize,
+    pub context: String,
+}
+
+pub(super) fn write<'a>(
     writer: &mut Writer,
-    index: &Index,
+    index: &'a Index,
     filter: &Filter,
     file: &Source,
     field: &str,
     lines: &BTreeMap<u32, (&str, u32)>,
+    transitions: &mut Vec<Transition<'a>>,
 ) {
     let record = &index.derived.files()[file.file as usize];
     let Some(language) = record.file_type() else {
@@ -68,7 +77,18 @@ pub(super) fn write(
             if name.byte_range() != (at..at + field.len()) {
                 continue;
             }
-            let Some(detail) = assignment(name, source, owner, &calls) else {
+            let Some(evidence) = assignment(name, source, owner, &calls) else {
+                continue;
+            };
+            if let Some(context) = evidence.transition {
+                transitions.push(Transition {
+                    path,
+                    line,
+                    byte: at,
+                    context,
+                });
+            }
+            let Some(detail) = evidence.value else {
                 continue;
             };
             writer.location_line(
@@ -89,12 +109,17 @@ pub(super) fn write(
     }
 }
 
+struct Assignment {
+    value: Option<String>,
+    transition: Option<String>,
+}
+
 fn assignment(
     name: Node<'_>,
     source: &str,
     owner: &str,
     calls: &BTreeMap<usize, Helper<'_>>,
-) -> Option<String> {
+) -> Option<Assignment> {
     let member = name.parent()?;
     let receiver = member.child_by_field_name("object")?;
     if !matches!(member.kind(), "attribute" | "member_expression")
@@ -114,11 +139,11 @@ fn assignment(
         return None;
     }
     let value = write.child_by_field_name("right")?;
-    let mut detail = format!(
-        "{} = {}",
-        expression(member, source)?,
-        expression(value, source)?
-    );
+    let target = expression(member, source)?;
+    let rhs = expression(value, source);
+    let mut detail = format!("{target} = {}", rhs.unwrap_or_default());
+    let mut guard = None;
+    let mut complete = rhs.is_some();
     let mut current = write;
     let mut depth = 0;
     while let Some(parent) = current.parent() {
@@ -127,16 +152,37 @@ fn assignment(
             return None;
         }
         match parent.kind() {
-            "if_statement" => {
+            "if_statement" | "elif_clause" => {
                 let condition = parent.child_by_field_name("condition")?;
+                if current.kind() == "elif_clause" {
+                    current = parent;
+                    continue;
+                }
+                if parent.kind() == "elif_clause" {
+                    complete = false;
+                }
                 let when = if parent.child_by_field_name("consequence") == Some(current) {
-                    "if"
+                    if parent.kind() == "elif_clause" {
+                        "elif"
+                    } else {
+                        "if"
+                    }
                 } else if parent.child_by_field_name("alternative") == Some(current) {
                     "unless"
                 } else {
                     return None;
                 };
-                detail.push_str(&format!(" {when} {}", expression(condition, source)?));
+                if let Some(test) = expression(condition, source) {
+                    detail.push_str(&format!(" {when} {test}"));
+                    if guard.is_none()
+                        && member.kind() == "attribute"
+                        && tests_field(condition, target, source)
+                    {
+                        guard = Some((when, condition.start_position().row + 1, test));
+                    }
+                } else {
+                    complete = false;
+                }
             }
             "function_definition" | "method_definition" => {
                 let mut method = parent;
@@ -153,7 +199,21 @@ fn assignment(
                 if parent.has_error() {
                     return None;
                 }
-                return Some(inputs(value, params, source, detail, calls));
+                let transition = if parent.kind() == "function_definition" {
+                    state_change(
+                        write.parent()?,
+                        target,
+                        source,
+                        guard,
+                        (!complete).then_some(value),
+                    )
+                } else {
+                    None
+                };
+                return Some(Assignment {
+                    value: complete.then(|| inputs(value, params, source, detail, calls)),
+                    transition,
+                });
             }
             "expression_statement" | "statement_block" | "block" | "else_clause" => {}
             _ => return None,
@@ -161,6 +221,113 @@ fn assignment(
         current = parent;
     }
     None
+}
+
+fn tests_field(condition: Node<'_>, target: &str, source: &str) -> bool {
+    contains_node(condition, |n| {
+        n.kind() == "attribute" && &source[n.byte_range()] == target
+    }) == Some(true)
+}
+
+// Add only evidence absent from the value line. Both share the field byte.
+fn state_change(
+    statement: Node<'_>,
+    target: &str,
+    source: &str,
+    guard: Option<(&str, usize, &str)>,
+    missing_value: Option<Node<'_>>,
+) -> Option<String> {
+    let exit = preceding_exit(statement, target, source);
+    if exit.is_none() && guard.is_none() {
+        return None;
+    }
+    let next = following_call(statement, source);
+    let mut context = if let Some(exit) = exit {
+        exit
+    } else {
+        let (when, line, test) = guard?;
+        if missing_value.is_some() {
+            format!("{when} :{line} {test}")
+        } else if next.is_some() {
+            format!("{when} :{line}")
+        } else {
+            return None;
+        }
+    };
+    if let Some(mut operand) = missing_value {
+        while operand.kind() == "parenthesized_expression" && operand.named_child_count() == 1 {
+            operand = operand.named_child(0)?;
+        }
+        context = format!("{target} = {} | {context}", snippet(operand, source));
+    }
+    if let Some(next) = next {
+        context.push_str(&next);
+    }
+    Some(context)
+}
+
+// Only sibling syntax. Neither the write nor the following call is guaranteed.
+fn preceding_exit(statement: Node<'_>, target: &str, source: &str) -> Option<String> {
+    let branch = std::iter::successors(statement.prev_named_sibling(), Node::prev_named_sibling)
+        .find(|n| n.kind() != "comment")?;
+    if branch.kind() != "if_statement" || branch.child_by_field_name("alternative").is_some() {
+        return None;
+    }
+    let condition = branch.child_by_field_name("condition")?;
+    if !tests_field(condition, target, source) {
+        return None;
+    }
+    let body = branch.child_by_field_name("consequence")?;
+    let exit = body
+        .named_children(&mut body.walk())
+        .filter(|n| n.kind() != "comment")
+        .last()?;
+    let action = match exit.kind() {
+        "return_statement" => "return",
+        "raise_statement" => "raise",
+        _ => return None,
+    };
+    Some(format!(
+        "if :{} {} -> :{} {action}",
+        branch.start_position().row + 1,
+        expression(condition, source)?,
+        exit.start_position().row + 1
+    ))
+}
+
+fn following_call(statement: Node<'_>, source: &str) -> Option<String> {
+    let mut next = std::iter::successors(statement.next_named_sibling(), Node::next_named_sibling)
+        .find(|n| n.kind() != "comment")?;
+    let mut context = String::new();
+    if next.kind() == "with_statement" {
+        let kind = if next.child(0)?.kind() == "async" {
+            "async with"
+        } else {
+            "with"
+        };
+        context = format!(" :{} {kind}", next.start_position().row + 1);
+        let body = next.child_by_field_name("body")?;
+        next = body
+            .named_children(&mut body.walk())
+            .find(|n| n.kind() != "comment")?;
+    }
+    if next.kind() != "expression_statement" || next.named_child_count() != 1 {
+        return None;
+    }
+    let expr = next.named_child(0)?;
+    let call = if expr.kind() == "await" {
+        expr.named_child(0)?
+    } else {
+        expr
+    };
+    if call.kind() != "call" {
+        return None;
+    }
+    Some(format!(
+        " | next{context} :{} {}",
+        expr.start_position().row + 1,
+        snippet(expr, source)
+    ))
 }
 
 fn inputs<'t>(
