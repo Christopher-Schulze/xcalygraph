@@ -276,6 +276,13 @@ pub fn render(
             &[("t", Value::Str("note")), ("name", Value::Str(&note))],
         );
     }
+    // History coverage must survive a cut in any of the finding sections.
+    if history.is_none() {
+        writer.fact(&AuditFact::Notice("git unavailable"));
+    }
+    if writer.is_full() {
+        return writer.finish_unquantified();
+    }
     let owners = member_owners(index);
     let Unreferenced {
         mut dead,
@@ -340,14 +347,9 @@ pub fn render(
         .into_iter()
         .map(|path| AuditFact::Asset(path.to_owned()));
     section(&mut writer, "assets", assets.collect());
-    match history {
-        Some(history) => {
-            section(&mut writer, "coupling", coupling(index, filter, history));
-            section(&mut writer, "hotspots", hotspots(index, filter, history));
-        }
-        None => {
-            writer.fact(&AuditFact::Notice("git unavailable"));
-        }
+    if let Some(history) = history {
+        section(&mut writer, "coupling", coupling(index, filter, history));
+        section(&mut writer, "hotspots", hotspots(index, filter, history));
     }
     writer.finish()
 }
@@ -356,16 +358,26 @@ fn section(writer: &mut Writer, keyword: &str, lines: Vec<AuditFact>) {
     if lines.is_empty() {
         return;
     }
-    writer.fact(&AuditFact::Section(keyword.to_owned()));
-    for (shown, fact) in lines.iter().enumerate() {
-        if shown >= SECTION_LINES {
-            writer.fact(&AuditFact::More {
-                section: keyword.to_owned(),
-                count: lines.len() - shown,
-            });
-            break;
+    // Writer counts a rejected record once. Charge only findings, including the ones
+    // represented by a section summary that itself no longer fits.
+    if !writer.fact(&AuditFact::Section(keyword.to_owned())) {
+        writer.skip(lines.len() - 1);
+        return;
+    }
+    for (shown, fact) in lines.iter().take(SECTION_LINES).enumerate() {
+        if !writer.fact(fact) {
+            writer.skip(lines.len() - shown - 1);
+            return;
         }
-        writer.fact(fact);
+    }
+    let count = lines.len().saturating_sub(SECTION_LINES);
+    if count > 0
+        && !writer.fact(&AuditFact::More {
+            section: keyword.to_owned(),
+            count,
+        })
+    {
+        writer.skip(count - 1);
     }
 }
 
@@ -1151,12 +1163,8 @@ impl Drift<'_> {
 /// Variables read without a definition site and defined without a read site; only when the
 /// root defines any environment variable (otherwise every read would be listed).
 fn drift<'a>(index: &'a Index, filter: &Filter, root: &std::path::Path) -> Vec<Drift<'a>> {
-    let envs: Vec<_> = index
-        .derived
-        .envs()
-        .iter()
-        .filter(|env| filter.includes(index, env.node))
-        .collect();
+    // Scope selects witnesses, never the evidence that can disprove a finding.
+    let envs = index.derived.envs();
     if !envs.iter().any(|env| is_env_definition(env.source)) {
         return Vec::new();
     }
@@ -1179,14 +1187,17 @@ fn drift<'a>(index: &'a Index, filter: &Filter, root: &std::path::Path) -> Vec<D
     };
     let unread: BTreeSet<&str> = envs
         .iter()
-        .filter(|env| runtime(env.source))
+        .filter(|env| runtime(env.source) && filter.includes(index, env.node))
         .map(|env| index.string(env.name))
         .filter(|name| !read.contains(name))
         .collect();
     let wrapped = quoted_in_code(index, filter, root, &unread);
     let mut texts: HashMap<&str, String> = HashMap::new();
     let mut found = Vec::new();
-    for env in &envs {
+    for env in envs {
+        if !filter.includes(index, env.node) {
+            continue;
+        }
         let (name, path) = (index.string(env.name), index.path_of(env.node));
         let is_read = is_env_read(env.source);
         let one_sided = if is_read {
@@ -1302,25 +1313,30 @@ fn quoted_in_code<'a>(
     if candidates.is_empty() {
         return BTreeSet::new();
     }
-    let paths: Vec<&str> = index
+    index
         .derived
         .files()
-        .iter()
-        .filter(|file| matches!(file.role(), Role::Src | Role::Test) && filter.file(index, file))
-        .map(|file| index.string(file.path))
-        .collect();
-    paths
         .par_iter()
-        .flat_map_iter(|path| {
-            let text = read_source(&root.join(path)).unwrap_or_default();
-            let text = String::from_utf8_lossy(&text).into_owned();
-            candidates
-                .iter()
-                .filter(|name| {
-                    text.contains(&format!("\"{name}\"")) || text.contains(&format!("'{name}'"))
-                })
-                .copied()
-                .collect::<Vec<_>>()
+        .filter(|file| matches!(file.role(), Role::Src | Role::Test))
+        .flat_map_iter(|file| {
+            let content = read_source(&root.join(index.string(file.path))).unwrap_or_default();
+            let text = String::from_utf8_lossy(&content);
+            let selected = filter.file(index, file);
+            let mut found = BTreeSet::new();
+            for (at, quote) in text.match_indices(['"', '\'']) {
+                // Outside the scope require a possible wrapper argument or indexed access.
+                if !selected && !text[..at].trim_end().ends_with(['[', '(', ',']) {
+                    continue;
+                }
+                let rest = &text[at + 1..];
+                let end = rest.find(['"', '\'', '\n']).unwrap_or(rest.len());
+                if rest[end..].starts_with(quote)
+                    && let Some(&name) = candidates.get(&rest[..end])
+                {
+                    found.insert(name);
+                }
+            }
+            found
         })
         .collect()
 }

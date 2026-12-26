@@ -310,11 +310,22 @@ impl Writer {
                 self.out.push_str(&full);
             } else if compact.len() <= available {
                 self.out.push_str(&compact);
-            } else if self.json && available >= 3 {
-                self.out.push_str("{}\n");
-            } else if !self.json && available >= 2 {
-                self.out.push_str("+\n");
+            } else {
+                return self.finish_unquantified();
             }
+        }
+        self.out
+    }
+
+    /// A required notice did not fit, so no count of findings is justified.
+    pub(super) fn finish_unquantified(mut self) -> String {
+        let available = self.capacity.saturating_sub(self.out.len());
+        if self.json && available >= "{\"t\":\"more\"}\n".len() {
+            self.out.push_str("{\"t\":\"more\"}\n");
+        } else if self.json && available >= 3 {
+            self.out.push_str("{}\n");
+        } else if !self.json && available >= 2 {
+            self.out.push_str("+\n");
         }
         self.out
     }

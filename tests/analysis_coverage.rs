@@ -236,6 +236,88 @@ fn hiding_a_reference_never_proves_absence() -> TestResult {
 }
 
 #[test]
+fn audit_scopes_drift_sites_without_losing_their_counterparts() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(".env.example", "BOUND=1\nORPHAN=1\nWRAPPED=1\n")?;
+    fixture.write(
+        "wrapper.go",
+        "package main\nfunc load(config map[string]string) string { return config[\"WRAPPED\"] }\n",
+    )?;
+    fixture.write(
+        "main.go",
+        "package main\nimport \"os\"\nfunc main() {\n os.Getenv(\"BOUND\")\n os.Getenv(\"NEEDED\")\n}\n",
+    )?;
+    for format in [&[][..], &["--json"][..]] {
+        for (path, expected, excluded) in [
+            ("main.go", "NEEDED", "ORPHAN"),
+            (".env.example", "ORPHAN", "NEEDED"),
+        ] {
+            let mut args = vec!["audit", "-p", path];
+            args.extend_from_slice(format);
+            let answer = fixture.query(&args)?;
+            assert!(answer.contains(expected), "{answer}");
+            assert!(
+                !answer.contains(excluded)
+                    && !answer.contains("BOUND")
+                    && !answer.contains("WRAPPED"),
+                "{answer}"
+            );
+        }
+    }
+    fixture.write(".env.example", "BOUND=1\nNEEDED=1\n")?;
+    let refreshed = fixture.query(&["audit", "-p", "main.go"])?;
+    assert!(!refreshed.contains("drift"), "{refreshed}");
+    Ok(())
+}
+
+#[test]
+fn audit_counts_omitted_findings_once_even_without_history() -> TestResult {
+    let fixture = Fixture::new()?;
+    let init = support::command("git", &fixture.directory)
+        .args(["init", "-q"])
+        .arg(&fixture.root)
+        .output()?;
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let settings = (0..18)
+        .map(|i| format!("ORPHAN_{i:02}=1\n"))
+        .collect::<String>();
+    fixture.write(".env.example", &settings)?;
+    for (json, budget) in [(false, "60"), (true, "180")] {
+        let mut args = vec!["audit"];
+        if json {
+            args.push("--json");
+        }
+        let full = fixture.query(&args)?;
+        assert_eq!(full.matches("ORPHAN_").count(), 15, "{full}");
+        assert!(
+            full.contains(if json { "\"n\":3}" } else { "+3 more" }),
+            "{full}"
+        );
+        args.extend(["-b", budget]);
+        let cut = fixture.query(&args)?;
+        assert!(cut.contains("git unavailable"), "{cut}");
+        let shown = cut.matches("ORPHAN_").count();
+        assert!((1..15).contains(&shown), "{cut}");
+        let missing = 18 - shown;
+        let footer = if json {
+            format!("{{\"t\":\"more\",\"n\":{missing}}}\n")
+        } else {
+            format!("+{missing} more\n")
+        };
+        assert!(cut.ends_with(&footer), "{cut}");
+        args.pop();
+        args.push("10");
+        let tiny = fixture.query(&args)?;
+        assert_eq!(tiny, if json { "{\"t\":\"more\"}\n" } else { "+\n" });
+    }
+    Ok(())
+}
+
+#[test]
 fn audit_checks_hidden_declarations_and_unresolved_export_names() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write("tsconfig.json", r#"{"include":["**/*.ts"]}"#)?;
