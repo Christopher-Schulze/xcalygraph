@@ -117,10 +117,9 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             && !source.contains("using")
             && !source.contains("finally"))
         || (language == FileType::Rust
-            && !source
-                .lines()
-                .nth(line as usize - 1)
-                .is_some_and(|row| row.contains('?') || row.contains("drop")))
+            && !source.lines().nth(line as usize - 1).is_some_and(|row| {
+                row.contains('?') || row.contains("drop") || row.contains("return")
+            }))
         || (language == FileType::Bash
             && !source.contains("trap")
             && !source.contains('(')
@@ -218,6 +217,9 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
                     (FileType::Bash, "command") => writer
                         .source(path)
                         .and_then(|text| bash::command_site(node, text)),
+                    (FileType::Rust, "return_expression") => writer
+                        .source(path)
+                        .and_then(|text| rust::error_return(node, text)),
                     (FileType::Rust, "?") => writer
                         .source(path)
                         .and_then(|text| rust::try_site(node, text)),

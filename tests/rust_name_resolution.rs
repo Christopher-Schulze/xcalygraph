@@ -32,6 +32,16 @@ fn convert(input: Result<u8, u8>) -> Result<u8, String> {
             code.to_string()
         })?;
     Ok(n)
+}
+fn check(code: u8) -> Result<(), u8> {
+    let nested = || -> Result<(), u8> {
+        match code {
+            n if n > 1 => return Err(n),
+            _ => Ok(()),
+        }
+    };
+    if code == 0 { return Result::Err(9); }
+    nested()
 }"#;
     let root = rust_root("rust-propagation", &[("src/lib.rs", source)])?;
     let show = |line: u32, json: bool| -> std::io::Result<String> {
@@ -61,7 +71,18 @@ fn convert(input: Result<u8, u8>) -> Result<u8, String> {
         future.contains(":8 input? | async :8") && !future.contains("| fn :1"),
         "{future}"
     );
-    for line in [3, 9] {
+    let err = show(28, false)?;
+    assert!(
+        err.contains("return :28 Err(n) | match :27 code :28 n if n > 1 | closure :26")
+            && !err.contains("| fn :25"),
+        "{err}"
+    );
+    let outer = show(32, true)?;
+    assert!(
+        outer.contains("return :32 Result::Err(9) | if :32 code == 0 | fn :25"),
+        "{outer}"
+    );
+    for line in [3, 5, 9, 29, 33] {
         let plain = show(line, true)?;
         assert!(!plain.contains("\"t\":\"scope\""), "{plain}");
     }

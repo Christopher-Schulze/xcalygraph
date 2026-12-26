@@ -68,6 +68,26 @@ pub(super) fn drop_site(call: Node<'_>, source: &str) -> Option<String> {
     Some(detail)
 }
 
+pub(super) fn error_return(exit: Node<'_>, source: &str) -> Option<String> {
+    let value = exit
+        .named_children(&mut exit.walk())
+        .find(|n| !n.is_extra())?;
+    if exit.has_error() || value.kind() != "call_expression" {
+        return None;
+    }
+    let callee = value.child_by_field_name("function")?;
+    if !matches!(
+        source[callee.byte_range()].trim_start_matches("::"),
+        "Err" | "Result::Err" | "std::result::Result::Err" | "core::result::Result::Err"
+    ) {
+        return None;
+    }
+    let mut detail = String::from("return");
+    source_lines(&mut detail, &source[value.byte_range()], line(value) as u32);
+    context(exit, source, &mut detail)?;
+    Some(detail)
+}
+
 // Anchor at the operator itself. A chain can start several lines earlier or
 // contain multiple distinct propagation sites starting at the same byte.
 pub(super) fn try_site(operator: Node<'_>, source: &str) -> Option<String> {
@@ -103,6 +123,8 @@ pub(super) fn try_site(operator: Node<'_>, source: &str) -> Option<String> {
 
 fn context(mut child: Node<'_>, source: &str, detail: &mut String) -> Option<()> {
     let propagates = child.kind() == "try_expression";
+    let returning = child.kind() == "return_expression";
+    let exits = returning || propagates;
     while let Some(parent) = child.parent() {
         let boundary = match parent.kind() {
             "if_expression" if parent.child_by_field_name("condition") != Some(child) => {
@@ -111,16 +133,24 @@ fn context(mut child: Node<'_>, source: &str, detail: &mut String) -> Option<()>
                 } else {
                     "if"
                 };
-                detail.push_str(&format!(
-                    " | {branch} :{} {}",
-                    line(parent),
-                    snippet(parent.child_by_field_name("condition")?, source)
-                ));
+                let condition = parent.child_by_field_name("condition")?;
+                if returning {
+                    detail.push_str(&format!(" | {branch}"));
+                    source_lines(
+                        detail,
+                        &source[condition.byte_range()],
+                        line(condition) as u32,
+                    );
+                } else {
+                    detail.push_str(&format!(
+                        " | {branch} :{} {}",
+                        line(parent),
+                        snippet(condition, source)
+                    ));
+                }
                 None
             }
-            "while_expression"
-                if propagates && parent.child_by_field_name("body") == Some(child) =>
-            {
+            "while_expression" if exits && parent.child_by_field_name("body") == Some(child) => {
                 detail.push_str(&format!(
                     " | while :{} {}",
                     line(parent),
@@ -128,12 +158,21 @@ fn context(mut child: Node<'_>, source: &str, detail: &mut String) -> Option<()>
                 ));
                 None
             }
+            "match_arm" if returning && parent.child_by_field_name("value") == Some(child) => {
+                let pattern = parent.child_by_field_name("pattern")?;
+                let matched = parent.parent()?.parent()?.child_by_field_name("value")?;
+                detail.push_str(" | match");
+                for part in [matched, pattern] {
+                    source_lines(detail, &source[part.byte_range()], line(part) as u32);
+                }
+                None
+            }
             "closure_expression" => Some("closure"),
             "async_block" => Some("async"),
             "try_block" if propagates => Some("try"),
-            "function_item" if propagates => Some("fn"),
+            "function_item" if exits => Some("fn"),
             "function_item" => return Some(()),
-            "const_block" | "const_item" | "static_item" | "gen_block" | "ERROR" if propagates => {
+            "const_block" | "const_item" | "static_item" | "gen_block" | "ERROR" if exits => {
                 return None;
             }
             _ => None,
@@ -144,7 +183,7 @@ fn context(mut child: Node<'_>, source: &str, detail: &mut String) -> Option<()>
         }
         child = parent;
     }
-    (!propagates).then_some(())
+    (!exits).then_some(())
 }
 
 fn following_action(statement: Node<'_>) -> Option<Node<'_>> {
