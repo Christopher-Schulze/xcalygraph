@@ -9,6 +9,7 @@ use std::path::Path;
 use super::creation::{self, CREATING};
 use super::output::{Value, Writer};
 use super::{Filter, Index, Node};
+use crate::domain::filetype::FileType;
 use crate::domain::graph::{EdgeKind, is_env_write};
 use crate::infra::store::derived::EdgeRecord;
 
@@ -28,7 +29,7 @@ fn function_lines(source: &str, line: u32, end: u32) -> Option<(usize, &str)> {
     Some((offset, body))
 }
 
-fn snippet(node: tree_sitter::Node<'_>, source: &str) -> String {
+pub(super) fn snippet(node: tree_sitter::Node<'_>, source: &str) -> String {
     let raw = &source[node.byte_range()];
     if raw.len() > 120 || raw.contains(['\n', '\r']) {
         return format!(
@@ -42,6 +43,23 @@ fn snippet(node: tree_sitter::Node<'_>, source: &str) -> String {
         );
     }
     raw.to_owned()
+}
+
+pub(super) fn write_scope(writer: &mut Writer, path: &str, line: u32, byte: usize, detail: &str) {
+    writer.location_line(
+        "scope",
+        path,
+        line,
+        &format!("+{byte} {detail}"),
+        &[
+            ("t", Value::Str("scope")),
+            ("path", Value::Str(path)),
+            ("line", Value::Int(u64::from(line))),
+            ("byte", Value::Int(byte as u64)),
+            ("text", Value::Str(detail)),
+            ("conf", Value::Str("exact")),
+        ],
+    );
 }
 
 /// Lines per section unless `--all`.
@@ -121,11 +139,12 @@ pub fn render(
     deferred::write(index, &mut writer, node, options.sites);
     let returned = returned::write_scopes(index, &mut writer, node, options.sites);
     if name.contains(':')
-        && index.file_of(node).file_type() == Some(crate::domain::filetype::FileType::TypeScript)
+        && let Some(language @ (FileType::TypeScript | FileType::JavaScript)) =
+            index.file_of(node).file_type()
         && let Some((file, line)) = super::names::cited_line(index, name)
         && index.string(index.derived.files()[file as usize].path) == index.path_of(node)
     {
-        super::local::write(&mut writer, index.path_of(node), line);
+        super::local::write(&mut writer, index.path_of(node), line, language);
     }
     let has_subtypes = if let Node::Symbol(_) = index.node(node) {
         members(index, filter, &mut writer, node, cap, &HashSet::new());

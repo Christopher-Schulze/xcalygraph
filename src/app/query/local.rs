@@ -1,18 +1,19 @@
 //! TypeScript declaration and enclosing function at a cited line or by exact spelling.
 //! A local binding never becomes an export or a target of the card's edges.
+//! The same cited-line walk identifies JS and TS exits inside protected regions.
 
 use super::{Value, Writer};
 use crate::domain::filetype::FileType;
 use crate::extract::lang;
 use tree_sitter::{Node, Parser, Tree};
 
-fn parse(path: &str, source: &str) -> Option<Tree> {
+fn parse(path: &str, source: &str, language: FileType) -> Option<Tree> {
     if source.contains('\u{fffd}') {
         return None;
     }
     // Load only the grammar. Compiling extraction queries cannot help a syntax lookup.
     let pack = lang::all_packs().iter().find(|pack| {
-        pack.file_type == FileType::TypeScript
+        pack.file_type == language
             && (pack.suffixes.is_empty()
                 || pack.suffixes.iter().any(|suffix| path.ends_with(suffix)))
     })?;
@@ -30,7 +31,7 @@ pub(super) fn named(writer: &mut Writer, path: &str, name: &str) {
     if name.is_empty() || !source.contains(name) {
         return;
     }
-    let Some(tree) = parse(path, source) else {
+    let Some(tree) = parse(path, source, FileType::TypeScript) else {
         return;
     };
     let root = tree.root_node();
@@ -74,14 +75,17 @@ fn emit(writer: &mut Writer, path: &str, name: &str, node: Node<'_>, owner: Node
     );
 }
 
-pub(super) fn write(writer: &mut Writer, path: &str, line: u32) {
+pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileType) {
     if writer.is_full() || line == 0 {
         return;
     }
     let Some(source) = writer.source(path) else {
         return;
     };
-    let Some(tree) = parse(path, source) else {
+    if language == FileType::JavaScript && !source.contains("finally") {
+        return;
+    }
+    let Some(tree) = parse(path, source, language) else {
         return;
     };
     let row = line as usize - 1;
@@ -89,7 +93,8 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32) {
     loop {
         let node = cursor.node();
         if node.start_position().row <= row && node.end_position().row >= row {
-            if node.kind() == "identifier"
+            if language == FileType::TypeScript
+                && node.kind() == "identifier"
                 && node.start_position().row == row
                 && let Some(owner) = enclosing_function(node)
             {
@@ -102,6 +107,12 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32) {
                 };
                 emit(writer, path, &name, node, owner);
             }
+            if node.start_position().row == row
+                && matches!(node.kind(), "return_statement" | "throw_statement")
+                && let Some(detail) = writer.source(path).and_then(|text| exit_scope(node, text))
+            {
+                super::show::write_scope(writer, path, line, node.start_byte(), &detail);
+            }
             if cursor.goto_first_child() {
                 continue;
             }
@@ -112,6 +123,132 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32) {
             }
         }
     }
+}
+
+fn callable(kind: &str) -> bool {
+    matches!(
+        kind,
+        "arrow_function"
+            | "function_expression"
+            | "generator_function"
+            | "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition"
+    )
+}
+
+fn finalizer(statement: Node<'_>, clause: Node<'_>, source: &str) -> Option<String> {
+    let at = |n: Node<'_>| n.start_position().row + 1;
+    let body = clause.child_by_field_name("body")?;
+    let mut frame = format!("try :{} finally :{}", at(statement), at(clause));
+    let mut cursor = body.walk();
+    let mut actions = body
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment")
+        .peekable();
+    for action in actions.by_ref().take(2) {
+        if action.kind() == "if_statement"
+            && action.child_by_field_name("alternative").is_none()
+            && let Some(block) = action.child_by_field_name("consequence")
+            && block.kind() == "statement_block"
+            && block.named_child_count() == 1
+            && let Some(only) = block.named_child(0)
+            && only.kind() == "expression_statement"
+        {
+            let test = action.child_by_field_name("condition")?;
+            frame.push_str(&format!(
+                " :{} if {} :{} {}",
+                at(action),
+                super::show::snippet(test, source),
+                at(only),
+                super::show::snippet(only, source)
+            ));
+            continue;
+        }
+        frame.push_str(&format!(
+            " :{} {}",
+            at(action),
+            super::show::snippet(action, source)
+        ));
+    }
+    if actions.peek().is_some() {
+        frame.push_str(" …");
+    }
+    Some(frame)
+}
+
+// Only the outer operand determines the await marker. An await inside a
+// callback or subexpression says nothing about awaiting the returned result.
+fn exit_scope(site: Node<'_>, source: &str) -> Option<String> {
+    let mut node = site;
+    let mut scopes = Vec::new();
+    let mut guards = Vec::new();
+    let at = |n: Node<'_>| n.start_position().row + 1;
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            kind if callable(kind) => break,
+            "class_static_block" | "internal_module" | "ERROR" => return None,
+            "try_statement" => {
+                if parent.has_error() {
+                    return None;
+                }
+                if parent.child_by_field_name("body") == Some(node)
+                    && let Some(handler) = parent.child_by_field_name("handler")
+                {
+                    guards.push(format!(" handler :{}", at(handler)));
+                }
+                if let Some(clause) = parent.child_by_field_name("finalizer")
+                    && clause != node
+                {
+                    scopes.push(finalizer(parent, clause, source)?);
+                }
+            }
+            "catch_clause" => guards.push(format!(" catch :{}", at(parent))),
+            "if_statement" => {
+                let branch = if parent.child_by_field_name("alternative") == Some(node) {
+                    "unless"
+                } else {
+                    "if"
+                };
+                let test = parent.child_by_field_name("condition")?;
+                guards.push(format!(
+                    " {branch} :{} {}",
+                    at(parent),
+                    super::show::snippet(test, source)
+                ));
+            }
+            _ => {}
+        }
+        node = parent;
+    }
+    if scopes.is_empty() || site.has_error() {
+        return None;
+    }
+    let mut detail = if site.kind() == "return_statement" {
+        "return"
+    } else {
+        "throw"
+    }
+    .to_owned();
+    let mut operand = site;
+    while let Some(child) = operand
+        .named_children(&mut operand.walk())
+        .find(|n| n.kind() != "comment")
+    {
+        if child.kind() == "await_expression" {
+            detail.push_str(" await");
+        }
+        if child.kind() != "parenthesized_expression" {
+            break;
+        }
+        operand = child;
+    }
+    guards.reverse();
+    Some(format!(
+        "{detail}{} | {}",
+        guards.concat(),
+        scopes.join(" > ")
+    ))
 }
 
 fn enclosing_function(name: Node<'_>) -> Option<Node<'_>> {
@@ -140,12 +277,7 @@ fn enclosing_function(name: Node<'_>) -> Option<Node<'_>> {
     let mut outer = declaration.parent()?;
     loop {
         match outer.kind() {
-            "arrow_function"
-            | "function_expression"
-            | "generator_function"
-            | "function_declaration"
-            | "generator_function_declaration"
-            | "method_definition" => {
+            kind if callable(kind) => {
                 return (!outer.has_error()).then_some(outer);
             }
             "class_static_block" | "internal_module" | "ERROR" => return None,

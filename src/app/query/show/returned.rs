@@ -85,20 +85,7 @@ pub(super) fn write_scopes<'a>(
             })
             .collect();
         for (line, byte, detail) in exits {
-            writer.location_line(
-                "scope",
-                path,
-                line,
-                &format!("+{byte} {detail}"),
-                &[
-                    ("t", Value::Str("scope")),
-                    ("path", Value::Str(path)),
-                    ("line", Value::Int(u64::from(line))),
-                    ("byte", Value::Int(byte as u64)),
-                    ("text", Value::Str(&detail)),
-                    ("conf", Value::Str("exact")),
-                ],
-            );
+            super::write_scope(writer, path, line, byte, &detail);
         }
     }
     value

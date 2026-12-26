@@ -15,6 +15,64 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn cited_exits_bind_finalizers_to_the_current_frame() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("cited-finally")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let code = "export async function run(ok, work) {\n  try {\n    const inner = () => { return work() }\n    try {\n      if (ok) return (await work())\n      else return inner()\n    } catch (e) {\n      throw e\n    } finally {\n      if (!ok) return recover()\n    }\n  } finally {\n    cleanup()\n    restore()\n  }\n}\n";
+    for path in ["run.ts", "job.js"] {
+        let show = |source: &str, line: u32, flags: &[&str]| -> std::io::Result<String> {
+            fs::write(root.join(path), source)?;
+            let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+                .args(["show", &format!("{path}:{line}"), "-C"])
+                .arg(&root)
+                .arg("--index-dir")
+                .arg(fixture.0.join("index"))
+                .args(flags)
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).map_err(std::io::Error::other)
+        };
+        let first = show(code, 5, &["--exact"])?;
+        assert!(first.contains("return await handler :7 if :5 (ok) | try :4 finally :9 :10 if (!ok) return recover() > try :2 finally :12 :13 cleanup() :14 restore()"),"{first}");
+        let direct = show(&code.replace("await work()", "work()"), 5, &["--json"])?;
+        assert!(
+            direct.contains("return handler :7 if :5 (ok) | try :4")
+                && !direct.contains("return await"),
+            "{direct}"
+        );
+        let other = show(code, 6, &[])?;
+        assert!(
+            other.contains("return handler :7 unless :5 (ok)"),
+            "{other}"
+        );
+        let caught = show(code, 8, &[])?;
+        assert!(
+            caught.contains("throw catch :7 | try :4 finally :9"),
+            "{caught}"
+        );
+        let replaced = show(code, 10, &[])?;
+        assert!(
+            replaced.contains("return if :10 (!ok) | try :2 finally :12")
+                && !replaced.contains("finally :9"),
+            "{replaced}"
+        );
+        let nested = show(code, 3, &[])?;
+        assert!(!nested.lines().any(|l| l.starts_with("scope ")), "{nested}");
+        let changed = code
+            .replace("return (await work())", "throw work()")
+            .replace("cleanup()", "if (ok) { cleanup() }");
+        let thrown = show(&changed, 5, &[])?;
+        assert!(
+            thrown.contains("throw handler :7 if :5 (ok)")
+                && thrown.contains(":13 if (ok) :13 cleanup()"),
+            "{thrown}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn cited_typescript_locals_keep_the_nearest_function() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("typescript-local")?);
     let root = fixture.0.join("repo");
