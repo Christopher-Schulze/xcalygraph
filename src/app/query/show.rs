@@ -9,6 +9,7 @@ use std::path::Path;
 use super::creation::{self, CREATING};
 use super::output::{Value, Writer};
 use super::{Filter, Index, Node};
+use crate::domain::facts::Coverage;
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{EdgeKind, is_env_write};
 use crate::infra::store::derived::EdgeRecord;
@@ -157,8 +158,10 @@ pub fn render(
         SECTION_LINES
     };
     header(index, &mut writer, node);
-    let language = index.file_of(node).file_type();
+    let file = index.file_of(node);
+    let language = file.file_type();
     let selected = if name.contains(':')
+        && file.role().is_extracted()
         && matches!(
             language,
             Some(
@@ -604,25 +607,56 @@ fn header(index: &Index, writer: &mut Writer, node: u32) {
         }
         Node::File(file) => {
             let path = index.string(file.path);
-            let kind = file
-                .file_type()
-                .map_or(file.role().id(), |file_type| file_type.id());
-            let text = format!(
-                "{path} {kind} {} lines {} symbols",
-                file.lines, file.symbol_count
-            );
+            let role = file.role();
+            let language = file.file_type();
+            let kind = language.map_or(role.id(), |file_type| file_type.id());
+            let coverage = if !role.is_extracted() {
+                Some("path-only")
+            } else if file.coverage() >= Coverage::Failed
+                && file.lines == 0
+                && file.symbol_count == 0
+            {
+                Some(file.coverage().label())
+            } else if matches!(
+                language,
+                Some(FileType::Image | FileType::Audio | FileType::Video)
+            ) {
+                Some("metadata")
+            } else {
+                None
+            };
             let doc = crate::domain::facts::first_sentence(index.string(file.doc));
-            writer.line(
-                &text,
-                &[
-                    ("t", Value::Str("file")),
-                    ("path", Value::Str(path)),
-                    ("kind", Value::Str(kind)),
-                    ("lines", Value::Int(u64::from(file.lines))),
-                    ("symbols", Value::Int(u64::from(file.symbol_count))),
-                    ("doc", Value::Str(&doc)),
-                ],
-            );
+            let tag = ("t", Value::Str("file"));
+            let location = ("path", Value::Str(path));
+            let format = ("kind", Value::Str(kind));
+            let summary = ("doc", Value::Str(&doc));
+            if let Some(status) = coverage {
+                writer.line(
+                    &format!("{path} {kind} {status}"),
+                    &[
+                        tag,
+                        location,
+                        format,
+                        ("coverage", Value::Str(status)),
+                        summary,
+                    ],
+                );
+            } else {
+                writer.line(
+                    &format!(
+                        "{path} {kind} {} lines {} symbols",
+                        file.lines, file.symbol_count
+                    ),
+                    &[
+                        tag,
+                        location,
+                        format,
+                        ("lines", Value::Int(u64::from(file.lines))),
+                        ("symbols", Value::Int(u64::from(file.symbol_count))),
+                        summary,
+                    ],
+                );
+            }
             if !writer.is_json() && !doc.is_empty() {
                 writer.line(&format!("// {doc}"), &[]);
             }

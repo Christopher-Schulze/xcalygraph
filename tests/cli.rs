@@ -5969,6 +5969,52 @@ fn a_disk_tree_survives_denied_folders_and_searches_its_config_text() -> TestRes
 }
 
 #[test]
+fn show_file_distinguishes_unmeasured_counts_from_empty_text() -> TestResult {
+    let fixture = TempDir::new("show-file-coverage")?;
+    let source = "function handle() {\n  try { return value(); } finally { closeHandle(); }\n}\n";
+    fixture.write("src/fixtures/example.js", source)?;
+    fixture.write("src/example.js", source)?;
+    fixture.write("src/empty.py", "")?;
+    fixture.write("src/clip.mp3", "ID3")?;
+    let show = |name: &str, format: &[&str]| -> Result<String, Box<dyn Error>> {
+        let output = support::command(BINARY, &fixture.0)
+            .args(["show", name, "--all", "-b", "180"])
+            .args(format)
+            .arg("-C")
+            .arg(fixture.0.join("src"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    for (format, status, zero) in [
+        (&[][..], "path-only", "0 lines 0 symbols"),
+        (
+            &["--json"][..],
+            "\"coverage\":\"path-only\"",
+            "\"lines\":0,\"symbols\":0",
+        ),
+    ] {
+        let excluded = show("fixtures/example.js:2", format)?;
+        assert!(excluded.contains(status), "{excluded}");
+        assert!(
+            !excluded.contains("lines") && !excluded.contains("symbols"),
+            "{excluded}"
+        );
+        assert!(!excluded.contains("closeHandle"), "{excluded}");
+        let measured = show("example.js:2", format)?;
+        assert!(measured.contains("closeHandle"), "{measured}");
+        let empty = show("empty.py", format)?;
+        assert!(empty.contains(zero), "{empty}");
+        let media = show("clip.mp3", format)?;
+        assert!(
+            media.contains("metadata") && !media.contains("lines"),
+            "{media}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn show_file_json_carries_the_line_and_symbol_counts() -> TestResult {
     let fixture = TempDir::new("show-json-counts")?;
     fs::write(
