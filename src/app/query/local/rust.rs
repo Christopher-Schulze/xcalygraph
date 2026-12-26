@@ -1,7 +1,7 @@
-//! A call spelled drop, its lexical context and its next sibling statement.
-//! Names alone establish neither the resolved callee nor successful destruction.
+//! Lexical boundaries for Rust propagation and explicit drop sites.
+//! Neither a residual conversion nor the resolved callee follows from syntax alone.
 
-use super::super::show::snippet;
+use super::super::show::{snippet, source_lines};
 use crate::domain::filetype::contains_word;
 use tree_sitter::Node;
 
@@ -57,9 +57,54 @@ pub(super) fn drop_site(call: Node<'_>, source: &str) -> Option<String> {
             detail.push_str(" | let?");
         }
     }
-    let mut child = statement;
+    context(statement, source, &mut detail)?;
+    if let Some(action) = following_action(statement) {
+        detail.push_str(&format!(
+            " | next :{} {}",
+            line(action),
+            snippet(action, source)
+        ));
+    }
+    Some(detail)
+}
+
+// Anchor at the operator itself. A chain can start several lines earlier or
+// contain multiple distinct propagation sites starting at the same byte.
+pub(super) fn try_site(operator: Node<'_>, source: &str) -> Option<String> {
+    let expression = operator.parent()?;
+    if expression.kind() != "try_expression" || expression.has_error() {
+        return None;
+    }
+    let mut detail = String::from("propagate");
+    // A long receiver must not consume the last method's excerpt.
+    let mut start = expression;
+    if let Some(method) = expression.named_child(0)?.child_by_field_name("function")
+        && method.kind() == "field_expression"
+        && let Some(receiver) = method.child_by_field_name("value")
+        && let Some(dot) = receiver.next_sibling()
+        && dot.kind() == "."
+        && receiver.end_position().row < dot.start_position().row
+    {
+        source_lines(
+            &mut detail,
+            &source[receiver.byte_range()],
+            line(receiver) as u32,
+        );
+        start = dot;
+    }
+    source_lines(
+        &mut detail,
+        &source[start.start_byte()..expression.end_byte()],
+        line(start) as u32,
+    );
+    context(expression, source, &mut detail)?;
+    Some(detail)
+}
+
+fn context(mut child: Node<'_>, source: &str, detail: &mut String) -> Option<()> {
+    let propagates = child.kind() == "try_expression";
     while let Some(parent) = child.parent() {
-        match parent.kind() {
+        let boundary = match parent.kind() {
             "if_expression" if parent.child_by_field_name("condition") != Some(child) => {
                 let branch = if parent.child_by_field_name("alternative") == Some(child) {
                     "unless"
@@ -71,29 +116,35 @@ pub(super) fn drop_site(call: Node<'_>, source: &str) -> Option<String> {
                     line(parent),
                     snippet(parent.child_by_field_name("condition")?, source)
                 ));
+                None
             }
-            "closure_expression" | "async_block" => {
-                let kind = if parent.kind() == "async_block" {
-                    "async"
-                } else {
-                    "closure"
-                };
-                detail.push_str(&format!(" | {kind} :{}", line(parent)));
-                break;
+            "while_expression"
+                if propagates && parent.child_by_field_name("body") == Some(child) =>
+            {
+                detail.push_str(&format!(
+                    " | while :{} {}",
+                    line(parent),
+                    snippet(parent.child_by_field_name("condition")?, source)
+                ));
+                None
             }
-            "function_item" => break,
-            _ => {}
+            "closure_expression" => Some("closure"),
+            "async_block" => Some("async"),
+            "try_block" if propagates => Some("try"),
+            "function_item" if propagates => Some("fn"),
+            "function_item" => return Some(()),
+            "const_block" | "const_item" | "static_item" | "gen_block" | "ERROR" if propagates => {
+                return None;
+            }
+            _ => None,
+        };
+        if let Some(kind) = boundary {
+            detail.push_str(&format!(" | {kind} :{}", line(parent)));
+            return Some(());
         }
         child = parent;
     }
-    if let Some(action) = following_action(statement) {
-        detail.push_str(&format!(
-            " | next :{} {}",
-            line(action),
-            snippet(action, source)
-        ));
-    }
-    Some(detail)
+    (!propagates).then_some(())
 }
 
 fn following_action(statement: Node<'_>) -> Option<Node<'_>> {

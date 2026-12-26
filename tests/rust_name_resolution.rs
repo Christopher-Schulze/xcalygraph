@@ -8,6 +8,89 @@ use std::fs;
 const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
 
 #[test]
+fn question_marks_stop_at_the_nearest_rust_boundary() -> std::io::Result<()> {
+    let source = r#"pub fn load(first: bool, input: Result<u8, u8>) -> Result<u8, u16> {
+    if first {
+        let n = input
+            .map_err(u16::from)?;
+        return Ok(n);
+    }
+    let convert = || -> Option<u8> { Some(input.ok()?) };
+    let later = async { Ok::<u8, u8>(input?) };
+    let text = "?";
+    Ok(convert().ok_or(0u16)?)
+}
+fn nested(input: Option<Option<u8>>) -> Option<u8> {
+    Some(input??)
+}
+fn convert(input: Result<u8, u8>) -> Result<u8, String> {
+    let n = input
+        .map(|n| n.saturating_mul(2))
+        .map(|n| n.saturating_add(1))
+        .map_err(|err| {
+            let code = u16::from(err);
+            code.to_string()
+        })?;
+    Ok(n)
+}"#;
+    let root = rust_root("rust-propagation", &[("src/lib.rs", source)])?;
+    let show = |line: u32, json: bool| -> std::io::Result<String> {
+        let mut command = support::command(BINARY, &root);
+        command
+            .args(["show", &format!("src/lib.rs:{line}"), "--exact", "-C"])
+            .arg(&root);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let mapped = show(4, false)?;
+    assert!(
+        mapped.contains(":3 input :4 .map_err(u16::from)? | if :2 first | fn :1"),
+        "{mapped}"
+    );
+    let closure = show(7, true)?;
+    assert!(
+        closure.contains(":7 input.ok()? | closure :7") && !closure.contains("| fn :1"),
+        "{closure}"
+    );
+    let future = show(8, false)?;
+    assert!(
+        future.contains(":8 input? | async :8") && !future.contains("| fn :1"),
+        "{future}"
+    );
+    for line in [3, 9] {
+        let plain = show(line, true)?;
+        assert!(!plain.contains("\"t\":\"scope\""), "{plain}");
+    }
+    let nested = show(13, false)?;
+    assert!(
+        nested.matches("scope ").count() == 2
+            && nested.contains(":13 input? | fn :12")
+            && nested.contains(":13 input?? | fn :12"),
+        "{nested}"
+    );
+    let chain = show(22, false)?;
+    assert!(
+        chain.contains(":16 input") && chain.contains(":21 code.to_string() :22 })? | fn :15"),
+        "{chain}"
+    );
+    let changed = source
+        .replace("if first", "if !first")
+        .replace(".map_err(u16::from)", ".map_err(|_| 7u16)");
+    fs::write(root.join("src/lib.rs"), changed)?;
+    let replaced = show(4, true)?;
+    assert!(
+        replaced.contains(":4 .map_err(|_| 7u16)? | if :2 !first | fn :1")
+            && !replaced.contains("u16::from"),
+        "{replaced}"
+    );
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn drop_sites_distinguish_outer_bindings_from_shadowing() -> std::io::Result<()> {
     let source = "pub fn run(pair: (String,String), ready: bool) {\n let (item, other) = pair;\n if ready {\n  let item = other;\n  drop(item);\n  println!(\"released\");\n }\n let consume = |item: String| { drop(item); };\n consume(String::new());\n std::mem::drop(item);\n}\n";
     let root = rust_root("rust-drop", &[("src/lib.rs", source)])?;
