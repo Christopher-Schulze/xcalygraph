@@ -319,15 +319,25 @@ fn decode_patch_path(path: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// HEAD commit id.
-pub fn head(root: &Path) -> Option<String> {
-    String::from_utf8(git(root, &["rev-parse", "HEAD"])?)
-        .ok()
-        .map(|text| text.trim().to_owned())
+pub struct HistoryHead {
+    pub id: String,
+    pub shallow: bool,
+}
+
+/// Deepening a shallow checkout can change its visible history without moving HEAD.
+pub fn head(root: &Path) -> Option<HistoryHead> {
+    let output = git(root, &["rev-parse", "--is-shallow-repository", "HEAD"])?;
+    let mut lines = std::str::from_utf8(&output).ok()?.lines();
+    let shallow = lines.next()?.parse().ok()?;
+    let id = lines.next()?;
+    valid_object_id(id.as_bytes()).then(|| HistoryHead {
+        id: id.to_owned(),
+        shallow,
+    })
 }
 
 /// Root-relative files of each of the last `limit` non-merge commits, newest first.
-pub fn history(root: &Path, limit: usize) -> Option<Vec<Vec<String>>> {
+pub fn history(root: &Path, head: &HistoryHead, limit: usize) -> Option<Vec<Vec<String>>> {
     let prefix = prefix(root)?;
     let limit = format!("-n{limit}");
     let output = git(
@@ -335,12 +345,19 @@ pub fn history(root: &Path, limit: usize) -> Option<Vec<Vec<String>>> {
         &[
             "log",
             "--no-merges",
+            // A shallow boundary looks like a creation of every file in the tree.
+            if head.shallow {
+                "--min-parents=1"
+            } else {
+                "--min-parents=0"
+            },
             &limit,
             "--name-only",
             "-z",
             "--no-renames",
             "--no-relative",
             "--format=%x00",
+            &head.id,
             "--",
             ".",
         ],

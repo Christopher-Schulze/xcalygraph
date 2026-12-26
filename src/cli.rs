@@ -39,6 +39,20 @@ const QUERY_FLAGS: [Flag; 10] = [
     Flag::NoTests,
 ];
 
+const AUDIT_FLAGS: [Flag; 11] = [
+    Flag::Root,
+    Flag::Budget,
+    Flag::Json,
+    Flag::ReadOnly,
+    Flag::IndexDir,
+    Flag::Path,
+    Flag::Lang,
+    Flag::Kind,
+    Flag::Exact,
+    Flag::NoTests,
+    Flag::All,
+];
+
 const PATH_FLAGS: [Flag; 11] = [
     Flag::Root,
     Flag::Budget,
@@ -131,7 +145,7 @@ impl CommandName {
             Self::Show => "show NAME [--all]",
             Self::Impact => "impact NAME... | --diff [REV]",
             Self::Path => "path FROM TO [--without NAME]",
-            Self::Audit => "audit",
+            Self::Audit => "audit [--all]",
             Self::Index => "index",
             Self::Ls => "ls [--json]",
             Self::Clean => "clean [ROOT...] [--missing]",
@@ -197,7 +211,8 @@ impl CommandName {
 
     fn flags(self) -> &'static [Flag] {
         match self {
-            Self::Map | Self::Find | Self::Audit => &QUERY_FLAGS,
+            Self::Map | Self::Find => &QUERY_FLAGS,
+            Self::Audit => &AUDIT_FLAGS,
             Self::Path => &PATH_FLAGS,
             Self::Show => &SHOW_FLAGS,
             Self::Impact => &IMPACT_FLAGS,
@@ -319,7 +334,7 @@ impl Flag {
             Self::Without => "path that does not pass NAME: can a check be bypassed; repeatable",
             Self::NoTests => "drop test, generated and fixture files",
             Self::All => {
-                "lift section caps (show, impact); show lists direct sites and test routes"
+                "lift section caps (show, impact, audit except top 10 hotspots); show lists direct sites and test routes"
             }
             Self::Diff => "impact of git changes against REV (default HEAD, work tree included)",
             Self::Missing => "clean: indexes whose root no longer exists",

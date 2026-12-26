@@ -293,6 +293,7 @@ fn run_query(
                 filter,
                 root,
                 history.as_ref(),
+                options.all,
                 json,
                 budget(2000),
             ))
@@ -438,10 +439,15 @@ fn impact_history(
     read_only: bool,
 ) -> Option<crate::domain::history::History> {
     if read_only {
-        let head = format!("2:{}", crate::infra::git::head(root)?);
-        return store.read_history(&head);
+        let head = crate::infra::git::head(root)?;
+        return store.read_history(&history_key(&head)?);
     }
     audit_history(root, store, false)
+}
+
+fn history_key(head: &crate::infra::git::HistoryHead) -> Option<String> {
+    // Older entries can contain a synthetic root from a formerly shallow clone.
+    (!head.shallow).then(|| format!("3:{}", head.id))
 }
 
 fn audit_history(
@@ -449,17 +455,19 @@ fn audit_history(
     store: &crate::infra::store::Store,
     read_only: bool,
 ) -> Option<crate::domain::history::History> {
-    let head = format!("2:{}", crate::infra::git::head(root)?);
-    if let Some(history) = store.read_history(&head) {
+    let head = crate::infra::git::head(root)?;
+    let key = history_key(&head);
+    if let Some(history) = key.as_deref().and_then(|key| store.read_history(key)) {
         return Some(history);
     }
-    let commits = crate::infra::git::history(root, 1000)?;
-    let history = crate::domain::history::analyze(&commits);
+    let commits = crate::infra::git::history(root, &head, 1000)?;
+    let history = crate::domain::history::analyze(&commits, head.shallow);
     if !read_only
+        && let Some(key) = key
         && let Ok(_lock) =
             crate::infra::lock::WriterLock::acquire(&store.dir, crate::infra::lock::WAIT)
     {
-        let _ = store.write_history(&head, &history);
+        let _ = store.write_history(&key, &history);
     }
     Some(history)
 }
@@ -576,7 +584,7 @@ mod tests {
         let store = Store::new(dir.path().join("index"));
         fs::create_dir_all(&store.dir)?;
         let head = git::head(&root).ok_or("missing HEAD")?;
-        store.write_history(&head, &History::default())?;
+        store.write_history(&head.id, &History::default())?;
         let before = fs::read(store.dir.join("git"))?;
         let history = audit_history(&root, &store, true).ok_or("missing read-only history")?;
         assert_eq!(history.churn.get("ü.go"), Some(&1));

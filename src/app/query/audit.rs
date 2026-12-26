@@ -265,6 +265,7 @@ pub fn render(
     filter: &Filter,
     root: &std::path::Path,
     history: Option<&History>,
+    all: bool,
     json: bool,
     budget: usize,
 ) -> String {
@@ -279,6 +280,8 @@ pub fn render(
     // History coverage must survive a cut in any of the finding sections.
     if history.is_none() {
         writer.fact(&AuditFact::Notice("git unavailable"));
+    } else if history.is_some_and(|history| history.shallow) {
+        writer.fact(&AuditFact::Notice("shallow git: visible parents only"));
     }
     if writer.is_full() {
         return writer.finish_unquantified();
@@ -313,48 +316,27 @@ pub fn render(
     }
     assets.retain(|path| !named.assets.contains(path));
     drift.retain(|one| !one.read || !named.settings.contains(one.name));
-    section(
-        &mut writer,
-        "dead",
-        dead.iter()
-            .map(|&node| symbol_fact(index, node, "dead"))
-            .collect(),
-    );
-    section(
-        &mut writer,
-        "unused",
-        unused
-            .iter()
-            .map(|&node| symbol_fact(index, node, "unused"))
-            .collect(),
-    );
-    section(
-        &mut writer,
-        "own-file",
-        own_file
-            .iter()
-            .map(|&node| symbol_fact(index, node, "own-file"))
-            .collect(),
-    );
-    section(&mut writer, "cycles", cycles(index, filter));
-    section(&mut writer, "stale", stale(index, filter, root));
-    section(
-        &mut writer,
-        "drift",
-        drift.iter().map(Drift::fact).collect(),
-    );
+    let limit = if all { usize::MAX } else { SECTION_LINES };
+    let mut section = |keyword: &str, lines| write_section(&mut writer, keyword, lines, limit);
+    for (name, nodes) in [("dead", dead), ("unused", unused), ("own-file", own_file)] {
+        let facts = nodes.into_iter().map(|node| symbol_fact(index, node, name));
+        section(name, facts.collect());
+    }
+    section("cycles", cycles(index, filter));
+    section("stale", stale(index, filter, root));
+    section("drift", drift.iter().map(Drift::fact).collect());
     let assets = assets
         .into_iter()
         .map(|path| AuditFact::Asset(path.to_owned()));
-    section(&mut writer, "assets", assets.collect());
+    section("assets", assets.collect());
     if let Some(history) = history {
-        section(&mut writer, "coupling", coupling(index, filter, history));
-        section(&mut writer, "hotspots", hotspots(index, filter, history));
+        section("coupling", coupling(index, filter, history));
+        section("hotspots", hotspots(index, filter, history));
     }
     writer.finish()
 }
 
-fn section(writer: &mut Writer, keyword: &str, lines: Vec<AuditFact>) {
+fn write_section(writer: &mut Writer, keyword: &str, lines: Vec<AuditFact>, limit: usize) {
     if lines.is_empty() {
         return;
     }
@@ -364,13 +346,13 @@ fn section(writer: &mut Writer, keyword: &str, lines: Vec<AuditFact>) {
         writer.skip(lines.len() - 1);
         return;
     }
-    for (shown, fact) in lines.iter().take(SECTION_LINES).enumerate() {
+    for (shown, fact) in lines.iter().take(limit).enumerate() {
         if !writer.fact(fact) {
             writer.skip(lines.len() - shown - 1);
             return;
         }
     }
-    let count = lines.len().saturating_sub(SECTION_LINES);
+    let count = lines.len().saturating_sub(limit);
     if count > 0
         && !writer.fact(&AuditFact::More {
             section: keyword.to_owned(),

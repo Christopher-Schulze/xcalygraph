@@ -9,6 +9,8 @@ pub const MIN_JACCARD: f32 = 0.3;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct History {
+    /// Only changes with a visible parent were counted. Never persisted for a shallow clone.
+    pub shallow: bool,
     /// Commits touching each file.
     pub churn: BTreeMap<String, u32>,
     /// File pairs (a < b) changed together, with their shared commit count.
@@ -17,7 +19,7 @@ pub struct History {
 
 /// Churn and co-change pairs (at least 3 shared commits, Jaccard at least 0.3) of commit file
 /// lists.
-pub fn analyze(commits: &[Vec<String>]) -> History {
+pub fn analyze(commits: &[Vec<String>], shallow: bool) -> History {
     let mut churn: BTreeMap<String, u32> = BTreeMap::new();
     let mut together: BTreeMap<(String, String), u32> = BTreeMap::new();
     for files in commits {
@@ -46,7 +48,11 @@ pub fn analyze(commits: &[Vec<String>]) -> History {
         })
         .map(|((left, right), count)| (left, right, count))
         .collect();
-    History { churn, co_change }
+    History {
+        shallow,
+        churn,
+        co_change,
+    }
 }
 
 #[cfg(test)]
@@ -71,7 +77,7 @@ mod tests {
             .chain(["c.go".to_owned(), "d.go".to_owned()])
             .collect();
         commits.push(bulk);
-        let history = analyze(&commits);
+        let history = analyze(&commits, false);
         assert_eq!(history.churn.get("a.go"), Some(&4));
         assert_eq!(history.churn.get("c.go"), Some(&3));
         // a/b: 3 shared of 4 + 3 - 3 = 4 -> 0.75; c/d: 1 counted (bulk ignored) -> below 3.

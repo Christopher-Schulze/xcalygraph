@@ -271,6 +271,64 @@ fn audit_scopes_drift_sites_without_losing_their_counterparts() -> TestResult {
 }
 
 #[test]
+fn shallow_history_counts_only_changes_with_a_visible_parent() -> TestResult {
+    let fixture = Fixture::new()?;
+    let origin = fixture.directory.join("origin");
+    fs::create_dir(&origin)?;
+    let git = |root: &std::path::Path, args: &[&str]| -> io::Result<()> {
+        let output = support::command("git", &fixture.directory)
+            .arg("-C")
+            .arg(root)
+            .args(["-c", "user.email=t@t", "-c", "user.name=test"])
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ));
+        }
+        Ok(())
+    };
+    git(&origin, &["init", "-q"])?;
+    fs::write(origin.join("still.go"), "package p\nfunc Stable() {}\n")?;
+    for version in 1..=4 {
+        for name in ["Left", "Right"] {
+            fs::write(
+                origin.join(format!("{name}.go")),
+                format!("package p\nfunc {name}() int {{ return {version} }}\n"),
+            )?;
+        }
+        git(&origin, &["add", "."])?;
+        git(&origin, &["commit", "-qm", "change"])?;
+    }
+    git(
+        &fixture.directory,
+        &["clone", "-q", "--no-local", "--depth=1", "origin", "root"],
+    )?;
+    let one = fixture.query(&["audit"])?;
+    assert!(one.contains("shallow"), "{one}");
+    assert!(!one.contains("hotspots"), "{one}");
+    git(&fixture.root, &["fetch", "-q", "--deepen=2"])?;
+    let three = fixture.query(&["audit", "--json"])?;
+    assert!(
+        three.contains("shallow") && three.contains("\"commits\":2"),
+        "{three}"
+    );
+    assert!(
+        !three.contains("\"commits\":1") && !three.contains("coupling"),
+        "{three}"
+    );
+    git(&fixture.root, &["fetch", "-q", "--unshallow"])?;
+    let full = fixture.query(&["audit"])?;
+    assert!(!full.contains("shallow"), "{full}");
+    assert!(
+        full.contains("still.go 1 commits") && full.contains("Left.go Right.go 4"),
+        "{full}"
+    );
+    Ok(())
+}
+
+#[test]
 fn audit_counts_omitted_findings_once_even_without_history() -> TestResult {
     let fixture = Fixture::new()?;
     let init = support::command("git", &fixture.directory)
@@ -293,6 +351,14 @@ fn audit_counts_omitted_findings_once_even_without_history() -> TestResult {
         }
         let full = fixture.query(&args)?;
         assert_eq!(full.matches("ORPHAN_").count(), 15, "{full}");
+        let mut all = args.clone();
+        all.extend(["--all", "-b", "2000"]);
+        let inventory = fixture.query(&all)?;
+        assert_eq!(inventory.matches("ORPHAN_").count(), 18, "{inventory}");
+        assert!(
+            inventory.contains("ORPHAN_17") && !inventory.contains("more"),
+            "{inventory}"
+        );
         assert!(
             full.contains(if json { "\"n\":3}" } else { "+3 more" }),
             "{full}"
