@@ -214,6 +214,67 @@ fn field_returns_use_the_requested_slot_of_the_actual_call() -> TestResult {
 }
 
 #[test]
+fn helper_alternatives_keep_the_guard_and_transformed_input() -> TestResult {
+    let root = support::exclusive_dir("field-guarded-helper")?;
+    let code = "def check(x):\n    x = convert(x)\n    if x < 0: raise Invalid()\n    elif x > 10: raise Limit()\n    return x\ndef copy(x):\n    if fixed(x): return x\n    return clone(x)\nclass State:\n    def save(self, data):\n        self.item = check(data)\n        self.item = copy(data)\n";
+    fs::write(root.join("state.py"), code)?;
+    for flags in [
+        &["show", "State.item", "--all"][..],
+        &["show", "State.item", "--all", "--json"],
+    ] {
+        let out = answer(&root, flags)?;
+        for evidence in [
+            "x = convert(x)",
+            "if :3 x < 0 then :3 raise",
+            "else if :4 x > 10 then :4 raise",
+            "else :5+",
+            "x inputs(x=data) <- :10 param data",
+            "if :7 fixed(x) then :7+",
+            "else :8+",
+            "clone(x) inputs(x=data)",
+        ] {
+            assert!(out.contains(evidence), "{evidence}: {out}");
+        }
+        assert!(!out.contains("arg1=data"), "{out}");
+    }
+    fs::write(
+        root.join("state.py"),
+        code.replace("x = convert(x)", "mutate(x)"),
+    )?;
+    let out = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(!out.contains("x < 0") && out.contains("clone(x)"), "{out}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn discarded_or_shadowed_inputs_cannot_supply_a_computation() -> TestResult {
+    let root = support::exclusive_dir("field-shadow")?;
+    for (result, reads) in [
+        ("other.raw", false),
+        ("lambda raw: raw", false),
+        ("[raw for raw in items]", false),
+        ("pick(raw=other)", false),
+        ("loop(raw)", false),
+        ("normalize(raw)", true),
+        ("[x for x in raw]", true),
+    ] {
+        let code = format!(
+            "def loop(raw): return {result}\nclass State:\n    def save(self, data):\n        self.item = loop(data)\n"
+        );
+        fs::write(root.join("state.py"), code)?;
+        let out = answer(&root, &["show", "State.item", "--all"])?;
+        assert!(out.contains(result), "{out}");
+        assert_eq!(out.contains("param data"), reads, "{out}");
+        if result == "loop(raw)" {
+            assert!(out.contains("inputs(raw=data) <- ?"), "{out}");
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn field_alternatives_keep_bypasses_and_early_exits() -> TestResult {
     let root = support::exclusive_dir("field-branches")?;
     let code = "class State:\n    def save(self, raw, allowed, bypass):\n        value = validate(raw)\n        if not allowed:\n            raise ValueError()\n        if bypass:\n            value = normalize(raw)\n            value = raw\n        self.item = value\n";

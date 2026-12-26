@@ -13,7 +13,7 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 - Where/how: name the symbol that performs the behavior, not its constructor, helper or callee.
 - `silphscope show NAME` for symbols/tests. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax only).
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
-- `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, `arg1` first, `writes` entries, `?` unknown.
+- `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, `arg1` first, `writes` entries, `?` unknown/choice.
 - New repo: `map`.
 - Who breaks? `impact NAME`, `impact FILE`, `impact --diff`. Review with `audit`. `path FROM TO`: hops with line, condition, `<` reversed; `--without CHECK` finds a bypass.
 - Docs (Markdown, PDF, Office): `find`; hits name section or page.

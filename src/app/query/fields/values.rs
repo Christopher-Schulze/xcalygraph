@@ -289,12 +289,51 @@ fn local_calls<'t>(
         .collect()
 }
 
-/// Only a single unconditional return binds a slot.
+/// Only an unconditional, unmodified return can bind a slot directly.
 struct ReturnSite<'t, 'd> {
     result: Node<'d>,
     params: Node<'d>,
     args: Node<'t>,
     projection: Option<u32>,
+    choices: Option<String>,
+    function: Node<'t>,
+}
+
+fn guarded_returns(branch: Node<'_>, source: &str) -> Option<String> {
+    let mut choices = String::new();
+    let mut cursor = branch.walk();
+    for arm in
+        std::iter::once(branch).chain(branch.children_by_field_name("alternative", &mut cursor))
+    {
+        let condition = arm.child_by_field_name("condition")?;
+        let body = arm.child_by_field_name("consequence")?;
+        if may_bind(condition) || body.named_child_count() != 1 || choices.len() > 320 {
+            return None;
+        }
+        let exit = body.named_child(0)?;
+        let line = exit.start_position().row + 1;
+        let value = match exit.kind() {
+            "raise_statement" => format!(":{line} raise"),
+            "return_statement" if exit.named_child_count() == 1 => {
+                let result = exit.named_child(0)?;
+                if may_bind(result) {
+                    return None;
+                }
+                format!(
+                    ":{line}+{} {}",
+                    result.start_byte(),
+                    expression(result, source)?
+                )
+            }
+            _ => return None,
+        };
+        choices.push_str(&format!(
+            "if :{} {} then {value} else ",
+            condition.start_position().row + 1,
+            expression(condition, source)?
+        ));
+    }
+    Some(choices)
 }
 
 fn return_site<'t, 'd>(
@@ -336,6 +375,31 @@ fn return_site<'t, 'd>(
     {
         statement = statements.next()?;
     }
+    let choices = if statement.kind() == "return_statement" {
+        None
+    } else {
+        if projection.is_some() {
+            return None;
+        }
+        let mut prefix = String::new();
+        if let Some((target, rhs)) = assigned(statement) {
+            if target.kind() != "identifier" || may_bind(rhs) {
+                return None;
+            }
+            prefix = format!(
+                ":{} {} ",
+                statement.start_position().row + 1,
+                expression(statement, source)?
+            );
+            statement = statements.next()?;
+        }
+        if statement.kind() != "if_statement" {
+            return None;
+        }
+        prefix.push_str(&guarded_returns(statement, source)?);
+        statement = statements.next()?;
+        Some(prefix)
+    };
     if statement.kind() != "return_statement"
         || statements.next().is_some()
         || statement.named_child_count() != 1
@@ -363,7 +427,39 @@ fn return_site<'t, 'd>(
         params,
         args,
         projection,
+        choices,
+        function,
     })
+}
+
+/// Attribute labels, keyword names and nested bindings are not reads of a
+/// formal. Only the first iterable of a comprehension is in the outer scope.
+fn reads_formal(mut node: Node<'_>, result: Node<'_>, source: &str, formal: &str) -> bool {
+    if node.kind() != "identifier" || &source[node.byte_range()] != formal {
+        return false;
+    }
+    while node != result {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            "attribute" if parent.child_by_field_name("attribute") == Some(node) => return false,
+            "keyword_argument" if parent.child_by_field_name("name") == Some(node) => return false,
+            "lambda" | "named_expression" => return false,
+            "for_in_clause" if parent.child_by_field_name("right") != Some(node) => return false,
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression"
+                if node.kind() != "for_in_clause" || parent.named_child(1) != Some(node) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        node = parent;
+    }
+    true
 }
 
 fn returned<'t>(
@@ -376,7 +472,15 @@ fn returned<'t>(
         params,
         args,
         projection,
+        choices,
+        function,
     } = return_site(value, source, calls)?;
+    let recursive = contains_node(result, |node| {
+        node.kind() == "call"
+            && node
+                .child_by_field_name("function")
+                .is_some_and(|callee| source[callee.byte_range()] == source[function.byte_range()])
+    }) != Some(false);
     let mut mapping = Vec::new();
     let mut direct = None;
     let mut operand = None;
@@ -397,21 +501,41 @@ fn returned<'t>(
         }
         let formal = expression(param, source)?;
         let actual = expression(arg, source)?;
-        if result.kind() == "identifier" && &source[result.byte_range()] == formal {
+        if choices.is_none()
+            && result.kind() == "identifier"
+            && &source[result.byte_range()] == formal
+        {
             direct = Some((format!(" arg{}={actual}", i + 1), arg));
-        } else if args.named_child_count() == 1
-            && contains_node(result, |node| {
-                node.kind() == "identifier" && &source[node.byte_range()] == formal
-            }) == Some(true)
+        } else if choices.is_none()
+            && !recursive
+            && args.named_child_count() == 1
+            && contains_node(result, |node| reads_formal(node, result, source, formal))
+                == Some(true)
         {
             operand = Some(arg);
         }
         mapping.push(format!("{formal}={actual}"));
     }
-    let (slots, selected) = match direct {
+    if let Some(choices) = choices {
+        return Some((
+            format!(
+                " <- ? {choices}:{}+{} {} inputs({})",
+                result.start_position().row + 1,
+                result.start_byte(),
+                expression(result, source)?,
+                mapping.join(", ")
+            ),
+            args.named_child(0)
+                .filter(|_| args.named_child_count() == 1 && !recursive),
+        ));
+    }
+    let (mut slots, selected) = match direct {
         Some((label, actual)) => (label, Some(actual)),
         None => (format!(" inputs({})", mapping.join(", ")), operand),
     };
+    if recursive {
+        slots.push_str(" <- ?");
+    }
     let selection = projection.map(|i| format!("[{i}]")).unwrap_or_default();
     Some((
         format!(
@@ -684,6 +808,7 @@ fn binding<'t>(
                         .is_some_and(|object| &source[object.byte_range()] == word))
                     || return_site(rhs, source, calls).is_some_and(|site| {
                         site.result.kind() == "identifier"
+                            && site.choices.is_none()
                             && site.projection.is_none()
                             && site
                                 .args
