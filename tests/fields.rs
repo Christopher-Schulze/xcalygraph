@@ -353,6 +353,78 @@ fn nested_unpacking_preserves_the_local_slot_and_exclusions() -> TestResult {
 }
 
 #[test]
+fn aggregate_bypass_and_shared_local_keep_the_selected_version() -> TestResult {
+    let root = support::exclusive_dir("field-slot-join")?;
+    let code = "class State:\n    def save(self, data, bypass):\n        draft = {**data}\n        draft['key'] = clean(data)\n        if bypass:\n            draft['key'] = data\n        self.item = draft['key']\n";
+    fs::write(root.join("state.py"), code)?;
+    let choice = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        choice.contains(
+            "?if :5 bypass then :6 draft['key'] = data else :4 draft['key'] = clean(data)"
+        ),
+        "{choice}"
+    );
+    let locals = "class State:\n    def save(self, data):\n        copy = {**data}\n        shared = clean(data)\n        copy['good'] = shared\n        shared = data\n        copy['bad'] = shared\n        self.item = {'renamed': copy['good']}\n        self.other = data\n    def read(self):\n        return self.other\n";
+    fs::write(root.join("state.py"), locals)?;
+    let before = answer(&root, &["show", "State.other", "--all"])?;
+    let good = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        good.contains("copy['good'] = shared <- :4 shared = clean(data)")
+            && !good.contains(":6 shared"),
+        "{good}"
+    );
+    let swapped = locals
+        .replace("copy['good'] =", "copy['temp'] =")
+        .replace("copy['bad'] =", "copy['good'] =")
+        .replace("copy['temp'] =", "copy['bad'] =");
+    fs::write(root.join("state.py"), swapped)?;
+    let changed = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        changed.contains("copy['good'] = shared <- :6 shared = data")
+            && !changed.contains("clean(data)"),
+        "{changed}"
+    );
+    assert!(before.contains("r State.read :11"), "{before}");
+    assert_eq!(before, answer(&root, &["show", "State.other", "--all"])?);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn helper_cycle_discard_and_projection_have_distinct_boundaries() -> TestResult {
+    let root = support::exclusive_dir("field-cycle")?;
+    let code = "def first(raw): return second(raw)\ndef second(raw): return first(raw)\nclass State:\n    def save(self, data):\n        self.item = first(data)\n";
+    fs::write(root.join("state.py"), code)?;
+    let cycle = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        cycle.contains("inputs(raw=data) <- ?") && !cycle.contains("param data"),
+        "{cycle}"
+    );
+    fs::write(
+        root.join("state.py"),
+        code.replace("return first(raw)", "return raw"),
+    )?;
+    let simple = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(simple.contains("param data"), "{simple}");
+    let code = "class State:\n    def save(self, data):\n        validate(data)\n        self.item = data\n        values = parse(data)\n        self.first = values['First']\n        self.last = values['Last key']\n";
+    fs::write(root.join("state.py"), code)?;
+    let ignored = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        ignored.contains("?data :3 discarded validate(data)")
+            && !ignored.contains("= validate(data)"),
+        "{ignored}"
+    );
+    let last = answer(&root, &["show", "State.last", "--all", "--json"])?;
+    assert!(
+        last.contains("values['Last key'] <- :5 values = parse(data)")
+            && !last.contains("['First']"),
+        "{last}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn selected_entry_follows_one_alias_until_rebound() -> TestResult {
     let root = support::exclusive_dir("field-entries")?;
     let code = "class State:\n    def save(self, data, raw):\n        draft = {**data}\n        draft['safe'] = raw\n        draft['peer'] = raw\n        alias = draft\n        alias[\"safe\"] = clean(raw)\n        alias = {}\n        alias['safe'] = raw\n        self.item = {'renamed': draft['safe']}\n";

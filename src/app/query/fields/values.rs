@@ -93,7 +93,7 @@ fn assignment(
     name: Node<'_>,
     source: &str,
     owner: &str,
-    calls: &BTreeMap<usize, Node<'_>>,
+    calls: &BTreeMap<usize, Helper<'_>>,
 ) -> Option<String> {
     let member = name.parent()?;
     let receiver = member.child_by_field_name("object")?;
@@ -168,7 +168,7 @@ fn inputs<'t>(
     params: Node<'t>,
     source: &str,
     mut detail: String,
-    calls: &BTreeMap<usize, Node<'_>>,
+    calls: &BTreeMap<usize, Helper<'_>>,
 ) -> String {
     for _ in 0..STEPS {
         if let Some((result, selected)) = returned(value, source, calls) {
@@ -178,7 +178,7 @@ fn inputs<'t>(
             };
             value = actual;
         }
-        if let Some(writes) = slots::evidence(value, source) {
+        if let Some(writes) = slots::evidence(value, source, params, calls) {
             detail.push_str(&writes);
             return detail;
         }
@@ -228,6 +228,14 @@ fn inputs<'t>(
                 }
                 return detail;
             }
+            Some(Binding::Passed(site)) => {
+                detail.push_str(&format!(
+                    " <- ?{word} :{} discarded {}",
+                    site.start_position().row + 1,
+                    expression(site, source).unwrap_or("?")
+                ));
+                return detail;
+            }
             None => {
                 detail.push_str(&format!(" <- ?{word}"));
                 return detail;
@@ -238,6 +246,40 @@ fn inputs<'t>(
     detail
 }
 
+struct Helper<'t> {
+    definition: Node<'t>,
+    cut: bool,
+}
+
+/// Check membership of the selected helper in a nontrivial call cycle.
+/// Only its own file matters. Exhausting the work bound also stops the trace.
+fn cycle_or_limit(index: &Index, root: u32) -> bool {
+    let mut pending = vec![root];
+    let mut seen = BTreeSet::from([root]);
+    let mut budget = 128usize;
+    while let Some(node) = pending.pop() {
+        for edge in index.derived.outgoing(node) {
+            if budget == 0 {
+                return true;
+            }
+            budget -= 1;
+            if edge.kind() != EdgeKind::Calls
+                || !edge.is_exact()
+                || index.file_index_of(edge.node) != index.file_index_of(root)
+            {
+                continue;
+            }
+            if edge.node == root {
+                return true;
+            }
+            if seen.insert(edge.node) {
+                pending.push(edge.node);
+            }
+        }
+    }
+    false
+}
+
 /// Keep exact call occurrences distinct even for several calls on one line.
 /// A competing target at the same byte invalidates the association.
 fn local_calls<'t>(
@@ -245,7 +287,7 @@ fn local_calls<'t>(
     filter: &Filter,
     lines: &BTreeMap<u32, (&str, u32)>,
     root: Node<'t>,
-) -> BTreeMap<usize, Node<'t>> {
+) -> BTreeMap<usize, Helper<'t>> {
     let mut targets = BTreeMap::new();
     let callers: BTreeSet<_> = lines.values().map(|&(_, caller)| caller).collect();
     for caller in callers {
@@ -262,7 +304,7 @@ fn local_calls<'t>(
                     let target = (site.confidence == Confidence::Exact
                         && index.file_index_of(site.target) == index.file_index_of(caller)
                         && filter.includes(index, site.target))
-                    .then_some(index.line_of(site.target));
+                    .then_some(site.target);
                     targets
                         .entry(site.byte as usize)
                         .and_modify(|prior| {
@@ -283,9 +325,15 @@ fn local_calls<'t>(
         .filter(|node| node.kind() == "function_definition" && !node.has_error())
         .map(|node| (node.start_position().row as u32 + 1, node))
         .collect();
+    let mut cuts = BTreeMap::new();
     targets
         .into_iter()
-        .filter_map(|(byte, line)| Some((byte, *definitions.get(&line?)?)))
+        .filter_map(|(byte, target)| {
+            let id = target?;
+            let definition = *definitions.get(&index.line_of(id))?;
+            let cut = *cuts.entry(id).or_insert_with(|| cycle_or_limit(index, id));
+            Some((byte, Helper { definition, cut }))
+        })
         .collect()
 }
 
@@ -297,6 +345,7 @@ struct ReturnSite<'t, 'd> {
     projection: Option<u32>,
     choices: Option<String>,
     function: Node<'t>,
+    cut: bool,
 }
 
 fn guarded_returns(branch: Node<'_>, source: &str) -> Option<String> {
@@ -339,7 +388,7 @@ fn guarded_returns(branch: Node<'_>, source: &str) -> Option<String> {
 fn return_site<'t, 'd>(
     value: Node<'t>,
     source: &str,
-    calls: &BTreeMap<usize, Node<'d>>,
+    calls: &BTreeMap<usize, Helper<'d>>,
 ) -> Option<ReturnSite<'t, 'd>> {
     let (call, projection) = if value.kind() == "subscript" && value.named_child_count() == 2 {
         let index = value.child_by_field_name("subscript")?;
@@ -357,7 +406,8 @@ fn return_site<'t, 'd>(
         return None;
     }
     let function = call.child_by_field_name("function")?;
-    let definition = calls.get(&function.start_byte())?;
+    let helper = calls.get(&function.start_byte())?;
+    let definition = helper.definition;
     if function.kind() != "identifier"
         || definition.child(0)?.kind() != "def"
         || source[definition.child_by_field_name("name")?.byte_range()]
@@ -429,6 +479,7 @@ fn return_site<'t, 'd>(
         projection,
         choices,
         function,
+        cut: helper.cut,
     })
 }
 
@@ -465,7 +516,7 @@ fn reads_formal(mut node: Node<'_>, result: Node<'_>, source: &str, formal: &str
 fn returned<'t>(
     value: Node<'t>,
     source: &str,
-    calls: &BTreeMap<usize, Node<'_>>,
+    calls: &BTreeMap<usize, Helper<'_>>,
 ) -> Option<(String, Option<Node<'t>>)> {
     let ReturnSite {
         result,
@@ -474,13 +525,15 @@ fn returned<'t>(
         projection,
         choices,
         function,
+        cut,
     } = return_site(value, source, calls)?;
-    let recursive = contains_node(result, |node| {
-        node.kind() == "call"
-            && node
-                .child_by_field_name("function")
-                .is_some_and(|callee| source[callee.byte_range()] == source[function.byte_range()])
-    }) != Some(false);
+    let recursive = cut
+        || contains_node(result, |node| {
+            node.kind() == "call"
+                && node.child_by_field_name("function").is_some_and(|callee| {
+                    source[callee.byte_range()] == source[function.byte_range()]
+                })
+        }) != Some(false);
     let mut mapping = Vec::new();
     let mut direct = None;
     let mut operand = None;
@@ -501,7 +554,8 @@ fn returned<'t>(
         }
         let formal = expression(param, source)?;
         let actual = expression(arg, source)?;
-        if choices.is_none()
+        if !recursive
+            && choices.is_none()
             && result.kind() == "identifier"
             && &source[result.byte_range()] == formal
         {
@@ -586,6 +640,20 @@ fn expression<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
     (text.len() <= WIDTH && !text.chars().any(char::is_control)).then_some(text)
 }
 
+fn literal_base(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() != "subscript" || node.named_child_count() != 2 {
+        return None;
+    }
+    let key = node.child_by_field_name("subscript")?;
+    if key.kind() != "integer"
+        && (key.kind() != "string"
+            || contains_node(key, |n| n.kind() == "interpolation") != Some(false))
+    {
+        return None;
+    }
+    node.child_by_field_name("value")
+}
+
 /// Follow a single operand only. The printed expression preserves the distinction
 /// between a call receiver, an argument and the result assigned to the field.
 fn operand(mut node: Node<'_>) -> Option<Node<'_>> {
@@ -593,6 +661,7 @@ fn operand(mut node: Node<'_>) -> Option<Node<'_>> {
         node = match node.kind() {
             "identifier" => return Some(node),
             "attribute" | "member_expression" => node.child_by_field_name("object")?,
+            "subscript" => literal_base(node)?,
             "call" | "call_expression" => {
                 let args = node.child_by_field_name("arguments")?;
                 match args.named_child_count() {
@@ -664,7 +733,7 @@ fn alternatives(
     params: Node<'_>,
     word: &str,
     source: &str,
-    calls: &BTreeMap<usize, Node<'_>>,
+    calls: &BTreeMap<usize, Helper<'_>>,
 ) -> Option<String> {
     let mut branch = branch;
     let mut exits = String::new();
@@ -709,7 +778,7 @@ fn alternatives(
                 site.start_position().row + 1,
                 expression(rhs, source)?
             ),
-            Binding::Branch(_) => return None,
+            Binding::Branch(_) | Binding::Passed(_) => return None,
         }
     };
     Some(format!(
@@ -771,6 +840,7 @@ enum Binding<'t> {
     Param(Node<'t>),
     Write(Node<'t>, Node<'t>),
     Branch(Node<'t>),
+    Passed(Node<'t>),
 }
 
 /// Stop at an earlier mention we cannot classify. In particular never jump
@@ -780,7 +850,7 @@ fn binding<'t>(
     params: Node<'t>,
     word: &str,
     source: &str,
-    calls: &BTreeMap<usize, Node<'_>>,
+    calls: &BTreeMap<usize, Helper<'_>>,
 ) -> Option<Binding<'t>> {
     let mut node = input;
     for _ in 0..64 {
@@ -795,6 +865,17 @@ fn binding<'t>(
             if prev.kind() == "if_statement" {
                 return Some(Binding::Branch(prev));
             }
+            if prev.kind() == "expression_statement"
+                && prev.named_child_count() == 1
+                && let Some(call) = prev.named_child(0)
+                && matches!(call.kind(), "call" | "call_expression")
+                && let Some(args) = call.child_by_field_name("arguments")
+                && args
+                    .named_children(&mut args.walk())
+                    .any(|arg| arg.kind() == "identifier" && &source[arg.byte_range()] == word)
+            {
+                return Some(Binding::Passed(call));
+            }
             let (target, rhs) = assigned(prev)?;
             // Storing a projection of the input in a sibling field is not
             // a new binding of the input. Stop at calls or computed targets.
@@ -806,8 +887,10 @@ fn binding<'t>(
                     && rhs
                         .child_by_field_name("object")
                         .is_some_and(|object| &source[object.byte_range()] == word))
+                    || literal_base(rhs).is_some_and(|object| &source[object.byte_range()] == word)
                     || return_site(rhs, source, calls).is_some_and(|site| {
                         site.result.kind() == "identifier"
+                            && !site.cut
                             && site.choices.is_none()
                             && site.projection.is_none()
                             && site
