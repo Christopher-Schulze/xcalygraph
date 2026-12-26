@@ -1,6 +1,7 @@
 //! Python exit scopes and source events for a returned name, not a path through the events.
 //! Quote the actual binding or call so a child write cannot look like a rebind.
 
+use super::super::local::refusal;
 use super::{Index, Node as Subject, Value, Writer};
 use crate::domain::{facts::SymKind, filetype::FileType};
 use tree_sitter::Node;
@@ -124,18 +125,6 @@ pub(super) fn write_scopes<'a>(
         }
     }
     value
-}
-
-fn refusal(branch: Node<'_>) -> Option<Node<'_>> {
-    if branch.kind() != "if_statement" || branch.child_by_field_name("alternative").is_some() {
-        return None;
-    }
-    let body = branch.child_by_field_name("consequence")?;
-    let mut walk = body.walk();
-    let mut children = body.named_children(&mut walk).filter(|n| !n.is_extra());
-    let exit = children.next()?;
-    (matches!(exit.kind(), "return_statement" | "raise_statement") && children.next().is_none())
-        .then_some(exit)
 }
 
 // Only adjacent top-level guards. A call or an intervening write may change

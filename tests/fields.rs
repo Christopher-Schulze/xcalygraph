@@ -145,6 +145,50 @@ fn field_values_keep_the_last_local_binding_and_stop_at_a_merge() -> TestResult 
 }
 
 #[test]
+fn field_boolean_matches_guard_polarity_across_methods() -> TestResult {
+    let root = support::exclusive_dir("field-guard")?;
+    let file = root.join("gate.py");
+    let code = "class Gate:\n    def start(self):\n        self.open = True\n    def stop(self):\n        self.open = False\n    def use(self):\n        if not self.open:\n            raise Closed()\n    def enter(self):\n        if self.open:\n            return False\n    def skip(self, other):\n        if other.open:\n            raise Other()\n        if self.open and other.open:\n            raise Both()\nclass OtherGate:\n    def start(self):\n        self.open = True\n";
+    fs::write(&file, code)?;
+    let shown = answer(&root, &["show", "Gate.open", "--all", "--exact"])?;
+    let active = code.find("open = True").ok_or("missing true")?;
+    let inactive = code.find("open = False").ok_or("missing false")?;
+    let read = code
+        .find("open:\n            raise Closed")
+        .ok_or("missing read")?;
+    assert!(
+        shown.contains(&format!(
+            ":7+{read} False :5+{inactive} -> :8 raise Closed()"
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("True :3+{active} -> :11 return False")),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains(":19") && !shown.contains("raise Both") && !shown.contains("raise Other"),
+        "{shown}"
+    );
+    fs::write(&file, code.replace("if not self.open:", "if self.open:"))?;
+    let changed = answer(&root, &["show", "Gate.open", "--all", "--json"])?;
+    assert!(
+        changed.contains(&format!("True :3+{active} -> :8 raise Closed()"))
+            && !changed.contains("False :5+"),
+        "{changed}"
+    );
+    let paired = code.replace("self.open = True", "self.open = False; self.open = True");
+    fs::write(&file, &paired)?;
+    let both = answer(&root, &["show", "Gate.open", "--all"])?;
+    for (value, assignment) in [("True", "open = True"), ("False", "open = False")] {
+        let at = paired.find(assignment).ok_or("missing assignment")?;
+        assert!(both.contains(&format!("{value} :3+{at}")), "{both}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn field_state_cites_refusal_and_following_call() -> TestResult {
     let root = support::exclusive_dir("field-state")?;
     let code = "class Gate:\n    def start(self):\n        if self.ready:\n            reason = \"busy\"\n            raise RuntimeError(reason)\n        self.ready = True\n        with self.context():\n            self.run()\n    def reset(self):\n        if not self.ready:\n            return\n        self.ready = False\n        self.close()\n    def other(self, other):\n        if other.ready:\n            return\n        self.ready = True\n        other.close()\n";

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
 
-use super::super::local::contains_node;
+use super::super::local::{contains_node, refusal};
 use super::super::show::snippet;
 use super::{Filter, Index, Source};
 use crate::app::query::output::{Value, Writer};
@@ -16,6 +16,11 @@ mod slots;
 
 const STEPS: usize = 6;
 const WIDTH: usize = 160;
+
+pub(super) struct FieldSite<'a> {
+    pub owner: &'a str,
+    pub writer: Option<u32>,
+}
 
 pub(super) struct Transition<'a> {
     pub path: &'a str,
@@ -30,7 +35,7 @@ pub(super) fn write<'a>(
     filter: &Filter,
     file: &Source,
     field: &str,
-    lines: &BTreeMap<u32, (&str, u32)>,
+    lines: &BTreeMap<u32, FieldSite<'_>>,
     transitions: &mut Vec<Transition<'a>>,
 ) {
     let record = &index.derived.files()[file.file as usize];
@@ -43,6 +48,9 @@ pub(super) fn write<'a>(
         language,
         FileType::Python | FileType::TypeScript | FileType::JavaScript
     ) {
+        return;
+    }
+    if !lines.values().any(|s| s.writer.is_some()) {
         return;
     }
     let Some((_, grammar, _)) = lang::lookup(language, path) else {
@@ -64,7 +72,9 @@ pub(super) fn write<'a>(
     let mut starts =
         std::iter::once(0).chain(memchr::memchr_iter(b'\n', source.as_bytes()).map(|i| i + 1));
     let mut previous = 0;
-    for (&line, &(owner, _)) in lines {
+    let mut flags = BTreeMap::<(usize, bool), Vec<(u32, usize)>>::new();
+    let mut guards = Vec::new();
+    for (&line, site) in lines {
         let Some(start) = starts.nth((line - previous - 1) as usize) else {
             break;
         };
@@ -78,9 +88,18 @@ pub(super) fn write<'a>(
             if name.byte_range() != (at..at + field.len()) {
                 continue;
             }
-            let Some(evidence) = assignment(name, source, owner, &calls) else {
+            if site.writer.is_none() {
+                if let Some(guard) = boolean_guard(name, site.owner, source) {
+                    guards.push((line, at, guard));
+                }
+                continue;
+            }
+            let Some(evidence) = assignment(name, source, site.owner, &calls) else {
                 continue;
             };
+            if let Some(key) = evidence.flag {
+                flags.entry(key).or_default().push((line, at));
+            }
             if let Some(context) = evidence.transition {
                 transitions.push(Transition {
                     path,
@@ -108,9 +127,65 @@ pub(super) fn write<'a>(
             );
         }
     }
+    for (line, byte, (class, expected, exit)) in guards {
+        let Some(writes) = flags.get(&(class, expected)) else {
+            continue;
+        };
+        let mut context = String::from(if expected { "True" } else { "False" });
+        for (at, offset) in writes {
+            context.push_str(&format!(" :{at}+{offset}"));
+        }
+        context.push_str(&format!(
+            " -> :{} {}",
+            exit.start_position().row + 1,
+            snippet(exit, source)
+        ));
+        transitions.push(Transition {
+            path,
+            line,
+            byte,
+            context,
+        });
+    }
+}
+
+fn method_class(method: Node<'_>, source: &str, owner: &str) -> Option<usize> {
+    let mut declaration = method;
+    if method.parent()?.kind() == "decorated_definition" {
+        declaration = method.parent()?;
+    }
+    let class = declaration.parent()?.parent()?;
+    (matches!(class.kind(), "class_definition" | "class_declaration")
+        && &source[class.child_by_field_name("name")?.byte_range()] == owner)
+        .then_some(class.start_byte())
+}
+
+// Match the spelling and polarity of a direct field test. Another method
+// may overwrite it, so never claim a particular invocation reaches the exit.
+fn boolean_guard<'t>(name: Node<'t>, owner: &str, source: &str) -> Option<(usize, bool, Node<'t>)> {
+    let field = name.parent()?;
+    if field.kind() != "attribute"
+        || field.child_by_field_name("attribute")? != name
+        || &source[field.child_by_field_name("object")?.byte_range()] != "self"
+    {
+        return None;
+    }
+    let negated = field.parent()?.kind() == "not_operator";
+    let test = if negated { field.parent()? } else { field };
+    let branch = test.parent()?;
+    if branch.child_by_field_name("condition")? != test {
+        return None;
+    }
+    let exit = refusal(branch)?;
+    let method = branch.parent()?.parent()?;
+    if method.kind() != "function_definition" || method.has_error() {
+        return None;
+    }
+    Some((method_class(method, source, owner)?, !negated, exit))
 }
 
 struct Assignment {
+    flag: Option<(usize, bool)>,
     value: Option<String>,
     transition: Option<String>,
 }
@@ -186,16 +261,7 @@ fn assignment(
                 }
             }
             "function_definition" | "method_definition" => {
-                let mut method = parent;
-                if method.parent()?.kind() == "decorated_definition" {
-                    method = method.parent()?;
-                }
-                let class = method.parent()?.parent()?;
-                if !matches!(class.kind(), "class_definition" | "class_declaration")
-                    || &source[class.child_by_field_name("name")?.byte_range()] != owner
-                {
-                    return None;
-                }
+                let class = method_class(parent, source, owner)?;
                 let params = parent.child_by_field_name("parameters")?;
                 if parent.has_error() {
                     return None;
@@ -212,6 +278,11 @@ fn assignment(
                     None
                 };
                 return Some(Assignment {
+                    flag: match rhs {
+                        Some("True") => Some((class, true)),
+                        Some("False") => Some((class, false)),
+                        _ => None,
+                    },
                     value: complete.then(|| inputs(value, params, source, detail, calls)),
                     transition,
                 });
@@ -453,11 +524,11 @@ fn cycle_or_limit(index: &Index, root: u32) -> bool {
 fn local_calls<'t>(
     index: &Index,
     filter: &Filter,
-    lines: &BTreeMap<u32, (&str, u32)>,
+    lines: &BTreeMap<u32, FieldSite<'_>>,
     root: Node<'t>,
 ) -> BTreeMap<usize, Helper<'t>> {
     let mut targets = BTreeMap::new();
-    let callers: BTreeSet<_> = lines.values().map(|&(_, caller)| caller).collect();
+    let callers: BTreeSet<_> = lines.values().filter_map(|s| s.writer).collect();
     for caller in callers {
         for edge in index.derived.outgoing(caller) {
             if edge.kind() != EdgeKind::Calls {

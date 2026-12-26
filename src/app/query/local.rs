@@ -539,6 +539,18 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
     ))
 }
 
+pub(super) fn refusal(branch: Node<'_>) -> Option<Node<'_>> {
+    if branch.kind() != "if_statement" || branch.child_by_field_name("alternative").is_some() {
+        return None;
+    }
+    let body = branch.child_by_field_name("consequence")?;
+    let mut walk = body.walk();
+    let mut children = body.named_children(&mut walk).filter(|n| !n.is_extra());
+    let exit = children.next()?;
+    (matches!(exit.kind(), "return_statement" | "raise_statement") && children.next().is_none())
+        .then_some(exit)
+}
+
 pub(super) fn contains_node(result: Node<'_>, matches: impl Fn(Node<'_>) -> bool) -> Option<bool> {
     let mut cursor = result.walk();
     for _ in 0..128 {

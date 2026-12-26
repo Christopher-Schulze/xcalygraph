@@ -552,7 +552,7 @@ fn write_card(
     // Per method and kind of use one line; tests behind the code they check.
     let mut lines: BTreeMap<(Access, bool, u32, u32, Match), Vec<u32>> = BTreeMap::new();
     let mut open: Vec<(u32, u32)> = Vec::new();
-    let mut writes = BTreeMap::<u32, BTreeMap<u32, (&str, u32)>>::new();
+    let mut sites = BTreeMap::<u32, BTreeMap<u32, values::FieldSite>>::new();
     for (file, node, found, certainty) in found {
         if declaration == Some((file, found.line)) && found.access == Access::Read {
             continue;
@@ -568,15 +568,25 @@ fn write_card(
         if all
             && certainty == Match::Exact
             && found.receiver == Receiver::Own
-            && found.access == Access::Write
+            && (found.access == Access::Write
+                || (found.access == Access::Read
+                    && index.derived.files()[file as usize].file_type() == Some(FileType::Python)))
             && node != u32::MAX
             && let Some(owner) = enclosing_type(index, node)
             && let Node::Symbol(symbol) = index.node(owner)
         {
-            writes
-                .entry(file)
-                .or_default()
-                .insert(found.line, (index.string(symbol.name), node));
+            let site =
+                sites
+                    .entry(file)
+                    .or_default()
+                    .entry(found.line)
+                    .or_insert(values::FieldSite {
+                        owner: index.string(symbol.name),
+                        writer: None,
+                    });
+            if found.access == Access::Write {
+                site.writer = Some(node);
+            }
         }
         lines
             .entry((found.access, test, file, node, certainty))
@@ -712,7 +722,7 @@ fn write_card(
     // Keep every existing use and uncertainty notice ahead of local value evidence.
     let mut transitions = Vec::new();
     for source in &sources {
-        let Some(lines) = writes.get(&source.file) else {
+        let Some(lines) = sites.get(&source.file) else {
             continue;
         };
         values::write(
