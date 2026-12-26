@@ -4414,6 +4414,89 @@ fn impact_diff_distinguishes_overloads_and_reports_ambiguous_changes() -> TestRe
     Ok(())
 }
 
+/// The same call can reach different consumers on opposite branches.
+#[test]
+fn a_diff_keeps_result_uses_at_their_call_sites() -> TestResult {
+    let dir = TempDir::new("impact-results")?;
+    let root = dir.0.join("repo");
+    let store = "package app\n\nvar count int\n\nfunc update() bool {\n    count++\n    return count == 1\n}\n\nfunc ready() bool {\n    return count > 0\n}\n";
+    dir.write("repo/go.mod", "module example.com/app\n\ngo 1.23\n")?;
+    dir.write("repo/store.go", store)?;
+    dir.write("repo/use.go", "package app\n\nfunc decide(flag bool) bool {\n    if flag {\n        return update()\n    }\n    update()\n    return false\n}\n\nfunc both() bool {\n    if update() {\n        return ready()\n    }\n    return false\n}\n\nfunc implicit() {\n    _ = update()\n}\n\nfunc unknown() bool {\n    return !update()\n}\n\nfunc delayed() {\n    defer update()\n}\n\nfunc pair() bool {\n    return update() && update()\n}\n")?;
+    git(&root, &["init", "-q"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-q", "-m", "init"])?;
+    let changed = store.replace("== 1", "== 2");
+    fs::write(root.join("store.go"), changed.replace("> 0", "> 1"))?;
+    let ask = |args: &[&str]| -> Result<String, Box<dyn Error>> {
+        let output = run_in(&root, &dir.0.join("index"), args)?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let text = ask(&["impact", "--diff", "--exact"])?;
+    for line in [
+        " >5 update returns call:5, discards result:7\n",
+        " >12 update checks result, >13 ready returns call\n",
+        " >19 update discards result\n",
+        " >23 update\n",
+        " >27 update defer\n",
+        " >31 update\n",
+    ] {
+        assert!(text.contains(line), "{line}{text}");
+    }
+    let json = ask(&["impact", "--diff", "--exact", "--json"])?;
+    assert!(
+        json.lines().any(|line| line
+            .contains(r#""via":"update","when":"checks result","also":["13 ready returns call"]"#)),
+        "{json}"
+    );
+    fs::write(root.join("store.go"), changed)?;
+    let updated = ask(&["impact", "--diff", "--exact"])?;
+    assert!(
+        updated.contains(" >12 checks result\n") && !updated.contains("ready"),
+        "{updated}"
+    );
+    Ok(())
+}
+
+/// An exact first cause must not upgrade a possible dispatch at a second site.
+#[test]
+fn a_diff_keeps_inferred_secondary_causes_separate() -> TestResult {
+    let dir = TempDir::new("impact-dispatch")?;
+    let root = dir.0.join("repo");
+    let source = "package app\n\ntype Probe interface { Ready() bool }\ntype Live struct{}\n\nfunc (p *Live) Ready() bool { return true }\n\nfunc allowed() bool { return true }\n\nfunc choose(p Probe) bool {\n    if allowed() {\n        return p.Ready()\n    }\n    return false\n}\n";
+    dir.write("repo/go.mod", "module example.com/app\n\ngo 1.23\n")?;
+    dir.write("repo/shared.go", source)?;
+    git(&root, &["init", "-q"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-q", "-m", "init"])?;
+    fs::write(
+        root.join("shared.go"),
+        source.replace("return true", "return false"),
+    )?;
+    let index = dir.0.join("index");
+    let text = run_in(&root, &index, &["impact", "--diff"])?;
+    let text = String::from_utf8(text.stdout)?;
+    assert!(
+        text.contains(" >11 allowed checks result, >12 Live.Ready? returns call\n"),
+        "{text}"
+    );
+    let json = run_in(&root, &index, &["impact", "--diff", "--json"])?;
+    let json = String::from_utf8(json.stdout)?;
+    assert!(
+        json.lines().any(|line| line.contains(r#""conf":"exact""#)
+            && line.contains(r#""also":["12 Live.Ready? returns call"]"#)),
+        "{json}"
+    );
+    let exact = run_in(&root, &index, &["impact", "--diff", "--exact"])?;
+    let exact = String::from_utf8(exact.stdout)?;
+    assert!(
+        exact.contains(" >11 allowed checks result\n") && !exact.contains(">12"),
+        "{exact}"
+    );
+    Ok(())
+}
+
 /// Two edits, one shared caller: each edit keeps its own cause, and a reverted one disappears.
 #[test]
 fn a_diff_with_two_edits_names_the_cause_of_each_dependent() -> TestResult {
@@ -4442,15 +4525,18 @@ fn a_diff_with_two_edits_names_the_cause_of_each_dependent() -> TestResult {
     assert_eq!(
         dependents()?,
         [
-            "< 1 both use.go:3 >5 load, >7 save",
-            "< 1 reader :10 >10 load"
+            "< 1 both use.go:3 >5 load discards result, >7 save discards result",
+            "< 1 reader :10 >10 load returns call"
         ]
     );
     let only_load = store.replacen("return 1", "return 2", 1);
     fs::write(root.join("store.go"), only_load)?;
     assert_eq!(
         dependents()?,
-        ["< 1 both use.go:3 >5 if on", "< 1 reader :10 >10"]
+        [
+            "< 1 both use.go:3 >5 if on, discards result",
+            "< 1 reader :10 >10 returns call"
+        ]
     );
     Ok(())
 }
@@ -4532,7 +4618,10 @@ fn impact_of_removed_files_and_symbols_names_their_surviving_dependents() -> Tes
         !text.contains("removed") && text.contains("moved?"),
         "{text}"
     );
-    assert!(text.contains("< 1 Warm store/use.go:3 >4 Open\n"), "{text}");
+    assert!(
+        text.contains("< 1 Warm store/use.go:3 >4 Open returns call\n"),
+        "{text}"
+    );
     git(&root, &["mv", "store/opening.go", "store/open.go"])?;
     // Non-HEAD revision.
     git(&root, &["commit", "-q", "--allow-empty", "-m", "empty"])?;
@@ -4784,7 +4873,10 @@ fn impact_of_a_diff_lists_changes_dependents_tests_and_run_lines() -> TestResult
     );
     let text = String::from_utf8(output.stdout)?;
     assert!(text.contains("~ Open store/store.go:3 sig\n"), "{text}");
-    assert!(text.contains("< 1 Warm store/use.go:3 >4\n"), "{text}");
+    assert!(
+        text.contains("< 1 Warm store/use.go:3 >4 returns call\n"),
+        "{text}"
+    );
     assert!(
         text.contains("t TestWarm store/store_test.go:5\n"),
         "{text}"

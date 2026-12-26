@@ -18,7 +18,7 @@ mod deferred;
 mod returned;
 
 /// Absolute byte offset and complete source lines of an indexed function.
-fn function_lines(source: &str, line: u32, end: u32) -> Option<(usize, &str)> {
+pub(super) fn function_lines(source: &str, line: u32, end: u32) -> Option<(usize, &str)> {
     let row = line.checked_sub(1)? as usize;
     let mut starts =
         std::iter::once(0).chain(memchr::memchr_iter(b'\n', source.as_bytes()).map(|at| at + 1));

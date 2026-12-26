@@ -1,5 +1,7 @@
 //! `impact`: changed and affected symbols, tests and run commands (`docs/documentation.md`, Query semantics).
 
+mod go;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -255,7 +257,7 @@ pub fn render_names(
             },
         })
         .collect();
-    render(index, filter, &targets, DiffOutput::default(), options)
+    render(index, filter, &targets, None, options)
 }
 
 /// Targets from `git diff REV` (work tree included) with exported signature changes.
@@ -487,14 +489,14 @@ pub fn render_diff(
         index,
         filter,
         &targets,
-        DiffOutput {
+        Some(DiffOutput {
             removed: &removed,
             moved: &moved,
             survivors: &survivors,
             incomplete: &incomplete,
             path_only: &path_only,
             left_copies: &left_copies,
-        },
+        }),
         options,
     ))
 }
@@ -1506,9 +1508,11 @@ fn render(
     index: &Index,
     filter: &Filter,
     targets: &[Target],
-    diff: DiffOutput<'_>,
+    diff: Option<DiffOutput<'_>>,
     options: &ImpactOptions,
 ) -> String {
+    let revision = diff.is_some();
+    let diff = diff.unwrap_or_default();
     let DiffOutput {
         survivors,
         incomplete,
@@ -1537,7 +1541,7 @@ fn render(
     // The relation that brought a dependent here: what it uses, and where.
     let mut reason: HashMap<u32, Reason> = HashMap::new();
     // Further changed nodes that a direct dependent uses, with the line.
-    let mut also: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+    let mut also: HashMap<u32, Vec<(u32, EdgeRecord, bool)>> = HashMap::new();
     let mut tests: BTreeMap<u32, bool> = BTreeMap::new();
     // What a test calls of the change itself.
     let mut direct: BTreeMap<u32, Vec<(u32, EdgeRecord)>> = BTreeMap::new();
@@ -1628,12 +1632,12 @@ fn render(
                 match depth_of.get(&edge.node) {
                     Some(&seen) if seen < depth => {}
                     Some(_) => {
-                        let mut other = (node, edge.line);
+                        let mut other = (node, *edge, exact);
                         if exact && exact_of.insert(edge.node, true) == Some(false) {
                             let now = Reason::Edge(node, *edge);
                             if let Some(Reason::Edge(before, edge)) = reason.insert(edge.node, now)
                             {
-                                other = (before, edge.line);
+                                other = (before, edge, false);
                             }
                         }
                         let known = match reason.get(&edge.node) {
@@ -1780,7 +1784,8 @@ fn render(
             format!("< {depth} {}", index.short_label(*node))
         };
         // `>47 if ready Store.Get`: the line that reaches the change or the dependent before it.
-        let why = reason.get(node).map(|reason| {
+        let primary = reason.get(node);
+        let mut why = primary.map(|reason| {
             let (used, edge) = match reason {
                 Reason::Edge(used, edge) => (*used, edge),
                 Reason::Removed(gone) => {
@@ -1797,6 +1802,22 @@ fn render(
             (edge.line, edge.kind(), used, when)
         });
         let mut suffix = mark.to_owned();
+        let has_call =
+            matches!(primary, Some(Reason::Edge(_, edge)) if edge.kind() == EdgeKind::Calls);
+        let current = (revision && *depth == 1 && (has_call || also.contains_key(node)))
+            .then(|| go::Calls::read(index, &mut writer, *node))
+            .flatten();
+        if let Some((_, _, _, when)) = &mut why
+            && let Some(Reason::Edge(used, edge)) = primary
+            && let Some(role) = current
+                .as_ref()
+                .and_then(|calls| calls.usage(index, *used, edge))
+        {
+            *when = Some(match when.take() {
+                Some(guard) => format!("{guard}, {role}"),
+                None => role,
+            });
+        }
         let also_text: Vec<String>;
         let mut record = vec![
             ("t", Value::Str("edge")),
@@ -1821,32 +1842,39 @@ fn render(
                 suffix.push_str(&format!(" {used}"));
                 record.push(("via", Value::Str(used)));
             }
-            let shown: BTreeSet<&str> = used.as_deref().into_iter().collect();
-            let mut others: Vec<(u32, String)> = Vec::new();
-            for &(other, line) in also.get(node).into_iter().flatten() {
-                let name = index.short_label(other).into_owned();
-                if !shown.contains(name.as_str()) && !others.iter().any(|(_, it)| *it == name) {
-                    others.push((line, name));
-                }
+            if let Some(when) = when {
+                suffix.push_str(&format!(" {when}"));
+                record.push(("when", Value::Str(when)));
             }
-            let more = others.len().saturating_sub(MORE_CAUSES);
-            others.truncate(MORE_CAUSES);
-            for (line, name) in &others {
-                suffix.push_str(&format!(", >{line} {name}"));
+            let mut shown = BTreeSet::new();
+            let mut others = Vec::new();
+            let mut more = 0;
+            for (other, edge, exact) in also.get(node).into_iter().flatten() {
+                if !shown.insert(*other) {
+                    continue;
+                }
+                if others.len() == MORE_CAUSES {
+                    more += 1;
+                    continue;
+                }
+                let mark = if *exact { "" } else { "?" };
+                let mut detail = format!("{} {}{mark}", edge.line, index.short_label(*other));
+                if let Some(role) = current
+                    .as_ref()
+                    .and_then(|calls| calls.usage(index, *other, edge))
+                {
+                    detail.push(' ');
+                    detail.push_str(&role);
+                }
+                suffix.push_str(&format!(", >{detail}"));
+                others.push(detail);
             }
             if more > 0 {
                 suffix.push_str(&format!(" +{more}"));
             }
-            also_text = others
-                .iter()
-                .map(|(line, name)| format!("{line} {name}"))
-                .collect();
+            also_text = others;
             if !also_text.is_empty() {
                 record.push(("also", Value::Strings(&also_text)));
-            }
-            if let Some(when) = when {
-                suffix.push_str(&format!(" {when}"));
-                record.push(("when", Value::Str(when)));
             }
         }
         writer.location_line(&user, path, line, &suffix, &record);
