@@ -1,6 +1,6 @@
 //! TypeScript declaration and enclosing function at a cited line or by exact spelling.
 //! A local binding never becomes an export or a target of the card's edges.
-//! The same cited-line walk identifies Java, JS and TS exits inside protected regions.
+//! The same cited-line walk identifies exits and statements inside protected regions.
 //! Rust drop calls also use the selected line, including calls inside closures.
 
 use super::{Value, Writer};
@@ -92,6 +92,9 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
         || (language == FileType::C && !source.contains("goto"))
         || (language == FileType::Cpp && !source.contains("return"))
         || (language == FileType::Ruby && !source.contains("ensure"))
+        || (language == FileType::CSharp
+            && !source.contains("using")
+            && !source.contains("finally"))
         || (language == FileType::Rust && !source.contains("drop"))
         || (language == FileType::Bash
             && !source.contains("trap")
@@ -136,10 +139,17 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
                     (FileType::Rust, "call_expression") => writer
                         .source(path)
                         .and_then(|text| rust::drop_site(node, text)),
-                    (
-                        FileType::Java | FileType::JavaScript | FileType::TypeScript,
+                    (FileType::Php, "return_statement" | "throw_expression")
+                    | (FileType::CSharp, "local_declaration_statement" | "expression_statement")
+                    | (
+                        FileType::Java
+                        | FileType::JavaScript
+                        | FileType::TypeScript
+                        | FileType::CSharp,
                         "return_statement" | "throw_statement",
-                    ) => writer.source(path).and_then(|text| exit_scope(node, text)),
+                    ) => writer
+                        .source(path)
+                        .and_then(|text| exit_scope(node, text, language)),
                     _ => None,
                 }
             {
@@ -258,8 +268,13 @@ fn finalizer(statement: Node<'_>, clause: Node<'_>, source: &str) -> Option<Stri
     for action in actions.by_ref().take(2) {
         if action.kind() == "if_statement"
             && action.child_by_field_name("alternative").is_none()
-            && let Some(block) = action.child_by_field_name("consequence")
-            && matches!(block.kind(), "statement_block" | "block")
+            && let Some(block) = action
+                .child_by_field_name("consequence")
+                .or_else(|| action.child_by_field_name("body"))
+            && matches!(
+                block.kind(),
+                "statement_block" | "block" | "compound_statement"
+            )
             && block.named_child_count() == 1
             && let Some(only) = block.named_child(0)
             && only.kind() == "expression_statement"
@@ -286,9 +301,27 @@ fn finalizer(statement: Node<'_>, clause: Node<'_>, source: &str) -> Option<Stri
     Some(frame)
 }
 
-// Only the outer operand determines the await marker. An await inside a
-// callback or subexpression says nothing about awaiting the returned result.
-fn exit_scope(site: Node<'_>, source: &str) -> Option<String> {
+fn using_scope(statement: Node<'_>, source: &str) -> Option<String> {
+    if statement.has_error() {
+        return None;
+    }
+    let mut cursor = statement.walk();
+    let mut tokens = statement.children(&mut cursor).filter(|n| !n.is_extra());
+    let first = tokens.next()?;
+    let mode = match first.kind() {
+        "using" => "using",
+        "await" if tokens.next()?.kind() == "using" => "await using",
+        _ => return None,
+    };
+    let resource = tokens.find(|n| n.is_named())?;
+    Some(format!(
+        "{mode} :{} {}",
+        statement.start_position().row + 1,
+        super::show::snippet(resource, source)
+    ))
+}
+
+fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String> {
     let mut node = site;
     let mut scopes = Vec::new();
     let mut guards = Vec::new();
@@ -297,10 +330,28 @@ fn exit_scope(site: Node<'_>, source: &str) -> Option<String> {
         match parent.kind() {
             kind if callable(kind) => break,
             "lambda_expression"
+            | "anonymous_function"
+            | "function_definition"
+            | "anonymous_method_expression"
+            | "local_function_statement"
             | "method_declaration"
             | "constructor_declaration"
             | "class_body" => break,
             "class_static_block" | "internal_module" | "ERROR" => return None,
+            "using_statement" if parent.child_by_field_name("body") == Some(node) => {
+                scopes.push(using_scope(parent, source)?);
+            }
+            "block" | "switch_section" if language == FileType::CSharp => {
+                for prior in
+                    std::iter::successors(node.prev_named_sibling(), Node::prev_named_sibling)
+                {
+                    if prior.kind() == "local_declaration_statement"
+                        && let Some(scope) = using_scope(prior, source)
+                    {
+                        scopes.push(scope);
+                    }
+                }
+            }
             "try_statement" | "try_with_resources_statement" => {
                 if parent.has_error() {
                     return None;
@@ -338,9 +389,26 @@ fn exit_scope(site: Node<'_>, source: &str) -> Option<String> {
             }
             "catch_clause" => guards.push(format!(" catch :{}", at(parent))),
             // A Java switch expression can throw while evaluating the test itself.
-            "if_statement" if parent.child_by_field_name("condition") == Some(node) => {}
-            "if_statement" => {
-                let branch = if parent.child_by_field_name("alternative") == Some(node) {
+            "if_statement" | "else_if_clause"
+                if parent.child_by_field_name("condition") == Some(node) => {}
+            "if_statement" | "else_if_clause" => {
+                let branch = if language == FileType::Php
+                    && matches!(node.kind(), "else_clause" | "else_if_clause")
+                {
+                    // PHP's elseif arms are siblings. Each earlier test must have failed.
+                    for prior in
+                        std::iter::successors(node.prev_named_sibling(), Node::prev_named_sibling)
+                            .filter(|n| n.kind() == "else_if_clause")
+                    {
+                        let test = prior.child_by_field_name("condition")?;
+                        guards.push(format!(
+                            " unless :{} {}",
+                            at(prior),
+                            super::show::snippet(test, source)
+                        ));
+                    }
+                    "unless"
+                } else if parent.child_by_field_name("alternative") == Some(node) {
                     "unless"
                 } else {
                     "if"
@@ -359,12 +427,13 @@ fn exit_scope(site: Node<'_>, source: &str) -> Option<String> {
     if scopes.is_empty() || site.has_error() {
         return None;
     }
-    let mut detail = if site.kind() == "return_statement" {
-        "return"
-    } else {
-        "throw"
+    let mut detail = match site.kind() {
+        "return_statement" => "return",
+        "throw_statement" | "throw_expression" => "throw",
+        _ => "statement",
     }
     .to_owned();
+    // An await in a callback cannot establish that the outer operand is awaited.
     let mut operand = site;
     while let Some(child) = operand
         .named_children(&mut operand.walk())

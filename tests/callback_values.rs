@@ -15,6 +15,111 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn php_finally_excludes_nested_functions_and_keeps_elseif() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("php-finally")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let code = r#"<?php
+function run($file, $ok, $retry) {
+    try {
+        $read = function() use ($file) {
+            return fread($file, 1);
+        };
+        if ($ok) {
+            return $read();
+        } elseif ($retry) {
+            throw new Exception();
+        } else {
+            return null;
+        }
+    } finally {
+        if (is_resource($file)) {
+            fclose($file);
+        }
+    }
+}"#;
+    fs::write(root.join("job.php"), code)?;
+    let show = |line: u32| -> std::io::Result<String> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", &format!("job.php:{line}"), "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let raised = show(10)?;
+    assert!(raised.contains("throw unless :7 ($ok) if :9 ($retry) | try :3 finally :14 :15 if (is_resource($file)) :16 fclose($file);"), "{raised}");
+    let other = show(12)?;
+    assert!(
+        other.contains("return unless :7 ($ok) unless :9 ($retry) | try :3"),
+        "{other}"
+    );
+    let nested = show(5)?;
+    assert!(
+        !nested.lines().any(|row| row.starts_with("scope ")),
+        "{nested}"
+    );
+    Ok(())
+}
+
+#[test]
+fn csharp_using_tracks_scope_without_crossing_callbacks() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("using-scope")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let code = r#"using System;
+using System.Threading.Tasks;
+class Job {
+    async Task<int> Run(IDisposable a, IAsyncDisposable b, bool ok) {
+        using var outer = a;
+        try {
+            await using (var inner = b) {
+                Func<int> callback = () => {
+                    return 2;
+                };
+                int Local() {
+                    return 3;
+                }
+                if (ok) return callback();
+            }
+        } finally {
+            Console.WriteLine(ok);
+        }
+        return 0;
+    }
+}"#;
+    fs::write(root.join("Job.cs"), code)?;
+    let show = |line: u32| -> std::io::Result<String> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", &format!("Job.cs:{line}"), "--exact", "--json", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let inside = show(14)?;
+    assert!(inside.contains("return if :14 ok | await using :7 var inner = b > try :6 finally :16 :17 Console.WriteLine(ok); > using :5 var outer = a"), "{inside}");
+    for line in [5, 9, 12] {
+        let outside = show(line)?;
+        assert!(!outside.contains(r#""t":"scope""#), "{outside}");
+    }
+    for line in [17, 19] {
+        let outer = show(line)?;
+        assert!(
+            outer.contains("using :5 var outer = a")
+                && !outer.contains("using :7")
+                && !outer.contains("finally :16"),
+            "{outer}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn ruby_ensure_keeps_the_handoff_guard_and_skips_callbacks() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("ruby-ensure")?);
     let root = fixture.0.join("repo");

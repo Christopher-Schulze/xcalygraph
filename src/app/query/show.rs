@@ -146,6 +146,8 @@ pub fn render(
                     | FileType::Python
                     | FileType::C
                     | FileType::Cpp
+                    | FileType::CSharp
+                    | FileType::Php
                     | FileType::Java
                     | FileType::TypeScript
                     | FileType::JavaScript
