@@ -214,7 +214,7 @@ pub(super) fn file_index(index: &Index, path: &str) -> Option<u32> {
 }
 
 /// `path:line` with an indexed path.
-fn cited_line(index: &Index, name: &str) -> Option<(u32, u32)> {
+pub(super) fn cited_line(index: &Index, name: &str) -> Option<(u32, u32)> {
     let name = name.trim();
     if file_index(index, name).is_some() {
         return None;

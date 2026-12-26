@@ -15,6 +15,54 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn cited_typescript_locals_keep_the_nearest_function() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("typescript-local")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let source = "export function first() {\n  const localRule = () => true\n  return localRule()\n}\nexport function second(localRule: () => boolean) {\n  return [1].map(() => {\n    const localRule = (function() { return false })\n    return localRule()\n  })\n}\nfunction factory() {\n  function inner() { return 1 }\n  return inner()\n}\nconst outer = () => true\nfunction scopes() {\n  { const item = () => 0 } { const item = () => 1 }\n}\n";
+    fs::write(root.join("rule.ts"), source)?;
+    let show = |line: u32, json: bool| -> std::io::Result<String> {
+        let mut command = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0);
+        command
+            .args(["show", &format!("rule.ts:{line}"), "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"));
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let first = show(2, false)?;
+    assert!(first.starts_with("rule.ts:1-4 fn first\n"), "{first}");
+    assert!(
+        first.contains("local localRule rule.ts:2+34 in :1+7"),
+        "{first}"
+    );
+    let nested = show(7, true)?;
+    assert!(nested.contains(r#""t":"local","name":"localRule","path":"rule.ts","line":7,"byte":166,"owner_line":6,"owner_byte":148,"conf":"exact""#), "{nested}");
+    assert_eq!(nested.matches(r#""t":"local""#).count(), 1);
+    let named = show(12, false)?;
+    assert!(
+        named.contains("local inner rule.ts:12+270 in :11+238"),
+        "{named}"
+    );
+    let siblings = show(17, false)?;
+    assert!(
+        siblings.contains("local item rule.ts:17+365 in :16+335\nlocal item :17+390 in :16+335"),
+        "{siblings}"
+    );
+    for line in [3, 5, 8, 15] {
+        let other = show(line, true)?;
+        assert!(!other.contains(r#""t":"local""#), "{other}");
+        assert!(!other.contains(r#""kind":"calls""#), "{other}");
+    }
+    Ok(())
+}
+
+#[test]
 fn python_list_callbacks_keep_lexical_identity() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture(support::exclusive_dir("python-list-callback")?);
     let root = fixture.0.join("repo");

@@ -70,7 +70,7 @@ fn measure_query_compute() -> Result<(), Box<dyn Error>> {
                 false,
                 names::AMBIGUITY_BUDGET,
             )?;
-            let answer = show::render(&index, &filter, node, &show_options);
+            let answer = show::render(&index, &filter, node, name, &show_options);
             drop(black_box(answer));
             let show_elapsed = started.elapsed().as_nanos();
             #[cfg(target_os = "macos")]

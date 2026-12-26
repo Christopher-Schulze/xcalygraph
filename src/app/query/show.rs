@@ -12,6 +12,7 @@ use super::{Filter, Index, Node};
 use crate::domain::graph::{EdgeKind, is_env_write};
 use crate::infra::store::derived::EdgeRecord;
 
+mod local;
 mod returned;
 
 /// Lines per section unless `--all`.
@@ -73,7 +74,13 @@ const OUTGOING: [EdgeKind; 9] = [
     EdgeKind::Embeds,
 ];
 
-pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions<'_>) -> String {
+pub fn render(
+    index: &Index,
+    filter: &Filter,
+    node: u32,
+    name: &str,
+    options: &ShowOptions<'_>,
+) -> String {
     let mut writer = Writer::new(options.json, options.budget);
     writer.read_sources(options.root);
     let cap = if options.all {
@@ -81,7 +88,14 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions<'
     } else {
         SECTION_LINES
     };
-    header(index, filter, &mut writer, node, cap);
+    header(index, &mut writer, node);
+    if name.contains(':')
+        && index.file_of(node).file_type() == Some(crate::domain::filetype::FileType::TypeScript)
+        && let Some((file, line)) = super::names::cited_line(index, name)
+        && index.string(index.derived.files()[file as usize].path) == index.path_of(node)
+    {
+        local::write(&mut writer, index.path_of(node), line);
+    }
     let has_subtypes = if let Node::Symbol(_) = index.node(node) {
         members(index, filter, &mut writer, node, cap, &HashSet::new());
         // Methods of a `partial` class belong to each of its parts.
@@ -90,7 +104,7 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions<'
             if part == node || !filter.node(index, part) {
                 continue;
             }
-            header(index, filter, &mut writer, part, cap);
+            header(index, &mut writer, part);
             members(index, filter, &mut writer, part, cap, &listed);
             listed.extend(index.derived.members(part));
         }
@@ -145,6 +159,22 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions<'
         );
         !subtypes.is_empty()
     } else {
+        let file = index.file_of(node);
+        let top: Vec<u32> = (file.first_symbol..file.first_symbol + file.symbol_count)
+            .filter(|&s| {
+                index
+                    .derived
+                    .symbol_at(s as usize)
+                    .is_some_and(|symbol| symbol.parent == u32::MAX && filter.symbol(index, symbol))
+            })
+            .collect();
+        for (shown, symbol) in top.iter().enumerate() {
+            if shown >= cap.saturating_mul(3) {
+                writer.skip(top.len() - shown);
+                break;
+            }
+            index.write_symbol(&mut writer, *symbol, None);
+        }
         false
     };
     let has_incoming = traverse(
@@ -429,7 +459,7 @@ fn direct_sites(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) 
     }
 }
 
-fn header(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, cap: usize) {
+fn header(index: &Index, writer: &mut Writer, node: u32) {
     match index.node(node) {
         Node::Symbol(symbol) => {
             let path = index.path_of(node);
@@ -486,20 +516,6 @@ fn header(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, cap: u
             );
             if !writer.is_json() && !doc.is_empty() {
                 writer.line(&format!("// {doc}"), &[]);
-            }
-            let top: Vec<u32> = (file.first_symbol..file.first_symbol + file.symbol_count)
-                .filter(|&s| {
-                    index.derived.symbol_at(s as usize).is_some_and(|symbol| {
-                        symbol.parent == u32::MAX && filter.symbol(index, symbol)
-                    })
-                })
-                .collect();
-            for (shown, symbol) in top.iter().enumerate() {
-                if shown >= cap.saturating_mul(3) {
-                    writer.skip(top.len() - shown);
-                    break;
-                }
-                index.write_symbol(writer, *symbol, None);
             }
         }
     }

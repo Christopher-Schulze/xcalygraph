@@ -215,7 +215,7 @@ fn run_query(
                     json,
                     budget,
                 };
-                query::show::render(index, filter, node, &show)
+                query::show::render(index, filter, node, &args[0], &show)
             };
             Ok(query::with_rest(json, budget, options.all, card) + &note)
         }
