@@ -15,6 +15,72 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn java_resources_belong_only_to_the_protected_body() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("java-resources")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let source = r#"class Job {
+  int run(boolean ok, AutoCloseable first, AutoCloseable second) throws Exception {
+    try (first; second) {
+      Runnable nested = () -> { return; };
+      if (ok) return 1;
+      throw new Exception();
+    } catch (Exception e) {
+      throw e;
+    } finally /* restore */ {
+      // reset
+      System.gc();
+    }
+  }
+}"#;
+    let show = |code: &str, line: u32, format: &str| -> std::io::Result<String> {
+        fs::write(root.join("Job.java"), code)?;
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", &format!("Job.java:{line}"), format, "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let body = show(source, 5, "--exact")?;
+    assert!(body.contains("return handler :7 if :5 (ok) | try :3 resource :3 second > try :3 resource :3 first > try :3 finally :9 :11 System.gc();"), "{body}");
+    let catch = show(source, 8, "--json")?;
+    assert!(
+        catch.contains("throw catch :7 | try :3 finally :9") && !catch.contains("resource :3"),
+        "{catch}"
+    );
+    let nested = show(source, 4, "--exact")?;
+    assert!(
+        !nested.lines().any(|line| line.starts_with("scope ")),
+        "{nested}"
+    );
+    let predicate = show(
+        &source.replace(
+            "if (ok)",
+            "if (switch (ok ? 1 : 0) { case 1 -> throw new Exception(); default -> false; })",
+        ),
+        5,
+        "--exact",
+    )?;
+    assert!(
+        predicate.contains("throw handler :7 | try :3 resource"),
+        "{predicate}"
+    );
+    let changed = show(
+        &source.replace("first; second", "second; first"),
+        6,
+        "--json",
+    )?;
+    assert!(
+        changed.contains("throw handler :7 | try :3 resource :3 first > try :3 resource :3 second"),
+        "{changed}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cited_exits_bind_finalizers_to_the_current_frame() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("cited-finally")?);
     let root = fixture.0.join("repo");

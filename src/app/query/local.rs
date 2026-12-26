@@ -1,6 +1,6 @@
 //! TypeScript declaration and enclosing function at a cited line or by exact spelling.
 //! A local binding never becomes an export or a target of the card's edges.
-//! The same cited-line walk identifies JS and TS exits inside protected regions.
+//! The same cited-line walk identifies Java, JS and TS exits inside protected regions.
 //! Rust drop calls also use the selected line, including calls inside closures.
 
 use super::{Value, Writer};
@@ -87,6 +87,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
         return;
     };
     if (language == FileType::JavaScript && !source.contains("finally"))
+        || (language == FileType::Java && !source.contains("try"))
         || (language == FileType::Rust && !source.contains("drop"))
         || (language == FileType::Bash
             && !source.contains("trap")
@@ -126,7 +127,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
                         .source(path)
                         .and_then(|text| rust::drop_site(node, text)),
                     (
-                        FileType::JavaScript | FileType::TypeScript,
+                        FileType::Java | FileType::JavaScript | FileType::TypeScript,
                         "return_statement" | "throw_statement",
                     ) => writer.source(path).and_then(|text| exit_scope(node, text)),
                     _ => None,
@@ -160,18 +161,22 @@ fn callable(kind: &str) -> bool {
 
 fn finalizer(statement: Node<'_>, clause: Node<'_>, source: &str) -> Option<String> {
     let at = |n: Node<'_>| n.start_position().row + 1;
-    let body = clause.child_by_field_name("body")?;
+    let body = clause.child_by_field_name("body").or_else(|| {
+        clause
+            .named_children(&mut clause.walk())
+            .find(|n| n.kind() == "block")
+    })?;
     let mut frame = format!("try :{} finally :{}", at(statement), at(clause));
     let mut cursor = body.walk();
     let mut actions = body
         .named_children(&mut cursor)
-        .filter(|n| n.kind() != "comment")
+        .filter(|n| !n.is_extra())
         .peekable();
     for action in actions.by_ref().take(2) {
         if action.kind() == "if_statement"
             && action.child_by_field_name("alternative").is_none()
             && let Some(block) = action.child_by_field_name("consequence")
-            && block.kind() == "statement_block"
+            && matches!(block.kind(), "statement_block" | "block")
             && block.named_child_count() == 1
             && let Some(only) = block.named_child(0)
             && only.kind() == "expression_statement"
@@ -208,23 +213,49 @@ fn exit_scope(site: Node<'_>, source: &str) -> Option<String> {
     while let Some(parent) = node.parent() {
         match parent.kind() {
             kind if callable(kind) => break,
+            "lambda_expression"
+            | "method_declaration"
+            | "constructor_declaration"
+            | "class_body" => break,
             "class_static_block" | "internal_module" | "ERROR" => return None,
-            "try_statement" => {
+            "try_statement" | "try_with_resources_statement" => {
                 if parent.has_error() {
                     return None;
                 }
-                if parent.child_by_field_name("body") == Some(node)
-                    && let Some(handler) = parent.child_by_field_name("handler")
-                {
-                    guards.push(format!(" handler :{}", at(handler)));
+                let protected = parent.child_by_field_name("body") == Some(node);
+                if protected && let Some(resources) = parent.child_by_field_name("resources") {
+                    // Closing precedes catch and finally. Neither arm owns these resources.
+                    let start = scopes.len();
+                    for resource in resources
+                        .named_children(&mut resources.walk())
+                        .filter(|n| n.kind() == "resource")
+                    {
+                        scopes.push(format!(
+                            "try :{} resource :{} {}",
+                            at(parent),
+                            at(resource),
+                            super::show::snippet(resource, source)
+                        ));
+                    }
+                    scopes[start..].reverse();
                 }
-                if let Some(clause) = parent.child_by_field_name("finalizer")
-                    && clause != node
-                {
-                    scopes.push(finalizer(parent, clause, source)?);
+                let handlers = guards.len();
+                for clause in parent.named_children(&mut parent.walk()) {
+                    match clause.kind() {
+                        "catch_clause" if protected => {
+                            guards.push(format!(" handler :{}", at(clause)))
+                        }
+                        "finally_clause" if clause != node => {
+                            scopes.push(finalizer(parent, clause, source)?)
+                        }
+                        _ => {}
+                    }
                 }
+                guards[handlers..].reverse();
             }
             "catch_clause" => guards.push(format!(" catch :{}", at(parent))),
+            // A Java switch expression can throw while evaluating the test itself.
+            "if_statement" if parent.child_by_field_name("condition") == Some(node) => {}
             "if_statement" => {
                 let branch = if parent.child_by_field_name("alternative") == Some(node) {
                     "unless"
