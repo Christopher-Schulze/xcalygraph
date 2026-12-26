@@ -3457,7 +3457,7 @@ fn assemble(assembly: Assembly) -> Parsed {
                     let text = String::from_utf8_lossy(&source[node.start_byte()..head]);
                     Some(tidy_brackets(&facts::normalize_space(&text)))
                 });
-                let header = header.unwrap_or_else(|| signature(node, source, kind));
+                let header = header.unwrap_or_else(|| signature(node, source, kind, path));
                 format!("{prefix}{header}")
             }
         };
@@ -3480,6 +3480,8 @@ fn assemble(assembly: Assembly) -> Parsed {
             {
                 written
             }
+        } else if path.ends_with(".py") || path.ends_with(".pyi") {
+            compact_python_parameters(&written, &def.name, 160)
         } else {
             compact_parameters(&written, &def.name, 160)
         };
@@ -6151,7 +6153,7 @@ fn julia_header(node: Node) -> Option<usize> {
     Some(head)
 }
 
-fn signature(node: Node, source: &[u8], kind: SymKind) -> String {
+fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
     let start = node.start_byte();
     let mut walker = node.walk();
     // Julia `function f(x::Union{A, B}) where T`: braces are type parameters, the `signature`
@@ -6187,10 +6189,37 @@ fn signature(node: Node, source: &[u8], kind: SymKind) -> String {
         Some(_) => raw.as_ref(),
         None => raw.split(['{', '\n']).next().unwrap_or_default(),
     };
-    let text = tidy_brackets(&facts::normalize_space(raw));
+    let text = normalized_header(raw, path.ends_with(".py") || path.ends_with(".pyi"));
     text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
         .trim_end_matches(" =")
         .to_owned()
+}
+
+/// Strip Python comments before folding newlines. Otherwise the comment
+/// becomes part of the next parameter or consumes the signature budget.
+pub(in crate::extract) fn normalized_header(raw: &str, python: bool) -> String {
+    if python && raw.contains('#') {
+        #[cfg(feature = "lang-python")]
+        {
+            use super::fast::lexer::{Lexer, Tok};
+            let mut cleaned = String::new();
+            let mut start = 0;
+            for token in Lexer::new_py(raw.as_bytes()) {
+                if token.bad {
+                    return tidy_brackets(&facts::normalize_space(raw));
+                }
+                if token.kind == Tok::LineComment {
+                    cleaned.push_str(&raw[start..token.start as usize]);
+                    start = token.end as usize;
+                }
+            }
+            if start != 0 {
+                cleaned.push_str(&raw[start..]);
+                return tidy_brackets(&facts::normalize_space(&cleaned));
+            }
+        }
+    }
+    tidy_brackets(&facts::normalize_space(raw))
 }
 
 /// JavaScript, TypeScript or a component file whose scripts are one of them.
@@ -6350,6 +6379,63 @@ fn signature_identity_with_exclusion(
 /// clipping. Shorter signatures stay as written.
 pub(in crate::extract) fn compact_parameters(signature: &str, name: &str, max: usize) -> String {
     compact_signature(signature, name, max, name_of_parameter)
+}
+
+/// Python stars belong to the call contract, even without an annotation.
+/// On very long lists reserve space for separators and variadic names that
+/// would otherwise disappear past the clip, marking omitted runs explicitly.
+pub(in crate::extract) fn compact_python_parameters(
+    signature: &str,
+    name: &str,
+    max: usize,
+) -> String {
+    let compact = compact_signature(signature, name, max, |parameter| {
+        if parameter.starts_with('*') || parameter == "/" {
+            return parameter
+                .split(':')
+                .next()
+                .unwrap_or(parameter)
+                .trim_end()
+                .to_owned();
+        }
+        name_of_parameter(parameter)
+    });
+    if compact.len() <= max || !compact.contains(['*', '/']) {
+        return compact;
+    }
+    let Some((head, rest)) = compact.split_once('(') else {
+        return compact;
+    };
+    let Some((params, suffix)) = rest.split_once(')') else {
+        return compact;
+    };
+    let length = head.chars().count() + params.chars().count() + 2;
+    if length <= max || !params.contains(['*', '/']) || params.contains(['(', ':']) {
+        return compact;
+    }
+    let dense = params.replace(" = …", "=…").replace(", ", ",");
+    let mut length = head.chars().count() + dense.chars().count() + 2;
+    if length <= max {
+        return format!("{head}({dense}){suffix}");
+    }
+    let mut parts: Vec<_> = dense.split(',').collect();
+    for i in (0..parts.len()).rev() {
+        if length <= max {
+            break;
+        }
+        if parts[i].starts_with('*') || parts[i] == "/" {
+            continue;
+        }
+        length -= parts[i].chars().count();
+        if parts.get(i + 1) == Some(&"…") {
+            parts.remove(i);
+            length -= 1;
+        } else {
+            parts[i] = "…";
+            length += 1;
+        }
+    }
+    format!("{head}({})", parts.join(","))
 }
 
 /// The same for languages that tell overloads apart by types: each parameter shrinks to its type.
@@ -6763,6 +6849,40 @@ pub(super) fn strip_comment(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "lang-python")]
+    fn comments_do_not_replace_python_parameter_names() {
+        let raw = "def f(x='#,', /, # note: ignored\n *, # note\n keep: bool = True, **extra):";
+        assert_eq!(
+            normalized_header(raw, true),
+            "def f(x='#,', /, *, keep: bool = True, **extra):"
+        );
+        assert!(normalized_header(raw, false).contains("# note"));
+    }
+
+    #[test]
+    fn python_parameters_keep_their_call_convention() {
+        for (name, source, want) in [
+            (
+                "submit",
+                "def submit(item: tuple[str, str], /, *args, name: str = 'test', **options) -> None:",
+                "def submit(item, /, *args, name = …, **options) -> None:",
+            ),
+            (
+                "run",
+                "async def run(*, source: tuple[str, str], encoding: str = 'utf8', **kwargs):",
+                "async def run(*, source, encoding = …, **kwargs):",
+            ),
+            (
+                "save",
+                "def save(first, second, third, fourth, fifth, sixth, seventh, eighth, **attrs):",
+                "def save(first,second,third,fourth,fifth,sixth,…,**attrs)",
+            ),
+        ] {
+            assert_eq!(compact_python_parameters(source, name, 60), want);
+        }
+    }
 
     #[test]
     fn long_signatures_keep_their_parameter_list() {

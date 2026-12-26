@@ -5731,12 +5731,15 @@ impl<'a> Parser<'a> {
                 text.split(['{', '\n']).next().unwrap_or_default()
             }
         };
-        let text = engine::tidy_brackets(&crate::domain::facts::normalize_space(raw));
+        let text = engine::normalized_header(raw, true);
         let trimmed = text
             .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
             .trim_end_matches(" =")
             .to_owned();
-        crate::domain::facts::clip(&engine::compact_parameters(&trimmed, &def.name, 160), 160)
+        crate::domain::facts::clip(
+            &engine::compact_python_parameters(&trimmed, &def.name, 160),
+            160,
+        )
     }
 
     fn assemble(&mut self, hooks: &Hooks, capture_sql: bool) -> Parsed {
