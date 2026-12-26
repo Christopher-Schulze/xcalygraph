@@ -29,6 +29,24 @@ fn function_lines(source: &str, line: u32, end: u32) -> Option<(usize, &str)> {
     Some((offset, body))
 }
 
+// Cite each source line separately. Newlines can terminate Go statements.
+pub(super) fn source_lines(detail: &mut String, text: &str, first: u32) {
+    let end = text.floor_char_boundary(240);
+    for (i, row) in text[..end].lines().enumerate() {
+        if i == 6 {
+            detail.push_str(" …");
+            return;
+        }
+        let row = row.trim();
+        if i == 0 || !row.is_empty() {
+            detail.push_str(&format!(" :{} {row}", first + i as u32));
+        }
+    }
+    if end < text.len() {
+        detail.push('…');
+    }
+}
+
 pub(super) fn snippet(node: tree_sitter::Node<'_>, source: &str) -> String {
     let raw = &source[node.byte_range()];
     if raw.len() > 120 || raw.contains(['\n', '\r']) {
@@ -148,6 +166,8 @@ pub fn render(
                     | FileType::Cpp
                     | FileType::CSharp
                     | FileType::Php
+                    | FileType::Swift
+                    | FileType::Zig
                     | FileType::Java
                     | FileType::TypeScript
                     | FileType::JavaScript

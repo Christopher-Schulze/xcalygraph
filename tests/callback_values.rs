@@ -15,6 +15,93 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn block_defers_stop_at_the_selected_exit_and_callable() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("block-defer")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let zig = r#"fn run(ok: bool) !void {
+    if (!ok) return;
+    defer finish();
+    {
+        errdefer rollback();
+        try work();
+    }
+    return;
+}"#;
+    let swift = r#"func run(_ ok: Bool) throws -> Int {
+    defer { finish() }
+    let f = {
+        return 2
+    }
+    if ok {
+        defer { commit() }
+        return f()
+    }
+    throw Failure.stop
+}"#;
+    fs::write(root.join("job.zig"), zig)?;
+    fs::write(root.join("job.swift"), swift)?;
+    let show = |name: &str| -> std::io::Result<String> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", name, "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let work = show("job.zig:6")?;
+    let inner = show("job.swift:8")?;
+    assert!(
+        work.contains("try | errdefer :5 rollback(); > defer :3 finish();"),
+        "{work}"
+    );
+    assert!(
+        inner.contains("return | defer :7 { commit() } > defer :2 { finish() }"),
+        "{inner}"
+    );
+    let last = show("job.zig:8")?;
+    assert!(
+        last.contains("return | defer :3 finish();") && !last.contains("errdefer"),
+        "{last}"
+    );
+    let thrown = show("job.swift:10")?;
+    assert!(
+        thrown.contains("throw | defer :2 { finish() }") && !thrown.contains("defer :7"),
+        "{thrown}"
+    );
+    for selector in ["job.zig:2", "job.swift:4"] {
+        let negative = show(selector)?;
+        assert!(
+            !negative.lines().any(|row| row.starts_with("scope ")),
+            "{negative}"
+        );
+    }
+    let updated = zig.replace(
+        "errdefer rollback();",
+        "errdefer {\n            rollback();\n            release();\n        }",
+    );
+    fs::write(root.join("job.zig"), updated)?;
+    let changed = show("job.zig:9")?;
+    assert!(
+        changed.contains("errdefer :5 { :6 rollback(); :7 release(); :8 } > defer :3 finish();"),
+        "{changed}"
+    );
+    let conditional = swift.replace(
+        "defer { finish() }",
+        "defer { always() }\n    #if DEBUG\n    defer { finish() }\n    #endif",
+    );
+    fs::write(root.join("job.swift"), conditional)?;
+    let guarded = show("job.swift:13")?;
+    assert!(
+        guarded.contains("throw | defer :2 { always() }") && !guarded.contains("defer :4"),
+        "{guarded}"
+    );
+    Ok(())
+}
+
+#[test]
 fn php_finally_excludes_nested_functions_and_keeps_elseif() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("php-finally")?);
     let root = fixture.0.join("repo");

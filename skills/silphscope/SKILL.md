@@ -11,7 +11,7 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 
 - Behavior: `find WORDS`. `~` links hits (`>line` relation site).
 - Where/how: name operation. Avoid constructors, helpers, callees.
-- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, returns, closures. `scope` syntax, Py inner first. Line: Py handlers (`~:N` same), Java/JS/TS/C#/PHP, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Python `sites`.
+- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, exits, closures. `scope` syntax. Line: Py handlers (`~:N` same), Java/JS/TS/C#/PHP, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Python `sites`.
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, Python `scope` guard/next, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - Orient: `map`.

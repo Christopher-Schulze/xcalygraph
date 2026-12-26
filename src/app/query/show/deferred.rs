@@ -243,7 +243,12 @@ fn registrations(
                 Some(action)
             };
             if let Some(excerpt) = excerpt {
-                closure_lines(&mut detail, excerpt, source, line);
+                detail.push_str(" |");
+                super::source_lines(
+                    &mut detail,
+                    &source[excerpt.byte_range()],
+                    line + excerpt.start_position().row as u32,
+                );
             }
         }
         entries.push(Site {
@@ -260,28 +265,6 @@ fn registrations(
         entries.reverse();
     }
     Some((entries, exit))
-}
-
-// Preserve line boundaries: a Go newline can terminate a statement. Quoting
-// the actual branch also keeps an initializer distinct from its consequence.
-fn closure_lines(detail: &mut String, excerpt: Node<'_>, source: &str, line: u32) {
-    let first = line + excerpt.start_position().row as u32;
-    let text = &source[excerpt.byte_range()];
-    let end = text.floor_char_boundary(240);
-    detail.push_str(" |");
-    for (i, row) in text[..end].lines().enumerate() {
-        if i == 6 {
-            detail.push_str(" …");
-            return;
-        }
-        let row = row.trim();
-        if !row.is_empty() {
-            detail.push_str(&format!(" :{} {row}", first + i as u32));
-        }
-    }
-    if end < text.len() {
-        detail.push('…');
-    }
 }
 
 // Conditional on reaching this return in this frame. A preceding sibling of

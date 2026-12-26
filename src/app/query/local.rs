@@ -92,6 +92,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
         || (language == FileType::C && !source.contains("goto"))
         || (language == FileType::Cpp && !source.contains("return"))
         || (language == FileType::Ruby && !source.contains("ensure"))
+        || (matches!(language, FileType::Swift | FileType::Zig) && !source.contains("defer"))
         || (language == FileType::CSharp
             && !source.contains("using")
             && !source.contains("finally"))
@@ -127,6 +128,10 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
             if node.start_position().row == row
                 && let Some(detail) = match (language, node.kind()) {
+                    (FileType::Zig, "try_expression" | "return_expression")
+                    | (FileType::Swift, "control_transfer_statement") => writer
+                        .source(path)
+                        .and_then(|text| block_defers(node, text)),
                     (FileType::Ruby, _) if node.is_named() && !node.is_extra() => {
                         writer.source(path).and_then(|text| ruby_ensure(node, text))
                     }
@@ -165,6 +170,85 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
         }
     }
+}
+
+// Unlike Go, both languages register against the current block. The list
+// describes lexical nesting only: a Swift throw may be caught inside it.
+fn block_defers(site: Node<'_>, source: &str) -> Option<String> {
+    let kind = match site.child(0)?.kind() {
+        "throw_keyword" => "throw",
+        token @ ("try" | "return") => token,
+        _ => return None,
+    };
+    if site.has_error() {
+        return None;
+    }
+    let mut node = site;
+    let mut scopes = Vec::new();
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "function_declaration"
+            | "test_declaration"
+            | "lambda_literal"
+            | "function_body"
+            | "class_body"
+            | "init_declaration" => break,
+            "ERROR" => return None,
+            "statements" | "block" => {
+                // Swift directives are siblings. Walking backwards across the
+                // end or an alternative leaves the exit's compilation arm.
+                let mut conditional = 0usize;
+                for prior in
+                    std::iter::successors(node.prev_named_sibling(), Node::prev_named_sibling)
+                {
+                    let keyword = match prior.kind() {
+                        "directive" => {
+                            let directive = &source[prior.byte_range()];
+                            if directive.starts_with("#endif") {
+                                conditional += 1;
+                            } else if directive.starts_with("#if") {
+                                conditional = conditional.saturating_sub(1);
+                            } else if directive.starts_with("#else") {
+                                conditional = conditional.max(1);
+                            }
+                            continue;
+                        }
+                        _ if conditional != 0 => continue,
+                        "defer_statement" => "defer",
+                        "errdefer_statement" => "errdefer",
+                        // Swift's grammar represents defer as a trailing closure.
+                        "call_expression"
+                            if parent.kind() == "statements"
+                                && prior
+                                    .named_child(0)
+                                    .is_some_and(|id| &source[id.byte_range()] == "defer")
+                                && prior
+                                    .named_child(1)
+                                    .and_then(|suffix| suffix.named_child(0))
+                                    .is_some_and(|arg| arg.kind() == "lambda_literal") =>
+                        {
+                            "defer"
+                        }
+                        _ => continue,
+                    };
+                    if prior.has_error() {
+                        return None;
+                    }
+                    let mut frame = keyword.to_owned();
+                    let action = source[prior.byte_range()].strip_prefix(keyword)?;
+                    super::show::source_lines(
+                        &mut frame,
+                        action,
+                        prior.start_position().row as u32 + 1,
+                    );
+                    scopes.push(frame);
+                }
+            }
+            _ => {}
+        }
+        node = parent;
+    }
+    (!scopes.is_empty()).then(|| format!("{kind} | {}", scopes.join(" > ")))
 }
 
 // A callback in the last expression may execute long after ensure. Only
