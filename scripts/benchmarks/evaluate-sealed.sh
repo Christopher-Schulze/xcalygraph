@@ -207,9 +207,22 @@ def observe(command, root, environment, destination, accepted):
     return result.stdout, result.returncode
 
 
-def observe_graphify(command, root, environment, destination, baseline, case, budget, score_file):
+def baseline_scores(path):
+    scores = {}
+    with path.open() as stream:
+        for line in stream:
+            row = json.loads(line)
+            if row["id"] in scores:
+                raise ValueError("duplicate baseline score: " + row["id"])
+            scores[row["id"]] = row
+    return scores
+
+
+def score_graphify(command, root, environment, destination, baseline, case, budget, scores):
     if baseline is None:
-        return observe(command, root, environment, destination, (0, 3, 4))
+        output, status = observe(command, root, environment, destination, (0, 3, 4))
+        found = records(output.decode(), "graphify") if status == 0 else []
+        return score(case, found, output, budget)
     previous = baseline / destination.relative_to(destination.parents[2])
     if json.loads((previous.parent / "case.json").read_text()) != case:
         raise ValueError("baseline case mismatch: " + case["id"])
@@ -219,19 +232,19 @@ def observe_graphify(command, root, environment, destination, baseline, case, bu
     status = metadata["exit"]
     if metadata["command"] != command or status not in (0, 3, 4):
         raise ValueError("baseline command or exit mismatch: " + case["id"])
-    if "stdout_sha256" in metadata and metadata["stdout_sha256"] != sha(output):
+    digest = sha(output)
+    if "stdout_sha256" in metadata and metadata["stdout_sha256"] != digest:
         raise ValueError("baseline output checksum mismatch: " + case["id"])
     found = records(output.decode(), "graphify") if status == 0 else []
-    stored = [json.loads(line) for line in score_file.read_text().splitlines()]
-    matching = [row for row in stored if row["id"] == case["id"]]
-    if len(matching) != 1 or matching[0] != score(case, found, output, budget):
+    result = score(case, found, output, budget)
+    if scores.get(case["id"]) != result:
         raise ValueError("baseline score mismatch: " + case["id"])
     metadata["reused_from"] = str(previous)
-    metadata["stdout_sha256"] = sha(output)
+    metadata["stdout_sha256"] = digest
     write_new(destination.with_suffix(".stdout"), output)
     write_new(destination.with_suffix(".stderr"), stderr)
     write_new(destination.with_suffix(".json"), json_bytes(metadata))
-    return output, status
+    return result
 
 
 def evaluate(repo, work, corpus, cases, source, binary, environment, budgets, baseline):
@@ -240,6 +253,11 @@ def evaluate(repo, work, corpus, cases, source, binary, environment, budgets, ba
     common = ["-C", str(source), "--index-dir", str(index)]
     observe([str(binary), "index"] + common, source, environment, work / slug / "index", (0,))
     outcomes = collections.defaultdict(list)
+    previous = {}
+    if baseline is not None:
+        for budget in budgets:
+            previous[budget] = baseline_scores(baseline / slug / f"graphify-{budget}.scores.jsonl")
+        previous["legacy"] = baseline_scores(baseline / slug / "graphify-legacy-2000.scores.jsonl")
     for number, case in enumerate(cases, 1):
         directory = work / slug / case["id"]
         write_new(directory / "case.json", json_bytes(case))
@@ -255,19 +273,15 @@ def evaluate(repo, work, corpus, cases, source, binary, environment, budgets, ba
                     outcomes[(arm, budget)].append(score(case, found, output, budget))
             command = ["graphify", "query", case["question"], "--budget", str(budget),
                        "--graph", str(source / "graphify-out/graph.json")]
-            score_file = baseline / slug / ("graphify-" + str(budget) + ".scores.jsonl") if baseline else None
-            output, status = observe_graphify(command, source, environment, directory / ("graphify-" + str(budget)),
-                                               baseline, case, budget, score_file)
-            found = records(output.decode(), "graphify") if status == 0 else []
-            outcomes[("graphify", budget)].append(score(case, found, output, budget))
+            outcomes[("graphify", budget)].append(score_graphify(
+                command, source, environment, directory / ("graphify-" + str(budget)),
+                baseline, case, budget, previous.get(budget)))
         # Keep TASK 025's asymmetric legacy comparison visible, separate from equal-budget curves.
         command = ["graphify", "query", case["question"], "--budget", "2000",
                    "--graph", str(source / "graphify-out/graph.json")]
-        score_file = baseline / slug / "graphify-legacy-2000.scores.jsonl" if baseline else None
-        output, status = observe_graphify(command, source, environment, directory / "graphify-legacy",
-                                           baseline, case, 2000, score_file)
-        found = records(output.decode(), "graphify") if status == 0 else []
-        outcomes[("graphify-legacy", 2000)].append(score(case, found, output, 2000))
+        outcomes[("graphify-legacy", 2000)].append(score_graphify(
+            command, source, environment, directory / "graphify-legacy",
+            baseline, case, 2000, previous.get("legacy")))
         if number % 5 == 0:
             print(corpus["name"], str(number) + "/" + str(len(cases)), "observations retained", flush=True)
     for (arm, budget), rows in outcomes.items():
@@ -331,7 +345,13 @@ def main():
     environment.update(HOME=str(home), PYTHONHASHSEED="0", PYTHONSAFEPATH="1", PYTHONDONTWRITEBYTECODE="1",
                        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     write_new(work / "manifest.json", manifest_data)
-    binary_sha256 = sha(binary.read_bytes()) if phase != "validate" else None
+    binary_sha256 = None
+    if phase != "validate":
+        digest = hashlib.sha256()
+        with binary.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        binary_sha256 = digest.hexdigest()
     write_new(work / "identity.json", json_bytes({"manifest_sha256": sha(manifest_data), "binary_sha256": binary_sha256,
                                                   "phase": phase, "budgets": budgets, "corpora": [c["name"] for c in corpora],
                                                   "graphify_baseline": str(baseline) if baseline else None}))

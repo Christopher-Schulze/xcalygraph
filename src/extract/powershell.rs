@@ -2907,10 +2907,15 @@ mod tests {
     #[test]
     fn broken_text_ends() {
         let text = include_str!("../../tests/fixtures/resolve/powershell-names/tools/Cache.ps1");
+        let suffix = "(".repeat(300);
+        let mut damaged = String::with_capacity(text.len() + suffix.len());
         for (at, _) in text.char_indices() {
+            damaged.clear();
+            damaged.push_str(&text[..at]);
+            damaged.push_str(&suffix);
             extract("a.ps1", &text[..at]);
             extract("a.psd1", &text[at..]);
-            extract("a.ps1", &format!("{}{}", &text[..at], "(".repeat(300)));
+            extract("a.ps1", &damaged);
         }
         for sign in [
             "(",

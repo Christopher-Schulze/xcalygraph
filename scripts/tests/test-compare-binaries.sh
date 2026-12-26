@@ -14,7 +14,10 @@ printf 'package a\n\nfunc Config() int { return 1 }\nfunc Other() int { return C
 binary="$(cd "$(dirname "$1")" && /bin/pwd -P)/$(basename "$1")"
 cat > "${work}/slow" <<WRAPPER
 #!/bin/sh
-sleep 0.4
+# Delay the three regression controls, not unrelated probes or refreshes.
+case "\$1:\$2:\$3" in
+  index:-C:*/root|find:config:*) sleep 0.4 ;;
+esac
 exec "${binary}" "\$@"
 WRAPPER
 chmod +x "${work}/slow"

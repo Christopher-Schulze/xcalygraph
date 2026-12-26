@@ -51,12 +51,14 @@ def main(copy):
         return run.stdout or "{}"
 
     rows, failed = set(), 0
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        answers = pool.map(compiled, sorted(sources), buffersize=8)
-        for start, answer in zip(sorted(sources), answers):
+    sources.sort()
+    workers = 1 if "1" in (os.getenv("CARGO_BUILD_JOBS"), os.getenv("RUST_TEST_THREADS")) else 2
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        answers = pool.map(compiled, sources, buffersize=workers)
+        for start, answer in zip(sources, answers):
             failed += not collect(start, json.loads(answer), contents, line, rows)
     with open(sys.argv[2], "w") as out:
-        out.write("".join(row + "\n" for row in sorted(rows)))
+        out.writelines(row + "\n" for row in sorted(rows))
     open(sys.argv[3], "w").close()
     print(f"sources {len(sources)}, not compiled {failed}", file=sys.stderr)
 
@@ -84,8 +86,8 @@ def collect(start, answer, contents, line, rows):
         return (name, offset, offset + length) if name in contents else None
 
     def declare(node):
-        if node["nodeType"] in NAMED + MADE and node.get("stateVariable", True) and place(node):
-            name, first, last = place(node)
+        if node["nodeType"] in NAMED + MADE and node.get("stateVariable", True) and (location := place(node)):
+            name, first, last = location
             head = node.get("nameLocation", node["src"]).split(":")[0]
             declared[node["id"]] = (name, line(name, max(int(head), first)), node["name"],
                                     node["nodeType"], range(first, last))
@@ -100,11 +102,14 @@ def collect(start, answer, contents, line, rows):
 
     def use(node):
         target = declared.get(node.get("referencedDeclaration"))
-        if node["nodeType"] not in ("Identifier", "MemberAccess", "IdentifierPath") or not target or not place(node):
+        if node["nodeType"] not in ("Identifier", "MemberAccess", "IdentifierPath") or not target:
             return
         if target[3] in MADE and node["id"] not in called:
             return
-        name, _, last = place(node)
+        location = place(node)
+        if not location:
+            return
+        name, _, last = location
         if name != os.path.normpath(start) or name == target[0] and last - 1 in target[4]:
             return
         at = line(name, last - 1)

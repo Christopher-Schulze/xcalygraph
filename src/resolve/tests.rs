@@ -55,12 +55,20 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>)>) -> std::io::R
 }
 
 pub fn graph_of(root: &Path) -> std::io::Result<Graph> {
+    Ok(graph_from_sources(&read_sources(root)?))
+}
+
+fn read_sources(root: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     let mut sources = Vec::new();
     walk(root, root, &mut sources)?;
     sources.sort();
-    let mut files = Vec::new();
-    let mut facts = Vec::new();
-    for (path, content) in &sources {
+    Ok(sources)
+}
+
+fn graph_from_sources(sources: &[(String, Vec<u8>)]) -> Graph {
+    let mut files = Vec::with_capacity(sources.len());
+    let mut facts = Vec::with_capacity(sources.len());
+    for (path, content) in sources {
         let classification = role::classify(&FileFacts {
             path,
             size: content.len() as u64,
@@ -84,7 +92,7 @@ pub fn graph_of(root: &Path) -> std::io::Result<Graph> {
         );
         files.push(record);
     }
-    Ok(build(&files, facts))
+    build(&files, facts)
 }
 
 pub fn render(graph: &Graph) -> String {
@@ -188,16 +196,15 @@ fn golden_edges_match() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn derived_bytes_are_identical_across_thread_counts() -> Result<(), Box<dyn std::error::Error>> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resolve");
-    let build_with = |threads: usize| -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()?;
-        let mut images = Vec::new();
-        for case in cases() {
-            let graph = pool.install(|| graph_of(&case))?;
-            images.push(crate::infra::store::derived::build_image(
-                graph,
+    let single = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    let parallel = rayon::ThreadPoolBuilder::new().num_threads(8).build()?;
+    let all = cases();
+    assert!(!all.is_empty(), "no resolution fixtures");
+    for case in all {
+        let sources = read_sources(&case)?;
+        let image = || {
+            crate::infra::store::derived::build_image(
+                graph_from_sources(&sources),
                 &[],
                 &[],
                 &[],
@@ -207,18 +214,12 @@ fn derived_bytes_are_identical_across_thread_counts() -> Result<(), Box<dyn std:
                         sections,
                     )
                 },
-            ));
-        }
-        Ok(images)
-    };
-    assert!(root.is_dir());
-    let single = build_with(1)?;
-    let parallel = build_with(8)?;
-    assert_eq!(single.len(), parallel.len());
-    for (left, right) in single.iter().zip(&parallel) {
+            )
+        };
         assert!(
-            left == right,
-            "derived image differs between 1 and 8 threads"
+            single.install(image) == parallel.install(image),
+            "derived image differs between 1 and 8 threads for {}",
+            case.display()
         );
     }
     Ok(())
@@ -3206,19 +3207,38 @@ fn python_calls_resolve_to_last_same_module_definition() -> io::Result<()> {
 
 /// Scans, extracts and resolves a whole root, as a full index build does.
 fn corpus_graph(root: &Path) -> std::io::Result<Graph> {
-    let changes = crate::infra::scan::scan(root, &[], &[], i64::MAX, None)?;
-    let facts: Vec<Option<Box<crate::domain::facts::Facts>>> = changes
-        .records
-        .iter()
-        .map(|record| -> std::io::Result<_> {
-            if !record.role.is_extracted() {
-                return Ok(None);
+    use crate::domain::facts::{Coverage, Facts};
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .map_err(io::Error::other)?;
+    pool.install(|| {
+        let read = |record: &FileRecord, content: Option<&[u8]>| match content {
+            Some(bytes) => extract(record, bytes),
+            None => Facts {
+                coverage: Coverage::Unreadable,
+                ..Facts::default()
+            },
+        };
+        // With no previous records, the scan extracts every source from the
+        // bytes it hashed, including the same text decoding as the index.
+        let changes = crate::infra::scan::scan(root, &[], &[], i64::MAX, Some(&read))?;
+        assert_eq!(changes.records.len(), changes.facts.len());
+        for (record, facts) in changes.records.iter().zip(&changes.facts) {
+            if record.role.is_extracted()
+                && facts
+                    .as_ref()
+                    .is_none_or(|facts| facts.coverage == Coverage::Unreadable)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    record.path.clone(),
+                ));
             }
-            let content = fs::read(root.join(&record.path))?;
-            Ok(Some(Box::new(extract(record, &content))))
-        })
-        .collect::<std::io::Result<_>>()?;
-    Ok(build(&changes.records, facts))
+        }
+        Ok(build(&changes.records, changes.facts))
+    })
 }
 
 #[test]

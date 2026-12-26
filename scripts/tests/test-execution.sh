@@ -30,9 +30,11 @@ check_feature_subset --no-default-features --features lang-bash
 check_feature_subset --no-default-features --features lang-javascript
 check_feature_subset --no-default-features --features lang-typescript
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
-yielding cargo clippy --all-targets --locked -- -D warnings
+yielding cargo clippy --all-targets --locked --jobs 1 -- -D warnings
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
-yielding cargo test --locked --no-run
+# Two large test links at once can exceed the compiler job budget on macOS.
+# Serialize preparation only. The test harness keeps its own thread count.
+yielding cargo test --locked --no-run --jobs 1
 # Limit nested work only for correctness checks. Explicit worker-count tests
 # configure their own pools and the performance commands keep their own controls.
 RAYON_NUM_THREADS=1 cargo test --locked --no-fail-fast

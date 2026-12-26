@@ -67,7 +67,7 @@ waiting = dict(targets)
 while waiting:
     done = []
     for target, (kind, sources) in waiting.items():
-        command = [swiftc, "-emit-module", "-emit-module-path", str(work / f"{target}.swiftmodule"), "-module-name", target,
+        command = [swiftc, "-j", "2", "-emit-module", "-emit-module-path", str(work / f"{target}.swiftmodule"), "-module-name", target,
                    "-index-store-path", str(work / "store"), "-index-ignore-system-modules", "-enable-testing", "-suppress-warnings",
                    "-I", str(work), "-F", frameworks, "-package-name", root.name, "-parse-as-library", *sources]
         if any(pathlib.Path(source).name == "main.swift" for source in sources):

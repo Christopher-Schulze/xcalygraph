@@ -276,6 +276,26 @@ mod support {
         None
     }
 
+    /// Stream the same prefix and replacement cases for Python and Rust.
+    #[cfg(any(feature = "lang-python", feature = "lang-rust"))]
+    pub(super) fn fixture_mutations(bytes: &[u8], mut check: impl FnMut(&[u8]) -> bool) {
+        for keep in [1usize, 3, 7, 16, 40] {
+            if !check(&bytes[..bytes.len() * keep / 100]) {
+                return;
+            }
+        }
+        let mut variant = bytes.to_vec();
+        for pos in (0..bytes.len()).step_by(23) {
+            for &byte in b"!\n" {
+                variant[pos] = byte;
+                if !check(&variant) {
+                    return;
+                }
+            }
+            variant[pos] = bytes[pos];
+        }
+    }
+
     /// Fixtures that end early, miss a byte or have one more give the engine's facts or a bail.
     /// Inside a word or a run of spaces all places are alike, so each change stands at the edges
     /// and once in the middle.
@@ -1618,6 +1638,7 @@ mod tests {
                 seed ^= seed << 17;
                 (seed % bound.max(1) as u64) as usize
             };
+            let mut mutant = Vec::with_capacity(source.len() + 1);
             for _ in 0..PER_FILE {
                 if tokens.is_empty() {
                     break;
@@ -1627,14 +1648,19 @@ mod tests {
                 let range = target.start as usize..target.end as usize;
                 let other = &source[other.start as usize..other.end as usize];
                 let kind = random(4);
-                let (replaced, text) = match kind {
-                    0 => (range, Vec::new()),
-                    1 => (range, other.to_vec()),
-                    2 => (range.start..range.start, b"\n".to_vec()),
-                    _ => (range.start..range.start, [other, b" "].concat()),
-                };
-                let mut mutant = source.clone();
-                mutant.splice(replaced, text);
+                mutant.clear();
+                mutant.extend_from_slice(&source[..range.start]);
+                match kind {
+                    0 => {}
+                    1 => mutant.extend_from_slice(other),
+                    2 => mutant.push(b'\n'),
+                    _ => {
+                        mutant.extend_from_slice(other);
+                        mutant.push(b' ');
+                    }
+                }
+                let tail = if kind < 2 { range.end } else { range.start };
+                mutant.extend_from_slice(&source[tail..]);
                 match check_ts(&name, &mutant) {
                     Ok(identical) => counts[usize::from(identical)] += 1,
                     Err(diff) => {
@@ -2191,20 +2217,7 @@ def handler(rows):
         let mut failures = Vec::new();
         let (mut identical, mut bailed) = (0usize, 0usize);
         for (index, (path, source)) in PY_FIXTURES.iter().enumerate() {
-            let bytes = source.as_bytes();
-            let mut variants: Vec<Vec<u8>> = Vec::new();
-            for keep in [1usize, 3, 7, 16, 40] {
-                variants.push(bytes[..bytes.len() * keep / 100].to_vec());
-            }
-            for pos in (0..bytes.len()).step_by(23) {
-                let mut mutated = bytes.to_vec();
-                mutated[pos] = b'!';
-                variants.push(mutated);
-                let mut mutated = bytes.to_vec();
-                mutated[pos] = b'\n';
-                variants.push(mutated);
-            }
-            for variant in &variants {
+            super::support::fixture_mutations(source.as_bytes(), |variant| {
                 match check_py(path, variant) {
                     Ok(true) => identical += 1,
                     Ok(false) => bailed += 1,
@@ -2213,7 +2226,8 @@ def handler(rows):
                         String::from_utf8_lossy(variant)
                     )),
                 }
-            }
+                true
+            });
         }
         eprintln!(
             "python mutations: {identical} identical, {bailed} bailed, {} differing",
@@ -2817,33 +2831,14 @@ macro_rules! build {
     #[ignore = "mutation differential oracle"]
     fn differential_oracle_rust_mutations() {
         let mut failures = Vec::new();
-        let all: Vec<(&str, &str)> = RS_FIXTURES
-            .iter()
-            .chain(RS_FIXTURES_MORE.iter())
-            .copied()
-            .collect();
-        for (index, (path, source)) in all.iter().enumerate() {
-            let bytes = source.as_bytes();
-            let mut variants: Vec<Vec<u8>> = Vec::new();
-            for keep in [1usize, 3, 7, 16, 40] {
-                variants.push(bytes[..bytes.len() * keep / 100].to_vec());
-            }
-            for pos in (0..bytes.len()).step_by(23) {
-                let mut mutated = bytes.to_vec();
-                mutated[pos] = b'!';
-                variants.push(mutated);
-                let mut mutated = bytes.to_vec();
-                mutated[pos] = b'\n';
-                variants.push(mutated);
-            }
-            for variant in &variants {
+        let all = RS_FIXTURES.iter().chain(RS_FIXTURES_MORE);
+        for (index, (path, source)) in all.enumerate() {
+            super::support::fixture_mutations(source.as_bytes(), |variant| {
                 if let Err(diff) = check_rs(path, variant) {
                     failures.push(format!("fixture {index}: {diff}"));
-                    if failures.len() >= 20 {
-                        break;
-                    }
                 }
-            }
+                failures.len() < 20
+            });
             if failures.len() >= 20 {
                 break;
             }

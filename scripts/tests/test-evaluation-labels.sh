@@ -183,7 +183,11 @@ with tempfile.TemporaryDirectory(prefix="evaluation-labels.", dir=repo / ".cache
     report = json.loads((final_evidence / "report.json").read_text())
     public = json.loads((final_evidence / "public-report.json").read_text())
     assert public["manifest_sha256"] == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-    assert public["binary_sha256"] == hashlib.sha256(binary.read_bytes()).hexdigest()
+    binary_hash = hashlib.sha256()
+    with binary.open("rb") as stream:
+        for block in iter(lambda: stream.read(65536), b""):
+            binary_hash.update(block)
+    assert public["binary_sha256"] == binary_hash.hexdigest()
     assert public["corpora"] == report["corpora"] and json.dumps(str(root))[1:-1] not in json.dumps(public)
     assert report["exposure"]["silphscope"]["first_evaluation"]
     for arm in ("find-text", "find-json"):

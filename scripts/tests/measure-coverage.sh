@@ -16,5 +16,6 @@ export CARGO_LLVM_COV_TARGET_DIR="${target}" CARGO_LLVM_COV_BUILD_DIR="${build}"
 bash scripts/utils/check-build-space.sh $((4 * 1024 * 1024))
 flags=(--summary-only)
 [[ "$*" != --missing ]] || flags+=(--show-missing-lines)
+export RAYON_NUM_THREADS=1
 exec cargo llvm-cov --locked "${flags[@]}" \
   --ignore-filename-regex '(tests\.rs|/tests/|golden\.rs|testdir\.rs|query/benchmark\.rs)'

@@ -152,6 +152,12 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
     build = ('BINARY="$(cargo build --release --locked --bin silphscope --message-format=json -q \\\n'
              '  | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh")"')
     assert source.count(build) == 1
+    # This isolated copy tests paths and evidence. Keep real warmup, repeated
+    # measurement and preparation, without waiting for a quiet timing window.
+    trials = "hyperfine -N --warmup 3 --runs 15"
+    settle = "      sleep 2\n"
+    assert source.count(trials) == source.count(settle) == 1
+    source = source.replace(trials, "hyperfine -N --warmup 1 --runs 2").replace(settle, "")
     measured_runner = project / "scripts/benchmarks/run-benchmarks.sh"
     measured_runner.write_text(source.replace(build, 'BINARY="${PERFORMANCE_TEST_BINARY}"', 1))
     environment["PERFORMANCE_TEST_BINARY"] = str(binary)
@@ -189,6 +195,7 @@ with tempfile.TemporaryDirectory(prefix="performance-corpora.", dir=repo / ".cac
             assert input_root == invocation / directory
             assert (snapshot / "main.rs").read_text() == content
         assert len(list(identity.parent.glob("*.full.time"))) == 4
+        assert len(list(evidence_dir.glob("timing-*.json.????????"))) == 8
     git_tools = work / "git-tools"
     git_tools.mkdir()
     git_probe = work / "graphify-git-context.tsv"

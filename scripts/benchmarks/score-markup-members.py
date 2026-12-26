@@ -4,7 +4,7 @@ Usage: score-markup-members.py BINARY ROOT USES razor|xaml
 """
 
 import collections
-import concurrent.futures
+import itertools
 import json
 import os
 import re
@@ -21,32 +21,35 @@ MARKUP, FORMS = {
 TYPE = re.compile(r"\b(?:class|record(?: struct)?|interface|struct|enum)\s+(\w+)")
 
 
-def owner(path, line):
-    """The innermost type around a declaration, else the markup file itself."""
+def declarations(path, lines):
+    """Match requested declaration lines to the innermost type in one pass."""
     found, depth = [(os.path.basename(path).split(".")[0], 0)] if path.endswith(MARKUP) else [], 0
+    owners = {}
     with open(os.path.join(ROOT, path), encoding="utf-8-sig") as text:
         for at, written in enumerate(text, 1):
             named = TYPE.search(written)
             if named and not written.strip().startswith(("//", "*")):
                 found.append((named.group(1), depth))
-            if at == line:
-                return found[-1][0] if found else None
+            if at in lines:
+                owners[at] = found[-1][0] if found else None
+                if len(owners) == len(lines):
+                    break
             depth += written.count("{") - written.count("}")
             while len(found) > 1 and "}" in written and depth <= found[-1][1]:
                 found.pop()
-    return None
+    return owners
 
 
-def ask(member):
-    path, line, name = member
-    command = [BINARY, "show", f"{path}::{owner(path, line)}.{name}", "--all", "--json", "--budget", "40000", "-C", ROOT]
+def ask(member, owner):
+    path, _, name = member
+    command = [BINARY, "show", f"{path}::{owner}.{name}", "--all", "--json", "--budget", "40000", "-C", ROOT]
     answer = subprocess.run(command, capture_output=True, text=True, check=False).stdout
     found = collections.defaultdict(set)
     for row in map(json.loads, answer.splitlines()):
         if row.get("t") == "edge" and row.get("path", "").endswith(MARKUP):
             lines = [row["line"], *map(int, re.findall(r"\d+", str(row.get("also", ""))))]
             found[row["path"]].update((at, row["conf"]) for at in lines)
-    return member, found
+    return found
 
 
 # (file, line, name) of the declaration -> (source, holder) -> lines
@@ -58,8 +61,12 @@ with open(USES, encoding="utf-8") as rows:
             wanted[path, int(at), name][source, holder].add(int(line))
 
 counts, wrong, missed = collections.Counter(), [], []
-with concurrent.futures.ThreadPoolExecutor(3) as pool:
-    for member, found in pool.map(ask, sorted(wanted)):
+os.environ["RAYON_NUM_THREADS"] = "1"
+for path, group in itertools.groupby(sorted(wanted), key=lambda member: member[0]):
+    members = list(group)
+    owners = declarations(path, {line for _, line, _ in members})
+    for member in members:
+        found = ask(member, owners.get(member[1]))
         stated = collections.defaultdict(set)
         for (source, holder), lines in sorted(wanted[member].items()):
             stated[source] |= lines

@@ -1097,23 +1097,11 @@ mod tests {
 
     #[test]
     fn damaged_scripts_never_stop_the_extraction() -> io::Result<()> {
-        use rayon::prelude::*;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/resolve/bash-idioms");
         for path in ["bin/main", "lib/tool.sh", "test/tool.bats"] {
             let source = std::fs::read_to_string(root.join(path))?;
-            let mut damaged: Vec<String> = Vec::new();
-            for at in 0..source.len() {
-                damaged.push(source[..at].to_owned());
-                for replacement in ["\"", "'", "`", "$", "${", "$(", "\\", "\u{e9}", "\n"] {
-                    damaged.push(format!(
-                        "{}{replacement}{}",
-                        &source[..at],
-                        &source[at + 1..]
-                    ));
-                }
-            }
-            damaged.par_iter().for_each(|text| {
+            let check = |text: &str| {
                 for reference in &facts(path, text).refs {
                     let argument = reference
                         .qualifier
@@ -1128,7 +1116,19 @@ mod tests {
                         );
                     }
                 }
-            });
+            };
+            let mut damaged = String::with_capacity(source.len() + 1);
+            for (at, ch) in source.char_indices() {
+                check(&source[..at]);
+                damaged.clear();
+                damaged.push_str(&source[..at]);
+                for replacement in ["\"", "'", "`", "$", "${", "$(", "\\", "\u{e9}", "\n"] {
+                    damaged.truncate(at);
+                    damaged.push_str(replacement);
+                    damaged.push_str(&source[at + ch.len_utf8()..]);
+                    check(&damaged);
+                }
+            }
         }
         Ok(())
     }

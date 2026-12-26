@@ -12,6 +12,9 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
+if [[ "${OPAMJOBS:-}" != 1 ]]; then export OPAMJOBS=2; fi
+if [[ "${OPAMDOWNLOADJOBS:-}" != 1 ]]; then export OPAMDOWNLOADJOBS=2; fi
+if [[ "${DUNE_JOBS:-}" != 1 ]]; then export DUNE_JOBS=2; fi
 (( $# > 0 )) || { echo "usage: measure-ocaml-oracle.sh CORPUS_OR_DIRECTORY..." >&2; exit 2; }
 [[ -n "$(command -v opam)" && -n "$(command -v dune)" ]] || { echo "measure-ocaml-oracle.sh: opam and dune are required" >&2; exit 1; }
 cd "${REPO_ROOT}"

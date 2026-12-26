@@ -28,6 +28,8 @@ WORK="$(mktemp -d "${REPO_ROOT}/.cache/beam-oracle/run.XXXXXXXX")"
 readonly WORK
 echo "evidence: ${WORK}" >&2
 export MIX_HOME="${WORK}/mix" HEX_HOME="${WORK}/hex" MIX_ENV=test
+# Earlier flags set the default without overriding a smaller explicit scheduler count.
+export ERL_AFLAGS="+S 2:2 ${ERL_AFLAGS:-}"
 
 for corpus in "$@"; do
   root="${corpus}"

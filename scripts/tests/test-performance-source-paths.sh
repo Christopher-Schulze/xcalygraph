@@ -137,6 +137,12 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
              '  | bash "${REPO_ROOT}/scripts/utils/cargo-artifact.sh")"')
     cleanup = '    rm -rf "${copy}" "${copy_index}"'
     assert source.count(build) == 1 and source.count(cleanup) == 1
+    # This isolated copy tests paths and evidence. Keep real warmup, repeated
+    # measurement and preparation, without waiting for a quiet timing window.
+    trials = "hyperfine -N --warmup 3 --runs 15"
+    settle = "      sleep 2\n"
+    assert source.count(trials) == source.count(settle) == 1
+    source = source.replace(trials, "hyperfine -N --warmup 1 --runs 2").replace(settle, "")
     measured_runner = project / "scripts/benchmarks/run-benchmarks.sh"
     measured_runner.write_text(source.replace(build, 'BINARY="${PERFORMANCE_TEST_BINARY}"', 1)
                                .replace(cleanup, '    : # Retain the exclusively test-owned copy for inspection.', 1))
@@ -148,6 +154,7 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
     end = measured.stdout.find(b" (identity.tsv and measurement artifacts)", start)
     assert start >= 0 and end >= 0, measured.stdout
     run = Path(os.fsdecode(measured.stdout[start + len(b"evidence: "):end]))
+    assert len(list(run.glob("timing-*.json.????????"))) == 4
     copied = run / "copy-1"
     ignored_copy = run / "copy-2"
     path_only_copy = run / "copy-3"
@@ -174,7 +181,7 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
     assert (copied / "aaa-ignored.rs").read_bytes() == b"pub fn ignored() {}\n"
     assert (copied / "testdata/fixture.rs").read_bytes() == b"pub fn fixture() {}\n"
     assert (copied / "id_rsa.rs").read_bytes() == b"pub fn sensitive() {}\n"
-    assert len((copied / "large.rs").read_bytes()) == 8 * 1024 * 1024 + len(b"pub fn large() {}\n")
+    assert (copied / "large.rs").stat().st_size == 8 * 1024 * 1024 + len(b"pub fn large() {}\n")
     for path in ("testdata/fixture.rs", "id_rsa.rs", "large.rs"):
         query = subprocess.run([str(binary), "show", "--json", "--read-only", "-b", "65536", "-d", "0",
                                 "-C", str(copied), "--index-dir", str(run / "index-copy-1"), "--", path],
@@ -185,7 +192,7 @@ with tempfile.TemporaryDirectory(prefix="performance-source-paths.", dir=repo / 
     assert (ignored_copy / "only-ignored.rs").read_bytes() == b"pub fn ignored_only() {}\n"
     assert (path_only_copy / "testdata/fixture.rs").read_bytes() == b"pub fn fixture() {}\n"
     assert (path_only_copy / "id_rsa.rs").read_bytes() == b"pub fn sensitive() {}\n"
-    assert len((path_only_copy / "large.rs").read_bytes()) == 8 * 1024 * 1024 + len(b"pub fn large() {}\n")
+    assert (path_only_copy / "large.rs").stat().st_size == 8 * 1024 * 1024 + len(b"pub fn large() {}\n")
     expected = {Path(odd), Path("decoy.txt"), Path("aaa-ignored.rs"), Path("testdata/fixture.rs"),
                 Path("id_rsa.rs"), Path("large.rs"), Path(".silphscopeignore")}
     assert {path.relative_to(copied) for path in copied.rglob("*") if path.is_file()} == expected

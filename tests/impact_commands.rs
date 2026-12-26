@@ -128,19 +128,6 @@ fn decode_text_escapes(text: &str) -> io::Result<String> {
     Ok(output)
 }
 
-fn execute(root: &Path, fixture: &Path, command: &str) -> io::Result<Output> {
-    let mut shell = support::command("sh", fixture);
-    // The build cache of the host: with one below the fixture home `go test` compiles the standard
-    // library again.
-    let cache = std::process::Command::new("go")
-        .args(["env", "GOCACHE"])
-        .output()?;
-    if cache.status.success() {
-        shell.env("GOCACHE", String::from_utf8_lossy(&cache.stdout).trim());
-    }
-    shell.arg("-c").arg(command).current_dir(root).output()
-}
-
 #[test]
 fn nested_go_test_commands_run_from_the_query_root_with_spaces_and_quotes() -> TestResult {
     let fixture = TempDir::new("impact-go-commands")?;
@@ -191,8 +178,27 @@ fn nested_go_test_commands_run_from_the_query_root_with_spaces_and_quotes() -> T
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
+    // The gate already exports the host cache. Resolve it once for a direct test.
+    let cache = if let Some(cache) = std::env::var_os("GOCACHE") {
+        cache
+    } else {
+        let cache = std::process::Command::new("go")
+            .args(["env", "GOCACHE"])
+            .output()?;
+        if !cache.status.success() {
+            return Err(
+                io::Error::other(String::from_utf8_lossy(&cache.stderr).into_owned()).into(),
+            );
+        }
+        std::ffi::OsString::from(String::from_utf8_lossy(&cache.stdout).trim())
+    };
     for command in commands {
-        let output = execute(&root, &fixture.0, &command)?;
+        let output = support::command("sh", &fixture.0)
+            .env("GOCACHE", &cache)
+            .arg("-c")
+            .arg(&command)
+            .current_dir(&root)
+            .output()?;
         assert!(
             output.status.success(),
             "{command}\n{}\n{}",
@@ -234,7 +240,11 @@ fn nested_cargo_test_commands_use_manifests_and_run_multiple_tests() -> TestResu
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
-    let output = execute(&root, &fixture.0, &commands[0])?;
+    let output = support::command("sh", &fixture.0)
+        .arg("-c")
+        .arg(&commands[0])
+        .current_dir(&root)
+        .output()?;
     assert!(
         output.status.success(),
         "{}\n{}\n{}",

@@ -239,7 +239,16 @@ source "${REPO_ROOT}/scripts/benchmarks/output-writer.sh"
 start_output_writer "${WORK}/results.txt"
 readonly BENCHMARK_HOME="${WORK}/home"
 mkdir -p "${BENCHMARK_HOME}"
-printf 'binary_sha256\t%s\n' "$(python3 -I -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "${BINARY}")" > "${WORK}/identity.tsv"
+python3 -I - "${BINARY}" > "${WORK}/identity.tsv" <<'PYTHON'
+import hashlib
+import sys
+
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as stream:
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+print("binary_sha256\t" + digest.hexdigest())
+PYTHON
 
 case "$(uname -s)" in
   Darwin) time_command=(/usr/bin/time -l) ;;

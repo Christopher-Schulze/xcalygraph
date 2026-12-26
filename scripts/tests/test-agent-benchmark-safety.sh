@@ -18,6 +18,13 @@ import subprocess
 import sys
 import tempfile
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 repo = Path(sys.argv[1])
 target = Path(os.environ.get("CARGO_TARGET_DIR", repo / "target"))
 if not target.is_absolute():
@@ -108,7 +115,7 @@ printf '%s\0' "$first" "$second" "$home1" "$home2"
     (foreign / "silphscope").symlink_to(foreign_binary)
     info = captured.lstat()
     identity = work / "binding-identity.json"
-    identity.write_text(json.dumps({"binary_sha256": hashlib.sha256(captured.read_bytes()).hexdigest(),
+    identity.write_text(json.dumps({"binary_sha256": file_sha256(captured),
                                     "skill_sha256": hashlib.sha256((repo / "skills/silphscope/SKILL.md").read_bytes()).hexdigest(),
                                     "binary_stat": [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
                                                     info.st_ctime_ns, stat.S_IMODE(info.st_mode), info.st_nlink]}))
@@ -203,7 +210,7 @@ printf '%s\0' "$home"
     first = capture_binary(first_binary)
     assert first.returncode == 0, first.stderr
     first_identity = json.loads(first.stdout)
-    assert first_identity["binary_sha256"] == hashlib.sha256(first_binary.read_bytes()).hexdigest()
+    assert first_identity["binary_sha256"] == file_sha256(first_binary)
     assert first_identity["skill_sha256"] == hashlib.sha256((root / "skills/silphscope/SKILL.md").read_bytes()).hexdigest()
     assert first_identity["profile"] == "debug" and len(first_identity["source"]["source"]) == 64
     assert subprocess.check_output([str(first_binary)], text=True).startswith("FIRST ")
@@ -214,9 +221,9 @@ printf '%s\0' "$home"
     assert second.returncode == 0, second.stderr
     assert subprocess.check_output([str(second_binary)], text=True).startswith("OTHER ")
     assert json.loads(second.stdout)["source"]["source"] != first_identity["source"]["source"]
-    preserved = hashlib.sha256(first_binary.read_bytes()).digest()
+    preserved = file_sha256(first_binary)
     conflict = capture_binary(first_binary)
-    assert conflict.returncode != 0 and hashlib.sha256(first_binary.read_bytes()).digest() == preserved
+    assert conflict.returncode != 0 and file_sha256(first_binary) == preserved
     unguarded = subprocess.run(["bash", str(capture), "--debug", str(work / "unguarded")], cwd=root,
                                env=capture_env, capture_output=True, text=True)
     assert unguarded.returncode != 0 and "verification lock is required" in unguarded.stderr

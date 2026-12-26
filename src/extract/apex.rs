@@ -1729,10 +1729,15 @@ mod tests {
         let text = include_str!(
             "../../tests/fixtures/resolve/apex-names/force-app/main/default/classes/Desk.cls"
         );
+        let suffix = "(".repeat(300);
+        let mut damaged = String::with_capacity(text.len() + suffix.len());
         for (at, _) in text.char_indices() {
+            damaged.clear();
+            damaged.push_str(&text[..at]);
+            damaged.push_str(&suffix);
             extract(&text[..at]);
             extract(&text[at..]);
-            extract(&format!("{}{}", &text[..at], "(".repeat(300)));
+            extract(&damaged);
         }
         for sign in [
             "(", "[", "{", "a.", "-", "!", "if(", "new A<", "? ", "class A{", "A<", "A<A,", "a.b(",

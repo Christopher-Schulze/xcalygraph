@@ -882,7 +882,7 @@ mod tests {
         let text = "{% extends 'a' %}{% block b %}{{ c('d')|e }}{% raw %}{{ f }}{% endraw %}{# g #}{% macro h(i=[1, 2]) %}{% call(j) k(l) %}{% endcall %}{% endmacro %}{% set m %}n{% endset %}";
         for end in 0..=text.len() {
             for part in [&text[..end], &text[end..]] {
-                summary(part);
+                add(part, true, &mut Facts::default());
                 page(part);
             }
         }
@@ -895,8 +895,9 @@ mod tests {
             "{{ a(",
             "{#",
         ] {
-            summary(&part.repeat(20_000));
-            page(&part.repeat(20_000));
+            let repeated = part.repeat(20_000);
+            add(&repeated, true, &mut Facts::default());
+            page(&repeated);
         }
     }
 }

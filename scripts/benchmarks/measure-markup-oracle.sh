@@ -16,6 +16,7 @@ if (( $# < 2 )) || [[ "$1" != razor && "$1" != xaml ]]; then
   exit 2
 fi
 readonly LANGUAGE="$1"
+if [[ "${DOTNET_PROCESSOR_COUNT:-}" != 1 ]]; then export DOTNET_PROCESSOR_COUNT=2; fi
 shift
 sdk="${DOTNET_ROOT:-/opt/homebrew/opt/dotnet/libexec}"
 [[ -x "${sdk}/dotnet" ]] || { echo "measure-markup-oracle.sh: no .NET SDK (set DOTNET_ROOT)" >&2; exit 1; }

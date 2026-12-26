@@ -11,6 +11,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
+if [[ "${GOMAXPROCS:-}" != 1 ]]; then export GOMAXPROCS=2; fi
 (( $# == 1 )) || { echo "usage: measure-terraform-oracle.sh CORPUS_OR_DIRECTORY" >&2; exit 2; }
 root="$1"
 if [[ ! -d "${root}" ]]; then

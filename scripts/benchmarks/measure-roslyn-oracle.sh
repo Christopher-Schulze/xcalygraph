@@ -12,6 +12,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
+if [[ "${DOTNET_PROCESSOR_COUNT:-}" != 1 ]]; then export DOTNET_PROCESSOR_COUNT=2; fi
 (( $# > 0 )) || { echo "usage: measure-roslyn-oracle.sh CORPUS_OR_DIRECTORY..." >&2; exit 2; }
 sdk="${DOTNET_ROOT:-/opt/homebrew/opt/dotnet/libexec}"
 roslyn="$(find -L "${sdk}/sdk" -type d -path '*/Roslyn/bincore' 2>/dev/null | sort | tail -n 1)"
@@ -255,7 +256,7 @@ IEnumerable<string> Places(ISymbol symbol) {
   }
 }
 CSHARP
-if ! "${sdk}/dotnet" build "${WORK}/oracle" -c Release -o "${WORK}/oracle/out" > "${WORK}/build.log" 2>&1; then
+if ! "${sdk}/dotnet" build "${WORK}/oracle" -c Release -o "${WORK}/oracle/out" -nodeReuse:false -p:UseSharedCompilation=false > "${WORK}/build.log" 2>&1; then
   echo "measure-roslyn-oracle.sh: the oracle does not build, see ${WORK}/build.log" >&2
   exit 1
 fi

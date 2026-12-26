@@ -46,7 +46,11 @@ environment = dict(os.environ, HOME=str(work / "home"), TMPDIR=str(work / "tmp")
 environment.pop("SILPHSCOPE_INDEX_DIR", None)
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 def invoke(binary):
     started = time.monotonic_ns()

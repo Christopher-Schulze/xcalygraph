@@ -54,6 +54,13 @@ TIME = ["/usr/bin/time", "-l"] if sys.platform == "darwin" else None
 COUNTERS = {"rss": r"(\d+)\s+maximum resident set size", "footprint": r"(\d+)\s+peak memory footprint",
             "instructions": r"(\d+)\s+instructions retired"}
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 def measured(tag, index, command, root, allowed=None):
     environment = dict(os.environ, HOME=home, SILPHSCOPE_INDEX_DIR=index)
     full = [binaries[tag], *command, "-C", root]
@@ -184,7 +191,7 @@ manifest_file = open(os.path.join(output, "manifest.tsv"), "w")
 manifest_file.write("root\tfiles\tbytes\tlargest\tload_before\tload_after\n")
 print("root\tmetric\tstat\told\tnew\tratio\tverdict\tload")
 for tag, binary in binaries.items():
-    print(f"{tag} binary size {os.path.getsize(binary)} sha256 {hashlib.sha256(open(binary, 'rb').read()).hexdigest()}", file=sys.stderr)
+    print(f"{tag} binary size {os.path.getsize(binary)} sha256 {file_sha256(binary)}", file=sys.stderr)
     report.write(f"-\tbinary_{tag}\tbytes\t{os.path.getsize(binary)}\t\t\t\t\n")
 for root in args.roots:
     root = os.path.abspath(root)
@@ -273,7 +280,7 @@ for root in args.roots:
                     statistics.median(sizes["new"]) / max(statistics.median(sizes["old"]), 1), "-", load)
             with open(target, "wb") as handle:
                 handle.write(original)
-            if hashlib.sha256(open(target, "rb").read()).hexdigest() != digest:
+            if file_sha256(target) != digest:
                 sys.exit("compare-binaries.sh: edited copy not restored")
         shutil.rmtree(copy, ignore_errors=True)
     manifest_file.write(f"{root}\t{files}\t{total}\t{largest}\t{load_before:.1f}\t{os.getloadavg()[0]:.1f}\n")

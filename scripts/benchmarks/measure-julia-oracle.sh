@@ -12,6 +12,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
+if [[ "${JULIA_NUM_PRECOMPILE_TASKS:-}" != 1 ]]; then export JULIA_NUM_PRECOMPILE_TASKS=2; fi
 (( $# > 0 )) || { echo "usage: measure-julia-oracle.sh CORPUS_OR_DIRECTORY..." >&2; exit 2; }
 [[ -n "$(command -v julia)" ]] || { echo "measure-julia-oracle.sh: Julia is required" >&2; exit 1; }
 cd "${REPO_ROOT}"

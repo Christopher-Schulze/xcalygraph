@@ -2414,8 +2414,7 @@ class Box(Base[Disk], kind=1):
 name = lambda self, path, factory=None: Box(path, factory)
 "#;
 
-    /// The recorded values of a file.
-    fn values(source: &[u8]) -> String {
+    fn extract(source: &[u8]) -> crate::domain::facts::Facts {
         let record = FileRecord {
             path: "case.py".into(),
             file_type: Some(FileType::Python),
@@ -2425,36 +2424,38 @@ name = lambda self, path, factory=None: Box(path, factory)
             hash: 0,
             role: Role::Src,
         };
-        let facts = crate::extract::extract(&record, source);
-        let identities = facts.source_identities.iter().flatten();
-        identities
-            .filter(|item| {
-                matches!(
-                    item.kind,
-                    SourceIdentityKind::PythonTypes | SourceIdentityKind::PythonLocals
-                )
-            })
-            .map(|item| item.identity.as_str())
-            .collect()
+        crate::extract::extract(&record, source)
     }
 
     /// Truncated, shortened and extended sources end, and so do deep ones.
     #[test]
     fn damaged_and_deep_sources_end() {
-        assert!(values(SOURCE.as_bytes()).contains("self._disk"));
         let source = SOURCE.as_bytes();
+        let facts = extract(source);
+        assert!(facts.source_identities.iter().flatten().any(|item| {
+            matches!(
+                item.kind,
+                SourceIdentityKind::PythonTypes | SourceIdentityKind::PythonLocals
+            ) && item.identity.contains("self._disk")
+        }));
+        let mut changed = Vec::with_capacity(source.len() + 8);
         for at in 0..source.len() {
-            values(&source[..at]);
-            let mut shorter = source.to_vec();
-            shorter.remove(at);
-            values(&shorter);
+            extract(&source[..at]);
+            changed.clear();
+            changed.extend_from_slice(&source[..at]);
+            changed.extend_from_slice(&source[at + 1..]);
+            extract(&changed);
         }
         for at in (0..source.len()).step_by(17) {
+            changed.clear();
+            changed.extend_from_slice(&source[..at]);
             for piece in [
                 "lambda ", ",", "=", ":", "(", "]", "*", " if ", " for ", "\n",
             ] {
-                let (front, back) = source.split_at(at);
-                values(&[front, piece.as_bytes(), back].concat());
+                changed.truncate(at);
+                changed.extend_from_slice(piece.as_bytes());
+                changed.extend_from_slice(&source[at..]);
+                extract(&changed);
             }
         }
         // Debug frames are many times larger than the ones of a release build.
@@ -2470,12 +2471,12 @@ name = lambda self, path, factory=None: Box(path, factory)
             ];
             for (open, close) in brackets {
                 let text = format!("x = {}1{}\n", open.repeat(deep), close.repeat(deep));
-                values(text.as_bytes());
+                extract(text.as_bytes());
             }
             let nested: String = (0..deep)
                 .map(|at| format!("{}if x:\n", " ".repeat(at)))
                 .collect();
-            values(nested.as_bytes());
+            extract(nested.as_bytes());
         });
         assert!(deep.is_ok_and(|thread| thread.join().is_ok()));
     }

@@ -13,7 +13,7 @@ done
 readonly TARGET="x86_64-unknown-linux-gnu"
 export CARGO_BUILD_WARNINGS=deny
 bash scripts/utils/check-build-space.sh --profile debug
-cargo-zigbuild clippy --locked --all-targets --target "${TARGET}" -- -D warnings
+cargo-zigbuild clippy --locked --all-targets --jobs 1 --target "${TARGET}" -- -D warnings
 for features in "" lang-bash lang-javascript lang-typescript; do
   cargo-zigbuild check --locked --no-default-features --features "${features}" --bin silphscope --target "${TARGET}"
 done

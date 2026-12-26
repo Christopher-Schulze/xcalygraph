@@ -35,6 +35,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
+if [[ "${GOMAXPROCS:-}" != 1 ]]; then export GOMAXPROCS=2; fi
+if [[ "${RAYON_NUM_THREADS:-}" != 1 ]]; then export RAYON_NUM_THREADS=2; fi
 readonly TOOLS="${SCIP_TOOLS:-${HOME}/.local/share/scip-tools}"
 (( $# > 0 )) || { echo "usage: measure-edge-oracle.sh [--sites] CORPUS..." >&2; exit 2; }
 PATH="${TOOLS}:${PATH}"
@@ -697,6 +699,13 @@ def python_sites(binary, repo):
     import subprocess
     import tempfile
 
+    def file_sha256(path):
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     work = Path(edges_path).parent
     root = work / corpus
     def artifact(suffix):
@@ -718,7 +727,7 @@ def python_sites(binary, repo):
         if path.is_file():
             name = path.relative_to(root).as_posix()
             item = files.get(name)
-            if (not item or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]
+            if (not item or file_sha256(path) != item["sha256"]
                     or bool(path.stat().st_mode & 0o111) != item["executable"]):
                 raise SystemExit(f"{corpus}: source mismatch at {name}")
             actual.add(name)
@@ -940,9 +949,9 @@ def python_sites(binary, repo):
             summary[kind, outcome] += 1
     provenance = {"revision": revision, "source_sha256": digest, "corpus": corpus,
                   "compiler": index["metadata"]["tool_info"], "python": sys.version.split()[0],
-                  "scip_sha256": hashlib.sha256(Path(scip_path).read_bytes()).hexdigest(),
+                  "scip_sha256": file_sha256(scip_path),
                   "scorer_sha256": hashlib.sha256((repo / "scripts/benchmarks/measure-edge-oracle.sh").read_bytes()).hexdigest(),
-                  "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
+                  "binary_sha256": file_sha256(binary),
                   "documents": len(indexed), "queries": len(grouped), "budget": 600}
     with artifact("sites.json").open("x") as output:
         json.dump(provenance, output, sort_keys=True)

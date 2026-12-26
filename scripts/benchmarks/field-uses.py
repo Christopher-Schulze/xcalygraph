@@ -5,8 +5,8 @@ Usage: field-uses.py ROOT BINARY COUNT
 Used by measure-field-oracle.sh."""
 
 import collections
-import concurrent.futures
 import json
+import os
 import pathlib
 import random
 import re
@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 root, binary, count = pathlib.Path(sys.argv[1]).resolve(), sys.argv[2], int(sys.argv[3])
+os.environ.update(GOMAXPROCS="1", RAYON_NUM_THREADS="1")
 fields = []
 for path in sorted(root.rglob("*.go")):
     owner = None
@@ -44,13 +45,11 @@ def text(place):
     return (root / place[0]).read_text(encoding="utf-8", errors="replace").split("\n")[place[1] - 1].strip()[:100]
 
 
-with concurrent.futures.ThreadPoolExecutor(3) as pool:
-    known = list(pool.map(references, fields))
-if fields and not any(known):
-    sys.exit("field-uses.py: gopls names no reference at all")
 verdicts = collections.Counter()
 wanted = found = 0
-for (_, _, owner, name), places in zip(fields, known):
+for field in fields:
+    places = references(field)
+    _, _, owner, name = field
     answer = subprocess.run([binary, "show", f"{owner}.{name}", "-C", str(root), "--json", "--all", "-b", "100000"], capture_output=True, text=True, check=False)
     shown = {}
     for line in answer.stdout.split("\n"):
@@ -66,6 +65,8 @@ for (_, _, owner, name), places in zip(fields, known):
     wanted, found = wanted + len(places), found + len(places) - len(missed)
     for place in missed[:2]:
         print(f"missed {owner}.{name} {place[0]}:{place[1]} | {text(place)}")
+if fields and not wanted:
+    sys.exit("field-uses.py: gopls names no reference at all")
 print(f"{root.name}: fields {len(fields)}, places {wanted}, found {found} ({found * 100 / max(wanted, 1):.1f}%), "
       f"exact right {verdicts['exact', True]} wrong {verdicts['exact', False]}, "
       f"inferred right {verdicts['inferred', True]} wrong {verdicts['inferred', False]}")
