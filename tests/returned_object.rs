@@ -159,6 +159,64 @@ fn python_exits_keep_inner_cleanup_first_and_skip_sibling_scopes() -> io::Result
 }
 
 #[test]
+fn returned_receiver_keeps_handler_actions_and_bare_rethrow() -> io::Result<()> {
+    let code = "async def send(stream):\n    reply = await acquire()\n    try:\n        if not stream:\n            await reply.read()\n        return reply\n    except BaseException:\n        # Release before propagating.\n        await reply.close()\n        raise\n";
+    let answer = card("send", code, &["--all"])?;
+    let events = answer
+        .lines()
+        .find(|line| line.starts_with("value "))
+        .unwrap_or_default();
+    for piece in [
+        "sites reply",
+        "reply = await acquire()",
+        "try: if not stream: await reply.read()",
+        "try: return reply",
+        "except BaseException: await reply.close()",
+        "except BaseException: raise",
+    ] {
+        assert!(events.contains(piece), "{piece}: {answer}");
+    }
+    let changed = code.replace("reply.close()", "other.close()");
+    assert!(!card("send", &changed, &["--all"])?.contains("sites reply"));
+    let finalizer = code
+        .replace("except BaseException:", "finally:")
+        .replace("        raise\n", "");
+    let json = card("send", &finalizer, &["--json", "--all"])?;
+    assert!(json.contains("finally: await reply.close()"), "{json}");
+    let annotated = code.replace("    reply =", "    reply: Reply\n    reply =");
+    let answer = card("send", &annotated, &["--all"])?;
+    assert!(
+        answer.contains("sites reply") && !answer.contains("reply: Reply"),
+        "{answer}"
+    );
+    let callers = format!("{code}\nasync def request():\n    return await send(False)\n");
+    let selected = card("flow.py:6", &callers, &["--all"])?;
+    let (before, after) = selected
+        .split_once("sites reply")
+        .ok_or_else(|| io::Error::other(selected.clone()))?;
+    assert!(
+        !before.contains("< request") && after.contains("< request"),
+        "{selected}"
+    );
+    Ok(())
+}
+
+#[test]
+fn returned_receiver_marks_partial_evidence_under_long_guards() -> io::Result<()> {
+    let code = "def open_one():\n    for key in choose(\n        first, second\n    ):\n        item = acquire(key)\n        try:\n            item.start()\n            return item\n        except Error:\n            item.stop()\n            raise\n";
+    let answer = card("open_one", code, &["--all"])?;
+    for piece in [
+        "sites item partial",
+        "for :2… item = acquire(key)",
+        "for :2… try: return item",
+        "for :2… except Error: item.stop()",
+    ] {
+        assert!(answer.contains(piece), "{answer}");
+    }
+    Ok(())
+}
+
+#[test]
 fn returned_object_separates_child_writes_from_rebinding() -> io::Result<()> {
     let code = "async def deliver(handler, hooks):\n    result = handler()\n    if pending(result):\n        result = await result\n    result.stream = Wrap(\n        result.stream, owner=result\n    )\n    for hook in hooks:\n        await hook(result)\n    if ready:\n        result.items[key] = data\n    else:\n        result.close()\n    def inner():\n        result = other()\n        return result\n    return result\n";
     let answer = card("deliver", code, &["--all"])?;

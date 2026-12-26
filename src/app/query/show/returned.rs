@@ -15,7 +15,7 @@ pub(super) struct Returned<'a> {
     detail: String,
 }
 
-// Keep the value evidence at the end of --all without parsing a second time.
+// Reuse the scope parse. A cited return gets its events before unrelated edges.
 pub(super) fn write_scopes<'a>(
     index: &'a Index,
     writer: &mut Writer,
@@ -123,7 +123,7 @@ pub(super) fn write_scopes<'a>(
                     }
                 });
             }
-            for site in statements {
+            for &site in &statements {
                 if let Some(detail) = exit_scope(site, source, line, &mut shown) {
                     rows.push((
                         line + site.start_position().row as u32,
@@ -137,7 +137,16 @@ pub(super) fn write_scopes<'a>(
             super::write_scope(writer, path, at, byte, &detail);
         }
     }
-    value
+    let value = value?;
+    if let Some(selected) = selected
+        && statements.iter().any(|site| {
+            site.kind() == "return_statement" && line + site.start_position().row as u32 == selected
+        })
+    {
+        value.write(writer);
+        return None;
+    }
+    Some(value)
 }
 
 // Only adjacent top-level guards. A call or an intervening write may change
@@ -423,10 +432,30 @@ fn events(statements: &[Node<'_>], source: &str, row: usize, start: usize) -> Op
         }
     }
     let word = returned?;
+    let render = |partial| event_list(statements, source, (row, start), word, partial);
+    render(false).or_else(|| {
+        if source.contains("except") || source.contains("finally") {
+            render(true)
+        } else {
+            None
+        }
+    })
+}
+
+fn event_list(
+    statements: &[Node<'_>],
+    source: &str,
+    origin: (usize, usize),
+    word: &str,
+    partial: bool,
+) -> Option<String> {
     let mut details = String::new();
     let mut interesting = false;
     for &site in statements {
-        let expr = site.named_child(0)?;
+        // A bare rethrow has no expression but is itself a relevant exit.
+        let expr = site
+            .named_child(0)
+            .or_else(|| (site.kind() == "raise_statement").then_some(site))?;
         let exit = matches!(site.kind(), "return_statement" | "raise_statement");
         let target = expr
             .child_by_field_name("left")
@@ -434,7 +463,11 @@ fn events(statements: &[Node<'_>], source: &str, row: usize, start: usize) -> Op
         let binds = target.is_some_and(|t| &source[t.byte_range()] == word);
         let child = target.is_some_and(|t| projection(t, source, word));
         let rhs = if target.is_some() {
-            expr.child_by_field_name("right")?
+            let Some(value) = expr.child_by_field_name("right") else {
+                // A standalone annotation does not bind the name.
+                continue;
+            };
+            value
         } else {
             expr
         };
@@ -451,11 +484,16 @@ fn events(statements: &[Node<'_>], source: &str, row: usize, start: usize) -> Op
         if !(exit || binds || child || passes || receiver) {
             continue;
         }
-        interesting |= child
-            || passes
-            || (binds && rhs.kind() == "await" && &source[call.byte_range()] == word);
+        if partial && !binds && !receiver && site.kind() != "return_statement" {
+            continue;
+        }
+        interesting |= !partial
+            && (child
+                || passes
+                || (binds && rhs.kind() == "await" && &source[call.byte_range()] == word));
         let text = source.get(site.byte_range())?;
-        if text.len() > 192 || text.contains(['\r', '\n']) && text.contains(['#', '\'', '"', '\\'])
+        let event = if text.len() > 192
+            || text.contains(['\r', '\n']) && text.contains(['#', '\'', '"', '\\'])
         {
             // A long error message is irrelevant to the exit. Never rewrite a literal.
             if site.kind() != "raise_statement" || passes || expr.kind() != "call" {
@@ -465,27 +503,18 @@ fn events(statements: &[Node<'_>], source: &str, row: usize, start: usize) -> Op
             if error.kind() != "identifier" {
                 return None;
             }
-            append(
-                &mut details,
-                site,
-                source,
-                (row, start),
-                &format!("raise {}(...)", &source[error.byte_range()]),
-            )?;
+            format!("raise {}(...)", &source[error.byte_range()])
         } else {
-            append(
-                &mut details,
-                site,
-                source,
-                (row, start),
-                &text.lines().map(str::trim).collect::<Vec<_>>().join(" "),
-            )?;
-        }
+            text.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+        };
+        let in_handler = append(&mut details, site, source, origin, &event, partial)?;
+        interesting |= receiver && in_handler;
         if details.len() > 1024 {
             return None;
         }
     }
-    interesting.then(|| format!("sites {word}{details}"))
+    let marker = if partial { " partial" } else { "" };
+    interesting.then(|| format!("sites {word}{marker}{details}"))
 }
 
 fn projection(mut target: Node<'_>, source: &str, word: &str) -> bool {
@@ -549,20 +578,30 @@ fn append(
     source: &str,
     (row, start): (usize, usize),
     text: &str,
-) -> Option<()> {
+    partial: bool,
+) -> Option<bool> {
     let mut parent = site.parent()?;
     let mut guards = Vec::new();
+    let mut in_handler = false;
     while parent.kind() != "function_definition" {
         if parent.kind() == "block" {
             let outer = parent.parent()?;
             if outer.kind() != "function_definition" {
-                let header = source
-                    .get(outer.start_byte()..parent.start_byte())?
-                    .trim_end();
+                in_handler |= matches!(outer.kind(), "except_clause" | "finally_clause");
+                let header = header_source(outer, source)?;
                 if header.len() > 100 || header.chars().any(char::is_control) {
-                    return None;
-                }
-                if outer.kind() == "else_clause" && outer.parent()?.kind() == "if_statement" {
+                    if !partial {
+                        return None;
+                    }
+                    guards.push(std::borrow::Cow::Owned(format!(
+                        "{} :{}…",
+                        outer.child(0)?.kind(),
+                        row + outer.start_position().row + 1
+                    )));
+                } else if !partial
+                    && outer.kind() == "else_clause"
+                    && outer.parent()?.kind() == "if_statement"
+                {
                     let branch = outer.parent()?;
                     let condition = branch.child_by_field_name("condition")?;
                     let test = source.get(condition.byte_range())?;
@@ -590,5 +629,5 @@ fn append(
         detail.push(' ');
     }
     detail.push_str(text);
-    Some(())
+    Some(in_handler)
 }
