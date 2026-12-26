@@ -91,6 +91,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
         || (language == FileType::Java && !source.contains("try"))
         || (language == FileType::C && !source.contains("goto"))
         || (language == FileType::Cpp && !source.contains("return"))
+        || (language == FileType::Ruby && !source.contains("ensure"))
         || (language == FileType::Rust && !source.contains("drop"))
         || (language == FileType::Bash
             && !source.contains("trap")
@@ -123,6 +124,9 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
             if node.start_position().row == row
                 && let Some(detail) = match (language, node.kind()) {
+                    (FileType::Ruby, _) if node.is_named() && !node.is_extra() => {
+                        writer.source(path).and_then(|text| ruby_ensure(node, text))
+                    }
                     (FileType::C, "goto_statement") | (FileType::Cpp, "return_statement") => writer
                         .source(path)
                         .and_then(|text| c::exit_scope(node, text)),
@@ -151,6 +155,79 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
         }
     }
+}
+
+// A callback in the last expression may execute long after ensure. Only
+// direct statements of the protected body share this source sequence.
+fn ruby_ensure(site: Node<'_>, source: &str) -> Option<String> {
+    let body = site.parent()?;
+    if !matches!(body.kind(), "begin" | "body_statement")
+        || body.has_error()
+        || matches!(site.kind(), "ensure" | "rescue" | "else")
+    {
+        return None;
+    }
+    let mut last = site;
+    let mut protected = true;
+    let mut siblings = std::iter::successors(site.next_named_sibling(), Node::next_named_sibling);
+    let clause = siblings.find(|n| {
+        match n.kind() {
+            "ensure" => return true,
+            "rescue" | "else" => protected = false,
+            _ if protected && !n.is_extra() => last = *n,
+            _ => {}
+        }
+        false
+    })?;
+    let at = |n: Node<'_>| n.start_position().row + 1;
+    let cite = |n: Node<'_>| format!(":{} {}", at(n), super::show::snippet(n, source));
+    let mut parts = Vec::new();
+    if body.kind() == "begin"
+        && let Some(arm) = body.parent()
+        && arm.kind() == "then"
+        && let Some(branch) = arm.parent()
+        && matches!(branch.kind(), "if" | "unless" | "elsif")
+    {
+        parts.push(format!(
+            "{} {}",
+            branch.kind(),
+            cite(branch.child_by_field_name("condition")?)
+        ));
+    }
+    if body.kind() == "begin"
+        && matches!(body.parent()?.kind(), "body_statement" | "begin" | "then")
+        && let Some(before) =
+            std::iter::successors(body.prev_named_sibling(), Node::prev_named_sibling)
+                .find(|v| !v.is_extra())
+    {
+        parts.push(format!("before {}", cite(before)));
+    }
+    parts.push(super::show::snippet(site, source));
+    if last != site {
+        parts.push(format!("last {}", cite(last)));
+    }
+    let mut cleanup = format!("ensure :{}", at(clause));
+    for (i, action) in clause
+        .named_children(&mut clause.walk())
+        .filter(|n| !n.is_extra())
+        .enumerate()
+    {
+        if i == 2 {
+            cleanup.push_str(" …");
+            break;
+        }
+        cleanup.push(' ');
+        cleanup.push_str(&cite(action));
+        if matches!(action.kind(), "if" | "unless")
+            && let Some(arm) = action.child_by_field_name("consequence")
+            && let Some(first) = arm.named_children(&mut arm.walk()).find(|n| !n.is_extra())
+            && at(first) > at(action)
+        {
+            cleanup.push_str(&format!(" then {}", cite(first)));
+        }
+    }
+    parts.push(cleanup);
+    Some(parts.join(" | "))
 }
 
 fn callable(kind: &str) -> bool {

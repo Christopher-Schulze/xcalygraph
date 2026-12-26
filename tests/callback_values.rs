@@ -15,6 +15,48 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn ruby_ensure_keeps_the_handoff_guard_and_skips_callbacks() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("ruby-ensure")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let code = "def run(lock)\n  lock.acquire\n  begin\n    value = fetch\n    sent = handoff(value) do\n      lock.release\n    end\n  ensure\n    lock.release unless sent\n  end\nend\n";
+    let show = |source: &str, line: u32| -> std::io::Result<String> {
+        fs::write(root.join("job.rb"), source)?;
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", &format!("job.rb:{line}"), "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let inside = show(code, 4)?;
+    assert!(inside.contains("before :2 lock.acquire | value = fetch | last :5 sent = handoff(value) do… | ensure :8 :9 lock.release unless sent"), "{inside}");
+    for line in [2, 6, 9] {
+        let outside = show(code, line)?;
+        assert!(
+            !outside.lines().any(|row| row.starts_with("scope ")),
+            "{outside}"
+        );
+    }
+    let flipped = show(&code.replace("unless sent", "if sent"), 5)?;
+    assert!(
+        flipped.contains("ensure :8 :9 lock.release if sent") && !flipped.contains("unless sent"),
+        "{flipped}"
+    );
+    let guarded = "def run(lock)\n  if block_given?\n    begin\n      yield lock\n    ensure\n      unless lock.closed?\n        lock.release\n      end\n    end\n  else\n    lock\n  end\nend\n";
+    let active = show(guarded, 4)?;
+    assert!(active.contains("if :2 block_given? | yield lock | ensure :5 :6 unless lock.closed?… then :7 lock.release"), "{active}");
+    let bypass = show(guarded, 11)?;
+    assert!(
+        !bypass.lines().any(|row| row.starts_with("scope ")),
+        "{bypass}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cpp_return_keeps_enclosing_declarations_in_reverse_order() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("cpp-return")?);
     let root = fixture.0.join("repo");
