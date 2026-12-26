@@ -11,7 +11,7 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 
 - Behavior: `find WORDS`. If unclear, `~` links hits (`>line` relation site).
 - Where/how: name the operation. Avoid constructors, helpers, callees.
-- `show NAME`. Go `defer` LIFO if reached, `order?` unknown. `scope` (Python, JS/TS at line) inner first, Rust `drop` at line, syntax only. `find NAME` or `show path:line`: TS `local` fn in parent fn. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax).
+- `show NAME`: Go `defer` LIFO if reached, `order?` unknown. `scope` (Python, JS/TS at line) inner first, Rust `drop`/shell `trap` at line, syntax only. `find NAME` or `show path:line`: TS `local` in parent fn. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax).
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - Orient: `map`.
@@ -34,4 +34,4 @@ Flags: `-p GLOB` (under path), `-l go,rust`, `-k fn,method`, `--exact` (omit inf
 - `impact`: `>8 f` uses f there, `t` test, `r` its command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.
 - `+N more`: raise `-b`, narrow `-p` or use `--all` (show, impact, audit except 10 hotspots). Audit `used:N` symbol use, `ref:N` file reference. Shallow Git omits roots.
 
-Exit: 0 answer, 2 usage, 3 ambiguous NAME (retry a candidate), 4 no match. 5 stale (`--read-only`): rerun without it.
+Exit: 0 answer, 2 usage, 3 ambiguous NAME (retry candidate), 4 no match. 5 stale (`--read-only`): omit flag.

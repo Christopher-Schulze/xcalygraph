@@ -56,6 +56,60 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn cited_traps_keep_sibling_order_and_ignore_other_shell_frames() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let code = "run() {\n trap 'finish \"$file\"' EXIT\n trap '' INT\n (trap local_exit EXIT)\n nested() { trap nested_exit EXIT; }\n trap -p EXIT\n finish \"$file\"\n trap - 0\n return 0\n}\n";
+    let show = |line: u32, json: bool| -> io::Result<String> {
+        let target = format!("cleanup.sh:{line}");
+        let mut args = vec!["show", target.as_str(), "--exact"];
+        if json {
+            args.push("--json");
+        }
+        let result = fixture.run(&args)?;
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).map_err(io::Error::other)
+    };
+    fixture.write("cleanup.sh", code)?;
+    let first = show(2, false)?;
+    assert!(
+        first.contains("trap EXIT set 'finish \"$file\"' | later :8 EXIT reset"),
+        "{first}"
+    );
+    let ignore = show(3, true)?;
+    assert!(
+        ignore.contains("trap INT ignore") && !ignore.contains("later :8"),
+        "{ignore}"
+    );
+    let query = show(6, false)?;
+    assert!(!query.lines().any(|l| l.starts_with("scope ")), "{query}");
+    let reset = show(8, false)?;
+    assert!(
+        reset.contains("trap EXIT reset | earlier :2 EXIT set")
+            && reset.contains("before :7 finish \"$file\" | after :9 return 0"),
+        "{reset}"
+    );
+    fixture.write(
+        "cleanup.sh",
+        &code.replace("trap - 0", "trap -- alternate EXIT"),
+    )?;
+    let changed = show(2, true)?;
+    assert!(
+        changed.contains("later :8 EXIT set alternate") && !changed.contains("EXIT reset"),
+        "{changed}"
+    );
+    fixture.write(
+        "cleanup.sh",
+        &code.replace("trap - 0", "trap \"$action\" EXIT"),
+    )?;
+    let dynamic = show(8, false)?;
+    assert!(
+        dynamic.contains("trap EXIT action? \"$action\""),
+        "{dynamic}"
+    );
+    Ok(())
+}
+
+#[test]
 fn shell_loads_preserve_execution_order_and_do_not_escape_their_scope() -> TestResult {
     let fixture = Fixture::new()?;
     fixture.write("one.bash", "handle() { echo one; }\n")?;
