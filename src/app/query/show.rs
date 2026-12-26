@@ -139,7 +139,7 @@ pub fn render(
     deferred::write(index, &mut writer, node, options.sites);
     let returned = returned::write_scopes(index, &mut writer, node, options.sites);
     if name.contains(':')
-        && let Some(language @ (FileType::TypeScript | FileType::JavaScript)) =
+        && let Some(language @ (FileType::TypeScript | FileType::JavaScript | FileType::Rust)) =
             index.file_of(node).file_type()
         && let Some((file, line)) = super::names::cited_line(index, name)
         && index.string(index.derived.files()[file as usize].path) == index.path_of(node)

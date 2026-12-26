@@ -1,11 +1,14 @@
 //! TypeScript declaration and enclosing function at a cited line or by exact spelling.
 //! A local binding never becomes an export or a target of the card's edges.
 //! The same cited-line walk identifies JS and TS exits inside protected regions.
+//! Rust drop calls also use the selected line, including calls inside closures.
 
 use super::{Value, Writer};
 use crate::domain::filetype::FileType;
 use crate::extract::lang;
 use tree_sitter::{Node, Parser, Tree};
+
+mod rust;
 
 fn parse(path: &str, source: &str, language: FileType) -> Option<Tree> {
     if source.contains('\u{fffd}') {
@@ -82,7 +85,9 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
     let Some(source) = writer.source(path) else {
         return;
     };
-    if language == FileType::JavaScript && !source.contains("finally") {
+    if (language == FileType::JavaScript && !source.contains("finally"))
+        || (language == FileType::Rust && !source.contains("drop"))
+    {
         return;
     }
     let Some(tree) = parse(path, source, language) else {
@@ -108,8 +113,16 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
                 emit(writer, path, &name, node, owner);
             }
             if node.start_position().row == row
-                && matches!(node.kind(), "return_statement" | "throw_statement")
-                && let Some(detail) = writer.source(path).and_then(|text| exit_scope(node, text))
+                && let Some(detail) = match (language, node.kind()) {
+                    (FileType::Rust, "call_expression") => writer
+                        .source(path)
+                        .and_then(|text| rust::drop_site(node, text)),
+                    (
+                        FileType::JavaScript | FileType::TypeScript,
+                        "return_statement" | "throw_statement",
+                    ) => writer.source(path).and_then(|text| exit_scope(node, text)),
+                    _ => None,
+                }
             {
                 super::show::write_scope(writer, path, line, node.start_byte(), &detail);
             }

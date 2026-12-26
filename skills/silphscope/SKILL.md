@@ -11,7 +11,7 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 
 - Behavior: `find WORDS`. If unclear, `~` links hits (`>line` relation site).
 - Where/how: name the operation. Avoid constructors, helpers, callees.
-- `show NAME`. Go `defer` LIFO if reached, `order?` unknown. `scope` (Python, JS/TS at line) inner first, syntax only. `find NAME` or `show path:line`: TS `local` fn in parent fn. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax).
+- `show NAME`. Go `defer` LIFO if reached, `order?` unknown. `scope` (Python, JS/TS at line) inner first, Rust `drop` at line, syntax only. `find NAME` or `show path:line`: TS `local` fn in parent fn. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax).
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - Orient: `map`.
@@ -28,7 +28,7 @@ Flags: `-p GLOB` (under path), `-l go,rust`, `-k fn,method`, `--exact` (omit inf
 
 ## Reading the output
 
-- `<line> <signature>` becomes `<line> <name>` after 2 hits. `:N` reuses the last file. `:5,9+2`: also used on line 9 and 2 more. Top hit: `<line> <code>`, `+N lines` omitted, `<` caller, `>` callee, `t` test, `r` run command.
+- `<line> <signature>` to `<line> <name>` after 2 hits. `:N` same file. `:5,9+2`: also line 9 and 2 more. Top hit: `<line> <code>`, `+N lines` omitted, `<` caller, `>` callee, `t` test, `r` run command.
 - `< f a.go:8 if x, caught E`: f calls only if x (innermost two; `unless`: behind an exit), handles E.
 - Card: `m` member, `<m` its user, `f` fields, `^` supertype, `v` implementation, `t` test (`checks result:9`), `t2` via caller (`@2` to caller, `@` to target), `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
 - `impact`: `>8 f` uses f there, `t` test, `r` its command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.

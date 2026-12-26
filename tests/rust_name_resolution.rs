@@ -8,6 +8,62 @@ use std::fs;
 const BINARY: &str = env!("CARGO_BIN_EXE_silphscope");
 
 #[test]
+fn drop_sites_distinguish_outer_bindings_from_shadowing() -> std::io::Result<()> {
+    let source = "pub fn run(pair: (String,String), ready: bool) {\n let (item, other) = pair;\n if ready {\n  let item = other;\n  drop(item);\n  println!(\"released\");\n }\n let consume = |item: String| { drop(item); };\n consume(String::new());\n std::mem::drop(item);\n}\n";
+    let root = rust_root("rust-drop", &[("src/lib.rs", source)])?;
+    let show = |line: u32| -> std::io::Result<String> {
+        let output = support::command(BINARY, &root)
+            .args(["show", &format!("src/lib.rs:{line}"), "--exact", "-C"])
+            .arg(&root)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let inner = show(5)?;
+    assert!(
+        inner.contains("drop(item) | :4 let item = other; | if :3 ready | next :6 println!")
+            && !inner.contains("| :2 let"),
+        "{inner}"
+    );
+    let closure = show(8)?;
+    assert!(
+        closure.contains("drop(item) | let? | closure :8") && !closure.contains("| :2 let"),
+        "{closure}"
+    );
+    let outer = show(10)?;
+    assert!(
+        outer.contains("std::mem::drop(item) | :2 let (item, other) = pair;")
+            && !outer.contains("| :4 let"),
+        "{outer}"
+    );
+    let changed = source
+        .replace("let item = other;", "let r#item = other;")
+        .replace("if ready", "if !ready");
+    fs::write(root.join("src/lib.rs"), changed)?;
+    let updated = show(5)?;
+    assert!(
+        updated.contains(":4 let r#item = other; | if :3 !ready"),
+        "{updated}"
+    );
+    let condition =
+        "fn check(item: String) {\n if { drop(item); true } { println!(\"done\"); }\n}\n";
+    fs::write(root.join("src/lib.rs"), condition)?;
+    let checked = show(2)?;
+    assert!(
+        checked.contains("drop(item) | let?") && !checked.contains("| if :2"),
+        "{checked}"
+    );
+    let bypass = "fn close(handle: Option<String>) {\n let handle = match handle {\n  None => return,\n  Some(h) => h,\n };\n drop(handle);\n}\n";
+    fs::write(root.join("src/lib.rs"), bypass)?;
+    let exit = show(6)?;
+    assert!(
+        exit.contains("drop(handle) | :2 let handle = match handle {… :3 None => return,"),
+        "{exit}"
+    );
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn rust_calls_preserve_their_macro_or_value_namespace() -> Result<(), Box<dyn Error>> {
     let builtin = "fn write() {}\nfn helper() {}\n\
         fn entry(output: &mut String) -> std::fmt::Result {\n\
