@@ -112,6 +112,40 @@ fn python_state_guards_keep_refusal_order_before_a_write() -> io::Result<()> {
 }
 
 #[test]
+fn cited_handler_exits_keep_the_raise_and_its_own_predecessors() -> io::Result<()> {
+    let code = "def run(action, log, cleanup):\n    try:\n        return action()\n    except LookupError as err:\n        log(err)\n        # preserve the explicit cause\n        raise ValueError() from err\n    except OSError:\n        cleanup()\n        raise\n    finally:\n        cleanup()\n        return 42\n";
+    let cited = card("flow.py:7", code, &["--exact"])?;
+    let first = cited
+        .lines()
+        .find(|line| line.starts_with("scope "))
+        .unwrap_or_default();
+    assert!(first.contains("raise :4 except LookupError as err: :5 log(err) :7 raise ValueError() from err | finally :11 :12 cleanup()") && !first.contains(":9 "), "{cited}");
+    let other = card("flow.py:10", code, &["--json"])?;
+    assert!(
+        other.contains(":8 except OSError: :9 cleanup() :10 raise | finally :11")
+            && !other.contains("log(err)"),
+        "{other}"
+    );
+    let replacement = card("flow.py:13", code, &[])?;
+    assert!(
+        replacement.contains("return :11 finally: :12 cleanup() :13 return 42")
+            && !replacement.contains("return 42 | finally :11"),
+        "{replacement}"
+    );
+    let changed = code
+        .replace("from err", "from None")
+        .replace("    finally:\n        cleanup()\n        return 42\n", "");
+    let suppressed = card("flow.py:7", &changed, &["--json", "--exact"])?;
+    assert!(
+        suppressed.contains("raise ValueError() from None") && !suppressed.contains("from err"),
+        "{suppressed}"
+    );
+    let ordinary = card("flow.py:5", &changed, &[])?;
+    assert!(!ordinary.contains("raise ValueError()"), "{ordinary}");
+    Ok(())
+}
+
+#[test]
 fn protected_statements_distinguish_cleanup_from_rethrow() -> io::Result<()> {
     let source = "async def run(item, ok):\n    try:\n        try:\n            if ok:\n                await item.read()\n        except OSError as err:\n            await item.close()\n            raise err\n        else:\n            report()\n        finally:\n            record()\n    except BaseException:\n        abort()\n        raise\n";
     let answer = card("flow.py:5", source, &["--exact"])?;

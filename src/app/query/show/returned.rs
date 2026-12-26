@@ -123,22 +123,29 @@ pub(super) fn write_scopes<'a>(
                 }
             }
         }
-        if scopes && complete {
-            // Give the cited suspension its full witnesses before abbreviating
-            // repeated scopes. Keep other suspensions behind exits on tight cards.
+        if complete && (scopes || handlers && body.contains("raise")) {
+            // Reserve full cleanup witnesses for a cited handler exit or suspension.
+            let cited = |site: Node<'_>| Some(line + site.start_position().row as u32) == selected;
             if body.contains("yield") {
-                statements.sort_by_key(|site| {
-                    if !is_yield(*site) {
-                        1
-                    } else if Some(line + site.start_position().row as u32) == selected {
+                statements.sort_by_key(|&site| {
+                    if cited(site) && (is_yield(site) || handler_exit(site)) {
                         0
-                    } else {
+                    } else if is_yield(site) {
                         2
+                    } else {
+                        1
                     }
                 });
+            } else if selected.is_some()
+                && let Some(i) = statements.iter().position(|&s| cited(s) && handler_exit(s))
+            {
+                statements[..=i].rotate_right(1);
             }
             for &site in &statements {
-                if let Some(detail) = exit_scope(site, source, line, &mut shown) {
+                let show_action = cited(site) && handler_exit(site);
+                if (scopes || show_action)
+                    && let Some(detail) = exit_scope(site, source, line, show_action, &mut shown)
+                {
                     rows.push((
                         line + site.start_position().row as u32,
                         start + site.start_byte(),
@@ -396,11 +403,44 @@ fn is_yield(site: Node<'_>) -> bool {
             .is_some_and(|expr| expr.kind() == "yield")
 }
 
+fn handler_exit(site: Node<'_>) -> bool {
+    if !matches!(site.kind(), "raise_statement" | "return_statement") {
+        return false;
+    }
+    let clause = site
+        .parent()
+        .filter(|block| block.kind() == "block")
+        .and_then(|block| block.parent());
+    clause.is_some_and(|node| {
+        node.kind() == "finally_clause"
+            || node.kind() == "except_clause" && site.kind() == "raise_statement"
+    })
+}
+
+// Show siblings, not an execution trace. A preceding call may itself fail.
+fn handler_actions(detail: &mut String, site: Node<'_>, source: &str, line: u32) {
+    let mut previous = std::iter::successors(site.prev_named_sibling(), |n| n.prev_named_sibling())
+        .filter(|n| !n.is_extra());
+    let last = previous.next();
+    let earlier = previous.next();
+    if previous.next().is_some() {
+        detail.push_str(" …");
+    }
+    for action in [earlier, last, Some(site)].into_iter().flatten() {
+        super::source_lines(
+            detail,
+            &source[action.byte_range()],
+            line + action.start_position().row as u32,
+        );
+    }
+}
+
 // Lexical nesting only. A raise may be caught and a yield suspends in place.
 fn exit_scope(
     mut node: Node<'_>,
     source: &str,
     line: u32,
+    show_action: bool,
     shown: &mut std::collections::HashMap<u32, usize>,
 ) -> Option<String> {
     let site = node;
@@ -464,6 +504,7 @@ fn exit_scope(
                     }
                 }
             }
+            "finally_clause" if show_action && node.kind() == "block" => guards.push(parent),
             "if_statement" | "elif_clause" | "else_clause" | "except_clause"
                 if node.kind() == "block" =>
             {
@@ -474,7 +515,7 @@ fn exit_scope(
         }
         node = parent;
     }
-    if exits.is_empty() {
+    if exits.is_empty() && !show_action {
         return None;
     }
     let mut detail = kind.to_owned();
@@ -489,7 +530,14 @@ fn exit_scope(
             detail.push_str(header(guard, source)?);
         }
     }
-    Some(format!("{detail} | {}", exits.join(" > ")))
+    if show_action {
+        handler_actions(&mut detail, site, source, line);
+    }
+    if !exits.is_empty() {
+        detail.push_str(" | ");
+        detail.push_str(&exits.join(" > "));
+    }
+    Some(detail)
 }
 
 fn events(statements: &[Node<'_>], source: &str, row: usize, start: usize) -> Option<String> {
