@@ -88,7 +88,10 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
     };
     if (language == FileType::JavaScript && !source.contains("finally"))
         || (language == FileType::Rust && !source.contains("drop"))
-        || (language == FileType::Bash && !source.contains("trap"))
+        || (language == FileType::Bash
+            && !source.contains("trap")
+            && !source.contains('(')
+            && !source.contains("function"))
     {
         return;
     }
@@ -118,7 +121,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
                 && let Some(detail) = match (language, node.kind()) {
                     (FileType::Bash, "command") => writer
                         .source(path)
-                        .and_then(|text| bash::trap_site(node, text)),
+                        .and_then(|text| bash::command_site(node, text)),
                     (FileType::Rust, "call_expression") => writer
                         .source(path)
                         .and_then(|text| rust::drop_site(node, text)),

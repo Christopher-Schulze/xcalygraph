@@ -484,6 +484,8 @@ On Rust, `show path:line` adds `scope` at a standalone statement calling `drop`,
 
 On shell files, `show path:line` adds `scope` for a literal `trap` command with simple signal operands. `set`, `reset`, `ignore` and `action?` distinguish literal actions, restoration, an empty action and uncertain expansions. `0` is displayed as `EXIT`. In scripts, brace groups and subshells, `earlier` and `later` cite the nearest recognized sibling trap in each direction sharing any displayed event spelling. `before` and `after` cite adjacent simple commands at a reset. This is source order only. It cannot establish the active handler, shell environment, aliases between signal names, valid signal numbers or execution. Queries such as `trap -p` and ambiguous leading signal numbers can be omitted. JSON uses the same fields as Python.
 
+At a simple shell command or a literal trap naming one function, `prior NAME :N` cites a preceding sibling definition in that same conditional arm or loop body. `shared` identifies sibling declarations of the caller and helper in one arm, in either source order. The second line points to the arm or loop. `conditional` cites a preceding top-level definition behind `&&` or `||` when the use is inside a function. These facts concern declaration sites only. Other commands can replace or unset the function, and a trap resolves its action later. Inferred calls stay inferred.
+
 For TypeScript and TSX, `show path:line` adds `local NAME path:line+byte in :owner_line+owner_byte` for nested function declarations and local variables directly initialized with a function expression or arrow on the cited name line. The second location starts the nearest enclosing function, including anonymous callbacks. Both offsets are zero-based file bytes. JSON `local` records carry `name`, `path`, `line`, `byte`, `owner_line`, `owner_byte` and `conf`. This is syntax evidence. The card and its edges still describe the indexed symbol or file. A local record establishes neither module visibility nor call resolution. Missing or malformed source can leave the record out.
 
 A single case-sensitive identifier in `find` can bring these `local` records ahead of the ranked hits, source files before tests. `-k` restricts the search to graph symbols and disables local lookup. File postings for likely TypeScript declarations in source and test files use a separate `@` prefix and do not affect BM25F lengths. The parser verifies each candidate against the file before display. The screen covers simple `const`, `let`, `var` and named function forms. Unusual spacing, intervening comments, escaped names and complex initializers can evade it. A bare `+` or JSON `more` without a count before ranked hits means more local evidence may exist. Narrow with `-p` or raise `-b`.
@@ -626,7 +628,7 @@ Text markers:
 | `m`, `f` | member, field names |
 | `local` | nested TypeScript callable and enclosing function at a cited declaration |
 | `defer` | Go registration, enclosing guards and earlier return sites |
-| `scope` | Python, JavaScript or TypeScript cleanup scopes, innermost first, Rust drop site or shell trap |
+| `scope` | Go return registrations, Python field transitions, Python and JS/TS cleanup scopes, Rust drop sites, shell traps and conditional definitions |
 | `t`, `t2`, `t3` | test direct, through one caller, through two. In `impact`, `t` means reachable |
 | `@`, `@2` | direct site, test site calling an intervening caller |
 | `e`, `w` | environment variable read, written |

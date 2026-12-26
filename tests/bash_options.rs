@@ -56,6 +56,40 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn conditional_definitions_distinguish_direct_and_deferred_commands() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let code = "if enabled; then\n clean() { :; }\n trap clean EXIT\n run() { clean; }\n clean\nelse\n clean\nfi\nclean\n";
+    fixture.write("site.sh", code)?;
+    let show = |line: u32| -> io::Result<String> {
+        let result = fixture.run(&["show", &format!("site.sh:{line}"), "--exact"])?;
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).map_err(io::Error::other)
+    };
+    assert!(show(3)?.contains("trap EXIT set clean | prior clean :2 then :1"));
+    assert!(show(4)?.contains("shared clean :2 then :1"));
+    assert!(show(5)?.contains("prior clean :2 then :1"));
+    for line in [7, 9] {
+        assert!(!show(line)?.contains("prior clean"));
+    }
+    fixture.write(
+        "site.sh",
+        &code.replace(" clean() { :; }", " ok && clean() { :; }"),
+    )?;
+    assert!(!show(3)?.contains("prior clean"));
+    fixture.write("site.sh", "ok && clean() { :; }\nrun() { clean; }\n")?;
+    assert!(show(2)?.contains("conditional clean :1 after ok &&"));
+    fixture.write("site.sh", "if ok; then\n clean() { :; } &\n clean\nfi\n")?;
+    assert!(!show(3)?.contains("prior clean"));
+    fixture.write(
+        "site.sh",
+        "if ok; then\n clean() { :; }\n clean() { :; }\n clean\n run() { clean; }\nfi\n",
+    )?;
+    assert!(show(4)?.contains("prior clean :3 then :1"));
+    assert!(!show(5)?.contains("shared clean"));
+    Ok(())
+}
+
+#[test]
 fn cited_traps_keep_sibling_order_and_ignore_other_shell_frames() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let code = "run() {\n trap 'finish \"$file\"' EXIT\n trap '' INT\n (trap local_exit EXIT)\n nested() { trap nested_exit EXIT; }\n trap -p EXIT\n finish \"$file\"\n trap - 0\n return 0\n}\n";
