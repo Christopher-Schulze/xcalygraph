@@ -178,6 +178,7 @@ pub fn render(
                     | FileType::Groovy
                     | FileType::Pascal
                     | FileType::Julia
+                    | FileType::R
                     | FileType::Elixir
                     | FileType::Erlang
                     | FileType::TypeScript

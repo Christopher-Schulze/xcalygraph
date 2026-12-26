@@ -10,6 +10,7 @@ use tree_sitter::{Node, Parser, Tree};
 
 mod bash;
 mod c;
+mod r;
 mod rust;
 
 pub(super) fn parse(path: &str, source: &str, language: FileType) -> Option<Tree> {
@@ -97,6 +98,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             | FileType::Groovy
     ) && !source.contains("finally"))
         || (language == FileType::Java && !source.contains("try"))
+        || (language == FileType::R && !source.contains("on.exit"))
         || (matches!(language, FileType::Elixir | FileType::Erlang) && !source.contains("after"))
         || (language == FileType::C && !source.contains("goto"))
         || (language == FileType::Cpp && !source.contains("return"))
@@ -167,6 +169,9 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
             if node.start_position().row == row
                 && let Some(detail) = match (language, node.kind()) {
+                    (FileType::R, "call") => writer
+                        .source(path)
+                        .and_then(|text| r::exit_site(node, text)),
                     (FileType::Elixir, "call" | "after_block" | "pair")
                     | (
                         FileType::Erlang,

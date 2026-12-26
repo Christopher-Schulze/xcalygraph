@@ -5,13 +5,13 @@ description: Code graph CLI, no setup. Before source reads run `silphscope find 
 
 # SilphScope
 
-Queries build/refresh a shared temp graph. Check `path:line`. `?` inferred, else source-based. Verify runtime use before deleting even after clean `audit`.
+Queries auto-index (shared temp graph). Check `path:line`. `?` inferred, else source-based. Check runtime use before deletion even if `audit` is clean.
 
 ## Pick the command
 
 - Behavior: `find WORDS`. `~` links hits (`>line` relation site).
-- Use operations over helpers/constructors/callees.
-- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, exits, closures. `scope` syntax, Py `suspend` inside. Line: Py `pass`/guards/handlers (`~:N` same), Java/JS/TS/C#/PHP/Dart, Kotlin/Scala/Groovy/Pascal/Julia `try`, Erlang/Elixir `after`, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial` subset).
+- Favor operations over helpers/constructors/callees.
+- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, exits, closures. `scope` syntax, Py `suspend` inside. Line: Py `pass`/guards/handlers (`~:N` same), Java/JS/TS/C#/PHP/Dart, Kotlin/Scala/Groovy/Pascal/Julia `try`, Erlang/Elixir `after`, R `on.exit`, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial` subset).
 - Route/cmd/job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` write, `r` read, `rw` both. `--all`: `value` inputs, Py `scope` guard/next, bool writes→exit, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - `impact` NAME, FILE, `--diff`. `audit` review. `path FROM TO`: hops with line, condition, `<` reversed; `--without CHECK` bypass.
@@ -33,4 +33,4 @@ Flags: `-p GLOB` (under path), `-l go,rust`, `-k fn,method`, `--exact` (omit inf
 - `impact`: `>8 f` uses f there, `t` test, `r` its command, `c` changed file, no edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` inferred.
 - `+N more`: raise `-b`, narrow `-p` or use `--all` (show, impact, audit except 10 hotspots). Audit `used:N` symbol use, `ref:N` file reference. Shallow Git omits roots.
 
-Exit: 0 answer, 2 usage, 3 ambiguous NAME (retry candidate), 4 no match. 5 stale (`--read-only`): omit flag.
+Exit: 0 answer, 2 usage, 3 ambiguous (pick one), 4 no match. 5 stale (`--read-only`): omit flag.

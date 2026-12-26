@@ -102,6 +102,77 @@ fn block_defers_stop_at_the_selected_exit_and_callable() -> std::io::Result<()> 
 }
 
 #[test]
+fn r_exit_modes_keep_only_same_block_predecessors() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("r-exit")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("job.R"),
+        r#"run <- function(flag) {
+  on.exit(first())
+  later <- function() { on.exit(nested()) }
+  base::on.exit(second(), TRUE)
+  on.exit(after = FALSE, expr = third(), add = TRUE)
+  if (flag) {
+    on.exit()
+  } else {
+    on.exit(other(), add = flag)
+  }
+  obj$on.exit(decoy())
+  on.exit(dynamic(), TRUE, F)
+  on.exit(..., add = TRUE)
+  on.exit(, TRUE)
+  on.exit(cleanup(), add = TRUE, add = FALSE)
+  if ({ on.exit(close()); TRUE }) work()
+}"#,
+    )?;
+    for (line, want, avoid) in [
+        (3, "on.exit replace block :3", "prior"),
+        (5, "on.exit prepend block :1", "nested"),
+        (7, "on.exit clear block :6", "prior"),
+        (9, "on.exit mode? block :8", "prior"),
+        (11, "", "scope "),
+        (12, "on.exit mode? block :1", "prior :11"),
+        (13, "on.exit mode? block :1", "prior :11"),
+        (14, "on.exit mode? block :1", "prior :11"),
+        (15, "on.exit mode? block :1", "prior :11"),
+        (16, "on.exit replace block :16", "| if"),
+    ] {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", &format!("job.R:{line}"), "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).map_err(std::io::Error::other)?;
+        let mut rows = text.lines().filter(|r| r.starts_with("scope "));
+        if want.is_empty() {
+            assert!(rows.next().is_none(), "{text}");
+            continue;
+        }
+        let row = rows
+            .next()
+            .ok_or_else(|| std::io::Error::other(text.clone()))?;
+        assert!(
+            row.contains(want) && !row.contains(avoid) && rows.next().is_none(),
+            "{text}"
+        );
+        if line == 5 {
+            assert!(
+                row.contains("prior :4 append second()")
+                    && row.contains("prior :2 replace first()"),
+                "{text}"
+            );
+        }
+        if line == 9 {
+            assert!(row.contains("| else :6 flag"), "{text}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn after_distinguishes_cleanup_from_receive_timeout() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("after")?);
     let root = fixture.0.join("repo");
