@@ -2367,6 +2367,29 @@ mod tests_rust {
     }
 
     #[test]
+    fn rust_generic_method_on_branch_value() {
+        let source = b"fn choose(flag: bool, a: A, b: A) {
+            let matched = match flag { true => a, false => b }.collect::<Vec<_>>();
+            let chosen = if flag { a } else { b }.convert::<T>().finish();
+            let plain = convert::<T>(if flag { a } else { b });
+        }";
+        let parsed = engine_parsed_rs("choices.rs", source);
+        let binding = |name: &str| {
+            parsed
+                .facts
+                .bindings
+                .iter()
+                .find(|local| local.name == name)
+                .map(|local| local.type_name.as_str())
+        };
+        let unknown = Some(crate::domain::facts::PATTERN_BINDING);
+        assert_eq!(binding("matched"), unknown);
+        assert_eq!(binding("chosen"), unknown);
+        assert_eq!(binding("plain"), Some(""));
+        assert_eq!(check_rs("choices.rs", source), Ok(true));
+    }
+
+    #[test]
     fn differential_oracle_rust_fixtures() {
         let mut failures = Vec::new();
         for (index, (path, source)) in RS_FIXTURES.iter().enumerate() {
@@ -2831,11 +2854,17 @@ macro_rules! build {
     #[ignore = "mutation differential oracle"]
     fn differential_oracle_rust_mutations() {
         let mut failures = Vec::new();
+        let (mut identical, mut bailed) = (0usize, 0usize);
         let all = RS_FIXTURES.iter().chain(RS_FIXTURES_MORE);
         for (index, (path, source)) in all.enumerate() {
             super::support::fixture_mutations(source.as_bytes(), |variant| {
-                if let Err(diff) = check_rs(path, variant) {
-                    failures.push(format!("fixture {index}: {diff}"));
+                match check_rs(path, variant) {
+                    Ok(true) => identical += 1,
+                    Ok(false) => bailed += 1,
+                    Err(diff) => failures.push(format!(
+                        "fixture {index}: {diff} in {:?}",
+                        String::from_utf8_lossy(variant)
+                    )),
                 }
                 failures.len() < 20
             });
@@ -2843,6 +2872,10 @@ macro_rules! build {
                 break;
             }
         }
+        eprintln!(
+            "rust mutations checked: {identical} identical, {bailed} bailed, {} differing",
+            failures.len()
+        );
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 

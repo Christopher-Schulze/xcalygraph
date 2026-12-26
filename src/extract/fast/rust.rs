@@ -1921,20 +1921,25 @@ impl<'a> Parser<'a> {
                 Some(_) if self.peek_word("use") => {
                     // Precise-capturing `use<'a, T>`: lifetimes and names of type parameters.
                     self.bump()?;
-                    if self.peek_is_punct(b'<') {
-                        self.bump()?;
-                        let mut lifetime = false;
-                        loop {
-                            let at = self.bump()?;
-                            if self.is_punct(at, b'>') {
-                                break;
-                            }
-                            if self.toks[at].kind == Tok::Word && !lifetime {
-                                self.emit_type(at, None);
-                            }
-                            lifetime = self.is_punct(at, b'\'');
+                    self.expect_punct(b'<')?;
+                    while !self.peek_is_punct(b'>') {
+                        let first = self.bump()?;
+                        let lifetime = self.is_punct(first, b'\'');
+                        let name = if lifetime { self.bump()? } else { first };
+                        if self.toks[name].kind != Tok::Word
+                            || (lifetime && !self.adjacent(first, name))
+                        {
+                            return None;
                         }
+                        if !lifetime {
+                            self.emit_type(name, None);
+                        }
+                        if !self.peek_is_punct(b',') {
+                            break;
+                        }
+                        self.bump()?;
                     }
+                    self.expect_punct(b'>')?;
                 }
                 Some(_) => {
                     let ranked = self.skip_for_lifetimes()?;

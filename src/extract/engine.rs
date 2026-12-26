@@ -834,6 +834,15 @@ fn rust_callback(call: Node, method: Node, source: &[u8]) -> Option<String> {
     crate::domain::rust_text::callback_shape(arguments)
 }
 
+/// Method field of a Rust call, with or without explicit type arguments.
+pub(super) fn rust_method_field(call: Node<'_>) -> Option<Node<'_>> {
+    let mut function = call.child_by_field_name("function")?;
+    if function.kind() == "generic_function" {
+        function = function.child_by_field_name("function")?;
+    }
+    (function.kind() == "field_expression").then_some(function)
+}
+
 /// Share a long Rust receiver with its preceding method reference. Field accesses and try
 /// operators between the references belong to this link.
 fn rust_chain_link(mut node: Node, source: &[u8]) -> Option<String> {
@@ -859,13 +868,7 @@ fn rust_chain_link(mut node: Node, source: &[u8]) -> Option<String> {
             _ => return None,
         }
     }
-    let mut method = node.child_by_field_name("function")?;
-    if method.kind() == "generic_function" {
-        method = method.child_by_field_name("function")?;
-    }
-    if method.kind() != "field_expression" {
-        return None;
-    }
+    let method = rust_method_field(node)?;
     let inner = method.child_by_field_name("value")?;
     source
         .get(inner.byte_range())?

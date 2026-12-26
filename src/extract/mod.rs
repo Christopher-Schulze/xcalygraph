@@ -250,7 +250,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 339;
+const EXTRACTION_VERSION: u32 = 340;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -1358,6 +1358,34 @@ mod tests {
                 coverage_of("use.ts", FileType::TypeScript, src),
                 want,
                 "{src}"
+            );
+        }
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn rust_capture_bound_coverage() {
+        for bound in ["use<>", "use<'a, K,>", "use<'a, /* type */ K>"] {
+            let source = format!("fn f<'a, K>() -> impl Sized + {bound} {{}}");
+            assert_eq!(
+                coverage_of("f.rs", FileType::Rust, &source),
+                Coverage::Complete,
+                "{bound}"
+            );
+        }
+        for bound in [
+            "use<'a, K, !>",
+            "use<K K>",
+            "use<K,,K>",
+            "use<' >",
+            "use",
+            "use<",
+        ] {
+            let source = format!("fn f<'a, K>() -> impl Sized + {bound} {{}}");
+            assert_eq!(
+                coverage_of("f.rs", FileType::Rust, &source),
+                Coverage::ParseErrors,
+                "{bound}"
             );
         }
     }

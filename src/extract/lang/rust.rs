@@ -370,16 +370,10 @@ fn control_flow_value(value: Node) -> bool {
         match node.kind() {
             "if_expression" | "match_expression" => return true,
             "call_expression" => {
-                let Some(function) = node.child_by_field_name("function") else {
+                let Some(method) = crate::extract::engine::rust_method_field(node) else {
                     return false;
                 };
-                if function.kind() != "field_expression" {
-                    return false;
-                }
-                let Some(recv) = function.child_by_field_name("value") else {
-                    return false;
-                };
-                node = recv;
+                node = method;
             }
             "field_expression" => {
                 let Some(recv) = node.child_by_field_name("value") else {
@@ -770,15 +764,7 @@ fn closure_parameter_chain(parameters: Node, element: Node, source: &[u8]) -> Op
     let call = arguments
         .parent()
         .filter(|node| node.kind() == "call_expression")?;
-    if call.child_by_field_name("function").is_none_or(|function| {
-        !matches!(function.kind(), "field_expression" | "generic_function")
-            || function.kind() == "generic_function"
-                && function
-                    .child_by_field_name("function")
-                    .is_none_or(|inner| inner.kind() != "field_expression")
-    }) {
-        return None;
-    }
+    crate::extract::engine::rust_method_field(call)?;
     let argument = pattern_position(arguments, closure, None)?;
     let position = pattern_position(parameters, element, None)?;
     let mut chain = crate::extract::engine::rust_value_chain(call, source)?;
