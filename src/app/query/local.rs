@@ -91,6 +91,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
         language,
         FileType::JavaScript
             | FileType::Dart
+            | FileType::Julia
             | FileType::Scala
             | FileType::Kotlin
             | FileType::Groovy
@@ -139,10 +140,17 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
         return;
     };
     let row = line as usize - 1;
+    let mut julia_gap = false;
+    let mut paired = false;
     let mut cursor = tree.walk();
     loop {
         let node = cursor.node();
         if node.start_position().row <= row && node.end_position().row >= row {
+            if language == FileType::Julia
+                && (node.is_error() || (node.kind() == "try_statement" && node.has_error()))
+            {
+                julia_gap = true;
+            }
             if language == FileType::TypeScript
                 && node.kind() == "identifier"
                 && node.start_position().row == row
@@ -165,6 +173,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
                         "try_expr" | "try_after" | "receive_expr" | "receive_after",
                     ) => writer.source(path).and_then(|text| after_scope(node, text)),
                     (FileType::Pascal, "try" | "kFinally")
+                    | (FileType::Julia, "try_statement" | "finally_clause")
                     | (
                         FileType::Kotlin | FileType::Scala,
                         "try_expression" | "finally_clause" | "finally_block",
@@ -203,6 +212,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
                 }
             {
                 super::show::write_scope(writer, path, line, node.start_byte(), &detail);
+                paired = true;
             }
             if cursor.goto_first_child() {
                 continue;
@@ -210,6 +220,22 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
+                if julia_gap
+                    && !paired
+                    && writer
+                        .source(path)
+                        .and_then(|s| s.lines().nth(row))
+                        .is_some_and(|s| {
+                            s.split_whitespace()
+                                .any(|word| matches!(word, "try" | "finally"))
+                        })
+                {
+                    let text = format!("! {path}:{line} cleanup unknown (parse error)");
+                    writer.line(
+                        &text,
+                        &[("t", Value::Str("note")), ("name", Value::Str(&text))],
+                    );
+                }
                 return;
             }
         }
@@ -494,14 +520,18 @@ fn paired_finalizers(site: Node<'_>, source: &str, language: FileType) -> Option
     let mut child = None;
     for node in std::iter::successors(Some(first), Node::parent) {
         match node.kind() {
-            "try_expression" | "try" => {
+            "try_expression" | "try" | "try_statement" => {
                 if node.has_error() && language != FileType::Pascal {
                     break;
                 }
                 if let Some(clause) = node
                     .named_children(&mut node.walk())
                     .find(|n| is_finally(*n))
-                    && child.is_none_or(|part: Node<'_>| part.start_byte() < clause.start_byte())
+                    && child.is_none_or(|part: Node<'_>| {
+                        part != clause
+                            && (language != FileType::Pascal
+                                || part.start_byte() < clause.start_byte())
+                    })
                 {
                     // A Delphi directive can split an expression in the protected
                     // body. Require intact delimiters and cleanup statements.
@@ -522,8 +552,25 @@ fn paired_finalizers(site: Node<'_>, source: &str, language: FileType) -> Option
                     return None;
                 }
             }
+            "assignment" if language == FileType::Julia => {
+                let mut lhs = node.named_child(0)?;
+                while matches!(
+                    lhs.kind(),
+                    "typed_expression" | "where_expression" | "parenthesized_expression"
+                ) {
+                    lhs = lhs.named_child(0)?;
+                }
+                if lhs.kind() == "call_expression" {
+                    break;
+                }
+            }
             "class_body"
             | "lambda"
+            | "do_clause"
+            | "arrow_function_expression"
+            | "macro_definition"
+            | "quote_expression"
+            | "quote_statement"
             | "template_body"
             | "closure"
             | "lambda_literal"
@@ -577,7 +624,7 @@ fn finalizer(
                     .named_children(&mut clause.walk())
                     .find(|n| n.kind() == "block")
             })
-            .or_else(|| (language == FileType::Scala).then_some(clause))?
+            .or_else(|| matches!(language, FileType::Scala | FileType::Julia).then_some(clause))?
     };
     let mut cursor = body.walk();
     let mut actions = body

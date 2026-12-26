@@ -338,6 +338,52 @@ end."#,
         reraised.contains("try :5 finally :6 :6 Done; > try :3 finally :14 :14 Release"),
         "{reraised}"
     );
+    fs::write(
+        root.join("job.jl"),
+        r#"function run()
+    try
+        later(x)::Int = try
+            work(x)
+        finally
+            inner()
+        end
+        invoke() do
+            try consume() finally finish() end
+        end
+        try
+            submit()
+        finally
+            release()
+        catch
+            try recover() finally rollback() end
+        end
+    finally
+        outer()
+    end
+end"#,
+    )?;
+    for (line, want) in [
+        (3, "try :3 finally :5 :6 inner()"),
+        (9, "try :9 finally :9 :9 finish()"),
+    ] {
+        let callback = show(&format!("job.jl:{line}"))?;
+        assert!(
+            callback.contains(want) && !callback.contains("> try :2"),
+            "{callback}"
+        );
+    }
+    let caught = show("job.jl:16")?;
+    assert!(caught.contains("try :16 finally :16 :16 rollback() > try :11 finally :13 :14 release() > try :2 finally :18 :19 outer()"), "{caught}");
+    fs::write(
+        root.join("broken.jl"),
+        "function incomplete()\n    try\n        work()\n    finally\n        close()\n",
+    )?;
+    let broken = show("broken.jl:4")?;
+    assert!(
+        broken.contains("! broken.jl:4 cleanup unknown (parse error)")
+            && !broken.contains("scope broken.jl"),
+        "{broken}"
+    );
     Ok(())
 }
 
