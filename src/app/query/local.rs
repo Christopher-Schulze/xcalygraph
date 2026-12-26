@@ -97,6 +97,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
     if (matches!(
         language,
         FileType::JavaScript
+            | FileType::ObjC
             | FileType::Dart
             | FileType::Julia
             | FileType::Scala
@@ -187,7 +188,7 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
                         "try_expr" | "try_after" | "receive_expr" | "receive_after",
                     ) => writer.source(path).and_then(|text| after_scope(node, text)),
                     (FileType::Pascal, "try" | "kFinally")
-                    | (FileType::Julia, "try_statement" | "finally_clause")
+                    | (FileType::Julia | FileType::ObjC, "try_statement" | "finally_clause")
                     | (
                         FileType::Kotlin | FileType::Scala,
                         "try_expression" | "finally_clause" | "finally_block",
@@ -643,6 +644,9 @@ fn paired_finalizers(site: Node<'_>, source: &str, language: FileType) -> Option
     for node in std::iter::successors(Some(first), Node::parent) {
         match node.kind() {
             "try_expression" | "try" | "try_statement" => {
+                if language == FileType::ObjC && node.child(0)?.kind() != "@try" {
+                    break;
+                }
                 if node.has_error() && language != FileType::Pascal {
                     break;
                 }
@@ -687,6 +691,7 @@ fn paired_finalizers(site: Node<'_>, source: &str, language: FileType) -> Option
                 }
             }
             "class_body"
+            | "block_literal"
             | "lambda"
             | "do_clause"
             | "arrow_function_expression"
@@ -744,7 +749,7 @@ fn finalizer(
             .or_else(|| {
                 clause
                     .named_children(&mut clause.walk())
-                    .find(|n| n.kind() == "block")
+                    .find(|n| matches!(n.kind(), "block" | "compound_statement"))
             })
             .or_else(|| matches!(language, FileType::Scala | FileType::Julia).then_some(clause))?
     };

@@ -323,6 +323,37 @@ fn finalizers_pair_both_ends_and_stop_at_nested_functions() -> std::io::Result<(
         root.join("Job.groovy"),
         "class Job {\n  def run() {\n    try { work() } finally { clean() }\n  }\n}\n",
     )?;
+    fs::write(
+        root.join("Job.m"),
+        r#"#import <Foundation/Foundation.h>
+void run(BOOL ok) {
+    @try {
+        void (^delayed)(void) = ^{
+            @try { work(); } @finally { later(); }
+        };
+        @try { delayed(); }
+        @catch (id e) { report(e); }
+        @finally { if (ok) { unlock(); } }
+    } @finally {
+        @try { finish(); } @finally { closeAll(); }
+    }
+}"#,
+    )?;
+    for (line, action) in [(5, "later();"), (11, "closeAll();")] {
+        let answer = show(&format!("Job.m:{line}"))?;
+        assert_eq!(answer.matches("scope ").count(), 1, "{answer}");
+        assert!(
+            answer.contains(action) && !answer.contains("> try :3"),
+            "{answer}"
+        );
+    }
+    for line in [7, 9] {
+        let answer = show(&format!("Job.m:{line}"))?;
+        assert!(
+            answer.contains("try :7 finally :9 :9 if (ok) :9 unlock(); > try :3 finally :10"),
+            "{answer}"
+        );
+    }
     for line in [3, 4] {
         let answer = show(&format!("Job.scala:{line}"))?;
         assert!(
