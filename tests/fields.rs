@@ -171,6 +171,48 @@ fn field_values_distinguish_same_line_writes_and_guards() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn field_returns_use_the_requested_slot_of_the_actual_call() -> TestResult {
+    let root = support::exclusive_dir("field-returns")?;
+    let code = "def choose(left, right): return right\ndef swap(left, right): return right, left\ndef maybe(a, b):\n    if a: return a\n    return b\nclass State:\n    def save(self, raw, checked):\n        self.item = choose(checked, raw); self.item = choose(raw, checked)\n        self.item = swap(raw, checked)[1]\n        self.item = maybe(raw, checked)\n";
+    fs::write(root.join("state.py"), code)?;
+    for flags in [
+        &["show", "State.item", "--all"][..],
+        &["show", "State.item", "--all", "--json"],
+    ] {
+        let shown = answer(&root, flags)?;
+        let values: Vec<_> = shown
+            .lines()
+            .filter(|l| l.starts_with("value ") || l.contains("\"t\":\"value\""))
+            .collect();
+        assert_eq!(values.len(), 4, "{shown}");
+        assert!(
+            values[0].contains("return right arg2=raw <- :7 param raw"),
+            "{shown}"
+        );
+        assert!(
+            values[1].contains("return right arg2=checked <- :7 param checked"),
+            "{shown}"
+        );
+        assert!(
+            values[2].contains("return[1] left arg1=raw <- :7 param raw"),
+            "{shown}"
+        );
+        assert!(
+            values[3].contains("maybe(raw, checked) <- ?") && !values[3].contains("return"),
+            "{shown}"
+        );
+    }
+    fs::write(root.join("state.py"), code.replace("[1]", "[0]"))?;
+    let changed = answer(&root, &["show", "State.item", "--all"])?;
+    assert!(
+        changed.contains("return[0] right arg2=checked") && !changed.contains("return[1]"),
+        "{changed}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Values of C# whose type stands in another file, and two types of one name.
 #[test]
 fn fields_of_csharp_are_followed_through_records_and_collections() -> TestResult {

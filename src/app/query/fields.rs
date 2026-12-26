@@ -552,7 +552,7 @@ fn write_card(
     // Per method and kind of use one line; tests behind the code they check.
     let mut lines: BTreeMap<(Access, bool, u32, u32, Match), Vec<u32>> = BTreeMap::new();
     let mut open: Vec<(u32, u32)> = Vec::new();
-    let mut writes = BTreeMap::<u32, BTreeMap<u32, &str>>::new();
+    let mut writes = BTreeMap::<u32, BTreeMap<u32, (&str, u32)>>::new();
     for (file, node, found, certainty) in found {
         if declaration == Some((file, found.line)) && found.access == Access::Read {
             continue;
@@ -576,7 +576,7 @@ fn write_card(
             writes
                 .entry(file)
                 .or_default()
-                .insert(found.line, index.string(symbol.name));
+                .insert(found.line, (index.string(symbol.name), node));
         }
         lines
             .entry((found.access, test, file, node, certainty))
@@ -714,17 +714,7 @@ fn write_card(
         let Some(lines) = writes.get(&source.file) else {
             continue;
         };
-        let file = &index.derived.files()[source.file as usize];
-        if let Some(language) = file.file_type() {
-            values::write(
-                &mut writer,
-                index.string(file.path),
-                language,
-                &source.text,
-                &field.name,
-                lines,
-            );
-        }
+        values::write(&mut writer, index, filter, source, &field.name, lines);
     }
     writer.finish()
 }

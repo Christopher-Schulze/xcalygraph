@@ -1,11 +1,13 @@
 //! Assignment evidence for one requested field. An argument at a call is
 //! not evidence that the callee returns that argument.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
 
+use super::{Filter, Index, Source};
 use crate::app::query::output::{Value, Writer};
 use crate::domain::filetype::FileType;
+use crate::domain::graph::{Confidence, EdgeKind};
 use crate::extract::lang;
 
 const STEPS: usize = 6;
@@ -13,12 +15,18 @@ const WIDTH: usize = 160;
 
 pub(super) fn write(
     writer: &mut Writer,
-    path: &str,
-    language: FileType,
-    source: &str,
+    index: &Index,
+    filter: &Filter,
+    file: &Source,
     field: &str,
-    lines: &BTreeMap<u32, &str>,
+    lines: &BTreeMap<u32, (&str, u32)>,
 ) {
+    let record = &index.derived.files()[file.file as usize];
+    let Some(language) = record.file_type() else {
+        return;
+    };
+    let path = index.string(record.path);
+    let source = file.text.as_str();
     if !matches!(
         language,
         FileType::Python | FileType::TypeScript | FileType::JavaScript
@@ -36,10 +44,15 @@ pub(super) fn write(
         return;
     };
     let root = tree.root_node();
+    let calls = if language == FileType::Python {
+        local_calls(index, filter, lines, root)
+    } else {
+        BTreeMap::new()
+    };
     let mut starts =
         std::iter::once(0).chain(memchr::memchr_iter(b'\n', source.as_bytes()).map(|i| i + 1));
     let mut previous = 0;
-    for (&line, &owner) in lines {
+    for (&line, &(owner, _)) in lines {
         let Some(start) = starts.nth((line - previous - 1) as usize) else {
             break;
         };
@@ -53,7 +66,7 @@ pub(super) fn write(
             if name.byte_range() != (at..at + field.len()) {
                 continue;
             }
-            let Some(detail) = assignment(name, source, owner) else {
+            let Some(detail) = assignment(name, source, owner, &calls) else {
                 continue;
             };
             writer.location_line(
@@ -74,7 +87,12 @@ pub(super) fn write(
     }
 }
 
-fn assignment(name: Node<'_>, source: &str, owner: &str) -> Option<String> {
+fn assignment(
+    name: Node<'_>,
+    source: &str,
+    owner: &str,
+    calls: &BTreeMap<usize, Node<'_>>,
+) -> Option<String> {
     let member = name.parent()?;
     let receiver = member.child_by_field_name("object")?;
     if !matches!(member.kind(), "attribute" | "member_expression")
@@ -133,7 +151,7 @@ fn assignment(name: Node<'_>, source: &str, owner: &str) -> Option<String> {
                 if parent.has_error() {
                     return None;
                 }
-                return Some(inputs(value, params, source, detail));
+                return Some(inputs(value, params, source, detail, calls));
             }
             "expression_statement" | "statement_block" | "block" | "else_clause" => {}
             _ => return None,
@@ -143,8 +161,21 @@ fn assignment(name: Node<'_>, source: &str, owner: &str) -> Option<String> {
     None
 }
 
-fn inputs<'t>(mut value: Node<'t>, params: Node<'t>, source: &str, mut detail: String) -> String {
+fn inputs<'t>(
+    mut value: Node<'t>,
+    params: Node<'t>,
+    source: &str,
+    mut detail: String,
+    calls: &BTreeMap<usize, Node<'_>>,
+) -> String {
     for _ in 0..STEPS {
+        if let Some((result, selected)) = returned(value, source, calls) {
+            detail.push_str(&result);
+            let Some(actual) = selected else {
+                return detail;
+            };
+            value = actual;
+        }
         let Some(input) = operand(value) else {
             if !matches!(
                 value.kind(),
@@ -158,7 +189,7 @@ fn inputs<'t>(mut value: Node<'t>, params: Node<'t>, source: &str, mut detail: S
         if matches!(word, "self" | "this") {
             return detail;
         }
-        match binding(input, params, word, source) {
+        match binding(input, params, word, source, calls) {
             Some((site, Some(rhs))) => {
                 let Some(text) = expression(rhs, source) else {
                     detail.push_str(" <- ?");
@@ -192,6 +223,207 @@ fn inputs<'t>(mut value: Node<'t>, params: Node<'t>, source: &str, mut detail: S
     }
     detail.push_str(" <- ?");
     detail
+}
+
+/// Keep exact call occurrences distinct even for several calls on one line.
+/// A competing target at the same byte invalidates the association.
+fn local_calls<'t>(
+    index: &Index,
+    filter: &Filter,
+    lines: &BTreeMap<u32, (&str, u32)>,
+    root: Node<'t>,
+) -> BTreeMap<usize, Node<'t>> {
+    let mut targets = BTreeMap::new();
+    let callers: BTreeSet<_> = lines.values().map(|&(_, caller)| caller).collect();
+    for caller in callers {
+        for edge in index.derived.outgoing(caller) {
+            if edge.kind() != EdgeKind::Calls {
+                continue;
+            }
+            index
+                .derived
+                .visit_occurrences(caller, edge.node, edge, |site| {
+                    if site.byte == crate::domain::facts::NO_BYTE {
+                        return;
+                    }
+                    let target = (site.confidence == Confidence::Exact
+                        && index.file_index_of(site.target) == index.file_index_of(caller)
+                        && filter.includes(index, site.target))
+                    .then_some(index.line_of(site.target));
+                    targets
+                        .entry(site.byte as usize)
+                        .and_modify(|prior| {
+                            if *prior != target {
+                                *prior = None;
+                            }
+                        })
+                        .or_insert(target);
+                });
+        }
+    }
+    if targets.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut cursor = root.walk();
+    let definitions: BTreeMap<_, _> = root
+        .named_children(&mut cursor)
+        .filter(|node| node.kind() == "function_definition" && !node.has_error())
+        .map(|node| (node.start_position().row as u32 + 1, node))
+        .collect();
+    targets
+        .into_iter()
+        .filter_map(|(byte, line)| Some((byte, *definitions.get(&line?)?)))
+        .collect()
+}
+
+/// Only a single unconditional return binds a slot.
+struct ReturnSite<'t, 'd> {
+    result: Node<'d>,
+    params: Node<'d>,
+    args: Node<'t>,
+    projection: Option<u32>,
+}
+
+fn return_site<'t, 'd>(
+    value: Node<'t>,
+    source: &str,
+    calls: &BTreeMap<usize, Node<'d>>,
+) -> Option<ReturnSite<'t, 'd>> {
+    let (call, projection) = if value.kind() == "subscript" && value.named_child_count() == 2 {
+        let index = value.child_by_field_name("subscript")?;
+        if index.kind() != "integer" {
+            return None;
+        }
+        (
+            value.child_by_field_name("value")?,
+            Some(source[index.byte_range()].parse::<u32>().ok()?),
+        )
+    } else {
+        (value, None)
+    };
+    if call.kind() != "call" {
+        return None;
+    }
+    let function = call.child_by_field_name("function")?;
+    let definition = calls.get(&function.start_byte())?;
+    if function.kind() != "identifier"
+        || definition.child(0)?.kind() != "def"
+        || source[definition.child_by_field_name("name")?.byte_range()]
+            != source[function.byte_range()]
+    {
+        return None;
+    }
+    let body = definition.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    let mut statements = body.named_children(&mut cursor).filter(|n| !n.is_extra());
+    let mut statement = statements.next()?;
+    if statement.kind() == "expression_statement"
+        && statement.named_child(0)?.kind() == "string"
+        && source[statement.byte_range()].starts_with(['\'', '"'])
+    {
+        statement = statements.next()?;
+    }
+    if statement.kind() != "return_statement"
+        || statements.next().is_some()
+        || statement.named_child_count() != 1
+    {
+        return None;
+    }
+    let mut result = statement.named_child(0)?;
+    if let Some(slot) = projection {
+        if !matches!(result.kind(), "tuple" | "expression_list")
+            || result
+                .named_children(&mut result.walk())
+                .any(|n| n.is_extra() || n.kind() == "list_splat")
+        {
+            return None;
+        }
+        result = result.named_child(slot)?;
+    }
+    let params = definition.child_by_field_name("parameters")?;
+    let args = call.child_by_field_name("arguments")?;
+    if params.named_child_count() != args.named_child_count() || params.named_child_count() > 8 {
+        return None;
+    }
+    Some(ReturnSite {
+        result,
+        params,
+        args,
+        projection,
+    })
+}
+
+fn returned<'t>(
+    value: Node<'t>,
+    source: &str,
+    calls: &BTreeMap<usize, Node<'_>>,
+) -> Option<(String, Option<Node<'t>>)> {
+    let ReturnSite {
+        result,
+        params,
+        args,
+        projection,
+    } = return_site(value, source, calls)?;
+    let mut mapping = Vec::new();
+    let mut direct = None;
+    let mut operand = None;
+    for i in 0..params.named_child_count() as u32 {
+        let mut param = params.named_child(i)?;
+        if param.kind() == "typed_parameter" {
+            param = param.named_child(0)?;
+        }
+        let arg = args.named_child(i)?;
+        if param.kind() != "identifier"
+            || arg.is_extra()
+            || matches!(
+                arg.kind(),
+                "keyword_argument" | "list_splat" | "dictionary_splat"
+            )
+        {
+            return None;
+        }
+        let formal = expression(param, source)?;
+        let actual = expression(arg, source)?;
+        if result.kind() == "identifier" && &source[result.byte_range()] == formal {
+            direct = Some((format!(" arg{}={actual}", i + 1), arg));
+        } else if args.named_child_count() == 1 && mentions(result, formal, source) {
+            operand = Some(arg);
+        }
+        mapping.push(format!("{formal}={actual}"));
+    }
+    let (slots, selected) = match direct {
+        Some((label, actual)) => (label, Some(actual)),
+        None => (format!(" inputs({})", mapping.join(", ")), operand),
+    };
+    let selection = projection.map(|i| format!("[{i}]")).unwrap_or_default();
+    Some((
+        format!(
+            " <- :{}+{} return{selection} {}{slots}",
+            result.start_position().row + 1,
+            result.start_byte(),
+            expression(result, source)?
+        ),
+        selected,
+    ))
+}
+
+fn mentions(result: Node<'_>, formal: &str, source: &str) -> bool {
+    let mut cursor = result.walk();
+    for _ in 0..128 {
+        let node = cursor.node();
+        if node.kind() == "identifier" && &source[node.byte_range()] == formal {
+            return true;
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn expression<'s>(node: Node<'_>, source: &'s str) -> Option<&'s str> {
@@ -229,6 +461,7 @@ fn binding<'t>(
     params: Node<'t>,
     word: &str,
     source: &str,
+    calls: &BTreeMap<usize, Node<'_>>,
 ) -> Option<(Node<'t>, Option<Node<'t>>)> {
     let mut node = input;
     for _ in 0..64 {
@@ -261,10 +494,18 @@ fn binding<'t>(
                     .child_by_field_name("object")
                     .is_some_and(|object| matches!(&source[object.byte_range()], "this" | "self"))
                 && let Some(rhs) = assign.child_by_field_name(right)
-                && matches!(rhs.kind(), "member_expression" | "attribute")
-                && rhs
-                    .child_by_field_name("object")
-                    .is_some_and(|object| &source[object.byte_range()] == word)
+                && ((matches!(rhs.kind(), "member_expression" | "attribute")
+                    && rhs
+                        .child_by_field_name("object")
+                        .is_some_and(|object| &source[object.byte_range()] == word))
+                    || return_site(rhs, source, calls).is_some_and(|site| {
+                        site.result.kind() == "identifier"
+                            && site.projection.is_none()
+                            && site
+                                .args
+                                .named_children(&mut site.args.walk())
+                                .all(|arg| arg.kind() == "identifier")
+                    }))
             {
                 continue;
             }
