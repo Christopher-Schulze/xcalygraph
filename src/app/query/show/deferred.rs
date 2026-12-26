@@ -4,6 +4,7 @@
 use super::{Index, Node as Subject, Value, Writer, snippet};
 use crate::domain::{facts::SymKind, filetype::FileType};
 use crate::extract::lang;
+use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
 struct Registration {
@@ -82,13 +83,33 @@ fn registrations(
     }
     let body = function.child_by_field_name("body")?;
     let mut calls = Vec::new();
+    let mut bindings = Bindings::default();
     let mut returns = Vec::new();
     let mut uncertain = false;
     let mut cursor = body.walk();
     'visit: loop {
         let node = cursor.node();
         match node.kind() {
-            "defer_statement" => calls.push(node),
+            "defer_statement" => {
+                let action = node
+                    .named_children(&mut node.walk())
+                    .find(|child| child.kind() != "comment")?;
+                calls.push((node, action, bindings.lookup(action, source)));
+            }
+            "short_var_declaration"
+            | "range_clause"
+            | "receive_statement"
+            | "var_spec"
+            | "type_case"
+            | "default_case"
+            | "type_alias"
+            | "type_spec"
+            | "const_spec" => {
+                bindings.record(node, source);
+                if cursor.goto_first_child() {
+                    continue;
+                }
+            }
             "return_statement" => returns.push(node),
             "goto_statement" | "fallthrough_statement" => uncertain = true,
             "func_literal" => {}
@@ -108,10 +129,7 @@ fn registrations(
     // Each return belongs to one source interval, never to every later defer.
     // Keeping alternatives separate also avoids a quadratic answer for --all.
     let mut previous = 0;
-    for call in calls {
-        let action = call
-            .named_children(&mut call.walk())
-            .find(|child| child.kind() != "comment")?;
+    for (call, action, binding) in calls {
         let mut detail = if action
             .child_by_field_name("function")
             .is_some_and(|f| f.kind() == "func_literal")
@@ -144,6 +162,13 @@ fn registrations(
             }
             previous = before;
         }
+        if let Some(write) = binding {
+            detail.push_str(&format!(
+                " | :{} {}",
+                line + write.start_position().row as u32,
+                snippet(write, source)
+            ));
+        }
         entries.push(Registration {
             line: line + call.start_position().row as u32,
             byte: offset + call.start_byte(),
@@ -158,6 +183,84 @@ fn registrations(
         entries.reverse();
     }
     Some(entries)
+}
+
+// Latest visible := syntax per root name, never a claim about the current value.
+// Other declarations hide outer writes. Discard expired scopes lazily on use.
+#[derive(Default)]
+struct Bindings<'source, 'tree> {
+    names: HashMap<&'source str, Vec<Binding<'tree>>>,
+}
+
+struct Binding<'tree> {
+    end: usize,
+    write: Option<Node<'tree>>,
+}
+
+impl<'source, 'tree> Bindings<'source, 'tree> {
+    fn record(&mut self, node: Node<'tree>, source: &'source str) {
+        let mut scope = node;
+        while !matches!(
+            scope.kind(),
+            "statement_list"
+                | "if_statement"
+                | "for_statement"
+                | "communication_case"
+                | "type_case"
+                | "default_case"
+                | "expression_switch_statement"
+                | "type_switch_statement"
+        ) {
+            let Some(parent) = scope.parent() else { return };
+            scope = parent;
+        }
+        let write = (node.kind() == "short_var_declaration").then_some(node);
+        let mut record = |id: Node<'tree>| {
+            let name = &source[id.byte_range()];
+            if name != "_" {
+                self.names.entry(name).or_default().push(Binding {
+                    end: scope.end_byte(),
+                    write,
+                });
+            }
+        };
+        let alias = match node.kind() {
+            "type_case" | "default_case" => {
+                node.parent().and_then(|p| p.child_by_field_name("alias"))
+            }
+            _ => None,
+        };
+        if let Some(list) = node.child_by_field_name("left").or(alias) {
+            for id in list
+                .named_children(&mut list.walk())
+                .filter(|id| id.kind() == "identifier")
+            {
+                record(id);
+            }
+        } else {
+            for id in node.children_by_field_name("name", &mut node.walk()) {
+                record(id);
+            }
+        }
+    }
+
+    fn lookup(&mut self, action: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+        let mut root = action.child_by_field_name("function")?;
+        while root.kind() == "selector_expression" {
+            root = root.child_by_field_name("operand")?;
+        }
+        if root.kind() != "identifier" {
+            return None;
+        }
+        let stack = self.names.get_mut(&source[root.byte_range()])?;
+        while stack
+            .last()
+            .is_some_and(|binding| binding.end <= action.start_byte())
+        {
+            stack.pop();
+        }
+        stack.last()?.write
+    }
 }
 
 fn context(mut node: Node<'_>, source: &str, line: u32) -> Option<(String, bool)> {

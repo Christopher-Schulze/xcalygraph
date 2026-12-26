@@ -1569,6 +1569,23 @@ fn go_deferred_calls_follow_registration_and_return_sites() -> io::Result<()> {
         branch.contains("closure to :8 unless :8 ok | earlier return :8+"),
         "{branch}"
     );
+    let shadow = "package flow\nfunc run(ok bool) {\n f := first\n if f := second; ok { defer f() }\n if ok { f = second }\n defer f()\n { var f = second; defer f() }\n for _, f := range []func(){second} { defer f() }\n f = second\n defer f()\n}\nfunc first() {}\nfunc second() {}\n";
+    let scoped = show(shadow, &[])?;
+    assert!(scoped.contains("f() if :4 ok | :4 f := second"), "{scoped}");
+    assert_eq!(scoped.matches("| :3 f := first").count(), 2, "{scoped}");
+    assert_eq!(scoped.matches(" := ").count(), 3, "{scoped}");
+    let changed = show(&shadow.replace("f := first", "f := second"), &["--json"])?;
+    assert_eq!(changed.matches("| :3 f := second").count(), 2, "{changed}");
+    assert!(!changed.contains("f := first"), "{changed}");
+    let receiver = "package flow\ntype holder struct { close func() }\nfunc run(input any, ch chan holder) {\n _, h := 0, holder{}\n switch h := input.(type) { case holder: defer h.close() }\n select { case h := <-ch: defer h.close(); default: defer h.close() }\n}\n";
+    let cases = show(receiver, &[])?;
+    assert_eq!(cases.matches("h.close()").count(), 3, "{cases}");
+    assert_eq!(
+        cases.matches("| :4 _, h := 0, holder{}").count(),
+        1,
+        "{cases}"
+    );
+    assert!(cases.contains("h.close() default | :4"), "{cases}");
     fs::remove_dir_all(root)
 }
 
