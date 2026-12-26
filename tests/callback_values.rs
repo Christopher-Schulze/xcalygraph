@@ -63,6 +63,58 @@ fn cited_typescript_locals_keep_the_nearest_function() -> std::io::Result<()> {
 }
 
 #[test]
+fn find_typescript_locals_checks_candidate_files_against_syntax() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("find-local")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    let source = "export function factory() {\n  const registerRule = (rule: string) => rule\n  return registerRule('a')\n}\n";
+    fs::write(root.join("a.ts"), source)?;
+    fs::write(root.join("b.test.ts"), source)?;
+    fs::write(
+        root.join("decoy.ts"),
+        "const registerRule = () => true\nfunction unrelated() {\n // const registerRule = () => false\n const registerRuleExtra = () => false\n return 'const registerRule = () => false'\n}\n",
+    )?;
+    let find = |options: &[&str]| -> std::io::Result<String> {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["find", "registerRule", "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .args(options)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(std::io::Error::other)
+    };
+    let text = find(&[])?;
+    assert!(
+        text.starts_with(
+            "local registerRule a.ts:2+36 in :1+7\nlocal registerRule b.test.ts:2+36 in :1+7\n"
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("local registerRule ").count(), 2);
+    let json = find(&["--json", "--no-tests"])?;
+    assert_eq!(json.matches(r#""t":"local""#).count(), 1);
+    assert!(
+        json.contains(r#""name":"registerRule","path":"a.ts","line":2"#),
+        "{json}"
+    );
+    let only_test = find(&["-p", "b.test.ts"])?;
+    assert!(
+        only_test.starts_with("local registerRule b.test.ts:2+36"),
+        "{only_test}"
+    );
+    fs::write(
+        root.join("a.ts"),
+        source.replace("registerRule", "otherRule"),
+    )?;
+    let edited = find(&[])?;
+    assert!(!edited.contains("local registerRule a.ts:"), "{edited}");
+    assert!(edited.contains("local registerRule b.test.ts:"), "{edited}");
+    Ok(())
+}
+
+#[test]
 fn python_list_callbacks_keep_lexical_identity() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture(support::exclusive_dir("python-list-callback")?);
     let root = fixture.0.join("repo");

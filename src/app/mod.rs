@@ -156,15 +156,6 @@ fn run_query(
             let hits = query::find::search(index, filter, &terms);
             // A field is no symbol, so no hit carries its name.
             let fields = searched_fields(index, filter, &terms, json);
-            if hits.is_empty() && !fields.is_empty() {
-                return Ok(fields);
-            }
-            if hits.is_empty() {
-                return Err(AppError::NoMatch(with_coverage(
-                    no_match(&terms),
-                    query::lookup_coverage(index, filter),
-                )));
-            }
             let answer = query::find::render_answer(
                 index,
                 filter,
@@ -174,6 +165,12 @@ fn run_query(
                 json,
                 budget(600).saturating_sub(fields.len().div_ceil(query::output::BYTES_PER_TOKEN)),
             );
+            if hits.is_empty() && fields.is_empty() && answer.is_empty() {
+                return Err(AppError::NoMatch(with_coverage(
+                    no_match(&terms),
+                    query::lookup_coverage(index, filter),
+                )));
+            }
             Ok(fields + &answer)
         }
         CommandName::Show => {

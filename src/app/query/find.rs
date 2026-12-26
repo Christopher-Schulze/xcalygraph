@@ -900,14 +900,50 @@ pub fn render_answer(
 ) -> String {
     let mut probe = Writer::new(json, budget);
     probe.read_sources(root);
-    if exact_symbol_name(query).is_none() {
+    if !hits.is_empty() && exact_symbol_name(query).is_none() {
         evidence::write_bundles(index, filter, &mut probe, query, hits);
     }
     if probe.is_full() {
         probe.skip(hits.len());
         return probe.finish();
     }
-    let mut reply = probe.finish();
+    let name = query.trim();
+    let mut clipped = false;
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        && filter.kinds.is_empty()
+    {
+        let held = probe.reserve(if hits.is_empty() {
+            0
+        } else {
+            probe.remaining() / 2
+        });
+        let mut files = index
+            .derived
+            .postings(&format!("{}{name}", search::LOCAL_PREFIX));
+        files.retain(|posting| {
+            matches!(index.node(posting.node), Node::File(file)
+            if file.file_type() == Some(FileType::TypeScript) && filter.file(index, file))
+        });
+        files.sort_by_key(|posting| {
+            index.file_of(posting.node).role() == crate::domain::role::Role::Test
+        });
+        for posting in files {
+            super::local::named(&mut probe, index.path_of(posting.node), name);
+            if probe.is_full() {
+                clipped = true;
+                break;
+            }
+        }
+        probe.release(held);
+    }
+    let mut reply = if clipped {
+        probe.finish_unquantified()
+    } else {
+        probe.finish()
+    };
     crate::infra::alloc_stats::stage("answer-probe");
     let body = render_answer_body(
         index,

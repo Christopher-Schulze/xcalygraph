@@ -11,7 +11,7 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 
 - Behavior: `silphscope find WORDS`. Clear hit: source and neighbours. Else `~` links hits (`>line` relation site).
 - Where/how: name the operation. Avoid constructors, helpers, callees.
-- `silphscope show NAME` for symbols. `show path:line`: TS `local` fn in parent fn. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax only).
+- `show NAME` for symbols. `find NAME` or `show path:line`: TS `local` fn in parent fn. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax only).
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - Orient: `map`.

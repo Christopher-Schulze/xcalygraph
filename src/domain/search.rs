@@ -19,6 +19,10 @@ pub const FIELD_WEIGHTS: [f32; FIELDS] = [1.8, 3.0, 0.5, 1.5, 1.0, 1.0, 0.5, 1.8
 pub const K1: f32 = 1.2;
 pub const B: f32 = 0.75;
 
+/// File candidates for case-sensitive TypeScript declaration lookup.
+/// The prefix is outside the vocabulary emitted by ordinary tokenization.
+pub const LOCAL_PREFIX: char = '@';
+
 /// Splits Unicode alphanumeric runs on separators, camelCase/PascalCase and letter-digit
 /// boundaries; lowercases. `HTTPServer2` -> `http`, `server`, `2`.
 pub fn tokenize(text: &str) -> Vec<String> {

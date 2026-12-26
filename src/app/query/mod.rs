@@ -15,6 +15,7 @@ mod evidence;
 pub mod fields;
 pub mod find;
 pub mod impact;
+mod local;
 pub mod map;
 mod mentions;
 pub mod names;

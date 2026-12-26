@@ -12,7 +12,6 @@ use super::{Filter, Index, Node};
 use crate::domain::graph::{EdgeKind, is_env_write};
 use crate::infra::store::derived::EdgeRecord;
 
-mod local;
 mod returned;
 
 /// Lines per section unless `--all`.
@@ -94,7 +93,7 @@ pub fn render(
         && let Some((file, line)) = super::names::cited_line(index, name)
         && index.string(index.derived.files()[file as usize].path) == index.path_of(node)
     {
-        local::write(&mut writer, index.path_of(node), line);
+        super::local::write(&mut writer, index.path_of(node), line);
     }
     let has_subtypes = if let Node::Symbol(_) = index.node(node) {
         members(index, filter, &mut writer, node, cap, &HashSet::new());

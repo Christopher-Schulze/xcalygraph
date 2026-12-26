@@ -1068,7 +1068,9 @@ fn tokenize_fields(
         let mut count = 0u8;
         let tokens = &mut builder.tokens;
         let mut add = |token: &str| {
-            count = count.saturating_add(1);
+            if field != search::BODY || !token.starts_with(search::LOCAL_PREFIX) {
+                count = count.saturating_add(1);
+            }
             tokens.add(token, node, field);
         };
         if field == search::BODY || field == search::TEXT {

@@ -19,6 +19,33 @@ const SCAN_LIMIT: usize = 256 * 1024;
 const MAX_TAG: usize = 16 * 1024;
 use crate::domain::search;
 
+/// Test bodies have no search words and long functions exhaust the body
+/// budget. Keep a file posting per possible callable spelling. Comments,
+/// strings and types can only nominate a file; syntax decides every answer.
+pub(super) fn typescript_candidates(content: &[u8], terms: &mut String) {
+    static DECLARATION: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    let Some(pattern) = DECLARATION.get_or_init(|| {
+        regex::Regex::new(r"\b(?:const|let|var|function)\s+\*?\s*([\w$]+)\s*(?:[:(<]|=\s*(?:async\b|function\b|[(<]|[\w$]+\s*=>))").ok()
+    }) else {
+        return;
+    };
+    let Ok(source) = std::str::from_utf8(content) else {
+        return;
+    };
+    let mut seen = HashSet::default();
+    for capture in pattern.captures_iter(source) {
+        if let Some(name) = capture.get(1).map(|name| name.as_str())
+            && seen.insert(name)
+        {
+            if !terms.is_empty() {
+                terms.push(' ');
+            }
+            terms.push(search::LOCAL_PREFIX);
+            terms.push_str(name);
+        }
+    }
+}
+
 /// Keywords and literals common to most languages, and markup filler (`className`, `div`,
 /// `span`): in nearly every body, never distinguishing.
 const KEYWORDS: [&str; 51] = [
