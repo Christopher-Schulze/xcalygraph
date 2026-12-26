@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::output::{Value, Writer};
-use super::show::condition_of_all;
+use super::show;
 use super::{Filter, Index};
 use crate::domain::graph::EdgeKind;
 use crate::infra::store::derived::EdgeRecord;
@@ -395,28 +395,6 @@ pub fn render(
             true => (hop.node, before),
             false => (before, hop.node),
         });
-        let taken = pair.and_then(|(user, used)| {
-            let (part, edge) = step(index, filter, user, used, hop.exact)?;
-            let calls = matches!(edge.kind(), EdgeKind::Calls | EdgeKind::Tests);
-            let when = calls.then(|| condition_of_all(index, &mut writer, (part, used), edge));
-            // A class in several parts can hold the line in another file than the one shown.
-            let elsewhere = index.path_of(part) != index.path_of(user);
-            let file = elsewhere.then(|| index.path_of(part));
-            Some((file, edge.line, edge.kind(), when.flatten()))
-        });
-        let site = taken
-            .as_ref()
-            .map_or(String::new(), |(file, line, kind, when)| {
-                let kind = match kind {
-                    EdgeKind::Calls | EdgeKind::Tests => String::new(),
-                    kind => format!(" {}", kind.id()),
-                };
-                let when = when
-                    .as_ref()
-                    .map_or(String::new(), |when| format!(" {when}"));
-                let file = file.map_or(String::new(), |file| format!("{file}:"));
-                format!(" >{file}{line}{kind}{when}")
-            });
         let mut record = vec![
             ("t", Value::Str("edge")),
             ("rel", Value::Str(if hop.reversed { "in" } else { "out" })),
@@ -428,14 +406,43 @@ pub fn render(
                 Value::Str(if hop.exact { "exact" } else { "inferred" }),
             ),
         ];
-        if let Some((file, line, kind, when)) = &taken {
-            if let Some(file) = file {
+        let mut site = String::new();
+        let repeats;
+        let when;
+        if let Some((user, used)) = pair
+            && let Some((part, edge)) = step(index, filter, user, used, hop.exact)
+        {
+            site.push_str(" >");
+            // A split class can hold the use in another file than the one shown.
+            if index.path_of(part) != index.path_of(user) {
+                let file = index.path_of(part);
+                site.push_str(file);
+                site.push(':');
                 record.push(("site_path", Value::Str(file)));
             }
-            record.push(("site", Value::Int(u64::from(*line))));
-            record.push(("kind", Value::Str(kind.id())));
-            if let Some(when) = when {
-                record.push(("when", Value::Str(when)));
+            site.push_str(&edge.line.to_string());
+            record.push(("site", Value::Int(u64::from(edge.line))));
+            record.push(("kind", Value::Str(edge.kind().id())));
+            if matches!(edge.kind(), EdgeKind::Calls | EdgeKind::Tests) {
+                // Outgoing records point at the actual declaration, which may be
+                // another part of the interface named by the path.
+                let pair = (part, edge.node);
+                let more;
+                (repeats, more) = show::repeated_lines(index, pair, edge);
+                show::write_repeats(&mut site, &mut record, &repeats, more);
+                when = if more == 0 {
+                    show::condition(index, &mut writer, part, edge.node, edge.line, &repeats)
+                } else {
+                    show::condition_of_all(index, &mut writer, pair, edge)
+                };
+                if let Some(guard) = &when {
+                    site.push(' ');
+                    site.push_str(guard);
+                    record.push(("when", Value::Str(guard)));
+                }
+            } else {
+                site.push(' ');
+                site.push_str(edge.kind().id());
             }
         }
         if label == path {

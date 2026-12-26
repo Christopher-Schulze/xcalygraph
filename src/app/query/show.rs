@@ -922,7 +922,7 @@ fn write_edge(
     };
     let (repeats, more) = display
         .used
-        .map(|used| repeated_lines(index, edge, used))
+        .map(|used| repeated_lines(index, (edge.node, used), edge))
         .unwrap_or_default();
     let label = index.label(edge.node);
     let inferred = if display.exact { "" } else { "?" };
@@ -943,12 +943,6 @@ fn write_edge(
         )
     };
     let mut suffix = String::new();
-    for line in &repeats {
-        suffix.push_str(&format!(",{line}"));
-    }
-    if more > 0 {
-        suffix.push_str(&format!("+{more}"));
-    }
     let mut record = vec![
         ("t", Value::Str("edge")),
         ("rel", Value::Str(display.relation)),
@@ -962,12 +956,7 @@ fn write_edge(
         ),
         ("n", Value::Int(display.depth as u64 + 1)),
     ];
-    if !repeats.is_empty() {
-        record.push(("also", Value::Ints(&repeats)));
-    }
-    if more > 0 {
-        record.push(("more", Value::Int(more as u64)));
-    }
+    write_repeats(&mut suffix, &mut record, &repeats, more);
     let check = display
         .used
         .filter(|_| edge.kind() == EdgeKind::Tests && display.marker == "t")
@@ -1002,7 +991,7 @@ fn write_edge(
 }
 
 /// Under which condition a caller runs the used symbol, if all its lines have the same one.
-fn condition(
+pub(super) fn condition(
     index: &Index,
     writer: &mut Writer,
     caller: u32,
@@ -1129,19 +1118,21 @@ pub(super) fn check_of_all(
     test_check(index, writer, test, used, edge.line, &lines)
 }
 
-/// Further lines on which `edge.node` uses `used` with the certainty of the written line, and the
+/// Further lines on which `user` uses `used` with the certainty of the written line, and the
 /// number of those left out or known with another certainty.
-fn repeated_lines(index: &Index, edge: &EdgeRecord, used: u32) -> (Vec<u64>, usize) {
+pub(super) fn repeated_lines(
+    index: &Index,
+    (user, used): (u32, u32),
+    edge: &EdgeRecord,
+) -> (Vec<u64>, usize) {
     const SHOWN: usize = 3;
     let mut lines: Vec<(u32, bool)> = Vec::new();
-    index
-        .derived
-        .visit_occurrences(edge.node, used, edge, |site| {
-            let exact = site.confidence == crate::domain::graph::Confidence::Exact;
-            if site.line != edge.line {
-                lines.push((site.line, exact == edge.is_exact()));
-            }
-        });
+    index.derived.visit_occurrences(user, used, edge, |site| {
+        let exact = site.confidence == crate::domain::graph::Confidence::Exact;
+        if site.line != edge.line {
+            lines.push((site.line, exact == edge.is_exact()));
+        }
+    });
     // One line can hold a use of either certainty; the written one counts.
     lines.sort_unstable_by_key(|&(line, same)| (line, !same));
     lines.dedup_by_key(|&mut (line, _)| line);
@@ -1150,6 +1141,24 @@ fn repeated_lines(index: &Index, edge: &EdgeRecord, used: u32) -> (Vec<u64>, usi
     let shown: Vec<u64> = same.take(SHOWN).map(|(line, _)| u64::from(line)).collect();
     let more = total - shown.len();
     (shown, more)
+}
+
+pub(super) fn write_repeats<'a>(
+    suffix: &mut String,
+    record: &mut Vec<(&'a str, Value<'a>)>,
+    repeats: &'a [u64],
+    more: usize,
+) {
+    for line in repeats {
+        suffix.push_str(&format!(",{line}"));
+    }
+    if !repeats.is_empty() {
+        record.push(("also", Value::Ints(repeats)));
+    }
+    if more > 0 {
+        suffix.push_str(&format!("+{more}"));
+        record.push(("more", Value::Int(more as u64)));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

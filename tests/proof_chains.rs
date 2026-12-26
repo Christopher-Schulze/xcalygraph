@@ -317,7 +317,7 @@ fn dependents_name_their_line_condition_and_cause() -> Result<(), Box<dyn Error>
         "{json}"
     );
     assert!(path(&root, "guarded", "one")?.ends_with(" >9 if on\n"));
-    assert!(path(&root, "always", "one")?.ends_with(" >15\n"));
+    assert!(path(&root, "always", "one")?.ends_with(" >15,17\n"));
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -463,7 +463,7 @@ fn go_routes_distinguish_logging_from_the_returned_slot() -> Result<(), Box<dyn 
     );
     let mixed = path(&root, "mixed", "forward")?;
     assert!(
-        mixed.contains(">34")
+        mixed.contains(">34,36\n")
             && !mixed.contains("returns call")
             && !mixed.contains("ignores error"),
         "{mixed}"

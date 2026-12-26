@@ -2510,6 +2510,20 @@ fn a_relation_names_the_further_lines_of_its_use() -> TestResult {
         "{json}"
     );
     assert_eq!(json.matches("\"also\"").count(), 2, "{json}");
+    let route = |from: &str, extra: &[&str]| -> Result<String, Box<dyn Error>> {
+        let mut args = vec!["path", from, "step", "--exact"];
+        args.extend_from_slice(extra);
+        let output = run_in(&root, &index, &args)?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    assert!(route("twice", &[])?.contains(" >8,9\n"));
+    assert!(route("often", &[])?.contains(" >12,13,14,15+2\n"));
+    let json = route("often", &["--json"])?;
+    assert!(
+        json.contains(r#""site":12,"kind":"calls","also":[13,14,15],"more":2"#),
+        "{json}"
+    );
     Ok(())
 }
 
