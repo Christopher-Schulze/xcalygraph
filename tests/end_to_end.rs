@@ -32,6 +32,7 @@ mod office_documents;
 mod proof_chains;
 mod reassigned_receivers;
 mod receiver_types;
+mod returned_object;
 mod review_regressions;
 mod rust_enum_variant_bindings;
 mod rust_long_chains;

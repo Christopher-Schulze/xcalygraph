@@ -12,6 +12,8 @@ use super::{Filter, Index, Node};
 use crate::domain::graph::{EdgeKind, is_env_write};
 use crate::infra::store::derived::EdgeRecord;
 
+mod returned;
+
 /// Lines per section unless `--all`.
 const SECTION_LINES: usize = 10;
 /// Indentation levels of neighbours under a hit of `find`.
@@ -192,6 +194,9 @@ pub fn render(index: &Index, filter: &Filter, node: u32, options: &ShowOptions<'
             &text,
             &[("t", Value::Str("note")), ("name", Value::Str(&text))],
         );
+    }
+    if options.sites {
+        returned::write(index, &mut writer, node);
     }
     writer.finish()
 }

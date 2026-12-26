@@ -11,7 +11,7 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 
 - Behavior: `silphscope find WORDS`. Clear hit: source and neighbours. Else `~` links hits (`>line` relation site).
 - Where/how: name the symbol that performs the behavior, not its constructor, helper or callee.
-- Known caller, symbol or test: `silphscope show NAME`. `--all` lists every use (`@`, `+N` file byte).
+- `silphscope show NAME` for symbols/tests. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax only).
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, `arg1` first, `writes` entries, `?` unknown.
 - New repo: `map`.
@@ -28,7 +28,7 @@ Flags: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,method`, `--exact` (d
 
 ## Reading the output
 
-- Under each path, `<line> <signature>` becomes `<line> <name>` after two hits. `:N` reuses the last file. `:5,9+2`: also used on line 9 and 2 more. Use `path:line` as NAME. Top hit details: `<line> <code>`, `+N lines` omitted, `<` caller, `>` callee, `t` test, `r` run command.
+- Under each path, `<line> <signature>` becomes `<line> <name>` after 2 hits. `:N` reuses the last file. `:5,9+2`: also used on line 9 and 2 more. Use `path:line` as NAME. Top hit: `<line> <code>`, `+N lines` omitted, `<` caller, `>` callee, `t` test, `r` run command.
 - `< f a.go:8 if x, caught E`: f calls only if x (innermost two; `unless`: behind an exit), handles E.
 - Card: `m` member, `<m` its user, `f` fields, `^` supertype, `v` implementation, `t` test (`checks result:9`), `t2` via caller (`@2` to caller, `@` to target), `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
 - `impact`: `>8 f` uses f there, `t` test, `r` its command, `c` file changed without an edge (`shared/commits`); `moved?`/`sig?`/`uncertain?` = inferred diff facts.
