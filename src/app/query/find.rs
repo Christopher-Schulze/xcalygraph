@@ -6,6 +6,7 @@ use std::path::Path;
 use super::output::{Value, Writer};
 use super::{Filter, Index, Node, evidence, path, show};
 use crate::domain::filetype::FileType;
+use crate::domain::graph::EdgeKind;
 use crate::domain::search::{self, B, FIELD_WEIGHTS, FIELDS, K1};
 use crate::infra::scan::read_source;
 use crate::infra::store::derived::PostingRecord;
@@ -134,8 +135,168 @@ fn operation_term(term: &str, token: &str) -> bool {
                     && token.as_bytes().last() == term.as_bytes().last())))
 }
 
-/// Preserve the leading result. A pair with complementary name evidence
-/// from the same file is more useful than repeated mentions of one role.
+const PAIR_WINDOW: usize = 512;
+const MAX_PARTNERS: usize = 32;
+
+fn calls(index: &Index, node: u32) -> impl Iterator<Item = &super::EdgeRecord> {
+    index
+        .derived
+        .outgoing(node)
+        .iter()
+        .filter(|edge| edge.kind() == EdgeKind::Calls && edge.is_exact())
+        .take(MAX_PARTNERS)
+}
+
+/// A producer and a consumer can share a caller. The return and parameter
+/// spelling are ranking evidence only: neither order nor data flow is proven.
+fn producer_hit(index: &Index, terms: &[String], hits: &[Hit]) -> Option<usize> {
+    let [first, second, ..] = hits else {
+        return None;
+    };
+    for (caller, consumer) in [(first, second), (second, first)] {
+        let Some(site) = calls(index, caller.node).find(|edge| edge.node == consumer.node) else {
+            continue;
+        };
+        let Node::Symbol(target) = index.node(consumer.node) else {
+            continue;
+        };
+        let Some((_, params)) = index.string(target.signature).split_once('(') else {
+            continue;
+        };
+        let Some((params, _)) = params.rsplit_once(')') else {
+            continue;
+        };
+        let mut buffer = String::new();
+        for edge in calls(index, caller.node).filter(|e| e.line < site.line) {
+            let Node::Symbol(source) = index.node(edge.node) else {
+                continue;
+            };
+            let Some((_, result)) = index.string(source.signature).rsplit_once("->") else {
+                continue;
+            };
+            let mut matched = false;
+            search::for_each_word(result, |word| {
+                if word.starts_with(char::is_uppercase)
+                    && params
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|p| p == word)
+                {
+                    search::for_each_token(word, &mut buffer, |token| {
+                        matched |= terms.iter().any(|term| {
+                            term == token
+                                || token.len() == 3 && term.strip_suffix('s') == Some(token)
+                        });
+                    });
+                }
+            });
+            if matched
+                && let Some(rank) = hits.iter().position(|h| {
+                    h.node == edge.node && h.node != caller.node && h.node != consumer.node
+                })
+            {
+                return Some(rank);
+            }
+        }
+    }
+    None
+}
+
+fn term_mask(text: &str, terms: &[String], buffer: &mut String) -> u64 {
+    let mut mask = 0;
+    search::for_each_token(text, buffer, |token| {
+        if let Some(i) = terms.iter().position(|term| operation_term(term, token)) {
+            mask |= 1 << i;
+        }
+    });
+    mask
+}
+
+/// Require evidence from the first clause in a caller of the named callee.
+fn matching_caller(
+    index: &Index,
+    hits: &[Hit],
+    callee: u32,
+    terms: &[String],
+    wanted: u64,
+    buffer: &mut String,
+) -> Option<usize> {
+    let file = index.file_index_of(callee);
+    index
+        .derived
+        .incoming(callee)
+        .iter()
+        .take(MAX_PARTNERS)
+        .filter_map(|edge| {
+            if edge.kind() != EdgeKind::Calls || !edge.is_exact() || edge.node == callee {
+                return None;
+            }
+            let Node::Symbol(caller) = index.node(edge.node) else {
+                return None;
+            };
+            if caller.file != file
+                || !caller.kind().is_callable()
+                || term_mask(index.string(caller.signature), terms, buffer) & wanted == 0
+            {
+                return None;
+            }
+            hits.iter().position(|h| h.node == edge.node)
+        })
+        .min()
+}
+
+/// Look for complementary operations called by a leading result, directly or
+/// via another leading result in the same file.
+fn called_pair(
+    index: &Index,
+    terms: &[String],
+    clauses: [u64; 2],
+    hits: &[Hit],
+) -> Option<(usize, usize)> {
+    let mut buffer = String::new();
+    let leaders = &hits[..hits.len().min(10)];
+    for root in leaders {
+        let local = |edge: &&super::EdgeRecord| {
+            index.file_index_of(edge.node) == index.file_index_of(root.node)
+        };
+        let children = || calls(index, root.node).filter(local);
+        let nested = children()
+            .filter(|e| leaders.iter().any(|h| h.node == e.node))
+            .flat_map(|e| calls(index, e.node).filter(local));
+        let mut sides = [None, None];
+        for edge in children().chain(nested).take(MAX_PARTNERS) {
+            let Node::Symbol(child) = index.node(edge.node) else {
+                continue;
+            };
+            if !child.kind().is_callable() || child.line == 0 {
+                continue;
+            }
+            let Some(rank) = hits.iter().position(|h| h.node == edge.node) else {
+                continue;
+            };
+            let name = term_mask(index.string(child.name), terms, &mut buffer);
+            let mask = name | term_mask(index.string(child.doc), terms, &mut buffer);
+            for side in 0..2 {
+                let distinct = clauses[side] & !clauses[1 - side];
+                let evidence = (mask & distinct).count_ones() + (name & distinct).count_ones();
+                if evidence > 0
+                    && sides[side].is_none_or(|(n, i)| evidence > n || evidence == n && rank < i)
+                {
+                    sides[side] = Some((evidence, rank));
+                }
+            }
+        }
+        if let [Some((left, a)), Some((right, b))] = sides
+            && a != b
+            && left + right >= 3
+        {
+            return Some((a.min(b), a.max(b)));
+        }
+    }
+    None
+}
+
+/// Preserve the leading result and prefer evidence for both requested operations.
+/// Only candidates already ranked under the active filters can move forward.
 fn complementary_hits(
     index: &Index,
     filter: &Filter,
@@ -143,14 +304,25 @@ fn complementary_hits(
     terms: &[String],
     hits: &mut [Hit],
 ) {
+    if terms.len() > u64::BITS as usize || hits.len() < 3 {
+        return;
+    }
+    let limit = hits.len().min(PAIR_WINDOW);
+    let hits = &mut hits[..limit];
     if !query
         .split_whitespace()
         .any(|w| w.eq_ignore_ascii_case("and") || w.eq_ignore_ascii_case("together"))
-        || terms.len() > u64::BITS as usize
     {
+        if terms.len() > 1
+            && terms
+                .iter()
+                .any(|t| matches!(t.as_str(), "feed" | "flow" | "pass"))
+            && let Some(pos) = producer_hit(index, terms, hits)
+        {
+            hits[2..=pos].rotate_right(1);
+        }
         return;
     }
-    use crate::domain::graph::EdgeKind;
     // Outgoing records are target-sorted by the segment permutation.
     let linked = |from: u32, to: u32| {
         let edges = index.derived.outgoing(from);
@@ -164,10 +336,24 @@ fn complementary_hits(
     };
     let mut buffer = String::new();
     // Bound comparison work even when every hit belongs to the same module.
-    const MAX_PARTNERS: usize = 32;
     let mut candidates = smallvec::SmallVec::<[(usize, u32, u64, bool); MAX_PARTNERS]>::new();
     let mut best = None;
-    for (pos, hit) in hits.iter().take(512).enumerate() {
+    let mut clauses = [0u64; 2];
+    let mut side = 0;
+    let mut directed = false;
+    search::for_each_token(query, &mut buffer, |token| {
+        if matches!(token, "and" | "together") {
+            side = 1;
+        } else if let Some(i) = terms.iter().position(|term| term == token) {
+            clauses[side] |= 1 << i;
+            directed |= side == 1 && matches!(token, "call" | "invok" | "delegat");
+        }
+    });
+    let repeated = clauses[0] & clauses[1];
+    let independent = repeated == 0 && terms.iter().any(|t| t == "both");
+    let mut separate = [None, None];
+    let mut caller_pair = None;
+    for (pos, hit) in hits.iter().enumerate() {
         let Node::Symbol(symbol) = index.node(hit.node) else {
             continue;
         };
@@ -175,24 +361,99 @@ fn complementary_hits(
             continue;
         }
         let mut mask = 0u64;
+        let mut noun = 0u64;
         let mut complete = true;
         search::for_each_token(index.string(symbol.name), &mut buffer, |token| {
-            if let Some(i) = terms.iter().position(|term| operation_term(term, token)) {
+            if let Some(i) = terms.iter().position(|term| {
+                operation_term(term, token)
+                    || directed
+                        && token.len() >= 4
+                        && term
+                            .strip_suffix("er")
+                            .is_some_and(|stem| operation_term(stem, token))
+            }) {
                 mask |= 1 << i;
             } else if !search::is_stopword(token) {
                 complete = false;
+                if independent
+                    && token.len() >= 5
+                    && let Some(i) = terms
+                        .iter()
+                        .position(|term| term.strip_suffix('y') == Some(token))
+                {
+                    noun |= 1 << i;
+                }
             }
         });
+        if independent && (mask | noun) != 0 {
+            for (side, clause) in clauses.iter().enumerate() {
+                let full = complete && mask.count_ones() >= 2;
+                if separate[side].is_some_and(|(_, prior)| prior || !full)
+                    || (mask | noun) & !clause != 0
+                {
+                    continue;
+                }
+                let mut supported = mask | noun;
+                if supported.count_ones() < 2 {
+                    supported |= term_mask(index.path_of(hit.node), terms, &mut buffer);
+                }
+                if (supported & clause).count_ones() >= 2 {
+                    separate[side] = Some((pos, full));
+                }
+            }
+        }
         if mask == 0 {
             continue;
         }
+        if directed
+            && complete
+            && mask.count_ones() >= 2
+            && mask & !clauses[1] == 0
+            && caller_pair.is_none()
+        {
+            let caller = matching_caller(
+                index,
+                hits,
+                hit.node,
+                terms,
+                clauses[0] & !mask,
+                &mut buffer,
+            );
+            caller_pair = caller.map(|other| (pos.min(other), pos.max(other)));
+        }
         for &(other, file, prev, prior_complete) in &candidates {
-            if file != symbol.file || mask & !prev == 0 || prev & !mask == 0 {
+            if file != symbol.file {
                 continue;
             }
             let covered_terms = (mask | prev).count_ones();
             let shared = (mask & prev).count_ones();
-            let covered = complete && prior_complete;
+            let mut covered = complete && prior_complete;
+            if mask & !prev == 0 || prev & !mask == 0 {
+                // A repeated operation can name a base and its qualified sibling.
+                if mask == prev || mask & prev & repeated == 0 || covered_terms < 3 {
+                    continue;
+                }
+                let Node::Symbol(peer) = index.node(hits[other].node) else {
+                    continue;
+                };
+                let (base, variant, exact) = if mask & !prev == 0 {
+                    (symbol, peer, complete)
+                } else {
+                    (peer, symbol, prior_complete)
+                };
+                let suffix = index
+                    .string(variant.name)
+                    .strip_prefix(index.string(base.name));
+                if !exact
+                    || peer.parent != symbol.parent
+                    || !suffix.is_some_and(|rest| {
+                        rest.starts_with('_') || rest.starts_with(char::is_uppercase)
+                    })
+                {
+                    continue;
+                }
+                covered = true;
+            }
             if !covered && other >= DETAILED_HITS {
                 continue;
             }
@@ -205,11 +466,26 @@ fn complementary_hits(
                 best = Some((score, other, pos));
             }
         }
-        if candidates.len() < MAX_PARTNERS && (complete || pos < DETAILED_HITS) {
+        if candidates.len() < MAX_PARTNERS
+            && (complete || pos < DETAILED_HITS || mask & repeated != 0 && mask.count_ones() >= 3)
+        {
             candidates.push((pos, symbol.file, mask, complete));
         }
     }
-    if let Some((_, a, b)) = best {
+    let pair = best.map(|(_, a, b)| (a, b)).or(caller_pair).or_else(|| {
+        if !independent {
+            return None;
+        }
+        called_pair(index, terms, clauses, hits)
+            .filter(|&(_, b)| b > DETAILED_HITS)
+            .or_else(|| {
+                let [Some((a, left)), Some((b, right))] = separate else {
+                    return None;
+                };
+                (left || right).then_some((a.min(b), a.max(b)))
+            })
+    });
+    if let Some((a, b)) = pair {
         if a > 0 {
             hits[1..=a].rotate_right(1);
         }
@@ -261,6 +537,16 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
             let expanded = expanded_term(term, terms.len() > 1)
                 .map(|word| derived.postings(&word))
                 .unwrap_or_default();
+            // Some nouns lose the vowel of the verb (filter -> filtration).
+            // Prefer a regular verb when present, as in orchestration.
+            if expanded.is_empty()
+                && let Some(prefix) = term.strip_suffix("tration")
+            {
+                let verb = derived.postings(&format!("{prefix}ter"));
+                if verb.iter().any(|p| p.tf(search::NAME) > 0) {
+                    return (exact, verb);
+                }
+            }
             (exact, expanded)
         })
         .collect();

@@ -733,6 +733,175 @@ fn hit_names(work: &TempDir, root: &str, query: &str) -> Result<Vec<String>, Box
     Ok(names)
 }
 
+#[test]
+fn find_recovers_verbs_when_the_regular_noun_stem_is_missing() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("actions.py"),
+        "def filter(items): return list(dict.fromkeys(items))\ndef administer(grant): return grant.apply()\ndef orchestrate(plan): return plan.run()\n",
+    )?;
+    for (noun, verb) in [
+        ("filtration", "filter"),
+        ("administration", "administer"),
+        ("orchestration", "orchestrate"),
+    ] {
+        let names = hit_names(&work, "root", noun)?;
+        assert_eq!(names.first().map(String::as_str), Some(verb));
+    }
+    Ok(())
+}
+
+#[test]
+fn find_pairs_a_base_operation_with_its_qualified_variant() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    let mut source = String::from(
+        "def print_page(page): return str(page)\ndef print_page_with_line_numbers(page): return list(enumerate(page))\n",
+    );
+    for n in 0..15 {
+        source.push_str(&format!(
+            "def preview_{n}(page, line, numbers): return print_page_with_line_numbers(page)\n"
+        ));
+    }
+    fs::write(root.join("printer.py"), source)?;
+    for query in [
+        "find both plain page printing and page printing with line numbers",
+        "find both page printing with line numbers and plain page printing",
+    ] {
+        let names = hit_names(&work, "root", query)?;
+        for expected in ["print_page", "print_page_with_line_numbers"] {
+            assert!(names.iter().take(5).any(|s| s == expected), "{names:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn find_pairs_a_callee_with_a_matching_caller() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    let mut source = String::from(
+        "def split_records(data): return data.splitlines()\ndef unpack(archive): return split_records(archive.read())\ndef replay(data): return split_records(data)\n",
+    );
+    for n in 0..15 {
+        source.push_str(&format!(
+            "def preview_{n}(archive, record, splitter): return splitter(archive, record)\n"
+        ));
+    }
+    fs::write(root.join("reader.py"), source)?;
+    let names = hit_names(
+        &work,
+        "root",
+        "find archive decoding and the record splitter it calls",
+    )?;
+    for expected in ["unpack", "split_records"] {
+        assert!(names.iter().take(5).any(|s| s == expected), "{names:?}");
+    }
+    assert!(!names.iter().take(5).any(|s| s == "replay"), "{names:?}");
+    let reversed = hit_names(
+        &work,
+        "root",
+        "find record splitter and the archive decoding it calls",
+    )?;
+    assert!(
+        !reversed.iter().take(5).any(|s| s == "unpack"),
+        "{reversed:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn find_pairs_helpers_under_a_shared_caller() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    let mut source = String::from(
+        "def locate_folder(path): return path.parent\ndef output_name(path): return path.stem\ndef prepare(path):\n    \"\"\"Folder discovery and output name selection.\"\"\"\n    return locate_folder(path) / output_name(path)\n",
+    );
+    for n in 0..15 {
+        source.push_str(&format!(
+            "def folder_discovery_preview_{n}(output, name, folder): return folder / output / name\ndef preview_{n}(a,b,c): return folder_discovery_preview_{n}(a,b,c)\n"
+        ));
+    }
+    fs::write(root.join("paths.py"), source)?;
+    let names = hit_names(
+        &work,
+        "root",
+        "find both folder discovery and output name selection",
+    )?;
+    for expected in ["locate_folder", "output_name"] {
+        assert!(names.iter().take(5).any(|s| s == expected), "{names:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn find_keeps_a_producer_of_a_requested_parameter_type() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    let mut source = String::from(
+        "pub struct Parcel(pub u32);\nfn assemble(id: u32) -> Parcel { Parcel(id) }\nfn deliver(parcel: Parcel) -> u32 { parcel.0 }\npub fn dispatch(id: u32) -> u32 {\n    let parcel = assemble(id);\n    deliver(parcel)\n}\n",
+    );
+    for n in 0..15 {
+        source.push_str(&format!(
+            "pub fn operation_{n}(parcel: Parcel, operation: u32) -> u32 {{ parcel.0 + operation }}\npub fn run_{n}(p: Parcel) -> u32 {{ operation_{n}(p, 1) }}\n"
+        ));
+    }
+    fs::write(root.join("shipping.rs"), source)?;
+    let names = hit_names(
+        &work,
+        "root",
+        "where do parcels feed the deliver operation in dispatch",
+    )?;
+    for expected in ["assemble", "deliver", "dispatch"] {
+        assert!(
+            names
+                .iter()
+                .take(3)
+                .any(|s| s.rsplit("::").next() == Some(expected)),
+            "{names:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn find_pairs_independent_operations_by_name_and_file() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("receipt.py"),
+        "def deliver_mail(mail): return mail.send()\n",
+    )?;
+    fs::write(
+        root.join("limits.py"),
+        "def batch_size(items): return len(items)\n",
+    )?;
+    let mut source = String::new();
+    for n in 0..15 {
+        source.push_str(&format!(
+            "def preview_{n}(batch, size, delivery): return delivery(batch[:size])\n"
+        ));
+    }
+    fs::write(root.join("demo.py"), source)?;
+    for query in [
+        "find both receipt delivery and batch size",
+        "find both batch size and receipt delivery",
+    ] {
+        let names = hit_names(&work, "root", query)?;
+        for expected in ["deliver_mail", "batch_size"] {
+            assert!(names.iter().take(5).any(|s| s == expected), "{names:?}");
+        }
+    }
+    Ok(())
+}
+
 /// Both functions keep their names; the one that decides answers the question about the decision.
 #[test]
 fn find_follows_a_decision_that_moves_between_two_functions() -> Result<(), Box<dyn Error>> {
