@@ -142,6 +142,7 @@ pub fn render(
             language,
             Some(
                 FileType::Go
+                    | FileType::Python
                     | FileType::C
                     | FileType::Cpp
                     | FileType::Java
@@ -159,9 +160,9 @@ pub fn render(
         None
     };
     deferred::write(index, &mut writer, node, selected, options.sites);
-    let returned = returned::write_scopes(index, &mut writer, node, options.sites);
+    let returned = returned::write_scopes(index, &mut writer, node, options.sites, selected);
     if let (Some(line), Some(language)) = (selected, language)
-        && language != FileType::Go
+        && !matches!(language, FileType::Go | FileType::Python)
     {
         super::local::write(&mut writer, index.path_of(node), line, language);
     }

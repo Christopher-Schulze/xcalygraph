@@ -18,6 +18,48 @@ fn card(name: &str, body: &str, flags: &[&str]) -> io::Result<String> {
 }
 
 #[test]
+fn protected_statements_distinguish_cleanup_from_rethrow() -> io::Result<()> {
+    let source = "async def run(item, ok):\n    try:\n        try:\n            if ok:\n                await item.read()\n        except OSError as err:\n            await item.close()\n            raise err\n        else:\n            report()\n        finally:\n            record()\n    except BaseException:\n        abort()\n        raise\n";
+    let answer = card("flow.py:5", source, &["--exact"])?;
+    assert!(answer.contains("protected :4 if ok: | try :3 :6 except OSError as err: :7 await item.close() :8 raise err > try :2 :13 except BaseException: :14 abort() :15 raise"), "{answer}");
+    for (line, arm) in [
+        (7, ":6 except OSError as err:"),
+        (10, ":9 else:"),
+        (12, ":11 finally:"),
+    ] {
+        let answer = card(&format!("flow.py:{line}"), source, &["--json"])?;
+        assert!(
+            answer.contains(&format!("protected {arm} | try :2 :13"))
+                && !answer.contains("try :3 :6"),
+            "{answer}"
+        );
+    }
+    let moved = source.replace(
+        "await item.read()",
+        "async def nested():\n                    await item.read()",
+    );
+    let nested = card("flow.py:6", &moved, &[])?;
+    assert!(!nested.contains("protected "), "{nested}");
+    let changed = source.replace("raise err", "return err");
+    let handled = card("flow.py:5", &changed, &[])?;
+    assert!(
+        handled.contains(":8 return err") && !handled.contains(":8 raise err"),
+        "{handled}"
+    );
+    let repeated = "def run(item):\n    try:\n        item.read()\n    except ValueError:\n        item.close()\n        raise\n    except OSError:\n        item.close()\n        raise\n    match item:\n        case None:\n            return\n";
+    let short = card("flow.py:3", repeated, &[])?;
+    assert!(
+        short.contains(
+            ":4 except ValueError: :5 item.close() :6 raise :7 except OSError: :8 ~:5 :9 ~:6"
+        ),
+        "{short}"
+    );
+    let outside = card("flow.py:5", repeated, &[])?;
+    assert!(!outside.contains("protected "), "{outside}");
+    Ok(())
+}
+
+#[test]
 fn python_exits_keep_inner_cleanup_first_and_skip_sibling_scopes() -> io::Result<()> {
     let code = "async def run(lock, pool, ok):\n    if not ok:\n        return\n    async with lock, pool as p:\n        try:\n            if ok:\n                return p\n            def inner():\n                raise ValueError\n        finally:\n            await p.reset()\n            raise RuntimeError\n    return None\n";
     let answer = card("run", code, &[])?;

@@ -12,7 +12,7 @@ mod bash;
 mod c;
 mod rust;
 
-fn parse(path: &str, source: &str, language: FileType) -> Option<Tree> {
+pub(super) fn parse(path: &str, source: &str, language: FileType) -> Option<Tree> {
     if source.contains('\u{fffd}') {
         return None;
     }

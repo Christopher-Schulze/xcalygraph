@@ -3,8 +3,7 @@
 
 use super::{Index, Node as Subject, Value, Writer};
 use crate::domain::{facts::SymKind, filetype::FileType};
-use crate::extract::lang;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 const LIMIT: usize = 128;
 
@@ -21,47 +20,57 @@ pub(super) fn write_scopes<'a>(
     writer: &mut Writer,
     node: u32,
     all: bool,
+    selected: Option<u32>,
 ) -> Option<Returned<'a>> {
-    let Subject::Symbol(symbol) = index.node(node) else {
-        return None;
-    };
-    if !matches!(symbol.kind(), SymKind::Fn | SymKind::Method)
-        || index.file_of(node).file_type() != Some(FileType::Python)
-        || writer.is_full()
-    {
+    if index.file_of(node).file_type() != Some(FileType::Python) || writer.is_full() {
         return None;
     }
+    let symbol = match index.node(node) {
+        Subject::Symbol(s) if matches!(s.kind(), SymKind::Fn | SymKind::Method) => Some(s),
+        Subject::File(_) if selected.is_some() => None,
+        _ => return None,
+    };
     let path = index.path_of(node);
     let source = writer.source(path)?;
-    let line = symbol.line;
-    let name = index.string(symbol.name);
-    let (offset, body) = super::function_lines(source, line, symbol.end_line)?;
+    let line = symbol.map_or(1, |s| s.line);
+    let (offset, body) = if let Some(s) = symbol {
+        super::function_lines(source, line, s.end_line)?
+    } else {
+        (0, source)
+    };
     let row = line as usize - 1;
     let stop = offset + body.len();
-    let scopes = (body.contains("with") || body.contains("finally"))
+    let scopes = symbol.is_some()
+        && (body.contains("with") || body.contains("finally"))
         && (body.contains("return") || body.contains("raise"));
-    let values = all && body.contains("return ");
-    if body.len() > 32768 || !(scopes || values) || source[..stop].contains('\u{fffd}') {
+    let values = symbol.is_some() && all && body.contains("return ");
+    let handlers = selected.is_some() && body.contains("except");
+    if (symbol.is_some() && body.len() > 32768)
+        || !(scopes || values || handlers)
+        || source[..offset].contains('\u{fffd}')
+    {
         return None;
     }
     let code = body.trim_start_matches([' ', '\t']);
     let start = stop - code.len();
-    let (_, grammar, _) = lang::lookup(FileType::Python, path)?;
-    let mut parser = Parser::new();
-    parser.set_language(&grammar).ok()?;
-    let tree = parser.parse(code, None)?;
+    let tree = super::super::local::parse(path, code, FileType::Python)?;
     let root = tree.root_node();
     let source = code;
-    let function = root.named_child(0)?;
-    if function.kind() != "function_definition"
-        || function.has_error()
-        || &source[function.child_by_field_name("name")?.byte_range()] != name
-    {
-        return None;
-    }
+    let suite = if let Some(s) = symbol {
+        let function = root.named_child(0)?;
+        if function.kind() != "function_definition"
+            || function.has_error()
+            || &source[function.child_by_field_name("name")?.byte_range()] != index.string(s.name)
+        {
+            return None;
+        }
+        function.child_by_field_name("body")?
+    } else {
+        root
+    };
     let mut statements = Vec::new();
-    collect(function.child_by_field_name("body")?, 0, &mut statements)?;
-    let value = if values {
+    let complete = collect(suite, 0, &mut statements)?;
+    let value = if values && complete {
         events(&statements, source, row, start).map(|detail| Returned {
             path,
             line,
@@ -71,21 +80,32 @@ pub(super) fn write_scopes<'a>(
     } else {
         None
     };
-    if scopes {
+    if scopes || handlers {
         let mut shown = std::collections::HashMap::new();
-        let exits: Vec<_> = statements
-            .iter()
-            .filter_map(|&site| {
-                let detail = exit_scope(site, source, line, &mut shown)?;
-                Some((
-                    line + site.start_position().row as u32,
-                    start + site.start_byte(),
-                    detail,
-                ))
-            })
-            .collect();
-        for (line, byte, detail) in exits {
-            super::write_scope(writer, path, line, byte, &detail);
+        let mut rows = Vec::new();
+        if handlers {
+            for &site in &statements {
+                let at = line + site.start_position().row as u32;
+                if Some(at) == selected
+                    && let Some(detail) = protected(site, source, line)
+                {
+                    rows.push((at, start + site.start_byte(), detail));
+                }
+            }
+        }
+        if scopes && complete {
+            for site in statements {
+                if let Some(detail) = exit_scope(site, source, line, &mut shown) {
+                    rows.push((
+                        line + site.start_position().row as u32,
+                        start + site.start_byte(),
+                        detail,
+                    ));
+                }
+            }
+        }
+        for (at, byte, detail) in rows {
+            super::write_scope(writer, path, at, byte, &detail);
         }
     }
     value
@@ -114,6 +134,76 @@ impl Returned<'_> {
             ],
         );
     }
+}
+
+fn header<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let colon = node
+        .children(&mut node.walk())
+        .find(|child| child.kind() == ":")?;
+    let raw = source.get(node.start_byte()..colon.end_byte())?;
+    Some(if raw.len() <= 96 && !raw.chars().any(char::is_control) {
+        raw
+    } else {
+        "…"
+    })
+}
+
+// Only the protected suite enters these handlers. In particular a failure in
+// the cleanup itself can escape to an outer handler, never to its siblings.
+fn protected(mut node: Node<'_>, source: &str, line: u32) -> Option<String> {
+    let at = |n: Node<'_>| line + n.start_position().row as u32;
+    let mut snippets = std::collections::HashMap::new();
+    let mut frames = Vec::new();
+    let mut guards = Vec::new();
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "try_statement" if parent.child_by_field_name("body") == Some(node) => {
+                if parent.has_error() {
+                    return None;
+                }
+                let mut frame = String::new();
+                for clause in parent
+                    .named_children(&mut parent.walk())
+                    .filter(|n| n.kind() == "except_clause")
+                {
+                    frame.push_str(&format!(" :{} {}", at(clause), header(clause, source)?));
+                    let body = clause
+                        .named_children(&mut clause.walk())
+                        .find(|n| n.kind() == "block")?;
+                    for (i, action) in body
+                        .named_children(&mut body.walk())
+                        .filter(|n| !n.is_extra())
+                        .enumerate()
+                    {
+                        if i == 2 {
+                            frame.push_str(" …");
+                            break;
+                        }
+                        let text = super::snippet(action, source);
+                        if let Some(first) = snippets.get(&text) {
+                            frame.push_str(&format!(" :{} ~:{first}", at(action)));
+                        } else {
+                            frame.push_str(&format!(" :{} {text}", at(action)));
+                            snippets.insert(text, at(action));
+                        }
+                    }
+                }
+                if !frame.is_empty() {
+                    frames.push(format!("try :{}{frame}", at(parent)));
+                }
+            }
+            "if_statement" | "elif_clause" | "else_clause" | "except_clause" | "finally_clause"
+                if node.kind() == "block" =>
+            {
+                guards.push(format!(" :{} {}", at(parent), header(parent, source)?));
+            }
+            "function_definition" | "class_definition" => break,
+            _ => {}
+        }
+        node = parent;
+    }
+    guards.reverse();
+    (!frames.is_empty()).then(|| format!("protected{} | {}", guards.concat(), frames.join(" > ")))
 }
 
 // Lexical nesting only. A raise may be caught before leaving a scope.
@@ -199,18 +289,8 @@ fn exit_scope(
     for guard in guards.into_iter().rev() {
         detail.push_str(&format!(" :{}", at(guard)));
         if !repeated(guard) {
-            let colon = guard
-                .children(&mut guard.walk())
-                .find(|child| child.kind() == ":")?;
-            let header = source.get(guard.start_byte()..colon.end_byte())?;
             detail.push(' ');
-            detail.push_str(
-                if header.len() <= 96 && !header.chars().any(char::is_control) {
-                    header
-                } else {
-                    "…"
-                },
-            );
+            detail.push_str(header(guard, source)?);
         }
     }
     Some(format!("{detail} | {}", exits.join(" > ")))
@@ -328,25 +408,28 @@ fn argument(call: Node<'_>, source: &str, word: &str) -> bool {
 }
 
 // Traverse statement containers only. Never enter a comprehension or nested callable.
-fn collect<'a>(node: Node<'a>, depth: usize, out: &mut Vec<Node<'a>>) -> Option<()> {
+fn collect<'a>(node: Node<'a>, depth: usize, out: &mut Vec<Node<'a>>) -> Option<bool> {
     if depth > 32 || node.named_child_count() > LIMIT {
         return None;
     }
+    let mut complete = true;
     for i in 0..node.named_child_count() as u32 {
         let child = node.named_child(i)?;
         match child.kind() {
             "block" | "if_statement" | "elif_clause" | "else_clause" | "with_statement"
             | "for_statement" | "while_statement" | "try_statement" | "except_clause"
-            | "finally_clause" => collect(child, depth + 1, out)?,
+            | "finally_clause" => complete &= collect(child, depth + 1, out)?,
             "return_statement" | "raise_statement" | "expression_statement" => out.push(child),
-            "match_statement" => return None,
+            // An unsupported sibling cannot change a cited statement's ancestors.
+            // Whole-function exit and value analysis still requires full coverage.
+            "match_statement" => complete = false,
             _ => {}
         }
         if out.len() > LIMIT {
             return None;
         }
     }
-    Some(())
+    Some(complete)
 }
 
 fn append(

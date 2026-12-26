@@ -5,13 +5,13 @@ description: Code graph CLI, no setup. Before source reads run `silphscope find 
 
 # SilphScope
 
-Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred, else source-based. Before deletion check runtime use despite missing edges or clean `audit`.
+Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred, else source-based. Before deletion verify runtime use even if `audit` is clean.
 
 ## Pick the command
 
-- Behavior: `find WORDS`. If unclear, `~` links hits (`>line` relation site).
-- Where/how: name the operation. Avoid constructors, helpers, callees.
-- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write. Return: registrations. `scope` Python inner first. At line: Java/JS/TS, C `goto`, C++ `decl`, Rust `drop`, shell `trap`/defs (syntax). `find NAME`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Python `sites`.
+- Behavior: `find WORDS`. `~` links hits (`>line` relation site).
+- Where/how: name operation. Avoid constructors, helpers, callees.
+- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write. Return: registrations. `scope` Python inner first. At line: Python handlers (`~:N` repeat), Java/JS/TS, C `goto`, C++ `decl`, Rust `drop`, shell `trap`/defs (syntax). `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Python `sites`.
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, Python `scope` guard/next, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - Orient: `map`.
