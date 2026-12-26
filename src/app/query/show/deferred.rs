@@ -1,7 +1,7 @@
 //! Go registration sites in unwind order, conditional on reaching them.
 //! An earlier return can bypass registration. Invocation and success differ.
 
-use super::{Index, Node as Subject, Value, Writer};
+use super::{Index, Node as Subject, Value, Writer, snippet};
 use crate::domain::{facts::SymKind, filetype::FileType};
 use crate::extract::lang;
 use tree_sitter::{Node, Parser};
@@ -158,22 +158,6 @@ fn registrations(
         entries.reverse();
     }
     Some(entries)
-}
-
-fn snippet(node: Node<'_>, source: &str) -> String {
-    let raw = &source[node.byte_range()];
-    if raw.len() > 120 || raw.contains(['\n', '\r']) {
-        return format!(
-            "{}…",
-            raw.lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(80)
-                .collect::<String>()
-        );
-    }
-    raw.to_owned()
 }
 
 fn context(mut node: Node<'_>, source: &str, line: u32) -> Option<(String, bool)> {

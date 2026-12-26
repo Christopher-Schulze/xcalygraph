@@ -11,7 +11,7 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 
 - Behavior: `find WORDS`. If unclear, `~` links hits (`>line` relation site).
 - Where/how: name the operation. Avoid constructors, helpers, callees.
-- `show NAME` for symbols. Go `defer` LIFO if reached, `order?` unknown. `find NAME` or `show path:line`: TS `local` fn in parent fn. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax only).
+- `show NAME`. Go `defer` LIFO if reached, `order?` unknown. Python `scope` inner first, syntax only. `find NAME` or `show path:line`: TS `local` fn in parent fn. `--all`: uses (`@`, `+N` file byte), Python `sites` (syntax only).
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - Orient: `map`.
@@ -22,9 +22,9 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 
 `map`, `find TERMS...`, `show NAME`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; `index`, `ls [--json]`, `clean [ROOT...] [--missing]` (all idle by default), `install`, `update [--check]` (check only reports), `version`; `help [COMMAND]` for every flag.
 
-NAME: `pkg.Type.Method`, `crate::mod::fn`, `path:line`, `path::name`, a file path or a bare name.
+NAME: `pkg.Type.Method`, `crate::mod::fn`, `path:line`, `path::name`, file path or bare name.
 
-Flags: `-p GLOB` (only under a path), `-l go,rust`, `-k fn,method`, `--exact` (drop inferred `?` facts), `-b N` (token cap), `-C DIR` (other repository).
+Flags: `-p GLOB` (under path), `-l go,rust`, `-k fn,method`, `--exact` (omit inferred `?`), `-b N` (token cap), `-C DIR` (other repo).
 
 ## Reading the output
 

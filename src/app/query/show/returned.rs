@@ -1,4 +1,4 @@
-//! Source events for a returned Python name, not a path through the events.
+//! Python exit scopes and source events for a returned name, not a path through the events.
 //! Quote the actual binding or call so a child write cannot look like a rebind.
 
 use super::{Index, Node as Subject, Value, Writer};
@@ -8,50 +8,40 @@ use tree_sitter::{Node, Parser};
 
 const LIMIT: usize = 128;
 
-pub(super) fn write(index: &Index, writer: &mut Writer, node: u32) {
+pub(super) struct Returned<'a> {
+    path: &'a str,
+    line: u32,
+    byte: usize,
+    detail: String,
+}
+
+// Keep the value evidence at the end of --all without parsing a second time.
+pub(super) fn write_scopes<'a>(
+    index: &'a Index,
+    writer: &mut Writer,
+    node: u32,
+    all: bool,
+) -> Option<Returned<'a>> {
     let Subject::Symbol(symbol) = index.node(node) else {
-        return;
+        return None;
     };
     if !matches!(symbol.kind(), SymKind::Fn | SymKind::Method)
         || index.file_of(node).file_type() != Some(FileType::Python)
         || writer.is_full()
     {
-        return;
+        return None;
     }
     let path = index.path_of(node);
-    let Some(source) = writer.source(path) else {
-        return;
-    };
-    let Some((byte, detail)) = events(
-        source,
-        path,
-        index.string(symbol.name),
-        symbol.line,
-        symbol.end_line,
-    ) else {
-        return;
-    };
-    writer.location_line(
-        "value",
-        path,
-        symbol.line,
-        &format!("+{byte} {detail}"),
-        &[
-            ("t", Value::Str("value")),
-            ("path", Value::Str(path)),
-            ("line", Value::Int(u64::from(symbol.line))),
-            ("byte", Value::Int(byte as u64)),
-            ("expression", Value::Str(&detail)),
-            ("conf", Value::Str("exact")),
-        ],
-    );
-}
-
-fn events(source: &str, path: &str, name: &str, line: u32, end: u32) -> Option<(usize, String)> {
-    let (offset, body) = super::function_lines(source, line, end)?;
+    let source = writer.source(path)?;
+    let line = symbol.line;
+    let name = index.string(symbol.name);
+    let (offset, body) = super::function_lines(source, line, symbol.end_line)?;
     let row = line as usize - 1;
     let stop = offset + body.len();
-    if body.len() > 32768 || !body.contains("return ") || body.contains('\u{fffd}') {
+    let scopes = (body.contains("with") || body.contains("finally"))
+        && (body.contains("return") || body.contains("raise"));
+    let values = all && body.contains("return ");
+    if body.len() > 32768 || !(scopes || values) || source[..stop].contains('\u{fffd}') {
         return None;
     }
     let code = body.trim_start_matches([' ', '\t']);
@@ -71,8 +61,177 @@ fn events(source: &str, path: &str, name: &str, line: u32, end: u32) -> Option<(
     }
     let mut statements = Vec::new();
     collect(function.child_by_field_name("body")?, 0, &mut statements)?;
+    let value = if values {
+        events(&statements, source, row, start).map(|detail| Returned {
+            path,
+            line,
+            byte: start,
+            detail,
+        })
+    } else {
+        None
+    };
+    if scopes {
+        let mut shown = std::collections::HashMap::new();
+        let exits: Vec<_> = statements
+            .iter()
+            .filter_map(|&site| {
+                let detail = exit_scope(site, source, line, &mut shown)?;
+                Some((
+                    line + site.start_position().row as u32,
+                    start + site.start_byte(),
+                    detail,
+                ))
+            })
+            .collect();
+        for (line, byte, detail) in exits {
+            writer.location_line(
+                "scope",
+                path,
+                line,
+                &format!("+{byte} {detail}"),
+                &[
+                    ("t", Value::Str("scope")),
+                    ("path", Value::Str(path)),
+                    ("line", Value::Int(u64::from(line))),
+                    ("byte", Value::Int(byte as u64)),
+                    ("text", Value::Str(&detail)),
+                    ("conf", Value::Str("exact")),
+                ],
+            );
+        }
+    }
+    value
+}
+
+impl Returned<'_> {
+    pub(super) fn write(self, writer: &mut Writer) {
+        let Self {
+            path,
+            line,
+            byte,
+            detail,
+        } = self;
+        writer.location_line(
+            "value",
+            path,
+            line,
+            &format!("+{byte} {detail}"),
+            &[
+                ("t", Value::Str("value")),
+                ("path", Value::Str(path)),
+                ("line", Value::Int(u64::from(line))),
+                ("byte", Value::Int(byte as u64)),
+                ("expression", Value::Str(&detail)),
+                ("conf", Value::Str("exact")),
+            ],
+        );
+    }
+}
+
+// Lexical nesting only. A raise may be caught before leaving a scope.
+fn exit_scope(
+    mut node: Node<'_>,
+    source: &str,
+    line: u32,
+    shown: &mut std::collections::HashMap<u32, usize>,
+) -> Option<String> {
+    let kind = match node.kind() {
+        "return_statement" => "return",
+        "raise_statement" => "raise",
+        _ => return None,
+    };
+    let at = |n: Node<'_>| line + n.start_position().row as u32;
+    // Only abbreviate an unambiguous earlier witness. Two managers can
+    // occupy a single line, in which case both expressions matter.
+    let mut repeated = |n: Node<'_>| shown.insert(at(n), n.start_byte()) == Some(n.start_byte());
+    let mut exits = Vec::new();
+    let mut guards = Vec::new();
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "with_statement" => {
+                let mut walk = parent.walk();
+                let clause = parent
+                    .named_children(&mut walk)
+                    .find(|n| n.kind() == "with_clause")?;
+                let asynchronous = parent.child(0)?.kind() == "async";
+                let mode = if asynchronous { "async with" } else { "with" };
+                for i in (0..clause.named_child_count() as u32).rev() {
+                    let item = clause.named_child(i)?;
+                    if item.kind() == "with_item" {
+                        if repeated(item) {
+                            exits.push(format!(":{}", at(item)));
+                        } else {
+                            exits.push(format!(
+                                "{mode} :{} {}",
+                                at(item),
+                                super::snippet(item, source)
+                            ));
+                        }
+                    }
+                }
+            }
+            "try_statement" if node.kind() != "finally_clause" => {
+                let mut walk = parent.walk();
+                if let Some(clause) = parent
+                    .named_children(&mut walk)
+                    .find(|n| n.kind() == "finally_clause")
+                {
+                    if repeated(clause) {
+                        exits.push(format!("finally :{}", at(clause)));
+                    } else {
+                        let body = clause
+                            .named_children(&mut clause.walk())
+                            .find(|n| n.kind() == "block")?;
+                        let first = body
+                            .named_children(&mut body.walk())
+                            .find(|n| n.kind() != "comment")?;
+                        exits.push(format!(
+                            "finally :{} :{} {}",
+                            at(clause),
+                            at(first),
+                            super::snippet(first, source)
+                        ));
+                    }
+                }
+            }
+            "if_statement" | "elif_clause" | "else_clause" | "except_clause"
+                if node.kind() == "block" =>
+            {
+                guards.push(parent);
+            }
+            "function_definition" => break,
+            _ => {}
+        }
+        node = parent;
+    }
+    if exits.is_empty() {
+        return None;
+    }
+    let mut detail = kind.to_owned();
+    for guard in guards.into_iter().rev() {
+        detail.push_str(&format!(" :{}", at(guard)));
+        if !repeated(guard) {
+            let colon = guard
+                .children(&mut guard.walk())
+                .find(|child| child.kind() == ":")?;
+            let header = source.get(guard.start_byte()..colon.end_byte())?;
+            detail.push(' ');
+            detail.push_str(
+                if header.len() <= 96 && !header.chars().any(char::is_control) {
+                    header
+                } else {
+                    "…"
+                },
+            );
+        }
+    }
+    Some(format!("{detail} | {}", exits.join(" > ")))
+}
+
+fn events(statements: &[Node<'_>], source: &str, row: usize, start: usize) -> Option<String> {
     let mut returned = None;
-    for site in &statements {
+    for site in statements {
         if site.kind() != "return_statement" {
             continue;
         }
@@ -88,7 +247,7 @@ fn events(source: &str, path: &str, name: &str, line: u32, end: u32) -> Option<(
     let word = returned?;
     let mut details = String::new();
     let mut interesting = false;
-    for site in statements {
+    for &site in statements {
         let expr = site.named_child(0)?;
         let exit = matches!(site.kind(), "return_statement" | "raise_statement");
         let target = expr
@@ -148,7 +307,7 @@ fn events(source: &str, path: &str, name: &str, line: u32, end: u32) -> Option<(
             return None;
         }
     }
-    interesting.then(|| (start, format!("sites {word}{details}")))
+    interesting.then(|| format!("sites {word}{details}"))
 }
 
 fn projection(mut target: Node<'_>, source: &str, word: &str) -> bool {
@@ -183,7 +342,7 @@ fn argument(call: Node<'_>, source: &str, word: &str) -> bool {
 
 // Traverse statement containers only. Never enter a comprehension or nested callable.
 fn collect<'a>(node: Node<'a>, depth: usize, out: &mut Vec<Node<'a>>) -> Option<()> {
-    if depth > 16 || node.named_child_count() > LIMIT {
+    if depth > 32 || node.named_child_count() > LIMIT {
         return None;
     }
     for i in 0..node.named_child_count() as u32 {

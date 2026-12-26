@@ -18,6 +18,44 @@ fn card(name: &str, body: &str, flags: &[&str]) -> io::Result<String> {
 }
 
 #[test]
+fn python_exits_keep_inner_cleanup_first_and_skip_sibling_scopes() -> io::Result<()> {
+    let code = "async def run(lock, pool, ok):\n    if not ok:\n        return\n    async with lock, pool as p:\n        try:\n            if ok:\n                return p\n            def inner():\n                raise ValueError\n        finally:\n            await p.reset()\n            raise RuntimeError\n    return None\n";
+    let answer = card("run", code, &[])?;
+    let scopes: Vec<_> = answer.lines().filter(|l| l.starts_with("scope ")).collect();
+    assert_eq!(scopes.len(), 2, "{answer}");
+    assert!(scopes[0].contains(":7+") && scopes[0].contains("return :6 if ok: | finally :10 :11 await p.reset() > async with :4 pool as p > async with :4 lock"), "{answer}");
+    assert!(
+        scopes[1].contains(":12+")
+            && scopes[1].contains("raise | async with :4 pool as p > async with :4 lock")
+            && !scopes[1].contains("finally"),
+        "{answer}"
+    );
+    let reversed = code
+        .replace("lock, pool as p", "pool as p, lock")
+        .replace("if ok:", "if not ok:");
+    let json = card("run", &reversed, &["--json", "--exact"])?;
+    assert!(
+        json.contains("return :6 if not ok:")
+            && json.contains("async with :4 lock > async with :4 pool as p"),
+        "{json}"
+    );
+    let outer = "def run(lock):\n    try:\n        with lock:\n            return 1\n    finally:\n        finish()\n";
+    let answer = card("run", outer, &["--all"])?;
+    assert!(
+        answer.contains("return | with :3 lock > finally :5 :6 finish()"),
+        "{answer}"
+    );
+    let shared=outer.replace("return 1", "if lock.ready:  # protect the fast path\n                return 1\n            raise LookupError");
+    let answer = card("run", &shared, &[])?;
+    assert!(
+        answer.contains("return :4 if lock.ready: | with :3 lock > finally :7 :8 finish()")
+            && answer.contains("raise | :3 > finally :7"),
+        "{answer}"
+    );
+    Ok(())
+}
+
+#[test]
 fn returned_object_separates_child_writes_from_rebinding() -> io::Result<()> {
     let code = "async def deliver(handler, hooks):\n    result = handler()\n    if pending(result):\n        result = await result\n    result.stream = Wrap(\n        result.stream, owner=result\n    )\n    for hook in hooks:\n        await hook(result)\n    if ready:\n        result.items[key] = data\n    else:\n        result.close()\n    def inner():\n        result = other()\n        return result\n    return result\n";
     let answer = card("deliver", code, &["--all"])?;

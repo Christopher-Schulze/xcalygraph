@@ -28,6 +28,22 @@ fn function_lines(source: &str, line: u32, end: u32) -> Option<(usize, &str)> {
     Some((offset, body))
 }
 
+fn snippet(node: tree_sitter::Node<'_>, source: &str) -> String {
+    let raw = &source[node.byte_range()];
+    if raw.len() > 120 || raw.contains(['\n', '\r']) {
+        return format!(
+            "{}…",
+            raw.lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(80)
+                .collect::<String>()
+        );
+    }
+    raw.to_owned()
+}
+
 /// Lines per section unless `--all`.
 const SECTION_LINES: usize = 10;
 /// Indentation levels of neighbours under a hit of `find`.
@@ -103,6 +119,7 @@ pub fn render(
     };
     header(index, &mut writer, node);
     deferred::write(index, &mut writer, node, options.sites);
+    let returned = returned::write_scopes(index, &mut writer, node, options.sites);
     if name.contains(':')
         && index.file_of(node).file_type() == Some(crate::domain::filetype::FileType::TypeScript)
         && let Some((file, line)) = super::names::cited_line(index, name)
@@ -239,8 +256,8 @@ pub fn render(
             &[("t", Value::Str("note")), ("name", Value::Str(&text))],
         );
     }
-    if options.sites {
-        returned::write(index, &mut writer, node);
+    if let Some(value) = returned {
+        value.write(&mut writer);
     }
     writer.finish()
 }
