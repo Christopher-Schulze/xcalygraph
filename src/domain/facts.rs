@@ -144,7 +144,7 @@ pub struct Symbol {
     pub owner: Name,
     pub line: u32,
     pub end_line: u32,
-    /// One line, whitespace-normalized, body removed, max 160 chars.
+    /// One line, whitespace-normalized, body removed, max 160 chars (512 for Go callables).
     pub signature: Name,
     /// First sentence of the attached doc comment, max 120 chars.
     pub doc: Box<str>,

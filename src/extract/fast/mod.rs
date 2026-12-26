@@ -455,6 +455,38 @@ mod tests {
 
     #[cfg(feature = "lang-go")]
     #[test]
+    fn go_callbacks_keep_their_own_results() -> std::io::Result<()> {
+        let header = "func Render[T any](first, last *T, create func(*T, []byte) (*T, int, int, error), retry func(error) error, options ...*T) (item *T, width, height int, err error)";
+        let large = format!("func Large({}) error", ["*Record"; 80].join(", "));
+        let source = format!(
+            "package p\n{header} {{ return }}\ntype Service interface {{\n Apply(\n fn func(*Record) error, // )\n ) (*Record, error)\n}}\n{large} {{ return nil }}\n"
+        );
+        let source = source.as_bytes();
+        assert_eq!(check("service.go", source), Ok(true));
+        let parsed = engine_parsed("service.go", source);
+        for (name, expected) in [
+            ("Render", header),
+            ("Apply", "Apply(fn func(*Record) error) (*Record, error)"),
+            ("Large", "…"),
+        ] {
+            let symbol = parsed
+                .facts
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name.as_str() == name)
+                .ok_or_else(|| std::io::Error::other(name))?;
+            assert_eq!(symbol.signature.as_str(), expected, "{name}");
+        }
+        let broken = engine_parsed(
+            "edit.go",
+            b"package p\nfunc Apply(cb func() error { cb() }\n",
+        );
+        assert_eq!(broken.facts.symbols[0].signature.as_str(), "…");
+        Ok(())
+    }
+
+    #[cfg(feature = "lang-go")]
+    #[test]
     fn differential_oracle_fixtures() {
         let mut diffs = Vec::new();
         let mut bails = Vec::new();

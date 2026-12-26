@@ -162,9 +162,8 @@ pub fn head(expression: &str) -> Option<&str> {
     (end > 0).then(|| &expression[..end])
 }
 
-/// Shape of result `slot` of a function, method or interface method signature. `Some("")` for a
-/// signature without that result, `None` for text that is no such signature.
-pub fn result(signature: &str, name: &str, slot: usize) -> Option<String> {
+/// The outer result starts after the receiver, type parameters and complete parameter list.
+fn results<'a>(signature: &'a str, name: &str) -> Option<Scanner<'a>> {
     let mut scanner = Scanner::new(signature);
     scanner.eat("func ");
     scanner.skip_space();
@@ -175,14 +174,56 @@ pub fn result(signature: &str, name: &str, slot: usize) -> Option<String> {
     if !scanner.eat(name) {
         return None;
     }
+    scanner.skip_space();
     if scanner.peek() == Some(b'[') {
         scanner.balanced()?;
+        scanner.skip_space();
     }
     if scanner.peek() != Some(b'(') {
         return None;
     }
     scanner.balanced()?;
     scanner.skip_space();
+    Some(scanner)
+}
+
+/// Only a final outer slot of type `error` can establish caller error handling.
+/// Shape alone cannot distinguish `*error` from `error`.
+pub fn returns_error(signature: &str, name: &str) -> bool {
+    if !signature
+        .trim_end_matches(')')
+        .trim_end()
+        .ends_with("error")
+    {
+        return false;
+    }
+    let Some(mut scanner) = results(signature, name) else {
+        return false;
+    };
+    if scanner.peek() != Some(b'(') {
+        return scanner.rest() == "error";
+    }
+    let Some(list) = scanner.balanced() else {
+        return false;
+    };
+    if !scanner.rest().is_empty() {
+        return false;
+    }
+    let Some(last) = split_top(list).last().copied() else {
+        return false;
+    };
+    let mut slot = Scanner::new(last.trim());
+    let Some(word) = slot.word() else {
+        return false;
+    };
+    slot.skip_space();
+    (word == "error" && slot.rest().is_empty()) || (word != "chan" && slot.rest() == "error")
+}
+
+/// Shape of result `slot` of a function, method or interface method signature. `Some("")` for a
+/// signature without that result, `None` for text that is no such signature.
+pub fn result(signature: &str, name: &str, slot: usize) -> Option<String> {
+    let mut scanner = results(signature, name)?;
     if scanner.peek() != Some(b'(') {
         return Some(if slot == 0 {
             scanner.type_shape().unwrap_or_default()

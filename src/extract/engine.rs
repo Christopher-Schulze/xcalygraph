@@ -3474,21 +3474,25 @@ fn assemble(assembly: Assembly) -> Parsed {
         let typed = path.ends_with(".java") || path.ends_with(".cs");
         #[cfg(not(any(feature = "lang-java", feature = "lang-csharp")))]
         let typed = false;
-        let written = if typed {
-            #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
-            {
-                compact_types(&written, &def.name, 160)
-            }
-            #[cfg(not(any(feature = "lang-java", feature = "lang-csharp")))]
-            {
-                written
-            }
-        } else if path.ends_with(".py") || path.ends_with(".pyi") {
-            compact_python_parameters(&written, &def.name, 160)
+        let signature = if path.ends_with(".go") && matches!(kind, SymKind::Fn | SymKind::Method) {
+            written
         } else {
-            compact_parameters(&written, &def.name, 160)
+            let written = if typed {
+                #[cfg(any(feature = "lang-java", feature = "lang-csharp"))]
+                {
+                    compact_types(&written, &def.name, 160)
+                }
+                #[cfg(not(any(feature = "lang-java", feature = "lang-csharp")))]
+                {
+                    written
+                }
+            } else if path.ends_with(".py") || path.ends_with(".pyi") {
+                compact_python_parameters(&written, &def.name, 160)
+            } else {
+                compact_parameters(&written, &def.name, 160)
+            };
+            facts::clip(&written, 160)
         };
-        let signature = facts::clip(&written, 160);
         if capture_identities {
             identities.push(
                 def.last_clause
@@ -6188,6 +6192,16 @@ fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
     let body = header_end(node, source, kind);
     let end = body.unwrap_or_else(|| node.end_byte()).max(start);
     let raw = String::from_utf8_lossy(&source[start..end.min(source.len())]);
+    if path.ends_with(".go") && matches!(kind, SymKind::Fn | SymKind::Method) {
+        if node.has_error()
+            && node
+                .children(&mut walker)
+                .any(|child| child.end_byte() <= end && (child.is_missing() || child.has_error()))
+        {
+            return "…".to_owned();
+        }
+        return go_signature(&raw);
+    }
     let raw = match body {
         Some(_) => raw.as_ref(),
         None => raw.split(['{', '\n']).next().unwrap_or_default(),
@@ -6196,6 +6210,36 @@ fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
     text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
         .trim_end_matches(" =")
         .to_owned()
+}
+
+/// The parameter list and results form one Go contract. A clipped suffix can turn a
+/// callback's result into the enclosing function's result. Keep the whole header or
+/// mark it unavailable. A method without a body can still span several lines.
+pub(in crate::extract) fn go_signature(raw: &str) -> String {
+    const LIMIT: usize = 512;
+    let mut cleaned = String::new();
+    let mut start = 0;
+    if raw.contains('/') {
+        use super::fast::lexer::{Lexer, Tok};
+        for token in Lexer::new(raw.as_bytes()) {
+            if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
+                cleaned.push_str(&raw[start..token.start as usize]);
+                cleaned.push(' ');
+                start = token.end as usize;
+            }
+        }
+    }
+    let header = if start == 0 {
+        raw
+    } else {
+        cleaned.push_str(&raw[start..]);
+        &cleaned
+    };
+    let text = tidy_brackets(&facts::normalize_space(header));
+    if text.len() > LIMIT && text.chars().nth(LIMIT).is_some() {
+        return "…".to_owned();
+    }
+    text
 }
 
 /// Strip Python comments before folding newlines. Otherwise the comment

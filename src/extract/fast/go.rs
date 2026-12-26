@@ -3100,36 +3100,41 @@ impl<'a> Skim<'a> {
             };
             let exported = (hooks.exported)(&definition);
             let flags = (hooks.flags)(&definition, &context) | inherited;
-            let prefix = (hooks.signature_prefix)(kind, node_text);
-            let header = {
-                let raw = match def.body_brace {
-                    Some(brace) => src.get(def.start..brace).unwrap_or_default(),
-                    None => {
-                        let text = src.get(def.start..def.end).unwrap_or_default();
-                        let upto = text
-                            .as_bytes()
-                            .iter()
-                            .position(|&byte| byte == b'{' || byte == b'\n')
-                            .unwrap_or(text.len());
-                        &text[..upto]
-                    }
-                };
-                let text = engine::tidy_brackets(&crate::domain::facts::normalize_space(raw));
-                text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
-                    .trim_end_matches(" =")
-                    .to_owned()
-            };
-            let joined;
-            let signature_input: &str = if prefix.is_empty() {
-                &header
+            let signature = if matches!(kind, SymKind::Fn | SymKind::Method) {
+                let end = def.body_brace.unwrap_or(def.end);
+                engine::go_signature(src.get(def.start..end).unwrap_or_default())
             } else {
-                joined = format!("{prefix}{header}");
-                &joined
+                let prefix = (hooks.signature_prefix)(kind, node_text);
+                let header = {
+                    let raw = match def.body_brace {
+                        Some(brace) => src.get(def.start..brace).unwrap_or_default(),
+                        None => {
+                            let text = src.get(def.start..def.end).unwrap_or_default();
+                            let upto = text
+                                .as_bytes()
+                                .iter()
+                                .position(|&byte| byte == b'{' || byte == b'\n')
+                                .unwrap_or(text.len());
+                            &text[..upto]
+                        }
+                    };
+                    let text = engine::tidy_brackets(&crate::domain::facts::normalize_space(raw));
+                    text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
+                        .trim_end_matches(" =")
+                        .to_owned()
+                };
+                let joined;
+                let signature_input: &str = if prefix.is_empty() {
+                    &header
+                } else {
+                    joined = format!("{prefix}{header}");
+                    &joined
+                };
+                crate::domain::facts::clip(
+                    &engine::compact_parameters(signature_input, &def.name, 160),
+                    160,
+                )
             };
-            let signature = crate::domain::facts::clip(
-                &engine::compact_parameters(signature_input, &def.name, 160),
-                160,
-            );
             let line = line_starts.partition_point(|&start| start <= def.start) as u32;
             symbols.push(crate::domain::facts::Symbol {
                 kind: Some(kind),

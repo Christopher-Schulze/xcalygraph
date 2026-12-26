@@ -24,7 +24,7 @@ pub fn outcome(
     name: &str,
     signature: &str,
 ) -> Option<&'static str> {
-    let way = way(file_type, signature)?;
+    let way = way(file_type, signature, name)?;
     let reader = Reader::new(file_type, source, body)?;
     let mut sites = reader.sites(line, name);
     let site = sites.next()?;
@@ -46,13 +46,12 @@ enum Way {
 }
 
 /// How a function tells of its failure, by its signature.
-fn way(file_type: FileType, signature: &str) -> Option<Way> {
+fn way(file_type: FileType, signature: &str, name: &str) -> Option<Way> {
     let signature = signature.trim().trim_end_matches('{').trim_end();
     match file_type {
-        FileType::Go => (signature.ends_with(" error")
-            || signature.ends_with(" error)")
-            || signature.ends_with("(error)"))
-        .then_some(Way::GoError),
+        FileType::Go => {
+            crate::domain::go_text::returns_error(signature, name).then_some(Way::GoError)
+        }
         FileType::Rust => {
             let given = signature.rsplit_once("->")?.1;
             let given = given.split(" where ").next().unwrap_or(given);
@@ -322,6 +321,12 @@ mod tests {
         for (file_type, signature, source, expected) in [
             (Go, go, "f()\ng()", IGNORES),
             (Go, go, "_ = f()", IGNORES),
+            (Go, "func f(cb func() error)", "f(run)", ""),
+            (Go, "func f() func() error", "f()", ""),
+            (Go, "func f() (int, func() error)", "f()", ""),
+            (Go, "func f() <-chan error", "f()", ""),
+            (Go, "func f() (events chan error)", "f()", ""),
+            (Go, "func f() (cb func() error, err error)", "f()", IGNORES),
             (Go, go, "x, _ := f()\nuse(x)", IGNORES),
             (
                 Go,
