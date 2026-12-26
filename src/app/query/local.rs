@@ -27,6 +27,12 @@ pub(super) fn parse(path: &str, source: &str, language: FileType) -> Option<Tree
     if parser.set_language(&(pack.language)(path)).is_err() {
         return None;
     }
+    #[cfg(feature = "lang-commonlisp")]
+    if language == FileType::Lisp
+        && let Some(masked) = lang::commonlisp::mask(source.as_bytes())
+    {
+        return parser.parse(masked, None);
+    }
     parser.parse(source, None)
 }
 
@@ -169,6 +175,9 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
             if node.start_position().row == row
                 && let Some(detail) = match (language, node.kind()) {
+                    (FileType::Lisp, "list_lit") => writer
+                        .source(path)
+                        .and_then(|text| unwind_scope(node, text)),
                     (FileType::R, "call") => writer
                         .source(path)
                         .and_then(|text| r::exit_site(node, text)),
@@ -245,6 +254,114 @@ pub(super) fn write(writer: &mut Writer, path: &str, line: u32, language: FileTy
             }
         }
     }
+}
+
+fn unwind_scope(site: Node<'_>, source: &str) -> Option<String> {
+    use super::show::snippet;
+    let operator = |node: Node<'_>, name: &str| {
+        let word = &source[node.byte_range()];
+        let symbol = word.rsplit_once(':').map_or(word, |(package, symbol)| {
+            if package.eq_ignore_ascii_case("cl") || package.eq_ignore_ascii_case("common-lisp") {
+                symbol
+            } else {
+                word
+            }
+        });
+        symbol.eq_ignore_ascii_case(name)
+    };
+    let mut cursor = site.walk();
+    let mut forms = site.children_by_field_name("value", &mut cursor);
+    if !operator(forms.next()?, "unwind-protect") {
+        return None;
+    }
+    let mut template = false;
+    for parent in std::iter::successors(site.parent(), Node::parent) {
+        match parent.kind() {
+            "quoting_lit" | "vec_lit" | "defun_header" => return None,
+            "syn_quoting_lit" => template = true,
+            "list_lit"
+                if parent
+                    .child_by_field_name("value")
+                    .is_some_and(|head| operator(head, "quote")) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let uncertain = |form: Node<'_>| {
+        matches!(
+            form.kind(),
+            "include_reader_macro" | "unquote_splicing_lit" | "#" | "."
+        )
+    };
+    let body = forms.next()?;
+    let mut detail = if template {
+        "template unwind-protect"
+    } else {
+        "unwind-protect"
+    }
+    .to_owned();
+    if uncertain(body) {
+        return Some(format!("{detail} ?"));
+    }
+    // Unknown syntax inside a closed protected list cannot supply cleanup
+    // forms. Keep its boundary only if every other child parsed intact.
+    if site.has_error() {
+        if body.kind() != "list_lit"
+            || body
+                .child_by_field_name("close")
+                .is_none_or(|n| n.is_missing())
+            || site
+                .children(&mut site.walk())
+                .any(|n| n.has_error() && n != body)
+        {
+            return Some(format!("{detail} ?"));
+        }
+        detail.push_str(" partial");
+    }
+    detail.push_str(&format!(
+        " :{} {} | cleanup",
+        body.start_position().row + 1,
+        snippet(body, source)
+    ));
+    let mut actions = forms.peekable();
+    actions.peek()?;
+    for (i, action) in actions.enumerate() {
+        if uncertain(action) {
+            detail.push_str(" ?");
+            break;
+        }
+        if i == 6 {
+            detail.push_str(" …");
+            break;
+        }
+        detail.push_str(&format!(
+            " :{} {}",
+            action.start_position().row + 1,
+            snippet(action, source)
+        ));
+    }
+    if let Some(parent) = site
+        .parent()
+        .filter(|n| n.kind() == "list_lit" && !n.has_error())
+    {
+        let mut walk = parent.walk();
+        let mut parts = parent.children_by_field_name("value", &mut walk);
+        if parts.next().is_some_and(|head| operator(head, "if"))
+            && let Some(test) = parts.next().filter(|n| !uncertain(*n))
+            && let Some(yes) = parts.next().filter(|n| !uncertain(*n))
+            && (yes == site || parts.next() == Some(site))
+        {
+            let arm = if yes == site { "if" } else { "else" };
+            detail.push_str(&format!(
+                " | {arm} :{} {}",
+                test.start_position().row + 1,
+                snippet(test, source)
+            ));
+        }
+    }
+    Some(detail)
 }
 
 // Unlike Go, both languages register against the current block. The list

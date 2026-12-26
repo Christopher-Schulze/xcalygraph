@@ -5,17 +5,17 @@ description: Code graph CLI, no setup. Before source reads run `silphscope find 
 
 # SilphScope
 
-Queries auto-index (shared temp graph). Check `path:line`. `?` inferred, else source-based. Check runtime use before deletion even if `audit` is clean.
+Auto-indexed, shared temp graph. Check `path:line`. `?` inferred, else source-based. Verify runtime use before deletion even after `audit`.
 
-## Pick the command
+## Choose
 
 - Behavior: `find WORDS`. `~` links hits (`>line` relation site).
 - Favor operations over helpers/constructors/callees.
-- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, exits, closures. `scope` syntax, Py `suspend` inside. Line: Py `pass`/guards/handlers (`~:N` same), Java/JS/TS/C#/PHP/Dart, Kotlin/Scala/Groovy/Pascal/Julia `try`, Erlang/Elixir `after`, R `on.exit`, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial` subset).
+- `show NAME`: Go `defer` LIFO if reached, `order?` unclear, `:=` write, exits, closures. `scope` syntax, Py `suspend` inside. Line: Py `pass`/guards/handlers (`~:N` same), Java/JS/TS/C#/PHP/Dart, Kotlin/Scala/Groovy/Pascal/Julia `try`, Erlang/Elixir `after`, R `on.exit`, Lisp `unwind-protect`, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial` subset).
 - Route/cmd/job: `show "GET /users/:id"`: handler, `behind` guards.
 - `show Type.field`: `w` write, `r` read, `rw` both. `--all`: `value` inputs, Py `scope` guard/next, bool writes→exit, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - `impact` NAME, FILE, `--diff`. `audit` review. `path FROM TO`: hops with line, condition, `<` reversed; `--without CHECK` bypass.
-- Markdown, PDF, Office: `find`; section/page.
+- Markdown/PDF/Office: `find`; section/page.
 
 ## Commands
 

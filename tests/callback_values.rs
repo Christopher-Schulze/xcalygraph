@@ -102,6 +102,58 @@ fn block_defers_stop_at_the_selected_exit_and_callable() -> std::io::Result<()> 
 }
 
 #[test]
+fn lisp_cleanup_separates_templates_and_branch_arms() -> std::io::Result<()> {
+    let fixture = Fixture(support::exclusive_dir("lisp-cleanup")?);
+    let root = fixture.0.join("repo");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("job.lisp"),
+        r#"(defun run (ok)
+  '(unwind-protect (ignored) (wrong))
+  (quote (unwind-protect x y))
+  (if ok
+      (cl:UNWIND-PROTECT ; protected form follows
+          (work)
+        (close-a) (close-b))
+      (unwind-protect (fail) (undo))))
+(defmacro later (x)
+  `(unwind-protect ,x (finish)))
+(defun test ()
+  (unwind-protect (work) #+sbcl (finish))
+  (custom:unwind-protect (work) (wrong)))"#,
+    )?;
+    for (line, want) in [
+        (2, ""),
+        (3, ""),
+        (
+            5,
+            "unwind-protect :6 (work) | cleanup :7 (close-a) :7 (close-b) | if :4 ok",
+        ),
+        (
+            8,
+            "unwind-protect :8 (fail) | cleanup :8 (undo) | else :4 ok",
+        ),
+        (10, "template unwind-protect :10 ,x | cleanup :10 (finish)"),
+        (12, "unwind-protect :12 (work) | cleanup ?"),
+        (13, ""),
+    ] {
+        let output = support::command(env!("CARGO_BIN_EXE_silphscope"), &fixture.0)
+            .args(["show", &format!("job.lisp:{line}"), "--exact", "-C"])
+            .arg(&root)
+            .arg("--index-dir")
+            .arg(fixture.0.join("index"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).map_err(std::io::Error::other)?;
+        let mut rows = text.lines().filter(|r| r.starts_with("scope "));
+        let row = rows.next().unwrap_or_default();
+        assert_eq!(row.is_empty(), want.is_empty(), "{text}");
+        assert!(row.ends_with(want) && rows.next().is_none(), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn r_exit_modes_keep_only_same_block_predecessors() -> std::io::Result<()> {
     let fixture = Fixture(support::exclusive_dir("r-exit")?);
     let root = fixture.0.join("repo");
