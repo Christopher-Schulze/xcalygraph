@@ -146,6 +146,65 @@ fn cited_handler_exits_keep_the_raise_and_its_own_predecessors() -> io::Result<(
 }
 
 #[test]
+fn cited_python_branches_keep_the_operand_and_enclosing_tests() -> io::Result<()> {
+    let source = "def convert(work, pairs):\n    try:\n        work()\n    except LookupError as err:\n        for kind, mapped in pairs:\n            if isinstance(err, kind):\n                raise mapped(\n                    err\n                ) from err\n            elif kind is None:\n                raise\n            else:\n                raise Other() from None\n";
+    let mapped = card("flow.py:7", source, &["--exact"])?;
+    assert!(
+        mapped.contains("raise :4 except LookupError as err: :5 for kind, mapped in pairs: :6 if isinstance(err, kind): :7 raise mapped( :8 err :9 ) from err")
+            && !mapped.contains("Other()"),
+        "{mapped}"
+    );
+    let other = card("flow.py:13", source, &["--json", "--exact"])?;
+    assert!(
+        other.contains(":6 if isinstance(err, kind): :10 elif kind is None: :12 else: :13 raise Other() from None")
+            && !other.contains("raise mapped("),
+        "{other}"
+    );
+    let before = card("flow.py:3", source, &[])?;
+    assert!(!before.contains("raise Other()"), "{before}");
+    Ok(())
+}
+
+#[test]
+fn guarded_calls_show_the_selected_argument_without_claiming_an_exit() -> io::Result<()> {
+    let cleanup = "def stream():\n    try:\n        yield payload\n    finally:\n        errors = []\n        if failed:\n            errors.append(error)\n";
+    let answer = card("flow.py:7", cleanup, &["--exact"])?;
+    assert!(
+        answer.contains("call :4 finally: :6 if failed: :7 errors.append(error)")
+            && answer.contains("suspend yield payload | finally :4 :5 errors = []"),
+        "{answer}"
+    );
+    let source = "def send(error, future, errors):\n    if error is not None:\n        if future.cancelled():\n            return\n        if future.done():\n            if not isinstance(error, Cancelled):\n                errors.append(error)\n        else:\n            future.fail(error)\n    future.fail(error)\n";
+    let collected = card("flow.py:7", source, &["--exact"])?;
+    assert!(
+        collected.contains("call :2 if error is not None: :3 if future.cancelled(): :4 return :5 if future.done(): :6 if not isinstance(error, Cancelled): :7 errors.append(error)")
+            && !collected.contains("future.fail(error)"),
+        "{collected}"
+    );
+    let forwarded = card("flow.py:9", source, &["--json"])?;
+    assert!(
+        forwarded.contains(":5 if future.done(): :8 else: :9 future.fail(error)")
+            && !forwarded.contains("Cancelled)"),
+        "{forwarded}"
+    );
+    for (line, code) in [
+        (10, source.to_string()),
+        (7, source.replace("append(error)", "append(error.code)")),
+        (7, source.replace("append(error)", "append()")),
+    ] {
+        let other = card(&format!("flow.py:{line}"), &code, &[])?;
+        assert!(!other.contains("call :"), "{other}");
+    }
+    let caught = "def collect(items, errors):\n    for item in items:\n        try:\n            item.close()\n        except Error as exc:\n            errors.append(exc)\n";
+    let answer = card("flow.py:6", caught, &["--exact"])?;
+    assert!(
+        answer.contains("call :2 for item in items: :5 except Error as exc: :6 errors.append(exc)"),
+        "{answer}"
+    );
+    Ok(())
+}
+
+#[test]
 fn protected_statements_distinguish_cleanup_from_rethrow() -> io::Result<()> {
     let source = "async def run(item, ok):\n    try:\n        try:\n            if ok:\n                await item.read()\n        except OSError as err:\n            await item.close()\n            raise err\n        else:\n            report()\n        finally:\n            record()\n    except BaseException:\n        abort()\n        raise\n";
     let answer = card("flow.py:5", source, &["--exact"])?;

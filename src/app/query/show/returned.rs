@@ -47,10 +47,15 @@ pub(super) fn write_scopes<'a>(
         && (body.contains("return") || body.contains("raise") || body.contains("yield"));
     let values = symbol.is_some() && all && body.contains("return ");
     let handlers = selected.is_some() && body.contains("except");
-    let argument_line = selected
-        .filter(|_| symbol.is_some_and(|s| s.kind() == SymKind::Method))
+    let cited_line = selected
+        .filter(|_| symbol.is_some() || handlers)
         .and_then(|at| at.checked_sub(line))
-        .and_then(|row| super::function_lines(body, row + 1, row + 1))
+        .and_then(|row| super::function_lines(body, row + 1, row + 1));
+    let actions = cited_line.is_some_and(|(_, text)| {
+        text.contains("raise") || text.contains('(') && (handlers || body.contains("if"))
+    });
+    let argument_line = cited_line
+        .filter(|_| symbol.is_some_and(|s| s.kind() == SymKind::Method))
         .filter(|(_, text)| text.contains(SELF_PREFIX));
     let guards = selected.is_some()
         && symbol.is_some_and(|s| s.kind() == SymKind::Method)
@@ -58,7 +63,7 @@ pub(super) fn write_scopes<'a>(
         && body.contains("if")
         && (body.contains("raise") || body.contains("return"));
     if (symbol.is_some() && body.len() > 32768)
-        || !(scopes || values || handlers || guards || argument_line.is_some())
+        || !(scopes || values || handlers || guards || actions || argument_line.is_some())
         || source[..offset].contains('\u{fffd}')
     {
         return None;
@@ -92,7 +97,7 @@ pub(super) fn write_scopes<'a>(
     } else {
         None
     };
-    if scopes || handlers || guards || argument_line.is_some() {
+    if scopes || handlers || guards || actions || argument_line.is_some() {
         let mut shown = std::collections::HashMap::new();
         let mut rows = Vec::new();
         if guards
@@ -105,6 +110,7 @@ pub(super) fn write_scopes<'a>(
                 detail,
             ));
         }
+        let guard_exit_shown = !rows.is_empty();
         if handlers {
             for &site in &statements {
                 let at = line + site.start_position().row as u32;
@@ -123,12 +129,17 @@ pub(super) fn write_scopes<'a>(
                 }
             }
         }
-        if complete && (scopes || handlers && body.contains("raise")) {
-            // Reserve full cleanup witnesses for a cited handler exit or suspension.
+        if complete && (scopes || actions) {
+            // Reserve full witnesses for a cited action or suspension.
             let cited = |site: Node<'_>| Some(line + site.start_position().row as u32) == selected;
+            let action = |site: Node<'_>| {
+                cited(site)
+                    && !guard_exit_shown
+                    && (site.kind() == "raise_statement" || handler_exit(site) || passes_name(site))
+            };
             if body.contains("yield") {
                 statements.sort_by_key(|&site| {
-                    if cited(site) && (is_yield(site) || handler_exit(site)) {
+                    if action(site) || cited(site) && is_yield(site) {
                         0
                     } else if is_yield(site) {
                         2
@@ -137,12 +148,12 @@ pub(super) fn write_scopes<'a>(
                     }
                 });
             } else if selected.is_some()
-                && let Some(i) = statements.iter().position(|&s| cited(s) && handler_exit(s))
+                && let Some(i) = statements.iter().position(|&s| action(s))
             {
                 statements[..=i].rotate_right(1);
             }
             for &site in &statements {
-                let show_action = cited(site) && handler_exit(site);
+                let show_action = action(site);
                 if (scopes || show_action)
                     && let Some(detail) = exit_scope(site, source, line, show_action, &mut shown)
                 {
@@ -403,6 +414,22 @@ fn is_yield(site: Node<'_>) -> bool {
             .is_some_and(|expr| expr.kind() == "yield")
 }
 
+fn passes_name(site: Node<'_>) -> bool {
+    if site.kind() != "expression_statement" {
+        return false;
+    }
+    site.named_child(0)
+        .filter(|expr| expr.kind() == "call")
+        .and_then(|call| call.child_by_field_name("arguments"))
+        .is_some_and(|args| {
+            args.kind() == "argument_list"
+                && args.named_child_count() == 1
+                && args
+                    .named_child(0)
+                    .is_some_and(|arg| arg.kind() == "identifier")
+        })
+}
+
 fn handler_exit(site: Node<'_>) -> bool {
     if !matches!(site.kind(), "raise_statement" | "return_statement") {
         return false;
@@ -448,6 +475,7 @@ fn exit_scope(
         "return_statement" => "return",
         "raise_statement" => "raise",
         _ if is_yield(site) => "suspend",
+        _ if show_action => "call",
         _ => return None,
     };
     let at = |n: Node<'_>| line + n.start_position().row as u32;
@@ -458,7 +486,7 @@ fn exit_scope(
     let mut guards = Vec::new();
     while let Some(parent) = node.parent() {
         match parent.kind() {
-            "with_statement" => {
+            "with_statement" if kind != "call" => {
                 let mut walk = parent.walk();
                 let clause = parent
                     .named_children(&mut walk)
@@ -480,7 +508,7 @@ fn exit_scope(
                     }
                 }
             }
-            "try_statement" if node.kind() != "finally_clause" => {
+            "try_statement" if kind != "call" && node.kind() != "finally_clause" => {
                 let mut walk = parent.walk();
                 if let Some(clause) = parent
                     .named_children(&mut walk)
@@ -504,7 +532,27 @@ fn exit_scope(
                     }
                 }
             }
-            "finally_clause" if show_action && node.kind() == "block" => guards.push(parent),
+            "finally_clause" | "for_statement" | "while_statement"
+                if show_action && node.kind() == "block" =>
+            {
+                guards.push(parent);
+            }
+            "if_statement"
+                if show_action && matches!(node.kind(), "elif_clause" | "else_clause") =>
+            {
+                // Earlier tests belong to this chain, never quote their bodies.
+                let first = guards.len();
+                guards.push(parent);
+                for arm in parent
+                    .named_children(&mut parent.walk())
+                    .take_while(|&n| n != node)
+                {
+                    if arm.kind() == "elif_clause" {
+                        guards.push(arm);
+                    }
+                }
+                guards[first..].reverse();
+            }
             "if_statement" | "elif_clause" | "else_clause" | "except_clause"
                 if node.kind() == "block" =>
             {
@@ -515,6 +563,13 @@ fn exit_scope(
         }
         node = parent;
     }
+    if kind == "call"
+        && !guards
+            .iter()
+            .any(|g| matches!(g.kind(), "if_statement" | "except_clause"))
+    {
+        return None;
+    }
     if exits.is_empty() && !show_action {
         return None;
     }
@@ -524,14 +579,27 @@ fn exit_scope(
         detail.push_str(&super::snippet(site, source));
     }
     for guard in guards.into_iter().rev() {
+        if show_action
+            && guard.kind() == "if_statement"
+            && let Some(previous) = guard.prev_named_sibling()
+            && let Some(exit) = refusal(previous)
+        {
+            super::source_lines(&mut detail, header_source(previous, source)?, at(previous));
+            super::source_lines(&mut detail, &source[exit.byte_range()], at(exit));
+        }
         detail.push_str(&format!(" :{}", at(guard)));
-        if !repeated(guard) {
+        // A finalizer header cannot stand in for its first cleanup statement.
+        if guard.kind() == "finally_clause" || !repeated(guard) {
             detail.push(' ');
             detail.push_str(header(guard, source)?);
         }
     }
     if show_action {
-        handler_actions(&mut detail, site, source, line);
+        if handler_exit(site) {
+            handler_actions(&mut detail, site, source, line);
+        } else {
+            super::source_lines(&mut detail, &source[site.byte_range()], at(site));
+        }
     }
     if !exits.is_empty() {
         detail.push_str(" | ");
