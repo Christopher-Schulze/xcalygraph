@@ -321,6 +321,8 @@ fn shallow_history_counts_only_changes_with_a_visible_parent() -> TestResult {
     git(&fixture.root, &["fetch", "-q", "--unshallow"])?;
     let full = fixture.query(&["audit"])?;
     assert!(!full.contains("shallow"), "{full}");
+    let detail = fixture.query(&["audit", "--all"])?;
+    assert!(detail.contains("without an indexed link"), "{detail}");
     assert!(
         full.contains("still.go 1 commits") && full.contains("Left.go Right.go 4"),
         "{full}"
@@ -380,6 +382,67 @@ fn audit_counts_omitted_findings_once_even_without_history() -> TestResult {
         let tiny = fixture.query(&args)?;
         assert_eq!(tiny, if json { "{\"t\":\"more\"}\n" } else { "+\n" });
     }
+    Ok(())
+}
+
+#[test]
+fn audit_checks_generated_page_anchors_against_source_headings() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "Guide.md",
+        "[valid](faq.html#where-e-g-now)\n[broken](faq.html#where-e-g-later)\n",
+    )?;
+    fixture.write(
+        "faq.rst",
+        "Where (e.g. now)?\n=================\n\nUse the tool.\n",
+    )?;
+    let args = ["audit", "--all", "-p", "Guide.md"];
+    let audit = fixture.query(&args)?;
+    assert!(
+        audit.contains("where-e-g-later") && !audit.contains("where-e-g-now"),
+        "{audit}"
+    );
+    fixture.write("faq.rst", "Where (e.g. later)?\n===================\n")?;
+    let swapped = fixture.query(&args)?;
+    assert!(
+        !swapped.contains("where-e-g-later") && swapped.contains("where-e-g-now"),
+        "{swapped}"
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_respects_deliberately_unreferenced_rust_items() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write("link.rs", "#[expect(unused, reason = \"link dependency\")]\nfn link_dependency() {}\n#[allow(unused_variables)]\nfn lost_helper() {}\n")?;
+    let audit = fixture.query(&["audit"])?;
+    assert!(
+        audit.contains("lost_helper") && !audit.contains("link_dependency"),
+        "{audit}"
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_checks_export_calls_in_documented_examples() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write(
+        "client.js",
+        "export function connectClient() {}\nexport function unusedClient() {}\n",
+    )?;
+    fixture.write(
+        "README.md",
+        "Migrate away from unusedClient.\n\n```js\nconst app = connectClient();\n```\n",
+    )?;
+    let args = ["audit", "-p", "client.js"];
+    let audit = fixture.query(&args)?;
+    assert!(
+        audit.contains("unusedClient") && !audit.contains("connectClient"),
+        "{audit}"
+    );
+    fixture.write("README.md", "Migrate away from connectClient.\n")?;
+    let removed = fixture.query(&args)?;
+    assert!(removed.contains("connectClient"), "{removed}");
     Ok(())
 }
 

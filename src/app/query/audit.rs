@@ -395,7 +395,7 @@ pub fn render(
     if let Some(history) = history {
         section(
             "coupling",
-            "shared commits without a static link, check bulk edits",
+            "shared commits without an indexed link, check bulk edits",
             coupling(index, filter, history),
         );
         section(
@@ -683,7 +683,16 @@ impl<'a> Outer<'a> {
             let rest = text.strip_prefix("#[").or_else(|| text.strip_prefix('@'));
             rest.is_some_and(|rest| {
                 // The author knows it.
-                if rest.contains("dead_code") {
+                if rest.contains("dead_code")
+                    || rest
+                        .strip_prefix("expect(")
+                        .or_else(|| rest.strip_prefix("allow("))
+                        .is_some_and(|args| {
+                            args.split([')', '=']).next().is_some_and(|lints| {
+                                lints.split(',').any(|lint| lint.trim() == "unused")
+                            })
+                        })
+                {
                     return true;
                 }
                 let word = rest
@@ -1125,11 +1134,19 @@ impl Documents<'_> {
         };
         // `FAQ.md#license` with `<h3 name="license">`
         if let Some((target, anchor)) = reference.split_once('#') {
-            return beside(target).is_some_and(|target| {
-                let text = read(&target);
-                ["name", "id"].iter().any(|key| {
+            if let Some(page) = beside(target) {
+                let text = read(&page);
+                return ["name", "id"].iter().any(|key| {
                     text.contains(&format!("{key}=\"{anchor}\""))
                         || text.contains(&format!("{key}='{anchor}'"))
+                });
+            }
+            // A generated page can exist only after the docs build. Require the
+            // actual heading in its source, not just a matching page name.
+            return target.strip_suffix(".html").is_some_and(|stem| {
+                [".rst", ".md"].iter().any(|end| {
+                    beside(&format!("{stem}{end}"))
+                        .is_some_and(|page| self.has_heading(&page, anchor))
                 })
             });
         }
@@ -1161,6 +1178,25 @@ impl Documents<'_> {
             return true;
         }
         self.is_known_member(&reference.replace("::", "."), read)
+    }
+
+    fn has_heading(&self, page: &str, anchor: &str) -> bool {
+        let Some(file) = super::names::file_index(self.index, page) else {
+            return false;
+        };
+        let derived = &self.index.derived;
+        let file = &derived.files()[file as usize];
+        (file.first_symbol..file.first_symbol + file.symbol_count)
+            .filter_map(|node| derived.symbol_at(node as usize))
+            .filter(|symbol| symbol.kind() == SymKind::Heading)
+            .any(|symbol| {
+                self.index
+                    .string(symbol.name)
+                    .split(|ch: char| !ch.is_alphanumeric())
+                    .filter(|word| !word.is_empty())
+                    .map(str::to_lowercase)
+                    .eq(anchor.split('-'))
+            })
     }
 
     /// `AxiosError.ERR_NETWORK`: the file of the type, or of one it is built on, has the word.

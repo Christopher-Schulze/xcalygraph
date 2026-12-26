@@ -120,6 +120,10 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
                     .filter(|asset| text.contains(last(asset))),
             );
         }
+        if file_type == Some(FileType::Markdown) && !wanted.exported.is_empty() {
+            documented_calls(&text, &candidates, &mut found.symbols);
+            return found;
+        }
         if !matches!(
             role,
             Role::Src | Role::Test | Role::Gen | Role::Config | Role::Manifest | Role::Other
@@ -190,6 +194,47 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
             all.settings.extend(one.settings);
             all
         })
+}
+
+fn documented_calls(
+    text: &str,
+    candidates: &HashMap<String, Vec<Candidate<'_>>>,
+    found: &mut HashSet<u32>,
+) {
+    // A documented call is contrary evidence for an unused export, even
+    // though the example is not an executable caller in the graph.
+    let mut fence = None;
+    for line in text.lines().map(str::trim_start) {
+        if let Some(marker) = fence {
+            if line.starts_with(marker) {
+                fence = None;
+                continue;
+            }
+        } else {
+            if line.starts_with("```") || line.starts_with("~~~") {
+                fence = Some(&line[..3]);
+            }
+            continue;
+        }
+        if line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+        for (at, _) in line.match_indices('(') {
+            let name = line[..at]
+                .trim_end()
+                .rsplit(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '$')))
+                .next()
+                .unwrap_or("");
+            if let Some(matches) = candidates.get(name) {
+                found.extend(
+                    matches
+                        .iter()
+                        .filter(|one| !one.private)
+                        .map(|one| one.node),
+                );
+            }
+        }
+    }
 }
 
 impl Candidate<'_> {
