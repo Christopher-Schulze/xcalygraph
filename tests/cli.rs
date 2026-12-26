@@ -5078,6 +5078,11 @@ fn map_and_audit_json_preserve_typed_facts_and_provenance() -> TestResult {
         "repo-ü/src/ü.go",
         "package server\n\nimport \"os\"\n\nfunc GetUser(id string) string { return id }\nfunc ReadConfig() string { return os.Getenv(\"MISSING_TOKEN\") }\n",
     )?;
+    // The exports of a module without a program are for others and no finding.
+    dir.write(
+        "repo-ü/tools/gen/main.go",
+        "package main\n\nfunc main() {}\n",
+    )?;
     dir.write(
         "repo-ü/tests/ü_test.go",
         "package server\n\nimport (\"os\"; \"testing\")\n\nfunc TestReadConfig(t *testing.T) { _ = os.Getenv(\"TEST_TOKEN\") }\n",
@@ -5091,7 +5096,7 @@ fn map_and_audit_json_preserve_typed_facts_and_provenance() -> TestResult {
     assert_eq!(map_text.status.code(), Some(0));
     let map_text = String::from_utf8(map_text.stdout)?;
     assert!(
-        map_text.starts_with("repo-ü 7 files 7 symbols go:2\n"),
+        map_text.starts_with("repo-ü 8 files 8 symbols go:3\n"),
         "{map_text}"
     );
     assert!(map_text.contains("src 1f 2s"), "{map_text}");
@@ -5112,8 +5117,8 @@ fn map_and_audit_json_preserve_typed_facts_and_provenance() -> TestResult {
     assert!(
         map_json.lines().any(|line| {
             line.starts_with("{\"t\":\"root\"")
-                && line.contains("\"n\":7")
-                && line.contains("\"symbols\":7")
+                && line.contains("\"n\":8")
+                && line.contains("\"symbols\":8")
                 && line.contains("repo-ü")
         }),
         "{map_json}"

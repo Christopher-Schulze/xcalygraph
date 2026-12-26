@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::output::{OutputFact, Value, Writer, json_object};
-use super::{Filter, Index, Node};
+use super::{Filter, Index, Node, mentions};
 use crate::domain::facts::Coverage;
 use crate::domain::facts::{
     EnvSource, FLAG_DECLARATION, FLAG_ENTRY, FLAG_GENERATED, FLAG_TEST, SymKind,
@@ -14,6 +14,7 @@ use crate::domain::graph::{EdgeKind, is_env_definition, is_env_read};
 use crate::domain::history::History;
 use crate::domain::role::Role;
 use crate::infra::scan::read_source;
+use crate::infra::store::derived::SymbolRecord;
 
 const SECTION_LINES: usize = 15;
 const HOTSPOTS: usize = 10;
@@ -222,7 +223,14 @@ fn implicit(name: &str) -> bool {
             | "toString"
             | "valueOf"
             | "then"
+            | "__construct"
+            | ".onLoad"
+            | ".onAttach"
+            | ".onUnload"
+            | ".onDetach"
     ) || (name.starts_with("__") && name.ends_with("__"))
+        // An operator stands in no call.
+        || !name.is_empty() && !name.contains(|ch: char| ch.is_alphanumeric() || ch == '_')
 }
 
 /// Methods called through a supertype outside the root, by construction or by a body without
@@ -271,11 +279,33 @@ pub fn render(
     let owners = member_owners(index);
     let Unreferenced {
         mut dead,
-        unused,
-        own_file,
+        mut unused,
+        mut own_file,
     } = unreferenced(index, filter, &owners);
     let mut outer = Outer::new(index, root);
     dead.retain(|&node| !outer.may_call(node));
+    unused.retain(|&node| !outer.is_registered(node));
+    let mut drift = drift(index, filter, root);
+    let mut assets = unreferenced_assets(index, filter);
+    let named = mentions::named(
+        index,
+        root,
+        &mentions::Wanted {
+            private: dead.clone(),
+            exported: unused.iter().chain(&own_file).copied().collect(),
+            assets: assets.clone(),
+            settings: drift
+                .iter()
+                .filter(|one| one.read)
+                .map(|one| one.name)
+                .collect(),
+        },
+    );
+    for found in [&mut dead, &mut unused, &mut own_file] {
+        found.retain(|node| !named.symbols.contains(node));
+    }
+    assets.retain(|path| !named.assets.contains(path));
+    drift.retain(|one| !one.read || !named.settings.contains(one.name));
     section(
         &mut writer,
         "dead",
@@ -301,8 +331,15 @@ pub fn render(
     );
     section(&mut writer, "cycles", cycles(index, filter));
     section(&mut writer, "stale", stale(index, filter, root));
-    section(&mut writer, "drift", drift(index, filter, root));
-    section(&mut writer, "assets", unreferenced_assets(index, filter));
+    section(
+        &mut writer,
+        "drift",
+        drift.iter().map(Drift::fact).collect(),
+    );
+    let assets = assets
+        .into_iter()
+        .map(|path| AuditFact::Asset(path.to_owned()));
+    section(&mut writer, "assets", assets.collect());
     match history {
         Some(history) => {
             section(&mut writer, "coupling", coupling(index, filter, history));
@@ -382,8 +419,7 @@ impl<'a> Outer<'a> {
     fn lines(&mut self, node: u32) -> &[String] {
         let path = self.index.path_of(node);
         if self.source.as_ref().is_none_or(|(known, _)| known != path) {
-            let content =
-                crate::infra::scan::read_source(&self.root.join(path)).unwrap_or_default();
+            let content = read_source(&self.root.join(path)).unwrap_or_default();
             let text = String::from_utf8_lossy(&content);
             let lines = text.lines().map(str::to_owned).collect();
             self.source = Some((path.to_owned(), lines));
@@ -398,6 +434,9 @@ impl<'a> Outer<'a> {
         let Some(symbol) = self.index.derived.symbol_at(node as usize) else {
             return false;
         };
+        if self.is_registered(node) {
+            return true;
+        }
         let signature = self.index.string(symbol.signature);
         if symbol.kind() == SymKind::Method {
             let private = signature
@@ -423,6 +462,101 @@ impl<'a> Outer<'a> {
             text.trim_start().starts_with("declare module")
                 || text.trim_start().starts_with("declare global")
         })
+    }
+
+    /// `#[bench]`, `@UIApplicationMain`, `{ onVisitLine(node) {} }`: an attribute hands the
+    /// declaration to a tool, a member of an object goes where the object goes.
+    fn is_registered(&mut self, node: u32) -> bool {
+        const PASSIVE: [&str; 21] = [
+            "dataclass",
+            "dataclasses",
+            "functools",
+            "lru_cache",
+            "final",
+            "runtime_checkable",
+            "allow",
+            "expect",
+            "inline",
+            "cfg",
+            "cfg_attr",
+            "derive",
+            "doc",
+            "must_use",
+            "repr",
+            "cold",
+            "deprecated",
+            "available",
+            "discardableResult",
+            "Deprecated",
+            "SuppressWarnings",
+        ];
+        let index = self.index;
+        let script = matches!(
+            index.file_of(node).file_type(),
+            Some(FileType::JavaScript | FileType::TypeScript)
+        );
+        let symbol = index.derived.symbol_at(node as usize);
+        let name = symbol.map_or("", |symbol| index.string(symbol.name));
+        let line = symbol.map_or(0, |symbol| symbol.line as usize);
+        let python = index.file_of(node).file_type() == Some(FileType::Python);
+        let lines = self.lines(node);
+        // `for name in globals()` finds each function of the file.
+        if python && lines.iter().any(|text| text.contains("globals()")) {
+            return true;
+        }
+        let Some((own, above)) = lines.get(..line).and_then(<[String]>::split_last) else {
+            return false;
+        };
+        let width = |text: &str| text.len() - text.trim_start().len();
+        // `Private Sub OnExit(..) Handles Me.Exit` of Visual Basic
+        if own.contains(") Handles ") {
+            return true;
+        }
+        if script {
+            let member = own.trim_start();
+            let member = member.strip_prefix("async ").unwrap_or(member);
+            let is_member = member
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.trim_start().starts_with([':', '(', ',']));
+            let around = above
+                .iter()
+                .rev()
+                .find(|text| !text.trim().is_empty() && width(text) < width(own));
+            const OBJECTS: [&str; 7] = ["= {", "({", ": {", "[{", "? {", "return {", "default {"];
+            return is_member
+                && around.is_some_and(|text| {
+                    text.trim() == "{" || OBJECTS.iter().any(|end| text.trim_end().ends_with(end))
+                });
+        }
+        // `extension Tree: Hashable {` answers a protocol from outside.
+        let around = above
+            .iter()
+            .rev()
+            .find(|text| !text.trim().is_empty() && width(text) < width(own));
+        if around
+            .is_some_and(|text| text.trim_start().starts_with("extension ") && text.contains(": "))
+        {
+            return true;
+        }
+        let is_given = |text: &str| {
+            let rest = text.strip_prefix("#[").or_else(|| text.strip_prefix('@'));
+            rest.is_some_and(|rest| {
+                // The author knows it.
+                if rest.contains("dead_code") {
+                    return true;
+                }
+                let word = rest
+                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                    .next();
+                !PASSIVE.contains(&word.unwrap_or(""))
+            })
+        };
+        let above = above
+            .iter()
+            .rev()
+            .map(|text| text.trim())
+            .take_while(|text| text.starts_with("#[") || text.starts_with('@'));
+        std::iter::once(own.trim()).chain(above).any(is_given)
     }
 
     fn has_outer_base(&mut self, class: u32, depth: usize) -> bool {
@@ -516,6 +650,7 @@ fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> U
     let mut dead = Vec::new();
     let mut unused = Vec::new();
     let mut seen_interfaces = HashSet::new();
+    let library = is_go_library(index);
     for (id, symbol) in index.derived.symbols_iter().enumerate() {
         let node = id as u32;
         let kind = symbol.kind();
@@ -541,6 +676,7 @@ fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> U
             || implements_supertype(index, node, owners)
             || called_implicitly(index, node)
             || declared_by_abstract_type(index, node)
+            || is_named_by_framework(index, node)
         {
             continue;
         }
@@ -564,7 +700,13 @@ fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> U
             index.file_of(caller).path != index.file_of(node).path
                 || matches!(index.node(caller), Node::Symbol(symbol) if symbol.kind() == SymKind::Op)
         };
-        if symbol.exported == 0 {
+        // A type inside of a function is no export, whatever its case.
+        let inner = kind.is_type()
+            && index
+                .derived
+                .symbol_at(symbol.parent as usize)
+                .is_some_and(|parent| matches!(parent.kind(), SymKind::Fn | SymKind::Method));
+        if symbol.exported == 0 || inner {
             // A name with ambiguous references may be one of their targets; a type whose members
             // are used from outside (`Type.CONSTANT`, static imports) is alive. Its own members
             // constructing it (`fn new() -> Self`) keep nothing alive.
@@ -595,12 +737,42 @@ fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> U
                     })
                 }))
         {
-            let used = incoming().any(|edge| edge.node != node);
+            // The public packages of a library are there for others.
+            if library
+                && index.file_of(node).file_type() == Some(FileType::Go)
+                && !index
+                    .path_of(node)
+                    .split('/')
+                    .any(|part| part == "internal")
+            {
+                continue;
+            }
+            let own = |user: u32| {
+                parts().any(|part| {
+                    user == part
+                        || kind.is_type()
+                            && index.derived.members(part).any(|member| member == user)
+                })
+            };
+            let used = incoming().any(|edge| !own(edge.node));
+            // Another export shows the type: it has to be one, too.
+            let shown = kind.is_type()
+                && incoming().filter(|edge| !own(edge.node)).any(|edge| {
+                    let user = index.derived.symbol_at(edge.node as usize);
+                    let name = index.string(symbol.name);
+                    user.is_some_and(|user| {
+                        let mut words = index
+                            .string(user.signature)
+                            .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'));
+                        user.exported != 0
+                            && (user.kind().is_type() || words.any(|word| word == name))
+                    })
+                });
             // Python has no export: a name of a module is only of interest where nothing uses it.
             let python = index.file_of(node).file_type() == Some(FileType::Python);
             match used {
                 false => unused.push(node),
-                true if !python => own_file.push(node),
+                true if !python && !shown => own_file.push(node),
                 true => {}
             }
         }
@@ -620,6 +792,51 @@ fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> U
         dead,
         unused,
         own_file,
+    }
+}
+
+/// A Go module without a program: what it exports is for others.
+fn is_go_library(index: &Index) -> bool {
+    let mut files = index.derived.files().iter();
+    if !files.any(|file| index.string(file.path) == "go.mod") {
+        return false;
+    }
+    !index
+        .derived
+        .symbols_iter()
+        .enumerate()
+        .any(|(node, symbol)| {
+            let file = || index.file_of(node as u32);
+            symbol.flags & FLAG_ENTRY != 0
+                && index.string(symbol.name) == "main"
+                && file().file_type() == Some(FileType::Go)
+                && file().role() == Role::Src
+        })
+}
+
+/// What a framework or the language finds by its place: declaration files of TypeScript, the
+/// namespace `JSX`, special files of Next.js, functions of a Solidity library.
+fn is_named_by_framework(index: &Index, node: u32) -> bool {
+    let path = index.path_of(node);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match index.file_of(node).file_type() {
+        Some(FileType::TypeScript | FileType::JavaScript) => {
+            let special = matches!(
+                name.split('.').next(),
+                Some("not-found" | "error" | "global-error" | "loading" | "template" | "default")
+            );
+            [".d.ts", ".d.cts", ".d.mts"]
+                .iter()
+                .any(|end| name.ends_with(end))
+                || index.label(node).contains(".JSX.")
+                || special && (path.starts_with("app/") || path.contains("/app/"))
+        }
+        Some(FileType::Solidity) => index
+            .derived
+            .symbol_at(node as usize)
+            .and_then(|symbol| index.derived.symbol_at(symbol.parent as usize))
+            .is_some_and(|parent| index.string(parent.signature).starts_with("library ")),
+        _ => false,
     }
 }
 
@@ -728,7 +945,117 @@ fn tells_history(path: &str) -> bool {
     .any(|start| name.starts_with(start))
 }
 
+/// Reasons for a reference without a target that the text itself shows.
+struct Documents<'a> {
+    index: &'a Index,
+    root: &'a std::path::Path,
+}
+
+impl Documents<'_> {
+    fn explain(&self, path: &str, line: u32, reference: &str) -> bool {
+        let read = |path: &str| {
+            let content = read_source(&self.root.join(path)).unwrap_or_default();
+            String::from_utf8_lossy(&content).into_owned()
+        };
+        // `[^1]: text` is a footnote, `[Tree](@ref)` a directive of Documenter.jl.
+        let text = read(path);
+        let own = text
+            .lines()
+            .nth((line as usize).saturating_sub(1))
+            .unwrap_or("");
+        if own.trim_start().starts_with("[^") || reference.starts_with("@ref") {
+            return true;
+        }
+        // `release/vX.Y.Z`
+        if reference.contains("X.Y") {
+            return true;
+        }
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let beside = |target: &str| {
+            [format!("{folder}/{target}"), target.to_owned()]
+                .into_iter()
+                .map(|path| path.trim_start_matches('/').to_owned())
+                .find(|path| self.root.join(path).is_file())
+        };
+        // `FAQ.md#license` with `<h3 name="license">`
+        if let Some((target, anchor)) = reference.split_once('#') {
+            return beside(target).is_some_and(|target| {
+                let text = read(&target);
+                ["name", "id"].iter().any(|key| {
+                    text.contains(&format!("{key}=\"{anchor}\""))
+                        || text.contains(&format!("{key}='{anchor}'"))
+                })
+            });
+        }
+        // DocC finds an image by its name.
+        if path.contains(".docc/") && !reference.contains('/') {
+            let files = self.index.derived.files();
+            let end = format!("/{reference}");
+            return files
+                .iter()
+                .any(|file| self.index.string(file.path).ends_with(&end));
+        }
+        // The page `X.html` is made of `X.md`.
+        if let Some(stem) = reference.strip_suffix(".html")
+            && [".md", ".rst"]
+                .iter()
+                .any(|end| beside(&format!("{stem}{end}")).is_some())
+        {
+            return true;
+        }
+        // What a build writes is ignored and not there.
+        let ignored = |entry: &str| {
+            let entry = entry.trim().trim_matches('/');
+            !entry.is_empty()
+                && (reference == entry
+                    || reference.ends_with(&format!("/{entry}"))
+                    || reference.starts_with(&format!("{entry}/")))
+        };
+        if read(".gitignore").lines().any(ignored) {
+            return true;
+        }
+        self.is_known_member(&reference.replace("::", "."), read)
+    }
+
+    /// `AxiosError.ERR_NETWORK`: the file of the type, or of one it is built on, has the word.
+    fn is_known_member(&self, reference: &str, read: impl Fn(&str) -> String) -> bool {
+        let Some((head, last)) = reference.rsplit_once('.') else {
+            return false;
+        };
+        if reference.contains('/') {
+            return false;
+        }
+        let head = head.rsplit('.').next().unwrap_or(head);
+        let derived = &self.index.derived;
+        // `Plug.Static` is a module.
+        let is_declared = |(node, symbol): (usize, &SymbolRecord)| {
+            let name = self.index.string(symbol.name);
+            name == reference || name == last && self.index.label(node as u32).ends_with(reference)
+        };
+        if derived.symbols_iter().enumerate().any(is_declared) {
+            return true;
+        }
+        let types = derived.symbols_iter().enumerate().filter(|(_, symbol)| {
+            symbol.kind().is_type() && self.index.string(symbol.name) == head
+        });
+        let mut nodes: Vec<u32> = types.map(|(node, _)| node as u32).collect();
+        let bases = nodes
+            .iter()
+            .flat_map(|&node| derived.outgoing(node))
+            .filter(|edge| matches!(edge.kind(), EdgeKind::Inherits | EdgeKind::Implements));
+        let bases: Vec<u32> = bases.map(|edge| edge.node).collect();
+        nodes.extend(bases);
+        let paths: BTreeSet<&str> = nodes.iter().map(|&node| self.index.path_of(node)).collect();
+        paths.into_iter().any(|path| {
+            read(path)
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .any(|word| word == last)
+        })
+    }
+}
+
 fn stale(index: &Index, filter: &Filter, root: &std::path::Path) -> Vec<AuditFact> {
+    let documents = Documents { index, root };
     let mut lines: Vec<(String, u32, String)> = index
         .derived
         .stale()
@@ -743,6 +1070,7 @@ fn stale(index: &Index, filter: &Filter, root: &std::path::Path) -> Vec<AuditFac
                 index.string(record[2]).to_owned(),
             )
         })
+        .filter(|(path, line, text)| !documents.explain(path, *line, text))
         // Ignored or untracked files exist on disk without being indexed.
         .filter(|(path, _, text)| {
             // Paths count only below an existing top-level directory: examples like `a/b.lua`
@@ -756,8 +1084,7 @@ fn stale(index: &Index, filter: &Filter, root: &std::path::Path) -> Vec<AuditFac
                 .filter(|(_, lines)| lines.chars().all(|ch| ch.is_ascii_digit() || ch == '-'))
                 .map_or(text.as_str(), |(path, _)| path);
             let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
-            !(text.contains('/') || text.contains('.'))
-                || !(root.join(dir).join(text).exists() || root.join(text).exists())
+            !(root.join(dir).join(text).exists() || root.join(text).exists())
         })
         .collect();
     lines.sort();
@@ -773,7 +1100,7 @@ fn stale(index: &Index, filter: &Filter, root: &std::path::Path) -> Vec<AuditFac
 }
 
 /// Asset files that no code, document, template or config references or imports.
-fn unreferenced_assets(index: &Index, filter: &Filter) -> Vec<AuditFact> {
+fn unreferenced_assets<'a>(index: &'a Index, filter: &Filter) -> Vec<&'a str> {
     let symbols = index.symbol_count();
     index
         .derived
@@ -793,42 +1120,53 @@ fn unreferenced_assets(index: &Index, filter: &Filter) -> Vec<AuditFact> {
                     )
                 })
         })
-        .map(|(_, file)| AuditFact::Asset(index.string(file.path).to_owned()))
+        .map(|(_, file)| index.string(file.path))
         .collect()
+}
+
+/// A setting that one side does not know.
+struct Drift<'a> {
+    name: &'a str,
+    path: &'a str,
+    line: u32,
+    /// Read and nowhere defined; otherwise defined and nowhere read.
+    read: bool,
+}
+
+impl Drift<'_> {
+    fn fact(&self) -> AuditFact {
+        AuditFact::Drift {
+            name: self.name.to_owned(),
+            path: self.path.to_owned(),
+            line: self.line,
+            kind: if self.read {
+                DriftKind::Read
+            } else {
+                DriftKind::Defined
+            },
+        }
+    }
 }
 
 /// Variables read without a definition site and defined without a read site; only when the
 /// root defines any environment variable (otherwise every read would be listed).
-fn drift(index: &Index, filter: &Filter, root: &std::path::Path) -> Vec<AuditFact> {
-    let envs = index.derived.envs();
-    let defined: BTreeSet<&str> = envs
+fn drift<'a>(index: &'a Index, filter: &Filter, root: &std::path::Path) -> Vec<Drift<'a>> {
+    let envs: Vec<_> = index
+        .derived
+        .envs()
         .iter()
-        .filter(|env| is_env_definition(env.source) && filter.includes(index, env.node))
-        .map(|env| index.string(env.name))
+        .filter(|env| filter.includes(index, env.node))
         .collect();
-    if defined.is_empty() {
+    if !envs.iter().any(|env| is_env_definition(env.source)) {
         return Vec::new();
     }
-    let read: BTreeSet<&str> = envs
-        .iter()
-        .filter(|env| is_env_read(env.source) && filter.includes(index, env.node))
-        .map(|env| index.string(env.name))
-        .collect();
-    let mut lines = Vec::new();
-    for env in envs
-        .iter()
-        .filter(|env| is_env_read(env.source) && filter.includes(index, env.node))
-    {
-        let name = index.string(env.name);
-        if !defined.contains(name) {
-            lines.push(AuditFact::Drift {
-                name: name.to_owned(),
-                path: index.path_of(env.node).to_owned(),
-                line: env.line,
-                kind: DriftKind::Read,
-            });
-        }
-    }
+    let names = |reads: bool| -> BTreeSet<&str> {
+        envs.iter()
+            .filter(|env| is_env_read(env.source) == reads)
+            .map(|env| index.string(env.name))
+            .collect()
+    };
+    let (read, defined) = (names(true), names(false));
     // Unread definitions count only for runtime configuration: CI and Dockerfile variables are
     // often read by tools and base images, not by the code.
     let runtime = |source: u32| {
@@ -841,38 +1179,115 @@ fn drift(index: &Index, filter: &Filter, root: &std::path::Path) -> Vec<AuditFac
     };
     let unread: BTreeSet<&str> = envs
         .iter()
-        .filter(|env| runtime(env.source) && filter.includes(index, env.node))
+        .filter(|env| runtime(env.source))
         .map(|env| index.string(env.name))
         .filter(|name| !read.contains(name))
         .collect();
     let wrapped = quoted_in_code(index, filter, root, &unread);
-    for env in envs
-        .iter()
-        .filter(|env| runtime(env.source) && filter.includes(index, env.node))
-    {
-        let name = index.string(env.name);
-        if unread.contains(name) && !wrapped.contains(name) {
-            lines.push(AuditFact::Drift {
-                name: name.to_owned(),
-                path: index.path_of(env.node).to_owned(),
+    let mut texts: HashMap<&str, String> = HashMap::new();
+    let mut found = Vec::new();
+    for env in &envs {
+        let (name, path) = (index.string(env.name), index.path_of(env.node));
+        let is_read = is_env_read(env.source);
+        let one_sided = if is_read {
+            !defined.contains(name) && !mentions::is_given(name)
+        } else {
+            runtime(env.source) && unread.contains(name) && !wrapped.contains(name)
+        };
+        if !one_sided {
+            continue;
+        }
+        let text = texts.entry(path).or_insert_with(|| {
+            let content = read_source(&root.join(path)).unwrap_or_default();
+            String::from_utf8_lossy(&content).into_owned()
+        });
+        let own = text
+            .lines()
+            .nth((env.line as usize).saturating_sub(1))
+            .unwrap_or("");
+        let expected = if is_read {
+            is_optional(own, name)
+        } else {
+            is_for_an_image(text, env.line)
+                || is_env_example_of_laravel(index, root, path)
+                || name.starts_with("ASPNETCORE_")
+                || name.starts_with("DOTNET_")
+        };
+        if !expected {
+            found.push(Drift {
+                name,
+                path,
                 line: env.line,
-                kind: DriftKind::Defined,
+                read: is_read,
             });
         }
     }
-    lines.sort_by_key(OutputFact::text);
-    let mut seen = BTreeSet::new();
-    lines.retain(|fact| match fact {
-        AuditFact::Drift { name, kind, .. } => {
-            let kind = match kind {
-                DriftKind::Read => "read",
-                DriftKind::Defined => "defined",
-            };
-            seen.insert((kind, name.clone()))
+    found.sort_by_key(|one| (!one.read, one.name, one.path, one.line));
+    found.dedup_by_key(|one| (one.read, one.name));
+    // The one that is defined and nowhere read stands first, as before.
+    found.sort_by_key(|one| one.read);
+    found
+}
+
+/// A read that names what counts without the setting, or asks whether it is there.
+fn is_optional(line: &str, name: &str) -> bool {
+    super::evidence::has_default(line, name)
+        || line.contains(" -n ")
+        || line.contains(" -z ")
+        || line.contains("!= \"\"")
+        || line.contains("== \"\"")
+        // `${!PREFIX@}`: names that start with it
+        || line.contains(&format!("${{!{name}"))
+}
+
+/// Whether the service of a compose file around the line runs a finished image: its program reads
+/// the setting, not this project.
+fn is_for_an_image(text: &str, line: u32) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    let width = |text: &str| text.len() - text.trim_start().len();
+    let Some(own) = lines.get(line as usize - 1) else {
+        return false;
+    };
+    let (mut at, mut limit) = (line as usize - 1, width(own));
+    let mut service = None;
+    while at > 0 && limit > 0 {
+        at -= 1;
+        let text = lines[at];
+        if text.trim().is_empty() || width(text) >= limit {
+            continue;
         }
-        _ => true,
-    });
-    lines
+        if text.trim_end() == "services:" {
+            break;
+        }
+        limit = width(text);
+        service = Some(at);
+    }
+    let Some(service) = service else {
+        return false;
+    };
+    let parts: Vec<&str> = lines[service + 1..]
+        .iter()
+        .take_while(|text| text.trim().is_empty() || width(text) > width(lines[service]))
+        .map(|text| text.trim_start())
+        .collect();
+    let has = |key: &str| parts.iter().any(|text| text.starts_with(key));
+    has("image:") && !has("build:")
+}
+
+/// The configuration that Laravel brings itself reads the usual names of `.env`.
+fn is_env_example_of_laravel(index: &Index, root: &std::path::Path, path: &str) -> bool {
+    if !path.ends_with(".env.example") {
+        return false;
+    }
+    let folder = path.strip_suffix(".env.example").unwrap_or("");
+    let manifest = format!("{folder}composer.json");
+    index
+        .derived
+        .files()
+        .iter()
+        .any(|file| index.string(file.path) == manifest)
+        && read_source(&root.join(&manifest))
+            .is_ok_and(|text| String::from_utf8_lossy(&text).contains("\"laravel/framework\""))
 }
 
 /// Names of `candidates` written as string literals (`"NAME"`, `'NAME'`) in source files: read

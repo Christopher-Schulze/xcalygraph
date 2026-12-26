@@ -477,3 +477,75 @@ fn audit_keeps_what_a_framework_can_call() -> Result<(), Box<dyn Error>> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// What the text of the project uses is no finding: a string, a member of an object, a decorated
+/// function, an image in a page, a setting with a default or one that a script sets.
+#[test]
+fn audit_reads_the_text_before_it_accuses() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("proof-chains-audit-text")?;
+    for (path, text) in [
+        (
+            "Call.php",
+            "<?php\nclass Call\n{\n    private function named() { return 1; }\n    // lost()\n    private function lost() { return 2; }\n    function run() { return array_map([$this, 'named'], []); }\n}\n",
+        ),
+        (
+            "conf.js",
+            "export default {\n  plugin: {\n    onVisit(node) { return node },\n  },\n}\n",
+        ),
+        (
+            "tasks.py",
+            "import registry\n\n@registry.task\ndef sent():\n    return 1\n\ndef unsent():\n    return 2\n",
+        ),
+        ("img/used.png", "x"),
+        ("img/lost.png", "x"),
+        (
+            "README.md",
+            "# App\n\n![a](https://example.com/raw/main/img/used.png)\n\n[^1]: see gone.md\n\nRun `src/gone.py`.\n",
+        ),
+        (
+            "src/a.py",
+            "import os\nA = os.getenv('WITH_DEFAULT', '1')\nB = os.getenv('SET_BY_SCRIPT')\nC = os.getenv('MISSING_ONE')\nD = os.getenv('HOME')\nE = os.getenv('KNOWN')\n",
+        ),
+        ("run.sh", "#!/bin/sh\nSET_BY_SCRIPT=1 python src/a.py\n"),
+        (".env.example", "KNOWN=1\n"),
+        (
+            "docker-compose.yml",
+            "services:\n  db:\n    image: postgres\n    environment:\n      POSTGRES_DB: app\n  web:\n    build: .\n    environment:\n      NEVER_READ: app\n",
+        ),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().ok_or("no folder")?)?;
+        fs::write(path, text)?;
+    }
+    let output = support::command(BINARY, &root)
+        .args(["audit", "-C"])
+        .arg(&root)
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    for name in [
+        "Call.lost",
+        "tasks.unsent",
+        "img/lost.png",
+        "src/gone.py",
+        "read MISSING_ONE",
+        "defined NEVER_READ",
+    ] {
+        assert!(text.contains(name), "{name}: {text}");
+    }
+    for name in [
+        "Call.named",
+        "onVisit",
+        "tasks.sent",
+        "used.png",
+        "gone.md",
+        "WITH_DEFAULT",
+        "SET_BY_SCRIPT",
+        "HOME",
+        "POSTGRES_DB",
+        "KNOWN",
+    ] {
+        assert!(!text.contains(name), "{name}: {text}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

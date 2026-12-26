@@ -278,7 +278,7 @@ fn names(query: &str) -> Vec<&str> {
 
 /// Whether a line that reads a setting names what counts without it: `get("KEY", x)`,
 /// `env.KEY || x`, `env.KEY ?? x`, `get("KEY") or x`, `${KEY:-x}`. The value is not shown.
-fn has_default(line: &str, name: &str) -> bool {
+pub(super) fn has_default(line: &str, name: &str) -> bool {
     // `server.port` is written with its last part.
     let last = name.rsplit('.').next().unwrap_or(name);
     let Some(at) = line.find(last) else {
