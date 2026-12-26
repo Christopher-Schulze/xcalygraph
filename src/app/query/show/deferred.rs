@@ -185,10 +185,10 @@ fn registrations(
     // Keeping alternatives separate also avoids a quadratic answer for --all.
     let mut previous = 0;
     for (call, action, binding) in calls {
-        let mut detail = if action
+        let literal = action
             .child_by_field_name("function")
-            .is_some_and(|f| f.kind() == "func_literal")
-        {
+            .filter(|f| f.kind() == "func_literal");
+        let mut detail = if literal.is_some() {
             format!("closure to :{}", line + action.end_position().row as u32)
         } else {
             snippet(action, source)
@@ -228,6 +228,24 @@ fn registrations(
                 snippet(write, source)
             ));
         }
+        if let Some(function) = literal {
+            // Keep arguments with their parameters, but omit empty func() scaffolding.
+            let excerpt = if function
+                .child_by_field_name("parameters")?
+                .named_child_count()
+                == 0
+                && function.child_by_field_name("result").is_none()
+            {
+                let body = function.child_by_field_name("body")?;
+                body.named_children(&mut body.walk())
+                    .find(|n| n.kind() == "statement_list")
+            } else {
+                Some(action)
+            };
+            if let Some(excerpt) = excerpt {
+                closure_lines(&mut detail, excerpt, source, line);
+            }
+        }
         entries.push(Site {
             line: line + call.start_position().row as u32,
             byte: offset + call.start_byte(),
@@ -242,6 +260,28 @@ fn registrations(
         entries.reverse();
     }
     Some((entries, exit))
+}
+
+// Preserve line boundaries: a Go newline can terminate a statement. Quoting
+// the actual branch also keeps an initializer distinct from its consequence.
+fn closure_lines(detail: &mut String, excerpt: Node<'_>, source: &str, line: u32) {
+    let first = line + excerpt.start_position().row as u32;
+    let text = &source[excerpt.byte_range()];
+    let end = text.floor_char_boundary(240);
+    detail.push_str(" |");
+    for (i, row) in text[..end].lines().enumerate() {
+        if i == 6 {
+            detail.push_str(" …");
+            return;
+        }
+        let row = row.trim();
+        if !row.is_empty() {
+            detail.push_str(&format!(" :{} {row}", first + i as u32));
+        }
+    }
+    if end < text.len() {
+        detail.push('…');
+    }
 }
 
 // Conditional on reaching this return in this frame. A preceding sibling of

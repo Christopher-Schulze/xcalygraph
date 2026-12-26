@@ -1569,6 +1569,50 @@ fn go_return_distinguishes_registered_skipped_and_unresolved_sites() -> io::Resu
 }
 
 #[test]
+fn go_deferred_literal_keeps_the_initializer_and_branch_inside_the_closure() -> io::Result<()> {
+    let root = support::exclusive_dir("go-defer-body")?;
+    let source = r#"package flow
+func run(ok bool) {
+    if ok {
+        defer func() {
+            // Only report a failure.
+            if err := closeFile(); err != nil {
+                report(err)
+            }
+            reset()
+        }()
+    }
+}
+"#;
+    let show = |code: &str| -> io::Result<String> {
+        fs::write(root.join("job.go"), code)?;
+        let output = support::command(BINARY, &root)
+            .args(["show", "job.go::run", "--exact", "-C"])
+            .arg(&root)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).map_err(io::Error::other)
+    };
+    let first = show(source)?;
+    assert!(first.contains("closure to :10 if :3 ok | :6 if err := closeFile(); err != nil { :7 report(err) :8 } :9 reset()"), "{first}");
+    let flipped = show(&source.replace("err != nil", "err == nil"))?;
+    assert!(
+        flipped.contains("err == nil") && !flipped.contains("err != nil"),
+        "{flipped}"
+    );
+    let large = show(&source.replace("report(err)", &"report(err)\n".repeat(80)))?;
+    let row = large
+        .lines()
+        .find(|row| row.starts_with("defer "))
+        .unwrap_or_default();
+    assert!(
+        row.contains("report(err)") && row.ends_with('…') && !row.contains("reset()"),
+        "{row}"
+    );
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn go_deferred_calls_follow_registration_and_return_sites() -> io::Result<()> {
     let root = support::exclusive_dir("go-defer")?;
     let file = root.join("run.go");
