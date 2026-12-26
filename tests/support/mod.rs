@@ -63,7 +63,10 @@ pub fn command(program: impl AsRef<OsStr>, fixture: &Path) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         // Fixtures are tiny and several tests run at once; a worker per core each only adds load.
-        .env("RAYON_NUM_THREADS", "2")
+        .env("RAYON_NUM_THREADS", "1")
+        .env("GOMAXPROCS", "1")
+        .env("CARGO_BUILD_JOBS", "1")
+        .env("RUST_TEST_THREADS", "1")
         .env("CARGO_TARGET_DIR", fixture.join("cargo-target"));
     command
 }

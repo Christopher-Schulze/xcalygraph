@@ -33,9 +33,11 @@ bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 yielding cargo clippy --all-targets --locked -- -D warnings
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 yielding cargo test --locked --no-run
-cargo test --locked --no-fail-fast
+# Limit nested work only for correctness checks. Explicit worker-count tests
+# configure their own pools and the performance commands keep their own controls.
+RAYON_NUM_THREADS=1 cargo test --locked --no-fail-fast
 if [[ -d "${REPO_ROOT}/.cache/corpus-snapshots" ]]; then
-  cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
+  RAYON_NUM_THREADS=1 cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
 else
   echo "test-execution.sh: no local corpus snapshots; corpus samples unchecked" >&2
 fi
@@ -55,11 +57,8 @@ if len(executables) != 1:
 print(executables[0])
 PYTHON
 )"
-# Both guards count instructions of single-threaded runs, so they share the time without
-# disturbing each other.
-bash "${REPO_ROOT}/scripts/benchmarks/check-scaling.sh" "${binary}" &
-scaling=$!
-trap 'kill "${scaling}" 2>/dev/null || true' EXIT
+# Do not overlap the debug scaling check with the tuning build.
+bash "${REPO_ROOT}/scripts/benchmarks/check-scaling.sh" "${binary}"
 if [[ ! -f "${REPO_ROOT}/.cache/instruction-baseline.tsv" ]]; then
   echo "check-instructions.sh: no local baseline; instructions unchecked" >&2
 elif ! /usr/bin/time -l true 2>&1 | grep 'instructions retired' >/dev/null; then
@@ -84,10 +83,8 @@ PYTHON
 )"
   bash "${REPO_ROOT}/scripts/benchmarks/check-instructions.sh" "${instruction_binary}"
 fi
-wait "${scaling}"
-trap - EXIT
 [[ "${mode}" == all ]] || exit 0
-# Independent regressions, three at a time, the long ones first; one failure does not hide another.
+# One script at a time. Continue after a failure so every regression reports.
 regressions="$(cat <<'LIST'
 refresh-sequences binary
 performance-benchmark-corpora binary
@@ -132,7 +129,7 @@ else
 fi
 export REPO_ROOT binary work
 # shellcheck disable=SC2016  # the inner shell expands its own arguments
-xargs -P 3 -L 1 bash -c '
+xargs -L 1 bash -c '
   log="${work}/$0.log"
   arguments=()
   [[ "${1-}" != binary ]] || arguments+=("${binary}")

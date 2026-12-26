@@ -282,45 +282,55 @@ mod support {
     pub fn mutations_agree(
         fixtures: &[(&str, &str)],
         inserts: &[u8],
-        check: impl Fn(&str, &[u8]) -> Result<bool, String> + Sync,
+        check: impl Fn(&str, &[u8]) -> Result<bool, String>,
     ) -> Result<(), String> {
-        use rayon::prelude::*;
         let class = |byte: u8| match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => b'a',
             b' ' => b' ',
             _ => 0,
         };
-        let mut mutants: Vec<(&str, Vec<u8>)> = Vec::new();
+        let mut checked = 0;
+        let mut identical = 0;
+        let mut mutant = Vec::new();
         for (path, source) in fixtures {
             let bytes = source.as_bytes();
-            let runs = bytes.chunk_by(|a, b| class(*a) != 0 && class(*a) == class(*b));
+            let mut verify = |input: &[u8]| -> Result<(), String> {
+                let same = check(path, input).map_err(|diff| {
+                    format!("{diff} in {path}:\n{}", String::from_utf8_lossy(input))
+                })?;
+                checked += 1;
+                identical += usize::from(same);
+                Ok(())
+            };
+            // The test harness already schedules the languages. Borrow each prefix
+            // and reuse one buffer for deletion and every insertion at that site.
+            let mut at = |position| -> Result<(), String> {
+                let (front, back) = bytes.split_at(position);
+                verify(front)?;
+                mutant.clear();
+                mutant.extend_from_slice(front);
+                mutant.extend_from_slice(back.get(1..).unwrap_or_default());
+                verify(&mutant)?;
+                mutant.truncate(position);
+                mutant.push(0);
+                mutant.extend_from_slice(back);
+                for &byte in inserts {
+                    mutant[position] = byte;
+                    verify(&mutant)?;
+                }
+                Ok(())
+            };
+            at(0)?;
             let mut start = 0;
-            let mut places = vec![0];
-            for run in runs {
-                places.extend((run.len() > 2).then_some(start + run.len() / 2));
+            for run in bytes.chunk_by(|a, b| class(*a) != 0 && class(*a) == class(*b)) {
+                if run.len() > 2 {
+                    at(start + run.len() / 2)?;
+                }
                 start += run.len();
-                places.push(start);
-            }
-            for at in places {
-                let (front, back) = bytes.split_at(at);
-                mutants.push((*path, front.to_vec()));
-                mutants.push((*path, [front, back.get(1..).unwrap_or_default()].concat()));
-                let inserted = inserts.iter().map(|byte| [front, &[*byte], back].concat());
-                mutants.extend(inserted.map(|mutant| (*path, mutant)));
+                at(start)?;
             }
         }
-        let identical = mutants
-            .par_iter()
-            .map(|(path, mutant)| {
-                check(path, mutant).map(usize::from).map_err(|diff| {
-                    format!("{diff} in {path}:\n{}", String::from_utf8_lossy(mutant))
-                })
-            })
-            .try_reduce(|| 0, |a, b| Ok(a + b))?;
-        eprintln!(
-            "mutations: {} checked, {identical} identical, rest bailed",
-            mutants.len()
-        );
+        eprintln!("mutations: {checked} checked, {identical} identical, rest bailed");
         if identical == 0 {
             return Err("every mutation bailed".to_owned());
         }

@@ -1,7 +1,6 @@
-# Builds and tests leave half of an eight-core machine to other work; a build that floods every core
-# is no faster once the machine runs out of memory. An explicit variable or flag wins.
+# Keep ordinary local builds and tests small. Explicit flags and environment variables win.
 [build]
-jobs = 4
+jobs = 2
 
 [env]
-RUST_TEST_THREADS = "4"
+RUST_TEST_THREADS = "2"

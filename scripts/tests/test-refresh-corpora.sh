@@ -72,6 +72,8 @@ def run_queries(corpus, index_dir, environment, read_only, old, new):
         if read_only:
             command.append("--read-only")
         result = subprocess.run(command, env=environment, capture_output=True, text=True)
+        if result.returncode not in (0, 3, 4):
+            sys.exit(f"FAIL {args} on {index_dir}: rc={result.returncode} {result.stderr[-800:]}")
         answers.append((args, result.returncode, result.stdout))
     return answers
 
@@ -89,7 +91,7 @@ def main():
                        and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
         environment.update(HOME=str(home), TMPDIR=str(tmp), XDG_CONFIG_HOME=str(home / "config"),
                            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-                           CARGO_NET_OFFLINE="true")
+                           CARGO_NET_OFFLINE="true", RAYON_NUM_THREADS="1")
         for name in CORPORA:
             snapshot = roots.get(name)
             if snapshot is None or not snapshot.is_dir():

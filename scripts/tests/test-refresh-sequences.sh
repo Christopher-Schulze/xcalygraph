@@ -138,27 +138,25 @@ EDITS.append(Edit("add-call-go", lambda f: "gopkg/load.go" in f,
 
 
 def sync_corpus(corpus, files, previous):
-    """Write deletions and changed files to disk; returns {path: mtime_ns} before this sync."""
-    mtimes = {}
-    for path in set(previous) - set(files):
+    """Write only deletions and changes. The restored-mtime case saves its own timestamp."""
+    for path in previous.keys() - files.keys():
         (corpus / path).unlink(missing_ok=True)
     for path, content in files.items():
-        dest = corpus / path
-        dest.parent.mkdir(parents=True, exist_ok=True)
         if previous.get(path) != content:
-            if dest.exists():
-                mtimes[path] = dest.stat().st_mtime_ns
+            dest = corpus / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(content)
-    return mtimes
 
 
-def run_queries(binary, corpus, index_dir, environment, read_only):
+def run_queries(binary, corpus, index_dir, environment, read_only, *, stale=False):
     answers = []
     for args in queries():
         command = [str(binary), *args, "-C", str(corpus), "--index-dir", str(index_dir)]
         if read_only:
             command.append("--read-only")
         result = subprocess.run(command, env=environment, capture_output=True, text=True)
+        if result.returncode not in (0, 3, 4) and not (stale and result.returncode == 5):
+            sys.exit(f"FAIL {args} on {index_dir}: rc={result.returncode} {result.stderr[-800:]}")
         answers.append((args, result.returncode, result.stdout))
     return answers
 
@@ -175,7 +173,7 @@ def main():
                        and key not in ("BASH_ENV", "ENV", "CDPATH", "TAR_OPTIONS")}
         environment.update(HOME=str(home), TMPDIR=str(tmp), XDG_CONFIG_HOME=str(home / "config"),
                            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-                           CARGO_NET_OFFLINE="true")
+                           CARGO_NET_OFFLINE="true", RAYON_NUM_THREADS="1")
         incremental_dir = work / "index-incremental"
         fresh_dir = work / "index-fresh"
         for seed in SEEDS:
@@ -218,7 +216,7 @@ def main():
                     os.utime(corpus / path, ns=(mtime_ns, mtime_ns))
                 label = f"seed {seed} step {step}: {description}"
                 if inject and seed == SEEDS[0] and step == 3:
-                    stale = run_queries(binary, corpus, incremental_dir, environment, read_only=True)
+                    stale = run_queries(binary, corpus, incremental_dir, environment, read_only=True, stale=True)
                     shutil.rmtree(fresh_dir, ignore_errors=True)
                     subprocess.run([str(binary), "index", "-C", str(corpus), "--index-dir",
                                     str(fresh_dir)], env=environment, check=True,

@@ -25,9 +25,12 @@ producer="$(cargo test --locked --no-run --bin silphscope --message-format=json 
 
 mkdir -p "${OUTPUT}"
 export producer OUTPUT
-# One dump per corpus; parallel per corpus, because most corpora are small.
+# Two independent one-worker dumps share the local development budget.
+workers=2
+if [[ "${CARGO_BUILD_JOBS:-}" == 1 || "${RUST_TEST_THREADS:-}" == 1 ]]; then workers=1; fi
+export RAYON_NUM_THREADS=1
 # shellcheck disable=SC2016  # the inner shell expands its own arguments
-cut -f1,4 "${ROOTS}" | xargs -P 4 -L 1 bash -c '
+cut -f1,4 "${ROOTS}" | xargs -P "${workers}" -L 1 bash -c '
   SILPHSCOPE_DUMP_ROOT="$1" SILPHSCOPE_DUMP_FILE="${OUTPUT}/$0.edges.tsv" \
     "${producer}" --ignored --exact resolve::tests::precision_tools::dump_edges >/dev/null 2>&1 ||
     { echo "compare-edge-dumps.sh: dump failed for $0" >&2; exit 255; }'
