@@ -113,6 +113,64 @@ fn a_field_names_its_writers_and_readers() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn field_values_keep_the_last_local_binding_and_stop_at_a_merge() -> TestResult {
+    let root = support::exclusive_dir("field-values")?;
+    let code = "class State:\n    def save(self, raw, other, replace):\n        data = normalize(raw)\n        data = other\n        self.value = encode(data)\n        if replace:\n            data = raw\n        self.value = data\n        return self.value\n";
+    fs::write(root.join("state.py"), code)?;
+    let shown = answer(&root, &["show", "State.value", "--all"])?;
+    assert!(
+        shown.contains("self.value = encode(data) <- :4 data = other <- :2 param other"),
+        "{shown}"
+    );
+    assert!(shown.contains("self.value = data <- ?data"), "{shown}");
+    assert!(!shown.contains("param raw"), "{shown}");
+    let json = answer(&root, &["show", "State.value", "--all", "--json"])?;
+    assert!(
+        json.contains("\"line\":5,\"byte\":") && json.contains("data = other <- :2 param other"),
+        "{json}"
+    );
+    assert!(!answer(&root, &["show", "State.value"])?.contains(" <- "));
+    fs::write(
+        root.join("state.py"),
+        code.replace("data = other", "data = raw"),
+    )?;
+    let changed = answer(&root, &["show", "State.value", "--all"])?;
+    assert!(
+        changed.contains("data = raw <- ?raw") && !changed.contains("param other"),
+        "{changed}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn field_values_distinguish_same_line_writes_and_guards() -> TestResult {
+    let root = support::exclusive_dir("field-guards")?;
+    let code = "class RecordData {\n  label: string\n  set(input: Options, fallback: string = 'none') {\n    if (input) {\n      this.extra = input.extra\n      this.label = input.label; this.label = fallback\n    }\n  }\n}\nclass Other { label: string; set() { this.label = 'wrong' } }\n";
+    fs::write(root.join("data.ts"), code)?;
+    let shown = answer(&root, &["show", "RecordData.label", "--all"])?;
+    for (pos, expected) in [
+        (
+            code.find("label = input"),
+            "input.label if (input) <- :3 param input",
+        ),
+        (
+            code.find("label = fallback"),
+            "fallback if (input) <- :3 param fallback default 'none'",
+        ),
+    ] {
+        let at = pos.ok_or("missing fixture write")?;
+        assert!(
+            shown.contains(&format!(":6+{at} this.label = {expected}")),
+            "{shown}"
+        );
+    }
+    assert!(!shown.contains("wrong"), "{shown}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Values of C# whose type stands in another file, and two types of one name.
 #[test]
 fn fields_of_csharp_are_followed_through_records_and_collections() -> TestResult {

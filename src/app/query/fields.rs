@@ -17,6 +17,8 @@ use crate::extract::field_uses::{Access, FieldUse, Receiver, reads_bare_fields, 
 use crate::extract::sql_columns;
 use crate::infra::scan::read_source;
 
+mod values;
+
 /// Lines per section without `--all`.
 const SECTION_LINES: usize = 10;
 /// Lines named for one method and one kind of use.
@@ -550,6 +552,7 @@ fn write_card(
     // Per method and kind of use one line; tests behind the code they check.
     let mut lines: BTreeMap<(Access, bool, u32, u32, Match), Vec<u32>> = BTreeMap::new();
     let mut open: Vec<(u32, u32)> = Vec::new();
+    let mut writes = BTreeMap::<u32, BTreeMap<u32, &str>>::new();
     for (file, node, found, certainty) in found {
         if declaration == Some((file, found.line)) && found.access == Access::Read {
             continue;
@@ -562,6 +565,19 @@ fn write_card(
             continue;
         }
         let test = index.derived.files()[file as usize].role() == Role::Test;
+        if all
+            && certainty == Match::Exact
+            && found.receiver == Receiver::Own
+            && found.access == Access::Write
+            && node != u32::MAX
+            && let Some(owner) = enclosing_type(index, node)
+            && let Node::Symbol(symbol) = index.node(owner)
+        {
+            writes
+                .entry(file)
+                .or_default()
+                .insert(found.line, index.string(symbol.name));
+        }
         lines
             .entry((found.access, test, file, node, certainty))
             .or_default()
@@ -692,6 +708,23 @@ fn write_card(
         note("! no indexed statement names it, properties of an ORM are not read".to_owned());
     } else if !used {
         note("! no use in the indexed sources, reflection and external use unknown".to_owned());
+    }
+    // Keep every existing use and uncertainty notice ahead of local value evidence.
+    for source in &sources {
+        let Some(lines) = writes.get(&source.file) else {
+            continue;
+        };
+        let file = &index.derived.files()[source.file as usize];
+        if let Some(language) = file.file_type() {
+            values::write(
+                &mut writer,
+                index.string(file.path),
+                language,
+                &source.text,
+                &field.name,
+                lines,
+            );
+        }
     }
     writer.finish()
 }
