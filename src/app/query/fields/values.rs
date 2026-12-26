@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
 
+use super::super::local::contains_node;
 use super::super::show::snippet;
 use super::{Filter, Index, Source};
 use crate::app::query::output::{Value, Writer};
@@ -767,25 +768,6 @@ fn returned<'t>(
         ),
         selected,
     ))
-}
-
-fn contains_node(result: Node<'_>, matches: impl Fn(Node<'_>) -> bool) -> Option<bool> {
-    let mut cursor = result.walk();
-    for _ in 0..128 {
-        let node = cursor.node();
-        if matches(node) {
-            return Some(true);
-        }
-        if cursor.goto_first_child() {
-            continue;
-        }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return Some(false);
-            }
-        }
-    }
-    None
 }
 
 fn may_bind(node: Node<'_>) -> bool {

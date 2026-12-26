@@ -539,6 +539,25 @@ fn exit_scope(site: Node<'_>, source: &str, language: FileType) -> Option<String
     ))
 }
 
+pub(super) fn contains_node(result: Node<'_>, matches: impl Fn(Node<'_>) -> bool) -> Option<bool> {
+    let mut cursor = result.walk();
+    for _ in 0..128 {
+        let node = cursor.node();
+        if matches(node) {
+            return Some(true);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
 fn enclosing_function(name: Node<'_>) -> Option<Node<'_>> {
     let declaration = name.parent()?;
     if declaration.child_by_field_name("name")? != name || declaration.has_error() {

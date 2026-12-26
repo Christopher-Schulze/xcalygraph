@@ -45,8 +45,13 @@ pub(super) fn write_scopes<'a>(
         && (body.contains("return") || body.contains("raise"));
     let values = symbol.is_some() && all && body.contains("return ");
     let handlers = selected.is_some() && body.contains("except");
+    let guards = selected.is_some()
+        && symbol.is_some_and(|s| s.kind() == SymKind::Method)
+        && body.contains("self")
+        && body.contains("if")
+        && (body.contains("raise") || body.contains("return"));
     if (symbol.is_some() && body.len() > 32768)
-        || !(scopes || values || handlers)
+        || !(scopes || values || handlers || guards)
         || source[..offset].contains('\u{fffd}')
     {
         return None;
@@ -80,9 +85,19 @@ pub(super) fn write_scopes<'a>(
     } else {
         None
     };
-    if scopes || handlers {
+    if scopes || handlers || guards {
         let mut shown = std::collections::HashMap::new();
         let mut rows = Vec::new();
+        if guards
+            && let Some(selected) = selected
+            && let Some((site, detail)) = state_guards(suite, source, line, selected)
+        {
+            rows.push((
+                line + site.start_position().row as u32,
+                start + site.start_byte(),
+                detail,
+            ));
+        }
         if handlers {
             for &site in &statements {
                 let at = line + site.start_position().row as u32;
@@ -111,6 +126,83 @@ pub(super) fn write_scopes<'a>(
     value
 }
 
+fn refusal(branch: Node<'_>) -> Option<Node<'_>> {
+    if branch.kind() != "if_statement" || branch.child_by_field_name("alternative").is_some() {
+        return None;
+    }
+    let body = branch.child_by_field_name("consequence")?;
+    let mut walk = body.walk();
+    let mut children = body.named_children(&mut walk).filter(|n| !n.is_extra());
+    let exit = children.next()?;
+    (matches!(exit.kind(), "return_statement" | "raise_statement") && children.next().is_none())
+        .then_some(exit)
+}
+
+// Only adjacent top-level guards. A call or an intervening write may change
+// the state, and an alternative can let the method continue by another route.
+fn state_guards<'t>(
+    suite: Node<'t>,
+    source: &str,
+    line: u32,
+    selected: u32,
+) -> Option<(Node<'t>, String)> {
+    let at = |n: Node<'_>| line + n.start_position().row as u32;
+    let own = |n: Node<'_>| {
+        n.kind() == "attribute"
+            && n.child_by_field_name("object")
+                .is_some_and(|obj| &source[obj.byte_range()] == "self")
+    };
+    let mut walk = suite.walk();
+    let mut siblings = suite
+        .named_children(&mut walk)
+        .filter(|n| !n.is_extra())
+        .peekable();
+    while let Some(first) = siblings.next() {
+        if at(first) > selected {
+            break;
+        }
+        let Some(exit) = refusal(first) else { continue };
+        let mut branches = vec![(first, exit)];
+        let mut cited = at(first) == selected || at(exit) == selected;
+        while let Some(next) = siblings.peek().copied()
+            && let Some(end) = refusal(next)
+        {
+            branches.push((next, end));
+            siblings.next();
+            cited |= at(next) == selected || at(end) == selected;
+        }
+        let write = siblings.peek().copied().filter(|n| {
+            n.kind() == "expression_statement"
+                && n.named_child(0).is_some_and(|a| {
+                    a.kind() == "assignment" && a.child_by_field_name("left").is_some_and(own)
+                })
+        });
+        if !(cited || write.is_some_and(|w| at(w) == selected))
+            || (branches.len() == 1 && write.is_none())
+        {
+            continue;
+        }
+        if !branches.iter().any(|(b, _)| {
+            b.child_by_field_name("condition")
+                .is_some_and(|test| super::super::local::contains_node(test, own) == Some(true))
+        }) {
+            continue;
+        }
+        let mut detail = String::from("guards");
+        for (branch, exit) in branches {
+            // A comment between test and exit must not crowd out the exit.
+            super::source_lines(&mut detail, header_source(branch, source)?, at(branch));
+            super::source_lines(&mut detail, &source[exit.byte_range()], at(exit));
+        }
+        if let Some(write) = write {
+            detail.push_str(" | next");
+            super::source_lines(&mut detail, &source[write.byte_range()], at(write));
+        }
+        return Some((first, detail));
+    }
+    None
+}
+
 impl Returned<'_> {
     pub(super) fn write(self, writer: &mut Writer) {
         let Self {
@@ -136,11 +228,15 @@ impl Returned<'_> {
     }
 }
 
-fn header<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+fn header_source<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     let colon = node
         .children(&mut node.walk())
         .find(|child| child.kind() == ":")?;
-    let raw = source.get(node.start_byte()..colon.end_byte())?;
+    source.get(node.start_byte()..colon.end_byte())
+}
+
+fn header<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let raw = header_source(node, source)?;
     Some(if raw.len() <= 96 && !raw.chars().any(char::is_control) {
         raw
     } else {

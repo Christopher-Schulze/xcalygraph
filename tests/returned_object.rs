@@ -18,6 +18,41 @@ fn card(name: &str, body: &str, flags: &[&str]) -> io::Result<String> {
 }
 
 #[test]
+fn python_state_guards_keep_refusal_order_before_a_write() -> io::Result<()> {
+    let source = "class Channel:\n    def start(self):\n        if self.used:\n            raise Used()\n        if self.closed:\n            raise Closed()\n        self.used = True\n";
+    let expected = "guards :3 if self.used: :4 raise Used() :5 if self.closed: :6 raise Closed() | next :7 self.used = True";
+    for line in 3..=7 {
+        let answer = card(&format!("flow.py:{line}"), source, &["--exact"])?;
+        assert!(answer.contains(expected), "{answer}");
+    }
+    let changed = source.replace("if self.closed", "if not self.closed");
+    let answer = card("flow.py:7", &changed, &["--json"])?;
+    assert!(
+        answer.contains(":5 if not self.closed:") && !answer.contains(expected),
+        "{answer}"
+    );
+    let split = source.replace("if self.closed", "refresh()\n        if self.closed");
+    let after = card("flow.py:7", &split, &[])?;
+    assert!(
+        after.contains("guards :6 if self.closed:") && !after.contains("self.used:"),
+        "{after}"
+    );
+    let skipped = source.replace("raise Closed()", "log()");
+    let after = card("flow.py:7", &skipped, &[])?;
+    assert!(!after.contains("guards :"), "{after}");
+    let commented = source.replace(
+        "raise Closed()",
+        &format!("# {}\n            raise Closed()", "x".repeat(256)),
+    );
+    let after = card("flow.py:8", &commented, &[])?;
+    assert!(
+        after.contains(":5 if self.closed: :7 raise Closed() | next :8"),
+        "{after}"
+    );
+    Ok(())
+}
+
+#[test]
 fn protected_statements_distinguish_cleanup_from_rethrow() -> io::Result<()> {
     let source = "async def run(item, ok):\n    try:\n        try:\n            if ok:\n                await item.read()\n        except OSError as err:\n            await item.close()\n            raise err\n        else:\n            report()\n        finally:\n            record()\n    except BaseException:\n        abort()\n        raise\n";
     let answer = card("flow.py:5", source, &["--exact"])?;

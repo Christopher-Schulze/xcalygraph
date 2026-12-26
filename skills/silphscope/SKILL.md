@@ -5,15 +5,15 @@ description: Code graph CLI, no setup. Before source reads run `silphscope find 
 
 # SilphScope
 
-Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred, else source-based. Before deletion verify runtime use even if `audit` is clean.
+Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred, else source-based. Verify runtime use before deleting even after clean `audit`.
 
 ## Pick the command
 
 - Behavior: `find WORDS`. `~` links hits (`>line` relation site).
 - Where/how: name operation. Avoid constructors, helpers, callees.
-- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, exits, closures. `scope` syntax. Line: Py handlers (`~:N` same), Java/JS/TS/C#/PHP, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Python `sites`.
+- `show NAME`: Go `defer` LIFO if reached, `order?` unknown, `:=` write, exits, closures. `scope` syntax. Line: Py guards/handlers (`~:N` same), Java/JS/TS/C#/PHP, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Python `sites`.
 - Route, command, job: `show "GET /users/:id"`: handler, `behind` guards.
-- `show Type.field`: `w` writes, `r` reads, `rw` both. `--all`: `value` inputs, Python `scope` guard/next, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
+- `show Type.field`: `w` write, `r` read, `rw` both. `--all`: `value` inputs, Py `scope` guard/next, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - Orient: `map`.
 - Who breaks? `impact` NAME, FILE, `--diff`. `audit` review. `path FROM TO`: hops with line, condition, `<` reversed; `--without CHECK` bypass.
 - Markdown, PDF, Office: `find`; section/page.
@@ -22,9 +22,9 @@ Queries build/refresh a shared temporary graph. Check `path:line`. `?` inferred,
 
 `map`, `find TERMS...`, `show NAME`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; `index`, `ls [--json]`, `clean [ROOT...] [--missing]` (all idle by default), `install`, `update [--check]` (check only reports), `version`; `help [COMMAND]` for every flag.
 
-NAME: `pkg.Type.Method`, `crate::mod::fn`, `path:line`, `path::name`, file path or bare name.
+NAME: `pkg.Type.Method`, `crate::mod::fn`, `path:line`, `path::name`, path or name.
 
-Flags: `-p GLOB` (under path), `-l go,rust`, `-k fn,method`, `--exact` (omit inferred `?`), `-b N` (token cap), `-C DIR` (other repo).
+Flags: `-p GLOB` (under path), `-l go,rust`, `-k fn,method`, `--exact` (omit inferred), `-b N` (token cap), `-C DIR` (repo).
 
 ## Reading the output
 
