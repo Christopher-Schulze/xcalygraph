@@ -1,6 +1,8 @@
 //! `impact`: changed and affected symbols, tests and run commands (`docs/documentation.md`, Query semantics).
 
+mod arguments;
 mod go;
+mod left;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -47,6 +49,9 @@ const RUN_NAMES: usize = 20;
 /// Run commands shown; a change reaching more packages needs a full test run anyway.
 const RUN_LINES: usize = 8;
 
+/// Note of a target whose exported signature changed.
+const SIGNATURE: &str = "sig";
+
 /// A changed symbol or file and what changed about it.
 struct Target {
     node: u32,
@@ -71,6 +76,8 @@ struct Definition {
     /// Complete supported interface members, used only to distinguish repeated declarations.
     interface_members: Option<String>,
     line: u32,
+    /// Field names of a type.
+    fields: Vec<String>,
     matched: bool,
     ambiguous: bool,
     local: bool,
@@ -84,6 +91,8 @@ struct RevisionFile {
     package: Option<String>,
     content: Vec<u8>,
     symbols: Vec<Definition>,
+    /// Environment variables that it read or defined.
+    settings: Vec<String>,
     /// Code of the declarations, see [`copies`].
     codes: Vec<copies::Code>,
     incomplete: bool,
@@ -144,6 +153,12 @@ struct DiffOutput<'a> {
     path_only: &'a [(String, &'static str)],
     /// Declarations that still have the code a changed one had.
     left_copies: &'a [u32],
+    /// Settings of the changed files that only one side knows: name, path, line, read.
+    settings: &'a [(String, String, u32, bool)],
+    /// Functions that use a field its type no longer has.
+    readers: &'a [Survivor],
+    /// Documents that still name a removed definition.
+    documents: &'a [Survivor],
 }
 
 pub struct ImpactOptions<'a> {
@@ -461,11 +476,27 @@ pub fn render_diff(
                 .is_some_and(|(before, after)| before != after),
         });
     }
-    let survivors = if filter.exact {
-        Vec::new()
+    let (gone_fields, readers) = if filter.exact {
+        (Vec::new(), Vec::new())
     } else {
-        surviving_references(index, filter, options.store, &removed_names)?
+        left::removed_fields(index, filter, options.root, &changes)
     };
+    for field in &gone_fields {
+        removed.push(RevisionLocation {
+            name: field.name.clone(),
+            path: &field.path,
+            line: field.line,
+            ambiguous: false,
+        });
+    }
+    let mut survivors = Vec::new();
+    let mut documents = Vec::new();
+    if !filter.exact {
+        let (code, text) = surviving_references(index, filter, options.store, &removed_names)?;
+        survivors = code;
+        documents = text;
+    }
+    let settings = left::settings(index, filter, options.root, &changes);
     let mut incomplete = Vec::new();
     let mut path_only = BTreeMap::new();
     for change in &changes {
@@ -497,6 +528,9 @@ pub fn render_diff(
             incomplete: &incomplete,
             path_only: &path_only,
             left_copies: &left_copies,
+            settings: &settings,
+            documents: &documents,
+            readers: &readers,
         }),
         options,
     ))
@@ -553,10 +587,17 @@ fn surviving_references(
     filter: &Filter,
     store: &crate::infra::store::Store,
     names: &BTreeSet<String>,
-) -> Result<Vec<Survivor>, AppError> {
+) -> Result<(Vec<Survivor>, Vec<Survivor>), AppError> {
     if names.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
+    // A document names a definition only while no other one has the name.
+    let known: BTreeSet<&str> = index
+        .derived
+        .symbols_iter()
+        .map(|symbol| index.string(symbol.name))
+        .collect();
+    let mut documents: Vec<Survivor> = Vec::new();
     let records = store
         .read_files()
         .map_err(|error| AppError::Invalid(format!("cannot read index file records: {error}")))?;
@@ -573,6 +614,20 @@ fn surviving_references(
         .enumerate()
         .map(|(position, file)| (index.string(file.path), position))
         .collect();
+    // A request by path names no symbol: `fetch("/users/1")` asked for `GET /users/{id}`.
+    let gone: Vec<left::Route> = names
+        .iter()
+        .filter_map(|name| left::Route::read(name))
+        .collect();
+    let present = if gone.is_empty() {
+        Vec::new()
+    } else {
+        left::routes(index)
+    };
+    let asks = |reference: &crate::domain::facts::Ref| {
+        gone.iter().any(|route| route.answers(reference))
+            && !present.iter().any(|route| route.answers(reference))
+    };
     let mut found: BTreeMap<u32, (u32, String)> = BTreeMap::new();
     for (shard, expected_files) in expected.iter().enumerate() {
         if expected_files.is_empty() {
@@ -603,8 +658,23 @@ fn surviving_references(
             };
             let record = &index.derived.files()[position];
             for reference in &facts.refs {
+                if reference.kind == RefKind::Mention
+                    && let Some(name) = reference.name.as_str().rsplit(['.', ':']).next()
+                    && names.contains(name)
+                    && !known.contains(name)
+                {
+                    let file = index.symbol_count() + position as u32;
+                    if filter.includes(index, file) {
+                        documents.push(Survivor {
+                            node: file,
+                            line: reference.line,
+                            name: reference.name.to_string(),
+                        });
+                    }
+                    continue;
+                }
                 if !DEPENDING_REFS.contains(&reference.kind)
-                    || !names.contains(reference.name.as_str())
+                    || !names.contains(reference.name.as_str()) && !asks(reference)
                 {
                     continue;
                 }
@@ -629,9 +699,18 @@ fn surviving_references(
         }
     }
     let survivors = found.into_iter();
-    Ok(survivors
-        .map(|(node, (line, name))| Survivor { node, line, name })
-        .collect())
+    documents.sort_by(|a, b| {
+        index
+            .path_of(a.node)
+            .cmp(index.path_of(b.node))
+            .then(a.line.cmp(&b.line))
+    });
+    Ok((
+        survivors
+            .map(|(node, (line, name))| Survivor { node, line, name })
+            .collect(),
+        documents,
+    ))
 }
 
 /// Symbols whose range intersects a changed range; an enclosing symbol is dropped when one of
@@ -711,6 +790,17 @@ fn definitions(facts: &Facts, identities: &[Option<String>]) -> Option<Vec<Defin
                         .map(str::to_owned)
                 }),
                 line: symbol.line,
+                fields: facts
+                    .fields
+                    .iter()
+                    .filter(|fields| fields.owner as usize == index)
+                    .flat_map(|fields| {
+                        fields
+                            .names
+                            .iter()
+                            .map(crate::domain::facts::FieldName::token)
+                    })
+                    .collect(),
                 matched: false,
                 ambiguous: false,
                 local: false,
@@ -756,6 +846,18 @@ fn revision_file(
     };
     let parsed = extract::extract_with_identities(&record, &content);
     let facts = parsed.facts;
+    // Definitions of settings are facts of configuration files only.
+    let defined = if classification.role == crate::domain::role::Role::Config {
+        let record = CorpusRecord {
+            role: classification.role,
+            ..record
+        };
+        extract::extract_with_identities(&record, &content)
+            .facts
+            .env_defs
+    } else {
+        Vec::new()
+    };
     let codes = facts.symbols.iter().filter_map(|symbol| {
         let kind = symbol.kind();
         let code = copies::fingerprint(&content, kind, symbol.line, symbol.end_line)?;
@@ -766,6 +868,12 @@ fn revision_file(
         path: path.to_owned(),
         file_type,
         role: classification.role,
+        settings: facts
+            .envs
+            .iter()
+            .map(|env| env.name.to_string())
+            .chain(defined.iter().map(|env| env.name.to_string()))
+            .collect(),
         package: facts.package.clone(),
         symbols: definitions(&facts, &parsed.identities).ok_or_else(|| {
             AppError::Invalid(format!("invalid revision definitions in '{path}'"))
@@ -1484,7 +1592,7 @@ fn changed_targets(index: &Index, filter: &Filter, changes: &[Change]) -> Vec<Ta
             } else if definition.signature_changed
                 && matches!(index.node(node), Node::Symbol(symbol) if symbol.exported != 0)
             {
-                "sig"
+                SIGNATURE
             } else {
                 ""
             };
@@ -1551,7 +1659,7 @@ fn render(
         let mut layer = Vec::new();
         // Surviving references to removed definitions are inferred direct dependents.
         if depth == 1 {
-            for survivor in survivors {
+            for survivor in survivors.iter().chain(diff.readers) {
                 let node = survivor.node;
                 if incomplete_current.contains(index.path_of(node)) {
                     continue;
@@ -1714,12 +1822,25 @@ fn render(
             }
         }
     }
+    // A caller that no longer fits is what is left to do; it comes before those that only depend.
+    let resigned: Vec<u32> = targets
+        .iter()
+        .filter(|target| target.note == SIGNATURE)
+        .map(|target| target.node)
+        .collect();
+    let mut misfits = arguments::misfits(index, &mut writer, &resigned);
+    for reader in diff.readers {
+        misfits
+            .entry(reader.node)
+            .or_insert_with(|| (reader.line, format!("uses removed {}", reader.name)));
+    }
     let rank = |node: u32| match index.node(node) {
         Node::Symbol(symbol) => symbol.rank,
         Node::File(_) => 0.0,
     };
     affected.sort_by(|a, b| {
         a.0.cmp(&b.0)
+            .then(misfits.contains_key(&b.1).cmp(&misfits.contains_key(&a.1)))
             .then(rank(b.1).total_cmp(&rank(a.1)))
             .then(a.1.cmp(&b.1))
     });
@@ -1755,12 +1876,43 @@ fn render(
                 / 2,
         ),
     );
-    write_changes(index, &mut writer, targets, diff, cap(CHANGED_LINES));
+    write_changes(
+        index,
+        &mut writer,
+        targets,
+        diff,
+        &misfits,
+        cap(CHANGED_LINES),
+    );
+    for (name, path, line, read) in diff.settings {
+        let (side, status) = if *read {
+            ("read", "undefined")
+        } else {
+            ("defined", "unread")
+        };
+        writer.line(
+            &format!("! {side} {name} {path}:{line} {status}"),
+            &[
+                ("t", Value::Str("note")),
+                ("rel", Value::Str("drift")),
+                ("name", Value::Str(name)),
+                ("path", Value::Str(path)),
+                ("line", Value::Int(u64::from(*line))),
+                ("kind", Value::Str(side)),
+                ("status", Value::Str(status)),
+            ],
+        );
+    }
     let places = diff
         .left_copies
         .iter()
         .map(|&copy| super::place(index, copy));
     super::write_places(&mut writer, "copy not changed", places.collect(), 0);
+    let texts = diff.documents.iter().map(|text| {
+        let path = index.path_of(text.node);
+        format!("{path}:{}({})", text.line, text.name)
+    });
+    super::write_places(&mut writer, "still named", texts.collect(), 0);
     if !target_nodes.is_empty() && affected.is_empty() {
         super::write_inbound_note(
             index,
@@ -1789,6 +1941,10 @@ fn render(
         let mut why = primary.map(|reason| {
             let (used, edge) = match reason {
                 Reason::Edge(used, edge) => (*used, edge),
+                // The remark behind it names the field.
+                Reason::Removed(gone) if misfits.contains_key(node) => {
+                    return (gone.line, EdgeKind::Calls, None, None);
+                }
                 Reason::Removed(gone) => {
                     return (gone.line, EdgeKind::Calls, Some(gone.name.clone()), None);
                 }
@@ -1878,6 +2034,11 @@ fn render(
                 record.push(("also", Value::Strings(&also_text)));
             }
         }
+        if let Some((site, misfit)) = misfits.get(node) {
+            suffix.push_str(&format!(" ! :{site} {misfit}"));
+            record.push(("misfit", Value::Str(misfit)));
+            record.push(("misfit_line", Value::Int(u64::from(*site))));
+        }
         writer.location_line(&user, path, line, &suffix, &record);
     }
     if !generated.is_empty() {
@@ -1911,6 +2072,7 @@ fn render(
             })
             .min();
         let order = match check.map(|check| check.kind) {
+            _ if misfits.contains_key(&test) => 0,
             Some(Kind::Result | Kind::Error | Kind::Receiver) => 0,
             Some(Kind::Success) => 1,
             None if direct.contains_key(&test) => 2,
@@ -1946,6 +2108,11 @@ fn render(
             suffix.push_str(&format!(" {}:{}", check.kind.text(), check.line));
             record.push(("check", Value::Str(check.kind.id())));
             record.push(("check_line", Value::Int(u64::from(check.line))));
+        }
+        if let Some((site, misfit)) = misfits.get(&test) {
+            suffix.push_str(&format!(" ! :{site} {misfit}"));
+            record.push(("misfit", Value::Str(misfit)));
+            record.push(("misfit_line", Value::Int(u64::from(*site))));
         }
         writer.location_line(&name, path, line, &suffix, &record);
     }
@@ -1997,6 +2164,7 @@ fn write_changes(
     writer: &mut Writer,
     targets: &[Target],
     diff: DiffOutput<'_>,
+    misfits: &HashMap<u32, (u32, String)>,
     cap: usize,
 ) {
     let DiffOutput {
@@ -2050,25 +2218,29 @@ fn write_changes(
                 text.push('?');
             }
         }
-        writer.line(
-            &text,
-            &[
-                ("t", Value::Str("sym")),
-                ("rel", Value::Str("chg")),
-                ("name", Value::Str(&label)),
-                ("path", Value::Str(path)),
-                ("line", Value::Int(u64::from(line))),
-                ("kind", Value::Str(&target.note)),
-                (
-                    "conf",
-                    Value::Str(if target.note == "uncertain" {
-                        "inferred"
-                    } else {
-                        ""
-                    }),
-                ),
-            ],
-        );
+        let mut record = vec![
+            ("t", Value::Str("sym")),
+            ("rel", Value::Str("chg")),
+            ("name", Value::Str(&label)),
+            ("path", Value::Str(path)),
+            ("line", Value::Int(u64::from(line))),
+            ("kind", Value::Str(&target.note)),
+            (
+                "conf",
+                Value::Str(if target.note == "uncertain" {
+                    "inferred"
+                } else {
+                    ""
+                }),
+            ),
+        ];
+        // An edited caller can still pass the old arguments.
+        if let Some((site, misfit)) = misfits.get(&target.node) {
+            text.push_str(&format!(" ! :{site} {misfit}"));
+            record.push(("misfit", Value::Str(misfit)));
+            record.push(("misfit_line", Value::Int(u64::from(*site))));
+        }
+        writer.line(&text, &record);
     }
     for previous in removed {
         let kind = if previous.ambiguous {

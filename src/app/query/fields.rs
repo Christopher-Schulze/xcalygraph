@@ -432,6 +432,72 @@ enum Match {
     Open,
 }
 
+/// Adds the typed parameters and variables of Go. The index keeps only those that a call reads;
+/// `func mail(u User) string { return u.Email }` reads a field alone.
+fn go_locals(path: &str, text: &str, facts: &mut Facts) {
+    let Some(tree) = super::local::parse(path, text, FileType::Go) else {
+        return;
+    };
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        stack.extend(node.named_children(&mut node.walk()));
+        let (names, written) = match node.kind() {
+            "parameter_declaration" | "var_spec" => (
+                node.children_by_field_name("name", &mut node.walk())
+                    .collect::<Vec<_>>(),
+                node.child_by_field_name("type"),
+            ),
+            // `u := User{}`, `u := &User{}`
+            "short_var_declaration" => {
+                let one = |field| {
+                    let list: tree_sitter::Node<'_> = node.child_by_field_name(field)?;
+                    (list.named_child_count() == 1).then(|| list.named_child(0))?
+                };
+                let value = one("right").map(|value| {
+                    if value.kind() == "unary_expression" {
+                        value.child_by_field_name("operand").unwrap_or(value)
+                    } else {
+                        value
+                    }
+                });
+                let made = value
+                    .filter(|value| value.kind() == "composite_literal")
+                    .and_then(|value| value.child_by_field_name("type"));
+                (one("left").into_iter().collect(), made)
+            }
+            _ => continue,
+        };
+        let Some(written) = written.map(|written| &text[written.byte_range()]) else {
+            continue;
+        };
+        let line = node.start_position().row as u32 + 1;
+        let scope = facts
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| (symbol.line..=symbol.end_line).contains(&line))
+            .max_by_key(|(_, symbol)| (symbol.line, std::cmp::Reverse(symbol.end_line)))
+            .map(|(at, _)| at as u32);
+        for name in names {
+            let name = &text[name.byte_range()];
+            let known = facts.bindings.iter().any(|binding| {
+                binding.scope == scope && binding.line == line && binding.name == name
+            });
+            if !known {
+                facts.bindings.push(facts::Binding {
+                    scope,
+                    name: name.into(),
+                    type_name: written.trim_start_matches('*').into(),
+                    line,
+                    visibility: None,
+                    value_byte: node.start_byte() as u32,
+                    declared: node.kind() != "short_var_declaration",
+                });
+            }
+        }
+    }
+}
+
 /// `Name` for a field `_name` declared with `[ObservableProperty]`.
 #[cfg(feature = "lang-csharp")]
 fn generated_property(
@@ -453,6 +519,53 @@ fn generated_property(
 }
 
 /// The card of a field: declaration, writers, readers.
+/// Functions that still use a field its type no longer declares, with the first line. `None` where
+/// the type has it in another form: inherited, as a method or property, or assigned to itself.
+/// Places whose receiver nothing types stay out.
+pub(super) fn remaining(
+    index: &Index,
+    filter: &Filter,
+    root: &Path,
+    owner: u32,
+    name: &str,
+) -> Option<Vec<(u32, u32)>> {
+    let field = Field {
+        owner,
+        name: name.to_owned(),
+    };
+    let mut related = above(index, owner);
+    related.extend(reach(index, owner, |node| index.derived.incoming(node)));
+    // A type above or below that has the field answers for it.
+    let declared = index.derived.fields().iter().any(|record| {
+        related.contains(&record.symbol)
+            && index.string(record.names).split(',').any(|own| own == name)
+    });
+    let mut members = related
+        .iter()
+        .chain(std::iter::once(&owner))
+        .flat_map(|&node| index.derived.members(node));
+    if declared || members.any(|node| matches!(index.node(node), Node::Symbol(symbol) if index.string(symbol.name) == name))
+    {
+        return None;
+    }
+    let language = index.file_of(owner).file_type();
+    let sources = sources(index, filter, root, name, language);
+    let context = Context::new(index, root, &field, related);
+    let mut first: BTreeMap<u32, u32> = BTreeMap::new();
+    for source in &sources {
+        for (_, node, found, certainty) in context.matches(source) {
+            if found.receiver == Receiver::Own && found.access != Access::Read {
+                return None;
+            }
+            if certainty != Match::Open && node != owner {
+                let line = first.entry(node).or_insert(found.line);
+                *line = (*line).min(found.line);
+            }
+        }
+    }
+    Some(first.into_iter().collect())
+}
+
 pub fn render(
     index: &Index,
     filter: &Filter,
@@ -1085,7 +1198,11 @@ impl<'i> Context<'i> {
             role: record.role(),
             file_type: record.file_type(),
         };
-        crate::extract::extract(&record, text.as_bytes())
+        let mut facts = crate::extract::extract(&record, text.as_bytes());
+        if record.file_type == Some(FileType::Go) {
+            go_locals(&record.path, text, &mut facts);
+        }
+        facts
     }
 
     /// Whether a type of the name of the owner is the owner: `None` where several types have the

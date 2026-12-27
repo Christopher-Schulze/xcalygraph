@@ -4888,7 +4888,9 @@ fn impact_of_a_diff_lists_changes_dependents_tests_and_run_lines() -> TestResult
     let text = String::from_utf8(output.stdout)?;
     assert!(text.contains("~ Open store/store.go:3 sig\n"), "{text}");
     assert!(
-        text.contains("< 1 Warm store/use.go:3 >4 returns call\n"),
+        text.contains(
+            "< 1 Warm store/use.go:3 >4 returns call ! :4 Open passes 1, takes (path, mode)\n"
+        ),
         "{text}"
     );
     assert!(

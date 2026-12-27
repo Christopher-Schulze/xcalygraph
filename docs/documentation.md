@@ -546,6 +546,13 @@ For Python functions and methods with one returned name, `show NAME --all` can s
 3. Generated files are passed through: they are no step and no line, `! generated from it: PATH +N` names them. What uses them stands in their place.
 4. Every dependent names what brought it here: `< 1 Command.execute command.go:905 >1007 unless !c.Runnable()` is the line that uses the change and, if every such line has the same one, its condition; `< 2 Command.ExecuteC :1084 >1148 Command.execute` names the dependent before it. With several changes each direct dependent names all it uses, `>23 Send, >24 Direct`, up to four and `+N`. After a removal it is the line that now points nowhere (`>4 Open`). JSON: `site`, `kind`, `via`, `also`, `when`. A dependent is reached by the change; whether it breaks depends on what the change does.
    - A secondary cause carries its own `?` for inference, including inside JSON `also`. The row's confidence describes the primary route.
+   - `impact --diff` names what the change left behind (`src/app/query/impact/{arguments,left}.rs`), with the current source of both sides as witness, so a repair clears its line:
+     - `! :7 Save passes 2, takes (id, email, force?)` on a direct caller, test or edited function (JSON `misfit`, `misfit_line`): the first call that no longer fits a declaration with a changed signature. Such callers stand first. Read in Go, Python, TypeScript, JavaScript, Java and Rust for exact calls, and for inferred ones while no other callable has the name. Spreads, `f(g())` in Go, overloads and foreign Python decorators stay unsaid; a fitting number does not prove fitting types or meaning.
+     - `~ User.Email user.go:3 removed` for a field its type lost, and `! :17 uses removed User.Email` on every function that still uses it on that type. A field that lives on as a property, a method, an inherited field or an own assignment is not removed.
+     - A request whose path only a removed route answered (`< 1 load client.ts:1? >2 /users/*`).
+     - `! read NAME path:line undefined`, `! defined NAME path:line unread`: settings that this diff brought in or dropped and that only one side knows. Older findings stay with `audit`.
+     - `! still named: use.md:3(show)`: documents that name a removed definition in backticks, while no other definition has the name.
+     No line proves completeness: types, meaning, callers outside the root and everything the graph calls inferred or incomplete stay open.
    - For a direct Go caller in `impact --diff`, a single ordinary result can show `returns call`, `checks result` (in an if condition), `assigns result` (to a name) or `discards result` (bare or assigned to the blank identifier). A pair of different uses cites each line. These describe current syntax before deferred actions. Discarding a value still permits side effects. An assignment alone says nothing about later use. A missing label is inconclusive, including multiple results, mixed confidence or an unverified call site. JSON puts the primary use in `when` and further uses with their own causes in `also`.
 5. Dependents are ordered by depth, then rank. A symbol that names a removed definition comes from the fact shards; no index of the revision is built.
 6. Run commands get their budget first, at most half of it. A line keeps its test names only while every later line still fits in its package-level form (`go test ./pkg`, `pytest <path>`, the bare runner); a line fitting in neither form counts in `+<n> more`.
@@ -700,6 +707,7 @@ JSON Lines (`--json`), one object per line, absent fields omitted:
 | `kind` | string | symbol kind, edge kind or audit drift direction |
 | `name` | string | symbol, root/module, reference or finding name |
 | `sig` | string | signature or record-specific summary |
+| `misfit`, `misfit_line` | string, int | `impact --diff`: what a call passes against what the changed declaration takes, and its line |
 | `section` | string | section around a heading: the one that tells it apart (`find`), the whole chain (`show`) |
 | `new_path` | string | current path of an inferred moved definition |
 | `sig_change` | string | `changed` when an inferred move also changed its exported signature |

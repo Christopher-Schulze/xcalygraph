@@ -1444,6 +1444,18 @@ fn drift<'a>(index: &'a Index, filter: &Filter, root: &std::path::Path) -> Vec<D
     found
 }
 
+/// Name, path, line and whether it is a read, for every setting that only one side knows.
+pub(super) fn one_sided(
+    index: &Index,
+    filter: &Filter,
+    root: &std::path::Path,
+) -> Vec<(String, String, u32, bool)> {
+    drift(index, filter, root)
+        .into_iter()
+        .map(|one| (one.name.to_owned(), one.path.to_owned(), one.line, one.read))
+        .collect()
+}
+
 /// A read that names what counts without the setting, or asks whether it is there.
 fn is_optional(line: &str, name: &str) -> bool {
     super::evidence::has_default(line, name)
