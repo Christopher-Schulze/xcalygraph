@@ -19,9 +19,9 @@ Auto-index in shared temp. Check `path:line`. `?` inferred, else source-based. V
 
 ## Commands
 
-`map`, `find TERMS...`, `show NAME`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; `index`, `ls [--json]`, `clean [ROOT...] [--missing]` (all idle), `install`, `update [--check]` (check only reports), `version`; `help [COMMAND]` flags.
+`map`, `find TERMS...`, `show NAME...`, `path FROM TO`, `impact NAME... | --diff [REV]`, `audit`; `index`, `ls [--json]`, `clean [ROOT...] [--missing]` (all idle), `install`, `update [--check]` (report only), `version`; `help [COMMAND]` flags.
 
-NAME: `pkg.Type.Method`, `crate::mod::fn`, `path:line`, `path::name`, path or name.
+NAME: `pkg.Type.Method`, `crate::mod::fn`, `path:line`, `path::name`, path, name, env var.
 
 Flags: `-p GLOB` (path), `-l go,rust`, `-k fn,method`, `--exact` (omit inferred), `-b N` (cap), `-C DIR` (repo).
 
@@ -32,6 +32,6 @@ Flags: `-p GLOB` (path), `-l go,rust`, `-k fn,method`, `--exact` (omit inferred)
 - Card: `m` member, `<m` its user, `f` fields, `^` supertype, `v` implementation, `t` test (`checks result:9`), `t2` via caller (`@2` to caller, `@` to target), `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
 - `coverage` `path-only`/`metadata`/failure: no counts.
 - `impact`: `>8 f` uses f, `?` per cause. Go diff uses pre-defer. `t` test, `r` run, `c` co-change only. `moved?`/`sig?`/`uncertain?` inferred.
-- `+N more`: raise `-b`, narrow `-p` or `--all` (show, impact, audit except 10 hotspots). Audit `used:N` symbol uses, `ref:N` file refs.
+- `+N more`: raise `-b`, narrow `-p` or `--all` (show, impact, audit except 10 hotspots). Audit `used:N` uses, `ref:N` file refs.
 
 Exit: 0 answer, 2 usage, 3 ambiguous (pick one), 4 no match. 5 stale (`--read-only`): omit flag.

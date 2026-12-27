@@ -142,7 +142,7 @@ impl CommandName {
         match self {
             Self::Map => "map",
             Self::Find => "find TERMS...",
-            Self::Show => "show NAME [--all]",
+            Self::Show => "show NAME... [--all]",
             Self::Impact => "impact NAME... | --diff [REV]",
             Self::Path => "path FROM TO [--without NAME]",
             Self::Audit => "audit [--all]",
@@ -194,7 +194,7 @@ impl CommandName {
     fn arity(self) -> (usize, usize) {
         match self {
             Self::Find => (1, usize::MAX),
-            Self::Show => (1, 1),
+            Self::Show => (1, usize::MAX),
             Self::Impact => (0, usize::MAX),
             Self::Path => (2, 2),
             Self::Clean => (0, usize::MAX),

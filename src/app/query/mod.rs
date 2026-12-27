@@ -72,6 +72,74 @@ pub(super) fn write_inbound_note(
     }
 }
 
+/// One notice line of its own.
+pub fn notice(text: &str, json: bool) -> String {
+    let mut writer = Writer::new(json, text.len() + 64);
+    let text = format!("! {text}");
+    writer.line(
+        &text,
+        &[("t", Value::Str("note")), ("name", Value::Str(&text))],
+    );
+    writer.finish()
+}
+
+/// An environment variable is no symbol; where it is defined, read and defaulted answers for it.
+pub fn setting(
+    index: &Index,
+    filter: &Filter,
+    root: &std::path::Path,
+    name: &str,
+    json: bool,
+    budget: usize,
+) -> Option<String> {
+    let mut sites: Vec<_> = index
+        .derived
+        .envs()
+        .iter()
+        .filter(|env| index.string(env.name) == name && filter.includes(index, env.node))
+        .map(|env| (crate::domain::graph::is_env_read(env.source), env))
+        .collect();
+    if sites.is_empty() {
+        return None;
+    }
+    sites.sort_by_key(|(read, env)| (*read, index.path_of(env.node), env.line));
+    let mut writer = Writer::new(json, budget);
+    writer.read_sources(root);
+    evidence::write_bundles(index, filter, &mut writer, name, &[]);
+    for (read, env) in sites {
+        let path = index.path_of(env.node);
+        // The code of a read tells its default. The value of a definition can be a secret.
+        let text = if read {
+            let line = (env.line as usize).saturating_sub(1);
+            let source = writer.source(path).and_then(|text| text.lines().nth(line));
+            crate::domain::facts::clip_space(source.unwrap_or_default().trim(), 120)
+        } else {
+            String::new()
+        };
+        let suffix = if text.is_empty() {
+            String::new()
+        } else {
+            format!(" {text}")
+        };
+        writer.location_line(
+            &format!("{} {name}", if read { "e" } else { "w" }),
+            path,
+            env.line,
+            &suffix,
+            &[
+                ("t", Value::Str("env")),
+                ("rel", Value::Str(if read { "env" } else { "env_write" })),
+                ("name", Value::Str(name)),
+                ("path", Value::Str(path)),
+                ("line", Value::Int(u64::from(env.line))),
+                ("text", Value::Str(&text)),
+            ],
+        );
+    }
+    let answer = writer.finish();
+    (!answer.is_empty()).then_some(answer)
+}
+
 /// The lines that close an answer with what nobody asked for and the budget they leave to the
 /// answer itself. `! same line:` names further declarations on a cited line, so a copied
 /// `path:line` never stands silently for another symbol than the one it was printed for.
@@ -92,6 +160,11 @@ pub fn closing_notes(
         .collect();
     let mut writer = Writer::new(json, budget / 2);
     write_places(&mut writer, "same line", on_line, 0);
+    let ends = names
+        .iter()
+        .filter_map(|name| names::behind_the_end(index, name))
+        .collect();
+    write_places(&mut writer, "last line", ends, 0);
     if let Some(root) = root {
         write_copies(index, filter, root, &mut writer, nodes, 0);
     }
@@ -162,7 +235,8 @@ pub fn with_rest(
         return answer;
     }
     let whole = render(true, usize::MAX / output::BYTES_PER_TOKEN);
-    let size = whole.len().div_ceil(output::BYTES_PER_TOKEN) + ENDING;
+    // Room for the ending of that answer too: its use sites can still follow the card.
+    let size = whole.len().div_ceil(output::BYTES_PER_TOKEN) + 2 * ENDING;
     let close = |answer: &str| {
         let body = answer.strip_suffix('\n').unwrap_or(answer);
         let last = body.lines().next_back().unwrap_or_default();

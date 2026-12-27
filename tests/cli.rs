@@ -2213,12 +2213,12 @@ fn show_all_filters_each_site_and_keeps_clean_file_occurrences() -> TestResult {
     };
     let before = card(&[])?;
     assert!(
-        before.contains(":16+284 calls ") && before.contains(":19+363 calls? "),
+        before.contains(":16+284 calls\n") && before.contains(":19+363 calls?\n"),
         "{before}"
     );
     let exact = card(&["--exact"])?;
     assert!(
-        exact.contains(":16+284 calls ") && !exact.contains(":19+363"),
+        exact.contains(":16+284 calls\n") && !exact.contains(":19+363"),
         "{exact}"
     );
     dir.write("repo/unrelated.py", "def extra(): pass\n")?;

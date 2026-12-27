@@ -139,6 +139,23 @@ fn run_query(
     let json = options.json;
     let budget = |default: usize| options.budget.unwrap_or(default);
     let ambiguity = budget(query::names::AMBIGUITY_BUDGET).min(query::names::AMBIGUITY_BUDGET);
+    // `/work/app/src/a.rs:3` as editors and tools print it.
+    let inside: Vec<String>;
+    let args = if args.iter().any(|name| name.starts_with('/')) {
+        inside = args
+            .iter()
+            .map(|name| {
+                let below = Path::new(name).strip_prefix(root).ok();
+                below
+                    .and_then(Path::to_str)
+                    .filter(|below| !below.is_empty())
+                    .map_or_else(|| name.clone(), str::to_owned)
+            })
+            .collect();
+        inside.as_slice()
+    } else {
+        args
+    };
     match command {
         CommandName::Map => Ok(query::map::render(
             index,
@@ -174,47 +191,23 @@ fn run_query(
             Ok(fields + &answer)
         }
         CommandName::Show => {
-            let node = match query::names::resolve_one(index, filter, &args[0], json, ambiguity) {
-                Err(AppError::NoMatch(message)) => {
-                    match query::names::export_alias(
-                        index,
-                        filter,
-                        &workspace.store,
-                        &args[0],
-                        json,
-                        ambiguity,
-                    ) {
-                        Err(AppError::NoMatch(_)) => {
-                            let name = &args[0];
-                            if let Some(card) =
-                                field_card(index, filter, root, name, options, budget(1200))
-                            {
-                                return card;
-                            }
-                            return Err(AppError::NoMatch(with_coverage(
-                                message,
-                                query::lookup_coverage(index, filter),
-                            )));
-                        }
-                        resolved => resolved?,
-                    }
+            // Several names share the budget; one that is missing never hides the others.
+            let share = budget(1200 * args.len().min(4)) / args.len();
+            let mut cards = Vec::new();
+            let mut missing = Vec::new();
+            for name in args {
+                match show_one(index, filter, name, options, workspace, share) {
+                    Err(error) if args.len() == 1 => return Err(error),
+                    Ok(card) | Err(AppError::Ambiguous(card)) => cards.push(card),
+                    Err(AppError::NoMatch(message)) => missing.push(message),
+                    Err(error) => return Err(error),
                 }
-                resolved => resolved?,
-            };
-            let (note, budget) =
-                query::closing_notes(index, filter, Some(root), args, &[node], json, budget(1200));
-            let card = |all: bool, budget: usize| {
-                let show = query::show::ShowOptions {
-                    root,
-                    depth: options.depth.unwrap_or(1),
-                    all,
-                    sites: options.all,
-                    json,
-                    budget,
-                };
-                query::show::render(index, filter, node, &args[0], &show)
-            };
-            Ok(query::with_rest(json, budget, options.all, card) + &note)
+            }
+            if cards.is_empty() {
+                return Err(AppError::NoMatch(missing.join("\n")));
+            }
+            cards.extend(missing.iter().map(|message| query::notice(message, json)));
+            Ok(cards.concat())
         }
         CommandName::Impact => {
             // `--exact` shows no co-change: history is an inference and needs no git run.
@@ -331,6 +324,72 @@ fn run_query(
         | CommandName::Install
         | CommandName::Update => Ok(String::new()),
     }
+}
+
+/// The card of one NAME: a symbol, a file, an export alias, a field or a setting.
+fn show_one(
+    index: &query::Index,
+    filter: &query::Filter,
+    name: &String,
+    options: &crate::cli::Options,
+    workspace: &Workspace,
+    budget: usize,
+) -> Result<String, AppError> {
+    let root = workspace.root.as_path();
+    let json = options.json;
+    let ambiguity = budget.min(query::names::AMBIGUITY_BUDGET);
+    let node = 'node: {
+        match query::names::resolve_one(index, filter, name, json, ambiguity) {
+            Err(AppError::NoMatch(message)) => {
+                match query::names::export_alias(
+                    index,
+                    filter,
+                    &workspace.store,
+                    name,
+                    json,
+                    ambiguity,
+                ) {
+                    Err(AppError::NoMatch(_)) => {
+                        if let Some(card) = field_card(index, filter, root, name, options, budget) {
+                            return card;
+                        }
+                        if let Some(card) = query::setting(index, filter, root, name, json, budget)
+                        {
+                            return Ok(card);
+                        }
+                        let folded = query::names::in_any_case(index, filter, name);
+                        if !folded.is_empty() {
+                            break 'node query::names::resolve_candidates(
+                                index, name, json, ambiguity, folded,
+                            )?;
+                        }
+                        return Err(AppError::NoMatch(with_coverage(
+                            message,
+                            query::lookup_coverage(index, filter),
+                        )));
+                    }
+                    resolved => resolved?,
+                }
+            }
+            resolved => resolved?,
+        }
+    };
+    let (note, budget) = {
+        let names = std::slice::from_ref(name);
+        query::closing_notes(index, filter, Some(root), names, &[node], json, budget)
+    };
+    let card = |all: bool, budget: usize| {
+        let show = query::show::ShowOptions {
+            root,
+            depth: options.depth.unwrap_or(1),
+            all,
+            sites: options.all,
+            json,
+            budget,
+        };
+        query::show::render(index, filter, node, name, &show)
+    };
+    Ok(query::with_rest(json, budget, options.all, card) + &note)
 }
 
 /// One line per field that a search for one word names.

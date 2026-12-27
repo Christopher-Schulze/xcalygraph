@@ -579,11 +579,23 @@ fn direct_sites(index: &Index, filter: &Filter, writer: &mut Writer, node: u32) 
                             String::new()
                         };
                         (
-                            format!("{} {name}", if via { "@2" } else { "@" }),
-                            format!(
-                                "{at} {}{mark} {destination} {target_path}:{target_line}",
-                                edge.kind.id()
-                            ),
+                            // The asked symbol is one end of every row; only the other end is news.
+                            match (via, owner == node) {
+                                (true, _) => format!("@2 {}", index.short_label(owner)),
+                                (false, true) => "@".to_owned(),
+                                // A use outside of any symbol: the path behind it says so.
+                                (false, false) if name == path => "@".to_owned(),
+                                (false, false) => format!("@ {}", index.short_label(owner)),
+                            },
+                            if target == node {
+                                format!("{at} {}{mark}", edge.kind.id())
+                            } else {
+                                format!(
+                                    "{at} {}{mark} {} {target_path}:{target_line}",
+                                    edge.kind.id(),
+                                    index.short_label(target)
+                                )
+                            },
                         )
                     };
                     writer.location_line(

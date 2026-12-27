@@ -14,12 +14,148 @@ use crate::infra::store::derived::SymbolRecord;
 /// Every form obeys the shared filter; an excluded file or `path:line` target is no match.
 pub fn lookup(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
     let mut found = lookup_unfiltered(index, filter, name);
+    if found.is_empty() {
+        found = lookup_loosely(index, filter, name);
+    }
     for node in &mut found {
         *node = whole_unit(index, *node);
     }
     found.retain(|&node| filter.includes(index, node));
     one_per_group(index, &mut found);
     found
+}
+
+/// Spellings that agents copy from code, links and tools: `send()`, `client.py#L16-L20`, the end
+/// of a path. Only asked when the name as written is nothing.
+fn lookup_loosely(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
+    let name = name.trim();
+    let mut plain = name.to_owned();
+    if let Some((path, lines)) = name.split_once("#L") {
+        let digits: String = lines.chars().take_while(char::is_ascii_digit).collect();
+        plain = format!("{path}:{digits}");
+    } else if name.ends_with(')')
+        && let Some((callee, _)) = name.split_once('(')
+    {
+        callee.clone_into(&mut plain);
+    }
+    if plain != name {
+        let found = lookup_unfiltered(index, filter, &plain);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    // `client.py`, `client.py:16` and `client.py::send` below any folder.
+    let (file, rest) = match plain.find("::").or_else(|| plain.rfind(':')) {
+        Some(at) => plain.split_at(at),
+        None => (plain.as_str(), ""),
+    };
+    if file.contains('.') && !file.is_empty() {
+        let end = format!("/{}", file.trim_start_matches("./").trim_start_matches('/'));
+        let mut paths = Vec::new();
+        for record in index.derived.files() {
+            let path = index.string(record.path);
+            if path.ends_with(&end) {
+                paths.push(path.to_owned());
+            }
+        }
+        let found: Vec<u32> = paths
+            .iter()
+            .flat_map(|path| lookup_unfiltered(index, filter, &format!("{path}{rest}")))
+            .collect();
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+/// Symbols whose name differs in case alone. A field or setting of the exact name comes first.
+pub fn in_any_case(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
+    let wanted = name.trim().replace("::", ".").to_lowercase();
+    let same = |node: u32, symbol: &SymbolRecord| {
+        let last = wanted.rsplit('.').next().unwrap_or(&wanted);
+        index.string(symbol.name).to_lowercase() == last && {
+            let label = index.label(node).replace("::", ".").to_lowercase();
+            label == wanted || has_qualified_suffix(&label, &wanted)
+        }
+    };
+    let found = (0u32..)
+        .zip(index.derived.symbols_iter())
+        .filter(|(node, symbol)| filter.symbol(index, symbol) && same(*node, symbol))
+        .map(|(node, _)| node)
+        .collect();
+    prefer_definitions(index, found)
+}
+
+/// Up to three names that differ from the asked one by a slip of the keyboard.
+fn near(index: &Index, name: &str) -> Vec<String> {
+    let last = name
+        .trim_end_matches(')')
+        .split('(')
+        .next()
+        .unwrap_or(name)
+        .rsplit(['.', ':', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_lowercase();
+    if last.chars().count() < 4 {
+        return Vec::new();
+    }
+    // `AsyncClient.sned` asks for a member of that class before one of another.
+    let owner = name
+        .replace("::", ".")
+        .to_lowercase()
+        .rsplit_once('.')
+        .map(|(owner, _)| format!("{owner}."));
+    let mut found: Vec<(usize, f32, String)> = Vec::new();
+    for (node, symbol) in (0u32..).zip(index.derived.symbols_iter()) {
+        let own = index.string(symbol.name);
+        if own.len().abs_diff(last.len()) > 1 || symbol.kind() == SymKind::Heading {
+            continue;
+        }
+        let distance = slips(&last, &own.to_lowercase());
+        if distance <= 1 {
+            let place = format!(
+                "{} {}:{}",
+                index.short_label(node),
+                index.path_of(node),
+                symbol.line
+            );
+            let other = owner.as_ref().is_some_and(|owner| {
+                let label = format!(".{}", index.label(node).replace("::", ".").to_lowercase());
+                !label.contains(&format!(".{owner}"))
+            });
+            found.push((usize::from(other), symbol.rank, place));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    found.dedup_by(|a, b| a.2 == b.2);
+    if found.first().is_some_and(|best| best.0 == 0) {
+        found.retain(|other| other.0 == 0);
+    }
+    found.into_iter().take(3).map(|(.., place)| place).collect()
+}
+
+/// 1 for one changed, missing, additional or swapped letter, 0 for none, 2 for more.
+fn slips(left: &str, right: &str) -> usize {
+    let (left, right): (Vec<char>, Vec<char>) = (left.chars().collect(), right.chars().collect());
+    let start = left.iter().zip(&right).take_while(|(a, b)| a == b).count();
+    let end = left[start..]
+        .iter()
+        .rev()
+        .zip(right[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (a, b) = (
+        &left[start..left.len() - end],
+        &right[start..right.len() - end],
+    );
+    match (a, b) {
+        ([], []) => 0,
+        ([_], [] | [_]) | ([], [_]) => 1,
+        ([a1, a2], [b1, b2]) if a1 == b2 && a2 == b1 => 1,
+        _ => 2,
+    }
 }
 
 /// The unit that a file is as a whole: `show etc/systemd/system/app.service` asks for the service.
@@ -245,6 +381,14 @@ pub(super) fn cited_line(index: &Index, name: &str) -> Option<(u32, u32)> {
     Some((file_index(index, path)?, line.parse().ok()?))
 }
 
+/// `path:last` for a cited line behind the end of the file, whose card then answers.
+pub(super) fn behind_the_end(index: &Index, name: &str) -> Option<String> {
+    let (file, line) = cited_line(index, name)?;
+    let record = &index.derived.files()[file as usize];
+    (record.lines > 0 && line > record.lines)
+        .then(|| format!("{}:{}", index.string(record.path), record.lines))
+}
+
 /// The declarations that a cited line starts beside the chosen `node`, as NAMEs of their own:
 /// `model.ts::Used.create` for `model.ts:1` with `class Used { static create() {} }`.
 pub fn others_on_line(index: &Index, name: &str, node: u32) -> Vec<String> {
@@ -397,7 +541,7 @@ pub fn resolve_one(
     resolve_candidates(index, name, json, budget, found)
 }
 
-fn resolve_candidates(
+pub fn resolve_candidates(
     index: &Index,
     name: &str,
     json: bool,
@@ -406,9 +550,17 @@ fn resolve_candidates(
 ) -> Result<u32, AppError> {
     match found.as_slice() {
         [only] => Ok(*only),
-        [] => Err(AppError::NoMatch(format!(
-            "no symbol or file matches '{name}'"
-        ))),
+        [] => {
+            let near = near(index, name);
+            let near = if near.is_empty() {
+                String::new()
+            } else {
+                format!("; near: {}", near.join(", "))
+            };
+            Err(AppError::NoMatch(format!(
+                "no symbol or file matches '{name}'{near}"
+            )))
+        }
         many => {
             let hits: Vec<super::find::Hit> = many
                 .iter()

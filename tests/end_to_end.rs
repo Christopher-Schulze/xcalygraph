@@ -29,6 +29,7 @@ mod incremental_updates;
 mod index_corruption;
 mod java_multiple_fields;
 mod module_exports;
+mod name_forms;
 mod office_documents;
 mod partial_changes;
 mod proof_chains;
