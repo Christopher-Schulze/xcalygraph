@@ -79,6 +79,8 @@ fn builtin(name: &str) -> bool {
             | "RuntimeException"
             | "IllegalArgumentException"
             | "IllegalStateException"
+            | "break"
+            | "continue"
             | "println"
             | "print"
             | "listOf"

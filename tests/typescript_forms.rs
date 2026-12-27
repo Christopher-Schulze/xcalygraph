@@ -88,3 +88,55 @@ fn the_text_of_an_element_hides_nothing() -> TestResult {
     assert!(props.contains("view.tsx:9"), "{props}");
     Ok(())
 }
+
+/// `load<Row>(id)` is a call, and a file with a statement in a string uses the table.
+#[test]
+fn kotlin_generic_calls_and_statements_are_found() -> TestResult {
+    let root = support::exclusive_dir("kotlin-generic-calls")?;
+    fs::write(root.join("schema.sql"), "CREATE TABLE rows (id INT);\n")?;
+    fs::write(
+        root.join("Store.kt"),
+        "package a\n\nclass Store {\n    /** Loads one. */\n    @OptIn(Inner::class)\n    fun <T> load(id: Int): T? = query(\"SELECT id FROM rows WHERE id = 1\")\n}\n\nfun first(store: Store) {\n    val row = store.load<Int>(1)\n}\n",
+    )?;
+    let card = answer(&root, &["show", "Store.load"])?;
+    assert!(
+        card.contains("< first ") && card.contains("Loads one."),
+        "{card}"
+    );
+    let table = answer(&root, &["show", "rows", "--all"])?;
+    assert!(table.contains("Store.kt:"), "{table}");
+    Ok(())
+}
+
+/// `store.load()` finds its function through the declared type of the property, and every name in
+/// `case red, green` is a case.
+#[test]
+fn swift_properties_and_cases_are_found() -> TestResult {
+    let root = support::exclusive_dir("swift-properties")?;
+    fs::write(
+        root.join("Store.swift"),
+        "class Store {\n    func load() -> Int { return 1 }\n}\n\nclass Other {\n    func load() -> Int { return 2 }\n}\n\nenum Color {\n    /// Plain ones.\n    case red, green\n}\n",
+    )?;
+    fs::write(
+        root.join("View.swift"),
+        "class View {\n    let store: Store\n\n    func show() {\n        print(!store.load().isMultiple(of: 2))\n    }\n\n    func fetch() async throws {\n        let other = try await Other()\n        other.load()\n    }\n}\n",
+    )?;
+    let store = answer(&root, &["show", "Store.load"])?;
+    assert!(
+        store.contains("< View.show ") && !store.contains("View.fetch"),
+        "{store}"
+    );
+    let other = answer(&root, &["show", "Other.load"])?;
+    assert!(
+        other.contains("< View.fetch ") && !other.contains("View.show"),
+        "{other}"
+    );
+    let red = answer(&root, &["show", "Color.red"])?;
+    assert!(red.contains("Plain ones."), "{red}");
+    let green = answer(&root, &["show", "Color.green"])?;
+    assert!(
+        green.contains("case green") && green.contains("Plain ones."),
+        "{green}"
+    );
+    Ok(())
+}

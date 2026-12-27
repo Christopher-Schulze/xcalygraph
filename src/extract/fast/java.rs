@@ -94,6 +94,7 @@ pub fn extract(
     if text.starts_with('\u{feff}') {
         return None;
     }
+    super::reader_starts();
     let tokens: Vec<Token> = Lexer::new_java(source).collect();
     if tokens.iter().any(|token| {
         token.bad
@@ -1270,7 +1271,11 @@ impl Skim<'_> {
             self.modifiers()?;
             let from = self.pos;
             let (end, _) = self.a_type(true)?;
-            self.annotations()?;
+            if self.at(b'@') {
+                // `Object @Nullable ... names`
+                super::beyond_grammar();
+                self.annotations()?;
+            }
             let variadic = self.eat_glued("...");
             if variadic {
                 self.annotations()?;
@@ -1652,7 +1657,41 @@ impl Skim<'_> {
             return Ok(());
         }
         self.back(&mark);
+        if self.record_pattern().is_ok()
+            && (self.glued(self.pos, "->")
+                || self.at(b':')
+                || self.at(b',')
+                || self.at_word("when"))
+        {
+            if self.eat_word("when") {
+                self.ternary()?;
+            }
+            return Ok(());
+        }
+        self.back(&mark);
         self.ternary().map(|_| ())
+    }
+
+    /// `Pair(int a, Line(var from, _))`
+    fn record_pattern(&mut self) -> Bail<()> {
+        self.a_type(false)?;
+        self.expect(b'(')?;
+        while !self.eat(b')') {
+            let mark = self.mark();
+            if !self.eat_word("_") && self.record_pattern().is_err() {
+                self.back(&mark);
+                self.a_type(true)?;
+                self.is_name(self.pos).then_some(()).ok_or(())?;
+                self.pos += 1;
+            }
+            if !self.eat(b',') {
+                return self.expect(b')');
+            }
+            if self.at(b')') {
+                return Err(());
+            }
+        }
+        Ok(())
     }
 
     /// A lambda starts here: `row ->` or `(..) ->`.
@@ -1767,12 +1806,12 @@ impl Skim<'_> {
                 }
                 self.pos += 1;
                 self.eat_word("final");
+                let mark = self.mark();
                 self.a_type(true)?;
                 if self.at(b'(') {
-                    // The parts of a record are left to the engine.
-                    return Err(());
-                }
-                if self.is_name(self.pos) {
+                    self.back(&mark);
+                    self.record_pattern()?;
+                } else if self.is_name(self.pos) {
                     self.pos += 1;
                 }
                 shape = Shape::Other;
@@ -2558,6 +2597,10 @@ mod differential_oracle {
         ("x.java", "record Point(int x, String y) {}\n"),
         (
             "x.java",
+            "class C {\n  boolean f(Object o) { return o instanceof Pair(int a, Line(var b, _)) && a > b.size(); }\n  int g(Shape s) {\n    return switch (s) {\n      case Pair(int a, Row b) when a > 1 -> load(b);\n      case Box<Row>(Row row) -> 2;\n      default -> 0;\n    };\n  }\n}\n",
+        ),
+        (
+            "x.java",
             "class C {\n  @Override public String toString() { return \"c\"; }\n}\n",
         ),
         (
@@ -2650,11 +2693,6 @@ mod differential_oracle {
         ),
     ];
 
-    const BAIL_FIXTURES: &[(&str, &str)] = &[(
-        "x.java",
-        "class C {\n  boolean f(Object o) { return o instanceof Pair(int a, int b); }\n}\n",
-    )];
-
     #[test]
     fn fixtures_match_engine() -> Result<(), String> {
         for (path, source) in MATCH_FIXTURES {
@@ -2663,11 +2701,7 @@ mod differential_oracle {
                 false => return Err(format!("skim bailed on matching fixture:\n{source}")),
             }
         }
-        for (path, source) in BAIL_FIXTURES {
-            if check(path, source.as_bytes())? {
-                return Err(format!("skim completed on bail fixture:\n{source}"));
-            }
-        }
+
         Ok(())
     }
 

@@ -137,6 +137,8 @@ struct PyFStr {
 #[derive(Clone, Copy)]
 struct KtStr {
     raw: bool,
+    /// Signs in front of a part: two in `$$"""$$name costs $5"""`.
+    dollars: u8,
 }
 
 /// One open Swift string literal: its `#` count (0 for ordinary strings) and
@@ -1161,6 +1163,24 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
+                Some(&b'$')
+                    if ctx.dollars > 1
+                        && !self.src[self.pos..]
+                            .starts_with(&b"$$$$$$$$"[..ctx.dollars as usize]) =>
+                {
+                    self.pos += 1;
+                }
+                Some(&b'$') if ctx.dollars > 1 => {
+                    self.pos += ctx.dollars as usize - 1;
+                    match self.src.get(self.pos + 1) {
+                        Some(&b'{') => {
+                            self.pos += 2;
+                            self.interp_depths.push(1);
+                            break;
+                        }
+                        _ => self.pos += 1,
+                    }
+                }
                 Some(&b'$') => match self.src.get(self.pos + 1) {
                     Some(&b'{') => {
                         self.pos += 2;
@@ -1173,10 +1193,8 @@ impl<'a> Lexer<'a> {
                             self.pos += 1;
                         }
                     }
-                    _ => {
-                        bad = true;
-                        self.pos += 1;
-                    }
+                    // A lone sign is text.
+                    _ => self.pos += 1,
                 },
                 Some(&b'"') => {
                     if ctx.raw
@@ -1186,6 +1204,10 @@ impl<'a> Lexer<'a> {
                         self.pos += 1;
                     } else {
                         self.pos += if ctx.raw { 3 } else { 1 };
+                        // The last three of several quotes end the text.
+                        while ctx.raw && self.src.get(self.pos) == Some(&b'"') {
+                            self.pos += 1;
+                        }
                         self.kt_stack.pop();
                         break;
                     }
@@ -1219,6 +1241,70 @@ impl<'a> Lexer<'a> {
         let multiline =
             self.src.get(pos + 1) == Some(&b'"') && self.src.get(pos + 2) == Some(&b'"');
         Some((hashes, multiline))
+    }
+
+    /// The end of the Swift regular expression (`/a+/`, `#/a/b/#`) that starts here.
+    fn sw_regex_end(&self) -> Option<usize> {
+        let rest = &self.src[self.pos..];
+        let hashes = rest.iter().take_while(|byte| **byte == b'#').count();
+        if rest.get(hashes) != Some(&b'/') {
+            return None;
+        }
+        let body = &rest[hashes + 1..];
+        if hashes > 0 {
+            let several = matches!(body.first(), Some(b'\n' | b'\r'));
+            let end = (0..body.len())
+                .take_while(|&at| several || body[at] != b'\n')
+                .find(|&at| {
+                    body[at] == b'/'
+                        && body[at + 1..].len() >= hashes
+                        && body[at + 1..at + 1 + hashes].iter().all(|b| *b == b'#')
+                })?;
+            return Some(self.pos + 2 * hashes + 2 + end);
+        }
+        // A division has an operand in front of it.
+        let before = self.src[..self.pos].trim_ascii_end();
+        let line = before.len() < self.pos && self.src[before.len()..self.pos].contains(&b'\n');
+        let word = before
+            .iter()
+            .rposition(|byte| !is_word_part(*byte))
+            .map_or(0, |at| at + 1);
+        let opens = match before.last() {
+            None => true,
+            Some(byte) if is_word_part(*byte) => {
+                matches!(
+                    &before[word..],
+                    b"return" | b"in" | b"case" | b"where" | b"try"
+                )
+            }
+            Some(byte) => b"(,=:[{;!&|?".contains(byte),
+        };
+        if !(opens || line)
+            || body
+                .first()
+                .is_none_or(|byte| byte.is_ascii_whitespace() || b"/*=),".contains(byte))
+        {
+            return None;
+        }
+        let mut at = 0;
+        let mut depth = 0i32;
+        while let Some(&byte) = body.get(at) {
+            match byte {
+                b'\n' => return None,
+                b'\\' => at += 1,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                b'/' if !body[at - 1].is_ascii_whitespace() => return Some(self.pos + at + 2),
+                _ => {}
+            }
+            at += 1;
+        }
+        None
     }
 
     /// The `#` count when the bytes at `pos` are `byte` repeated then the
@@ -2289,12 +2375,31 @@ impl<'a> Iterator for Lexer<'a> {
                     self.pos += 1;
                     return Some(self.emit(Tok::Punct, start, line, false));
                 }
+                b'$' if self.kt
+                    && self.src.get(self.pos + 1) == Some(&b'$')
+                    && self.src[self.pos..]
+                        .iter()
+                        .take_while(|sign| **sign == b'$')
+                        .count()
+                        < 8
+                    && self.src[self.pos..].iter().find(|sign| **sign != b'$') == Some(&b'"') =>
+                {
+                    let start = self.pos;
+                    while self.src.get(self.pos) == Some(&b'$') {
+                        self.pos += 1;
+                    }
+                    let dollars = (self.pos - start) as u8;
+                    let raw = self.src[self.pos..].starts_with(b"\"\"\"");
+                    self.pos += if raw { 3 } else { 1 };
+                    self.kt_stack.push(KtStr { raw, dollars });
+                    return self.kt_segment(start);
+                }
                 b'"' if self.kt => {
                     let start = self.pos;
                     let raw = self.src.get(self.pos + 1) == Some(&b'"')
                         && self.src.get(self.pos + 2) == Some(&b'"');
                     self.pos += if raw { 3 } else { 1 };
-                    self.kt_stack.push(KtStr { raw });
+                    self.kt_stack.push(KtStr { raw, dollars: 1 });
                     return self.kt_segment(start);
                 }
                 b'"' if self.sw => {
@@ -2307,6 +2412,25 @@ impl<'a> Iterator for Lexer<'a> {
                         multiline,
                     });
                     return self.sw_segment(start);
+                }
+                b'/' | b'#' if self.sw && self.sw_regex_end().is_some() => {
+                    let (start, line) = (self.pos, self.line);
+                    let end = self.sw_regex_end().unwrap_or(start + 1);
+                    self.line += self.src[start..end]
+                        .iter()
+                        .filter(|byte| **byte == b'\n')
+                        .count() as u32;
+                    self.pos = end;
+                    return Some(self.emit(Tok::Regex, start, line, false));
+                }
+                // `$0` and `$text`
+                b'$' if self.sw && self.src.get(self.pos + 1).is_some_and(|&b| is_word_part(b)) => {
+                    let start = self.pos;
+                    self.pos += 1;
+                    while self.src.get(self.pos).is_some_and(|&b| is_word_part(b)) {
+                        self.pos += 1;
+                    }
+                    return Some(self.emit(Tok::Word, start, self.line, false));
                 }
                 b'#' if self.sw && self.sw_raw_opening(self.pos).is_some() => {
                     let start = self.pos;
@@ -2455,7 +2579,10 @@ impl<'a> Iterator for Lexer<'a> {
                     let line = self.line;
                     self.pos += 1;
                     while let Some(&b) = self.src.get(self.pos) {
-                        if is_word_part(b) || (self.ts && b == b'$') || (self.erl && b == b'@') {
+                        if is_word_part(b)
+                            || ((self.ts || self.sw) && b == b'$')
+                            || (self.erl && b == b'@')
+                        {
                             self.pos += 1;
                         } else {
                             break;

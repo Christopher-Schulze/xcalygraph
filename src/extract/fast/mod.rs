@@ -121,14 +121,63 @@ fn strip_comment(text: &str) -> String {
     out
 }
 
+/// Where the comments of a file stand.
+#[cfg(any(
+    feature = "lang-elixir",
+    feature = "lang-kotlin",
+    feature = "lang-ruby",
+    feature = "lang-swift"
+))]
+fn comments(tokens: &[lexer::Token]) -> Vec<std::ops::Range<usize>> {
+    tokens
+        .iter()
+        .filter(|token| {
+            matches!(
+                token.kind,
+                lexer::Tok::LineComment | lexer::Tok::BlockComment
+            )
+        })
+        .map(|token| token.start as usize..token.end as usize)
+        .collect()
+}
+
 #[cfg(test)]
 thread_local! {
     /// Where the last reader gave its file up.
     static GIVEN_UP: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    /// The last reader took a form of the language that its grammar rejects.
+    static BEYOND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Places of references that the grammar loses or cuts in another way.
+    static BEYOND_AT: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Forgets what the reader of the file before has noted.
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+fn reader_starts() {
+    #[cfg(test)]
+    {
+        BEYOND.set(false);
+        BEYOND_AT.take();
+        GIVEN_UP.set(u32::MAX);
+    }
+}
+
+/// Notes a reference that the grammar loses, so a test does not compare it.
+#[cfg(feature = "lang-swift")]
+fn beyond_grammar_at(_byte: usize) {
+    #[cfg(test)]
+    BEYOND_AT.with_borrow_mut(|places| places.push(_byte as u32));
+}
+
+/// Notes a valid form that the grammar rejects, so a test does not compare the file.
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+fn beyond_grammar() {
+    #[cfg(test)]
+    BEYOND.set(true);
 }
 
 /// Notes the byte in front of which a reader stops, for the report of the probe.
-#[cfg(feature = "lang-java")]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
 fn given_up(_byte: u32) {
     #[cfg(test)]
     GIVEN_UP.set(_byte);
@@ -238,9 +287,68 @@ mod support {
             })
     }
 
+    /// Every fact that only one side states, one per line: `+` for the reader, `-` for the
+    /// engine. Places in lists are left out, since one missing symbol moves all others.
+    fn all_differences(fast: &Parsed, engine: &Parsed) -> Option<String> {
+        fn lines(parsed: &Parsed) -> Vec<String> {
+            let facts = &parsed.facts;
+            let place = regex::Regex::new(r"(scope|parent|owner): (Some\(\d+\)|None|\d+), ")
+                .map_err(|error| error.to_string());
+            let show = |kind: &str, text: String| match &place {
+                Ok(place) => format!("{kind} {}", place.replace_all(&text, "")),
+                Err(_) => format!("{kind} {text}"),
+            };
+            let mut lines = vec![show("doc", format!("{:?}", facts.doc))];
+            lines.extend(
+                facts
+                    .symbols
+                    .iter()
+                    .map(|x| show("symbol", format!("{x:?}"))),
+            );
+            lines.extend(
+                facts
+                    .imports
+                    .iter()
+                    .map(|x| show("import", format!("{x:?}"))),
+            );
+            lines.extend(facts.refs.iter().map(|x| show("ref", format!("{x:?}"))));
+            lines.extend(
+                facts
+                    .bindings
+                    .iter()
+                    .map(|x| show("binding", format!("{x:?}"))),
+            );
+            lines.extend(
+                facts
+                    .fields
+                    .iter()
+                    .map(|x| show("fields", format!("{x:?}"))),
+            );
+            lines.extend(facts.envs.iter().map(|x| show("env", format!("{x:?}"))));
+            lines.sort();
+            lines
+        }
+        let (known, stated) = (lines(fast), lines(engine));
+        let only = |sign: &str, own: &[String], other: &[String]| -> Vec<String> {
+            own.iter()
+                .filter(|line| other.binary_search(line).is_err())
+                .map(|line| format!("{sign}{line}"))
+                .collect()
+        };
+        let mut rows = only("+", &known, &stated);
+        rows.extend(only("-", &stated, &known));
+        (!rows.is_empty()).then(|| rows.join("\n"))
+    }
+
     /// First differing field between the fast and engine facts, for oracle reports.
     pub(super) fn first_difference(fast: &Parsed, engine: &Parsed) -> Option<String> {
         let (a, b) = (&fast.facts, &engine.facts);
+        if std::env::var_os("READER_PROBE_ROOT").is_some() && a.coverage == b.coverage {
+            return all_differences(fast, engine);
+        }
+        if super::BEYOND.replace(false) {
+            return None;
+        }
         if a.coverage != b.coverage {
             return Some(format!(
                 "coverage: fast {:?} != engine {:?}",
@@ -268,7 +376,14 @@ mod support {
         if let Some(diff) = vec_diff("imports", &a.imports, &b.imports) {
             return Some(diff);
         }
-        if let Some(diff) = vec_diff("refs", &a.refs, &b.refs) {
+        let lost = super::BEYOND_AT.take();
+        let common = |refs: &[crate::domain::facts::Ref]| -> Vec<crate::domain::facts::Ref> {
+            refs.iter()
+                .filter(|reference| !lost.contains(&reference.byte))
+                .cloned()
+                .collect()
+        };
+        if let Some(diff) = vec_diff("refs", &common(&a.refs), &common(&b.refs)) {
             return Some(diff);
         }
         if let Some(diff) = vec_diff(
@@ -320,6 +435,7 @@ mod support {
             &engine.facts.source_identities,
         ) {
             (None, None) => {}
+            (Some(_), Some(_)) if !lost.is_empty() => {}
             (Some(x), Some(y)) => {
                 if let Some(diff) = vec_diff("source_identities", x, y) {
                     return Some(diff);

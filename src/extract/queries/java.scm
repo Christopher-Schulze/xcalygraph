@@ -42,6 +42,8 @@
 (object_creation_expression type: (type_identifier) @name) @reference.call
 (object_creation_expression type: (generic_type (type_identifier) @name)) @reference.call
 (method_reference . (_) @qualifier (identifier) @name .) @reference.call
+; `case Pair(int a, Row b)` names the record.
+(record_pattern . (identifier) @name) @reference.type
 (type_identifier) @name @reference.type
 (marker_annotation name: (identifier) @name) @reference.type
 (annotation name: (identifier) @name) @reference.type

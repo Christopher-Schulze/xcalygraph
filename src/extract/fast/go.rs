@@ -95,8 +95,8 @@ pub(in crate::extract) fn expression(
     Some((refs, skim.reads))
 }
 
-/// The skim refuses files whose engine match count could approach the cursor limit.
-const MAX_MATCHES: usize = 3072;
+/// More facts than any source file of the size limit holds.
+const MAX_MATCHES: usize = 4_000_000;
 
 /// Extracts Go facts without a syntax tree, or returns `None` (bail) for the engine path.
 /// `capture_sql` mirrors the dispatch: role Src/Test/Gen code files also scan string

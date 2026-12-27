@@ -53,6 +53,23 @@ pub(in crate::extract) fn without_comment_marks(source: &[u8]) -> std::borrow::C
     plain
 }
 
+/// `rows` of `!rows` and `try rows`: what stands in front works on the whole call.
+pub(in crate::extract) fn receiver(text: &str) -> &str {
+    let mut text = text;
+    loop {
+        let rest = text.trim_start_matches(['!', '-', '+', '~']).trim_start();
+        let rest = ["try? ", "try! ", "try ", "await "]
+            .iter()
+            .find_map(|word| rest.strip_prefix(word))
+            .unwrap_or(rest)
+            .trim_start();
+        if rest.len() == text.len() {
+            return text;
+        }
+        text = rest;
+    }
+}
+
 fn exported(definition: &Definition) -> bool {
     let head = super::java::header(definition);
     head.split_whitespace()
@@ -96,6 +113,8 @@ fn builtin(name: &str) -> bool {
             | "max"
             | "zip"
             | "stride"
+            // `defer { .. }` is a call for the grammar.
+            | "defer"
             | "String"
             | "Int"
             | "Double"

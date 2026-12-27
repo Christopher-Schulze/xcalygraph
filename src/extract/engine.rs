@@ -1707,6 +1707,12 @@ fn collect(
                             if path.ends_with(".go") {
                                 return text.into_owned();
                             }
+                            #[cfg(feature = "lang-swift")]
+                            let text = if path.ends_with(".swift") {
+                                super::lang::swift::receiver(&text).to_owned().into()
+                            } else {
+                                text
+                            };
                             if text.len() > facts::QUALIFIER_TEXT_BUDGET
                                 && text.chars().nth(facts::QUALIFIER_TEXT_BUDGET).is_some()
                                 && let Some(tagged) = tagged_chain(path, qualifier, source)
@@ -1900,7 +1906,10 @@ fn collect(
                                 .unwrap_or_else(|| Name::new(facts::PATTERN_BINDING)),
                         );
                     } else if let Some(node) = get("binding.call")
-                        && (!path.ends_with(".rs") || !entry.declared)
+                        && (![".rs", ".kt", ".swift"]
+                            .iter()
+                            .any(|extension| path.ends_with(extension))
+                            || !entry.declared)
                         && !entry
                             .type_name
                             .as_deref()

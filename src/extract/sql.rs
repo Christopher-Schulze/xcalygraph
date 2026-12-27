@@ -401,9 +401,35 @@ fn comment_ranges(root: Node<'_>, bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
 }
 
 fn string_literals<'a>(text: &'a str, root: Option<Node<'_>>) -> Vec<(usize, &'a str)> {
+    let comments = root.map_or_else(Vec::new, |root| comment_ranges(root, text.as_bytes()));
+    literals_between(text, &comments)
+}
+
+/// The statements in the strings of a file that a token reader has read.
+#[cfg(any(
+    feature = "lang-elixir",
+    feature = "lang-julia",
+    feature = "lang-kotlin",
+    feature = "lang-ruby",
+    feature = "lang-swift"
+))]
+pub(in crate::extract) fn embedded_outside(
+    text: &str,
+    comments: Vec<std::ops::Range<usize>>,
+    facts: &mut Facts,
+) {
+    if may_quote_a_statement(text.as_bytes()) {
+        embedded_from_literals(text, &literals_between(text, &comments), facts);
+    }
+}
+
+/// What stands between quotes outside of comments.
+fn literals_between<'a>(
+    text: &'a str,
+    comments: &[std::ops::Range<usize>],
+) -> Vec<(usize, &'a str)> {
     let mut literals = Vec::new();
     let bytes = text.as_bytes();
-    let comments = root.map_or_else(Vec::new, |root| comment_ranges(root, bytes));
     let mut next_comment = 0;
     let mut index = 0;
     while index < bytes.len() {

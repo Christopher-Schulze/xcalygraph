@@ -1,4 +1,5 @@
 command ghost -calls-> shop.Ghost.run @14
 command shop cancel-task -calls-> shop.CancelTask.run @10
 shop.CancelTask.run -calls-> shop.cancel @10
+shop.Shop.configuration -uses-> shop.CancelTask @5
 ext shop ArgumentParser 1

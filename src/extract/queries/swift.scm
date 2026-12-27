@@ -41,20 +41,33 @@
 (parameter (simple_identifier) @binding.name . (user_type) @binding.type) @binding
 (property_declaration
   name: (pattern (simple_identifier) @binding.name)
-  (type_annotation type: (user_type) @binding.type)) @binding
+  (type_annotation (user_type) @binding.type)) @binding
 (property_declaration
   name: (pattern (simple_identifier) @binding.name)
-  value: (call_expression (simple_identifier) @binding.ctor)
+  value: [
+    (call_expression (simple_identifier) @binding.ctor)
+    (try_expression (call_expression (simple_identifier) @binding.ctor))
+    (await_expression (call_expression (simple_identifier) @binding.ctor))
+    (try_expression (await_expression (call_expression (simple_identifier) @binding.ctor)))
+  ]
   (#match? @binding.ctor "^[A-Z]")) @binding
 (property_declaration
   name: (pattern (simple_identifier) @binding.name)
-  value: (call_expression (simple_identifier) @binding.call)
+  value: [
+    (call_expression (simple_identifier) @binding.call)
+    (try_expression (call_expression (simple_identifier) @binding.call))
+    (await_expression (call_expression (simple_identifier) @binding.call))
+    (try_expression (await_expression (call_expression (simple_identifier) @binding.call)))
+  ]
   (#match? @binding.call "^[a-z_]")) @binding
+(protocol_property_declaration
+  name: (pattern (simple_identifier) @binding.name)
+  (type_annotation (user_type) @binding.type)) @binding
 
 (class_body
   (property_declaration
     name: (pattern (simple_identifier) @field.name)
-    (type_annotation type: (user_type) @field.type)) @field)
+    (type_annotation (user_type) @field.type)) @field)
 
 ; Identifiers used as values: arguments.
 (value_argument value: (simple_identifier) @name @reference.value)

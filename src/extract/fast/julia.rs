@@ -11,7 +11,7 @@ use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::name::Name;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, Parsed};
 
-const MAX_MATCHES: usize = 4096;
+const MAX_MATCHES: usize = 4_000_000;
 type Bail<T> = Result<T, ()>;
 type BuiltRef = (Ref, bool, Vec<(u8, String)>);
 
@@ -745,7 +745,7 @@ pub fn extract(
     path: &str,
     source: &[u8],
     capture_identities: bool,
-    _capture_sql: bool,
+    capture_sql: bool,
     hooks: &Hooks,
 ) -> Option<Parsed> {
     if capture_identities {
@@ -756,6 +756,13 @@ pub fn extract(
         return None;
     }
     let toks = lex(text).ok()?;
+    // Comments are no tokens here: they stand in the gaps.
+    let ends = std::iter::once(0).chain(toks.iter().map(|token| token.end));
+    let starts = toks.iter().map(|token| token.start);
+    let comments = ends
+        .zip(starts.chain([text.len()]))
+        .filter_map(|(from, to)| Some(from + text.get(from..to)?.find('#')?..to))
+        .collect::<Vec<_>>();
     let mut line_starts = vec![0usize];
     for (index, &byte) in source.iter().enumerate() {
         if byte == b'\n' {
@@ -783,7 +790,11 @@ pub fn extract(
     if skim.defs.len() + skim.refs.len() + skim.bindings.len() + skim.imports.len() > MAX_MATCHES {
         return None;
     }
-    Some(skim.assemble())
+    let mut parsed = skim.assemble();
+    if capture_sql {
+        crate::extract::sql::embedded_outside(text, comments, &mut parsed.facts);
+    }
+    Some(parsed)
 }
 
 impl<'a> JSkim<'a> {

@@ -12,8 +12,8 @@ use crate::domain::facts::{
 use crate::domain::hash::FastMap as HashMap;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion, Parsed};
 
-/// The skim refuses files whose engine match count could approach the cursor limit.
-const MAX_MATCHES: usize = 3072;
+/// More facts than any source file of the size limit holds.
+const MAX_MATCHES: usize = 4_000_000;
 
 /// Modifiers that may precede a declaration keyword and belong to the declaration node.
 const MODIFIERS: &[&str] = &[

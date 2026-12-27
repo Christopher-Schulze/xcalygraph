@@ -48,12 +48,13 @@
   [(value_arguments) (annotated_lambda)]) @reference.call
 (callable_reference (identifier) @name .) @reference.call
 (user_type . (identifier) @name) @reference.type
+; `suspend Scope.() -> Unit`
+(user_type . (type_modifiers) . (identifier) @name) @reference.type
 (annotation (user_type . (identifier) @name)) @reference.type
 (annotation (constructor_invocation (user_type . (identifier) @name))) @reference.type
 
 (parameter (identifier) @binding.name (user_type) @binding.type) @binding
 (class_parameter (identifier) @binding.name (user_type) @binding.type) @binding
-(property_declaration (variable_declaration (identifier) @binding.name (user_type) @binding.type)) @binding
 (property_declaration
   (variable_declaration (identifier) @binding.name)
   (call_expression . (identifier) @binding.ctor)
@@ -62,6 +63,8 @@
   (variable_declaration (identifier) @binding.name)
   (call_expression . (identifier) @binding.call)
   (#match? @binding.call "^[a-z_]")) @binding
+; A written type says more than the call behind it and stands last.
+(property_declaration (variable_declaration (identifier) @binding.name (user_type) @binding.type)) @binding
 (for_statement (variable_declaration (identifier) @binding.name (user_type) @binding.type)) @binding
 
 (class_body
@@ -76,7 +79,8 @@
   (#eq? @_getenv "getenv")) @env
 
 ; Identifiers used as values: arguments, returns, initializers.
-(value_argument (identifier) @name @reference.value)
+; The name of a named argument (`f(size = count)`) is no value.
+(value_argument (identifier) @name @reference.value .)
 (value_argument (navigation_expression . (identifier) @qualifier (identifier) @name .) @reference.value)
 (property_declaration (variable_declaration) . (identifier) @name @reference.value)
 (binary_expression [left: (identifier) right: (identifier)] @name @reference.value)

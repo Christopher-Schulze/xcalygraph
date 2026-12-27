@@ -10,8 +10,8 @@ use crate::domain::facts::{
 use crate::domain::hash::FastSet as HashSet;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, Parsed};
 
-/// The skim refuses files whose engine match count could approach the cursor limit.
-const MAX_MATCHES: usize = 3072;
+/// More facts than any source file of the size limit holds.
+const MAX_MATCHES: usize = 4_000_000;
 
 type Bail<T> = Result<T, ()>;
 
