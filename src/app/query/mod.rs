@@ -28,6 +28,8 @@ pub mod show;
 mod benchmark;
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
@@ -43,6 +45,9 @@ use output::{Value, Writer};
 /// Restrictions shared by every query command (`-p`, `-l`, `-k`, `--exact`, `--no-tests`).
 pub struct Filter {
     paths: Option<Gitignore>,
+    /// Whether `paths` name a file, per file of the first index asked about, and where the files
+    /// of that index lie: a scan asks for each symbol.
+    named: OnceLock<(usize, Vec<AtomicU8>)>,
     langs: Vec<FileType>,
     kinds: Vec<SymKind>,
     pub exact: bool,
@@ -446,6 +451,7 @@ impl Filter {
         };
         Ok(Self {
             paths,
+            named: OnceLock::new(),
             langs: options.langs.clone(),
             kinds: options.kinds.clone(),
             exact: options.exact,
@@ -486,11 +492,36 @@ impl Filter {
         {
             return false;
         }
-        match &self.paths {
-            Some(paths) => paths
-                .matched_path_or_any_parents(index.string(file.path), false)
-                .is_ignore(),
-            None => true,
+        let Some(paths) = &self.paths else {
+            return true;
+        };
+        let named = || {
+            let path = index.string(file.path);
+            paths.matched_path_or_any_parents(path, false).is_ignore()
+        };
+        const UNKNOWN: u8 = 0;
+        const NO: u8 = 1;
+        const YES: u8 = 2;
+        let files = index.derived.files();
+        let place = files.as_ptr() as usize;
+        let (known, answers) = self.named.get_or_init(|| {
+            let answers = files.iter().map(|_| AtomicU8::new(UNKNOWN));
+            (place, answers.collect())
+        });
+        let Some(answer) = files
+            .element_offset(file)
+            .filter(|_| *known == place)
+            .and_then(|at| answers.get(at))
+        else {
+            return named();
+        };
+        match answer.load(Ordering::Relaxed) {
+            UNKNOWN => {
+                let found = named();
+                answer.store(if found { YES } else { NO }, Ordering::Relaxed);
+                found
+            }
+            found => found == YES,
         }
     }
 

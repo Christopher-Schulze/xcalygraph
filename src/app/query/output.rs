@@ -1,5 +1,6 @@
 //! Budgeted output in the text and JSON Lines formats (`docs/documentation.md`, Output format).
 
+use crate::extract::Lexed;
 use crate::infra::scan::read_source;
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -59,7 +60,7 @@ pub struct Writer {
     /// The root whose sources say under which condition a caller runs something.
     root: Option<PathBuf>,
     /// The source read last, with its path.
-    source: Option<(String, String)>,
+    source: Option<(String, String, Lexed)>,
 }
 
 impl Writer {
@@ -88,13 +89,20 @@ impl Writer {
 
     /// The source of a file of the root; none if conditions are not asked for.
     pub fn source(&mut self, path: &str) -> Option<&str> {
+        self.lexed(path).map(|(text, _)| text)
+    }
+
+    /// The source of a file with its tokens.
+    pub fn lexed(&mut self, path: &str) -> Option<(&str, &Lexed)> {
         let root = self.root.as_ref()?;
-        if self.source.as_ref().is_none_or(|(known, _)| known != path) {
+        if self.source.as_ref().is_none_or(|(known, ..)| known != path) {
             let content = read_source(&root.join(path)).ok()?;
             let text = String::from_utf8_lossy(&content).into_owned();
-            self.source = Some((path.to_owned(), text));
+            self.source = Some((path.to_owned(), text, Lexed::default()));
         }
-        self.source.as_ref().map(|(_, text)| text.as_str())
+        self.source
+            .as_ref()
+            .map(|(_, text, lexed)| (text.as_str(), lexed))
     }
 
     pub fn is_json(&self) -> bool {

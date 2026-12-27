@@ -48,10 +48,16 @@ struct Source {
 pub fn lookup(index: &Index, filter: &Filter, root: &Path, name: &str) -> Vec<Field> {
     // `src/Row.cs::Row.Size` where several types carry the name.
     let (inside, name) = match name.trim().split_once("::") {
-        Some((path, rest)) if super::names::file_index(index, path).is_some() => {
-            (super::names::file_index(index, path), rest)
+        Some((path, rest)) if let Some(file) = super::names::file_index(index, path) => {
+            (Some(file), rest)
         }
         _ => (None, name.trim()),
+    };
+    let held = |node: u32| {
+        inside.is_none_or(|file| {
+            let mut parts = index.derived.interface_parts(node);
+            parts.any(|part| index.file_index_of(part) == file)
+        })
     };
     let normalized = name.replace("::", ".");
     let (owner, field) = match normalized.rsplit_once('.') {
@@ -65,13 +71,7 @@ pub fn lookup(index: &Index, filter: &Filter, root: &Path, name: &str) -> Vec<Fi
     let field = field.trim_start_matches('@');
     let owners: Option<Vec<u32>> = owner.map(|owner| {
         let mut found = super::names::lookup(index, filter, owner);
-        found.retain(|&node| {
-            let held = |file| {
-                let mut parts = index.derived.interface_parts(node);
-                parts.any(|part| index.file_index_of(part) == file)
-            };
-            (is_type(index, node) || is_table(index, node)) && inside.is_none_or(held)
-        });
+        found.retain(|&node| (is_type(index, node) || is_table(index, node)) && held(node));
         found
     });
     // The part of a `partial` class that declares the field.
@@ -83,7 +83,7 @@ pub fn lookup(index: &Index, filter: &Filter, root: &Path, name: &str) -> Vec<Fi
     });
     let wanted = |node: u32| match &owners {
         Some(owners) => owners.contains(&node),
-        None => filter.node(index, node),
+        None => filter.node(index, node) && held(node),
     };
     let mut found: Vec<u32> = index
         .derived
@@ -99,20 +99,38 @@ pub fn lookup(index: &Index, filter: &Filter, root: &Path, name: &str) -> Vec<Fi
         .map(|record| record.symbol)
         .collect();
     if found.is_empty() {
-        // Untyped fields are no part of the index: `this.size = 1`, `@size = 1`.
-        found = sources(index, filter, root, field, None)
-            .iter()
-            .flat_map(|source| {
-                let own = source.uses.iter().filter(|found| {
-                    found.receiver == Receiver::Own && found.access != Access::Read
-                });
-                own.filter_map(|found| {
-                    enclosing_type(index, innermost(index, source.file, found.line)?)
-                })
-                .collect::<BTreeSet<u32>>()
+        // Untyped fields are no part of the index: `this.size = 1`, `@size = 1`. They stand inside
+        // of their type, so only files that hold a part of a possible one are read.
+        let types: Vec<u32> = match &owners {
+            Some(owners) => owners.iter().copied().collect(),
+            None => {
+                let mut types = index
+                    .derived
+                    .symbols_where(|symbol| symbol.kind().is_type());
+                types.retain(|&node| wanted(node));
+                types
+            }
+        };
+        let mut holds = vec![false; index.derived.files().len()];
+        for node in types {
+            holds[index.file_index_of(node) as usize] = true;
+        }
+        found = sources(index, filter, root, field, None, |file| {
+            holds[file as usize]
+        })
+        .iter()
+        .flat_map(|source| {
+            let own = source
+                .uses
+                .iter()
+                .filter(|found| found.receiver == Receiver::Own && found.access != Access::Read);
+            own.filter_map(|found| {
+                enclosing_type(index, innermost(index, source.file, found.line)?)
             })
-            .filter(|&node| wanted(node))
-            .collect();
+            .collect::<BTreeSet<u32>>()
+        })
+        .filter(|&node| wanted(node))
+        .collect();
     }
     found.sort_unstable();
     found.dedup();
@@ -226,13 +244,14 @@ fn declared_column(index: &Index, field: &Field, text: &str) -> Option<u32> {
         .next()
 }
 
-/// The files of the languages of a field, or of all, that hold its name, with its uses.
+/// The files `among` all of the languages of a field, or of all, that hold its name, with its uses.
 fn sources(
     index: &Index,
     filter: &Filter,
     root: &Path,
     field: &str,
     language: Option<FileType>,
+    among: impl Fn(u32) -> bool + Sync,
 ) -> Vec<Source> {
     let files = index.derived.files();
     (0..files.len())
@@ -241,7 +260,11 @@ fn sources(
             let record = &files[file];
             let file_type = record.file_type()?;
             let related = language.is_none_or(|language| language.family() == file_type.family());
-            if !related || !filter.file(index, record) || !has_fields(file_type) {
+            if !related
+                || !among(file as u32)
+                || !filter.file(index, record)
+                || !has_fields(file_type)
+            {
                 return None;
             }
             let content = read_source(&root.join(index.string(record.path))).ok()?;
@@ -549,7 +572,7 @@ pub(super) fn remaining(
         return None;
     }
     let language = index.file_of(owner).file_type();
-    let sources = sources(index, filter, root, name, language);
+    let sources = sources(index, filter, root, name, language, |_| true);
     let context = Context::new(index, root, &field, related);
     let mut first: BTreeMap<u32, u32> = BTreeMap::new();
     for source in &sources {
@@ -585,7 +608,7 @@ pub fn render(
         index.derived.incoming(node)
     }));
     related.extend(views_below(index, field.owner));
-    let sources = sources(index, filter, root, &field.name, language);
+    let sources = sources(index, filter, root, &field.name, language, |_| true);
     let context = Context::new(index, root, field, related.clone());
     let mut found: Vec<(u32, u32, FieldUse, Match)> = sources
         .par_iter()
@@ -599,7 +622,7 @@ pub fn render(
             owner: field.owner,
             name: property,
         };
-        let sources = self::sources(index, filter, root, &property.name, language);
+        let sources = self::sources(index, filter, root, &property.name, language, |_| true);
         let context = Context::new(index, root, &property, related);
         found.par_extend(
             sources

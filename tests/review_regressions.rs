@@ -115,7 +115,7 @@ fn exported_aliases_report_ambiguity_and_respect_file_qualification() -> TestRes
 }
 
 #[test]
-fn a_damaged_alias_search_shard_is_not_reported_as_absence() -> TestResult {
+fn damage_to_the_index_never_reads_as_a_missing_export_alias() -> TestResult {
     let work = support::exclusive_dir("export-alias-damaged")?;
     let root = work.join("source");
     let index = work.join("index");
@@ -139,10 +139,19 @@ fn a_damaged_alias_search_shard_is_not_reported_as_absence() -> TestResult {
     assert!(run(&["index"])?.status.success());
     let store = fs::read_dir(&index)?.next().ok_or("missing index")??.path();
     let shard = xxhash_rust::xxh3::xxh3_64(b"a.ts") % 64;
+    // The image holds the exported names, so the facts are not asked.
     fs::write(store.join(format!("facts/{shard:02}")), b"corrupt")?;
-    let output = run(&["show", "MissingAlias", "--read-only"])?;
+    let output = run(&["show", "Shared", "--read-only"])?;
+    assert!(String::from_utf8(output.stdout)?.contains("first"));
+    let image = store.join("derived");
+    let mut bytes = fs::read(&image)?;
+    for byte in bytes.iter_mut().skip(64) {
+        *byte ^= 0x55;
+    }
+    fs::write(&image, bytes)?;
+    let output = run(&["show", "Shared", "--read-only"])?;
+    assert!(!output.status.success());
     assert_ne!(output.status.code(), Some(4));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("fact shard"));
     fs::remove_dir_all(work)?;
     Ok(())
 }

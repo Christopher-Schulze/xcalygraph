@@ -3,7 +3,7 @@
 //! workspace packages from `package.json`, the SvelteKit `$lib` alias, external packages
 //! otherwise.
 
-use super::Ids;
+use super::{Ids, NONE};
 use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::name::Name;
 
@@ -1668,6 +1668,21 @@ impl Index<'_> {
 
     /// Declaration context for a concrete runtime file, never another runtime sibling.
     pub(super) fn js_declaration_module(&self, module: u32) -> Option<u32> {
+        // Asked for every candidate of a name, while the answer depends on the paths alone. Filled
+        // by one thread: a worker that waits for others here could take up a file that waits for
+        // this table.
+        let declarations = self.js_declarations.get_or_init(|| {
+            (0..self.modules.modules.len() as u32)
+                .map(|module| self.find_js_declaration_module(module).unwrap_or(NONE))
+                .collect()
+        });
+        declarations
+            .get(module as usize)
+            .copied()
+            .filter(|&found| found != NONE)
+    }
+
+    fn find_js_declaration_module(&self, module: u32) -> Option<u32> {
         let key = self.modules.modules[module as usize].key.as_str();
         let path = key.strip_prefix("js:")?;
         let (stem, declaration) = if let Some(stem) = path.strip_suffix(".js") {

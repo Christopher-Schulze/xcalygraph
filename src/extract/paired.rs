@@ -1,15 +1,41 @@
 //! Tokens with the partner of every bracket, for the readers of templates and of the code that
 //! renders them.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
+
 use super::fast::lexer::{Tok, Token};
 
 /// Tokens with the partner of every bracket, for readers that jump over groups.
 pub(super) struct Paired<'t> {
     pub(super) text: &'t str,
-    pub(super) tokens: Vec<Token>,
+    pub(super) tokens: Cow<'t, [Token]>,
     /// Index of the other bracket of a pair, the `${` of a template string included; the end for
     /// one that nothing closes, the own index for every other token.
-    pub(super) partner: Vec<u32>,
+    pub(super) partner: Cow<'t, [u32]>,
+}
+
+/// The tokens of one source, read at the first question about it and kept beside it.
+#[derive(Default)]
+pub struct Lexed(OnceCell<Option<(Vec<Token>, Vec<u32>)>>);
+
+impl Lexed {
+    /// `None` from `read`: no lexer for the language.
+    pub(super) fn paired<'t>(
+        &'t self,
+        text: &'t str,
+        read: impl FnOnce() -> Option<Paired<'t>>,
+    ) -> Option<Paired<'t>> {
+        let kept = self.0.get_or_init(|| {
+            read().map(|paired| (paired.tokens.into_owned(), paired.partner.into_owned()))
+        });
+        let (tokens, partner) = kept.as_ref()?;
+        Some(Paired {
+            text,
+            tokens: Cow::Borrowed(tokens),
+            partner: Cow::Borrowed(partner),
+        })
+    }
 }
 
 impl<'t> Paired<'t> {
@@ -41,8 +67,8 @@ impl<'t> Paired<'t> {
         }
         Self {
             text,
-            tokens,
-            partner,
+            tokens: Cow::Owned(tokens),
+            partner: Cow::Owned(partner),
         }
     }
 
@@ -75,6 +101,11 @@ impl<'t> Paired<'t> {
     pub(super) fn line(&self, index: usize) -> u32 {
         let token = self.tokens.get(index).or(self.tokens.last());
         token.map_or(1, |token| token.line)
+    }
+
+    /// The first token on `line` or behind it.
+    pub(super) fn first_from(&self, line: u32) -> usize {
+        self.tokens.partition_point(|token| token.line < line)
     }
 
     pub(super) fn opens(&self, index: usize) -> bool {

@@ -643,3 +643,30 @@ fn fields_of_csharp_are_followed_through_records_and_collections() -> TestResult
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Untyped fields are read from the sources: only from files that can hold their type, and only
+/// from the file that the name gives.
+#[test]
+fn an_untyped_field_is_found_where_its_type_stands() -> TestResult {
+    let root = support::exclusive_dir("untyped-fields")?;
+    let class = |name: &str, field: &str| {
+        format!("class {name}:\n    def fill(self):\n        self.{field} = 1\n")
+    };
+    fs::write(root.join("disk.py"), class("Disk", "volume"))?;
+    fs::write(root.join("tape.py"), class("Tape", "volume"))?;
+    fs::write(root.join("plain.py"), "def f(row):\n    row.volume = 2\n")?;
+
+    let disk = answer(&root, &["show", "Disk.volume"])?;
+    assert!(disk.starts_with("disk.py:3 field Disk.volume"), "{disk}");
+    let both = answer(&root, &["show", "volume"])?;
+    assert!(
+        both.contains("disk.py") && both.contains("tape.py"),
+        "{both}"
+    );
+    // The other file has a field of this name, the named one decides.
+    let tape = answer(&root, &["show", "tape.py::volume"])?;
+    assert!(tape.starts_with("tape.py:3 field Tape.volume"), "{tape}");
+    assert_eq!(answer(&root, &["show", "plain.py::volume"])?, "");
+    assert_eq!(answer(&root, &["show", "Disc.volume"])?, "");
+    Ok(())
+}

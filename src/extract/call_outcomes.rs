@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use super::paired::Lexed;
 use super::test_checks::Reader;
 use crate::domain::filetype::FileType;
 
@@ -18,7 +19,7 @@ const LOOSE: &str = "not awaited";
 /// is the one of the called function.
 pub fn outcome(
     file_type: FileType,
-    source: &str,
+    source: (&str, &Lexed),
     body: Range<u32>,
     line: u32,
     name: &str,
@@ -496,7 +497,15 @@ mod tests {
             (CSharp, "public Task<int> f()", "var x = f().Result;", ""),
         ] {
             let lines = source.lines().count() as u32;
-            let found = outcome(file_type, source, 1..lines + 1, 1, "f", signature).unwrap_or("");
+            let found = outcome(
+                file_type,
+                (source, &Lexed::default()),
+                1..lines + 1,
+                1,
+                "f",
+                signature,
+            )
+            .unwrap_or("");
             if found != expected {
                 wrong.push(format!("{found:?} for {expected:?}: {source}"));
             }

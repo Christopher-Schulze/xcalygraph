@@ -228,7 +228,9 @@ mod section {
     pub const RULE_INPUTS: usize = 25;
     pub const OCCURRENCE_GROUPS: usize = 26;
     pub const OCCURRENCES: usize = 27;
-    pub const COUNT: usize = 28;
+    /// (permuted file, exported name, local name) string ids.
+    pub const EXPORT_ALIASES: usize = 28;
+    pub const COUNT: usize = 29;
     /// Per-segment sections of the image format, after the global slots. The global
     /// SYMBOLS/FORWARD/REVERSE slots stay empty in an image.
     pub const SEG_KINDS: usize = 7;
@@ -305,6 +307,7 @@ struct Built {
     externals: Vec<ExternalRecord>,
     envs: Vec<EnvRecord>,
     fields: Vec<FieldsRecord>,
+    export_aliases: Vec<[u32; 3]>,
     tokens: Vec<TokenRecord>,
     sites: Vec<SiteRecord>,
     occurrence_groups: Vec<OccurrenceGroup>,
@@ -488,6 +491,11 @@ fn build_records(
         })
         .collect();
     drop(std::mem::take(&mut graph.fields));
+    let export_aliases: Vec<[u32; 3]> = graph
+        .export_aliases
+        .iter()
+        .map(|(file, alias, local)| [*file, strings.id(alias), strings.id(local)])
+        .collect();
     let tokens: Vec<TokenRecord> = index
         .tokens
         .iter()
@@ -550,6 +558,7 @@ fn build_records(
         externals,
         envs,
         fields,
+        export_aliases,
         tokens,
         sites,
         occurrence_groups,
@@ -682,6 +691,10 @@ fn permute(mut graph: Graph) -> (Graph, SegmentRanges, Vec<u32>) {
     for fields in &mut graph.fields {
         fields.symbol = new_dense[fields.symbol as usize];
     }
+    for alias in &mut graph.export_aliases {
+        alias.0 = new_file[alias.0 as usize];
+    }
+    graph.export_aliases.sort_by_key(|alias| alias.0);
     for pair in &mut graph.members {
         pair.0 = new_dense[pair.0 as usize];
         pair.1 = new_dense[pair.1 as usize];
@@ -745,6 +758,7 @@ pub fn build_image<R>(
     sections[section::EXTERNALS] = bytemuck::cast_slice(&built.externals);
     sections[section::ENVS] = bytemuck::cast_slice(&built.envs);
     sections[section::FIELDS] = bytemuck::cast_slice(&built.fields);
+    sections[section::EXPORT_ALIASES] = bytemuck::cast_slice(&built.export_aliases);
     sections[section::TOKENS] = bytemuck::cast_slice(&built.tokens);
     sections[section::SITES] = bytemuck::cast_slice(&built.sites);
     sections[section::OCCURRENCE_GROUPS] = bytemuck::cast_slice(&built.occurrence_groups);
@@ -1354,6 +1368,7 @@ impl Derived {
                 .cast::<OccurrenceGroup>(section::OCCURRENCE_GROUPS)
                 .is_some()
             && derived.cast::<FieldsRecord>(section::FIELDS).is_some()
+            && derived.cast::<[u32; 3]>(section::EXPORT_ALIASES).is_some()
             && derived.cast::<TokenRecord>(section::TOKENS).is_some()
             && derived.cast::<LengthRecord>(section::LENGTHS).is_some()
             && derived
@@ -1463,7 +1478,7 @@ impl Derived {
     /// sections. Segment adjacency verifies on access.
     fn verify_open_sections(&self) -> bool {
         use section::SEG_SYMBOLS as SYMBOLS_BY_SEGMENT;
-        const GLOBALS: [usize; 16] = [
+        const GLOBALS: [usize; 17] = [
             section::OCCURRENCE_GROUPS,
             section::STRING_OFFSETS,
             section::FILES,
@@ -1473,6 +1488,7 @@ impl Derived {
             section::ENVS,
             section::SITES,
             section::FIELDS,
+            section::EXPORT_ALIASES,
             section::TOKENS,
             section::LENGTHS,
             section::AVERAGES,
@@ -1899,6 +1915,11 @@ impl Derived {
         self.slice(section::FIELDS)
     }
 
+    /// Names that a file exports for a local declaration: file, exported name, local name.
+    pub fn export_aliases(&self) -> &[[u32; 3]] {
+        self.slice(section::EXPORT_ALIASES)
+    }
+
     /// Physical interface symbols and their canonical symbols, sorted by physical symbol.
     pub fn interface_groups(&self) -> &[[u32; 2]] {
         self.slice(section::INTERFACE_GROUPS)
@@ -2285,6 +2306,7 @@ mod tests {
             externals: Vec::new(),
             envs: Vec::new(),
             fields: Vec::new(),
+            export_aliases: Vec::new(),
             interface_groups: Vec::new(),
             members: vec![(2, 3)],
             stale: Vec::new(),

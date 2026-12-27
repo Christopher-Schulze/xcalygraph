@@ -108,25 +108,27 @@ fn near(index: &Index, name: &str) -> Vec<String> {
         .rsplit_once('.')
         .map(|(owner, _)| format!("{owner}."));
     let mut found: Vec<(usize, f32, String)> = Vec::new();
-    for (node, symbol) in (0u32..).zip(index.derived.symbols_iter()) {
+    let close = index.derived.symbols_where(|symbol| {
         let own = index.string(symbol.name);
-        if own.len().abs_diff(last.len()) > 1 || symbol.kind() == SymKind::Heading {
+        own.len().abs_diff(last.len()) <= 1
+            && symbol.kind() != SymKind::Heading
+            && slips(&last, &own.to_lowercase()) <= 1
+    });
+    for node in close {
+        let Node::Symbol(symbol) = index.node(node) else {
             continue;
-        }
-        let distance = slips(&last, &own.to_lowercase());
-        if distance <= 1 {
-            let place = format!(
-                "{} {}:{}",
-                index.short_label(node),
-                index.path_of(node),
-                symbol.line
-            );
-            let other = owner.as_ref().is_some_and(|owner| {
-                let label = format!(".{}", index.label(node).replace("::", ".").to_lowercase());
-                !label.contains(&format!(".{owner}"))
-            });
-            found.push((usize::from(other), symbol.rank, place));
-        }
+        };
+        let place = format!(
+            "{} {}:{}",
+            index.short_label(node),
+            index.path_of(node),
+            symbol.line
+        );
+        let other = owner.as_ref().is_some_and(|owner| {
+            let label = format!(".{}", index.label(node).replace("::", ".").to_lowercase());
+            !label.contains(&format!(".{owner}"))
+        });
+        found.push((usize::from(other), symbol.rank, place));
     }
     found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
     found.dedup_by(|a, b| a.2 == b.2);
@@ -207,9 +209,9 @@ fn lookup_unfiltered(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
     }
     if let Some((path, symbol)) = name.split_once("::")
         && (path.contains('/') || path.contains('.'))
-        && file_index(index, path).is_some()
+        && let Some(file) = file_index(index, path)
     {
-        return in_file(index, filter, path, symbol);
+        return in_file(index, filter, file, symbol);
     }
     // `.card`, `#top`: a selector is its whole name, the dot separates nothing.
     if name.starts_with(['.', '#']) {
@@ -437,10 +439,7 @@ fn at_line(index: &Index, path: &str, line: u32) -> Vec<u32> {
     vec![innermost.unwrap_or(index.symbol_count() + file)]
 }
 
-fn in_file(index: &Index, filter: &Filter, path: &str, name: &str) -> Vec<u32> {
-    let Some(file) = file_index(index, path) else {
-        return Vec::new();
-    };
+fn in_file(index: &Index, filter: &Filter, file: u32, name: &str) -> Vec<u32> {
     let record = &index.derived.files()[file as usize];
     let normalized = name.replace("::", ".");
     (record.first_symbol..record.first_symbol + record.symbol_count)
@@ -461,65 +460,28 @@ fn in_file(index: &Index, filter: &Filter, path: &str, name: &str) -> Vec<u32> {
 /// Candidate list budget of an ambiguous NAME, lowered by a smaller `-b`.
 pub const AMBIGUITY_BUDGET: usize = 600;
 
-/// The declaration behind `export { local as name }`, only on a miss: scanning the facts costs a
-/// read of every shard.
+/// The declaration behind `export { local as name }`.
 pub fn export_alias(
     index: &Index,
     filter: &Filter,
-    store: &crate::infra::store::Store,
     name: &str,
     json: bool,
     budget: usize,
 ) -> Result<u32, AppError> {
     let name = name.trim();
-    let (path, alias) = match name.split_once("::") {
-        Some((path, alias)) if file_index(index, path).is_some() => {
-            (Some(path.trim_start_matches("./")), alias)
-        }
+    let (file, alias) = match name.split_once("::") {
+        Some((path, alias)) if let Some(file) = file_index(index, path) => (Some(file), alias),
         _ => (None, name),
     };
-    let table = store
-        .read_files()
-        .map_err(|error| AppError::Invalid(format!("cannot read index file records: {error}")))?;
-    let mut expected: Vec<Vec<(&str, u128)>> = vec![Vec::new(); crate::infra::store::SHARDS];
-    for record in table.iter().filter(|record| record.role.is_extracted()) {
-        let shard = crate::infra::store::shard_of(&record.path);
-        expected[shard].push((&record.path, record.hash));
-    }
-    let mut found = Vec::new();
-    for (shard, expected) in expected.iter().enumerate() {
-        // A shard without files answers nothing, and an update never writes it again.
-        if expected.is_empty()
-            || path.is_some_and(|path| crate::infra::store::shard_of(path) != shard)
-        {
-            continue;
-        }
-        let records = store.read_shard(shard).map_err(|error| {
-            AppError::RecoverFacts(format!(
-                "fact shard {shard:02} cannot be read ({error}); run 'silphscope index'"
-            ))
-        })?;
-        let known = records.iter().map(|(path, hash, _)| (path.as_str(), *hash));
-        if !known.eq(expected.iter().copied()) {
-            return Err(AppError::RecoverFacts(format!(
-                "fact shard {shard:02} does not match indexed sources; run 'silphscope index'"
-            )));
-        }
-        for (file, _, facts) in records {
-            if path.is_some_and(|path| path != file) {
-                continue;
-            }
-            for import in &facts.imports {
-                if import.reexport
-                    && import.spec.is_empty()
-                    && import.alias.as_deref() == Some(alias)
-                    && let Some(local) = import.names.first()
-                {
-                    found.extend(in_file(index, filter, &file, local));
-                }
-            }
-        }
-    }
+    let mut found: Vec<u32> = index
+        .derived
+        .export_aliases()
+        .iter()
+        .filter(|&&[at, exported, _]| {
+            file.is_none_or(|file| file == at) && index.string(exported) == alias
+        })
+        .flat_map(|&[at, _, local]| in_file(index, filter, at, index.string(local)))
+        .collect();
     found.sort_unstable();
     one_per_group(index, &mut found);
     resolve_candidates(index, name, json, budget, prefer_definitions(index, found))

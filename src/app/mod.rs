@@ -341,14 +341,7 @@ fn show_one(
     let node = 'node: {
         match query::names::resolve_one(index, filter, name, json, ambiguity) {
             Err(AppError::NoMatch(message)) => {
-                match query::names::export_alias(
-                    index,
-                    filter,
-                    &workspace.store,
-                    name,
-                    json,
-                    ambiguity,
-                ) {
+                match query::names::export_alias(index, filter, name, json, ambiguity) {
                     Err(AppError::NoMatch(_)) => {
                         if let Some(card) = field_card(index, filter, root, name, options, budget) {
                             return card;

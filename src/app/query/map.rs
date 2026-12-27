@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use super::output::{OutputFact, Value, Writer, json_object};
 use super::{Filter, Index, Node};
 use crate::domain::facts::Coverage;
@@ -618,7 +620,7 @@ fn modules(index: &Index, filter: &Filter) -> Vec<MapFact> {
     largest.truncate(MODULE_LINES);
     largest.sort_by(|a, b| a.0.cmp(&b.0));
     let mut lines: Vec<MapFact> = largest
-        .into_iter()
+        .into_par_iter()
         .map(|(name, entry)| MapFact::Module {
             name,
             files: entry.files,

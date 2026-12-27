@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use super::paired::Paired;
+use super::paired::{Lexed, Paired};
 use super::site_guards;
 use crate::domain::filetype::FileType;
 
@@ -47,12 +47,12 @@ pub struct Check {
 /// Reads the call of `name` on `line` of a test with the lines `body`.
 pub fn check(
     file_type: FileType,
-    source: &str,
+    (source, lexed): (&str, &Lexed),
     body: Range<u32>,
     line: u32,
     name: &str,
 ) -> Option<Check> {
-    let reader = Reader::new(file_type, source, body)?;
+    let reader = Reader::new(file_type, (source, lexed), body)?;
     let site = reader.sites(line, name).next()?;
     let reader = reader.narrowed(site)?;
     reader.read(site)
@@ -106,19 +106,24 @@ fn throws(word: &str) -> bool {
 }
 
 impl<'t> Reader<'t> {
-    pub(super) fn new(file_type: FileType, source: &'t str, body: Range<u32>) -> Option<Self> {
-        let lexer = match file_type {
-            #[cfg(feature = "lang-python")]
-            FileType::Python => super::fast::lexer::Lexer::new_py(source.as_bytes()),
-            #[cfg(feature = "lang-ruby")]
-            FileType::Ruby => super::fast::lexer::Lexer::new_rb(source.as_bytes()),
-            _ => site_guards::lexer(file_type, source.as_bytes())?,
-        };
-        let words = Paired::new(source, lexer);
-        let within = (0..words.count()).filter(|&at| body.contains(&words.line(at)));
-        let start = within.clone().next()?;
-        let end = within.max()? + 1;
-        Some(Self {
+    pub(super) fn new(
+        file_type: FileType,
+        (source, lexed): (&'t str, &'t Lexed),
+        body: Range<u32>,
+    ) -> Option<Self> {
+        let words = lexed.paired(source, || {
+            let lexer = match file_type {
+                #[cfg(feature = "lang-python")]
+                FileType::Python => super::fast::lexer::Lexer::new_py(source.as_bytes()),
+                #[cfg(feature = "lang-ruby")]
+                FileType::Ruby => super::fast::lexer::Lexer::new_rb(source.as_bytes()),
+                _ => site_guards::lexer(file_type, source.as_bytes())?,
+            };
+            Some(Paired::new(source, lexer))
+        })?;
+        let start = words.first_from(body.start);
+        let end = words.first_from(body.end);
+        (start < end).then_some(Self {
             words,
             file_type,
             start,
@@ -128,8 +133,9 @@ impl<'t> Reader<'t> {
 
     /// The tokens of a line that spell a name.
     pub(super) fn sites(&self, line: u32, name: &str) -> impl Iterator<Item = usize> {
-        (self.start..self.end)
-            .filter(move |&at| self.words.line(at) == line && self.words.at(at) == name)
+        let from = self.words.first_from(line).max(self.start);
+        let to = self.words.first_from(line.saturating_add(1)).min(self.end);
+        (from..to).filter(move |&at| self.words.at(at) == name)
     }
 
     pub(super) fn at(&self, at: usize) -> &'t str {
@@ -804,7 +810,13 @@ mod tests {
                 })
             });
             let line = line.map_or(1, |at| at as u32 + 1);
-            let found = check(file_type, source, 1..lines + 1, line, "f");
+            let found = check(
+                file_type,
+                (source, &Lexed::default()),
+                1..lines + 1,
+                line,
+                "f",
+            );
             let found = found.map_or("", |check| check.kind.id());
             if found != expected {
                 wrong.push(format!("{found:?} for {expected:?}: {source}"));

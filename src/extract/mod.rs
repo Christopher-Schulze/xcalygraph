@@ -129,6 +129,7 @@ mod narrowing;
 mod ocaml_scopes;
 mod outside_names;
 mod paired;
+pub use paired::Lexed;
 #[cfg(feature = "lang-pascal")]
 mod pascal_values;
 #[cfg(feature = "lang-php")]

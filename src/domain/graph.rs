@@ -260,6 +260,8 @@ pub struct Graph {
     pub externals: Vec<External>,
     pub envs: Vec<EnvSite>,
     pub fields: Vec<FieldList>,
+    /// `export { local as name }` of a file: file, `name`, `local`.
+    pub export_aliases: Vec<(u32, Name, Name)>,
     /// (physical interface symbol, canonical symbol) pairs, sorted by physical symbol.
     pub interface_groups: Vec<(u32, u32)>,
     /// (type, member) pairs: methods and associated items of each type, sorted.

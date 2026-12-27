@@ -101,7 +101,9 @@ fn top_level(text: &str, wanted: u8) -> impl Iterator<Item = usize> + '_ {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut quote = None;
-    (0..bytes.len()).filter(move |&index| {
+    // Most types hold no such sign at all, and one byte search tells.
+    let last = memchr::memrchr(wanted, bytes).map_or(0, |at| at + 1);
+    (0..last).filter(move |&index| {
         let byte = bytes[index];
         if let Some(open) = quote {
             if byte == open {

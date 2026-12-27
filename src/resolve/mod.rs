@@ -101,7 +101,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 297;
+pub const RESOLVE_VERSION: u32 = 299;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -208,6 +208,8 @@ struct Index<'a> {
     python_files: Vec<std::sync::OnceLock<python_types::PythonFile<'a>>>,
     /// The modules that the imports of a JavaScript file lead to, found at the first question.
     js_reached: Vec<std::sync::OnceLock<HashSet<u32>>>,
+    /// Per module its declaration file, see [`Index::js_declaration_module`].
+    js_declarations: std::sync::OnceLock<Box<[u32]>>,
     ruby: std::sync::OnceLock<ruby::RubyClasses<'a>>,
     robot: std::sync::OnceLock<robot::Robot>,
     apex: std::sync::OnceLock<apex::Apex<'a>>,
@@ -939,6 +941,7 @@ impl<'a> Index<'a> {
                 })
                 .collect(),
             by_module: HashMap::default(),
+            js_declarations: std::sync::OnceLock::new(),
             ruby: std::sync::OnceLock::new(),
             robot: std::sync::OnceLock::new(),
             apex: std::sync::OnceLock::new(),
@@ -2206,8 +2209,29 @@ impl<'a> Index<'a> {
             .collect()
     }
 
-    /// Resolves a type name as written in `file` (`T`, `pkg.T`, `a::b::T`, `Self`).
+    /// Resolves a type name as written in `file` (`T`, `pkg.T`, `a::b::T`, `Self`). A file asks
+    /// for the same few types at most of its references.
     fn resolve_type(
+        &self,
+        file: u32,
+        imports: Option<&Imports>,
+        scope: Option<u32>,
+        name: &str,
+    ) -> Option<(Ids, Confidence)> {
+        // Imports narrowed for one place give answers for that place only.
+        let own = imports.is_none_or(|imports| {
+            let whole = self.file_imports.get(file as usize);
+            whole.is_some_and(|whole| std::ptr::eq(whole, imports))
+        });
+        if !own || !RESOLVING.get() {
+            return self.resolve_type_name(file, imports, scope, name);
+        }
+        known::text_remembered(&NAMED_TYPES, (file, scope.unwrap_or(NONE)), name, || {
+            self.resolve_type_name(file, imports, scope, name)
+        })
+    }
+
+    fn resolve_type_name(
         &self,
         file: u32,
         imports: Option<&Imports>,
@@ -9487,6 +9511,16 @@ impl<'a> Index<'a> {
                     source: u32::from(def.source as u8),
                 });
             }
+            for import in &facts.imports {
+                if import.reexport
+                    && import.spec.is_empty()
+                    && let Some(alias) = &import.alias
+                    && let Some(local) = import.names.first()
+                {
+                    let alias = Name::new(alias);
+                    graph.export_aliases.push((file as u32, alias, *local));
+                }
+            }
             for fields in &facts.fields {
                 graph.fields.push(FieldList {
                     symbol: base + fields.owner,
@@ -9699,6 +9733,12 @@ impl Drop for DepthGuard {
     }
 }
 
+thread_local! {
+    /// See `Index::resolve_type`.
+    static NAMED_TYPES: std::cell::RefCell<known::Texts<Option<(Ids, Confidence)>>> =
+        std::cell::RefCell::default();
+}
+
 /// See `Index::bound_type`.
 type BoundType = Option<Option<(Ids, Confidence)>>;
 /// File, binding and scope.
@@ -9736,6 +9776,7 @@ impl Drop for FileMemory {
     fn drop(&mut self) {
         RESOLVING.set(false);
         known::clear(&BOUND_TYPES);
+        NAMED_TYPES.with_borrow_mut(HashMap::clear);
         #[cfg(feature = "lang-typescript")]
         known::clear(&BOUND_NARROWINGS);
         python_types::forget();
@@ -9790,7 +9831,10 @@ fn name_key(name: &str) -> u32 {
 fn same_key<'n>(order: &'n [(u32, u32)], name: &str) -> &'n [(u32, u32)] {
     let key = name_key(name);
     let named = &order[order.partition_point(|&(other, _)| other < key)..];
-    &named[..named.partition_point(|&(other, _)| other == key)]
+    // Mostly none or a few: only a name of many places needs a second search.
+    let few = named.len().min(SCANNED_RECORDS);
+    let end = named[..few].iter().position(|&(other, _)| other != key);
+    &named[..end.unwrap_or_else(|| named.partition_point(|&(other, _)| other == key))]
 }
 
 /// A name inside more tests than this keeps its declared type.

@@ -6,6 +6,8 @@ use crate::extract::test_checks::{Check, check};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use super::creation::{self, CREATING};
 use super::output::{Value, Writer};
 use super::{Filter, Index, Node};
@@ -1103,7 +1105,7 @@ fn failure(
         Node::File(_) => 1..u32::MAX,
     };
     let file_type = index.file_of(caller).file_type()?;
-    let source = writer.source(index.path_of(caller))?;
+    let source = writer.lexed(index.path_of(caller))?;
     let mut found = lines
         .iter()
         .map(|&line| outcome(file_type, source, body.clone(), line, name, signature));
@@ -1147,6 +1149,40 @@ pub(super) fn condition_of_all(
     condition(index, writer, user, used, edge.line, &lines)
 }
 
+/// Asks `read` about uses in many places: files in parallel, each file read once. The answers
+/// come in the order of `asked`.
+pub(super) fn in_each_file<T: Send>(
+    index: &Index,
+    root: &Path,
+    asked: &[(u32, u32, EdgeRecord)],
+    read: impl Fn(&mut Writer, (u32, u32), &EdgeRecord) -> Option<T> + Sync,
+) -> Vec<Option<T>> {
+    let mut by_file: Vec<(u32, usize)> = asked
+        .iter()
+        .enumerate()
+        .map(|(at, &(user, _, _))| (index.file_index_of(user), at))
+        .collect();
+    by_file.sort_unstable();
+    let files: Vec<&[(u32, usize)]> = by_file.chunk_by(|a, b| a.0 == b.0).collect();
+    let found: Vec<(usize, Option<T>)> = files
+        .into_par_iter()
+        .flat_map_iter(|uses| {
+            let mut reader = Writer::new(false, 0);
+            reader.read_sources(root);
+            let answers = uses.iter().map(|&(_, at)| {
+                let (user, used, edge) = &asked[at];
+                (at, read(&mut reader, (*user, *used), edge))
+            });
+            answers.collect::<Vec<_>>()
+        })
+        .collect();
+    let mut answers: Vec<Option<T>> = asked.iter().map(|_| None).collect();
+    for (at, answer) in found {
+        answers[at] = answer;
+    }
+    answers
+}
+
 /// What a test does with the function it calls: the strongest of its lines counts.
 fn test_check(
     index: &Index,
@@ -1165,7 +1201,7 @@ fn test_check(
     };
     let file_type = index.file_of(test).file_type()?;
     let name = index.string(used.name);
-    let source = writer.source(index.path_of(test))?;
+    let source = writer.lexed(index.path_of(test))?;
     let repeats = repeats.iter().filter_map(|&line| u32::try_from(line).ok());
     std::iter::once(line)
         .chain(repeats)

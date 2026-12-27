@@ -4,7 +4,7 @@ mod arguments;
 mod go;
 mod left;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::output::{Value, Writer};
@@ -191,40 +191,17 @@ fn co_changed(
     let Some(history) = history else {
         return Vec::new();
     };
-    let target_paths: BTreeSet<&str> = targets.iter().map(|&node| index.path_of(node)).collect();
-    let mut linked: BTreeSet<&str> = BTreeSet::new();
-    for &node in targets {
-        let file = index.file_index_of(node);
-        let start = index.symbol_count();
-        let owned = index.derived.files()[file as usize];
-        let first = owned.first_symbol;
-        let nodes = (first..first + owned.symbol_count).chain(std::iter::once(start + file));
-        for member in nodes {
-            for edge in index
-                .derived
-                .outgoing(member)
-                .iter()
-                .chain(index.derived.incoming(member))
-            {
-                linked.insert(index.path_of(edge.node));
-            }
-        }
-    }
-    let files: BTreeSet<&str> = index
-        .derived
-        .files()
+    let targets: BTreeSet<u32> = targets
         .iter()
-        .filter(|file| filter.file(index, file))
-        .map(|file| index.string(file.path))
+        .map(|&node| index.file_index_of(node))
         .collect();
+    let files = index.derived.files();
+    let path = |file: u32| index.string(files[file as usize].path);
+    let target_paths: BTreeSet<&str> = targets.iter().map(|&file| path(file)).collect();
     let mut found: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
     for (left, right, shared) in &history.co_change {
         for (target, other) in [(left, right), (right, left)] {
-            if target_paths.contains(target.as_str())
-                && !target_paths.contains(other.as_str())
-                && !linked.contains(other.as_str())
-                && files.contains(other.as_str())
-            {
+            if target_paths.contains(target.as_str()) && !target_paths.contains(other.as_str()) {
                 let commits = history.churn.get(target).copied().unwrap_or(*shared);
                 let entry = found.entry(other).or_default();
                 if *shared > entry.0 {
@@ -233,6 +210,25 @@ fn co_changed(
             }
         }
     }
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let mut linked: HashSet<u32> = HashSet::new();
+    for &file in &targets {
+        let owned = &files[file as usize];
+        let symbols = owned.first_symbol..owned.first_symbol + owned.symbol_count;
+        for member in symbols.chain(std::iter::once(index.symbol_count() + file)) {
+            let edges = index.derived.outgoing(member).iter();
+            let edges = edges.chain(index.derived.incoming(member));
+            linked.extend(edges.map(|edge| index.file_index_of(edge.node)));
+        }
+    }
+    let unlinked: HashSet<&str> = (0..files.len() as u32)
+        .filter(|&file| found.contains_key(path(file)) && !linked.contains(&file))
+        .filter(|&file| filter.file(index, &files[file as usize]))
+        .map(path)
+        .collect();
+    found.retain(|other, _| unlinked.contains(other));
     let mut ordered: Vec<(String, u32, u32)> = found
         .into_iter()
         .map(|(path, (shared, commits))| (path.to_owned(), shared, commits))
@@ -1818,11 +1814,11 @@ fn render(
     }
     // Whoever imports a named file depends on it, whatever it uses of it. A file whose use is
     // already listed is not repeated.
-    let mut listed: BTreeSet<&str> = affected
+    let mut listed: HashSet<u32> = affected
         .iter()
         .map(|&(_, node, _)| node)
         .chain(tests.keys().copied())
-        .map(|node| index.path_of(node))
+        .map(|node| index.file_index_of(node))
         .collect();
     for target in targets
         .iter()
@@ -1833,7 +1829,7 @@ fn render(
                 || !filter.edge(edge)
                 || target_nodes.contains(&edge.node)
                 || !filter.includes(index, edge.node)
-                || !listed.insert(index.path_of(edge.node))
+                || !listed.insert(index.file_index_of(edge.node))
             {
                 continue;
             }
@@ -1947,6 +1943,27 @@ fn render(
             !tests.is_empty(),
         );
     }
+    // Under which condition each direct caller gets to the one changed thing it calls.
+    let calls: Vec<(u32, u32, EdgeRecord)> = affected
+        .iter()
+        .take(cap(AFFECTED_LINES))
+        .filter(|(depth, node, _)| *depth == 1 && !also.contains_key(node))
+        .filter_map(|(_, node, _)| match reason.get(node) {
+            Some(Reason::Edge(used, edge)) if edge.kind() == EdgeKind::Calls => {
+                Some((*node, *used, *edge))
+            }
+            _ => None,
+        })
+        .collect();
+    let conditions =
+        super::show::in_each_file(index, options.root, &calls, |reader, pair, edge| {
+            super::show::condition_of_all(index, reader, pair, edge)
+        });
+    let mut conditions: HashMap<u32, String> = calls
+        .iter()
+        .zip(conditions)
+        .filter_map(|((node, _, _), condition)| Some((*node, condition?)))
+        .collect();
     for (shown, (depth, node, exact)) in affected.iter().enumerate() {
         if shown >= cap(AFFECTED_LINES) {
             more(&mut writer, affected.len() - shown, "affected");
@@ -1974,11 +1991,7 @@ fn render(
                     return (gone.line, EdgeKind::Calls, Some(gone.name.clone()), None);
                 }
             };
-            let calls = edge.kind() == EdgeKind::Calls;
-            let single = *depth == 1 && !also.contains_key(node);
-            let when = (calls && single)
-                .then(|| super::show::condition_of_all(index, &mut writer, (*node, used), edge))
-                .flatten();
+            let when = conditions.remove(node);
             let named = *depth > 1 || target_nodes.len() > 1;
             let used = named.then(|| index.short_label(used).into_owned());
             (edge.line, edge.kind(), used, when)
@@ -2086,16 +2099,27 @@ fn render(
     }
     // The tests that check the change come first, then those that only need it to succeed, that
     // say nothing, and those that reach it through others.
+    let calls: Vec<(u32, u32, EdgeRecord)> = tests
+        .keys()
+        .take(CHECKED_TESTS)
+        .flat_map(|test| {
+            let calls = direct.get(test).into_iter().flatten().take(CHECKED_CALLS);
+            calls.map(|(used, edge)| (*test, *used, *edge))
+        })
+        .collect();
+    let found = super::show::in_each_file(index, options.root, &calls, |reader, pair, edge| {
+        super::show::check_of_all(index, reader, pair, edge)
+    });
+    let mut checks: HashMap<u32, Check> = HashMap::new();
+    for ((test, _, _), check) in calls.iter().zip(found) {
+        if let Some(check) = check {
+            let best = checks.entry(*test).or_insert(check);
+            *best = check.min(*best);
+        }
+    }
     let mut listed: Vec<(u8, u32, bool, Option<Check>)> = Vec::with_capacity(tests.len());
     for (&test, &exact) in &tests {
-        let calls = direct.get(&test).into_iter().flatten().take(CHECKED_CALLS);
-        let read = listed.len() < CHECKED_TESTS;
-        let check = calls
-            .filter(|_| read)
-            .filter_map(|(used, edge)| {
-                super::show::check_of_all(index, &mut writer, (test, *used), edge)
-            })
-            .min();
+        let check = checks.get(&test).copied();
         let order = match check.map(|check| check.kind) {
             _ if misfits.contains_key(&test) => 0,
             Some(Kind::Result | Kind::Error | Kind::Receiver) => 0,
