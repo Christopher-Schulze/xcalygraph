@@ -58,7 +58,10 @@ fn flags(definition: &Definition, context: &FileContext) -> u8 {
 fn builtin(name: &str) -> bool {
     matches!(
         name,
-        "puts"
+        "__FILE__"
+            | "__LINE__"
+            | "__ENCODING__"
+            | "puts"
             | "print"
             | "p"
             | "pp"

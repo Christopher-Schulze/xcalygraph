@@ -33,6 +33,8 @@ pub mod php;
 pub mod python;
 #[cfg(feature = "lang-ruby")]
 pub mod ruby;
+#[cfg(feature = "lang-ruby")]
+mod ruby_tokens;
 #[cfg(feature = "lang-rust")]
 pub mod rust;
 #[cfg(feature = "lang-swift")]
@@ -163,7 +165,7 @@ fn reader_starts() {
 }
 
 /// Notes a reference that the grammar loses, so a test does not compare it.
-#[cfg(feature = "lang-swift")]
+#[cfg(any(feature = "lang-ruby", feature = "lang-swift"))]
 fn beyond_grammar_at(_byte: usize) {
     #[cfg(test)]
     BEYOND_AT.with_borrow_mut(|places| places.push(_byte as u32));

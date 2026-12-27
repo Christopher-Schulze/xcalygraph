@@ -18,8 +18,9 @@
   (#any-of? @_mixin "include" "extend" "prepend")) @reference.implement
 
 (call
+  !receiver
   method: (identifier) @_require
-  arguments: (argument_list (string (string_content) @import.path))
+  arguments: (argument_list (string . (string_content) @import.path .))
   (#any-of? @_require "require" "require_relative" "load")) @import
 
 (call !receiver method: (identifier) @name) @reference.call
@@ -48,6 +49,19 @@
 (splat_parameter name: (identifier) @local)
 (hash_splat_parameter name: (identifier) @local)
 (block_parameter name: (identifier) @local)
+(destructured_parameter (identifier) @local)
+(left_assignment_list (identifier) @local)
+(rest_assignment (identifier) @local)
+(destructured_left_assignment (identifier) @local)
+(exception_variable (identifier) @local)
+(for pattern: (identifier) @local)
+(in_clause pattern: (identifier) @local)
+(as_pattern name: (identifier) @local)
+(array_pattern (identifier) @local)
+(find_pattern (identifier) @local)
+(keyword_pattern value: (identifier) @local)
+(keyword_pattern key: (hash_key_symbol) @local !value)
+(alternative_pattern (identifier) @local)
 ((identifier) @name @reference.call (#match? @name "[?!]$"))
 (scope_resolution scope: (_) @qualifier name: (constant) @name) @reference.type
 (constant) @name @reference.type
@@ -56,11 +70,11 @@
   left: (identifier) @binding.name
   right: (call receiver: [(constant) (scope_resolution)] @binding.ctor method: (identifier) @_new (#eq? @_new "new"))) @binding
 
-(element_reference object: (constant) @_env (string (string_content) @env.name) (#eq? @_env "ENV")) @env
+(element_reference object: (constant) @_env (string . (string_content) @env.name .) (#eq? @_env "ENV")) @env
 (call
   receiver: (constant) @_env
   method: (identifier) @_fetch
-  arguments: (argument_list . (string (string_content) @env.name))
+  arguments: (argument_list . (string . (string_content) @env.name .))
   (#eq? @_env "ENV")
   (#any-of? @_fetch "fetch" "key?")) @env
 

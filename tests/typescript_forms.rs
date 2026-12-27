@@ -140,3 +140,26 @@ fn swift_properties_and_cases_are_found() -> TestResult {
     );
     Ok(())
 }
+
+/// The first method of a class keeps its comment, a call in the lines of a text counts, and
+/// names of a list, a `rescue` or a pattern are variables and no calls.
+#[test]
+fn ruby_comments_texts_and_names_are_read() -> TestResult {
+    let root = support::exclusive_dir("ruby-forms")?;
+    fs::write(
+        root.join("store.rb"),
+        "class Store\n  # Loads one row.\n  def load(id)\n    first, second = pair(id)\n    use(first)\n    sql = <<~SQL\n      SELECT #{limit(id)}\n    SQL\n    run(sql)\n  rescue KeyError => problem\n    use(problem)\n  end\n\n  def limit(id) = id\n  def first = 1\n  def problem = 2\n  def pair(id) = [id, id]\n  def use(row) = row\n  def run(sql) = sql\nend\n",
+    )?;
+    let card = answer(&root, &["show", "Store.load"])?;
+    assert!(card.contains("Loads one row."), "{card}");
+    let limit = answer(&root, &["show", "Store.limit"])?;
+    assert!(
+        limit.contains("< Store.load ") || limit.contains("< load "),
+        "{limit}"
+    );
+    for name in ["Store.first", "Store.problem"] {
+        let card = answer(&root, &["show", name])?;
+        assert!(!card.contains("< "), "{card}");
+    }
+    Ok(())
+}

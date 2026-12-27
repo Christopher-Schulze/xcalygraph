@@ -4793,7 +4793,9 @@ fn type_argument_count(name: Node) -> u8 {
             let mut inner = list.walk();
             list.named_children(&mut inner)
                 .filter(|argument| {
-                    !argument.kind().contains("comment") && argument.kind() != "attribute_item"
+                    // The lines of a Ruby `<<~SQL` stand among the arguments and are none.
+                    !argument.kind().contains("comment")
+                        && !["attribute_item", "heredoc_body"].contains(&argument.kind())
                 })
                 .count()
         });
@@ -4872,7 +4874,9 @@ fn arity(call: Node) -> u8 {
             let mut inner = list.walk();
             list.named_children(&mut inner)
                 .filter(|argument| {
-                    !argument.kind().contains("comment") && argument.kind() != "attribute_item"
+                    // The lines of a Ruby `<<~SQL` stand among the arguments and are none.
+                    !argument.kind().contains("comment")
+                        && !["attribute_item", "heredoc_body"].contains(&argument.kind())
                 })
                 .count()
         })
@@ -6886,7 +6890,14 @@ fn doc_comment(node: Node, source: &[u8], python: bool) -> String {
     // A comment in front of the first statement of a block stands outside the statement list.
     let mut current = anchor.prev_named_sibling().or_else(|| {
         let list = anchor.parent()?;
-        (list.kind() == "statement_list" || python && list.kind() == "block")
+        let lists = [
+            "statement_list",
+            "statements",
+            "body_statement",
+            "block_body",
+            "then",
+        ];
+        (lists.contains(&list.kind()) || python && list.kind() == "block")
             .then(|| list.prev_named_sibling())?
     });
     while let Some(sibling) = current {
