@@ -407,11 +407,15 @@ fn string_literals<'a>(text: &'a str, root: Option<Node<'_>>) -> Vec<(usize, &'a
 
 /// The statements in the strings of a file that a token reader has read.
 #[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-dart",
     feature = "lang-elixir",
     feature = "lang-julia",
     feature = "lang-kotlin",
+    feature = "lang-lua",
     feature = "lang-ruby",
-    feature = "lang-swift"
+    feature = "lang-swift",
+    feature = "lang-zig"
 ))]
 pub(in crate::extract) fn embedded_outside(
     text: &str,

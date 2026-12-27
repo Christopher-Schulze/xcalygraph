@@ -252,7 +252,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 349;
+const EXTRACTION_VERSION: u32 = 350;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -732,6 +732,54 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
                 #[cfg(feature = "lang-kotlin")]
                 if pack.file_type == FileType::Kotlin
                     && let Some(parsed) = fast::kotlin::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-csharp")]
+                if pack.file_type == FileType::CSharp
+                    && let Some(parsed) = fast::csharp::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-dart")]
+                if pack.file_type == FileType::Dart
+                    && let Some(parsed) = fast::dart::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-lua")]
+                if pack.file_type == FileType::Lua
+                    && let Some(parsed) = fast::lua::extract(
+                        &record.path,
+                        content,
+                        capture_identities,
+                        capture_sql,
+                        &pack.hooks,
+                    )
+                {
+                    return parsed;
+                }
+                #[cfg(feature = "lang-zig")]
+                if pack.file_type == FileType::Zig
+                    && let Some(parsed) = fast::zig::extract(
                         &record.path,
                         content,
                         capture_identities,

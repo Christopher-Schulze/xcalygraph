@@ -179,3 +179,63 @@ fn erlang_modules_and_comments_are_read() -> TestResult {
     assert!(card.contains("Loads one row."), "{card}");
     Ok(())
 }
+
+/// `x is Row` uses the type, and the receiver behind `??` is the last operand alone.
+#[test]
+fn csharp_type_tests_and_receivers_are_read() -> TestResult {
+    let root = support::exclusive_dir("csharp-forms")?;
+    fs::write(
+        root.join("Shop.cs"),
+        "class Row { }\nclass Store {\n  public string Load() { return null; }\n}\nclass Other {\n  public string Load() { return null; }\n}\nclass Shop {\n  bool Check(object o) { return o is Row; }\n  string Name(string old, Store store) { return old ?? store?.Load(); }\n}\n",
+    )?;
+    let card = answer(&root, &["show", "Row"])?;
+    assert!(card.contains("< Shop.Check "), "{card}");
+    let card = answer(&root, &["show", "Store.Load"])?;
+    assert!(card.contains("< Shop.Name "), "{card}");
+    let other = answer(&root, &["show", "Other.Load"])?;
+    assert!(!other.contains("< Shop.Name "), "{other}");
+    Ok(())
+}
+
+/// A library that is loaded on demand is imported like any other.
+#[test]
+fn dart_deferred_imports_reach_their_library() -> TestResult {
+    let root = support::exclusive_dir("dart-deferred")?;
+    fs::write(root.join("rows.dart"), "void load() {}\n")?;
+    fs::write(
+        root.join("main.dart"),
+        "import 'rows.dart' deferred as rows;\nFuture<void> open() async {\n  await rows.loadLibrary();\n  rows.load();\n}\n",
+    )?;
+    let card = answer(&root, &["show", "load"])?;
+    assert!(card.contains("< open "), "{card}");
+    Ok(())
+}
+
+/// `var total: Size = first;` declares `total`, neither `Size` nor `first`.
+#[test]
+fn zig_declarations_keep_their_name() -> TestResult {
+    let root = support::exclusive_dir("zig-names")?;
+    fs::write(
+        root.join("main.zig"),
+        "const Size = u32;\nconst first: Size = 1;\nvar total: Size = first;\npub fn sum() Size {\n    return total;\n}\n",
+    )?;
+    let card = answer(&root, &["show", "total"])?;
+    assert!(card.contains("main.zig:3"), "{card}");
+    assert!(card.contains("< sum "), "{card}");
+    Ok(())
+}
+
+/// Luau exports values by a word of its own.
+#[test]
+fn luau_exports_are_symbols() -> TestResult {
+    let root = support::exclusive_dir("luau-exports")?;
+    fs::write(
+        root.join("rows.luau"),
+        "export const LIMIT: number = 5\nexport function open(id: number): number\n  if const row = id then return row + LIMIT end\n  return LIMIT\nend\n",
+    )?;
+    let card = answer(&root, &["show", "open"])?;
+    assert!(card.contains("rows.luau:2"), "{card}");
+    let card = answer(&root, &["show", "LIMIT"])?;
+    assert!(card.contains("rows.luau:1"), "{card}");
+    Ok(())
+}

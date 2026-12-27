@@ -22,7 +22,10 @@ pub static PACK: Pack = Pack {
     language,
     query: include_str!("../queries/lua.scm"),
     hooks: Hooks {
-        exported: |definition| !definition.text.trim_start().starts_with("local"),
+        exported: |definition| {
+            let text = definition.text.trim_start();
+            !text.starts_with("local") && !text.starts_with("const ")
+        },
         signature_prefix: |_, _| "",
         flags: |_, _| 0,
         expand_import: ImportExpansion::Text(engine::single_import),
@@ -69,6 +72,164 @@ pub fn head_end(node: tree_sitter::Node) -> Option<usize> {
         .map(|parameters| parameters.end_byte())
 }
 
+/// A value that a name gets, as far as later uses of the name depend on it.
+#[derive(Clone, Copy)]
+pub(in crate::extract) enum Given<'a> {
+    Name(&'a str),
+    /// `row.open`
+    Member(&'a str, &'a str),
+    /// `require "rows"`
+    Loaded(&'a str),
+    /// `require("rows").open`
+    LoadedMember(&'a str, &'a str),
+    /// `Row(1)`
+    Made(&'a str),
+    /// `rows.new(1)`
+    MadeMember(&'a str, &'a str),
+    /// `require("rows").new(1)`
+    MadeLoaded(&'a str, &'a str),
+    Function,
+    Other,
+}
+
+/// What gets a value: the left side of `=` or the name of a function.
+#[derive(Clone, Copy)]
+pub(in crate::extract) enum Target<'a> {
+    Name(&'a str),
+    /// `table.field`, with the table when it is a plain name.
+    Member(Option<&'a str>, &'a str),
+    Other,
+}
+
+/// What a file does to its names, in the order of the scopes; the numbers are source bytes.
+pub(in crate::extract) enum Step<'a> {
+    /// `function name`, in front of its [`Step::Function`].
+    Declared {
+        start: usize,
+        name_end: usize,
+        local: bool,
+        target: Target<'a>,
+    },
+    /// The start of a function, and its end.
+    Function(usize),
+    FunctionEnd(usize),
+    /// `if` and `while`
+    Branch,
+    BranchEnd(usize),
+    /// The start of `elseif` (false) or `else` (true).
+    Arm(usize, bool),
+    /// `for` and `repeat`, which hold names of their own.
+    Loop,
+    LoopEnd(usize),
+    /// The statements of a body, except those of `repeat`.
+    Block,
+    BlockEnd(usize),
+    /// Parameters or the names of `for .. in`, and the end of their list or head.
+    Names(smallvec::SmallVec<[&'a str; 4]>, usize),
+    /// The name of `for i = 1, 2`, and the end of that head.
+    Counter(&'a str, usize),
+    Assign {
+        start: usize,
+        end: usize,
+        local: bool,
+        pairs: smallvec::SmallVec<[(Target<'a>, Given<'a>); 1]>,
+    },
+}
+
+/// Binds the uses of a file that was read without a syntax tree. `returned` is the start of the
+/// `return` that ends the file and the name behind it.
+pub(in crate::extract) fn bind<'a>(
+    source: &'a [u8],
+    parsed: &'a mut engine::Parsed,
+    returned: Option<(usize, Option<&'a str>)>,
+    steps: Vec<Step<'a>>,
+) {
+    if let Some((start, _)) = returned {
+        mark_returned_functions(parsed, start);
+    }
+    let returned = returned.and_then(|(_, name)| name);
+    let Some(mut pass) = Scopes::new(source, parsed, returned) else {
+        return;
+    };
+    let mut frames = Vec::new();
+    for step in steps {
+        match step {
+            Step::Declared {
+                start,
+                name_end,
+                local,
+                target,
+            } => pass.declared(start, name_end, local, target),
+            Step::Function(start) => {
+                pass.advance(start);
+                pass.closures.push(pass.locals.len());
+                pass.flow.enter();
+                frames.push(pass.locals.len());
+            }
+            Step::Branch => pass.flow.enter(),
+            Step::Arm(start, last) => {
+                pass.advance(start);
+                pass.flow.next_arm(last);
+            }
+            Step::Loop => {
+                pass.flow.enter();
+                frames.push(pass.locals.len());
+            }
+            Step::Block => frames.push(pass.locals.len()),
+            Step::BranchEnd(end) => {
+                pass.advance(end);
+                pass.flow.path.pop();
+            }
+            Step::BlockEnd(end) | Step::LoopEnd(end) | Step::FunctionEnd(end) => {
+                pass.advance(end);
+                if let Some(start) = frames.pop() {
+                    pass.leave(start);
+                }
+                if !matches!(step, Step::BlockEnd(_)) {
+                    pass.flow.path.pop();
+                }
+                if matches!(step, Step::FunctionEnd(_)) {
+                    pass.closures.pop();
+                }
+            }
+            Step::Names(names, end) => {
+                pass.advance(end);
+                for name in names {
+                    pass.parameter(name);
+                }
+            }
+            Step::Counter(name, end) => {
+                pass.advance(end);
+                pass.local(name, Name::default());
+            }
+            Step::Assign {
+                start,
+                end,
+                local,
+                pairs,
+            } => pass.assign(start, end, local, &pairs),
+        }
+    }
+    pass.advance(source.len());
+    pass.leave(0);
+}
+
+/// The table that a file returns names its functions for others, not for the file itself.
+fn mark_returned_functions(parsed: &mut engine::Parsed, returned: usize) {
+    let first = parsed.spans.partition_point(|&(start, _)| start < returned);
+    for symbol in parsed.facts.symbols.iter_mut().skip(first) {
+        if symbol.parent.is_none()
+            && symbol.kind() == facts::SymKind::Fn
+            && symbol
+                .signature
+                .strip_prefix(symbol.name.as_str())
+                .is_some_and(|rest| rest.starts_with(" = function"))
+        {
+            symbol.signature = format!("{{ {} }}", symbol.signature).into();
+        }
+    }
+}
+
 /// Visit binding boundaries in source order using the existing parse tree.
 /// Only uses of lexical locals need a stored fact. The variable stack dies here.
 pub fn scope_bindings(
@@ -77,7 +238,6 @@ pub fn scope_bindings(
     parsed: &mut engine::Parsed,
     _: bool,
 ) {
-    let facts = &mut parsed.facts;
     let returned = root
         .named_child(root.named_child_count().saturating_sub(1) as u32)
         .filter(|n| n.kind() == "return_statement")
@@ -85,42 +245,14 @@ pub fn scope_bindings(
         .and_then(|values| values.named_child(0))
         .filter(|id| id.kind() == "identifier")
         .and_then(|id| id.utf8_text(source).ok());
-    // The table that a file returns names its functions for others, not for the file itself.
     let returns = root
         .named_child(root.named_child_count().saturating_sub(1) as u32)
         .filter(|last| last.kind() == "return_statement");
     if let Some(last) = returns {
-        let first = parsed
-            .spans
-            .partition_point(|&(start, _)| start < last.start_byte());
-        for symbol in facts.symbols.iter_mut().skip(first) {
-            if symbol.parent.is_none()
-                && symbol.kind() == facts::SymKind::Fn
-                && symbol
-                    .signature
-                    .strip_prefix(symbol.name.as_str())
-                    .is_some_and(|rest| rest.starts_with(" = function"))
-            {
-                symbol.signature = format!("{{ {} }}", symbol.signature).into();
-            }
-        }
+        mark_returned_functions(parsed, last.start_byte());
     }
-    if facts.refs.is_empty() && returned.is_none() {
+    let Some(mut pass) = Scopes::new(source, parsed, returned) else {
         return;
-    }
-    facts.refs.sort_by_key(|reference| reference.byte);
-    let mut pass = Scopes {
-        source,
-        refs: &mut facts.refs,
-        symbols: &mut facts.symbols,
-        returned,
-        position: 0,
-        spans: &parsed.spans,
-        symbol: 0,
-        active: crate::domain::hash::FastMap::default(),
-        locals: Vec::new(),
-        flow: Flow::default(),
-        closures: Vec::new(),
     };
     let mut cursor = root.walk();
     let mut frames = vec![("chunk", 0)];
@@ -396,6 +528,32 @@ struct Scopes<'a> {
 }
 
 impl<'a> Scopes<'a> {
+    /// `None` when the file uses and returns no name.
+    fn new(
+        source: &'a [u8],
+        parsed: &'a mut engine::Parsed,
+        returned: Option<&'a str>,
+    ) -> Option<Self> {
+        let facts = &mut parsed.facts;
+        if facts.refs.is_empty() && returned.is_none() {
+            return None;
+        }
+        facts.refs.sort_by_key(|reference| reference.byte);
+        Some(Scopes {
+            source,
+            refs: &mut facts.refs,
+            symbols: &mut facts.symbols,
+            returned,
+            position: 0,
+            spans: &parsed.spans,
+            symbol: 0,
+            active: crate::domain::hash::FastMap::default(),
+            locals: Vec::new(),
+            flow: Flow::default(),
+            closures: Vec::new(),
+        })
+    }
+
     fn advance(&mut self, boundary: usize) {
         while let Some(reference) = self.refs.get_mut(self.position) {
             if reference.byte as usize >= boundary {
@@ -500,11 +658,15 @@ impl<'a> Scopes<'a> {
         self.advance(start);
         for node in names.named_children(&mut names.walk()) {
             if let Some(name) = self.identifier(node) {
-                self.local(name, Name::default());
-                if let Some(local) = self.locals.last_mut() {
-                    local.parameter = true;
-                }
+                self.parameter(name);
             }
+        }
+    }
+
+    fn parameter(&mut self, name: &'a str) {
+        self.local(name, Name::default());
+        if let Some(local) = self.locals.last_mut() {
+            local.parameter = true;
         }
     }
 
@@ -512,39 +674,55 @@ impl<'a> Scopes<'a> {
         let Some(id) = node.child_by_field_name("name") else {
             return;
         };
+        let target = match self.identifier(id) {
+            Some(name) => Target::Name(name),
+            None => Target::Member(self.table(id), ""),
+        };
+        let local = node.child(0).is_some_and(|child| child.kind() == "local");
+        self.declared(node.start_byte(), id.end_byte(), local, target);
+    }
+
+    /// `table` of `table.field` when it is a plain name.
+    fn table(&self, node: tree_sitter::Node) -> Option<&'a str> {
+        node.child_by_field_name("table")
+            .and_then(|table| self.identifier(table))
+    }
+
+    fn declared(&mut self, start: usize, name_end: usize, local: bool, target: Target<'a>) {
         // The assembler and the cursor both visit declarations in byte order.
         while self
             .spans
             .get(self.symbol)
-            .is_some_and(|&(start, _)| start < node.start_byte())
+            .is_some_and(|&(first, _)| first < start)
         {
             self.symbol += 1;
         }
         let matched = self
             .spans
             .get(self.symbol)
-            .is_some_and(|&(start, _)| start == node.start_byte());
-        if let Some(name) = self.identifier(id) {
-            self.advance(id.end_byte());
-            let value = if matched {
-                Name::from(format!("#{}", self.symbol))
-            } else {
-                Name::default()
-            };
-            if node.child(0).is_some_and(|child| child.kind() == "local") {
-                self.local(name, value);
-            } else if let Some(&Some(index)) = self.active.get(name) {
-                self.write(index, value);
+            .is_some_and(|&(first, _)| first == start);
+        match target {
+            Target::Name(name) => {
+                self.advance(name_end);
+                let value = if matched {
+                    Name::from(format!("#{}", self.symbol))
+                } else {
+                    Name::default()
+                };
+                if local {
+                    self.local(name, value);
+                } else if let Some(&Some(index)) = self.active.get(name) {
+                    self.write(index, value);
+                }
             }
-        } else if matched
-            && let Some(returned) = self.returned
-            && let Some(table) = id
-                .child_by_field_name("table")
-                .and_then(|n| self.identifier(n))
-            && table != returned
-            && let Some(symbol) = self.symbols.get_mut(self.symbol)
-        {
-            symbol.flags |= facts::FLAG_LUA_OTHER_TABLE;
+            Target::Member(Some(table), _)
+                if matched && self.returned.is_some_and(|returned| returned != table) =>
+            {
+                if let Some(symbol) = self.symbols.get_mut(self.symbol) {
+                    symbol.flags |= facts::FLAG_LUA_OTHER_TABLE;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -585,101 +763,78 @@ impl<'a> Scopes<'a> {
     }
 
     fn assignment(&mut self, node: tree_sitter::Node, local: bool) {
-        self.advance(node.end_byte());
         let assignment = if local {
-            let Some(first) = node
-                .named_children(&mut node.walk())
-                .find(|n| !n.is_extra())
-            else {
-                return;
-            };
-            if first.kind() == "variable_list" {
-                for id in first.named_children(&mut first.walk()) {
-                    if let Some(name) = self.identifier(id) {
-                        self.local(name, Name::default());
-                    }
-                }
-                return;
-            }
-            first
+            parts(node).first().copied()
         } else {
-            node
+            Some(node)
         };
-        let mut children = assignment.walk();
-        let mut parts = assignment
-            .named_children(&mut children)
-            .filter(|child| !child.is_extra());
-        let Some(names) = parts.next() else { return };
-        let Some(values) = parts.next() else { return };
-        let mut walk = values.walk();
-        let mut values = values
-            .named_children(&mut walk)
-            .filter(|child| !child.is_extra());
+        let mut pairs = smallvec::SmallVec::<[(Target, Given); 1]>::new();
+        if let Some(assignment) = assignment {
+            let inner = parts(assignment);
+            // `local a, b` has no values and is the list of its names.
+            let (names, values) = if assignment.kind() == "variable_list" {
+                (inner, NodeList::new())
+            } else if let [names, values, ..] = inner.as_slice() {
+                (parts(*names), parts(*values))
+            } else {
+                (NodeList::new(), NodeList::new())
+            };
+            let names = names.iter().filter(|name| name.kind() != "attribute");
+            for (index, &name) in names.enumerate() {
+                let given = values
+                    .get(index)
+                    .map_or(Given::Other, |&value| self.given(value));
+                pairs.push((self.target(name), given));
+            }
+        }
+        self.assign(node.start_byte(), node.end_byte(), local, &pairs);
+    }
+
+    fn target(&self, node: tree_sitter::Node) -> Target<'a> {
+        if let Some(name) = self.identifier(node) {
+            return Target::Name(name);
+        }
+        let field = node
+            .child_by_field_name("field")
+            .and_then(|field| self.identifier(field));
+        match field {
+            Some(field) if node.kind() == "dot_index_expression" => {
+                Target::Member(self.table(node), field)
+            }
+            _ => Target::Other,
+        }
+    }
+
+    fn assign(&mut self, start: usize, end: usize, local: bool, pairs: &[(Target<'a>, Given<'a>)]) {
+        self.advance(end);
         let mut pending = smallvec::SmallVec::<[(&str, Name); 4]>::new();
-        for id in names
-            .named_children(&mut names.walk())
-            .filter(|child| !child.is_extra() && child.kind() != "attribute")
-        {
-            let value = values.next();
-            // `Other.open = function` beside `return M`
-            if id.kind() == "dot_index_expression"
-                && value.is_some_and(|value| value.kind() == "function_definition")
-                && let Some(table) = id
-                    .child_by_field_name("table")
-                    .and_then(|table| self.identifier(table))
-                && self.returned.is_some_and(|returned| returned != table)
-            {
-                let start = node.start_byte();
-                let index = self.spans.partition_point(|&(first, _)| first < start);
-                if self.spans.get(index).is_some_and(|span| span.0 == start)
-                    && let Some(symbol) = self.symbols.get_mut(index)
-                {
-                    symbol.flags |= facts::FLAG_LUA_OTHER_TABLE;
+        for &(target, given) in pairs {
+            let function = matches!(given, Given::Function);
+            let name = match target {
+                Target::Name(name) => name,
+                Target::Member(Some(table), field) => {
+                    self.assign_member(start, table, field, given);
+                    continue;
                 }
-            }
-            if id.kind() == "dot_index_expression"
-                && self.flow.path.is_empty()
-                && let Some(table) = id
-                    .child_by_field_name("table")
-                    .and_then(|t| self.identifier(t))
-                && Some(table) == self.returned
-                && let Some(field) = id
-                    .child_by_field_name("field")
-                    .and_then(|f| self.identifier(f))
-                && let Some(rhs) = value.and_then(|v| self.identifier(v))
-                && field == rhs
-                && let Some(&Some(index)) = self.active.get(rhs)
-                && let Some(symbol) = self
-                    .read(index)
-                    .strip_prefix('#')
-                    .and_then(|s| s.parse::<usize>().ok())
-                && let Some(definition) = self.symbols.get_mut(symbol)
-                && definition.name.as_str() == field
-            {
-                definition.exported = true;
-            }
-            let Some(name) = self.identifier(id) else {
-                continue;
+                _ => continue,
             };
             if !local && !matches!(self.active.get(name), Some(Some(_))) {
                 // `d = Date()` of a script: the file reads its global like a local.
-                let made = value.map(|value| self.alias(value)).unwrap_or_default();
+                let made = self.value(given);
                 if made.starts_with('(') {
                     pending.push((name, made));
                 }
                 continue;
             }
             let constant = (local && self.closures.is_empty())
-                .then(|| self.constant(node.start_byte(), name))
+                .then(|| self.constant(start, name))
                 .flatten();
-            let function = value.is_some_and(|value| value.kind() == "function_definition");
             let alias = constant
                 .or_else(|| {
-                    let assigned = function.then(|| self.assigned(node.start_byte(), name));
+                    let assigned = function.then(|| self.assigned(start, name));
                     assigned.flatten()
                 })
-                .or_else(|| value.map(|v| self.alias(v)))
-                .unwrap_or_default();
+                .unwrap_or_else(|| self.value(given));
             pending.push((name, alias));
         }
         for (name, value) in pending {
@@ -693,61 +848,118 @@ impl<'a> Scopes<'a> {
         }
     }
 
-    fn require(&mut self, call: tree_sitter::Node) -> Option<&'a str> {
+    /// `Other.open = function` beside `return M`, and `M.open = open`, which gives a function to
+    /// others.
+    fn assign_member(&mut self, start: usize, table: &str, field: &str, given: Given<'a>) {
+        let Some(returned) = self.returned else {
+            return;
+        };
+        if returned != table {
+            let index = self.spans.partition_point(|&(first, _)| first < start);
+            if matches!(given, Given::Function)
+                && self.spans.get(index).is_some_and(|span| span.0 == start)
+                && let Some(symbol) = self.symbols.get_mut(index)
+            {
+                symbol.flags |= facts::FLAG_LUA_OTHER_TABLE;
+            }
+            return;
+        }
+        if self.flow.path.is_empty()
+            && let Given::Name(value) = given
+            && field == value
+            && let Some(&Some(index)) = self.active.get(value)
+            && let Some(symbol) = self
+                .read(index)
+                .strip_prefix('#')
+                .and_then(|index| index.parse::<usize>().ok())
+            && let Some(definition) = self.symbols.get_mut(symbol)
+            && definition.name.as_str() == field
+        {
+            definition.exported = true;
+        }
+    }
+
+    /// The text that `require "rows"` loads; `require` can be another function by now.
+    fn loads(&mut self, spec: &str) -> bool {
+        let known = self.active.get("require").copied().flatten();
+        !spec.contains(['\u{1e}', '\u{1f}'])
+            && known
+                .is_none_or(|index| matches!(self.read(index).as_str(), "require" | "_G.require"))
+    }
+
+    /// The value in a form that needs no tree.
+    fn given(&self, node: tree_sitter::Node) -> Given<'a> {
+        let callee = match node.kind() {
+            "function_definition" => return Given::Function,
+            "function_call" => node.child_by_field_name("name"),
+            _ => return self.plain(node),
+        };
+        match callee.map(|callee| (callee.kind(), self.plain(callee))) {
+            Some(("identifier", Given::Name(name))) => match self.plain(node) {
+                Given::Loaded(spec) => Given::Loaded(spec),
+                _ => Given::Made(name),
+            },
+            Some(("dot_index_expression", Given::Member(table, field))) => {
+                Given::MadeMember(table, field)
+            }
+            Some(("dot_index_expression", Given::LoadedMember(spec, field))) => {
+                Given::MadeLoaded(spec, field)
+            }
+            _ => Given::Other,
+        }
+    }
+
+    /// `name`, `require "rows"` and a member of either.
+    fn plain(&self, node: tree_sitter::Node) -> Given<'a> {
+        if let Some(name) = self.identifier(node) {
+            return Given::Name(name);
+        }
+        if let Some(spec) = self.spec(node) {
+            return Given::Loaded(spec);
+        }
+        if node.kind() != "dot_index_expression" {
+            return Given::Other;
+        }
+        let field = node
+            .child_by_field_name("field")
+            .and_then(|field| self.identifier(field));
+        let (Some(table), Some(field)) = (node.child_by_field_name("table"), field) else {
+            return Given::Other;
+        };
+        match (self.identifier(table), self.spec(table)) {
+            (Some(name), _) => Given::Member(name, field),
+            (None, Some(spec)) => Given::LoadedMember(spec, field),
+            _ => Given::Other,
+        }
+    }
+
+    fn spec(&self, call: tree_sitter::Node) -> Option<&'a str> {
         if call.kind() != "function_call"
             || self.identifier(call.child_by_field_name("name")?)? != "require"
-            || self
-                .active
-                .get("require")
-                .copied()
-                .flatten()
-                .is_some_and(|i| !matches!(self.read(i).as_str(), "require" | "_G.require"))
         {
             return None;
         }
-        let path = call.child_by_field_name("arguments")?.named_child(0)?;
-        let spec = path
+        call.child_by_field_name("arguments")?
+            .named_child(0)?
             .child_by_field_name("content")?
             .utf8_text(self.source)
-            .ok()?;
-        (!spec.contains(['\u{1e}', '\u{1f}'])).then_some(spec)
+            .ok()
     }
 
-    fn alias(&mut self, node: tree_sitter::Node) -> Name {
-        if let Some(name) = self.identifier(node) {
-            return self
+    fn value(&mut self, given: Given<'a>) -> Name {
+        match given {
+            Given::Name(name) => self
                 .active
                 .get(name)
                 .copied()
                 .flatten()
-                .map_or_else(|| Name::from(name), |index| self.read(index));
-        }
-        if let Some(spec) = self.require(node) {
-            return format!("@{spec}/").into();
-        }
-        // `Date(2024)`, `xml.new("a")`: an object of whatever that makes.
-        if node.kind() == "function_call"
-            && let Some(callee) = node.child_by_field_name("name")
-            && matches!(callee.kind(), "identifier" | "dot_index_expression")
-        {
-            let made = self.alias(callee);
-            let plain = !made.is_empty() && !made.contains(['(', facts::LUA_LOCAL_SEPARATOR]);
-            return if plain {
-                format!("({made})").into()
-            } else {
-                Name::default()
-            };
-        }
-        if node.kind() == "dot_index_expression"
-            && let Some(table) = node.child_by_field_name("table")
-            && let Some(field) = node
-                .child_by_field_name("field")
-                .and_then(|id| self.identifier(id))
-        {
-            if let Some(spec) = self.require(table) {
-                return format!("@{spec}/{field}").into();
+                .map_or_else(|| Name::from(name), |index| self.read(index)),
+            Given::Loaded(spec) if self.loads(spec) => format!("@{spec}/").into(),
+            Given::Loaded(_) => self.made(Given::Name("require")),
+            Given::LoadedMember(spec, field) if self.loads(spec) => {
+                format!("@{spec}/{field}").into()
             }
-            if let Some(owner) = self.identifier(table) {
+            Given::Member(owner, field) => {
                 if let Some(&Some(index)) = self.active.get(owner) {
                     if self.locals[index].parameter
                         || self.locals[index].previous.is_some() && self.read(index).is_empty()
@@ -759,10 +971,24 @@ impl<'a> Scopes<'a> {
                         return format!("{alias}{field}").into();
                     }
                 }
-                return format!("{owner}.{field}").into();
+                format!("{owner}.{field}").into()
             }
+            Given::Made(name) => self.made(Given::Name(name)),
+            Given::MadeMember(owner, field) => self.made(Given::Member(owner, field)),
+            Given::MadeLoaded(spec, field) => self.made(Given::LoadedMember(spec, field)),
+            Given::LoadedMember(..) | Given::Function | Given::Other => Name::default(),
         }
-        Name::default()
+    }
+
+    /// `Date(2024)`, `xml.new("a")`: an object of whatever that makes.
+    fn made(&mut self, callee: Given<'a>) -> Name {
+        let made = self.value(callee);
+        let plain = !made.is_empty() && !made.contains(['(', facts::LUA_LOCAL_SEPARATOR]);
+        if plain {
+            format!("({made})").into()
+        } else {
+            Name::default()
+        }
     }
 
     fn local(&mut self, name: &'a str, value: Name) {
@@ -796,6 +1022,16 @@ impl<'a> Scopes<'a> {
         }
         local.value = value;
     }
+}
+
+type NodeList<'tree> = smallvec::SmallVec<[tree_sitter::Node<'tree>; 4]>;
+
+/// The named children without comments.
+fn parts(node: tree_sitter::Node<'_>) -> NodeList<'_> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .collect()
 }
 
 /// `xml.new` of `xml.new 'top' : addtag 'child'` and `Date` of `Date(2024):next()`: the first call

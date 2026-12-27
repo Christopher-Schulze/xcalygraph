@@ -12,6 +12,14 @@ pub mod bash;
 pub mod bash_variables;
 #[cfg(feature = "lang-c")]
 pub mod c;
+#[cfg(feature = "lang-csharp")]
+pub mod csharp;
+#[cfg(feature = "lang-csharp")]
+mod csharp_tokens;
+#[cfg(feature = "lang-dart")]
+pub mod dart;
+#[cfg(feature = "lang-dart")]
+mod dart_tokens;
 #[cfg(feature = "lang-elixir")]
 pub mod elixir;
 #[cfg(feature = "lang-erlang")]
@@ -29,6 +37,10 @@ pub mod julia_reads;
 #[cfg(feature = "lang-kotlin")]
 pub mod kotlin;
 pub mod lexer;
+#[cfg(feature = "lang-lua")]
+pub mod lua;
+#[cfg(feature = "lang-lua")]
+mod lua_tokens;
 #[cfg(feature = "lang-php")]
 pub mod php;
 #[cfg(feature = "lang-python")]
@@ -45,20 +57,28 @@ pub mod swift;
 pub mod typescript;
 #[cfg(feature = "lang-vbnet")]
 pub mod vbnet;
+#[cfg(feature = "lang-zig")]
+pub mod zig;
+#[cfg(feature = "lang-zig")]
+mod zig_tokens;
 
 /// One comment's text with its markers removed, per line (mirrors the engine).
 #[cfg(any(
     feature = "lang-bash",
     feature = "lang-c",
+    feature = "lang-csharp",
+    feature = "lang-dart",
     feature = "lang-elixir",
     feature = "lang-erlang",
     feature = "lang-go",
     feature = "lang-java",
     feature = "lang-kotlin",
+    feature = "lang-lua",
     feature = "lang-php",
     feature = "lang-ruby",
     feature = "lang-swift",
-    feature = "lang-typescript"
+    feature = "lang-typescript",
+    feature = "lang-zig"
 ))]
 fn strip_comment(text: &str) -> String {
     // Byte-wise twin of the engine's trim chain: every `trim_*_matches` with a
@@ -127,10 +147,14 @@ fn strip_comment(text: &str) -> String {
 
 /// Where the comments of a file stand.
 #[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-dart",
     feature = "lang-elixir",
     feature = "lang-kotlin",
+    feature = "lang-lua",
     feature = "lang-ruby",
-    feature = "lang-swift"
+    feature = "lang-swift",
+    feature = "lang-zig"
 ))]
 fn comments(tokens: &[lexer::Token]) -> Vec<std::ops::Range<usize>> {
     tokens
@@ -156,7 +180,17 @@ thread_local! {
 }
 
 /// Forgets what the reader of the file before has noted.
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-erlang",
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-lua",
+    feature = "lang-ruby",
+    feature = "lang-swift",
+    feature = "lang-zig"
+))]
 fn reader_starts() {
     #[cfg(test)]
     {
@@ -167,21 +201,48 @@ fn reader_starts() {
 }
 
 /// Notes a reference that the grammar loses, so a test does not compare it.
-#[cfg(any(feature = "lang-ruby", feature = "lang-swift"))]
+#[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-erlang",
+    feature = "lang-ruby",
+    feature = "lang-swift",
+    feature = "lang-zig"
+))]
 fn beyond_grammar_at(_byte: usize) {
     #[cfg(test)]
     BEYOND_AT.with_borrow_mut(|places| places.push(_byte as u32));
 }
 
 /// Notes a valid form that the grammar rejects, so a test does not compare the file.
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-erlang",
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-lua",
+    feature = "lang-ruby",
+    feature = "lang-swift",
+    feature = "lang-zig"
+))]
 fn beyond_grammar() {
     #[cfg(test)]
     BEYOND.set(true);
 }
 
 /// Notes the byte in front of which a reader stops, for the report of the probe.
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-dart",
+    feature = "lang-erlang",
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-lua",
+    feature = "lang-ruby",
+    feature = "lang-swift",
+    feature = "lang-zig"
+))]
 fn given_up(_byte: u32) {
     #[cfg(test)]
     GIVEN_UP.set(_byte);
@@ -191,12 +252,20 @@ fn given_up(_byte: u32) {
     test,
     any(
         feature = "lang-bash",
+        feature = "lang-csharp",
+        feature = "lang-dart",
+        feature = "lang-erlang",
         feature = "lang-go",
+        feature = "lang-java",
         feature = "lang-julia",
+        feature = "lang-kotlin",
+        feature = "lang-lua",
         feature = "lang-python",
         feature = "lang-ruby",
         feature = "lang-rust",
-        feature = "lang-typescript"
+        feature = "lang-swift",
+        feature = "lang-typescript",
+        feature = "lang-zig"
     )
 ))]
 mod support {

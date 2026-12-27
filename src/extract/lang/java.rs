@@ -1,21 +1,21 @@
 //! Java: `public`/`protected` visibility, JUnit tests, `static main` entry, annotation-registered
 //! framework methods as entrypoints. The import and annotation helpers serve every JVM language.
 
+#[cfg(feature = "lang-java")]
 use super::Pack;
 use crate::domain::facts::{FLAG_ENTRY, FLAG_TEST, Import, SymKind};
 use crate::domain::filetype::FileType;
-#[cfg(feature = "lang-java")]
 use crate::domain::name::Name;
 use crate::extract::engine::{Definition, FileContext};
 #[cfg(feature = "lang-java")]
 use crate::extract::engine::{Hooks, ImportExpansion};
 
-#[cfg(grammar_patched_java)]
+#[cfg(all(feature = "lang-java", grammar_patched_java))]
 fn language(_path: &str) -> tree_sitter::Language {
     crate::extract::grammars::java()
 }
 
-#[cfg(not(grammar_patched_java))]
+#[cfg(all(feature = "lang-java", not(grammar_patched_java)))]
 fn language(_path: &str) -> tree_sitter::Language {
     tree_sitter_java::LANGUAGE.into()
 }

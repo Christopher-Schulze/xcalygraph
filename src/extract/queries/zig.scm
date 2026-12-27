@@ -1,12 +1,12 @@
 ; Zig facts for the extraction engine (src/extract/engine.rs capture convention).
 
 (function_declaration name: (identifier) @name) @definition.function
-(variable_declaration (identifier) @name (struct_declaration)) @definition.struct
-(variable_declaration (identifier) @name (enum_declaration)) @definition.enum
+(variable_declaration ["const" "var"] . (identifier) @name (struct_declaration)) @definition.struct
+(variable_declaration ["const" "var"] . (identifier) @name (enum_declaration)) @definition.enum
 (test_declaration [(string) (identifier)] @name) @definition.function
 
 (variable_declaration
-  (identifier) @import.alias
+  ["const" "var"] . (identifier) @import.alias
   (builtin_function (builtin_identifier) @_import (arguments (string (string_content) @import.path)))
   (#eq? @_import "@import")) @import
 
@@ -30,7 +30,7 @@
 ; Declarations re-binding a member of an import: `const Request = @import("request.zig").Request;`
 ; and `const Request = request.Request;`.
 (variable_declaration
-  (identifier) @import.alias
+  ["const" "var"] . (identifier) @import.alias
   (field_expression
     object: (builtin_function
       (builtin_identifier) @_import
@@ -38,7 +38,7 @@
     member: (identifier) @import.name)
   (#eq? @_import "@import")) @import
 (variable_declaration
-  (identifier) @import.alias
+  ["const" "var"] . (identifier) @import.alias
   (field_expression object: (identifier) @import.path member: (identifier) @import.name)) @import
 
 (call_expression function: (identifier) @name) @reference.call
@@ -46,10 +46,12 @@
 (call_expression function: (error_union_type ok: (identifier) @name)) @reference.call
 (call_expression function: (field_expression object: (_) @qualifier member: (identifier) @name)) @reference.call
 
+; The first name is the one that is declared or gets the value; `total = first;` is a
+; variable_declaration, too.
 ; Local bindings: `var s = mod.T{...}`, `var s: mod.T = ...`, `const s = T.init()`.
-(variable_declaration (identifier) @binding.name (struct_initializer . (_) @binding.ctor)) @binding
-(variable_declaration (identifier) @binding.name type: (_) @binding.type) @binding
-(variable_declaration (identifier) @binding.name (call_expression function: (_) @binding.call)) @binding
+(variable_declaration . (identifier) @binding.name (struct_initializer . (_) @binding.ctor)) @binding
+(variable_declaration . (identifier) @binding.name type: (_) @binding.type) @binding
+(variable_declaration . (identifier) @binding.name (call_expression function: (_) @binding.call)) @binding
 
 ; Types of parameters and results (`T`, `*T`, `mod.T`, `*mod.T`).
 (parameter type: [
@@ -71,15 +73,15 @@
 (container_field name: (identifier) @field.name type: (_) @field.type) @field
 
 ; Values of a file and of a container (`pub const limit = 5;`); a name such as `Row` holds a type.
-(source_file (variable_declaration "const" (identifier) @name
+(source_file (variable_declaration "const" . (identifier) @name
   [(integer) (float) (string) (multiline_string) (character) (boolean) (struct_initializer)
    (anonymous_struct_initializer) (unary_expression) (binary_expression) (call_expression)
    (if_expression)] . ";" .) @definition.constant
   (#not-match? @name "^[A-Z].*[a-z]"))
-(source_file (variable_declaration "var" (identifier) @name) @definition.variable)
-(struct_declaration (variable_declaration "const" (identifier) @name
+(source_file (variable_declaration "var" . (identifier) @name) @definition.variable)
+(struct_declaration (variable_declaration "const" . (identifier) @name
   [(integer) (float) (string) (multiline_string) (character) (boolean) (struct_initializer)
    (anonymous_struct_initializer) (unary_expression) (binary_expression) (call_expression)
    (if_expression)] . ";" .) @definition.constant
   (#not-match? @name "^[A-Z].*[a-z]"))
-(struct_declaration (variable_declaration "var" (identifier) @name) @definition.variable)
+(struct_declaration (variable_declaration "var" . (identifier) @name) @definition.variable)

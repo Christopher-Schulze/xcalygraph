@@ -44,6 +44,7 @@ pub(super) fn add(file_type: FileType, source: &str, spans: &Spans, facts: &mut 
     }
     let bytes = source.as_bytes();
     let tokens: Vec<Token> = match file_type {
+        #[cfg(any(feature = "lang-javascript", feature = "lang-typescript"))]
         FileType::TypeScript | FileType::JavaScript => Lexer::new_ts(bytes).collect(),
         #[cfg(feature = "lang-kotlin")]
         FileType::Kotlin => Lexer::new_kt(bytes).collect(),
