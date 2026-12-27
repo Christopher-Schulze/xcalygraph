@@ -2,7 +2,8 @@
 //! `using` declarations release themselves and are no obligation of the function.
 
 use super::{
-    CANCEL, CLEANUPS, ERROR, Fact, Facts, Function, Handler, NIL, Op, SET, Site, Var, both, either,
+    CANCEL, CLEANUPS, ERROR, Fact, Facts, Function, Handler, Known, NIL, Op, Operand, SET, Site,
+    Var, both, either,
 };
 use std::ops::Range;
 use tree_sitter::Node;
@@ -99,7 +100,11 @@ fn targets(node: Node<'_>) -> Vec<Node<'_>> {
     }
 }
 
-pub(super) fn lower<'t>(function: Node<'t>, source: &'t str) -> Option<Function<'t>> {
+pub(super) fn lower<'t>(
+    function: Node<'t>,
+    source: &'t str,
+    known: &'t Known,
+) -> Option<Function<'t>> {
     let body = function.child_by_field_name("body")?;
     if body.kind() != "statement_block" {
         return None;
@@ -138,6 +143,11 @@ pub(super) fn lower<'t>(function: Node<'t>, source: &'t str) -> Option<Function<
         }
         if !FUNCTIONS.contains(&node.kind()) {
             stack.extend(node.named_children(&mut node.walk()));
+        }
+    }
+    for Operand { name: path, .. } in &known.operands {
+        if !paths.contains(&path.as_str()) {
+            paths.push(path);
         }
     }
     if paths.is_empty() {

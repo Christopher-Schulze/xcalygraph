@@ -334,3 +334,49 @@ fn a_field_that_lives_on_in_another_form_is_not_removed() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_change_that_drops_the_only_release_shows_the_open_exits() -> TestResult {
+    let send = "async def send(client, hook):\n    response = await client.open()\n    try:\n        await hook(response)\n        return response\n    except BaseException:\n        await response.aclose()\n        raise\n";
+    let project = Project::new(&[
+        ("app.py", send),
+        ("go.mod", "module app\n"),
+        (
+            "app.go",
+            "package app\n\nimport \"os\"\n\nfunc read(p string) error {\n\tf, err := os.Open(p)\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer f.Close()\n\treturn use(f)\n}\n\nfunc old(p string) error {\n\tf, err := os.Open(p)\n\tif err != nil {\n\t\treturn err\n\t}\n\tif p == \"\" {\n\t\treturn nil\n\t}\n\treturn f.Close()\n}\n",
+        ),
+    ])?;
+    // The function names no release any more, the earlier one did.
+    project.edit("app.py", "        await response.aclose()\n", "")?;
+    project.edit(
+        "app.go",
+        "\tdefer f.Close()\n\treturn use(f)",
+        "\tprintln(p)\n\treturn nil",
+    )?;
+    let text = project.impact(&[])?;
+    assert!(
+        line(&text, "release f app.go:6+")?.contains("| open :11"),
+        "{text}"
+    );
+    assert!(
+        line(&text, "release response app.py:2+")?.contains("| open :7"),
+        "{text}"
+    );
+    // An exit that was open before is no news of this change.
+    project.edit("app.go", "if p == \"\"", "if p == \"-\"")?;
+    let text = project.impact(&[])?;
+    assert!(text.matches("release f").count() == 1, "{text}");
+    // A hand-over, a context manager and the restored release keep the contract.
+    project.edit(
+        "app.go",
+        "\tprintln(p)\n\treturn nil",
+        "\tkeep(f)\n\treturn nil",
+    )?;
+    fs::write(
+        project.0.join("app.py"),
+        send.replace("await hook(response)", "await hook(response, 1)"),
+    )?;
+    let text = project.impact(&[])?;
+    assert!(!text.contains("release "), "{text}");
+    Ok(())
+}

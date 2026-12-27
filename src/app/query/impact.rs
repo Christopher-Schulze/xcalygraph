@@ -76,6 +76,7 @@ struct Definition {
     /// Complete supported interface members, used only to distinguish repeated declarations.
     interface_members: Option<String>,
     line: u32,
+    end: u32,
     /// Field names of a type.
     fields: Vec<String>,
     matched: bool,
@@ -159,6 +160,8 @@ struct DiffOutput<'a> {
     readers: &'a [Survivor],
     /// Documents that still name a removed definition.
     documents: &'a [Survivor],
+    /// Files and resources that a changed function no longer releases.
+    releases: &'a [(String, super::release::Found)],
 }
 
 pub struct ImpactOptions<'a> {
@@ -497,6 +500,11 @@ pub fn render_diff(
         documents = text;
     }
     let settings = left::settings(index, filter, options.root, &changes);
+    let releases = if filter.exact {
+        Vec::new()
+    } else {
+        left::lost_releases(options.root, filter, index, &changes)
+    };
     let mut incomplete = Vec::new();
     let mut path_only = BTreeMap::new();
     for change in &changes {
@@ -531,6 +539,7 @@ pub fn render_diff(
             settings: &settings,
             documents: &documents,
             readers: &readers,
+            releases: &releases,
         }),
         options,
     ))
@@ -790,6 +799,7 @@ fn definitions(facts: &Facts, identities: &[Option<String>]) -> Option<Vec<Defin
                         .map(str::to_owned)
                 }),
                 line: symbol.line,
+                end: symbol.end_line,
                 fields: facts
                     .fields
                     .iter()
@@ -1194,7 +1204,19 @@ fn collect_changes(
                 })?,
                 &diff.path,
                 current.as_ref().and_then(|file| file.file_type),
-                diff.deleted,
+                // The code of both sides tells whether a function lost a release.
+                diff.deleted
+                    || current.as_ref().is_some_and(|file| {
+                        matches!(
+                            file.file_type,
+                            Some(
+                                FileType::Go
+                                    | FileType::Python
+                                    | FileType::TypeScript
+                                    | FileType::JavaScript
+                            )
+                        )
+                    }),
             )?)
         };
         if previous.is_some() || current.is_some() || path_only.is_some() {
@@ -1884,6 +1906,9 @@ fn render(
         &misfits,
         cap(CHANGED_LINES),
     );
+    for (path, release) in diff.releases {
+        release.write(&mut writer, path);
+    }
     for (name, path, line, read) in diff.settings {
         let (side, status) = if *read {
             ("read", "undefined")

@@ -570,8 +570,12 @@ impl<'a, 't> Walk<'a, 't> {
                 Op::Defer(var) => self.release(&mut state, *var, DEFERRED),
                 Op::Pass(var, pass) => {
                     for site in self.each(*var) {
-                        if state.masks[site] & HELD != 0 {
+                        let mask = state.masks[site];
+                        if mask & HELD != 0 {
                             state.passes[site] |= 1 << pass;
+                        } else if mask & DEFERRED != 0 {
+                            // The release is settled already, so the call only borrows.
+                            self.loans[site] |= 1 << pass;
                         }
                     }
                 }
@@ -747,6 +751,8 @@ struct Row<'a> {
     detail: String,
     /// A finding that needs no question: open on every path to an exit, or returned closed.
     defect: bool,
+    lock: bool,
+    loans: Vec<&'a str>,
     /// Lines that select this row.
     lines: Vec<u32>,
 }
@@ -777,8 +783,9 @@ fn guard(exit: Node<'_>, source: &str, first: u32) -> String {
 fn evaluate<'a>(
     function: &'a Function<'_>,
     end: Node<'_>,
-    source: &str,
+    source: &'a str,
     first: u32,
+    known: &Known,
     all: bool,
 ) -> Option<Vec<Row<'a>>> {
     let sites = function.sites.len();
@@ -790,9 +797,24 @@ fn evaluate<'a>(
         frames: Vec::new(),
         blocks: vec![None; function.defers],
         exits: Vec::new(),
-        loans: vec![0; sites],
+        loans: function
+            .sites
+            .iter()
+            .map(|site| {
+                let passes = function.passes.iter().enumerate();
+                passes
+                    .filter(|(_, pass)| {
+                        known.lends(function.keys[site.var], callee(pass.0, source))
+                    })
+                    .fold(0, |set, (at, _)| set | 1 << at)
+            })
+            .collect(),
         entered: vec![false; function.keys.len()],
-        settled: vec![false; function.keys.len()],
+        settled: function
+            .keys
+            .iter()
+            .map(|key| known.releases(key))
+            .collect(),
         again: Vec::new(),
         lost: Vec::new(),
         steps: 0,
@@ -937,11 +959,184 @@ fn evaluate<'a>(
                 byte: site.node.start_byte(),
                 detail,
                 defect,
+                lock: site.lock,
+                loans: function
+                    .passes
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, _)| walk.loans[i] & 1 << at != 0)
+                    .map(|(_, pass)| callee(pass.0, source))
+                    .filter(|name| !name.is_empty())
+                    .collect(),
                 lines,
             });
         }
     }
     Some(rows)
+}
+
+/// A resource that the earlier version of a function released.
+pub(super) struct Operand {
+    name: String,
+    lock: bool,
+    /// Calls that received it there before its release and so only borrowed it.
+    loans: Vec<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Known {
+    operands: Vec<Operand>,
+}
+
+impl Known {
+    fn releases(&self, key: &str) -> bool {
+        self.operands.iter().any(|operand| operand.name == key)
+    }
+
+    fn lends(&self, key: &str, call: &str) -> bool {
+        self.operands
+            .iter()
+            .any(|operand| operand.name == key && operand.loans.iter().any(|loan| loan == call))
+    }
+}
+
+/// `hook` of `hook(response)`.
+fn callee<'s>(call: Node<'_>, source: &'s str) -> &'s str {
+    call.child_by_field_name("function")
+        .map_or("", |function| &source[function.byte_range()])
+}
+
+/// A row without its borrows.
+pub(super) struct Found {
+    name: String,
+    line: u32,
+    byte: usize,
+    detail: String,
+    defect: bool,
+}
+
+impl Found {
+    fn of(row: Row<'_>) -> Self {
+        Found {
+            name: row.name.to_owned(),
+            line: row.line,
+            byte: row.byte,
+            detail: row.detail,
+            defect: row.defect,
+        }
+    }
+
+    pub(super) fn write(&self, writer: &mut Writer, path: &str) {
+        writer.location_line(
+            &format!("release {}", self.name),
+            path,
+            self.line,
+            &format!("+{} {}", self.byte, self.detail),
+            &[
+                ("t", Value::Str("release")),
+                ("name", Value::Str(&self.name)),
+                ("path", Value::Str(path)),
+                ("line", Value::Int(u64::from(self.line))),
+                ("byte", Value::Int(self.byte as u64)),
+                ("text", Value::Str(&self.detail)),
+                ("conf", Value::Str("inferred")),
+            ],
+        );
+    }
+}
+
+/// Lowers and walks one function of a file; `known` operands count as released by it.
+fn examine<T>(
+    path: &str,
+    source: &str,
+    language: FileType,
+    (first, span): (u32, std::ops::Range<usize>),
+    known: &Known,
+    read: impl FnOnce(&mut dyn Iterator<Item = Row<'_>>) -> T,
+    all: bool,
+) -> Option<T> {
+    let body = source.get(span.clone())?;
+    if body.len() > MAX_SOURCE || source.len() > MAX_FILE {
+        return None;
+    }
+    // A method or arrow function has no syntax of its own outside its file.
+    let script = matches!(language, FileType::TypeScript | FileType::JavaScript);
+    let (code, start, origin) = if script {
+        (source, 0, 1)
+    } else {
+        let code = body.trim_start_matches([' ', '\t']);
+        (code, span.end - code.len(), first)
+    };
+    let tree = super::local::parse(path, code, language)?;
+    let root = tree.root_node();
+    let function = if script {
+        outermost(root, span)
+    } else {
+        named_function(root)
+    }?;
+    let end = function.child_by_field_name("body")?;
+    let lowered = match language {
+        FileType::Go => go::lower(function, code, known),
+        FileType::Python => python::lower(function, code, known),
+        FileType::TypeScript | FileType::JavaScript => typescript::lower(function, code, known),
+        _ => None,
+    }?;
+    let rows = evaluate(&lowered, end, code, origin, known, all)?;
+    let mut rows = rows.into_iter().map(|mut row| {
+        row.byte += start;
+        row
+    });
+    Some(read(&mut rows))
+}
+
+/// Resources that the earlier version of a function settled on every exit and the current one
+/// leaves open. The earlier version supplies the contract, so removing the only release shows.
+pub(super) fn regressions(
+    path: &str,
+    language: FileType,
+    before: (&str, u32, u32),
+    after: (&str, u32, u32),
+) -> Vec<Found> {
+    let look = |(source, first, last): (&str, u32, u32), known: &Known| {
+        let (offset, body) = super::show::function_lines(source, first, last)?;
+        let span = offset..offset + body.len();
+        examine(
+            path,
+            source,
+            language,
+            (first, span),
+            known,
+            |rows| {
+                rows.map(|row| {
+                    let loans: Vec<String> = row.loans.iter().map(|&l| l.to_owned()).collect();
+                    (row.lock, loans, Found::of(row))
+                })
+                .collect::<Vec<_>>()
+            },
+            false,
+        )
+    };
+    let Some(earlier) = look(before, &Known::default()) else {
+        return Vec::new();
+    };
+    let mut known = Known::default();
+    let mut open = Vec::new();
+    for (lock, loans, row) in earlier {
+        if row.defect {
+            open.push(row.name.clone());
+        }
+        known.operands.push(Operand {
+            name: row.name,
+            lock,
+            loans,
+        });
+    }
+    look(after, &known)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, _, row)| row)
+        .filter(|row| row.defect && !open.contains(&row.name) && known.releases(&row.name))
+        .collect()
 }
 
 /// Rows of the function around `line`. Without a question only defects appear.
@@ -972,59 +1167,28 @@ pub(super) fn write(
     let released = verbs.iter().any(|verb| body.contains(&verb[1..]))
         || language == FileType::Go && body.contains("defer")
         || language == FileType::Python && body.contains("closing(");
-    if body.len() > MAX_SOURCE || source.len() > MAX_FILE || !released {
+    if !released {
         return;
     }
-    // A method or arrow function has no syntax of its own outside its file.
-    let script = matches!(language, FileType::TypeScript | FileType::JavaScript);
-    let (code, start, origin) = if script {
-        (source, 0, 1)
-    } else {
-        let code = body.trim_start_matches([' ', '\t']);
-        (code, offset + body.len() - code.len(), first)
-    };
-    let Some(tree) = super::local::parse(path, code, language) else {
-        return;
-    };
-    let root = tree.root_node();
-    let function = if script {
-        outermost(root, offset..offset + body.len())
-    } else {
-        named_function(root)
-    };
-    let rows = function.and_then(|function| {
-        let end = function.child_by_field_name("body")?;
-        let lowered = match language {
-            FileType::Go => go::lower(function, code),
-            FileType::Python => python::lower(function, code),
-            _ => typescript::lower(function, code),
-        }?;
-        let rows = evaluate(&lowered, end, code, origin, all)?;
-        let rows = rows.into_iter().filter(|row| match selected {
-            Some(line) => row.lines.contains(&line),
-            None => all || row.defect,
-        });
-        Some(
-            rows.map(|row| (row.name.to_owned(), row.line, start + row.byte, row.detail))
-                .collect::<Vec<_>>(),
-        )
-    });
-    for (name, line, byte, detail) in rows.unwrap_or_default() {
-        writer.location_line(
-            &format!("release {name}"),
-            path,
-            line,
-            &format!("+{byte} {detail}"),
-            &[
-                ("t", Value::Str("release")),
-                ("name", Value::Str(&name)),
-                ("path", Value::Str(path)),
-                ("line", Value::Int(u64::from(line))),
-                ("byte", Value::Int(byte as u64)),
-                ("text", Value::Str(&detail)),
-                ("conf", Value::Str("inferred")),
-            ],
-        );
+    let span = offset..offset + body.len();
+    let rows = examine(
+        path,
+        source,
+        language,
+        (first, span),
+        &Known::default(),
+        |rows| {
+            rows.filter(|row| match selected {
+                Some(line) => row.lines.contains(&line),
+                None => all || row.defect,
+            })
+            .map(Found::of)
+            .collect::<Vec<_>>()
+        },
+        all,
+    );
+    for found in rows.unwrap_or_default() {
+        found.write(writer, path);
     }
 }
 

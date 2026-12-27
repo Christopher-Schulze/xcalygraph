@@ -11,7 +11,10 @@ use super::{Change, Filter, Index, Survivor};
     feature = "lang-zig"
 ))]
 use crate::app::query::fields::remaining;
+use crate::app::query::release::{Found, regressions};
+use crate::app::query::show::function_lines;
 use crate::domain::facts::{ROUTE_USE, Ref, SymKind};
+use crate::infra::scan::read_source;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -91,6 +94,60 @@ pub(super) fn removed_fields(
         }
     }
     (removed, survivors)
+}
+
+/// Resources that a changed function released on every exit before and leaves open now.
+pub(super) fn lost_releases(
+    root: &Path,
+    filter: &Filter,
+    index: &Index,
+    changes: &[Change],
+) -> Vec<(String, Found)> {
+    let mut lost = Vec::new();
+    for change in changes {
+        let (Some(previous), Some(current)) = (&change.previous, &change.current) else {
+            continue;
+        };
+        let Some(language) = previous.file_type.filter(|_| {
+            !previous.incomplete && !current.incomplete && !previous.content.is_empty()
+        }) else {
+            continue;
+        };
+        let first = index.derived.files()[current.file as usize].first_symbol;
+        let Ok(before) = std::str::from_utf8(&previous.content) else {
+            continue;
+        };
+        let content = read_source(&root.join(&current.path)).unwrap_or_default();
+        let after = String::from_utf8_lossy(&content);
+        for old in &previous.symbols {
+            if !matches!(old.key.kind, SymKind::Fn | SymKind::Method) {
+                continue;
+            }
+            let mut same = current
+                .symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, new)| new.key == old.key);
+            let (Some((at, new)), None) = (same.next(), same.next()) else {
+                continue;
+            };
+            if !filter.includes(index, first + at as u32) {
+                continue;
+            }
+            let text = |source, line, end| function_lines(source, line, end).map(|(_, text)| text);
+            if text(before, old.line, old.end) == text(&after, new.line, new.end) {
+                continue;
+            }
+            let found = regressions(
+                &current.path,
+                language,
+                (before, old.line, old.end),
+                (&after, new.line, new.end),
+            );
+            lost.extend(found.into_iter().map(|row| (current.path.clone(), row)));
+        }
+    }
+    lost
 }
 
 /// `GET /users/{id}`, `/users/:id` or `page /users/[id]` as method and segments; a segment that

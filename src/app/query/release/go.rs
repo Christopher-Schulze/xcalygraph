@@ -1,6 +1,9 @@
 //! Go: explicit release methods, lock pairs and returned cleanup functions.
 
-use super::{CLEANUPS, Fact, Facts, Flag, Function, NIL, Op, SET, Site, Status, Var, both, either};
+use super::{
+    CLEANUPS, Fact, Facts, Flag, Function, Known, NIL, Op, Operand, SET, Site, Status, Var, both,
+    either,
+};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -82,7 +85,11 @@ fn no_arguments(call: Node<'_>) -> bool {
         .is_some_and(|list| list.named_child_count() == 0)
 }
 
-pub(super) fn lower<'t>(function: Node<'t>, source: &'t str) -> Option<Function<'t>> {
+pub(super) fn lower<'t>(
+    function: Node<'t>,
+    source: &'t str,
+    known: &'t Known,
+) -> Option<Function<'t>> {
     let body = function.child_by_field_name("body")?;
     let mut keys: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut called = HashSet::new();
@@ -139,6 +146,20 @@ pub(super) fn lower<'t>(function: Node<'t>, source: &'t str) -> Option<Function<
     for name in called.intersection(&bound) {
         keys.entry(name).or_default().push(name);
         owned.insert(name);
+    }
+    for Operand {
+        name: key, lock, ..
+    } in &known.operands
+    {
+        let list = keys
+            .entry(key.split('.').next().unwrap_or(key))
+            .or_default();
+        if !list.contains(&key.as_str()) {
+            list.push(key);
+        }
+        if !lock {
+            owned.insert(key.as_str());
+        }
     }
     if keys.is_empty() {
         return None;

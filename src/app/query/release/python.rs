@@ -1,6 +1,8 @@
 //! Python: explicit release methods and context managers on a local name.
 
-use super::{CANCEL, ERROR, Fact, Facts, Function, Handler, NIL, Op, SET, Site, Var};
+use super::{
+    CANCEL, ERROR, Fact, Facts, Function, Handler, Known, NIL, Op, Operand, SET, Site, Var,
+};
 use tree_sitter::Node;
 
 pub(super) const RELEASES: [&str; 10] = [
@@ -71,7 +73,11 @@ fn visit<'t>(body: Node<'t>, mut each: impl FnMut(Node<'t>)) {
     }
 }
 
-pub(super) fn lower<'t>(function: Node<'t>, source: &'t str) -> Option<Function<'t>> {
+pub(super) fn lower<'t>(
+    function: Node<'t>,
+    source: &'t str,
+    known: &'t Known,
+) -> Option<Function<'t>> {
     let body = function.child_by_field_name("body")?;
     let text = |node: Node<'_>| &source[node.byte_range()];
     let mut keys: Vec<&str> = Vec::new();
@@ -97,6 +103,11 @@ pub(super) fn lower<'t>(function: Node<'t>, source: &'t str) -> Option<Function<
         }
         _ => {}
     });
+    for Operand { name: key, .. } in &known.operands {
+        if !keys.contains(&key.as_str()) {
+            keys.push(key);
+        }
+    }
     keys.retain(|key| !shared.contains(&key.split('.').next().unwrap_or(key)));
     if keys.is_empty() {
         return None;
