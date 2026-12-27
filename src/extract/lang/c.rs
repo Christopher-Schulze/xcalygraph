@@ -162,7 +162,7 @@ fn cpp_operator_scope(facts: &Facts, line: u32) -> Option<u32> {
 
 #[cfg(feature = "lang-cpp")]
 pub fn cpp_operator_references(source: &[u8], facts: &mut Facts) {
-    let candidates = crate::extract::fast::c::operator_assignment_candidates(source);
+    let candidates = crate::extract::fast::c_passes::operator_assignment_candidates(source);
     for (byte, line, receiver, rvalue, _) in candidates {
         facts.refs.push(Ref {
             kind: RefKind::Call,
@@ -179,7 +179,7 @@ pub fn cpp_operator_references(source: &[u8], facts: &mut Facts) {
         });
     }
     for (byte, line, receiver, operator) in
-        crate::extract::fast::c::operator_equality_candidates(source)
+        crate::extract::fast::c_passes::operator_equality_candidates(source)
     {
         facts.refs.push(Ref {
             kind: RefKind::Call,
@@ -191,7 +191,9 @@ pub fn cpp_operator_references(source: &[u8], facts: &mut Facts) {
             byte: u32::try_from(byte).unwrap_or(crate::domain::facts::NO_BYTE),
         });
     }
-    for (byte, line, receiver) in crate::extract::fast::c::operator_subscript_candidates(source) {
+    for (byte, line, receiver) in
+        crate::extract::fast::c_passes::operator_subscript_candidates(source)
+    {
         facts.refs.push(Ref {
             kind: RefKind::Call,
             name: "operator[]".into(),
@@ -210,7 +212,7 @@ pub fn cpp_operator_references(source: &[u8], facts: &mut Facts) {
 #[cfg(feature = "lang-cpp")]
 fn cpp_vexing_constructor_references(source: &[u8], facts: &mut Facts) {
     for (byte, line, qualifier, name) in
-        crate::extract::fast::c::vexing_constructor_candidates(source)
+        crate::extract::fast::c_passes::vexing_constructor_candidates(source)
     {
         facts.refs.push(Ref {
             kind: RefKind::Call,
@@ -243,8 +245,10 @@ fn cpp_enclosing_definition(facts: &Facts, line: u32) -> Option<u32> {
 /// Constructor member-initializer `member(args)` constructs the field's class type.
 #[cfg(feature = "lang-cpp")]
 fn cpp_member_initializer_references(source: &[u8], facts: &mut Facts) {
-    let non_value = crate::extract::fast::c::non_value_declared_names(source);
-    for (byte, line, member) in crate::extract::fast::c::member_initializer_candidates(source) {
+    let non_value = crate::extract::fast::c_passes::non_value_declared_names(source);
+    for (byte, line, member) in
+        crate::extract::fast::c_passes::member_initializer_candidates(source)
+    {
         if non_value.iter().any(|name| name == &member) {
             continue;
         }
@@ -580,7 +584,7 @@ pub fn macro_call_argument_references(source: &[u8], facts: &mut Facts) {
     let mut refs = Vec::new();
     let mut last = None;
     for (call_byte, line, callee, args) in
-        crate::extract::fast::c::call_identifier_arguments(source)
+        crate::extract::fast::c_passes::call_identifier_arguments(source)
     {
         if known.contains(callee.as_str()) {
             continue;
@@ -869,10 +873,22 @@ pub fn mask_platform_macros(source: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = source.to_vec();
-    for (start, end) in exports.into_iter().chain(annotations).chain(macro_comments) {
+    for &(start, end) in exports.iter().chain(&annotations).chain(&macro_comments) {
         for byte in &mut out[start..end] {
             if *byte != b'\n' {
                 *byte = b' ';
+            }
+        }
+    }
+    // The macro goes on behind each line of a comment in it.
+    for (start, end) in macro_comments {
+        for at in start + 1..end {
+            if source[at] == b'\n' {
+                let carried = at > start + 1 && source[at - 1] == b'\r';
+                out[at - 1 - usize::from(carried)] = b'\\';
+                if carried {
+                    out[at - 1] = b'\r';
+                }
             }
         }
     }

@@ -408,6 +408,7 @@ fn string_literals<'a>(text: &'a str, root: Option<Node<'_>>) -> Vec<(usize, &'a
 /// The statements in the strings of a file that a token reader has read.
 #[cfg(any(
     feature = "lang-bash",
+    feature = "lang-c",
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-elixir",

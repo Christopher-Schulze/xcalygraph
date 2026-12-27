@@ -10,7 +10,7 @@
 //!   head of a function of that name.
 //! - `STACK_OF(T) *list` is a type that a macro writes: it becomes one word.
 
-use super::fast::c::{is_keywordish, is_type_keyword};
+use super::fast::c_passes::{is_keywordish, is_type_keyword};
 use super::fast::lexer::{Tok, Token};
 use super::function_pointers::code_tokens;
 use crate::domain::facts::{Facts, NO_ARITY, Ref, RefKind, SymKind};

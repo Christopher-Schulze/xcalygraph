@@ -25,9 +25,15 @@
 (preproc_function_def name: (identifier) @name) @definition.macro
 ((declaration declarator: (init_declarator declarator: (identifier) @name)) @_top @definition.variable (#parent? @_top "translation_unit"))
 ((preproc_ifdef (declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_if (declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_else (declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_elif (declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable) (#outside? @definition.variable "compound_statement"))
 (declaration_list (declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable)
 ((declaration declarator: (identifier) @name) @_top @definition.variable (#parent? @_top "translation_unit"))
 ((preproc_ifdef (declaration declarator: (identifier) @name) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_if (declaration declarator: (identifier) @name) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_else (declaration declarator: (identifier) @name) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_elif (declaration declarator: (identifier) @name) @definition.variable) (#outside? @definition.variable "compound_statement"))
 (declaration_list (declaration declarator: (identifier) @name) @definition.variable)
 
 ; Lua-style `API int (name) (...)` declarations.
@@ -38,7 +44,13 @@
 ((declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @_top @definition.variable (#parent? @_top "translation_unit"))
 ((declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @_top @definition.variable (#parent? @_top "translation_unit"))
 ((preproc_ifdef (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_if (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_else (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_elif (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable) (#outside? @definition.variable "compound_statement"))
 ((preproc_ifdef (declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_if (declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_else (declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @definition.variable) (#outside? @definition.variable "compound_statement"))
+((preproc_elif (declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @definition.variable) (#outside? @definition.variable "compound_statement"))
 (declaration_list (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable)
 (declaration_list (declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @definition.variable)
 

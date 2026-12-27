@@ -17,6 +17,12 @@ mod bash_tokens;
 pub mod bash_variables;
 #[cfg(feature = "lang-c")]
 pub mod c;
+#[cfg(feature = "lang-c")]
+mod c_branches;
+#[cfg(feature = "lang-c")]
+pub mod c_passes;
+#[cfg(feature = "lang-c")]
+mod c_tokens;
 #[cfg(feature = "lang-csharp")]
 pub mod csharp;
 #[cfg(feature = "lang-csharp")]
@@ -297,6 +303,7 @@ thread_local! {
 /// Forgets what the reader of the file before has noted.
 #[cfg(any(
     feature = "lang-bash",
+    feature = "lang-c",
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-erlang",
@@ -323,6 +330,7 @@ fn reader_starts() {
 
 /// Notes a reference that the grammar loses, so a test does not compare it.
 #[cfg(any(
+    feature = "lang-c",
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-erlang",
@@ -343,6 +351,7 @@ fn beyond_grammar_at(_byte: usize) {
 /// Notes a valid form that the grammar rejects, so a test does not compare the file.
 #[cfg(any(
     feature = "lang-bash",
+    feature = "lang-c",
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-erlang",
@@ -366,6 +375,7 @@ fn beyond_grammar() {
 /// Notes the byte in front of which a reader stops, for the report of the probe.
 #[cfg(any(
     feature = "lang-bash",
+    feature = "lang-c",
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-erlang",
@@ -391,6 +401,7 @@ fn given_up(_byte: u32) {
     test,
     any(
         feature = "lang-bash",
+        feature = "lang-c",
         feature = "lang-csharp",
         feature = "lang-dart",
         feature = "lang-erlang",

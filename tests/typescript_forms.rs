@@ -299,3 +299,32 @@ fn scala_values_have_their_written_type() -> TestResult {
     assert!(card.contains("< Main.run "), "{card}");
     Ok(())
 }
+
+/// A variable is one in every branch of a condition, not only behind `#ifdef`.
+#[test]
+fn c_variables_in_branches_are_symbols() -> TestResult {
+    let root = support::exclusive_dir("c-branches")?;
+    fs::write(
+        root.join("limits.c"),
+        "#if defined(WIDE)\nstatic int limit = 64;\n#else\nstatic int narrow = 32;\n#endif\n\nint most(void) { return limit; }\n",
+    )?;
+    let card = answer(&root, &["show", "limit"])?;
+    assert!(card.contains("limits.c:2"), "{card}");
+    let card = answer(&root, &["show", "narrow"])?;
+    assert!(card.contains("limits.c:4"), "{card}");
+    Ok(())
+}
+
+/// A comment over several lines of a macro does not end the macro.
+#[test]
+fn c_macros_go_on_behind_their_comments() -> TestResult {
+    let root = support::exclusive_dir("c-macro-comment")?;
+    fs::write(
+        root.join("store.c"),
+        "#define STORE(x) do { \\\n  /* Keeps \\\n   * it. */ \\\n  keep_##x(1); \\\n} while (0)\n\nvoid keep(int a) { }\n",
+    )?;
+    let card = answer(&root, &["show", "keep"])?;
+    assert!(card.contains("store.c:7"), "{card}");
+    assert!(!card.contains("parse errors"), "{card}");
+    Ok(())
+}
