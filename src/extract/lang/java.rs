@@ -184,7 +184,15 @@ fn import_path(text: &str, line: u32) -> Vec<Import> {
     let one = |path: &str, alias: Option<&str>| -> Option<Import> {
         let path: String = path.split_whitespace().collect();
         let (spec, name) = path.rsplit_once('.')?;
-        let name = if name == "_" { "*" } else { name };
+        // `given Ordering[A]` of Scala is written without its gaps here.
+        let name = match name {
+            "_" => "*",
+            _ if text.contains("given ") && name.starts_with("given") => "given",
+            _ => name,
+        };
+        if name.is_empty() {
+            return None;
+        }
         Some(Import {
             spec: if is_static {
                 format!("static:{spec}").into()

@@ -2606,8 +2606,10 @@ fn collect(
         },
     });
     #[cfg(feature = "lang-go")]
-    if path.ends_with(".go") {
-        super::go_embed::collect(root, source, &mut parsed);
+    if path.ends_with(".go")
+        && let Ok(text) = std::str::from_utf8(source)
+    {
+        super::go_embed::collect(text, &mut parsed);
     }
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     {
@@ -4862,25 +4864,37 @@ fn arity(call: Node) -> u8 {
             })
             .collect(),
     };
+    // A Groovy closure behind the parentheses is one more value.
+    let closure = call
+        .child_by_field_name("body")
+        .is_some_and(|body| body.kind() == "closure");
     if lists.is_empty() {
-        return facts::NO_ARITY;
+        return if closure { 1 } else { facts::NO_ARITY };
     }
     let count: usize = lists
         .iter()
         .map(|list| {
-            if matches!(list.kind(), "annotated_lambda" | "lambda_literal") {
+            // A Scala block is one argument, however many statements or cases it has.
+            if matches!(
+                list.kind(),
+                "annotated_lambda" | "lambda_literal" | "block" | "case_block" | "colon_argument"
+            ) {
                 return 1;
             }
             let mut inner = list.walk();
+            let mut mapped = false;
             list.named_children(&mut inner)
                 .filter(|argument| {
                     // The lines of a Ruby `<<~SQL` stand among the arguments and are none.
                     !argument.kind().contains("comment")
                         && !["attribute_item", "heredoc_body"].contains(&argument.kind())
+                        // All `name: value` of a Groovy call are one map.
+                        && (argument.kind() != "map_item" || !std::mem::replace(&mut mapped, true))
                 })
                 .count()
         })
-        .sum();
+        .sum::<usize>()
+        + usize::from(closure);
     u8::try_from(count).unwrap_or(facts::NO_ARITY - 1)
 }
 

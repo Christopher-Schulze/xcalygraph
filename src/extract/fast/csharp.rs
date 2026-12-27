@@ -54,8 +54,6 @@ fn is_directive(line: &str) -> bool {
                     | "line"
                     | "error"
                     | "warning"
-                    | "r"
-                    | "load"
             );
     }
     let mut rest = rest.split("//").next().unwrap_or_default();

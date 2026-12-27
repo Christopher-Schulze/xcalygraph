@@ -420,7 +420,7 @@ pub fn detect(name: &str) -> Detection {
         "lisp" | "lsp" | "asd" => Lisp,
         "sol" => Solidity,
         "ps1" | "psm1" | "psd1" => PowerShell,
-        "sh" | "bash" | "bats" => Bash,
+        "sh" | "bash" | "bats" | "zsh" | "ksh" => Bash,
         "sql" | "ddl" => Sql,
         "tf" | "tfvars" | "hcl" => Terraform,
         "robot" | "resource" => Robot,

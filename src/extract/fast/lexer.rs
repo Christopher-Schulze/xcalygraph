@@ -111,6 +111,10 @@ pub struct Lexer<'a> {
     fstr_stack: Vec<PyFStr>,
     /// Brace depth per open f-string interpolation, innermost last.
     interp_depths: Vec<usize>,
+    /// Python: the open `(` and `[` per brace of an interpolation, and the brace depths whose
+    /// format behind `:` is being read.
+    py_brackets: Vec<usize>,
+    py_formats: Vec<(usize, usize)>,
     /// Open Kotlin string literals, outermost first; an interpolation of the
     /// innermost one is being scanned exactly when
     /// `interp_depths.len() + 1 == kt_stack.len()`.
@@ -178,6 +182,8 @@ impl<'a> Lexer<'a> {
             subst_depths: Vec::new(),
             fstr_stack: Vec::new(),
             interp_depths: Vec::new(),
+            py_brackets: Vec::new(),
+            py_formats: Vec::new(),
             kt_stack: Vec::new(),
             sw_stack: Vec::new(),
             el_stack: Vec::new(),
@@ -969,12 +975,10 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     match self.src.get(self.pos) {
                         Some(&escaped) => {
-                            if escaped == b'\n' {
-                                self.line += 1;
-                            }
                             // Only a non-raw escape, an escaped quote or a second backslash
                             // stays inside; a raw backslash before other bytes is literal.
                             if !ctx.raw || escaped == ctx.quote || escaped == b'\\' {
+                                self.line += u32::from(escaped == b'\n');
                                 self.pos += 1;
                             }
                         }
@@ -991,6 +995,7 @@ impl<'a> Lexer<'a> {
                     } else {
                         self.pos += 1;
                         self.interp_depths.push(1);
+                        self.py_brackets.push(0);
                         break;
                     }
                 }
@@ -1017,6 +1022,47 @@ impl<'a> Lexer<'a> {
             }
         }
         Some(self.emit(Tok::Str, start, line, bad))
+    }
+
+    /// The place of the innermost open brace of an interpolation.
+    fn py_brace(&self) -> Option<(usize, usize)> {
+        let depth = *self.interp_depths.last()?;
+        Some((self.interp_depths.len(), depth))
+    }
+
+    /// The text `>10` or `#x` of a format, up to the next brace.
+    fn py_format(&mut self) -> Option<Token> {
+        if !self.py
+            || self.py_formats.is_empty()
+            || self.py_formats.last() != self.py_brace().as_ref()
+        {
+            return None;
+        }
+        let start = self.pos;
+        let length = self.src[start..]
+            .iter()
+            .position(|byte| matches!(byte, b'{' | b'}' | b'\n'))?;
+        self.pos += length;
+        (length > 0).then(|| self.emit(Tok::RawStr, start, self.line, false))
+    }
+
+    /// Counts the brackets of an interpolation; a `:` outside of them starts its format.
+    fn py_sign(&mut self, byte: u8) {
+        let brace = self.py_brace();
+        let formats = self
+            .py_formats
+            .last()
+            .is_some_and(|&(string, depth)| brace == Some((string, depth + 1)));
+        let field = brace.is_some_and(|(_, depth)| depth == 1) || formats;
+        let Some(open) = self.py_brackets.last_mut() else {
+            return;
+        };
+        match byte {
+            b'(' | b'[' => *open += 1,
+            b')' | b']' => *open = open.saturating_sub(1),
+            b':' if *open == 0 && field => self.py_formats.extend(brace),
+            _ => {}
+        }
     }
 
     /// A whole non-f string or the first segment of an f-string, starting at
@@ -1058,10 +1104,9 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     match self.src.get(self.pos) {
                         Some(&escaped) => {
-                            if escaped == b'\n' {
-                                self.line += 1;
-                            }
+                            // A raw backslash leaves the line break to the next round.
                             if !raw || escaped == quote || escaped == b'\\' {
+                                self.line += u32::from(escaped == b'\n');
                                 self.pos += 1;
                             }
                         }
@@ -1654,6 +1699,9 @@ impl<'a> Iterator for Lexer<'a> {
             let start = self.pos;
             return self.py_segment(start);
         }
+        if let Some(format) = self.py_format() {
+            return Some(format);
+        }
         if self.in_kt_string() {
             let start = self.pos;
             return self.kt_segment(start);
@@ -1842,9 +1890,16 @@ impl<'a> Iterator for Lexer<'a> {
                     self.pos += 1;
                     return Some(self.emit(Tok::Punct, start, line, false));
                 }
+                b'(' | b')' | b'[' | b']' | b':' if self.py && !self.py_brackets.is_empty() => {
+                    let (start, line) = (self.pos, self.line);
+                    self.pos += 1;
+                    self.py_sign(byte);
+                    return Some(self.emit(Tok::Punct, start, line, false));
+                }
                 b'{' if self.py => {
                     if let Some(depth) = self.interp_depths.last_mut() {
                         *depth += 1;
+                        self.py_brackets.push(0);
                     }
                     let start = self.pos;
                     let line = self.line;
@@ -1855,6 +1910,10 @@ impl<'a> Iterator for Lexer<'a> {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 1;
+                    if self.py_formats.last().copied() == self.py_brace() {
+                        self.py_formats.pop();
+                    }
+                    self.py_brackets.pop();
                     let closes = self.interp_depths.last().is_some_and(|depth| *depth == 1);
                     let token = self.emit(Tok::Punct, start, line, false);
                     if closes {

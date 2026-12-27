@@ -1,127 +1,42 @@
-//! PHP fast extractor (TASK 247): a token skim over [`super::lexer`] that produces the same
-//! `Parsed` as the tree-sitter engine (`queries/php.scm` plus engine assembly and the PHP pack
-//! hooks), or bails so the engine runs unchanged. Fact identity is the contract: the
-//! differential oracle in `tests` proves it over fixtures here and over the laravel.io corpus.
+//! PHP without a syntax tree: a parser by recursive descent over the tokens. It states the facts
+//! of the tree-sitter engine (`queries/php.scm`) or gives up; where the grammar is wrong, it
+//! follows the language. The oracle in this file proves both over fixtures, mutations and the
+//! laravel.io corpus.
 
-use super::lexer::{Lexer, Tok, Token};
-use crate::domain::facts;
+use std::ops::Range;
+
+use super::php_tokens::{self, Kind, Token, Word};
 use crate::domain::facts::{
-    Binding, Coverage, EnvAccess, EnvRead, Facts, FieldName, Fields, Import, NO_ARITY, NO_BYTE,
-    Ref, RefKind, SymKind, Symbol,
+    self, Binding, Coverage, EnvAccess, EnvRead, Facts, FieldName, Fields, Import, NO_ARITY,
+    NO_BYTE, Ref, RefKind, SymKind, Symbol,
 };
-use crate::domain::hash::FastMap as HashMap;
+use crate::domain::hash::FastSet as HashSet;
+use crate::domain::name::Name;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion, Parsed};
 
 /// More facts than any source file of the size limit holds.
 const MAX_MATCHES: usize = 4_000_000;
 
-/// Modifiers that may precede a declaration keyword and belong to the declaration node.
-const MODIFIERS: &[&str] = &[
-    "public",
-    "private",
-    "protected",
-    "static",
-    "abstract",
-    "final",
-    "readonly",
-    "var",
+/// Nesting that the reader follows before it leaves the file to the engine.
+const MAX_DEPTH: usize = 200;
+
+/// Signs between two values.
+const OPERATORS: &[&str] = &[
+    ".", "+", "-", "*", "/", "&&", "||", "??", "===", "!==", "==", "!=", "<", ">", "<=", ">=", "%",
+    "|", "&", "^", "<<", ">>", "**", "<=>", "<>", "|>",
 ];
 
-/// Words the grammar reads as primitive types, never as `named_type` references.
-const PRIMITIVES: &[&str] = &[
-    "int", "float", "string", "bool", "array", "object", "mixed", "void", "null", "false", "true",
-    "iterable", "callable", "never",
+/// Signs that give a variable a value.
+const ASSIGNMENTS: &[&str] = &[
+    "=", ".=", "+=", "-=", "*=", "/=", "??=", "|=", "&=", "^=", "%=", "**=", "<<=", ">>=",
 ];
 
-/// Bare words whose following parens are not a call's arguments (language constructs
-/// with parenthesized expressions, declaration parameter lists, control headers).
-const NO_ARG_PAREN: &[&str] = &[
-    "if",
-    "elseif",
-    "while",
-    "for",
-    "foreach",
-    "switch",
-    "catch",
-    "match",
-    "declare",
-    "list",
-    "array",
-    "unset",
-    "exit",
-    "die",
-    "print",
-    "echo",
-    "include",
-    "include_once",
-    "require",
-    "require_once",
-    "function",
-    "fn",
-    "return",
-    "case",
-    "throw",
-    "yield",
-    "use",
-    "clone",
-    "new",
-    "instanceof",
-    "and",
-    "or",
-    "xor",
-];
-
-struct RawDef {
-    name: String,
-    kind: SymKind,
-    start: usize,
-    end: usize,
-    name_start: usize,
-    body_brace: Option<usize>,
-    doc: String,
-}
-
-struct RawRef {
-    kind: RefKind,
-    name: String,
-    qualifier: Option<String>,
-    byte: usize,
-    line: u32,
-    arity: u8,
-}
-
-struct RawDeclBinding {
-    position: usize,
-    name: String,
-    type_name: String,
-    line: u32,
-}
-
-struct RawField {
-    position: usize,
-    name: String,
-    type_name: String,
-}
-
-struct RawEnv {
-    text: String,
-    byte: usize,
-    line: u32,
-}
+/// Signs in front of a value.
+const PREFIXES: &[&str] = &["!", "-", "@", "+", "~"];
 
 type Bail<T> = Result<T, ()>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameKind {
-    ClassBody,
-    FnBody,
-    Block,
-    MatchBody,
-}
-
 /// Extracts PHP facts without a syntax tree, or returns `None` (bail) for the engine path.
-/// `capture_sql` mirrors the dispatch: Src/Test/Gen code files also scan string literals
-/// for embedded SQL through the engine's tree-walking post-parse.
 pub fn extract(
     path: &str,
     source: &[u8],
@@ -135,1378 +50,1892 @@ pub fn extract(
     let Ok(text) = std::str::from_utf8(source) else {
         return None;
     };
-    if text.starts_with('\u{feff}') {
-        return None;
-    }
-    let tokens: Vec<Token> = Lexer::new(source).collect();
-    if tokens
-        .iter()
-        .any(|token| token.bad || token.kind == Tok::RawStr)
-    {
-        return None;
-    }
-    // Constructs the base lexer cannot represent for PHP: heredocs (`<<<` runs into
-    // following lines as code), inline HTML after `?>`, and short echo tags.
-    let bytes = text.as_bytes();
-    for window in tokens.windows(3) {
-        let texts: Vec<u8> = window
-            .iter()
-            .map(|token| bytes.get(token.start as usize).copied().unwrap_or(0))
-            .collect();
-        let run = window[0].end == window[1].start && window[1].end == window[2].start;
-        if run && texts == *b"<<<" {
+    super::reader_starts();
+    let read = match php_tokens::tokens(text) {
+        Ok(read) => read,
+        Err(byte) => {
+            super::given_up(byte);
             return None;
         }
-        if run && texts[..2] == *b"<?" && texts[2] == b'=' {
-            return None;
-        }
-    }
-    for window in tokens.windows(2) {
-        if window[0].kind == Tok::Punct
-            && window[1].kind == Tok::Punct
-            && window[0].end == window[1].start
-            // `*/` without its comment is an error.
-            && matches!(
-                bytes.get(window[0].start as usize..=window[1].start as usize),
-                Some(b"?>" | b"*/")
-            )
-        {
-            return None;
-        }
-    }
-    // Complex interpolation (`{$expr}`, `${expr}`) holds real expressions the skim
-    // would miss inside a string token; bail so the engine parses them.
-    for token in &tokens {
-        if token.kind != Tok::Str {
-            continue;
-        }
-        let inner = &bytes[token.start as usize + 1..(token.end as usize).saturating_sub(1)];
-        let mut at = 0;
-        while at < inner.len() {
-            match inner[at] {
-                b'\\' => at += 2,
-                b'$' if inner.get(at + 1) == Some(&b'{') => return None,
-                b'{' if inner.get(at + 1) == Some(&b'$') => return None,
-                // `"$x[0]"`, `"$x[key]"`, `"$x[$i]"`: any other index is an error.
-                b'$' => {
-                    let word = |from: usize| {
-                        from + inner[from..]
-                            .iter()
-                            .take_while(|byte| {
-                                byte.is_ascii_alphanumeric() || **byte == b'_' || **byte >= 0x80
-                            })
-                            .count()
-                    };
-                    let name = word(at + 1);
-                    if name > at + 1 && inner.get(name) == Some(&b'[') {
-                        let signed = matches!(inner.get(name + 1), Some(b'$' | b'-'));
-                        let from = name + 1 + usize::from(signed);
-                        let end = word(from);
-                        if end == from || inner.get(end) != Some(&b']') {
-                            return None;
-                        }
-                    }
-                    at = name;
-                }
-                _ => at += 1,
-            }
-        }
-    }
-    // Significant tokens: comments out, and `#` line comments (the base lexer has no
-    // PHP `#` comment token) out from the `#` to the end of its line.
-    let mut sig: Vec<usize> = Vec::with_capacity(tokens.len());
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = &tokens[index];
-        if token.kind == Tok::Punct && bytes.get(token.start as usize) == Some(&b'#') {
-            let is_attr = tokens.get(index + 1).is_some_and(|next| {
-                next.kind == Tok::Punct && bytes.get(next.start as usize) == Some(&b'[')
-            });
-            if !is_attr {
-                let line = token.line;
-                index += 1;
-                while index < tokens.len() && tokens[index].line == line {
-                    index += 1;
-                }
-                continue;
-            }
-        }
-        if !matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
-            sig.push(index);
-        }
-        index += 1;
-    }
-    // The file must open with `<?php` (the grammar reads leading text as inline HTML,
-    // whose every byte the skim cannot mirror).
-    let opens = sig.len() >= 3
-        && tokens[sig[0]].kind == Tok::Punct
-        && bytes.get(tokens[sig[0]].start as usize) == Some(&b'<')
-        && tokens[sig[1]].kind == Tok::Punct
-        && bytes.get(tokens[sig[1]].start as usize) == Some(&b'?')
-        && tokens[sig[2]].kind == Tok::Word
-        && &text[tokens[sig[2]].start as usize..tokens[sig[2]].end as usize] == "php";
-    if !opens {
-        return None;
-    }
-    // The grammar's `<?php` tag ends at whitespace; `<?php\namespace` is an error.
-    if sig.len() > 3 && tokens[sig[2]].end == tokens[sig[3]].start {
-        return None;
-    }
-    // The grammar errors on a file that ends right after a token with no newline
-    // terminator (truncations); bail rather than complete.
-    if let Some(&last) = sig.last() {
-        let end = tokens[last].end as usize;
-        if !text[end..].contains('\n') {
-            return None;
-        }
-        // A file must end with a terminated statement or block.
-        if sig.len() > 3 {
-            let tok = &tokens[last];
-            let text_last = &text[tok.start as usize..tok.end as usize];
-            if !(tok.kind == Tok::Punct && matches!(text_last, ";" | "}")) {
-                return None;
-            }
-        }
-    }
-    // Bracket matching over significant tokens; a mismatch is grammar error territory.
-    let match_of = brackets(&tokens, &sig, bytes)?;
-    let literals: Vec<(usize, &str)> = if capture_sql {
-        tokens
-            .iter()
-            .filter(|token| matches!(token.kind, Tok::Str | Tok::Rune))
-            .filter_map(|token| {
-                let start = token.start as usize + 1;
-                let end = (token.end as usize).saturating_sub(1);
-                text.get(start..end).map(|inner| (start, inner))
-            })
-            .collect()
-    } else {
-        Vec::new()
     };
+    let mut line_starts: Vec<usize> = vec![0];
+    line_starts.extend(memchr::memchr_iter(b'\n', source).map(|at| at + 1));
     let mut skim = Skim {
-        src: text,
-        tokens,
-        sig,
-        match_of,
-        hooks,
+        text,
         path,
+        hooks,
+        toks: &read.tokens,
+        comments: &read.comments,
+        pos: 0,
+        line_starts,
         defs: Vec::new(),
-        refs: Vec::new(),
+        emitted: Vec::new(),
         bindings: Vec::new(),
+        returns: Vec::new(),
         fields: Vec::new(),
         envs: Vec::new(),
         imports: Vec::new(),
-        returns: Vec::new(),
         package: None,
-        param_ranges: Vec::new(),
-        no_bind_ranges: Vec::new(),
-        decl_braces: crate::domain::hash::FastSet::default(),
-        body_frames: HashMap::default(),
-        alt_stack: Vec::new(),
+        anonymous: 0,
+        depth: 0,
     };
-    skim.scan().ok()?;
-    if skim.defs.len()
-        + skim.refs.len()
+    while skim.pos < skim.toks.len() {
+        if skim.statement().is_err() {
+            super::given_up(skim.byte_of(skim.pos) as u32);
+            return None;
+        }
+    }
+    let total = skim.defs.len()
+        + skim.emitted.len()
         + skim.bindings.len()
+        + skim.returns.len()
         + skim.fields.len()
         + skim.envs.len()
-        + skim.imports.len()
-        + skim.returns.len()
-        > MAX_MATCHES
-    {
+        + skim.imports.len();
+    if total > MAX_MATCHES {
         return None;
     }
-    let mut parsed = skim.assemble(path, hooks);
+    let mut parsed = skim.assemble();
     if capture_sql {
-        super::super::sql::embedded_from_literals(text, &literals, &mut parsed.facts);
+        crate::extract::sql::embedded_outside(text, read.comments, &mut parsed.facts);
     }
     Some(parsed)
 }
 
-/// Matching sig index for every bracket token (`(`/`[`/`{` and closers), `-1` otherwise.
-fn brackets(tokens: &[Token], sig: &[usize], bytes: &[u8]) -> Option<Vec<i32>> {
-    let mut matching = vec![-1i32; sig.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    for (position, &full) in sig.iter().enumerate() {
-        let token = &tokens[full];
-        if token.kind != Tok::Punct {
-            continue;
-        }
-        let byte = *bytes.get(token.start as usize)?;
-        let opens = matches!(byte, b'(' | b'[' | b'{');
-        let closes = match byte {
-            b')' => b'(',
-            b']' => b'[',
-            b'}' => b'{',
-            _ => 0,
-        };
-        if opens {
-            stack.push(position);
-        } else if closes != 0 {
-            let open = stack.pop()?;
-            let open_byte = *bytes.get(tokens[sig[open]].start as usize)?;
-            if open_byte != closes {
-                return None;
-            }
-            matching[open] = i32::try_from(position).ok()?;
-            matching[position] = i32::try_from(open).ok()?;
-        }
-    }
-    if stack.is_empty() {
-        Some(matching)
-    } else {
-        None
-    }
+struct RawDef {
+    start: usize,
+    end: usize,
+    name: usize,
+    kind: SymKind,
+    body: Option<usize>,
+    doc: String,
+}
+
+struct RawRef<'a> {
+    byte: usize,
+    kind: RefKind,
+    name: &'a str,
+    qualifier: Option<String>,
+    arity: u8,
+}
+
+struct RawBinding<'a> {
+    position: usize,
+    name: &'a str,
+    type_name: String,
+}
+
+struct RawField<'a> {
+    position: usize,
+    name: &'a str,
+    type_name: String,
+}
+
+struct RawEnv<'a> {
+    position: usize,
+    name: &'a str,
 }
 
 struct Skim<'a> {
-    src: &'a str,
-    tokens: Vec<Token>,
-    /// Indices into `tokens` of the significant (non-comment) tokens.
-    sig: Vec<usize>,
-    match_of: Vec<i32>,
-    hooks: &'a Hooks,
+    text: &'a str,
     path: &'a str,
+    hooks: &'a Hooks,
+    toks: &'a [Token],
+    comments: &'a [Range<usize>],
+    /// The token that is read next.
+    pos: usize,
+    line_starts: Vec<usize>,
     defs: Vec<RawDef>,
-    refs: Vec<RawRef>,
-    bindings: Vec<RawDeclBinding>,
-    fields: Vec<RawField>,
-    envs: Vec<RawEnv>,
-    imports: Vec<Import>,
+    /// References in reading order; `assemble` keeps the best one of each place.
+    emitted: Vec<RawRef<'a>>,
+    bindings: Vec<RawBinding<'a>>,
+    /// Where a method starts and the type of its result.
     returns: Vec<(usize, String)>,
+    fields: Vec<RawField<'a>>,
+    envs: Vec<RawEnv<'a>>,
+    imports: Vec<Import>,
     package: Option<String>,
-    /// Sig ranges `[open, close]` of declaration parameter lists: an `=` there is a
-    /// default value, never an assignment binding.
-    param_ranges: Vec<(usize, usize)>,
-    /// Sig ranges of property default values: an `=` there is a default, not a binding.
-    no_bind_ranges: Vec<(usize, usize)>,
-    /// Body braces of named function/method declarations (closures need a `;` after).
-    decl_braces: crate::domain::hash::FastSet<usize>,
-    /// Body-brace sig index to the frame kind its declaration opens.
-    body_frames: HashMap<usize, FrameKind>,
-    /// Expected alternative-syntax terminators (`endif` etc.), innermost last.
-    alt_stack: Vec<&'static str>,
+    /// Classes without a name around the current place. No symbol owns their fields.
+    anonymous: usize,
+    depth: usize,
 }
 
+/// The bytes of a type or name.
+#[derive(Clone, Copy)]
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+/// `A`, `\A\B` or `namespace\B`
+#[derive(Clone, Copy)]
+struct Path {
+    /// The token of its last word.
+    last: usize,
+    /// It starts with `namespace`. The query leaves such names out.
+    relative: bool,
+    /// It is one word without `\`.
+    single: bool,
+}
+
+/// What an expression is, as far as the places that read it need to know.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// What can get a value: `$a`, `$a->b`, `$a[0]`, `A::$b`, and calls, as in the grammar.
+    Variable,
+    /// A name that is no call. Its last word, when `::` behind it names a class.
+    Name(Option<usize>),
+    /// `A::B`
+    Constant,
+    /// `[$a, $b]`, an array or what gets its elements.
+    List,
+    /// `[, $a]`, which only gets elements.
+    Holes,
+    /// `list($a)`
+    Listed,
+    Array,
+    Text,
+    Grouped,
+    /// `new A(1)` or `new class { .. }`, and the name of its class.
+    New(Option<Span>),
+    /// `new A`
+    Bare(Option<Span>),
+    Other,
+}
+
+impl Shape {
+    /// It stands only where something gets a value.
+    fn only_takes(self) -> bool {
+        matches!(self, Self::Holes | Self::Listed)
+    }
+}
+
+/// The values between two parentheses.
+#[derive(Clone, Copy)]
+struct Arguments {
+    count: u8,
+    /// The first value, when it is one token.
+    first: Option<usize>,
+}
+
+// ---- tokens ----
+
 impl<'a> Skim<'a> {
-    fn tok(&self, index: usize) -> &Token {
-        static EOF: Token = Token {
-            kind: Tok::Punct,
-            start: u32::MAX,
-            end: u32::MAX,
-            line: 0,
-            bad: true,
-        };
-        match self.sig.get(index) {
-            Some(&full) => &self.tokens[full],
-            None => &EOF,
-        }
+    fn kind(&self, index: usize) -> Option<Kind> {
+        self.toks.get(index).map(|token| token.kind)
     }
 
-    fn txt(&self, index: usize) -> &'a str {
-        let token = self.tok(index);
-        self.src
-            .get(token.start as usize..token.end as usize)
+    fn word(&self, index: usize) -> Word {
+        self.toks.get(index).map_or(Word::None, |token| token.word)
+    }
+
+    fn text_of(&self, index: usize) -> &'a str {
+        self.toks
+            .get(index)
+            .and_then(|token| self.text.get(token.start as usize..token.end as usize))
             .unwrap_or_default()
     }
 
-    fn word_is(&self, index: usize, word: &str) -> bool {
-        self.tok(index).kind == Tok::Word && self.txt(index) == word
+    /// The sign at `index`, or nothing for other tokens.
+    fn sign(&self, index: usize) -> &'a str {
+        if self.kind(index) == Some(Kind::Sign) {
+            self.text_of(index)
+        } else {
+            ""
+        }
     }
 
-    fn punct(&self, index: usize, byte: u8) -> bool {
-        self.tok(index).kind == Tok::Punct && self.txt(index).as_bytes() == [byte]
+    fn byte_of(&self, index: usize) -> usize {
+        self.toks
+            .get(index)
+            .map_or(self.text.len(), |token| token.start as usize)
     }
 
-    fn at_end(&self, index: usize) -> bool {
-        index >= self.sig.len()
+    fn end_of(&self, index: usize) -> usize {
+        self.toks
+            .get(index)
+            .map_or(self.text.len(), |token| token.end as usize)
     }
 
-    /// The sig index matching the bracket at `index` (precomputed; `-1` is a bail).
-    fn matching(&self, index: usize) -> Bail<()> {
-        if self.match_of.get(index).copied().unwrap_or(-1) < 0 {
+    fn line_at(&self, byte: usize) -> u32 {
+        self.line_starts.partition_point(|&start| start <= byte) as u32
+    }
+
+    /// The bytes from the token at `start` to the last one read.
+    fn span(&self, start: usize) -> Span {
+        Span {
+            start: self.byte_of(start),
+            end: self.end_of(self.pos.saturating_sub(1)),
+        }
+    }
+
+    fn source(&self, span: Span) -> &'a str {
+        self.text.get(span.start..span.end).unwrap_or_default()
+    }
+
+    fn is(&self, index: usize, sign: &str) -> bool {
+        self.sign(index) == sign
+    }
+
+    fn is_word(&self, index: usize) -> bool {
+        self.kind(index) == Some(Kind::Word)
+    }
+
+    fn is_variable(&self, index: usize) -> bool {
+        self.kind(index) == Some(Kind::Variable)
+    }
+
+    fn at(&self, sign: &str) -> bool {
+        self.is(self.pos, sign)
+    }
+
+    fn at_word(&self, word: Word) -> bool {
+        self.word(self.pos) == word
+    }
+
+    fn at_html(&self) -> bool {
+        self.kind(self.pos) == Some(Kind::Html)
+    }
+
+    fn eat(&mut self, sign: &str) -> bool {
+        let found = self.at(sign);
+        self.pos += usize::from(found);
+        found
+    }
+
+    fn eat_word(&mut self, word: Word) -> bool {
+        let found = self.at_word(word);
+        self.pos += usize::from(found);
+        found
+    }
+
+    fn expect(&mut self, sign: &str) -> Bail<()> {
+        self.eat(sign).then_some(()).ok_or(())
+    }
+
+    fn expect_word(&mut self, word: Word) -> Bail<()> {
+        self.eat_word(word).then_some(()).ok_or(())
+    }
+
+    fn variable(&mut self) -> Bail<usize> {
+        let index = self.pos;
+        self.is_variable(index).then_some(()).ok_or(())?;
+        self.pos += 1;
+        Ok(index)
+    }
+
+    /// Any word, even one that means something elsewhere: `$a->list`, `const NEW = 1`.
+    fn any_word(&mut self) -> Bail<usize> {
+        let index = self.pos;
+        self.is_word(index).then_some(()).ok_or(())?;
+        self.pos += 1;
+        Ok(index)
+    }
+
+    /// `;`, which `?>` stands for as well.
+    fn terminator(&mut self) -> Bail<()> {
+        (self.eat(";") || self.at_html()).then_some(()).ok_or(())
+    }
+
+    /// Where the source goes on behind the bracket that opens at `index`.
+    fn after(&self, index: usize) -> usize {
+        let mut depth = 0usize;
+        for at in index..self.toks.len() {
+            match self.sign(at) {
+                "(" | "[" | "{" | "#[" => depth += 1,
+                ")" | "]" | "}" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return at + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.toks.len()
+    }
+
+    /// Behind the attributes at `index`.
+    fn after_attributes(&self, mut index: usize) -> usize {
+        while self.is(index, "#[") {
+            index = self.after(index);
+        }
+        index
+    }
+
+    fn deeper<T>(&mut self, read: impl FnOnce(&mut Self) -> Bail<T>) -> Bail<T> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
             return Err(());
         }
-        Ok(())
+        let result = read(self);
+        self.depth -= 1;
+        result
     }
 
-    fn match_at(&self, index: usize) -> Bail<usize> {
-        self.matching(index)?;
-        Ok(self.match_of[index] as usize)
+    // ---- facts ----
+
+    fn emit(&mut self, kind: RefKind, index: usize, qualifier: Option<Span>, arity: u8) {
+        let qualifier = qualifier
+            .map(|span| facts::clip_receiver(self.source(span), facts::QUALIFIER_TEXT_BUDGET));
+        self.emitted.push(RawRef {
+            byte: self.byte_of(index),
+            kind,
+            name: self.text_of(index),
+            qualifier,
+            arity,
+        });
     }
 
-    fn opener(&self, index: usize) -> bool {
-        self.punct(index, b'(') || self.punct(index, b'[') || self.punct(index, b'{')
+    /// Adds the definition from the token at `start` to the last one read.
+    fn define(&mut self, start: usize, name: usize, kind: SymKind, body: Option<usize>) {
+        let span = self.span(start);
+        self.defs.push(RawDef {
+            start: span.start,
+            end: span.end,
+            name,
+            kind,
+            body: body.map(|body| self.byte_of(body)),
+            doc: self.doc_for(start),
+        });
     }
 
-    fn closer(&self, index: usize) -> bool {
-        self.punct(index, b')') || self.punct(index, b']') || self.punct(index, b'}')
-    }
-
-    /// Whether the previous sig tokens are `->` (index points at the member name).
-    fn prev_arrow(&self, index: usize) -> bool {
-        index >= 2 && self.punct(index - 1, b'>') && self.punct(index - 2, b'-')
-    }
-
-    /// Whether the previous sig tokens are `::`.
-    fn prev_cc(&self, index: usize) -> bool {
-        index >= 2 && self.punct(index - 1, b':') && self.punct(index - 2, b':')
-    }
-
-    /// Statement boundary before `index`: start of file, `;`, `{`, `}`, `]`, a lone
-    /// `:`, or the `<?php` opening tag.
-    fn at_boundary(&self, index: usize) -> bool {
-        if index == 0 {
-            return true;
+    fn field(&mut self, start: usize, name: usize, typed: Span) {
+        // The class around a class without a name does not have its fields.
+        if self.anonymous == 0 {
+            self.fields.push(RawField {
+                position: self.byte_of(start),
+                name: self.text_of(name).trim_start_matches('$'),
+                type_name: engine::field_type(self.path, self.source(typed)),
+            });
         }
-        if self.prev_cc(index) {
-            return false;
-        }
-        if index >= 3
-            && self.word_is(index - 1, "php")
-            && self.punct(index - 2, b'?')
-            && self.punct(index - 3, b'<')
-        {
-            return true;
-        }
-        self.punct(index - 1, b';')
-            || self.punct(index - 1, b'{')
-            || self.punct(index - 1, b'}')
-            || self.punct(index - 1, b']')
-            || self.punct(index - 1, b':')
     }
 
-    /// Member/statement boundary without the lone `:` (case labels are not member
-    /// starts, and return types follow a colon).
-    fn at_member_boundary(&self, index: usize) -> bool {
-        if index == 0 {
-            return true;
-        }
-        if index >= 3
-            && self.word_is(index - 1, "php")
-            && self.punct(index - 2, b'?')
-            && self.punct(index - 3, b'<')
-        {
-            return true;
-        }
-        self.punct(index - 1, b';')
-            || self.punct(index - 1, b'{')
-            || self.punct(index - 1, b'}')
-            || self.punct(index - 1, b']')
+    /// The variable of the environment that the text at `index` names.
+    fn environment_name(&self, index: usize) -> Option<&'a str> {
+        let text = self.text_of(index);
+        let quoted = |quote: char| text.strip_prefix(quote)?.strip_suffix(quote);
+        let name = match self.kind(index)? {
+            Kind::Text => {
+                quoted('\'').filter(|name| !name.contains(r"\\") && !name.contains(r"\'"))
+            }
+            Kind::Part => quoted('"').filter(|name| !name.contains(['\\', '$'])),
+            _ => None,
+        };
+        name.filter(|name| !name.is_empty())
     }
 
-    fn adjacent(&self, first: usize, second: usize) -> bool {
-        self.tok(first).end == self.tok(second).start
-    }
-
-    /// Doc text for a definition starting at sig `start`: the engine's comment chain
-    /// over the full token stream, line-adjacent, attributes inside the node excluded.
-    fn doc_for(&self, start: usize) -> Bail<String> {
+    /// The comments directly above the token at `index`, as the engine reads them.
+    fn doc_for(&self, index: usize) -> String {
+        let start = self.byte_of(index);
+        let mut expected = self.line_at(start);
+        self.note_outer_comment(index, expected);
         let mut lines: Vec<String> = Vec::new();
-        let mut expected = self.tok(start).line;
-        let mut full = self.sig[start];
-        while full > 0 {
-            full -= 1;
-            let token = &self.tokens[full];
-            if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
-                let text = self
-                    .src
-                    .get(token.start as usize..token.end as usize)
-                    .unwrap_or_default();
-                if text.starts_with("//!") || text.starts_with("/*!") {
-                    break;
-                }
-                let end_line = token.line + text.bytes().filter(|&b| b == b'\n').count() as u32;
-                if end_line + 1 < expected {
-                    break;
-                }
-                let start = token.start as usize;
-                if !crate::extract::engine::trails_code(
-                    self.src.as_bytes(),
-                    start,
-                    end_line,
-                    expected,
-                ) {
-                    lines.push(super::strip_comment(text));
-                }
-                expected = token.line;
-                continue;
-            }
-            // A `#` line comment lives in the token stream as ordinary tokens; find
-            // its start on this line and collect the whole line as the comment text.
-            let line = token.line;
-            let mut at = full;
-            let mut comment_start: Option<usize> = None;
-            loop {
-                let candidate = &self.tokens[at];
-                if candidate.kind == Tok::Punct
-                    && self.src.as_bytes().get(candidate.start as usize) == Some(&b'#')
-                {
-                    let is_attr = self.tokens.get(at + 1).is_some_and(|next| {
-                        next.kind == Tok::Punct
-                            && self.src.as_bytes().get(next.start as usize) == Some(&b'[')
-                    });
-                    if !is_attr {
-                        comment_start = Some(at);
-                    }
-                    break;
-                }
-                if at == 0 || self.tokens[at - 1].line != line {
-                    break;
-                }
-                at -= 1;
-            }
-            let Some(start_at) = comment_start else {
-                break;
-            };
-            if line + 1 < expected {
-                break;
-            }
-            let mut end = full;
-            while self
-                .tokens
-                .get(end + 1)
-                .is_some_and(|next| next.line == line)
-            {
-                end += 1;
-            }
+        for comment in self.comments_before(index) {
             let text = self
-                .src
-                .get(self.tokens[start_at].start as usize..self.tokens[end].end as usize)
+                .text
+                .get(comment.start..comment.end)
                 .unwrap_or_default();
-            let start = self.tokens[start_at].start as usize;
-            if !crate::extract::engine::trails_code(self.src.as_bytes(), start, line, expected) {
+            let last = self.line_at(comment.end.saturating_sub(1).max(comment.start));
+            let trails =
+                |end: u32| engine::trails_code(self.text.as_bytes(), comment.start, end, expected);
+            let behind = self.text.get(comment.end..).unwrap_or_default();
+            if php_tokens::ends_open(text)
+                && (behind.starts_with('\n') || behind.starts_with("\r\n"))
+                && (last + 2 == expected || trails(last) != trails(last + 1))
+            {
+                // The grammar takes the line break into the comment and moves its end.
+                super::beyond_grammar();
+            }
+            if last + 1 < expected || text.starts_with("//!") || text.starts_with("/*!") {
+                break;
+            }
+            if !trails(last) {
                 lines.push(super::strip_comment(text));
             }
-            expected = line;
-            full = start_at;
+            expected = self.line_at(comment.start);
         }
         lines.reverse();
-        Ok(facts::first_sentence(&lines.join(" ")))
+        facts::first_sentence(&lines.join(" "))
     }
 
-    /// Sig index where a declaration starting at keyword `index` begins: modifiers and
-    /// attribute groups immediately before it belong to the declaration node.
-    fn decl_start(&self, index: usize) -> usize {
-        let mut start = index;
-        while start > 0 {
-            let prev = start - 1;
-            if self.tok(prev).kind == Tok::Word && MODIFIERS.contains(&self.txt(prev)) {
-                start = prev;
-                continue;
-            }
-            if self.punct(prev, b']')
-                && let Ok(open) = self.match_at(prev)
-                && open > 0
-                && self.punct(open - 1, b'#')
-            {
-                start = open - 1;
-                continue;
-            }
-            break;
-        }
-        start
+    /// The comments between the token at `index` and the one in front of it, last first.
+    fn comments_before(&self, index: usize) -> impl Iterator<Item = &'a Range<usize>> + use<'a> {
+        let start = self.byte_of(index);
+        let low = index.checked_sub(1).map_or(0, |before| self.end_of(before));
+        let end = self
+            .comments
+            .partition_point(|comment| comment.start < start);
+        self.comments
+            .get(..end)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .take_while(move |comment| comment.start >= low)
     }
 
-    /// A qualified name chain at `index`: optional leading `\`, words joined by `\`.
-    /// Returns (first, last, next) sig indices.
-    fn name_chain(&self, index: usize) -> Bail<(usize, usize, usize)> {
-        let mut first = index;
-        let mut cursor = index;
-        if self.punct(cursor, b'\\') {
-            cursor += 1;
+    /// `/* of a */ { function f() {} }`: the engine takes the comment in front of a block for the
+    /// only definition in its first line.
+    fn note_outer_comment(&self, index: usize, line: u32) {
+        let mut outer = index;
+        loop {
+            if self.comments_before(outer).next().is_some() {
+                if outer != index {
+                    super::beyond_grammar();
+                }
+                return;
+            }
+            let Some(before) = outer.checked_sub(1).filter(|&before| {
+                let opens = matches!(self.sign(before), "{" | ":")
+                    || matches!(
+                        self.word(before),
+                        Word::Else | Word::Finally | Word::Namespace
+                    );
+                opens && self.line_at(self.byte_of(before)) == line
+            }) else {
+                return;
+            };
+            outer = before;
         }
-        if self.at_end(cursor) || self.tok(cursor).kind != Tok::Word {
+    }
+}
+
+// ---- names, types and parameters ----
+
+impl<'a> Skim<'a> {
+    fn class_path(&mut self) -> Bail<Path> {
+        let start = self.pos;
+        let relative = self.at_word(Word::Namespace) && self.is(start + 1, "\\");
+        self.pos += usize::from(relative);
+        if !self.eat("\\") && relative {
             return Err(());
         }
-        let mut last = cursor;
-        cursor += 1;
-        while self.punct(cursor, b'\\') {
-            if self.at_end(cursor + 1) || self.tok(cursor + 1).kind != Tok::Word {
+        let first = self.any_word()?;
+        let mut last = first;
+        // `use A\{B, C}`
+        while self.at("\\") && !self.is(self.pos + 1, "{") {
+            self.pos += 1;
+            last = self.any_word()?;
+        }
+        let word = Word::of(self.text_of(last));
+        let single = start == last;
+        if single {
+            if word.is_hard() && word != Word::Static {
                 return Err(());
             }
-            last = cursor + 1;
-            cursor += 2;
+        } else if !self.at("\\") {
+            let head = Word::of(self.text_of(start));
+            let keeps = word.is_reserved() || word.is_type() && word != Word::Array;
+            let opens = head.is_hard()
+                || head.is_reserved()
+                || matches!(
+                    head,
+                    Word::Enum
+                        | Word::False
+                        | Word::Null
+                        | Word::Parent
+                        | Word::SelfType
+                        | Word::True
+                );
+            if last > first && keeps || !relative && opens {
+                // `A\Match`, `List\Row`: names since PHP 8, for the grammar still words of their
+                // own.
+                super::beyond_grammar();
+            }
         }
-        let _ = &mut first;
-        Ok((first, last, cursor))
+        Ok(Path {
+            last,
+            relative,
+            single,
+        })
     }
 
-    /// Reference for the last segment of the name chain starting at `index`.
-    fn emit_type_span(&mut self, start: usize, end: usize, catch: bool) -> Bail<()> {
-        let mut cursor = start;
-        let mut expect_operand = true;
-        while cursor < end {
-            if self.tok(cursor).kind == Tok::Word || self.punct(cursor, b'\\') {
-                if !expect_operand {
-                    return Err(());
-                }
-                if self.punct(cursor, b'\\') {
-                    cursor += 1;
-                }
-                if cursor >= end || self.tok(cursor).kind != Tok::Word {
-                    return Err(());
-                }
-                let mut words = vec![cursor];
-                cursor += 1;
-                while cursor < end && self.punct(cursor, b'\\') {
-                    if cursor + 1 >= end || self.tok(cursor + 1).kind != Tok::Word {
-                        return Err(());
-                    }
-                    words.push(cursor + 1);
-                    cursor += 2;
-                }
-                if self.txt(words[0]) == "namespace" {
-                    return Err(());
-                }
-                let single = words.len() == 1;
-                let last = *words.last().ok_or(())?;
-                let lowered = self.txt(last).to_ascii_lowercase();
-                if single && PRIMITIVES.contains(&lowered.as_str()) {
-                    if catch {
-                        return Err(());
-                    }
-                } else {
-                    self.refs.push(RawRef {
-                        kind: RefKind::Type,
-                        name: self.txt(last).to_owned(),
-                        qualifier: None,
-                        byte: usize::try_from(self.tok(last).start).unwrap_or(usize::MAX),
-                        line: self.tok(last).line,
-                        arity: NO_ARITY,
-                    });
-                }
-                expect_operand = false;
-            } else if self.punct(cursor, b'?') {
-                if !expect_operand {
-                    return Err(());
-                }
-                cursor += 1;
-            } else if self.punct(cursor, b'|')
-                || self.punct(cursor, b'&')
-                || self.punct(cursor, b',')
-            {
-                if expect_operand {
-                    return Err(());
-                }
-                expect_operand = true;
-                cursor += 1;
-            } else if self.punct(cursor, b'(') {
-                if !expect_operand {
-                    return Err(());
-                }
-                cursor += 1;
-            } else if self.punct(cursor, b')') {
-                if expect_operand {
-                    return Err(());
-                }
-                expect_operand = false;
-                cursor += 1;
-            } else {
-                return Err(());
-            }
-        }
-        if expect_operand {
-            return Err(());
+    /// `self`, `static` and `parent` name no class of their own.
+    fn is_own(&self, path: Path) -> bool {
+        path.single && self.word(path.last).is_own()
+    }
+
+    /// A name behind `extends`, `implements` or `use`.
+    fn base(&mut self, kind: RefKind) -> Bail<()> {
+        let path = self.class_path()?;
+        if !path.relative {
+            self.emit(kind, path.last, None, 0);
         }
         Ok(())
     }
 
-    /// Receiver qualifier start: drop leading statement keywords and cast
-    /// groups, which the engine's primary-expression evidence excludes.
-    fn receiver_prefix_start(&self, mut start: usize) -> usize {
-        loop {
-            if start >= self.sig.len() {
-                return start;
-            }
-            if self.tok(start).kind == Tok::Word
-                && matches!(
-                    self.txt(start),
-                    "return"
-                        | "echo"
-                        | "print"
-                        | "throw"
-                        | "yield"
-                        | "case"
-                        | "include"
-                        | "include_once"
-                        | "require"
-                        | "require_once"
-                )
-            {
-                start += 1;
-                continue;
-            }
-            if self.punct(start, b'(')
-                && let Ok(close) = self.match_at(start)
-                && self.is_cast_close(close)
-            {
-                start = close + 1;
-                continue;
-            }
-            return start;
+    fn bases(&mut self, kind: RefKind) -> Bail<()> {
+        self.base(kind)?;
+        while self.eat(",") {
+            self.base(kind)?;
         }
+        Ok(())
     }
 
-    /// Argument count of the paren group at `open`: non-empty top-level segments, capped
-    /// like the engine's `u8` conversion (255 stays the no-arguments sentinel).
-    fn count_args(&self, open: usize) -> Bail<u8> {
-        let close = self.match_at(open)?;
-        if close == open + 1 {
-            return Ok(0);
+    /// `?Row`, `A|B|null`, `A&B`, `(A&B)|null`
+    fn a_type(&mut self) -> Bail<Span> {
+        let start = self.pos;
+        if self.eat("?") {
+            self.named_type()?;
+            return Ok(self.span(start));
         }
-        let mut count = 0usize;
-        let mut has = false;
-        let mut cursor = open + 1;
-        while cursor < close {
-            if self.opener(cursor) {
-                cursor = self.match_at(cursor)? + 1;
-                has = true;
-            } else if self.punct(cursor, b',') {
-                if has {
-                    count += 1;
-                }
-                has = false;
-                cursor += 1;
-            } else {
-                has = true;
-                cursor += 1;
+        self.alternative()?;
+        if self.joins_type() {
+            while self.joins_type() {
+                self.pos += 1;
+                self.named_type()?;
+            }
+        } else {
+            while self.eat("|") {
+                self.alternative()?;
             }
         }
-        if has {
-            count += 1;
-        }
-        Ok(u8::try_from(count.min(254)).unwrap_or(254))
+        Ok(self.span(start))
     }
 
-    /// Receiver start sig index for a member or scoped call whose arrow starts at
-    /// `arrow` (the `-` of `->`, the `?` of `?->`, the first `:` of `::`): walk back
-    /// over operands, postfix chains and balanced groups.
-    fn receiver_start(&self, arrow: usize) -> Bail<usize> {
-        if arrow == 0 {
-            return Err(());
-        }
-        let mut index = arrow - 1;
-        let mut start = arrow;
-        let mut primary = true;
-        let mut callee = false;
-        loop {
-            if self.punct(index, b')') || self.punct(index, b']') {
-                let open = self.match_at(index)?;
-                start = start.min(open);
-                if open == 0 {
-                    return Ok(self.receiver_prefix_start(start));
-                }
-                index = open - 1;
-                primary = false;
-                callee = true;
-                continue;
-            }
-            match self.tok(index).kind {
-                Tok::Word => {
-                    if primary
-                        || callee
-                        || (index + 1 < self.sig.len() && self.punct(index + 1, b'\\'))
-                    {
-                        start = start.min(index);
-                        primary = false;
-                        callee = false;
-                        if index == 0 {
-                            return Ok(self.receiver_prefix_start(start));
-                        }
-                        index -= 1;
-                        continue;
-                    }
-                    break;
-                }
-                Tok::Str | Tok::Rune | Tok::Number => {
-                    if !primary {
-                        break;
-                    }
-                    start = start.min(index);
-                    primary = false;
-                    if index == 0 {
-                        return Ok(self.receiver_prefix_start(start));
-                    }
-                    index -= 1;
-                    continue;
-                }
-                Tok::Punct => {
-                    if self.punct(index, b'$') || self.punct(index, b'\\') {
-                        start = start.min(index);
-                        primary = false;
-                        if index == 0 {
-                            return Ok(self.receiver_prefix_start(start));
-                        }
-                        index -= 1;
-                        continue;
-                    }
-                    if self.punct(index, b'>') && index > 0 && self.punct(index - 1, b'-') {
-                        if index < 2 {
-                            break;
-                        }
-                        index -= 2;
-                        primary = true;
-                        callee = false;
-                        continue;
-                    }
-                    if self.punct(index, b':') && index > 0 && self.punct(index - 1, b':') {
-                        if index < 2 {
-                            break;
-                        }
-                        index -= 2;
-                        primary = true;
-                        callee = false;
-                        continue;
-                    }
-                    if self.punct(index, b'?')
-                        && index > 0
-                        && index + 1 < self.sig.len()
-                        && self.punct(index + 1, b'-')
-                    {
-                        index -= 1;
-                        primary = true;
-                        callee = false;
-                        continue;
-                    }
-                    break;
-                }
-                _ => break,
-            }
-        }
-        Ok(self.receiver_prefix_start(start))
+    /// The `&` stands between two types and not in front of a parameter.
+    fn joins_type(&self) -> bool {
+        let next = self.pos + 1;
+        self.at("&")
+            && !self.is(self.pos - 1, ")")
+            && !self.is_variable(next)
+            && !matches!(self.sign(next), "..." | "&")
     }
 
-    /// Whether the single `:` at `colon` has a matching `?` earlier in the expression.
-    fn ternary_match(&self, colon: usize) -> bool {
-        let mut nested = 0usize;
-        let mut index = colon;
-        while index > 0 {
-            index -= 1;
-            if self.punct(index, b')') || self.punct(index, b']') || self.punct(index, b'}') {
-                match self.match_at(index) {
-                    Ok(open) => {
-                        if open == 0 {
-                            return false;
-                        }
-                        index = open - 1;
-                        continue;
-                    }
-                    Err(()) => return false,
-                }
-            }
-            if self.punct(index, b'?') && index > 1 {
-                if nested == 0 {
-                    return true;
-                }
-                nested -= 1;
-                continue;
-            }
-            if self.punct(index, b':') && !self.punct(index + 1, b':') {
-                nested += 1;
-                continue;
-            }
-            if self.punct(index, b';')
-                || self.punct(index, b'{')
-                || self.punct(index, b'}')
-                || self.punct(index, b',')
-                || self.punct(index, b'=')
-                || self.opener(index)
-            {
-                return false;
-            }
+    fn alternative(&mut self) -> Bail<()> {
+        if !self.eat("(") {
+            return self.named_type();
         }
-        false
+        self.named_type()?;
+        self.expect("&")?;
+        self.named_type()?;
+        while self.eat("&") {
+            self.named_type()?;
+        }
+        self.expect(")")
     }
 
-    /// Closure `use (...)` lists hold only `&?$var` items separated by commas.
-    fn validate_use_list(&self, open: usize) -> Bail<()> {
-        let close = self.match_at(open)?;
-        let mut cursor = open + 1;
-        let mut seen = false;
-        loop {
-            if cursor >= close {
-                break;
+    fn named_type(&mut self) -> Bail<()> {
+        let word = self.word(self.pos);
+        let path = if matches!(word, Word::Array | Word::Callable) {
+            self.pos += 1;
+            Path {
+                last: self.pos - 1,
+                relative: false,
+                single: true,
             }
-            if self.punct(cursor, b'&') {
-                cursor += 1;
-            }
-            if cursor + 1 >= close
-                || !self.punct(cursor, b'$')
-                || self.tok(cursor + 1).kind != Tok::Word
-                || !self.adjacent(cursor, cursor + 1)
-            {
-                return Err(());
-            }
-            seen = true;
-            cursor += 2;
-            if cursor >= close {
-                break;
-            }
-            if !self.punct(cursor, b',') {
-                return Err(());
-            }
-            cursor += 1;
-        }
-        if seen { Ok(()) } else { Err(()) }
-    }
-
-    fn qualifier_text(&self, start: usize, end: usize) -> String {
-        let slice = self
-            .src
-            .get(self.tok(start).start as usize..self.tok(end).end as usize)
-            .unwrap_or_default();
-        facts::clip_receiver(slice, facts::QUALIFIER_TEXT_BUDGET)
-    }
-
-    /// First string content of a quoted literal token: the raw inner text, cut at the
-    /// first interpolation in double-quoted strings.
-    fn string_content(&self, index: usize) -> String {
-        let text = self.txt(index);
-        let inner = text
-            .strip_prefix(['"', '\''])
-            .and_then(|rest| rest.strip_suffix(['"', '\'']))
-            .unwrap_or(text);
-        if !text.starts_with('"') {
-            return inner.to_owned();
-        }
-        let bytes = inner.as_bytes();
-        let mut at = 0;
-        while at < bytes.len() {
-            match bytes[at] {
-                b'\\' => at += 2,
-                b'$' => break,
-                b'{' if bytes.get(at + 1) == Some(&b'$') => break,
-                _ => at += 1,
-            }
-        }
-        inner[..at.min(inner.len())].to_owned()
-    }
-
-    /// Parameter list at `open`: records type refs, declaration bindings for simple
-    /// parameters and field entries for promoted ones. Returns the close index.
-    fn parse_params(&mut self, open: usize) -> Bail<usize> {
-        let close = self.match_at(open)?;
-        self.param_ranges.push((open, close));
-        let mut segments: Vec<(usize, usize)> = Vec::new();
-        let mut start = open + 1;
-        let mut cursor = open + 1;
-        while cursor < close {
-            if self.opener(cursor) {
-                cursor = self.match_at(cursor)? + 1;
-            } else if self.punct(cursor, b',') {
-                segments.push((start, cursor));
-                start = cursor + 1;
-                cursor += 1;
-            } else {
-                cursor += 1;
-            }
-        }
-        if start < close {
-            segments.push((start, close));
-        }
-        for (seg_start, seg_end) in segments {
-            let mut cursor = seg_start;
-            while cursor < seg_end
-                && self.punct(cursor, b'#')
-                && cursor + 1 < seg_end
-                && self.punct(cursor + 1, b'[')
-            {
-                cursor = self.match_at(cursor + 1)? + 1;
-            }
-            let mut promoted = false;
-            while cursor < seg_end
-                && self.tok(cursor).kind == Tok::Word
-                && matches!(
-                    self.txt(cursor),
-                    "public" | "private" | "protected" | "readonly"
-                )
-            {
-                promoted = true;
-                cursor += 1;
-            }
-            let type_start = cursor;
-            let mut var: Option<usize> = None;
-            let mut scan = cursor;
-            while scan + 1 < seg_end {
-                if self.punct(scan, b'$')
-                    && self.tok(scan + 1).kind == Tok::Word
-                    && self.adjacent(scan, scan + 1)
-                {
-                    var = Some(scan);
-                    break;
-                }
-                scan += 1;
-            }
-            let Some(var) = var else {
-                return Err(());
-            };
-            if var + 2 < seg_end && !self.punct(var + 2, b'=') {
-                return Err(());
-            }
-            let mut scan2 = var + 2;
-            while scan2 < seg_end {
-                if self.opener(scan2) {
-                    scan2 = self.match_at(scan2)? + 1;
-                } else if self.punct(scan2, b'$') && self.operand_end(scan2 - 1) {
-                    return Err(());
-                } else {
-                    scan2 += 1;
-                }
-            }
-            let mut type_end = var;
-            while type_end > type_start
-                && (self.punct(type_end - 1, b'&') || self.punct(type_end - 1, b'.'))
-            {
-                type_end -= 1;
-            }
-            if type_end > type_start {
-                self.emit_type_span(type_start, type_end, false)?;
-                let raw = self
-                    .src
-                    .get(self.tok(type_start).start as usize..self.tok(type_end - 1).end as usize)
-                    .unwrap_or_default()
-                    .to_owned();
-                let var_name = format!("${}", self.txt(var + 1));
-                if promoted {
-                    self.fields.push(RawField {
-                        position: self.tok(seg_start).start as usize,
-                        name: self.txt(var + 1).to_owned(),
-                        type_name: engine::declared_type(self.path, &raw).unwrap_or_default(),
-                    });
-                } else {
-                    self.bindings.push(RawDeclBinding {
-                        position: self.tok(seg_start).start as usize,
-                        name: var_name,
-                        type_name: engine::declared_type(self.path, &raw)
-                            .unwrap_or_else(|| facts::PATTERN_BINDING.to_owned()),
-                        line: self.tok(seg_start).line,
-                    });
-                }
-            }
-        }
-        Ok(close)
-    }
-
-    /// Optional return type after sig `cursor` (at `:`): emits its type refs and
-    /// returns the raw type text slice range, advancing `cursor` past the type.
-    fn parse_return_type(
-        &mut self,
-        cursor: &mut usize,
-        arrow: bool,
-    ) -> Bail<Option<(usize, usize)>> {
-        if !self.punct(*cursor, b':') {
-            return Ok(None);
-        }
-        let start = *cursor + 1;
-        let mut index = start;
-        while !self.at_end(index)
-            && !self.punct(index, b'{')
-            && !self.punct(index, b';')
-            && !(arrow && self.punct(index, b'=') && self.punct(index + 1, b'>'))
-        {
-            if self.opener(index) {
-                index = self.match_at(index)? + 1;
-            } else {
-                index += 1;
-            }
-        }
-        if index == start {
-            return Err(());
-        }
-        self.emit_type_span(start, index, false)?;
-        *cursor = index;
-        Ok(Some((start, index)))
-    }
-
-    fn parse_function(&mut self, index: usize, frames: &[FrameKind]) -> Bail<()> {
-        let mut cursor = index + 1;
-        if self.punct(cursor, b'&') {
-            cursor += 1;
-        }
-        if self.punct(cursor, b'(') {
-            if frames.last() == Some(&FrameKind::ClassBody) {
-                return Err(());
-            }
-            // A nameless `function` at a statement boundary is a grammar
-            // error; closures only appear inside expressions.
-            if index == 0
-                || self.punct(index - 1, b';')
-                || self.punct(index - 1, b'{')
-                || self.punct(index - 1, b'}')
-                || self.txt(index - 1).starts_with("<?")
-            {
-                return Err(());
-            }
-            // Closure: parameters bind, the body is a plain function frame.
-            let close = self.parse_params(cursor)?;
-            cursor = close + 1;
-            for _ in 0..2 {
-                if self.word_is(cursor, "use") && self.punct(cursor + 1, b'(') {
-                    cursor = self.match_at(cursor + 1)? + 1;
-                } else if self.punct(cursor, b':') {
-                    let _ = self.parse_return_type(&mut cursor, false)?;
-                } else {
-                    break;
-                }
-            }
-            if !self.punct(cursor, b'{') {
-                return Err(());
-            }
-            self.body_frames.insert(cursor, FrameKind::FnBody);
+        } else {
+            self.class_path()?
+        };
+        if path.relative {
             return Ok(());
         }
-        if self.at_end(cursor) || self.tok(cursor).kind != Tok::Word {
-            return Err(());
+        if !path.single || !word.is_type() && !word.is_own() {
+            self.emit(RefKind::Type, path.last, None, NO_ARITY);
+            return Ok(());
         }
-        let name = cursor;
-        if !self.punct(cursor + 1, b'(') {
-            return Err(());
-        }
-        let close = self.parse_params(cursor + 1)?;
-        cursor = close + 1;
-        let ret = self.parse_return_type(&mut cursor, false)?;
-        let (end, body_brace) = if self.punct(cursor, b'{') {
-            let close_brace = self.match_at(cursor)?;
-            self.body_frames.insert(cursor, FrameKind::FnBody);
-            self.decl_braces.insert(cursor);
-            (
-                self.tok(close_brace).end as usize,
-                Some(self.tok(cursor).start as usize),
-            )
-        } else if self.punct(cursor, b';') {
-            (self.tok(cursor).end as usize, None)
-        } else {
-            return Err(());
-        };
-        let start = self.decl_start(index);
-        let is_method = frames.last() == Some(&FrameKind::ClassBody);
-        self.defs.push(RawDef {
-            name: self.txt(name).to_owned(),
-            kind: if is_method {
-                SymKind::Method
-            } else {
-                SymKind::Fn
-            },
-            start: self.tok(start).start as usize,
-            end,
-            name_start: self.tok(name).start as usize,
-            body_brace,
-            doc: self.doc_for(start)?,
-        });
-        if is_method && let Some((ret_start, ret_end)) = ret {
-            let raw = self
-                .src
-                .get(self.tok(ret_start).start as usize..self.tok(ret_end - 1).end as usize)
-                .unwrap_or_default();
-            let type_name = engine::result_type(self.path, raw);
-            self.returns
-                .push((self.tok(start).start as usize, type_name));
+        let plain = self
+            .text_of(path.last)
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase());
+        let any_case = matches!(
+            word,
+            Word::Callable | Word::False | Word::Iterable | Word::Mixed | Word::True | Word::Void
+        );
+        if !plain && !any_case || word == Word::Never {
+            // `String` is the type `string`, for the grammar the name of a class.
+            super::beyond_grammar_at(self.byte_of(path.last));
         }
         Ok(())
     }
 
-    /// `class`/`interface`/`trait`/`enum` at `index`, named or anonymous (`new class`).
-    fn parse_class_like(&mut self, index: usize) -> Bail<()> {
-        let keyword = self.txt(index).to_owned();
-        let anonymous = self.prev_is_new(index);
-        let mut cursor = index + 1;
-        let mut name: Option<usize> = None;
-        if !anonymous {
-            if self.at_end(cursor) || self.tok(cursor).kind != Tok::Word {
-                return Err(());
+    /// `#[A, B\C(1)] #[D]`. The query leaves their names out.
+    fn attributes(&mut self) -> Bail<()> {
+        while self.eat("#[") {
+            loop {
+                self.class_path()?;
+                if self.at("(") {
+                    self.arguments()?;
+                }
+                if !self.eat(",") || self.at("]") {
+                    break;
+                }
             }
-            name = Some(cursor);
-            cursor += 1;
+            self.expect("]")?;
         }
-        let brace;
-        loop {
-            if self.at_end(cursor) || self.punct(cursor, b';') {
+        Ok(())
+    }
+
+    /// `public static`, `protected(set)`: the tokens from the first one on.
+    fn modifiers(&mut self) -> Range<usize> {
+        let start = self.pos;
+        while self.word(self.pos).is_modifier() {
+            let word = self.pos;
+            self.pos += 1;
+            if self.word(word).is_visibility()
+                && self.at("(")
+                && self.word(word + 2) == Word::Set
+                && self.is(word + 3, ")")
+                && self.end_of(word + 3) - self.end_of(word) == "(set)".len()
+            {
+                self.pos += 3;
+            }
+        }
+        start..self.pos
+    }
+
+    /// `(int $a, private ?Row $b = null, C &...$c)`
+    fn parameters(&mut self) -> Bail<()> {
+        self.expect("(")?;
+        while !self.eat(")") {
+            self.parameter()?;
+            if !self.eat(",") {
+                return self.expect(")");
+            }
+        }
+        Ok(())
+    }
+
+    fn parameter(&mut self) -> Bail<()> {
+        let start = self.pos;
+        self.attributes()?;
+        let modifiers = self.modifiers();
+        let promoted = !modifiers.is_empty();
+        if promoted {
+            self.note_promotion(modifiers)?;
+        }
+        let typed = if self.is_variable(self.pos) || matches!(self.sign(self.pos), "&" | "...") {
+            None
+        } else {
+            Some(self.a_type()?)
+        };
+        let reference = self.eat("&");
+        let variadic = self.eat("...");
+        let name = self.variable()?;
+        if let Some(typed) = typed.filter(|_| !variadic) {
+            if !promoted {
+                let type_name = engine::declared_type(self.path, self.source(typed))
+                    .unwrap_or_else(|| facts::PATTERN_BINDING.to_owned());
+                self.bindings.push(RawBinding {
+                    position: self.byte_of(start),
+                    name: self.text_of(name),
+                    type_name,
+                });
+            } else if !reference {
+                self.field(start, name, typed);
+            }
+        }
+        if !variadic && self.eat("=") {
+            self.value()?;
+        }
+        if promoted && self.at("{") {
+            self.deeper(Self::property_hooks)?;
+        }
+        Ok(())
+    }
+
+    /// The grammar knows `private readonly`, but neither `readonly private` nor `readonly` or
+    /// `final` alone.
+    fn note_promotion(&self, modifiers: Range<usize>) -> Bail<()> {
+        let mut visible = false;
+        let mut fixed = false;
+        for word in modifiers.map(|index| self.word(index)) {
+            match word {
+                Word::Readonly => {
+                    if !visible || fixed {
+                        super::beyond_grammar();
+                    }
+                    fixed = true;
+                }
+                Word::Final => super::beyond_grammar(),
+                Word::Abstract | Word::Static | Word::Var => return Err(()),
+                word if word.is_visibility() => {
+                    if fixed {
+                        super::beyond_grammar();
+                    }
+                    visible = true;
+                }
+                // `(set)`
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `{ get => $this->a; final set(int $b) { .. } }`
+    fn property_hooks(&mut self) -> Bail<()> {
+        self.expect("{")?;
+        while !self.eat("}") {
+            self.attributes()?;
+            self.eat_word(Word::Final);
+            self.eat("&");
+            let name = self.any_word()?;
+            if self.word(name) == Word::None || self.word(name).is_reserved() {
                 return Err(());
             }
-            if self.punct(cursor, b'{') {
-                brace = cursor;
-                break;
+            if self.at("(") {
+                self.parameters()?;
             }
-            if self.opener(cursor) {
-                cursor = self.match_at(cursor)? + 1;
-                continue;
+            if self.eat("=>") {
+                self.value()?;
+                self.terminator()?;
+            } else if self.at("{") {
+                self.block()?;
+            } else {
+                self.terminator()?;
             }
-            if self.word_is(cursor, "extends") {
-                cursor += 1;
-                loop {
-                    let (_, last, next) = self.name_chain(cursor)?;
-                    self.refs.push(RawRef {
-                        kind: RefKind::Inherit,
-                        name: self.txt(last).to_owned(),
-                        qualifier: None,
-                        byte: self.tok(last).start as usize,
-                        line: self.tok(last).line,
-                        arity: 0,
-                    });
-                    cursor = next;
-                    if self.punct(cursor, b',') {
-                        if keyword != "interface" {
-                            return Err(());
+        }
+        Ok(())
+    }
+}
+
+// ---- expressions ----
+
+impl<'a> Skim<'a> {
+    /// An expression that is a value, unlike `[, $a]`.
+    fn value(&mut self) -> Bail<Shape> {
+        self.valued(true)
+    }
+
+    fn valued(&mut self, words: bool) -> Bail<Shape> {
+        match self.expression(words)? {
+            Shape::Holes | Shape::Listed => Err(()),
+            shape => Ok(shape),
+        }
+    }
+
+    /// Values with operators between them. Their order of precedence changes no fact, only
+    /// `and`, `or` and `xor` end what `=` takes: they belong to it if `words` is set.
+    fn expression(&mut self, words: bool) -> Bail<Shape> {
+        self.deeper(|skim| {
+            let mut shape = skim.operand()?;
+            loop {
+                let next = match skim.word(skim.pos) {
+                    Word::And | Word::Or | Word::Xor if words => {
+                        skim.pos += 1;
+                        skim.operand()?
+                    }
+                    Word::Instanceof => {
+                        skim.pos += 1;
+                        skim.class_name()?;
+                        Shape::Other
+                    }
+                    _ if skim.eat("?") => {
+                        if !skim.eat(":") {
+                            skim.value()?;
+                            skim.expect(":")?;
                         }
-                        cursor += 1;
-                        continue;
+                        skim.operand()?
                     }
-                    break;
-                }
-                continue;
-            }
-            if self.word_is(cursor, "implements") {
-                cursor += 1;
-                loop {
-                    let (_, last, next) = self.name_chain(cursor)?;
-                    self.refs.push(RawRef {
-                        kind: RefKind::Implement,
-                        name: self.txt(last).to_owned(),
-                        qualifier: None,
-                        byte: self.tok(last).start as usize,
-                        line: self.tok(last).line,
-                        arity: 0,
-                    });
-                    cursor = next;
-                    if self.punct(cursor, b',') {
-                        cursor += 1;
-                        continue;
+                    _ if OPERATORS.contains(&skim.sign(skim.pos)) => {
+                        skim.pos += 1;
+                        skim.operand()?
                     }
-                    break;
+                    _ => return Ok(shape),
+                };
+                if shape.only_takes() || next.only_takes() {
+                    return Err(());
                 }
-                continue;
+                shape = Shape::Other;
             }
-            if self.tok(cursor).kind == Tok::Word
-                && !(self.punct(cursor - 1, b':') && matches!(self.txt(cursor), "string" | "int"))
-            {
-                return Err(());
+        })
+    }
+
+    /// One value with what stands in front of it, or an assignment.
+    fn operand(&mut self) -> Bail<Shape> {
+        let mut prefixed = false;
+        loop {
+            match self.word(self.pos) {
+                Word::Include
+                | Word::IncludeOnce
+                | Word::Print
+                | Word::Require
+                | Word::RequireOnce
+                | Word::Throw => self.pos += 1,
+                Word::Yield => {
+                    if self.yields()? {
+                        return Ok(Shape::Other);
+                    }
+                }
+                Word::Fn | Word::Function | Word::Static => {
+                    let Some(ends) = self.closure()? else {
+                        break;
+                    };
+                    if ends {
+                        return Ok(Shape::Other);
+                    }
+                }
+                _ if self.at("#[") => {
+                    if self.closure()?.ok_or(())? {
+                        return Ok(Shape::Other);
+                    }
+                }
+                _ if self.at_cast() => {
+                    if self.word(self.pos + 1) == Word::Void {
+                        super::beyond_grammar();
+                    }
+                    self.pos += 3;
+                }
+                _ if PREFIXES.contains(&self.sign(self.pos)) => self.pos += 1,
+                _ => break,
             }
-            cursor += 1;
+            prefixed = true;
         }
-        self.body_frames.insert(brace, FrameKind::ClassBody);
-        if anonymous {
-            let close = self.match_at(brace)?;
-            let next = close + 1;
-            if self.at_end(next)
-                || self.punct(next, b'$')
-                || (matches!(
-                    self.tok(next).kind,
-                    Tok::Word | Tok::Number | Tok::Str | Tok::Rune
-                ) && self.txt(next) != "instanceof")
-            {
-                return Err(());
+        if self.eat_word(Word::Clone) {
+            if PREFIXES.contains(&self.sign(self.pos)) || self.at_cast() {
+                super::beyond_grammar();
             }
+            if self.at("(") && !self.only_groups(self.pos) {
+                self.arguments()?;
+            } else {
+                self.deeper(Self::operand)?;
+            }
+            return Ok(Shape::Other);
         }
-        if let Some(name) = name {
-            let kind = match keyword.as_str() {
-                "interface" => SymKind::Iface,
-                "trait" => SymKind::Trait,
-                "enum" => SymKind::Enum,
-                _ => SymKind::Class,
+        if self.eat("++") || self.eat("--") {
+            return match self.chain()? {
+                Shape::Variable => Ok(Shape::Other),
+                _ => Err(()),
             };
-            let start = self.decl_start(index);
-            self.defs.push(RawDef {
-                name: self.txt(name).to_owned(),
-                kind,
-                start: self.tok(start).start as usize,
-                end: self.tok(self.match_at(brace)?).end as usize,
-                name_start: self.tok(name).start as usize,
-                body_brace: Some(self.tok(brace).start as usize),
-                doc: self.doc_for(start)?,
+        }
+        let start = self.pos;
+        let shape = self.chain()?;
+        match shape {
+            Shape::Variable if self.eat("++") || self.eat("--") => return Ok(Shape::Other),
+            Shape::Variable if ASSIGNMENTS.contains(&self.sign(self.pos)) => {
+                self.assignment(start)?;
+                return Ok(Shape::Other);
+            }
+            Shape::List | Shape::Holes | Shape::Listed if self.eat("=") => {
+                self.valued(false)?;
+                return Ok(Shape::Other);
+            }
+            Shape::Holes | Shape::Listed if prefixed => return Err(()),
+            _ => {}
+        }
+        Ok(if prefixed { Shape::Other } else { shape })
+    }
+
+    /// `(int)`
+    fn at_cast(&self) -> bool {
+        self.at("(") && self.word(self.pos + 1).is_cast() && self.is(self.pos + 2, ")")
+    }
+
+    /// From the sign behind the variable at `start` on.
+    fn assignment(&mut self, start: usize) -> Bail<()> {
+        let plain = self.pos == start + 1 && self.is_variable(start) && self.at("=");
+        let equals = self.eat("=");
+        self.pos += usize::from(!equals);
+        if equals && self.eat("&") {
+            return match self.chain()? {
+                Shape::Variable | Shape::New(_) | Shape::Bare(_) => Ok(()),
+                _ => Err(()),
+            };
+        }
+        let value = self.valued(false)?;
+        if let Shape::New(Some(class)) | Shape::Bare(Some(class)) = value
+            && plain
+        {
+            self.bindings.push(RawBinding {
+                position: self.byte_of(start),
+                name: self.text_of(start),
+                type_name: engine::type_name(self.source(class)),
             });
         }
         Ok(())
     }
 
-    fn prev_is_new(&self, index: usize) -> bool {
-        if index > 0 && self.word_is(index - 1, "new") {
-            return true;
+    /// `yield`, `yield $a`, `yield $a => $b`; false for `yield from`, whose value follows.
+    fn yields(&mut self) -> Bail<bool> {
+        let start = self.pos;
+        self.pos += 1;
+        let next = self.text_of(self.pos);
+        let from = next
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case("from"));
+        if self.is_word(self.pos) && from && next.len() > 4 {
+            // `yield fromCache()`: the grammar cuts the word.
+            super::beyond_grammar();
         }
-        if index > 1
-            && self.punct(index - 1, b']')
-            && let Ok(open) = self.match_at(index - 1)
-            && open > 1
-            && self.punct(open - 1, b'#')
+        if self.eat_word(Word::From) {
+            let gap = self.end_of(start)..self.byte_of(self.pos - 1);
+            if self.text.get(gap) != Some(" ") {
+                super::beyond_grammar();
+            }
+            return Ok(false);
+        }
+        let ends = self.pos == self.toks.len()
+            || self.at_html()
+            || self.at_word(Word::As)
+            || matches!(self.sign(self.pos), ";" | ")" | "," | "]");
+        if !ends {
+            self.valued(false)?;
+            if self.eat("=>") {
+                self.valued(false)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// `function () { .. }`, or `fn () =>` in front of its value. Nothing for another start; true
+    /// if the function ends here.
+    fn closure(&mut self) -> Bail<Option<bool>> {
+        let mut keyword = self.after_attributes(self.pos);
+        keyword += usize::from(self.word(keyword) == Word::Static);
+        let short = match self.word(keyword) {
+            // Older versions know functions of this name.
+            Word::Fn if self.is(keyword + 1, "(") || self.is(keyword + 1, "&") => true,
+            Word::Function => false,
+            _ => return Ok(None),
+        };
+        self.attributes()?;
+        self.pos = keyword + 1;
+        self.eat("&");
+        self.parameters()?;
+        if !short && self.eat_word(Word::Use) {
+            self.expect("(")?;
+            loop {
+                self.eat("&");
+                self.variable()?;
+                if !self.eat(",") || self.at(")") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        if self.eat(":") {
+            self.a_type()?;
+        }
+        if short {
+            self.expect("=>")?;
+        } else {
+            self.block()?;
+        }
+        Ok(Some(!short))
+    }
+
+    /// `clone ($a)`: one plain value stands in the parentheses that open at `open`.
+    fn only_groups(&self, open: usize) -> bool {
+        let close = self.after(open) - 1;
+        let mut at = open + 1;
+        if matches!(self.sign(at), "..." | "&") || self.is(at + 1, ":") {
+            return false;
+        }
+        while at < close {
+            at = match self.sign(at) {
+                "," => return false,
+                "(" | "[" | "{" | "#[" => self.after(at),
+                _ => at + 1,
+            };
+        }
+        true
+    }
+
+    /// A value and what is read, called or looked up on it.
+    fn chain(&mut self) -> Bail<Shape> {
+        let start = self.pos;
+        let mut shape = self.primary()?;
+        loop {
+            if matches!(shape, Shape::Other | Shape::Bare(_)) || shape.only_takes() {
+                return Ok(shape);
+            }
+            let receiver = self.span(start);
+            let plain = self.pos == start + 1;
+            shape = match self.sign(self.pos) {
+                "[" => {
+                    self.pos += 1;
+                    if !self.eat("]") {
+                        let index = self.pos;
+                        self.value()?;
+                        self.expect("]")?;
+                        if plain && self.pos == index + 2 {
+                            self.environment_index(start, index);
+                        }
+                    }
+                    Shape::Variable
+                }
+                "{" if matches!(shape, Shape::Variable) => {
+                    // `$a{0}` until PHP 7.
+                    super::beyond_grammar();
+                    self.pos += 1;
+                    self.value()?;
+                    self.expect("}")?;
+                    Shape::Variable
+                }
+                "->" | "?->" => {
+                    self.pos += 1;
+                    let member = self.member()?;
+                    if self.at("(") {
+                        self.member_call(member, receiver)?;
+                    }
+                    Shape::Variable
+                }
+                "::" => {
+                    self.pos += 1;
+                    self.static_member(shape, receiver)?
+                }
+                "(" if matches!(
+                    shape,
+                    Shape::Variable
+                        | Shape::Grouped
+                        | Shape::Text
+                        | Shape::Array
+                        | Shape::List
+                        | Shape::New(_)
+                ) =>
+                {
+                    self.arguments()?;
+                    Shape::Variable
+                }
+                _ => return Ok(shape),
+            };
+        }
+    }
+
+    /// `$_ENV['NAME']`
+    fn environment_index(&mut self, start: usize, index: usize) {
+        if matches!(self.text_of(start), "$_ENV" | "$_SERVER")
+            && let Some(name) = self.environment_name(index)
         {
-            return self.word_is(open - 2, "new");
-        }
-        false
-    }
-
-    /// The `,` or `;` behind the value of a constant or enum case.
-    fn constant_value_end(&self, mut cursor: usize) -> Bail<usize> {
-        let mut prev_primary_end = false;
-        loop {
-            if self.at_end(cursor) || self.punct(cursor, b'#') {
-                return Err(());
-            }
-            let cur_start = self.tok(cursor).kind == Tok::Word
-                || self.punct(cursor, b'$')
-                || matches!(self.tok(cursor).kind, Tok::Str | Tok::Rune | Tok::Number);
-            if prev_primary_end && cur_start {
-                return Err(());
-            }
-            prev_primary_end = matches!(
-                self.tok(cursor).kind,
-                Tok::Word | Tok::Str | Tok::Rune | Tok::Number
-            ) || self.punct(cursor, b')')
-                || self.punct(cursor, b']');
-            if self.opener(cursor) {
-                cursor = self.match_at(cursor)? + 1;
-            } else if self.punct(cursor, b',') || self.punct(cursor, b';') {
-                return Ok(cursor);
-            } else {
-                cursor += 1;
-            }
+            self.envs.push(RawEnv {
+                position: self.byte_of(start),
+                name: engine::unquote(name),
+            });
         }
     }
 
-    fn parse_const(&mut self, index: usize) -> Bail<()> {
-        let mut cursor = index + 1;
-        let mut last_name: Option<usize>;
-        let end;
-        loop {
-            if self.at_end(cursor) || self.tok(cursor).kind != Tok::Word {
-                return Err(());
-            }
-            last_name = Some(cursor);
-            cursor += 1;
-            if !self.punct(cursor, b'=') {
-                return Err(());
-            }
-            cursor += 1;
-            cursor = self.constant_value_end(cursor)?;
-            if self.punct(cursor, b',') {
-                cursor += 1;
-                continue;
-            }
-            if self.punct(cursor, b';') {
-                end = self.tok(cursor).end as usize;
-                break;
-            }
-            return Err(());
+    fn member_call(&mut self, member: Option<usize>, receiver: Span) -> Bail<()> {
+        let arguments = self.arguments()?;
+        if let Some(member) = member {
+            self.emit(RefKind::Call, member, Some(receiver), arguments.count);
         }
-        let name = last_name.ok_or(())?;
-        self.param_ranges.push((index, cursor - 1));
-        let start = self.decl_start(index);
-        self.defs.push(RawDef {
-            name: self.txt(name).to_owned(),
-            kind: SymKind::Const,
-            start: self.tok(start).start as usize,
-            end,
-            name_start: self.tok(name).start as usize,
-            body_brace: None,
-            doc: self.doc_for(start)?,
-        });
         Ok(())
     }
 
-    fn parse_namespace(&mut self, index: usize) -> Bail<()> {
-        let cursor = index + 1;
-        if self.punct(cursor, b';') {
-            return Err(());
-        }
-        if self.punct(cursor, b'\\') {
-            return Err(());
-        }
-        let (first, last, next) = self.name_chain(cursor)?;
-        self.param_ranges.push((index, next));
-        if self.punct(next, b'{') {
-            self.body_frames.insert(next, FrameKind::Block);
-        }
-        if self.punct(next, b';') || self.punct(next, b'{') {
-            if self.package.is_none() {
-                self.package = Some(
-                    self.src
-                        .get(self.tok(first).start as usize..self.tok(last).end as usize)
-                        .unwrap_or_default()
-                        .to_owned(),
-                );
+    /// Behind `::`.
+    fn static_member(&mut self, shape: Shape, receiver: Span) -> Bail<Shape> {
+        if self.is_variable(self.pos) || self.at("$") {
+            self.simple_variable()?;
+            if self.at("(") {
+                self.arguments()?;
             }
-            return Ok(());
+            return Ok(Shape::Variable);
         }
-        Err(())
+        let member = self.member()?;
+        if self.at("(") {
+            self.member_call(member, receiver)?;
+            return Ok(Shape::Variable);
+        }
+        if let Shape::Name(Some(class)) = shape {
+            self.emit(RefKind::Type, class, None, NO_ARITY);
+        }
+        Ok(Shape::Constant)
     }
 
-    fn parse_import(&mut self, index: usize) -> Bail<()> {
-        let mut cursor = index + 1;
-        if self.word_is(cursor, "function") || self.word_is(cursor, "const") {
-            cursor += 1;
+    /// `name`, `$name` or `{'a' . $b}`: the token of a plain name.
+    fn member(&mut self) -> Bail<Option<usize>> {
+        if self.is_word(self.pos) {
+            return self.any_word().map(Some);
+        }
+        if !self.eat("{") {
+            self.simple_variable()?;
+            return Ok(None);
+        }
+        let start = self.pos;
+        self.value()?;
+        self.expect("}")?;
+        if self.pos == start + 2 && self.is_word(start) {
+            // `$a->{NAME}()` calls what the constant holds; the query takes it for the method.
+            super::beyond_grammar_at(self.byte_of(start));
+        }
+        Ok(None)
+    }
+
+    /// `$a`, `$$a`, `${'a' . $b}`
+    fn simple_variable(&mut self) -> Bail<()> {
+        while self.eat("$") {
+            if self.eat("{") {
+                self.value()?;
+                return self.expect("}");
+            }
+        }
+        self.variable().map(|_| ())
+    }
+
+    fn primary(&mut self) -> Bail<Shape> {
+        let start = self.pos;
+        match self.kind(start).ok_or(())? {
+            Kind::Variable => {
+                self.pos += 1;
+                Ok(Shape::Variable)
+            }
+            Kind::Number => {
+                self.pos += 1;
+                Ok(Shape::Other)
+            }
+            Kind::Text => {
+                self.pos += 1;
+                Ok(Shape::Text)
+            }
+            Kind::Part => self.interpolated(),
+            Kind::Html => Err(()),
+            Kind::Sign => match self.sign(start) {
+                "$" => self.simple_variable().map(|()| Shape::Variable),
+                "[" => {
+                    self.pos += 1;
+                    self.elements("]", false)
+                }
+                "(" => {
+                    self.pos += 1;
+                    self.value()?;
+                    self.expect(")")?;
+                    Ok(Shape::Grouped)
+                }
+                "\\" => self.name(),
+                _ => Err(()),
+            },
+            Kind::Word => self.word_value(),
+        }
+    }
+
+    fn word_value(&mut self) -> Bail<Shape> {
+        let start = self.pos;
+        let next = start + 1;
+        let called = self.is(next, "(");
+        let scoped = self.is(next, "::");
+        match self.word(start) {
+            Word::New => return self.creation(),
+            Word::Array if called => {
+                self.pos += 2;
+                return match self.elements(")", false)? {
+                    Shape::Holes => Err(()),
+                    _ => Ok(Shape::Array),
+                };
+            }
+            Word::List if called => {
+                self.pos += 2;
+                return match self.elements(")", true)? {
+                    Shape::Array => Err(()),
+                    _ => Ok(Shape::Listed),
+                };
+            }
+            Word::Match if called && self.is(self.after(next), "{") => {
+                self.matches()?;
+                return Ok(Shape::Other);
+            }
+            Word::False | Word::Null | Word::True if !called => {
+                self.pos += 1;
+                return Ok(Shape::Other);
+            }
+            Word::Empty | Word::Eval | Word::Isset if !called => return Err(()),
+            Word::Die | Word::Empty | Word::Eval | Word::Exit | Word::Isset => {
+                self.pos += 1;
+                let path = Path {
+                    last: start,
+                    relative: false,
+                    single: true,
+                };
+                return self.named(start, path);
+            }
+            Word::Static if !scoped => return Err(()),
+            Word::Fn | Word::Match | Word::Readonly => {
+                // Names of functions and classes before PHP 8.
+                (called || scoped).then_some(()).ok_or(())?;
+                super::beyond_grammar();
+            }
+            Word::Parent | Word::SelfType if !scoped => super::beyond_grammar(),
+            _ => {}
+        }
+        self.name()
+    }
+
+    fn name(&mut self) -> Bail<Shape> {
+        let start = self.pos;
+        let path = self.class_path()?;
+        self.named(start, path)
+    }
+
+    /// Behind a name that starts at `start`: a call or the name itself.
+    fn named(&mut self, start: usize, path: Path) -> Bail<Shape> {
+        if !self.at("(") {
+            let class = !path.relative && !self.is_own(path);
+            return Ok(Shape::Name(class.then_some(path.last)));
+        }
+        let arguments = self.arguments()?;
+        if path.relative {
+            return Ok(Shape::Variable);
+        }
+        self.emit(RefKind::Call, path.last, None, arguments.count);
+        // `getenv('A')`, `\getenv('A')`, and `env('A')` of Laravel and Symfony.
+        let function = self.text_of(path.last);
+        if (path.single || path.last == start + 1)
+            && matches!(function, "getenv" | "env")
+            && let Some(name) = arguments
+                .first
+                .and_then(|first| self.environment_name(first))
+            && (function == "getenv" || is_environment_name(name))
+        {
+            self.envs.push(RawEnv {
+                position: self.byte_of(start),
+                name: engine::unquote(name),
+            });
+        }
+        Ok(Shape::Variable)
+    }
+
+    /// `".. {$a->b()} .."` and the text behind `<<<NAME`.
+    fn interpolated(&mut self) -> Bail<Shape> {
+        let first = self.text_of(self.pos);
+        if first.starts_with('}') {
+            return Err(());
         }
         loop {
-            if self.punct(cursor, b'\\') {
-                cursor += 1;
+            let part = self.text_of(self.pos);
+            self.pos += 1;
+            if !part.ends_with('{') {
+                break;
             }
-            if self.at_end(cursor) || self.tok(cursor).kind != Tok::Word {
+            let next = self.pos + 1;
+            if part.ends_with("${")
+                && self.is_word(self.pos)
+                && (self.is(next, "[") || self.kind(next) == Some(Kind::Part))
+            {
+                // `${name}` and `${name[0]}`: any word is the name of a variable.
+                self.pos += 1;
+                if self.eat("[") {
+                    self.value()?;
+                    self.expect("]")?;
+                }
+            } else {
+                self.value()?;
+            }
+            if self.kind(self.pos) != Some(Kind::Part) || !self.text_of(self.pos).starts_with('}') {
                 return Err(());
             }
-            cursor += 1;
-            while self.punct(cursor, b'\\') && !self.punct(cursor + 1, b'{') {
-                cursor += 1;
-                if self.at_end(cursor) || self.tok(cursor).kind != Tok::Word {
-                    return Err(());
+        }
+        // Nothing can be read from the output of a command.
+        Ok(if first.starts_with('`') {
+            Shape::Other
+        } else {
+            Shape::Text
+        })
+    }
+
+    /// `($a, ...$b, name: $c)`
+    fn arguments(&mut self) -> Bail<Arguments> {
+        self.expect("(")?;
+        let mut count = 0usize;
+        let mut first = None;
+        while !self.eat(")") {
+            count += 1;
+            if self.eat("...") {
+                if !matches!(self.sign(self.pos), ")" | ",") {
+                    self.value()?;
                 }
-                cursor += 1;
-            }
-            if self.word_is(cursor, "as") {
-                cursor += 1;
-                if self.at_end(cursor) || self.tok(cursor).kind != Tok::Word {
-                    return Err(());
+            } else if let Some(single) = self.argument()? {
+                if self.is_variable(single) {
+                    self.emit(RefKind::Value, single, None, NO_ARITY);
                 }
-                cursor += 1;
+                if count == 1 {
+                    first = Some(single);
+                }
             }
-            if self.punct(cursor, b',') {
-                cursor += 1;
+            if !self.eat(",") {
+                self.expect(")")?;
+                break;
+            }
+        }
+        Ok(Arguments {
+            count: u8::try_from(count).unwrap_or(NO_ARITY - 1),
+            first,
+        })
+    }
+
+    /// The token of a value that is only one.
+    fn argument(&mut self) -> Bail<Option<usize>> {
+        if self.is_word(self.pos) && self.is(self.pos + 1, ":") {
+            if matches!(
+                self.word(self.pos),
+                Word::Clone
+                    | Word::Include
+                    | Word::IncludeOnce
+                    | Word::List
+                    | Word::New
+                    | Word::Print
+                    | Word::Require
+                    | Word::RequireOnce
+                    | Word::Yield
+            ) {
+                // `f(new: 1)`
+                super::beyond_grammar();
+            }
+            self.pos += 2;
+        }
+        self.eat("&");
+        let start = self.pos;
+        if self.at("?") && matches!(self.sign(start + 1), ")" | ",") {
+            self.pos += 1;
+        } else {
+            self.value()?;
+        }
+        Ok((self.pos == start + 1).then_some(start))
+    }
+
+    /// The elements of an array or of `list(..)`, up to its end.
+    fn elements(&mut self, close: &str, listed: bool) -> Bail<Shape> {
+        let mut some = false;
+        let mut takes = true;
+        let mut holes = false;
+        while !self.eat(close) {
+            if self.eat(",") {
+                holes = true;
                 continue;
             }
-            break;
-        }
-        if self.punct(cursor, b'\\') && self.punct(cursor + 1, b'{') {
-            cursor += 1;
-        }
-        let semi = if self.punct(cursor, b'{') {
-            let close = self.match_at(cursor)?;
-            let mut depth = 0usize;
-            let mut prev_word_at = false;
-            for at in cursor + 1..close {
-                if self.punct(at, b'{') {
-                    depth += 1;
-                } else if self.punct(at, b'}') {
-                    depth = depth.saturating_sub(1);
-                }
-                if self.tok(at).kind == Tok::Word {
-                    if self.txt(at) == "as" && !matches!(self.tok(at + 1).kind, Tok::Word) {
-                        return Err(());
-                    }
-                    if prev_word_at && self.txt(at - 1) != "as" && self.txt(at) != "as" {
-                        return Err(());
-                    }
-                    prev_word_at = true;
-                } else if !self.punct(at, b'\\') && !self.punct(at, b'{') {
-                    prev_word_at = false;
+            some = true;
+            if self.eat("...") {
+                self.value()?;
+                takes = false;
+            } else {
+                match self.element()? {
+                    Shape::Variable => {}
+                    // Both forms do not mix.
+                    Shape::Listed if !listed => return Err(()),
+                    Shape::List | Shape::Holes if listed => return Err(()),
+                    Shape::List | Shape::Listed => {}
+                    Shape::Holes => holes = true,
+                    _ => takes = false,
                 }
             }
-            let after = close + 1;
-            if !self.punct(after, b';') {
+            if !self.eat(",") {
+                self.expect(close)?;
+                break;
+            }
+        }
+        match (holes, some && takes) {
+            (true, false) if some => Err(()),
+            (true, _) => Ok(Shape::Holes),
+            (false, true) => Ok(Shape::List),
+            (false, false) => Ok(Shape::Array),
+        }
+    }
+
+    /// `$a`, `&$a`, `'k' => $a`, `'k' => &$a`: what the value is.
+    fn element(&mut self) -> Bail<Shape> {
+        if self.at("&") {
+            return self.reference();
+        }
+        let shape = self.expression(true)?;
+        if !self.at("=>") {
+            return Ok(shape);
+        }
+        if shape.only_takes() {
+            return Err(());
+        }
+        self.pos += 1;
+        if self.at("&") {
+            return self.reference();
+        }
+        self.expression(true)
+    }
+
+    /// `&$a`
+    fn reference(&mut self) -> Bail<Shape> {
+        self.expect("&")?;
+        match self.chain()? {
+            Shape::Variable => Ok(Shape::Variable),
+            _ => Err(()),
+        }
+    }
+
+    /// `match ($a) { 1, 2 => 'b', default => c() }`
+    fn matches(&mut self) -> Bail<()> {
+        self.pos += 1;
+        self.condition()?;
+        self.expect("{")?;
+        while !self.eat("}") {
+            if self.at_word(Word::Default) && matches!(self.sign(self.pos + 1), "=>" | ",") {
+                self.pos += 1;
+                if self.eat(",") {
+                    super::beyond_grammar();
+                }
+            } else {
+                loop {
+                    self.value()?;
+                    if !self.eat(",") || self.at("=>") {
+                        break;
+                    }
+                }
+            }
+            self.expect("=>")?;
+            self.value()?;
+            if !self.eat(",") {
+                return self.expect("}");
+            }
+        }
+        Ok(())
+    }
+
+    /// `new A(1)`, `new $a->b`, `new class(1) extends B { .. }`
+    fn creation(&mut self) -> Bail<Shape> {
+        self.pos += 1;
+        let mut keyword = self.after_attributes(self.pos);
+        while matches!(
+            self.word(keyword),
+            Word::Abstract | Word::Final | Word::Readonly
+        ) {
+            keyword += 1;
+        }
+        if self.word(keyword) == Word::Class {
+            self.attributes()?;
+            self.pos = keyword + 1;
+            if self.at("(") {
+                self.arguments()?;
+            }
+            if self.eat_word(Word::Extends) {
+                self.base(RefKind::Inherit)?;
+            }
+            if self.eat_word(Word::Implements) {
+                self.bases(RefKind::Implement)?;
+            }
+            self.anonymous += 1;
+            self.members(false)?;
+            self.anonymous -= 1;
+            return Ok(Shape::New(None));
+        }
+        if self.at_word(Word::Readonly) {
+            super::beyond_grammar();
+        }
+        let start = self.pos;
+        let path = self.class_name()?.filter(|path| !path.relative);
+        let span = path.map(|_| self.span(start));
+        let arguments = if self.at("(") {
+            Some(self.arguments()?.count)
+        } else {
+            None
+        };
+        if let Some(path) = path {
+            let name = self.text_of(path.last);
+            if self.is_own(path) && name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                // `new Self`: the query takes it for the name of a class.
+                super::beyond_grammar_at(self.byte_of(path.last));
+            } else {
+                self.emit(
+                    RefKind::Call,
+                    path.last,
+                    None,
+                    arguments.unwrap_or(NO_ARITY),
+                );
+            }
+        }
+        Ok(if arguments.is_some() {
+            Shape::New(span)
+        } else {
+            Shape::Bare(span)
+        })
+    }
+
+    /// Behind `new` and `instanceof`: a name, or a variable without a call.
+    fn class_name(&mut self) -> Bail<Option<Path>> {
+        if self.eat("(") {
+            self.value()?;
+            self.expect(")")?;
+            return Ok(None);
+        }
+        if self.is_variable(self.pos) || self.at("$") {
+            self.simple_variable()?;
+        } else {
+            let path = self.class_path()?;
+            if !self.at_static_property() {
+                return Ok(Some(path));
+            }
+        }
+        loop {
+            if self.eat("[") {
+                if !self.eat("]") {
+                    self.value()?;
+                    self.expect("]")?;
+                }
+            } else if self.eat("->") || self.eat("?->") {
+                self.member()?;
+            } else if self.at_static_property() {
+                self.pos += 1;
+                self.simple_variable()?;
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// `::$a`
+    fn at_static_property(&self) -> bool {
+        let next = self.pos + 1;
+        self.at("::") && (self.is_variable(next) || self.is(next, "$"))
+    }
+}
+
+/// `APP_ENV`
+fn is_environment_name(name: &str) -> bool {
+    name.starts_with(|first: char| first.is_ascii_uppercase())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+// ---- declarations ----
+
+impl<'a> Skim<'a> {
+    /// The name of a class, interface, trait or enum.
+    fn type_name(&mut self) -> Bail<usize> {
+        let name = self.any_word()?;
+        let word = self.word(name);
+        if word == Word::None || word.is_hard() {
+            return Err(());
+        }
+        if word.is_reserved() || word.is_type() {
+            // Older versions allow `class String` and `class Match`.
+            super::beyond_grammar();
+        }
+        Ok(name)
+    }
+
+    /// A class, interface, trait, enum or function. `start` is at its attributes. False when
+    /// there is none.
+    fn declaration(&mut self, start: usize) -> Bail<bool> {
+        let first = self.word(self.pos);
+        let modified = matches!(first, Word::Abstract | Word::Final)
+            || first == Word::Readonly
+                && matches!(
+                    self.word(self.pos + 1),
+                    Word::Abstract | Word::Class | Word::Final
+                );
+        if modified {
+            self.modifiers();
+        }
+        let keyword = self.word(self.pos);
+        if modified && keyword != Word::Class {
+            return Err(());
+        }
+        let next = self.pos + 1;
+        let kind = match keyword {
+            Word::Class => SymKind::Class,
+            Word::Interface => SymKind::Iface,
+            Word::Trait => SymKind::Trait,
+            Word::Enum
+                if self.is_word(next)
+                    && !matches!(
+                        self.word(next),
+                        Word::And
+                            | Word::Extends
+                            | Word::Implements
+                            | Word::Instanceof
+                            | Word::Or
+                            | Word::Xor
+                    ) =>
+            {
+                SymKind::Enum
+            }
+            Word::Function
+                if !self.is(next, "(") && !(self.is(next, "&") && self.is(next + 1, "(")) =>
+            {
+                self.function(start)?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        self.pos += 1;
+        let name = self.type_name()?;
+        if kind == SymKind::Enum && self.eat(":") {
+            let backing = self.any_word()?;
+            if !matches!(self.word(backing), Word::Int | Word::String) {
                 return Err(());
             }
-            after
-        } else if self.punct(cursor, b';') {
-            cursor
-        } else {
+            if !matches!(self.text_of(backing), "int" | "string") {
+                super::beyond_grammar();
+            }
+        }
+        if self.eat_word(Word::Extends) {
+            match kind {
+                SymKind::Class => self.base(RefKind::Inherit)?,
+                SymKind::Iface => self.bases(RefKind::Inherit)?,
+                _ => return Err(()),
+            }
+        }
+        if matches!(kind, SymKind::Class | SymKind::Enum) && self.eat_word(Word::Implements) {
+            self.bases(RefKind::Implement)?;
+        }
+        let body = self.pos;
+        let anonymous = std::mem::take(&mut self.anonymous);
+        self.members(kind == SymKind::Enum)?;
+        self.anonymous = anonymous;
+        self.define(start, name, kind, Some(body));
+        Ok(true)
+    }
+
+    fn function(&mut self, start: usize) -> Bail<()> {
+        self.pos += 1;
+        self.eat("&");
+        let name = self.any_word()?;
+        let word = self.word(name);
+        if word == Word::None || word.is_hard() {
             return Err(());
+        }
+        if word.is_reserved() {
+            super::beyond_grammar();
+        }
+        self.parameters()?;
+        if self.eat(":") {
+            self.a_type()?;
+        }
+        let body = self.pos;
+        self.block()?;
+        self.define(start, name, SymKind::Fn, Some(body));
+        Ok(())
+    }
+
+    /// The body of a class, interface or trait, or of an enum.
+    fn members(&mut self, in_enum: bool) -> Bail<()> {
+        self.expect("{")?;
+        while !self.eat("}") {
+            let start = self.pos;
+            self.attributes()?;
+            if self.pos == start && self.eat_word(Word::Use) {
+                self.traits()?;
+                continue;
+            }
+            if in_enum && self.eat_word(Word::Case) {
+                let name = self.any_word()?;
+                if self.eat("=") {
+                    self.value()?;
+                }
+                self.terminator()?;
+                self.define(start, name, SymKind::Const, None);
+                continue;
+            }
+            let modified = !self.modifiers().is_empty();
+            if self.eat_word(Word::Const) {
+                self.class_constants(start)?;
+            } else if self.eat_word(Word::Function) {
+                self.method(start)?;
+            } else if modified && !in_enum {
+                self.properties(start)?;
+            } else {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    fn method(&mut self, start: usize) -> Bail<()> {
+        let reference = self.eat("&");
+        let name = self.any_word()?;
+        if reference && self.word(name).is_reserved() {
+            super::beyond_grammar();
+        }
+        self.parameters()?;
+        let result = if self.eat(":") {
+            Some(self.a_type()?)
+        } else {
+            None
         };
-        self.param_ranges.push((index, semi));
-        let text = self
-            .src
-            .get(self.tok(index).start as usize..self.tok(semi).end as usize)
-            .unwrap_or_default()
-            .to_owned();
-        let line = self.tok(index).line;
+        let body = self.at("{").then_some(self.pos);
+        if body.is_some() {
+            self.block()?;
+        } else {
+            self.terminator()?;
+        }
+        self.define(start, name, SymKind::Method, body);
+        if let Some(result) = result {
+            let type_name = engine::result_type(self.path, self.source(result));
+            self.returns.push((self.byte_of(start), type_name));
+        }
+        Ok(())
+    }
+
+    /// `private ?Row $a = null, $b;` behind its modifiers. The engine knows one name for each
+    /// declaration, the last.
+    fn properties(&mut self, start: usize) -> Bail<()> {
+        let typed = if self.is_variable(self.pos) {
+            None
+        } else {
+            Some(self.a_type()?)
+        };
+        let mut name = self.variable()?;
+        if self.eat("=") {
+            self.value()?;
+        }
+        let single = !self.at(",");
+        while self.eat(",") {
+            name = self.variable()?;
+            if self.eat("=") {
+                self.value()?;
+            }
+        }
+        if let Some(typed) = typed {
+            self.field(start, name, typed);
+        }
+        if single && self.at("{") {
+            return self.property_hooks();
+        }
+        self.terminator()
+    }
+
+    /// `const int A = 1, B = 2;` of a class behind `const`.
+    fn class_constants(&mut self, start: usize) -> Bail<()> {
+        let typed = !self.is(self.pos + 1, "=");
+        if typed {
+            self.a_type()?;
+        } else if matches!(self.word(self.pos), Word::Namespace)
+            || matches!(
+                self.word(self.pos),
+                Word::Callable
+                    | Word::False
+                    | Word::Iterable
+                    | Word::Mixed
+                    | Word::True
+                    | Word::Void
+            )
+            || matches!(
+                self.text_of(self.pos),
+                "array" | "bool" | "float" | "int" | "null" | "object" | "string"
+            )
+        {
+            // `const null = 1;`: the grammar takes the name for a type.
+            super::beyond_grammar();
+        }
+        self.constants(start, |word| {
+            if word == Word::Class {
+                return Err(());
+            }
+            Ok(typed && word.is_reserved())
+        })
+    }
+
+    /// `const A = 1, B = 2;` outside of classes, behind `const`.
+    fn file_constants(&mut self, start: usize) -> Bail<()> {
+        self.constants(start, |word| {
+            if word == Word::None || word.is_hard() {
+                return Err(());
+            }
+            Ok(word.is_reserved() || word.is_type())
+        })
+    }
+
+    /// Names with values. `is_beyond` tells whether the grammar rejects a name. The engine knows
+    /// one name for each declaration, the last.
+    fn constants(&mut self, start: usize, is_beyond: impl Fn(Word) -> Bail<bool>) -> Bail<()> {
+        loop {
+            let name = self.any_word()?;
+            if is_beyond(self.word(name))? {
+                super::beyond_grammar();
+            }
+            self.expect("=")?;
+            self.value()?;
+            if !self.eat(",") {
+                self.terminator()?;
+                self.define(start, name, SymKind::Const, None);
+                return Ok(());
+            }
+        }
+    }
+
+    /// `use A, B { B::f insteadof A; g as protected h; }` behind `use`.
+    fn traits(&mut self) -> Bail<()> {
+        self.bases(RefKind::Implement)?;
+        if !self.eat("{") {
+            return self.terminator();
+        }
+        while !self.eat("}") {
+            self.adaptation()?;
+        }
+        Ok(())
+    }
+
+    fn adaptation(&mut self) -> Bail<()> {
+        let word = self.word(self.pos);
+        let scoped = self.is(self.pos + 1, "::");
+        if !scoped && (word.is_own() || matches!(word, Word::Array | Word::Namespace | Word::New)) {
+            super::beyond_grammar();
+        }
+        if word.is_hard() && !scoped {
+            // Any word is the name of a method.
+            self.pos += 1;
+        } else {
+            let path = self.class_path()?;
+            if self.eat("::") {
+                if !path.relative && !self.is_own(path) {
+                    self.emit(RefKind::Type, path.last, None, NO_ARITY);
+                }
+                self.any_word()?;
+                if self.eat_word(Word::Insteadof) {
+                    return self.excluded();
+                }
+            } else if !path.single {
+                return Err(());
+            }
+        }
+        self.expect_word(Word::As)?;
+        let word = self.word(self.pos);
+        let visible = word.is_modifier() && word != Word::Var;
+        if visible {
+            self.pos += 1;
+            if !word.is_visibility() {
+                super::beyond_grammar();
+            }
+        }
+        if self.is_word(self.pos) {
+            if self.word(self.pos).is_reserved() {
+                super::beyond_grammar();
+            }
+            self.pos += 1;
+        } else if !visible {
+            return Err(());
+        }
+        self.terminator()
+    }
+
+    /// The traits behind `insteadof`. The grammar knows one plain name.
+    fn excluded(&mut self) -> Bail<()> {
+        let mut path = self.class_path()?;
+        while self.eat(",") {
+            path.single = false;
+            self.class_path()?;
+        }
+        if !path.single {
+            super::beyond_grammar();
+        }
+        self.terminator()
+    }
+
+    /// `use A\B as C, D;`, `use function A\b;`, `use A\{B, const C};` behind `use`.
+    fn import(&mut self, start: usize) -> Bail<()> {
+        self.import_kind();
+        self.imported()?;
+        if self.eat("\\") {
+            self.expect("{")?;
+            loop {
+                self.import_kind();
+                self.imported()?;
+                if !self.eat(",") {
+                    break;
+                }
+                if self.at("}") {
+                    super::beyond_grammar();
+                    break;
+                }
+            }
+            self.expect("}")?;
+        } else {
+            while self.eat(",") {
+                self.import_kind();
+                self.imported()?;
+            }
+        }
+        self.terminator()?;
+        let span = self.span(start);
         match self.hooks.expand_import {
             ImportExpansion::Text(expand) => {
-                self.imports.extend(expand(&text, line, false));
+                let line = self.line_at(span.start);
+                self.imports.extend(expand(self.source(span), line, false));
             }
             #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
             ImportExpansion::Tree(_) => return Err(()),
@@ -1514,2392 +1943,703 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
-    fn parse_trait_use(&mut self, index: usize) -> Bail<()> {
-        let mut cursor = index + 1;
-        loop {
-            let (_, last, next) = self.name_chain(cursor)?;
-            self.refs.push(RawRef {
-                kind: RefKind::Implement,
-                name: self.txt(last).to_owned(),
-                qualifier: None,
-                byte: self.tok(last).start as usize,
-                line: self.tok(last).line,
-                arity: 0,
-            });
-            cursor = next;
-            if self.punct(cursor, b',') {
-                cursor += 1;
-                continue;
-            }
-            if self.punct(cursor, b';') {
-                return Ok(());
-            }
-            if self.punct(cursor, b'{') {
-                self.body_frames.insert(cursor, FrameKind::Block);
-                let close = self.match_at(cursor)?;
-                self.param_ranges.push((cursor, close));
-                return self.validate_adaptations(cursor);
-            }
-            return Err(());
-        }
-    }
-
-    /// Trait adaptation items: `[Name::]method [as alias | insteadof Names]`, `;` separated.
-    fn validate_adaptations(&self, open: usize) -> Bail<()> {
-        let close = self.match_at(open)?;
-        let mut cursor = open + 1;
-        loop {
-            if cursor >= close {
-                return Ok(());
-            }
-            // Name chain (trait scope or plain method name).
-            if self.punct(cursor, b'\\') {
-                cursor += 1;
-            }
-            if cursor >= close || self.tok(cursor).kind != Tok::Word {
-                return Err(());
-            }
-            cursor += 1;
-            while self.punct(cursor, b'\\') {
-                if cursor + 1 >= close || self.tok(cursor + 1).kind != Tok::Word {
-                    return Err(());
-                }
-                cursor += 2;
-            }
-            if self.punct(cursor, b':') && self.punct(cursor + 1, b':') {
-                cursor += 2;
-                if cursor >= close || self.tok(cursor).kind != Tok::Word {
-                    return Err(());
-                }
-                cursor += 1;
-            }
-            if self.word_is(cursor, "as") {
-                cursor += 1;
-                if cursor >= close || self.tok(cursor).kind != Tok::Word {
-                    return Err(());
-                }
-                cursor += 1;
-            } else if self.word_is(cursor, "insteadof") {
-                cursor += 1;
-                loop {
-                    if self.punct(cursor, b'\\') {
-                        cursor += 1;
-                    }
-                    if cursor >= close || self.tok(cursor).kind != Tok::Word {
-                        return Err(());
-                    }
-                    cursor += 1;
-                    while self.punct(cursor, b'\\') {
-                        if cursor + 1 >= close || self.tok(cursor + 1).kind != Tok::Word {
-                            return Err(());
-                        }
-                        cursor += 2;
-                    }
-                    if self.punct(cursor, b',') {
-                        cursor += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            if cursor >= close {
-                return Ok(());
-            }
-            if !self.punct(cursor, b';') {
-                return Err(());
-            }
-            cursor += 1;
-        }
-    }
-
-    /// Property at member start `index` in a class-like body: type refs and the field
-    /// entry (a multi-element declaration keeps only its last element, like the engine).
-    fn parse_property(&mut self, index: usize) -> Bail<()> {
-        let mut cursor = index;
-        while cursor < self.sig.len()
-            && self.punct(cursor, b'#')
-            && cursor + 1 < self.sig.len()
-            && self.punct(cursor + 1, b'[')
+    fn import_kind(&mut self) {
+        if matches!(self.word(self.pos), Word::Const | Word::Function)
+            && !self.is(self.pos + 1, "\\")
         {
-            cursor = self.match_at(cursor + 1)? + 1;
+            self.pos += 1;
         }
-        let type_start = cursor;
-        while cursor < self.sig.len()
-            && self.tok(cursor).kind == Tok::Word
-            && MODIFIERS.contains(&self.txt(cursor))
-        {
-            cursor += 1;
-        }
-        let after_modifiers = cursor;
-        if self.word_is(cursor, "case") {
-            let name = cursor + 1;
-            if name >= self.sig.len() || self.tok(name).kind != Tok::Word {
-                return Err(());
-            }
-            let mut at = name + 1;
-            if self.punct(at, b'=') {
-                at = self.constant_value_end(at + 1)?;
-            }
-            if !self.punct(at, b';') {
-                return Err(());
-            }
-            // Behind an attribute the case was read from the attribute on.
-            if index == cursor && index > 0 && self.punct(index - 1, b']') {
-                return Ok(());
-            }
-            self.defs.push(RawDef {
-                name: self.txt(name).to_owned(),
-                kind: SymKind::Const,
-                start: self.tok(index).start as usize,
-                end: self.tok(at).end as usize,
-                name_start: self.tok(name).start as usize,
-                body_brace: None,
-                doc: self.doc_for(index)?,
-            });
-            return Ok(());
-        }
-        let mut var: Option<usize> = None;
-        let mut scan = after_modifiers;
-        while scan < self.sig.len() && scan < after_modifiers + 64 {
-            if self.punct(scan, b'$')
-                && scan + 1 < self.sig.len()
-                && self.tok(scan + 1).kind == Tok::Word
-                && self.adjacent(scan, scan + 1)
-            {
-                var = Some(scan);
-                break;
-            }
-            if scan == after_modifiers
-                && self.tok(scan).kind == Tok::Word
-                && matches!(self.txt(scan), "function" | "const" | "use")
-            {
-                return Ok(());
-            }
-            if self.punct(scan, b';')
-                || self.punct(scan, b'{')
-                || self.punct(scan, b'(')
-                || self.punct(scan, b'}')
-            {
-                return Err(());
-            }
-            scan += 1;
-        }
-        let Some(mut cursor) = var else {
-            return Err(());
-        };
-        if after_modifiers == type_start {
-            return Err(());
-        }
-        if cursor > after_modifiers {
-            self.emit_type_span(after_modifiers, cursor, false)?;
-        }
-        let typed = cursor > after_modifiers;
-        let type_text = if typed {
-            self.src
-                .get(self.tok(after_modifiers).start as usize..self.tok(cursor - 1).end as usize)
-                .unwrap_or_default()
-                .to_owned()
-        } else {
-            String::new()
-        };
-        let mut last_name: Option<String> = None;
-        loop {
-            if self.at_end(cursor + 1) {
-                break;
-            }
-            last_name = Some(self.txt(cursor + 1).to_owned());
-            cursor += 2;
-            if self.punct(cursor, b'=') {
-                let eq = cursor;
-                cursor += 1;
-                let expr_start = cursor;
-                while !self.at_end(cursor) && !self.punct(cursor, b',') && !self.punct(cursor, b';')
-                {
-                    if self.opener(cursor) {
-                        cursor = self.match_at(cursor)?;
-                    }
-                    cursor += 1;
-                }
-                if cursor > expr_start {
-                    self.no_bind_ranges.push((eq, cursor - 1));
-                }
-            }
-            if self.punct(cursor, b',') {
-                let next = cursor + 1;
-                if self.punct(next, b'$')
-                    && next + 1 < self.sig.len()
-                    && self.tok(next + 1).kind == Tok::Word
-                    && self.adjacent(next, next + 1)
-                {
-                    cursor = next;
-                    continue;
-                }
-                return Err(());
-            }
-            if !self.punct(cursor, b';') {
-                return Err(());
-            }
-            break;
-        }
-        if typed && let Some(name) = last_name {
-            let _ = type_start;
-            self.fields.push(RawField {
-                position: self.tok(index).start as usize,
-                name,
-                type_name: engine::declared_type(self.path, &type_text).unwrap_or_default(),
-            });
-        }
-        Ok(())
     }
 
-    fn parse_catch(&mut self, index: usize) -> Bail<()> {
-        if !self.punct(index + 1, b'(') {
+    fn imported(&mut self) -> Bail<()> {
+        if self.class_path()?.relative {
             return Err(());
         }
-        let close = self.match_at(index + 1)?;
-        self.param_ranges.push((index + 1, close));
-        let mut type_end = close;
-        let mut cursor = index + 2;
-        while cursor + 1 < close {
-            if self.punct(cursor, b'$') && self.tok(cursor + 1).kind == Tok::Word {
-                type_end = cursor;
-                break;
+        if self.eat_word(Word::As) {
+            let alias = self.any_word()?;
+            if self.word(alias) == Word::None || self.word(alias).is_hard() {
+                return Err(());
             }
-            cursor += 1;
-        }
-        self.emit_type_span(index + 2, type_end, true)
-    }
-
-    fn parse_new(&mut self, index: usize) -> Bail<()> {
-        let cursor = index + 1;
-        if self.word_is(cursor, "class") {
-            return Ok(());
-        }
-        if !(self.tok(cursor).kind == Tok::Word || self.punct(cursor, b'\\')) {
-            return Ok(());
-        }
-        let (first, last, next) = self.name_chain(cursor)?;
-        let arity = if self.punct(next, b'(') {
-            self.count_args(next)?
-        } else {
-            NO_ARITY
-        };
-        self.refs.push(RawRef {
-            kind: RefKind::Call,
-            name: self.txt(last).to_owned(),
-            qualifier: None,
-            byte: self.tok(last).start as usize,
-            line: self.tok(last).line,
-            arity,
-        });
-        // `$var = new Name`: the assignment fixes a declared binding of that type.
-        if index >= 3
-            && self.punct(index - 1, b'=')
-            && self.tok(index - 2).kind == Tok::Word
-            && self.punct(index - 3, b'$')
-            && self.adjacent(index - 3, index - 2)
-            && !self
-                .param_ranges
-                .iter()
-                .chain(self.no_bind_ranges.iter())
-                .any(|&(open, close)| index > open && index - 1 <= close)
-        {
-            let raw = self
-                .src
-                .get(self.tok(first).start as usize..self.tok(last).end as usize)
-                .unwrap_or_default();
-            self.bindings.push(RawDeclBinding {
-                position: self.tok(index - 3).start as usize,
-                name: format!("${}", self.txt(index - 2)),
-                type_name: engine::type_name(raw),
-                line: self.tok(index - 3).line,
-            });
+            if self.word(alias).is_reserved() {
+                super::beyond_grammar();
+            }
         }
         Ok(())
     }
 }
 
-/// One open `(...)` group during the scan: whether it is a call's argument list and
-/// the current argument's direct tokens (first four kept, the count exact).
-struct ParenFrame {
-    is_args: bool,
-    toks: Vec<usize>,
-    count: usize,
-    open: usize,
-}
-
-enum ScanFrame {
-    Paren(ParenFrame),
-    Bracket { subscript: bool },
-}
+// ---- statements ----
 
 impl<'a> Skim<'a> {
-    fn finish_arg(&mut self, frame: &ParenFrame) {
-        if !frame.is_args || frame.count > 4 || frame.toks.len() != frame.count {
-            return;
+    fn block(&mut self) -> Bail<()> {
+        self.expect("{")?;
+        while !self.eat("}") {
+            self.statement()?;
         }
-        let toks = &frame.toks;
-        let dollar: Option<usize> = match toks.len() {
-            2 if self.punct(toks[0], b'$')
-                && self.tok(toks[1]).kind == Tok::Word
-                && self.adjacent(toks[0], toks[1]) =>
-            {
-                Some(toks[0])
-            }
-            3 if self.punct(toks[0], b'&')
-                && self.punct(toks[1], b'$')
-                && self.tok(toks[2]).kind == Tok::Word
-                && self.adjacent(toks[1], toks[2]) =>
-            {
-                Some(toks[1])
-            }
-            4 if self.tok(toks[0]).kind == Tok::Word
-                && self.punct(toks[1], b':')
-                && self.punct(toks[2], b'$')
-                && self.tok(toks[3]).kind == Tok::Word
-                && self.adjacent(toks[2], toks[3]) =>
-            {
-                Some(toks[2])
-            }
-            _ => None,
-        };
-        if let Some(dollar) = dollar {
-            let var = toks[toks.iter().position(|&t| t == dollar).unwrap_or(0) + 1];
-            self.refs.push(RawRef {
-                kind: RefKind::Value,
-                name: format!("${}", self.txt(var)),
-                qualifier: None,
-                byte: self.tok(dollar).start as usize,
-                line: self.tok(dollar).line,
-                arity: NO_ARITY,
-            });
-        }
+        Ok(())
     }
 
-    fn paren_is_args(&self, index: usize) -> bool {
-        if index == 0 {
-            return false;
+    /// Statements up to one of the words, which is read next.
+    fn until(&mut self, ends: &[Word]) -> Bail<()> {
+        while !ends.contains(&self.word(self.pos)) {
+            self.statement()?;
         }
-        let prev = index - 1;
-        match self.tok(prev).kind {
-            Tok::Word => {
-                let word = self.txt(prev);
-                if prev >= 2
-                    && ((self.punct(prev - 1, b'>') && self.punct(prev - 2, b'-'))
-                        || (self.punct(prev - 1, b':') && self.punct(prev - 2, b':')))
-                {
-                    return true;
+        Ok(())
+    }
+
+    /// The body of a loop: a statement, or `: .. endfor;`.
+    fn body(&mut self, end: Word) -> Bail<()> {
+        if !self.eat(":") {
+            return self.single();
+        }
+        self.until(&[end])?;
+        self.pos += 1;
+        self.terminator()
+    }
+
+    /// One statement as a body. The grammar does not take `?>` for one.
+    fn single(&mut self) -> Bail<()> {
+        if self.at_html() {
+            super::beyond_grammar();
+        }
+        self.statement()
+    }
+
+    fn condition(&mut self) -> Bail<()> {
+        self.expect("(")?;
+        self.value()?;
+        self.expect(")")
+    }
+
+    fn values(&mut self) -> Bail<()> {
+        self.value()?;
+        while self.eat(",") {
+            self.value()?;
+        }
+        Ok(())
+    }
+
+    fn simple_statement(&mut self) -> Bail<()> {
+        self.value()?;
+        self.terminator()
+    }
+
+    fn statement(&mut self) -> Bail<()> {
+        self.deeper(Self::any_statement)
+    }
+
+    fn any_statement(&mut self) -> Bail<()> {
+        let start = self.pos;
+        match self.kind(start).ok_or(())? {
+            Kind::Html => return self.html(),
+            Kind::Word => {}
+            _ => {
+                if self.eat(";") {
+                    return Ok(());
                 }
-                if matches!(word, "isset" | "empty") {
-                    return true;
+                if self.at("{") {
+                    return self.block();
                 }
-                if prev > 0
-                    && (self.word_is(prev - 1, "function")
-                        || (self.punct(prev - 1, b'&')
-                            && prev > 1
-                            && self.word_is(prev - 2, "function")))
-                {
-                    return false;
+                if self.at("#[") {
+                    return self.attributed();
                 }
-                if NO_ARG_PAREN.contains(&word) {
-                    // After a binary `>`/`-` a control word is a call name, not
-                    // a loop (`$a > for($x)`), mirroring the grammar.
-                    return matches!(
-                        word,
-                        "if" | "elseif" | "while" | "for" | "foreach" | "switch" | "catch"
-                    ) && prev > 0
-                        && (self.punct(prev - 1, b'>') || self.punct(prev - 1, b'-'));
-                }
-                true
+                return self.simple_statement();
             }
-            Tok::Punct => self.punct(prev, b')') || self.punct(prev, b']'),
-            _ => false,
         }
-    }
-
-    /// Whether the `)` at `close` ends a cast group like `(int)` or `(string)`.
-    fn is_cast_close(&self, close: usize) -> bool {
-        matches!(self.match_at(close), Ok(open) if open + 2 == close
-        && self.tok(open + 1).kind == Tok::Word
-        && matches!(
-            self.txt(open + 1).to_ascii_lowercase().as_str(),
-            "int" | "integer" | "float" | "double" | "string" | "bool" | "boolean"
-                | "array" | "object" | "unset" | "binary"
-        ))
-    }
-
-    fn detect_call(&mut self, index: usize) -> Bail<()> {
-        let open = index + 1;
-        let name = self.txt(index).to_owned();
-        // An attribute name directly after `#[` is not a call.
+        let next = start + 1;
+        let word = self.word(start);
+        let joined = self.is(next, "\\") && (!word.is_hard() || word == Word::Namespace);
+        if word == Word::None || joined || self.is(next, "::") {
+            if matches!(word, Word::Enum | Word::Fn | Word::Match | Word::Readonly) {
+                super::beyond_grammar();
+            }
+            return self.simple_statement();
+        }
+        if self.is(next, ":") && !matches!(word, Word::Default | Word::Else) {
+            return self.label(word);
+        }
+        if matches!(
+            word,
+            Word::Abstract
+                | Word::Class
+                | Word::Enum
+                | Word::Final
+                | Word::Function
+                | Word::Interface
+                | Word::Readonly
+                | Word::Trait
+        ) && self.declaration(start)?
         {
-            let mut first = index;
-            while first > 0 && self.punct(first - 1, b'\\') {
-                first -= 1;
-                if first > 0 && self.tok(first - 1).kind == Tok::Word {
-                    first -= 1;
-                } else {
-                    break;
-                }
+            return Ok(());
+        }
+        self.pos += 1;
+        match word {
+            Word::If => self.branches(),
+            Word::While => {
+                self.condition()?;
+                self.body(Word::Endwhile)
             }
-            if first > 1 && self.punct(first - 1, b'[') && self.punct(first - 2, b'#') {
+            Word::Do => {
+                self.single()?;
+                self.expect_word(Word::While)?;
+                self.condition()?;
+                self.terminator()
+            }
+            Word::For => {
+                self.expect("(")?;
+                for end in [";", ";", ")"] {
+                    if !self.at(end) {
+                        self.values()?;
+                    }
+                    self.expect(end)?;
+                }
+                self.body(Word::Endfor)
+            }
+            Word::Foreach => self.each(),
+            Word::Switch => self.switch(),
+            Word::Break | Word::Continue | Word::Return => {
+                if !self.at(";") && !self.at_html() {
+                    self.value()?;
+                }
+                self.terminator()
+            }
+            Word::Echo => {
+                self.values()?;
+                self.terminator()
+            }
+            Word::Exit => self.exit(start),
+            Word::Unset if self.at("(") => self.unset(),
+            Word::Global => {
+                self.simple_variable()?;
+                while self.eat(",") {
+                    self.simple_variable()?;
+                }
+                self.terminator()
+            }
+            Word::Static if self.is_variable(self.pos) => {
+                loop {
+                    self.variable()?;
+                    if self.eat("=") {
+                        self.value()?;
+                    }
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.terminator()
+            }
+            Word::Try => self.attempt(),
+            Word::Goto => {
+                self.any_word()?;
+                self.terminator()
+            }
+            Word::Const => self.file_constants(start),
+            Word::Namespace => self.namespace(),
+            Word::Use => self.import(start),
+            Word::Declare => self.declare(),
+            Word::HaltCompiler => {
+                self.expect("(")?;
+                self.expect(")")?;
+                self.terminator()?;
+                // What follows is no code; the grammar reads on.
+                super::beyond_grammar();
+                self.pos = self.toks.len();
+                Ok(())
+            }
+            _ => {
+                if word == Word::Enum {
+                    // A function or constant of this name.
+                    super::beyond_grammar();
+                }
+                self.pos = start;
+                self.simple_statement()
+            }
+        }
+    }
+
+    /// `?> .. <?php`, and the values behind `<?=`.
+    fn html(&mut self) -> Bail<()> {
+        let echoes = self.text_of(self.pos).ends_with("<?=");
+        self.pos += 1;
+        if !echoes {
+            return Ok(());
+        }
+        self.value()?;
+        if self.at(",") {
+            // The grammar reads one value.
+            super::beyond_grammar();
+        }
+        while self.eat(",") {
+            self.value()?;
+        }
+        self.terminator()
+    }
+
+    /// A declaration or function behind attributes.
+    fn attributed(&mut self) -> Bail<()> {
+        let start = self.pos;
+        let keyword = self.after_attributes(start);
+        let next = keyword + 1;
+        let closure = match self.word(keyword) {
+            Word::Fn | Word::Static => true,
+            Word::Function => self.is(next, "(") || self.is(next, "&") && self.is(next + 1, "("),
+            _ => false,
+        };
+        if closure {
+            return self.simple_statement();
+        }
+        self.attributes()?;
+        if self.eat_word(Word::Const) {
+            return self.file_constants(start);
+        }
+        self.declaration(start)?.then_some(()).ok_or(())
+    }
+
+    /// `name:`
+    fn label(&mut self, word: Word) -> Bail<()> {
+        if word.is_hard() || word.is_reserved() {
+            return Err(());
+        }
+        if matches!(
+            word,
+            Word::Enum | Word::False | Word::Null | Word::Parent | Word::SelfType | Word::True
+        ) {
+            super::beyond_grammar();
+        }
+        self.pos += 2;
+        Ok(())
+    }
+
+    /// Behind `if`.
+    fn branches(&mut self) -> Bail<()> {
+        self.condition()?;
+        loop {
+            if self.eat(":") {
+                return self.colon_branches();
+            }
+            self.single()?;
+            if self.eat_word(Word::Elseif) {
+                self.condition()?;
+                // Both forms do not mix.
+                if self.at(":") {
+                    return Err(());
+                }
+            } else if self.eat_word(Word::Else) {
+                if !self.eat_word(Word::If) {
+                    return self.single();
+                }
+                self.condition()?;
+            } else {
                 return Ok(());
             }
         }
-        if self.prev_arrow(index) {
-            let mut arrow = index - 2;
-            if arrow > 0 && self.punct(arrow - 1, b'?') {
-                arrow -= 1;
-            }
-            let start = self.receiver_start(arrow)?;
-            let qualifier = self.qualifier_text(start, arrow - 1);
-            self.refs.push(RawRef {
-                kind: RefKind::Call,
-                name,
-                qualifier: Some(qualifier),
-                byte: self.tok(index).start as usize,
-                line: self.tok(index).line,
-                arity: self.count_args(open)?,
-            });
-            return Ok(());
-        }
-        if self.prev_cc(index) {
-            let start = self.receiver_start(index - 2)?;
-            let qualifier = self.qualifier_text(start, index - 3);
-            self.refs.push(RawRef {
-                kind: RefKind::Call,
-                name,
-                qualifier: Some(qualifier),
-                byte: self.tok(index).start as usize,
-                line: self.tok(index).line,
-                arity: self.count_args(open)?,
-            });
-            return Ok(());
-        }
-        if index > 0 && self.punct(index - 1, b'\\') {
-            self.refs.push(RawRef {
-                kind: RefKind::Call,
-                name,
-                qualifier: None,
-                byte: self.tok(index).start as usize,
-                line: self.tok(index).line,
-                arity: self.count_args(open)?,
-            });
-            return Ok(());
-        }
-        if index > 0 && self.punct(index - 1, b'$') && self.adjacent(index - 1, index) {
-            return Ok(());
-        }
-        if index > 0
-            && (self.word_is(index - 1, "function")
-                || (self.punct(index - 1, b'&')
-                    && index > 1
-                    && self.word_is(index - 2, "function")))
-        {
-            return Ok(());
-        }
-        if index > 0
-            && (self.punct(index - 1, b']')
-                || (self.punct(index - 1, b')') && !self.is_cast_close(index - 1)))
-        {
-            return Ok(());
-        }
-        if (NO_ARG_PAREN.contains(&name.as_str())
-            && !(matches!(
-                name.as_str(),
-                "if" | "elseif" | "while" | "for" | "foreach" | "switch" | "catch"
-            ) && index > 0
-                && (self.punct(index - 1, b'>') || self.punct(index - 1, b'-'))))
-            || matches!(name.as_str(), "isset" | "empty")
-        {
-            return Ok(());
-        }
-        if name == "class" {
-            return Ok(());
-        }
-        self.refs.push(RawRef {
-            kind: RefKind::Call,
-            name: name.clone(),
-            qualifier: None,
-            byte: self.tok(index).start as usize,
-            line: self.tok(index).line,
-            arity: self.count_args(open)?,
-        });
-        // `env('NAME')` is the reader of Laravel and Symfony.
-        if matches!(name.as_str(), "getenv" | "env") {
-            let first = open + 1;
-            if first < self.sig.len() && matches!(self.tok(first).kind, Tok::Str | Tok::Rune) {
-                let text = self.string_content(first);
-                let upper =
-                    |byte: u8| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_';
-                if name == "getenv"
-                    || text.starts_with(|first: char| first.is_ascii_uppercase())
-                        && text.bytes().all(upper)
-                {
-                    self.envs.push(RawEnv {
-                        text,
-                        byte: self.tok(index).start as usize,
-                        line: self.tok(index).line,
-                    });
-                }
-            }
-        }
-        Ok(())
     }
 
-    /// `Name::CONSTANT` class-constant access at the first `:` of `::`: a type
-    /// reference unless the access is a call or the scope is not a plain name.
-    fn cc_access(&mut self, index: usize) -> Bail<()> {
-        let name = index + 2;
-        if name >= self.sig.len() || self.tok(name).kind != Tok::Word {
-            return Ok(());
+    /// `.. elseif ($a): .. else: .. endif;`
+    fn colon_branches(&mut self) -> Bail<()> {
+        const ENDS: &[Word] = &[Word::Elseif, Word::Else, Word::Endif];
+        self.until(ENDS)?;
+        while self.eat_word(Word::Elseif) {
+            self.condition()?;
+            self.expect(":")?;
+            self.until(ENDS)?;
         }
-        if self.punct(name + 1, b'(') {
-            return Ok(());
+        if self.eat_word(Word::Else) {
+            self.expect(":")?;
+            self.until(&[Word::Endif])?;
         }
-        if index == 0 || self.tok(index - 1).kind != Tok::Word {
-            return Ok(());
-        }
-        let mut leftmost = index - 1;
-        while leftmost > 0 && self.punct(leftmost - 1, b'\\') {
-            leftmost -= 1;
-            if leftmost > 0 && self.tok(leftmost - 1).kind == Tok::Word {
-                leftmost -= 1;
-            } else {
-                break;
-            }
-        }
-        if leftmost > 0
-            && (self.punct(leftmost - 1, b'$')
-                || (self.punct(leftmost - 1, b'>')
-                    && leftmost > 1
-                    && self.punct(leftmost - 2, b'-')))
-        {
-            return Ok(());
-        }
-        let last = index - 1;
-        self.refs.push(RawRef {
-            kind: RefKind::Type,
-            name: self.txt(last).to_owned(),
-            qualifier: None,
-            byte: self.tok(last).start as usize,
-            line: self.tok(last).line,
-            arity: NO_ARITY,
-        });
-        Ok(())
+        self.expect_word(Word::Endif)?;
+        self.terminator()
     }
 
-    fn env_subscript(&mut self, index: usize) -> Bail<()> {
-        if index + 3 >= self.sig.len()
-            || self.tok(index + 1).kind != Tok::Word
-            || !self.adjacent(index, index + 1)
-            || !matches!(self.txt(index + 1), "_ENV" | "_SERVER")
-            || !self.punct(index + 2, b'[')
-            || !matches!(self.tok(index + 3).kind, Tok::Str | Tok::Rune)
-        {
-            return Ok(());
+    /// `($a as $b => [$c, $d]) ..` behind `foreach`.
+    fn each(&mut self) -> Bail<()> {
+        self.expect("(")?;
+        self.value()?;
+        self.expect_word(Word::As)?;
+        let reference = self.at("&");
+        self.target()?;
+        if !reference && self.eat("=>") {
+            self.target()?;
         }
-        let text = self.string_content(index + 3);
-        self.envs.push(RawEnv {
-            text,
-            byte: self.tok(index).start as usize,
-            line: self.tok(index).line,
-        });
-        Ok(())
+        self.expect(")")?;
+        self.body(Word::Endforeach)
     }
 
-    /// Whether sig token `index` can end an operand, so a following `$` or `!`
-    /// is a juxtaposition error. Statement keywords that legitimately precede an
-    /// expression are not operand ends.
-    fn operand_end(&self, index: usize) -> bool {
-        match self.tok(index).kind {
-            Tok::Number | Tok::Str | Tok::Rune => true,
-            Tok::Word => {
-                !(index == 2 && self.txt(index) == "php")
-                    && !matches!(
-                        self.txt(index),
-                        "return"
-                            | "throw"
-                            | "echo"
-                            | "print"
-                            | "case"
-                            | "global"
-                            | "static"
-                            | "as"
-                            | "yield"
-                            | "include"
-                            | "include_once"
-                            | "require"
-                            | "require_once"
-                            | "new"
-                            | "clone"
-                            | "instanceof"
-                            | "else"
-                            | "do"
-                            | "if"
-                            | "elseif"
-                            | "while"
-                            | "for"
-                            | "foreach"
-                            | "switch"
-                            | "catch"
-                            | "match"
-                            | "try"
-                            | "finally"
-                            | "goto"
-                            | "declare"
-                            | "function"
-                            | "fn"
-                            | "namespace"
-                            | "use"
-                            | "const"
-                            | "extends"
-                            | "implements"
-                    )
-            }
-            Tok::Punct => self.punct(index, b')') || self.punct(index, b']'),
-            _ => false,
+    fn target(&mut self) -> Bail<()> {
+        if self.at("&") {
+            return self.reference().map(|_| ());
+        }
+        match self.expression(true)? {
+            Shape::Variable | Shape::List | Shape::Holes | Shape::Listed => Ok(()),
+            _ => Err(()),
         }
     }
 
-    /// Whether sig token `index` sits inside an unmatched `[` (backward scan).
-    fn inside_brackets(&self, index: usize) -> bool {
-        let mut depth = 0i32;
-        let mut cursor = index;
-        while cursor > 0 {
-            cursor -= 1;
-            if self.punct(cursor, b']') {
-                depth += 1;
-            } else if self.punct(cursor, b'[') {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            }
+    /// `($a) { case 1: .. default: .. }` or `($a): .. endswitch;` behind `switch`.
+    fn switch(&mut self) -> Bail<()> {
+        self.condition()?;
+        let colon = self.eat(":");
+        if !colon {
+            self.expect("{")?;
         }
-        false
-    }
-
-    /// Whether the `[` group at `open` is a destructuring target: its match is
-    /// followed by `=` (possibly through enclosing groups), or it is a
-    /// `foreach` value list.
-    fn destructure_target(&self, mut open: usize) -> Bail<bool> {
+        if self.at_html() && !self.text_of(self.pos).ends_with("<?=") {
+            self.pos += 1;
+        } else if self.eat(";") {
+            super::beyond_grammar();
+        }
         loop {
-            let close = self.match_at(open)?;
-            let next = close + 1;
-            if self.punct(next, b'=') && !self.punct(next + 1, b'>') && !self.punct(next + 1, b'=')
-            {
-                return Ok(true);
+            if colon && self.eat_word(Word::Endswitch) {
+                return self.terminator();
             }
-            if self.punct(next, b',') || self.punct(next, b']') {
-                let mut depth = 0i32;
-                let mut cursor = open;
-                let mut enclosing = None;
-                while cursor > 0 {
-                    cursor -= 1;
-                    if self.punct(cursor, b']') {
-                        depth += 1;
-                    } else if self.punct(cursor, b'[') {
-                        if depth == 0 {
-                            enclosing = Some(cursor);
-                            break;
-                        }
-                        depth -= 1;
-                    }
-                }
-                match enclosing {
-                    Some(found) => open = found,
-                    None => return Ok(false),
-                }
-                continue;
+            if !colon && self.eat("}") {
+                return Ok(());
             }
-            if self.punct(next, b')') {
-                let mut depth = 0i32;
-                let mut cursor = open;
-                while cursor > 0 {
-                    cursor -= 1;
-                    if self.punct(cursor, b')') {
-                        depth += 1;
-                    } else if self.punct(cursor, b'(') {
-                        if depth == 0 {
-                            return Ok(cursor > 0 && self.word_is(cursor - 1, "foreach"));
-                        }
-                        depth -= 1;
-                    }
-                }
-                return Ok(false);
-            }
-            return Ok(false);
-        }
-    }
-
-    /// Backward scan from a single `:` at `index`: is there a ternary `?` at
-    /// this nesting level before a statement or argument boundary?
-    fn colon_ternary_backward(&self, index: usize) -> bool {
-        let mut depth = 0i32;
-        let mut cursor = index;
-        while cursor > 0 {
-            cursor -= 1;
-            if self.punct(cursor, b')') || self.punct(cursor, b']') || self.punct(cursor, b'}') {
-                depth += 1;
-            } else if self.punct(cursor, b'(')
-                || self.punct(cursor, b'[')
-                || self.punct(cursor, b'{')
-            {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-            } else if depth == 0 {
-                if self.punct(cursor, b'?')
-                    && cursor > 1
-                    && (cursor == 0 || !self.punct(cursor - 1, b'?'))
-                    && !self.punct(cursor + 1, b'?')
-                {
-                    return true;
-                }
-                if self.punct(cursor, b';') || self.punct(cursor, b',') || self.punct(cursor, b'=')
-                {
-                    return false;
-                }
-            }
-        }
-        false
-    }
-
-    /// Backward scan from a single `:` at `index`: does a `case` keyword head
-    /// this level (switch arm colon)?
-    fn colon_case_backward(&self, index: usize) -> bool {
-        let mut depth = 0i32;
-        let mut cursor = index;
-        while cursor > 0 {
-            cursor -= 1;
-            if self.punct(cursor, b')') || self.punct(cursor, b']') || self.punct(cursor, b'}') {
-                depth += 1;
-            } else if self.punct(cursor, b'(')
-                || self.punct(cursor, b'[')
-                || self.punct(cursor, b'{')
-            {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-            } else if depth == 0 {
-                if self.word_is(cursor, "case") {
-                    return true;
-                }
-                if self.punct(cursor, b';') || self.punct(cursor, b':') {
-                    return false;
-                }
-            }
-        }
-        false
-    }
-
-    /// Is the single `:` at `index` a named-argument colon (`name:` right
-    /// after `(` or `,` inside a paren group)?
-    fn colon_named_arg(&self, index: usize) -> bool {
-        if index < 2
-            || self.tok(index - 1).kind != Tok::Word
-            || !(self.punct(index - 2, b'(') || self.punct(index - 2, b','))
-        {
-            return false;
-        }
-        let mut depth = 0i32;
-        let mut cursor = index - 1;
-        while cursor > 0 {
-            cursor -= 1;
-            if self.punct(cursor, b')') || self.punct(cursor, b']') || self.punct(cursor, b'}') {
-                depth += 1;
-            } else if self.punct(cursor, b'(') {
-                if depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            } else if self.punct(cursor, b'[') || self.punct(cursor, b'{') {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-            } else if depth == 0 && self.punct(cursor, b';') {
-                return false;
-            }
-        }
-        false
-    }
-
-    /// Shape checks that mirror grammar statements, run per sig token: member
-    /// names after `->`/`::`, namespace separators, alternative-syntax colons
-    /// and terminators, match-arm `=>`, ternary colons, empty `()` groups,
-    /// leading commas, `list(...)` elements, `global`/`static`/`unset` operand
-    /// shapes, operand juxtapositions, `fn` arrows, and `declare(...)`.
-    fn check_colon_brace(&mut self, index: usize, in_match: bool, in_class: bool) -> Bail<()> {
-        // `{` after a word needs a registered body or a control keyword.
-        if self.punct(index, b'{')
-            && index > 0
-            && self.tok(index - 1).kind == Tok::Word
-            && !self.body_frames.contains_key(&index)
-            && !self.decl_braces.contains(&index)
-        {
-            let prev = self.txt(index - 1);
-            if !matches!(prev, "else" | "try" | "finally" | "do") {
-                return Err(());
-            }
-        }
-        // `\` separates name parts (or opens a group use): a word or `{` follows.
-        if self.punct(index, b'\\') {
-            let next = index + 1;
-            if self.at_end(next) || !(self.tok(next).kind == Tok::Word || self.punct(next, b'{')) {
-                return Err(());
-            }
-        }
-        // Member name after `->` / `?->` (checked at the `>`).
-        if self.punct(index, b'>')
-            && index >= 2
-            && self.punct(index - 1, b'-')
-            && (self.punct(index - 2, b'?') || !self.punct(index - 2, b'-'))
-        {
-            let next = index + 1;
-            if self.at_end(next)
-                || !(self.tok(next).kind == Tok::Word
-                    || self.punct(next, b'$')
-                    || self.punct(next, b'{'))
-            {
-                return Err(());
-            }
-        }
-        // Member name after `::` (checked at the second colon).
-        if self.punct(index, b':') && index > 0 && self.punct(index - 1, b':') {
-            let next = index + 1;
-            if self.at_end(next)
-                || !(self.tok(next).kind == Tok::Word
-                    || self.punct(next, b'$')
-                    || self.punct(next, b'{'))
-            {
-                return Err(());
-            }
-        }
-        let prev_member = index > 0
-            && (self.punct(index - 1, b':')
-                || (index >= 2 && self.punct(index - 1, b'>') && self.punct(index - 2, b'-')));
-        if self.tok(index).kind == Tok::Word {
-            let word = self.txt(index);
-            if matches!(
-                word,
-                "endif" | "endwhile" | "endfor" | "endforeach" | "endswitch"
-            ) && !prev_member
-            {
-                if matches!(self.alt_stack.last(), Some(end) if *end == word) {
-                    self.alt_stack.pop();
-                } else {
-                    return Err(());
-                }
-            }
-            if word == "global" && !prev_member && !self.punct(index + 1, b'$') {
-                return Err(());
-            }
-            if word == "static"
-                && !prev_member
-                && self.tok(index + 1).kind == Tok::Word
-                && !matches!(self.txt(index + 1), "function" | "fn")
-                && !(index > 0
-                    && ((self.tok(index - 1).kind == Tok::Punct
-                        && matches!(self.txt(index - 1), ":" | "|" | "&" | "," | "("))
-                        || (self.tok(index - 1).kind == Tok::Word
-                            && MODIFIERS.contains(&self.txt(index - 1)))))
-            {
-                return Err(());
-            }
-            if word == "unset"
-                && !prev_member
-                && self.punct(index + 1, b'(')
-                && !self.punct(index + 2, b'$')
-                && !self.punct(index + 2, b'[')
-            {
-                return Err(());
-            }
-            if word == "fn" && !prev_member && self.punct(index + 1, b'(') {
-                let mut cursor = self.match_at(index + 1)? + 1;
-                if self.punct(cursor, b':') {
-                    cursor += 1;
-                    while !self.at_end(cursor)
-                        && !(self.punct(cursor, b'=') && self.punct(cursor + 1, b'>'))
-                    {
-                        if self.opener(cursor) {
-                            cursor = self.match_at(cursor)? + 1;
-                        } else {
-                            cursor += 1;
-                        }
-                    }
-                }
-                if !(self.punct(cursor, b'=') && self.punct(cursor + 1, b'>')) {
-                    return Err(());
-                }
-            }
-            if word == "list" && !prev_member && self.punct(index + 1, b'(') {
-                let close = self.match_at(index + 1)?;
-                let mut seg = index + 2;
-                let mut cursor = seg;
-                loop {
-                    if cursor >= close {
-                        if seg < close
-                            && !(self.punct(seg, b'$')
-                                || self.punct(seg, b'[')
-                                || self.word_is(seg, "list"))
-                        {
-                            return Err(());
-                        }
-                        break;
-                    }
-                    if self.opener(cursor) {
-                        cursor = self.match_at(cursor)? + 1;
-                    } else if self.punct(cursor, b',') {
-                        if seg < cursor
-                            && !(self.punct(seg, b'$')
-                                || self.punct(seg, b'[')
-                                || self.word_is(seg, "list"))
-                        {
-                            return Err(());
-                        }
-                        seg = cursor + 1;
-                        cursor += 1;
-                    } else {
-                        cursor += 1;
-                    }
-                }
-            }
-        }
-        if self.word_is(index, "declare") && self.punct(index + 1, b'(') {
-            let name = index + 2;
-            let ok_name = !self.at_end(name)
-                && self.tok(name).kind == Tok::Word
-                && matches!(self.txt(name), "ticks" | "encoding" | "strict_types");
-            let value = name + 1;
-            let ok_value = !self.at_end(value + 1)
-                && self.punct(value, b'=')
-                && (matches!(self.tok(value + 1).kind, Tok::Number | Tok::Str | Tok::Rune)
-                    || (self.tok(value + 1).kind == Tok::Word
-                        && matches!(
-                            self.txt(value + 1).to_ascii_lowercase().as_str(),
-                            "true" | "false" | "null"
-                        )));
-            if !ok_name || !ok_value || !self.punct(value + 2, b')') {
-                return Err(());
-            }
-        }
-        if self.word_is(index, "default")
-            && in_match
-            && !(self.punct(index + 1, b'=') && self.punct(index + 2, b'>'))
-        {
-            return Err(());
-        }
-        // Empty `()` group in expression position.
-        if self.punct(index, b'(') && self.punct(index + 1, b')') {
-            let bad_prev = index == 0
-                || self.txt(index - 1).starts_with("<?")
-                || self.punct(index - 1, b';')
-                || self.punct(index - 1, b'{')
-                || (self.punct(index - 1, b'}')
-                    && !matches!(self.match_at(index - 1), Ok(open) if open > 0
-                        && (self.punct(open - 1, b'$')
-                            || (self.punct(open - 1, b'>')
-                                && open > 1
-                                && self.punct(open - 2, b'-')))))
-                || self.punct(index - 1, b'=')
-                || self.punct(index - 1, b',')
-                || self.punct(index - 1, b'(')
-                || self.punct(index - 1, b'[')
-                || self.punct(index - 1, b':')
-                || (self.tok(index - 1).kind == Tok::Word
-                    && matches!(
-                        self.txt(index - 1),
-                        "return"
-                            | "throw"
-                            | "case"
-                            | "echo"
-                            | "print"
-                            | "include"
-                            | "include_once"
-                            | "require"
-                            | "require_once"
-                            | "if"
-                            | "elseif"
-                            | "while"
-                            | "for"
-                            | "foreach"
-                            | "switch"
-                            | "catch"
-                            | "match"
-                            | "use"
-                            | "else"
-                            | "do"
-                    ));
-            if bad_prev {
-                return Err(());
-            }
-        }
-        // Leading comma in a group: only `list(...)` elision and destructuring
-        // targets allow it.
-        if self.punct(index, b',')
-            && index > 0
-            && (self.punct(index - 1, b'(') || self.punct(index - 1, b'['))
-        {
-            if self.punct(index - 1, b'[') {
-                if !self.destructure_target(index - 1)? {
-                    return Err(());
-                }
+            if self.eat_word(Word::Case) {
+                self.value()?;
             } else {
-                let open = index - 1;
-                if !(open > 0 && self.word_is(open - 1, "list")) {
-                    return Err(());
-                }
+                self.expect_word(Word::Default)?;
+            }
+            if self.at_html() {
+                super::beyond_grammar();
+            } else if !self.eat(":") {
+                self.expect(";")?;
+            }
+            while !self.at("}")
+                && !matches!(
+                    self.word(self.pos),
+                    Word::Case | Word::Default | Word::Endswitch
+                )
+            {
+                self.statement()?;
             }
         }
-        // A lone `!` after an operand (not `!=`).
-        if self.punct(index, b'!')
-            && index > 0
-            && !self.punct(index + 1, b'=')
-            && (self.operand_end(index - 1) || self.punct(index - 1, b'}'))
-        {
-            return Err(());
-        }
-        // `$var` after an operand with no operator. Declaration parens and
-        // class bodies legitimately pair a type word with its variable; a
-        // cast `)` legitimately precedes its operand.
-        if self.punct(index, b'$') && index > 0 && !in_class && self.operand_end(index - 1) {
-            let prev_is_cast = self.punct(index - 1, b')')
-                && self.is_cast_close(index - 1)
-                && match self.match_at(index - 1) {
-                    Ok(open) => !(open > 0 && self.operand_end(open - 1)),
-                    Err(()) => false,
-                };
-            let in_decl = self
-                .param_ranges
-                .iter()
-                .any(|&(open, close)| index >= open && index <= close);
-            if !prev_is_cast && !in_decl {
-                return Err(());
-            }
-        }
-        // `)` followed by an operand start: only control parens (statement
-        // bodies), closure `use`, casts, and `instanceof` allow that.
-        if self.punct(index, b')') && !self.at_end(index + 1) {
-            let next = index + 1;
-            let operand_start = self.punct(next, b'$')
-                || (self.tok(next).kind == Tok::Word
-                    && !matches!(self.txt(next), "instanceof" | "as"));
-            if operand_start {
-                let open = usize::try_from(self.match_of.get(index).copied().unwrap_or(-1))
-                    .unwrap_or(usize::MAX);
-                let open_word =
-                    if open != usize::MAX && open > 0 && self.tok(open - 1).kind == Tok::Word {
-                        self.txt(open - 1)
-                    } else {
-                        ""
-                    };
-                let control = matches!(
-                    open_word,
-                    "if" | "elseif" | "while" | "for" | "foreach" | "switch" | "catch" | "declare"
-                );
-                let closure_use = open_word == "function" && self.word_is(next, "use");
-                let anon_class_head =
-                    open_word == "class" && matches!(self.txt(next), "extends" | "implements");
-                let cast = open != usize::MAX
-                    && index == open + 2
-                    && self.tok(open + 1).kind == Tok::Word
-                    && matches!(
-                        self.txt(open + 1).to_ascii_lowercase().as_str(),
-                        "int"
-                            | "integer"
-                            | "float"
-                            | "double"
-                            | "real"
-                            | "string"
-                            | "bool"
-                            | "boolean"
-                            | "array"
-                            | "object"
-                            | "unset"
-                            | "binary"
-                    )
-                    && !(open > 0 && self.operand_end(open - 1));
-                if !control && !closure_use && !anon_class_head && !cast {
-                    return Err(());
-                }
-            }
-        }
-        // A ternary `?` needs its colon before the statement ends. Nullable
-        // type `?` (after `(`/`,`/`:`/modifiers) and `??`/`?->` are exempt.
-        if self.punct(index, b'?')
-            && index > 0
-            && !self.punct(index - 1, b'?')
-            && !self.punct(index + 1, b'?')
-            && !(self.punct(index + 1, b'-') && self.punct(index + 2, b'>'))
-            && self.operand_end(index - 1)
-            && !(self.tok(index - 1).kind == Tok::Word && MODIFIERS.contains(&self.txt(index - 1)))
-        {
-            let mut depth = 0i32;
-            let mut cursor = index + 1;
-            let mut found = false;
-            while cursor < self.sig.len() {
-                if self.opener(cursor) {
-                    depth += 1;
-                } else if self.closer(cursor) {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                } else if depth == 0 && self.punct(cursor, b':') && !self.punct(cursor + 1, b':') {
-                    found = true;
-                    break;
-                } else if depth == 0 && (self.punct(cursor, b';') || self.punct(cursor, b',')) {
-                    break;
-                }
-                cursor += 1;
-            }
-            if !found {
-                return Err(());
-            }
-        }
-        // Match arms: `=>` needs a condition; a bare `=` arm is not `=>`.
-        if in_match
-            && self.punct(index, b'=')
-            && self.punct(index + 1, b'>')
-            && (index == 0 || self.punct(index - 1, b'{') || self.punct(index - 1, b','))
-        {
-            return Err(());
-        }
-        if in_match
-            && self.punct(index, b'=')
-            && !self.punct(index + 1, b'>')
-            && !self.punct(index + 1, b'=')
-            && index > 0
-            && self.operand_end(index - 1)
-        {
-            let mut depth = 0i32;
-            let mut cursor = index;
-            let mut found = false;
-            while cursor > 0 {
-                cursor -= 1;
-                if self.punct(cursor, b')') || self.punct(cursor, b']') || self.punct(cursor, b'}')
-                {
-                    depth += 1;
-                } else if self.punct(cursor, b'(')
-                    || self.punct(cursor, b'[')
-                    || self.punct(cursor, b'{')
-                {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                } else if depth == 0 {
-                    if self.punct(cursor, b'=') && self.punct(cursor + 1, b'>') {
-                        found = true;
-                        break;
-                    }
-                    if self.punct(cursor, b',') {
-                        break;
-                    }
-                }
-            }
-            if !found {
-                return Err(());
-            }
-        }
-        // Stray `=>` after a call paren: only `fn(...) =>` and bracket/match
-        // contexts allow `)` before `=>`.
-        if self.punct(index, b'=')
-            && self.punct(index + 1, b'>')
-            && index > 0
-            && self.punct(index - 1, b')')
-            && !in_match
-        {
-            let open = usize::try_from(self.match_of.get(index - 1).copied().unwrap_or(-1))
-                .unwrap_or(usize::MAX);
-            let open_word =
-                if open != usize::MAX && open > 0 && self.tok(open - 1).kind == Tok::Word {
-                    self.txt(open - 1)
-                } else {
-                    ""
-                };
-            if open_word != "fn" && !self.inside_brackets(index) {
-                return Err(());
-            }
-        }
-        // Single-colon contexts: match-arm ternaries, alternative syntax,
-        // ternary, `case`, named argument, `default`, and labels.
-        if self.punct(index, b':')
-            && !self.punct(index + 1, b':')
-            && (index == 0 || !self.punct(index - 1, b':'))
-        {
-            if in_match {
-                // Ternary colon inside an arm: a `?` since the last `,`/`=>`.
-                let mut depth = 0i32;
-                let mut cursor = index;
-                let mut ternary = false;
-                while cursor > 0 {
-                    cursor -= 1;
-                    if self.punct(cursor, b')')
-                        || self.punct(cursor, b']')
-                        || self.punct(cursor, b'}')
-                    {
-                        depth += 1;
-                    } else if self.punct(cursor, b'(')
-                        || self.punct(cursor, b'[')
-                        || self.punct(cursor, b'{')
-                    {
-                        if depth == 0 {
-                            break;
-                        }
-                        depth -= 1;
-                    } else if depth == 0 {
-                        if self.punct(cursor, b'?') {
-                            ternary = true;
-                            break;
-                        }
-                        if self.punct(cursor, b',')
-                            || (self.punct(cursor, b'=') && self.punct(cursor + 1, b'>'))
-                        {
-                            break;
-                        }
-                    }
-                }
-                if !ternary {
-                    return Err(());
-                }
-            } else {
-                let mut allowed = false;
-                // Return-type colon after a declaration parameter list.
-                if index > 0
-                    && self.punct(index - 1, b')')
-                    && self
-                        .param_ranges
-                        .iter()
-                        .any(|&(_, close)| close == index - 1)
-                {
-                    allowed = true;
-                }
-                if !allowed && index > 0 && self.punct(index - 1, b')') {
-                    let open = usize::try_from(self.match_of.get(index - 1).copied().unwrap_or(-1))
-                        .unwrap_or(usize::MAX);
-                    let starter =
-                        if open != usize::MAX && open > 0 && self.tok(open - 1).kind == Tok::Word {
-                            self.txt(open - 1)
-                        } else {
-                            ""
-                        };
-                    if matches!(
-                        starter,
-                        "if" | "elseif" | "while" | "for" | "foreach" | "switch"
-                    ) {
-                        allowed = true;
-                        if starter != "elseif" {
-                            let end = match starter {
-                                "while" => "endwhile",
-                                "for" => "endfor",
-                                "foreach" => "endforeach",
-                                "switch" => "endswitch",
-                                _ => "endif",
-                            };
-                            self.alt_stack.push(end);
-                        }
-                    }
-                }
-                if !allowed {
-                    allowed = self.colon_ternary_backward(index)
-                        || self.colon_case_backward(index)
-                        || self.colon_named_arg(index);
-                }
-                if !allowed && index >= 2 && self.word_is(index - 2, "enum") {
-                    allowed = true;
-                }
-                if !allowed
-                    && index > 0
-                    && self.tok(index - 1).kind == Tok::Word
-                    && (self.txt(index - 1) == "default"
-                        || index < 2
-                        || self.punct(index - 2, b';')
-                        || self.punct(index - 2, b'{')
-                        || self.punct(index - 2, b'}')
-                        || self.txt(index - 2).starts_with("<?"))
-                {
-                    allowed = true;
-                }
-                if !allowed {
-                    return Err(());
-                }
-            }
-        }
-        Ok(())
     }
 
-    fn scan(&mut self) -> Bail<()> {
-        let mut frames: Vec<FrameKind> = Vec::new();
-        let mut stack: Vec<ScanFrame> = Vec::new();
-        // Bracket-stack depths at pending `match` keywords, innermost last.
-        let mut match_pending: Vec<usize> = Vec::new();
-        // `${...}` braces: no missing-semicolon check at their close.
-        let mut var_curly: crate::domain::hash::FastSet<usize> =
-            crate::domain::hash::FastSet::default();
-        let note = |stack: &mut Vec<ScanFrame>, index: usize| {
-            if let Some(ScanFrame::Paren(frame)) = stack.last_mut() {
-                frame.count += 1;
-                if frame.toks.len() < 4 {
-                    frame.toks.push(index);
-                }
-            }
+    /// Behind `exit` at the start of a statement. The grammar has a statement for it, so it is no
+    /// call there.
+    fn exit(&mut self, start: usize) -> Bail<()> {
+        let end = if self.at("(") {
+            self.after(self.pos)
+        } else {
+            self.pos
         };
-        let mut index = 0;
-        while index < self.sig.len() {
-            let token = self.tokens[self.sig[index]];
-            if token.kind == Tok::Word {
-                let word = self.txt(index).to_owned();
-                // A bare word at a statement boundary must continue a valid
-                // expression or be a construct keyword. Anything else (a second
-                // word, `{`, `$`, `=`, `,`) is grammar error-recovery territory.
-                if frames.last() != Some(&FrameKind::ClassBody)
-                    && self.at_member_boundary(index)
-                    && !self
-                        .param_ranges
-                        .iter()
-                        .any(|&(open, close)| index >= open && index <= close)
-                {
-                    const KEYWORD_OK: &[&str] = &[
-                        "class",
-                        "interface",
-                        "trait",
-                        "enum",
-                        "function",
-                        "fn",
-                        "const",
-                        "namespace",
-                        "use",
-                        "declare",
-                        "if",
-                        "elseif",
-                        "else",
-                        "endif",
-                        "while",
-                        "endwhile",
-                        "do",
-                        "for",
-                        "endfor",
-                        "foreach",
-                        "endforeach",
-                        "switch",
-                        "endswitch",
-                        "try",
-                        "catch",
-                        "finally",
-                        "match",
-                        "return",
-                        "echo",
-                        "print",
-                        "throw",
-                        "new",
-                        "include",
-                        "include_once",
-                        "require",
-                        "require_once",
-                        "case",
-                        "default",
-                        "goto",
-                        "yield",
-                        "global",
-                        "unset",
-                        "list",
-                        "array",
-                        "isset",
-                        "empty",
-                        "eval",
-                        "exit",
-                        "die",
-                        "clone",
-                        "instanceof",
-                        "and",
-                        "or",
-                        "xor",
-                        "as",
-                    ];
-                    if !MODIFIERS.contains(&word.as_str())
-                        && !KEYWORD_OK.contains(&word.as_str())
-                        && index + 1 < self.sig.len()
-                    {
-                        let next = index + 1;
-                        let bad = match self.tok(next).kind {
-                            Tok::Word => true,
-                            Tok::Punct => matches!(
-                                self.txt(next).as_bytes(),
-                                b"{" | b"}" | b"$" | b"=" | b"," | b")" | b"]"
-                            ),
-                            _ => false,
-                        };
-                        if bad {
-                            return Err(());
-                        }
-                    }
-                }
-                // A word that starts with a keyword at a member or statement
-                // start is a merged keyword (`classShape`, `publicstatic`), not
-                // a name; calls are exempt (user functions share the prefixes).
-                if (self.at_member_boundary(index)
-                    || (index > 0
-                        && self.tok(index - 1).kind == Tok::Word
-                        && MODIFIERS.contains(&self.txt(index - 1))))
-                    && !self.punct(index + 1, b'(')
-                {
-                    const DECL_PREFIX: &[&str] = &[
-                        "class",
-                        "interface",
-                        "trait",
-                        "enum",
-                        "namespace",
-                        "const",
-                        "use",
-                        "function",
-                        "fn",
-                        "public",
-                        "private",
-                        "protected",
-                        "static",
-                        "abstract",
-                        "readonly",
-                        "var",
-                        "new",
-                        "match",
-                        "declare",
-                        "return",
-                        "echo",
-                        "print",
-                        "throw",
-                        "include",
-                        "require",
-                        "instanceof",
-                        "clone",
-                        "yield",
-                        "global",
-                        "goto",
-                        "list",
-                        "array",
-                        "isset",
-                        "empty",
-                        "unset",
-                        "eval",
-                        "exit",
-                        "die",
-                        "case",
-                        "default",
-                        "try",
-                        "catch",
-                        "finally",
-                        "switch",
-                        "while",
-                        "foreach",
-                        "for",
-                        "if",
-                        "else",
-                        "elseif",
-                        "do",
-                        "and",
-                        "or",
-                        "xor",
-                        "as",
-                    ];
-                    for keyword in DECL_PREFIX {
-                        if word.len() > keyword.len()
-                            && word.starts_with(keyword)
-                            && word.as_bytes()[keyword.len()].is_ascii_alphabetic()
-                        {
-                            return Err(());
-                        }
-                    }
-                }
-                let guarded = self.prev_arrow(index) || self.prev_cc(index);
-                if !guarded && word == "match" {
-                    match_pending.push(stack.len());
-                }
-                if !guarded
-                    && word == "use"
-                    && index > 0
-                    && self.punct(index - 1, b')')
-                    && self.punct(index + 1, b'(')
-                    && self.validate_use_list(index + 1).is_err()
-                {
-                    return Err(());
-                }
-                if !guarded {
-                    match word.as_str() {
-                        "class" | "interface" | "trait" | "enum" => {
-                            self.parse_class_like(index)?;
-                        }
-                        "function" if !(index > 0 && self.word_is(index - 1, "use")) => {
-                            self.parse_function(index, &frames)?;
-                        }
-                        "fn" => {
-                            if self.punct(index + 1, b'(') {
-                                let close = self.parse_params(index + 1)?;
-                                let mut cursor = close + 1;
-                                let _ = self.parse_return_type(&mut cursor, true)?;
-                            }
-                        }
-                        "const"
-                            if self.at_boundary(index)
-                                || (index > 0
-                                    && self.tok(index - 1).kind == Tok::Word
-                                    && MODIFIERS.contains(&self.txt(index - 1))) =>
-                        {
-                            self.parse_const(index)?;
-                        }
-                        "namespace" if self.at_boundary(index) => {
-                            self.parse_namespace(index)?;
-                        }
-                        "use" if self.at_boundary(index) => {
-                            if frames.last() == Some(&FrameKind::ClassBody) {
-                                self.parse_trait_use(index)?;
-                            } else if !frames.contains(&FrameKind::FnBody)
-                                && !frames.contains(&FrameKind::ClassBody)
-                            {
-                                self.parse_import(index)?;
-                            }
-                        }
-                        "catch" => {
-                            self.parse_catch(index)?;
-                        }
-                        "new" => {
-                            self.parse_new(index)?;
-                        }
-                        _ => {}
-                    }
-                }
-                if frames.last() == Some(&FrameKind::ClassBody)
-                    && self.at_member_boundary(index)
-                    && !stack
-                        .iter()
-                        .any(|frame| matches!(frame, ScanFrame::Paren(_)))
-                    && !matches!(word.as_str(), "function" | "const" | "use")
-                {
-                    self.parse_property(index)?;
-                }
-                if self.punct(index + 1, b'(') {
-                    self.detect_call(index)?;
-                }
-            } else if self.punct(index, b'#')
-                && frames.last() == Some(&FrameKind::ClassBody)
-                && self.at_member_boundary(index)
-                && !stack
-                    .iter()
-                    .any(|frame| matches!(frame, ScanFrame::Paren(_)))
-            {
-                self.parse_property(index)?;
-            }
-            if token.kind == Tok::Word
-                && index >= 3
-                && self.tok(index - 1).kind == Tok::Word
-                && self.punct(index - 2, b':')
-                && self.punct(index - 3, b':')
-                && !matches!(self.txt(index), "as" | "insteadof")
-            {
-                return Err(());
-            }
-            if self.punct(index, b'$') {
-                // A variable name is one adjacent token; `$` before anything but a
-                // word, another `$`, or `${` is a grammar error.
-                let next = index + 1;
-                let ok = next < self.sig.len()
-                    && ((self.tok(next).kind == Tok::Word && self.adjacent(index, next))
-                        || self.punct(next, b'$')
-                        || self.punct(next, b'{'));
-                if !ok {
-                    return Err(());
-                }
-                self.env_subscript(index)?;
-            }
-            if self.punct(index, b':')
-                && self.punct(index + 1, b':')
-                && self.adjacent(index, index + 1)
-            {
-                self.cc_access(index)?;
-            }
-            // Operand followed directly by another operand (`$x fn()`, `Foo "s"`):
-            // the grammar has no such juxtaposition outside declarations.
-            if index > 3 {
-                let prev = index - 1;
-                const OPERAND_PREV: &[&str] = &[
-                    "return",
-                    "echo",
-                    "print",
-                    "throw",
-                    "new",
-                    "include",
-                    "include_once",
-                    "require",
-                    "require_once",
-                    "case",
-                    "yield",
-                    "from",
-                    "instanceof",
-                    "clone",
-                    "global",
-                    "goto",
-                    "use",
-                    "const",
-                    "namespace",
-                    "class",
-                    "interface",
-                    "trait",
-                    "enum",
-                    "function",
-                    "fn",
-                    "extends",
-                    "implements",
-                    "as",
-                    "else",
-                ];
-                let prev_is_end = matches!(self.tok(prev).kind, Tok::Str | Tok::Rune | Tok::Number)
-                    || self.punct(prev, b')')
-                    || self.punct(prev, b']')
-                    || (self.tok(prev).kind == Tok::Word
-                        && !OPERAND_PREV.contains(&self.txt(prev))
-                        && !MODIFIERS.contains(&self.txt(prev)));
-                let cur_is_start = self.tok(index).kind == Tok::Word
-                    || self.punct(index, b'$')
-                    || matches!(self.tok(index).kind, Tok::Str | Tok::Rune | Tok::Number);
-                // `$var \Name` is two operands; `Word\Name` is one qualified name.
-                let backslash_start = self.punct(index, b'\\')
-                    && prev > 0
-                    && self.punct(prev - 1, b'$')
-                    && self.adjacent(prev - 1, prev);
-                if prev_is_end && (cur_is_start || backslash_start) {
-                    let attr_before = self.punct(prev, b']')
-                        && self
-                            .match_at(prev)
-                            .is_ok_and(|open| open > 0 && self.punct(open - 1, b'#'));
-                    let cast_before = self.punct(prev, b')') && self.is_cast_close(prev);
-                    let type_var = self.tok(prev).kind == Tok::Word
-                        && self.punct(index, b'$')
-                        && frames.last() == Some(&FrameKind::ClassBody);
-                    let skip = cast_before
-                        || type_var
-                        || attr_before
-                        || matches!(
-                            self.txt(index),
-                            "as" | "insteadof" | "extends" | "implements" | "instanceof"
-                        )
-                        || (self.punct(prev, b')') && self.word_is(index, "use"))
-                        || self
-                            .param_ranges
-                            .iter()
-                            .any(|&(open, close)| index >= open && index <= close);
-                    if !skip {
-                        return Err(());
-                    }
-                }
-            }
-            // `word =` at an argument start is a named argument written with `=`
-            // (only `:` is legal); `declare(...)` is the one exception.
-            if self.punct(index, b'=')
-                && matches!(stack.last(), Some(ScanFrame::Paren(_)))
-                && index >= 2
-                && self.tok(index - 1).kind == Tok::Word
-                && (self.punct(index - 2, b'(') || self.punct(index - 2, b','))
-                && !self
-                    .param_ranges
-                    .iter()
-                    .any(|&(open, close)| index >= open && index <= close)
-            {
-                let paren_open = match stack.last() {
-                    Some(ScanFrame::Paren(frame)) => Some(frame.open),
-                    _ => None,
-                };
-                let in_declare =
-                    paren_open.is_some_and(|open| open > 0 && self.word_is(open - 1, "declare"));
-                if !in_declare {
-                    return Err(());
-                }
-            }
-            // `?-` without `>`: a nullsafe typo unless a ternary colon follows
-            // in this statement.
-            if self.punct(index, b'?')
-                && self.punct(index + 1, b'-')
-                && !self.punct(index + 2, b'>')
-            {
-                let mut cursor = index + 1;
-                let mut found = false;
-                while cursor < self.sig.len() {
-                    if self.opener(cursor) {
-                        match self.match_at(cursor) {
-                            Ok(close) => cursor = close + 1,
-                            Err(()) => break,
-                        }
-                        continue;
-                    }
-                    if self.punct(cursor, b':')
-                        && !self.punct(cursor + 1, b':')
-                        && !self.prev_cc(cursor)
-                    {
-                        found = true;
-                        break;
-                    }
-                    if self.punct(cursor, b';')
-                        || self.punct(cursor, b'{')
-                        || self.punct(cursor, b'}')
-                    {
-                        break;
-                    }
-                    cursor += 1;
-                }
-                if !found {
-                    return Err(());
-                }
-            }
-            // An operator with no right operand (`$x = ;`, `1 +}`).
-            if self.tok(index).kind == Tok::Punct {
-                let byte = self.txt(index).as_bytes()[0];
-                if matches!(
-                    byte,
-                    b'+' | b'-'
-                        | b'*'
-                        | b'/'
-                        | b'%'
-                        | b'.'
-                        | b'='
-                        | b'<'
-                        | b'>'
-                        | b'&'
-                        | b'|'
-                        | b'^'
-                        | b'?'
-                        | b'!'
-                        | b'~'
-                ) {
-                    let next = index + 1;
-                    let missing = if next >= self.sig.len() {
-                        !(matches!(byte, b'+' | b'-') && index > 0 && self.punct(index - 1, byte))
-                    } else {
-                        matches!(self.tok(next).kind, Tok::Punct)
-                            && matches!(
-                                self.txt(next).as_bytes(),
-                                b";" | b"," | b")" | b"]" | b"}" | b"{"
-                            )
-                            && !(matches!(byte, b'+' | b'-')
-                                && index > 0
-                                && self.punct(index - 1, byte))
-                            && !(byte == b'>' && index > 0 && self.punct(index - 1, b'-'))
-                    };
-                    if missing {
-                        return Err(());
-                    }
-                }
-            }
-            // `word : word {` is a return or backed-enum type; after a label it is
-            // a bare word before a block, which the grammar rejects.
-            if self.punct(index, b':')
-                && !self.prev_cc(index)
-                && index > 0
-                && self.tok(index - 1).kind == Tok::Word
-                && index + 2 < self.sig.len()
-                && self.tok(index + 1).kind == Tok::Word
-                && self.punct(index + 2, b'{')
-            {
-                let mut chain = index - 1;
-                while chain > 0 && self.punct(chain - 1, b'\\') {
-                    chain -= 1;
-                    if chain > 0 && self.tok(chain - 1).kind == Tok::Word {
-                        chain -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                let allowed = self.punct(index - 1, b')')
-                    || (chain > 0
-                        && self.tok(chain - 1).kind == Tok::Word
-                        && self.word_is(chain - 1, "enum"));
-                if !allowed {
-                    return Err(());
-                }
-            }
-            // A single `:` between two words in expression context is a ternary
-            // colon; without its `?` the grammar error-recovered.
-            if self.punct(index, b':')
-                && !self.punct(index + 1, b':')
-                && !self.prev_cc(index)
-                && index > 0
-                && self.tok(index - 1).kind == Tok::Word
-                && index + 1 < self.sig.len()
-                && self.tok(index + 1).kind == Tok::Word
-            {
-                let expr_prev = index >= 2
-                    && (matches!(self.tok(index - 2).kind, Tok::Punct)
-                        && matches!(
-                            self.txt(index - 2).as_bytes(),
-                            b"=" | b"("
-                                | b","
-                                | b"+"
-                                | b"-"
-                                | b"*"
-                                | b"/"
-                                | b"%"
-                                | b"."
-                                | b"<"
-                                | b">"
-                                | b"&"
-                                | b"|"
-                                | b"!"
-                                | b"?"
-                                | b"~"
-                        )
-                        || (self.tok(index - 2).kind == Tok::Word
-                            && matches!(
-                                self.txt(index - 2),
-                                "return" | "echo" | "print" | "throw" | "yield"
-                            )));
-                if expr_prev && !self.ternary_match(index) && !self.colon_named_arg(index) {
-                    return Err(());
-                }
-            }
-            // Frame bookkeeping.
-            if self.punct(index, b'(') {
-                let is_args = self.paren_is_args(index);
-                note(&mut stack, index);
-                stack.push(ScanFrame::Paren(ParenFrame {
-                    is_args,
-                    toks: Vec::new(),
-                    count: 0,
-                    open: index,
-                }));
-            } else if self.punct(index, b'[') {
-                note(&mut stack, index);
-                const OPERAND_PREV: &[&str] = &[
-                    "return",
-                    "echo",
-                    "print",
-                    "throw",
-                    "new",
-                    "include",
-                    "include_once",
-                    "require",
-                    "require_once",
-                    "case",
-                    "yield",
-                    "from",
-                    "instanceof",
-                    "clone",
-                    "global",
-                    "goto",
-                    "use",
-                    "const",
-                    "namespace",
-                    "class",
-                    "interface",
-                    "trait",
-                    "enum",
-                    "function",
-                    "fn",
-                    "extends",
-                    "implements",
-                    "as",
-                    "else",
-                ];
-                let subscript = index > 0
-                    && (self.punct(index - 1, b')')
-                        || self.punct(index - 1, b']')
-                        || (matches!(
-                            self.tok(index - 1).kind,
-                            Tok::Word | Tok::Str | Tok::Rune | Tok::Number
-                        ) && !(self.tok(index - 1).kind == Tok::Word
-                            && (OPERAND_PREV.contains(&self.txt(index - 1))
-                                || MODIFIERS.contains(&self.txt(index - 1))))));
-                stack.push(ScanFrame::Bracket { subscript });
-            } else if self.punct(index, b')') {
-                match stack.pop() {
-                    Some(ScanFrame::Paren(frame)) => self.finish_arg(&frame),
-                    _ => return Err(()),
-                }
-                note(&mut stack, index);
-            } else if self.punct(index, b']') {
-                match stack.pop() {
-                    Some(ScanFrame::Bracket { .. }) => {}
-                    _ => return Err(()),
-                }
-                note(&mut stack, index);
-            } else if self.punct(index, b'{') {
-                if index > 0 && self.punct(index - 1, b')') {
-                    // A block after `)` is a header paren group, never a call.
-                    let open = self.match_at(index - 1)?;
-                    let allowed = if open == 0 {
-                        false
-                    } else {
-                        let before = open - 1;
-                        if self.word_is(before, "use") {
-                            before > 1
-                                && self.punct(before - 1, b')')
-                                && matches!(self.match_at(before - 1), Ok(params_open) if params_open > 0
-                                    && (self.word_is(params_open - 1, "function")
-                                        || (params_open > 1
-                                            && self.punct(params_open - 1, b'&')
-                                            && self.word_is(params_open - 2, "function"))))
-                        } else if self.tok(before).kind == Tok::Word {
-                            matches!(
-                                self.txt(before),
-                                "if" | "elseif"
-                                    | "while"
-                                    | "for"
-                                    | "foreach"
-                                    | "switch"
-                                    | "catch"
-                                    | "match"
-                                    | "function"
-                                    | "fn"
-                                    | "class"
-                            ) || (before > 0 && self.word_is(before - 1, "function"))
-                                || (before > 1
-                                    && self.punct(before - 1, b'&')
-                                    && self.word_is(before - 2, "function"))
-                        } else {
-                            false
-                        }
-                    };
-                    if !allowed {
-                        return Err(());
-                    }
-                }
-                if index > 0
-                    && (self.punct(index - 1, b'$')
-                        || self.punct(index - 1, b'\\')
-                        || (self.punct(index - 1, b'>')
-                            && index > 1
-                            && self.punct(index - 2, b'-')))
-                {
-                    var_curly.insert(index);
-                }
-                note(&mut stack, index);
-                let kind = if let Some(kind) = self.body_frames.get(&index).copied() {
-                    kind
-                } else if match_pending.last() == Some(&stack.len()) {
-                    match_pending.pop();
-                    FrameKind::MatchBody
-                } else {
-                    FrameKind::Block
-                };
-                frames.push(kind);
-            } else if self.punct(index, b'}') {
-                let Some(kind) = frames.pop() else {
-                    return Err(());
-                };
-                if kind != FrameKind::MatchBody && index > 0 {
-                    let open = self.match_at(index)?;
-                    if !var_curly.contains(&open) {
-                        let prev = index - 1;
-                        if matches!(
-                            self.tok(prev).kind,
-                            Tok::Word | Tok::Str | Tok::Rune | Tok::Number
-                        ) || self.punct(prev, b')')
-                            || self.punct(prev, b']')
-                        {
-                            return Err(());
-                        }
-                    }
-                }
-                if kind == FrameKind::FnBody && !self.decl_braces.contains(&self.match_at(index)?) {
-                    let next = index + 1;
-                    if next >= self.sig.len() {
-                        return Err(());
-                    }
-                    if next < self.sig.len()
-                        && (self.punct(next, b'$')
-                            || matches!(self.tok(next).kind, Tok::Str | Tok::Rune | Tok::Number)
-                            || (self.tok(next).kind == Tok::Word && self.txt(next) != "instanceof"))
-                    {
-                        return Err(());
-                    }
-                }
-                if kind == FrameKind::MatchBody {
-                    let next = index + 1;
-                    if next >= self.sig.len() {
-                        return Err(());
-                    }
-                    let enclosing_match = frames.last() == Some(&FrameKind::MatchBody);
-                    if (self.punct(next, b'}') && !enclosing_match)
-                        || self.punct(next, b'$')
-                        || matches!(self.tok(next).kind, Tok::Str | Tok::Rune | Tok::Number)
-                        || (self.tok(next).kind == Tok::Word && self.txt(next) != "instanceof")
-                    {
-                        return Err(());
-                    }
-                }
-                note(&mut stack, index);
-            } else if self.punct(index, b',') {
-                if matches!(stack.last(), Some(ScanFrame::Bracket { subscript: true })) {
-                    return Err(());
-                }
-                let mut done: Option<ParenFrame> = None;
-                if let Some(ScanFrame::Paren(frame)) = stack.last_mut() {
-                    done = Some(ParenFrame {
-                        is_args: frame.is_args,
-                        toks: std::mem::take(&mut frame.toks),
-                        count: frame.count,
-                        open: frame.open,
-                    });
-                    if let Some(ScanFrame::Paren(frame)) = stack.last_mut() {
-                        frame.count = 0;
-                    }
-                }
-                if let Some(frame) = done {
-                    self.finish_arg(&frame);
-                }
-            } else {
-                note(&mut stack, index);
-            }
-            let in_match = frames.last() == Some(&FrameKind::MatchBody);
-            let in_class = frames.last() == Some(&FrameKind::ClassBody);
-            self.check_colon_brace(index, in_match, in_class)?;
-            index += 1;
+        if !self.is(end, ";") && self.kind(end) != Some(Kind::Html) {
+            // `exit(1) or f();`
+            super::beyond_grammar();
+            self.pos = start;
+            return self.simple_statement();
         }
-        if !frames.is_empty() || !stack.is_empty() || !self.alt_stack.is_empty() {
-            return Err(());
+        if self.eat("(") && !self.eat(")") {
+            self.value()?;
+            self.expect(")")?;
         }
-        Ok(())
+        self.terminator()
     }
 
-    /// File doc: only comments before the `<?php` tag count (the engine stops at the
-    /// first non-comment root child, which is normally the php tag itself).
-    fn file_doc(&self) -> String {
-        let mut lines: Vec<String> = Vec::new();
-        for token in &self.tokens {
-            if !matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
+    /// `($a, $b[0]);` behind `unset`.
+    fn unset(&mut self) -> Bail<()> {
+        self.expect("(")?;
+        loop {
+            match self.expression(true)? {
+                Shape::Variable => {}
+                _ => return Err(()),
+            }
+            if !self.eat(",") || self.at(")") {
                 break;
             }
-            let text = self
-                .src
-                .get(token.start as usize..token.end as usize)
-                .unwrap_or_default();
-            if text.starts_with("#!") {
-                continue;
-            }
-            lines.push(super::strip_comment(
-                text.trim_start_matches("//!").trim_start_matches("/*!"),
-            ));
         }
-        facts::clip_space(&lines.join(" "), 400)
+        self.expect(")")?;
+        self.terminator()
     }
 
-    /// Folds the skim's raw candidates into `Parsed` facts with the engine's assembly
-    /// rules: sorted definitions with parents, folded and filtered references
-    /// (definition names and builtins drop out), value-reference dedup per scope,
-    /// declaration and return bindings, fields and environment reads.
-    fn assemble(mut self, path: &str, hooks: &Hooks) -> Parsed {
-        let doc = self.file_doc();
-        let src = self.src;
-        self.defs
-            .sort_by_key(|def| (def.start, std::cmp::Reverse(def.end)));
-        let defs = std::mem::take(&mut self.defs);
+    /// `{ .. } catch (A | B $c) { .. } finally { .. }` behind `try`.
+    fn attempt(&mut self) -> Bail<()> {
+        self.block()?;
+        let mut handled = false;
+        while self.eat_word(Word::Catch) {
+            handled = true;
+            self.expect("(")?;
+            loop {
+                let path = self.class_path()?;
+                if !path.relative {
+                    self.emit(RefKind::Type, path.last, None, NO_ARITY);
+                }
+                if !self.eat("|") {
+                    break;
+                }
+            }
+            if self.is_variable(self.pos) {
+                self.pos += 1;
+            }
+            self.expect(")")?;
+            self.block()?;
+        }
+        if self.eat_word(Word::Finally) {
+            return self.block();
+        }
+        handled.then_some(()).ok_or(())
+    }
+
+    /// `A\B;`, `A\B { .. }` or `{ .. }` behind `namespace`.
+    fn namespace(&mut self) -> Bail<()> {
+        if self.is_word(self.pos) {
+            let start = self.pos;
+            self.pos += 1;
+            while self.eat("\\") {
+                self.any_word()?;
+            }
+            if self.package.is_none() {
+                let name = self.source(self.span(start));
+                self.package = Some(engine::unquote(name).to_owned());
+            }
+            if !self.at("{") {
+                return self.terminator();
+            }
+        }
+        self.block()
+    }
+
+    /// `(strict_types=1);` behind `declare`.
+    fn declare(&mut self) -> Bail<()> {
+        self.expect("(")?;
+        let first = self.pos;
+        loop {
+            let name = self.any_word()?;
+            let known = matches!(self.text_of(name), "encoding" | "strict_types" | "ticks");
+            if !known || name > first {
+                super::beyond_grammar();
+            }
+            self.expect("=")?;
+            let literal = match self.kind(self.pos) {
+                Some(Kind::Number | Kind::Text) => true,
+                Some(Kind::Part) => !self.text_of(self.pos).ends_with('{'),
+                _ => matches!(self.word(self.pos), Word::False | Word::Null | Word::True),
+            };
+            literal.then_some(()).ok_or(())?;
+            self.pos += 1;
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect(")")?;
+        if self.at_html() {
+            return Ok(());
+        }
+        self.body(Word::Enddeclare)
+    }
+}
+
+// ---- facts of the file ----
+
+impl<'a> Skim<'a> {
+    /// Stronger references win at the same place.
+    fn priority(kind: RefKind) -> u8 {
+        match kind {
+            RefKind::Inherit | RefKind::Implement => 3,
+            RefKind::Call => 2,
+            RefKind::Value => 0,
+            _ => 1,
+        }
+    }
+
+    /// One line up to the body, as the engine cuts it.
+    fn signature(&self, def: &RawDef, kind: SymKind) -> String {
+        let whole = self.text.get(def.start..def.end).unwrap_or_default();
+        let raw = match def.body {
+            Some(body) => self.text.get(def.start..body).unwrap_or_default(),
+            None => whole.split(['{', '\n']).next().unwrap_or_default(),
+        };
+        let header = engine::tidy_brackets(&facts::normalize_space(raw));
+        let header = header
+            .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
+            .trim_end_matches(" =");
+        let prefix = (self.hooks.signature_prefix)(kind, whole);
+        let written = format!("{prefix}{header}");
+        let compact = engine::compact_parameters(&written, self.text_of(def.name), 160);
+        facts::clip(&compact, 160)
+    }
+
+    fn assemble(mut self) -> Parsed {
+        let mut defs = std::mem::take(&mut self.defs);
+        defs.sort_by_key(|def| (def.start, std::cmp::Reverse(def.end)));
         let ranges: Vec<(usize, usize)> = defs.iter().map(|def| (def.start, def.end)).collect();
-        let mut parents: Vec<Option<usize>> = vec![None; defs.len()];
+        let mut parents: Vec<Option<usize>> = Vec::with_capacity(defs.len());
         let mut stack: Vec<usize> = Vec::new();
         for (index, def) in defs.iter().enumerate() {
             while stack.last().is_some_and(|&top| ranges[top].1 <= def.start) {
                 stack.pop();
             }
-            parents[index] = stack.last().copied();
+            parents.push(stack.last().copied());
             stack.push(index);
         }
-        let scope_of = |position: usize| -> Option<usize> {
-            let after = ranges.partition_point(|range| range.0 <= position);
+        let scope_of = |position: usize| -> Option<u32> {
+            let after = ranges.partition_point(|&(start, _)| start <= position);
             let mut candidate = after.checked_sub(1)?;
             loop {
-                if ranges[candidate].0 <= position && position < ranges[candidate].1 {
-                    return Some(candidate);
+                if position < ranges[candidate].1 {
+                    return u32::try_from(candidate).ok();
                 }
                 candidate = parents[candidate]?;
             }
         };
         let context = FileContext {
-            path,
+            path: self.path,
             package: None,
         };
-        let mut line_starts: Vec<usize> = vec![0];
-        for (index, &byte) in src.as_bytes().iter().enumerate() {
-            if byte == b'\n' {
-                line_starts.push(index + 1);
-            }
-        }
-        let line_at =
-            |position: usize| line_starts.partition_point(|&start| start <= position) as u32;
-        let mut def_name_starts: Vec<usize> = defs.iter().map(|def| def.name_start).collect();
-        def_name_starts.sort_unstable();
-        def_name_starts.dedup();
         let mut symbols: Vec<Symbol> = Vec::with_capacity(defs.len());
-        let mut kinds: Vec<SymKind> = Vec::with_capacity(defs.len());
-        for (index, def) in defs.into_iter().enumerate() {
+        for (index, def) in defs.iter().enumerate() {
             let parent = parents[index];
-            let parent_is_type = parent.is_some_and(|p| kinds[p].is_type());
-            let parent_is_fn =
-                parent.is_some_and(|p| matches!(kinds[p], SymKind::Fn | SymKind::Method));
-            let mut kind = def.kind;
-            if kind == SymKind::Fn && parent_is_type && !parent_is_fn {
-                kind = SymKind::Method;
-            }
-            let owner: String = parent
-                .filter(|&p| kind == SymKind::Method && kinds[p].is_type())
-                .map_or_else(String::new, |p| symbols[p].name.to_string());
-            let node_text = src.get(def.start..def.end).unwrap_or_default();
-            let inherited = parent.map_or(0, |p| symbols[p].flags & facts::FLAG_TEST);
+            let in_type = parent.is_some_and(|parent| symbols[parent].kind().is_type());
+            // A function that a method of the class declares has the method around it.
+            let kind = if def.kind == SymKind::Fn && in_type {
+                SymKind::Method
+            } else {
+                def.kind
+            };
+            let owner = match parent {
+                Some(parent) if kind == SymKind::Method && in_type => symbols[parent].name,
+                _ => Name::default(),
+            };
+            let name = self.text_of(def.name);
+            let inherited = parent.map_or(0, |parent| symbols[parent].flags & facts::FLAG_TEST);
             let definition = Definition {
                 node_kind: "",
                 kind,
-                name: &def.name,
-                text: node_text,
+                name,
+                text: self.text.get(def.start..def.end).unwrap_or_default(),
                 decorations: "",
                 test_declaration: false,
                 inherited,
-                parent: parent.map(|p| (kinds[p], symbols[p].exported)),
+                parent: parent.map(|parent| (symbols[parent].kind(), symbols[parent].exported)),
                 in_trait_impl: false,
                 export_wrapper: false,
             };
-            let exported = (hooks.exported)(&definition);
-            let flags = (hooks.flags)(&definition, &context) | inherited;
-            let prefix = (hooks.signature_prefix)(kind, node_text);
-            let header = {
-                let raw = match def.body_brace {
-                    Some(brace) => src.get(def.start..brace).unwrap_or_default(),
-                    None => {
-                        let text = src.get(def.start..def.end).unwrap_or_default();
-                        let upto = text
-                            .as_bytes()
-                            .iter()
-                            .position(|&byte| byte == b'{' || byte == b'\n')
-                            .unwrap_or(text.len());
-                        &text[..upto]
-                    }
-                };
-                let text = engine::tidy_brackets(&facts::normalize_space(raw));
-                text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
-                    .trim_end_matches(" =")
-                    .to_owned()
-            };
-            let joined;
-            let signature_input: &str = if prefix.is_empty() {
-                &header
-            } else {
-                joined = format!("{prefix}{header}");
-                &joined
-            };
-            let signature = facts::clip(
-                &engine::compact_parameters(signature_input, &def.name, 160),
-                160,
-            );
+            let exported = (self.hooks.exported)(&definition);
+            let flags = (self.hooks.flags)(&definition, &context) | inherited;
             symbols.push(Symbol {
                 kind: Some(kind),
-                name: def.name.into(),
-                parent: parent.and_then(|p| u32::try_from(p).ok()),
-                owner: owner.into(),
-                line: line_at(def.start),
-                end_line: line_at(
-                    if def.end > def.start && src.as_bytes().get(def.end - 1) == Some(&b'\n') {
-                        def.end
-                    } else {
-                        def.end.saturating_sub(1).max(def.start)
-                    },
-                ),
-                signature: signature.into(),
-                doc: def.doc.into(),
+                name: name.into(),
+                parent: parent.and_then(|parent| u32::try_from(parent).ok()),
+                owner,
+                line: self.line_at(def.start),
+                end_line: self.line_at(def.end.saturating_sub(1).max(def.start)),
+                signature: self.signature(def, kind).into(),
+                doc: def.doc.as_str().into(),
                 terms: String::new().into(),
                 exported,
                 flags,
             });
-            kinds.push(kind);
         }
-        fn priority(kind: RefKind) -> u8 {
-            match kind {
-                RefKind::Inherit | RefKind::Implement => 3,
-                RefKind::Call => 2,
-                RefKind::Value => 0,
-                _ => 1,
-            }
-        }
-        let mut refs = std::mem::take(&mut self.refs);
-        refs.sort_by_key(|raw| raw.byte);
-        let mut folded: Vec<RawRef> = Vec::with_capacity(refs.len());
-        for raw in refs {
-            match folded.last_mut() {
-                Some(existing) if existing.byte == raw.byte => {
-                    if priority(raw.kind) >= priority(existing.kind) {
-                        existing.kind = raw.kind;
-                        existing.name = raw.name;
-                        existing.arity = raw.arity;
-                        existing.line = raw.line;
-                        if raw.qualifier.is_some() {
-                            existing.qualifier = raw.qualifier;
-                        }
+        let functions: HashSet<&str> = defs
+            .iter()
+            .zip(&symbols)
+            .filter(|(_, symbol)| symbol.kind == Some(SymKind::Fn))
+            .map(|(def, _)| self.text_of(def.name))
+            .collect();
+        let mut emitted = std::mem::take(&mut self.emitted);
+        emitted.sort_by_key(|raw| raw.byte);
+        let mut best: Vec<RawRef<'a>> = Vec::with_capacity(emitted.len());
+        for raw in emitted {
+            match best.last_mut() {
+                Some(known) if known.byte == raw.byte => {
+                    if Self::priority(raw.kind) >= Self::priority(known.kind) {
+                        *known = raw;
                     }
                 }
-                _ => folded.push(raw),
+                _ => best.push(raw),
             }
         }
-        let local_functions: crate::domain::hash::FastSet<&str> = symbols
-            .iter()
-            .filter(|symbol| symbol.kind == Some(SymKind::Fn))
-            .map(|symbol| symbol.name.as_ref())
+        let mut refs: Vec<Ref> = best
+            .into_iter()
+            .filter(|raw| {
+                raw.qualifier.is_some()
+                    || !(self.hooks.builtin)(raw.name)
+                    || functions.contains(raw.name)
+            })
+            .map(|raw| Ref {
+                kind: raw.kind,
+                name: raw.name.into(),
+                qualifier: raw.qualifier.map(Name::from),
+                scope: scope_of(raw.byte),
+                line: self.line_at(raw.byte),
+                byte: u32::try_from(raw.byte).unwrap_or(NO_BYTE),
+                arity: raw.arity,
+            })
             .collect();
-        let mut rows: Vec<(Ref, usize)> = Vec::with_capacity(folded.len());
-        for raw in folded {
-            if def_name_starts.binary_search(&raw.byte).is_ok() {
-                continue;
-            }
-            if raw.qualifier.is_none()
-                && (hooks.builtin)(&raw.name)
-                && !local_functions.contains(raw.name.as_str())
-            {
-                continue;
-            }
-            let scope = scope_of(raw.byte).and_then(|s| u32::try_from(s).ok());
-            rows.push((
-                Ref {
-                    kind: raw.kind,
-                    name: raw.name.into(),
-                    qualifier: raw.qualifier.map(crate::domain::name::Name::from),
-                    scope,
-                    line: raw.line,
-                    byte: u32::try_from(raw.byte).unwrap_or(NO_BYTE),
-                    arity: raw.arity,
-                },
-                raw.byte,
-            ));
-        }
-        rows.sort_by(|a, b| {
-            (
-                a.0.line,
-                &a.0.name,
-                a.0.kind,
-                &a.0.qualifier,
-                a.0.scope,
-                a.1,
-            )
-                .cmp(&(
-                    b.0.line,
-                    &b.0.name,
-                    b.0.kind,
-                    &b.0.qualifier,
-                    b.0.scope,
-                    b.1,
-                ))
-        });
-        let facts_refs: Vec<Ref> = rows.into_iter().map(|(reference, _)| reference).collect();
-        self.imports.sort_by(|a, b| {
-            (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
+        refs.sort_by(|a, b| {
+            (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
                 b.line,
-                &b.spec,
-                &b.names,
-                &b.alias,
-                b.reexport,
-                b.type_only,
+                &b.name,
+                b.kind,
+                &b.qualifier,
+                b.scope,
+                b.byte,
             ))
         });
-        let mut facts_bindings: Vec<Binding> =
+        let mut bindings: Vec<Binding> =
             Vec::with_capacity(self.bindings.len() + self.returns.len());
-        for (position, type_name) in &self.returns {
-            if let Some(scope) = scope_of(*position)
-                && let Ok(scope_u32) = u32::try_from(scope)
-            {
-                facts_bindings.push(Binding {
-                    scope: Some(scope_u32),
-                    name: String::new().into(),
-                    type_name: type_name.clone().into(),
-                    line: symbols[scope].line,
-                    visibility: None,
-                    value_byte: NO_BYTE,
-                    declared: true,
-                });
-            }
-        }
-        for binding in &self.bindings {
-            if binding.type_name.is_empty() {
+        for raw in std::mem::take(&mut self.bindings) {
+            if raw.type_name.is_empty() {
                 continue;
             }
-            facts_bindings.push(Binding {
-                scope: scope_of(binding.position).and_then(|s| u32::try_from(s).ok()),
-                name: binding.name.clone().into(),
-                type_name: binding.type_name.clone().into(),
-                line: binding.line,
+            bindings.push(Binding {
+                scope: scope_of(raw.position),
+                name: raw.name.into(),
+                type_name: raw.type_name.into(),
+                line: self.line_at(raw.position),
                 visibility: None,
-                value_byte: u32::try_from(binding.position).unwrap_or(NO_BYTE),
+                value_byte: u32::try_from(raw.position).unwrap_or(NO_BYTE),
                 declared: true,
             });
         }
-        facts_bindings.sort_by(|a, b| {
-            (
-                a.line,
-                &a.name,
-                &a.type_name,
-                a.scope,
-                a.visibility.as_ref().map(|range| (range.start, range.end)),
-                a.value_byte,
-                a.declared,
-            )
-                .cmp(&(
-                    b.line,
-                    &b.name,
-                    &b.type_name,
-                    b.scope,
-                    b.visibility.as_ref().map(|range| (range.start, range.end)),
-                    b.value_byte,
-                    b.declared,
-                ))
-        });
-        facts_bindings.dedup();
-        let mut grouped: Vec<Fields> = Vec::new();
-        self.fields.sort_by_key(|field| field.position);
-        for field in &self.fields {
-            let Some(mut owner) = scope_of(field.position) else {
+        for (position, type_name) in std::mem::take(&mut self.returns) {
+            // A result without a type name stays, unlike a variable without one.
+            let Some(scope) = scope_of(position) else {
                 continue;
             };
-            while !kinds[owner].is_type() {
-                match parents[owner] {
-                    Some(parent) => owner = parent,
-                    None => break,
-                }
-            }
-            if !kinds[owner].is_type() {
-                continue;
-            }
-            let owner_u32 = owner as u32;
-            match grouped.iter_mut().find(|group| group.owner == owner_u32) {
-                Some(group) => {
-                    group.names.push(FieldName::Text(field.name.clone()));
-                    group.types.push(field.type_name.clone());
-                }
-                None => grouped.push(Fields {
-                    owner: owner_u32,
-                    names: vec![FieldName::Text(field.name.clone())],
-                    types: vec![field.type_name.clone()],
-                }),
-            }
-        }
-        let mut facts_envs: Vec<EnvRead> = Vec::new();
-        for env in &self.envs {
-            if env.text.is_empty() {
-                continue;
-            }
-            facts_envs.push(EnvRead {
-                name: env.text.clone(),
-                scope: scope_of(env.byte).and_then(|s| u32::try_from(s).ok()),
-                line: env.line,
-                access: EnvAccess::Read,
+            bindings.push(Binding {
+                scope: Some(scope),
+                name: Name::default(),
+                type_name: type_name.into(),
+                line: symbols[scope as usize].line,
+                visibility: None,
+                value_byte: NO_BYTE,
+                declared: true,
             });
         }
-        facts_envs.sort_by(|a, b| {
-            (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
+        bindings.sort_by(|a, b| {
+            (a.line, &a.name, &a.type_name, a.scope, a.value_byte).cmp(&(
+                b.line,
+                &b.name,
+                &b.type_name,
+                b.scope,
+                b.value_byte,
+            ))
         });
+        bindings.dedup();
+        let fields = self.owned_fields(&symbols, scope_of);
+        let mut envs: Vec<EnvRead> = std::mem::take(&mut self.envs)
+            .into_iter()
+            .map(|raw| EnvRead {
+                name: raw.name.to_owned(),
+                scope: scope_of(raw.position),
+                line: self.line_at(raw.position),
+                access: EnvAccess::Read,
+            })
+            .collect();
+        envs.sort_by(|a, b| (a.line, &a.name, a.scope).cmp(&(b.line, &b.name, b.scope)));
+        let mut imports = std::mem::take(&mut self.imports);
+        engine::sort_imports(&mut imports);
         Parsed {
             facts: Facts {
-                doc,
-                package: self.package,
+                package: self.package.take(),
                 symbols,
-                imports: std::mem::take(&mut self.imports),
-                refs: facts_refs,
-                bindings: facts_bindings,
-                fields: grouped,
-                envs: facts_envs,
+                imports,
+                refs,
+                bindings,
+                envs,
+                fields,
                 coverage: Coverage::Complete,
                 ..Facts::default()
             },
@@ -3908,25 +2648,61 @@ impl<'a> Skim<'a> {
             incomplete: false,
         }
     }
+
+    /// The fields of each class in the order of the source.
+    fn owned_fields(
+        &mut self,
+        symbols: &[Symbol],
+        scope_of: impl Fn(usize) -> Option<u32>,
+    ) -> Vec<Fields> {
+        let mut raw_fields = std::mem::take(&mut self.fields);
+        raw_fields.sort_by_key(|field| field.position);
+        let mut fields: Vec<Fields> = Vec::new();
+        for field in raw_fields {
+            // A promoted parameter stands in the constructor, whose class has the field.
+            let mut owner = scope_of(field.position);
+            while let Some(symbol) = owner.and_then(|owner| symbols.get(owner as usize)) {
+                if symbol.kind().is_type() {
+                    break;
+                }
+                owner = symbol.parent;
+            }
+            let Some(owner) = owner else {
+                continue;
+            };
+            let name = FieldName::Text(field.name.to_owned());
+            match fields.iter_mut().rfind(|known| known.owner == owner) {
+                Some(known) => {
+                    known.names.push(name);
+                    known.types.push(field.type_name);
+                }
+                None => fields.push(Fields {
+                    owner,
+                    names: vec![name],
+                    types: vec![field.type_name],
+                }),
+            }
+        }
+        fields
+    }
 }
 
 #[cfg(all(test, feature = "lang-php"))]
-#[allow(clippy::expect_used)]
-mod tests {
+mod differential_oracle {
     use super::super::support::{first_difference, mutations_agree};
-    use crate::domain::facts::Coverage;
+    use crate::domain::facts::{FieldName, RefKind, SymKind};
     use crate::domain::filetype::FileType;
     use crate::extract::engine::{self, Parsed};
     use std::path::PathBuf;
 
-    /// The engine side of the oracle, mirroring the dispatch for a PHP file: grammar
-    /// pack plus the SQL post-parse, before the shared tails both paths receive.
-    fn engine_parsed(path: &str, source: &[u8]) -> Parsed {
+    /// The engine side of the oracle, mirroring the dispatch for a PHP file: grammar pack plus
+    /// the SQL post-parse, before the shared tails both paths receive.
+    fn engine_parsed(path: &str, source: &[u8]) -> Result<Parsed, String> {
         let (pack, language, query) =
             crate::extract::lang::lookup_for_source(FileType::Php, path, Some(source))
-                .expect("PHP pack");
+                .ok_or("no PHP pack")?;
         let post_parse = [crate::extract::sql::post_parse as engine::PostParse];
-        engine::extract_with_post_parse(
+        Ok(engine::extract_with_post_parse(
             &language,
             query,
             &pack.hooks,
@@ -3934,487 +2710,422 @@ mod tests {
             source,
             false,
             &post_parse,
-        )
+        ))
+    }
+
+    fn reader_parsed(path: &str, source: &[u8]) -> Result<Option<Parsed>, String> {
+        let (pack, _, _) =
+            crate::extract::lang::lookup_for_source(FileType::Php, path, Some(source))
+                .ok_or("no PHP pack")?;
+        Ok(super::extract(path, source, false, true, &pack.hooks))
     }
 
     /// Ok(true) when the fast path produced identical facts, Ok(false) on bail.
     fn check(path: &str, source: &[u8]) -> Result<bool, String> {
-        let (pack, _, _) =
-            crate::extract::lang::lookup_for_source(FileType::Php, path, Some(source))
-                .expect("PHP pack");
-        let Some(fast) = super::extract(path, source, false, true, &pack.hooks) else {
+        let Some(fast) = reader_parsed(path, source)? else {
             return Ok(false);
         };
-        let engine = engine_parsed(path, source);
-        match first_difference(&fast, &engine) {
+        match first_difference(&fast, &engine_parsed(path, source)?) {
             None => Ok(true),
             Some(diff) => Err(diff),
         }
     }
 
+    /// One area each, and short: the mutation test costs the square of the length.
     const MATCH_FIXTURES: &[(&str, &str)] = &[
+        ("empty.php", ""),
+        ("text.php", "no code at all {{{ \"'\n"),
         (
-            "x.php",
-            "<?php\nnamespace App\\Store;\nclass Repo extends Base implements Worker {\n  public function find(int $id): ?Row { return $this->db->row($id); }\n}\n",
+            "namespace.php",
+            "<?php\nnamespace App\\Store;\nuse App\\Row;\nuse \\A\\B as C, D;\nuse App\\{Base, Rows\\Row as R};\nuse function App\\helpers\\format;\nuse const App\\LIMIT;\nconst LIMIT = MAX, NEXT = Row::ID;\n",
         ),
         (
-            "x.php",
-            "<?php\ninterface Worker { public function run(): void; }\n",
+            "blocks.php",
+            "<?php\nnamespace A { class B {} }\nnamespace { function c() { function d() {} } }\n",
         ),
         (
-            "x.php",
-            "<?php\ntrait Logs { public function log($m) { echo $m; } }\nclass Job { use Logs; }\n",
+            "class.php",
+            "<?php\n/** Rows. More. */\nfinal class Repo extends \\A\\Base implements B, C\\D {\n  use E, F { F::g insteadof E; h as protected i; E::j as k; }\n  const A = B, C = 'c';\n  public const ?Row D = self::A;\n  private ?Row $a = null, $b;\n  public static int|string $c = 1;\n  var $d;\n}\n",
         ),
         (
-            "x.php",
-            "<?php\nenum Suit: string { case Hearts = 'H'; case Spades = 'S'; }\n",
+            "methods.php",
+            "<?php\nabstract class A {\n  // Finds.\n  #[Route('/a', b: C::D)]\n  public function find(int $id, A|B|null $a = null, self &$b, C ...$c): ?Row { return $this->db->row($id); }\n  abstract protected function &e(\n    D $d\n  ): static;\n  private function __construct(private readonly Repo $f, protected ?G $g = new G(1)) {}\n}\n",
         ),
         (
-            "x.php",
-            "<?php\n/** Level. */\nenum Level: string\n{\n    // low one\n    case Low = 'low';\n    /** High one. */\n    #[Label('x')]\n    case High = self::BASE . 'x';\n    const BASE = 'a';\n}\n",
+            "hooks.php",
+            "<?php\nclass A {\n  public private(set) Row $a { get => $this->b(...); final set(Row $c) { $this->a = f($c); } }\n  abstract public int $d { get; }\n}\n",
         ),
         (
-            "x.php",
-            "<?php\nfunction helper($x) { return $x * 2; }\n$r = helper(41);\n",
+            "kinds.php",
+            "<?php\ninterface A extends B, C\\D { const E = 1; public function f(G $h): I; }\ntrait J { private static K $l; }\nenum M: string implements N { case O = 'o'; /** P. */ case P = self::Q; const Q = 'q'; public static function r(): self { return self::O; } }\n",
         ),
         (
-            "x.php",
-            "<?php\nconst LIMIT = 10, NAME_MAX = 5;\nclass C { const KIND = 'x'; private int $count = 0; protected static $cache; }\n",
+            "nameless.php",
+            "<?php\nclass A { function b() { return new class($c) extends B implements C { use D; private E $e; function __construct(private F $f) {} function g(H $h) {} }; } private I $i; }\n",
         ),
         (
-            "x.php",
-            "<?php\nclass Point { public function __construct(private float $x, protected ?Repo $repo) {} }\n",
+            "closures.php",
+            "<?php\n$a = function (Row $b) use ($c, &$d): ?E { return $b->f($c); };\n$g = static fn&(int $h): F => $h->i();\nf(fn() => new J, static function () {});\n#[K] fn() => 1;\n",
         ),
         (
-            "x.php",
-            "<?php\n$a = new \\App\\Thing();\n$b = Thing::create();\n$c = $a->render($b);\n$d = $a?->maybe();\n",
+            "calls.php",
+            "<?php\nf($a, $b->c, ...$d);\n\\A\\g(h: $a, i: 1);\n$a->b($c)?->d()->e;\nA\\B::c(\"x\")::d($e);\n$f['g']['h']->i(j($k), );\n$l($a)($b);\n'm'($n);\n[$o, 'p']($q);\nstatic::r(...);\n$s->$t($u);\n$v::{$w}();\n(clone $x)->y();\n",
         ),
         (
-            "x.php",
-            "<?php\nuse App\\Store\\{Repo, Row as R};\nuse function App\\helpers\\format;\nuse const App\\LIMIT;\n",
+            "new.php",
+            "<?php\n$a = new Row($b);\n$c = new \\A\\Row and f();\n$d = new Row ?: 1;\n$e = $f = new self;\n$g->h = new $i->j($k);\n$l = (new Row)->m();\n$n = new Row()->o($p);\n$q = new ($r)($s);\n$t = clone new U;\n",
         ),
         (
-            "x.php",
-            "<?php\n$x = getenv('APP_ENV');\n$y = $_ENV['DEBUG'];\n$z = $_SERVER['REQUEST_METHOD'];\n$d = (bool) env('APP_DEBUG', false);\n$e = env('lower.name');\n$f = $app->env('NOT_THIS');\n",
+            "constants.php",
+            "<?php\n$a = [Row::class => A\\B::C, 'd' => \\E::F->g, self::H, $i::J];\n$k = Row::$l['m'];\n$n = $o instanceof Row && !$p instanceof $q->r;\n",
         ),
         (
-            "x.php",
-            "<?php\nclass C { public function m(): string { return Foo::BAR; } }\n",
+            "lists.php",
+            "<?php\n[$a, 'b' => [$c, , $d->e]] = f();\nlist(, $a[0]) = [$b, &$c, ...$d];\nforeach ($a->b() as $c => ['d' => $e, 'f' => [$g]]) h($c);\nforeach ($a as list('i' => list($i))): j($i); endforeach;\nforeach ($a as &$b);\n",
         ),
         (
-            "x.php",
-            "<?php\n#[Test]\nclass T extends TestCase { private function helper2() {} public function testThing() { $this->assertTrue(true); } }\n",
+            "operators.php",
+            "<?php\n$a = !$b && $c = d() or $e;\n$f .= $g ? h($i) : ($j ?: -1.5) . 'k';\n$l ??= $m <=> 0x1F | $n ** 2;\n$o = &$p->q;\n++$r->s; $t[]--;\n$u = (int) $v->w() + @$x['y'];\nprint $z |> f(...);\n",
         ),
         (
-            "xTest.php",
-            "<?php\nclass T { public function testThing() {} private function testSecret() {} }\n",
+            "match.php",
+            "<?php\n$a = match (true) { $b, $c->d() => f($e), default => throw new G('h'), };\n",
         ),
         (
-            "x.php",
-            "<?php\n$f = function ($q) use ($y) { return $q; };\n$g = fn($q) => $q * 2;\n",
+            "branches.php",
+            "<?php\nif ($a) b(); elseif ($c) { d(); } else if ($e) f(); else g();\nif ($a): b(); elseif ($c): d(); else: e(); endif;\nswitch ($a) { case B::C: d(); break; case $e ? 1 : 2; default: f(); }\nswitch ($a): case 1: return; endswitch;\n",
         ),
         (
-            "x.php",
-            "<?php\nabstract class Shape { abstract public function area(): float; final public static function kind(): string { return 's'; } }\n",
+            "loops.php",
+            "<?php\nfor ($i = 0, $j = f(); $i < $j; $i++) g($i);\nfor (;;): break 2; endfor;\nwhile (a($b)) { continue; }\nwhile ($c): endwhile;\ndo { d(); } while (e());\n",
         ),
         (
-            "x.php",
-            "<?php\n$x = [1, 2];\n$y = $x[0];\nfoo(bar($x), BAZ);\n",
+            "statements.php",
+            "<?php\ndeclare(strict_types=1);\nfunction &a(B $b) { global $c; static $d = 1, $e; goto f; f: unset($c, $d->e); yield; yield $b => g(); yield from h(); }\ntry { i(); } catch (\\A\\B | C $e) { j($e); } catch (D) {} finally { k(); }\necho $a, l();\nexit(1);\n$a or exit(m());\n",
         ),
         (
-            "x.php",
-            "<?php\nnamespace A;\nfunction outer() { function inner() { return 1; } return inner(); }\n",
+            "strings.php",
+            "<?php\n$a = \"b $c[0] $c[d] $c->d {$e->f(\"g{$h}\")} ${i} \\{$j}\" . 'k\\'l';\n$m = `ls {$n->o()}`;\n",
         ),
         (
-            "x.php",
-            "<?php\nclass C extends \\Vendor\\Pkg\\Base implements A, B\\C { }\n",
+            "heredoc.php",
+            "<?php\nf(<<<A\n  b {$c->d($e)}\n  A1 $f\n  A, $g);\n$h = <<<'I'\n$j->k()\nI;\n",
         ),
         (
-            "x.php",
-            "<?php\nif ($x) { process($x); } elseif ($y) { other(1); }\nforeach ($items as $k => $v) { handle($v); }\n",
+            "template.php",
+            "<a <?= $b->c() ?>>\n<?php if ($d): ?>\n it's <?php e() ?>\n<?php else: ?><?php endif // f ?>\n<?php while (g()) { ?> h <?php } ?>\n",
         ),
         (
-            "x.php",
-            "<?php\ntry { risky(); } catch (RuntimeException $e) { report($e); } finally { cleanup(); }\n",
+            "comments.php",
+            "<?php\n// Trails nothing.\n# Of a.\nfunction a() {} // Of a as well.\nfunction b() {}\n/* Of c. */ function c() {}\n\n// Of none.\n\nfunction d() {}\n//! Of the file.\nfunction e() {}\n",
         ),
         (
-            "x.php",
-            "<?php\nclass C { public static $prop; public function &ref_method() { return $this->prop; } }\n",
+            "tests/RowTest.php",
+            "<?php\nclass RowTest extends TestCase {\n  public function testRow() { $this->db->query('select id from users'); }\n  #[Test] protected function row() {}\n}\n",
         ),
         (
-            "x.php",
-            "<?php\n$a = \\A\\B::create();\n$b = A\\B::create();\n$c = self::create();\n$d = static::create();\n$e = parent::create();\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$x = Foo::class;\n$y = Foo::CONSTANT;\n$z = Foo::$prop;\n",
-        ),
-        (
-            "x.php",
-            "<?php\nfunction f(A|B|null $x, ?Foo $y, C&D $z, iterable $w, array $v) { return $x; }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { private Foo|Bar $p; public static ?int $n; protected array $items = []; }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { public function __construct(Foo $a, private Bar $b, #[Sensitive] string $secret) {} }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n/** Repository docs.\n * Second line.\n */\nclass Repo { /** Find one. */ public function find() {} }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$x = new class extends Base { public function m() { return 1; } };\n$y = new class($a) extends Base { };\n",
-        ),
-        ("x.php", "<?php\n$a = \"value $x end\";\nbar(\"$y\");\n"),
-        ("x.php", "<?php\n$f = fn(Foo $x): Bar => $x->m();\n"),
-        (
-            "x.php",
-            "<?php\necho foo();\nprint bar();\ninclude 'x.php';\nrequire_once $p;\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$a = new Thing();\n$b = $a;\n$c = make();\n$d = $x->y;\n$e = Thing::make();\n",
-        ),
-        (
-            "x.php",
-            "<?php\ntry { risky(); } catch (A|B $e) { report($e); }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$a = isset($x);\n$b = empty($y);\nlist($p, $q) = $arr;\n$c = array(1, 2);\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$r = match($x) { 1 => foo(), default => bar() };\n",
-        ),
-        (
-            "x.php",
-            "<?php\nnamespace A { class C {} }\nnamespace B { class D {} }\n",
-        ),
-        (
-            "x.php",
-            "<?php\ndeclare(strict_types=1);\nclass C { use T { T::m as alias; } }\n",
-        ),
-        ("x.php", "<?php\ninterface I extends A, B\\C {}\n"),
-        (
-            "x.php",
-            "<?php\nenum E implements HasLabel { case X; public function label(): string { return 'x'; } }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$x = $arr['k'];\n$y = $obj->prop;\n$z = $obj->prop->method();\n$w = strlen('abc');\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$a = \\A\\B::CONSTX;\n$b = new \\A\\B();\n$c = new A\\B\\Thing;\n$d = A\\B::OTHER;\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { private Foo $p; public Bar $q = new Bar(); }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nfunction f(): Foo {}\nfunction g(): array {}\nfunction h(): void {}\nfunction i(): ?Foo2 {}\nfunction j(): Foo|Bar {}\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { public function m(): string {} public function n(): Repo {} }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n/** Line1.\n *\n * Para2 here.\n */\nclass C { /** {@inheritdoc} */ public function m() {} }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { use T, U { T::x as y; } }\nclass D { use V { } }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { public function m() { try { x(); } catch (Foo $e) { y($e); } catch (A|B $f) { z($f); } } }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$x = new $cls();\n$y = $cls::create();\n$z = $obj::create();\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$f = function(Foo $x) use ($y, $z) { return $x->m($y); };\n$g = fn(Bar $b) => $b->n();\n",
-        ),
-        (
-            "x.php",
-            "<?php\nfunction f() { global $g; static $s = 1; $h = HEREDOCless; }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$x = Foo::class;\n$y = \\Foo\\Bar::class;\n",
-        ),
-        ("x.php", "<?php\ntry { a(); } catch (Foo $e) { b($e); }\n"),
-        (
-            "x.php",
-            "<?php\ntry { a(); } catch (Foo $e) { b($e); } finally { c(); }\n",
-        ),
-        (
-            "x.php",
-            "<?php\ntry { a(); } catch (RuntimeException $e) { b($e); }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { public function m() { try { a(); } catch (Foo $e) { b($e); } finally { c(); } } }\n",
-        ),
-        ("x.php", "<?php\nclass C { use T, U { U::x as y; } }\n"),
-        (
-            "x.php",
-            "<?php\nfunction f($x) { return $x; }\nfunction g($x) { throw new E($x); }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nfoo([$x]);\nfoo($x->y);\nfoo(bar($x));\nfoo(($x));\nnew Thing($x);\nFoo::m($x);\n$obj->m($y);\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { public function m(): A|B {} public function n(): ?Foo {} public function o(): Foo|null {} }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$x = match(true) { default => $y };\n$z = fn() => $w;\n",
-        ),
-        ("x.php", "<?php\n/** File doc here. */\nclass C {}\n"),
-        (
-            "x.php",
-            "<?php\nclass C { private Foo $a, $b; public ?int $n; var $v; protected static Bar $s1, $s2 = 1; }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { public const KIND = 'x', OTHER = 2; const SINGLE = 1; }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C {\n  #[Route('/x')]\n  public function m() {}\n}\n",
-        ),
-        ("x.php", "<?php\n$a\n  ->m();\n$b = $c\n  ->n();\n"),
-        (
-            "x.php",
-            "<?php\nfunction f($x) { new Thing($x); $y = new Thing($x); }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { use T, U { T::a as x; U::b as y; } }\n",
-        ),
-        ("x.php", "<?php\n$x = array($y);\nunset($z);\neval($w);\n"),
-        (
-            "x.php",
-            "<?php\nclass C { public function __construct(private $untyped, Foo $typed, #[\\Sensitive] Bar $b) {} }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nabstract\nclass C { abstract\npublic function m(\n int $a\n ); }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$x = Foo::BAR->m();\n$y = $a[0]->n();\n$z = foo()->o();\n$w = (new Foo())->p();\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$f = function(Foo $x = null, $y = 'd') use ($z) { return $x; };\n",
-        ),
-        (
-            "x.php",
-            "<?php\nnamespace A\\B;\nnamespace C;\nclass D {}\n",
-        ),
-        ("x.php", "<?php\n$x = new \\A\\B\\C;\n$y = new Foo;\n"),
-        (
-            "x.php",
-            "<?php\nclass C { public function m(): A|B {} }\n$x = new class extends Base implements I { };\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { public function m() { return match($this) { self::A => Foo::class, default => 'x' }; } }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$a = $b ?? $c;\n$d = $e ?: $f;\n$g = -$h;\n$i = !$j;\n$k = (int)$l;\n",
-        ),
-        (
-            "x.php",
-            "<?php\nif ($x): foo(); endif;\nwhile ($y): bar(); endwhile;\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$x = $b ?? new Thing($x);\nfoo(name: $v, &$r, ...$rest);\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { public function m() { $s = \"SELECT * FROM t WHERE id = 1\"; } }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$t = Thread::factory()->for($user, 'authorRelation')->count(5)->create();\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { public function m($request) { return (array) $request->validated(); } public function n() { return (string) $this->get('x'); } }\n",
-        ),
-        (
-            "x.php",
-            "<?php\nclass C { public function m() { return (new Email($this->a))->to($this); } }\n",
-        ),
-        (
-            "x.php",
-            "<?php\n$x = Auth::user()?->notifications()->unread()->exists();\n",
-        ),
-        (
-            "x.php",
-            "<?php\nforeach ($q->get() as $row) { use_row($row); }\nif (!( $node instanceof Embed)) { continue; }\n",
+            "environment.php",
+            "<?php\n$a = getenv('APP_ENV');\n$b = env('APP_KEY', 1) ?? env('name');\n$c = $_SERVER['HOST'] . $_ENV['HOME'] . $d['NO'];\n$e = $f->env('NO');\n",
         ),
     ];
 
     const BAIL_FIXTURES: &[&str] = &[
-        "<?php\n$a = <<<EOT\nhello $x\nEOT;\n",
-        "<?php class C {}\n?>\nplain html\n",
-        "<?php\n$x = `ls $dir`;\n",
-        "not php at all {{{\n",
-        "",
         "<?php\nclass {\n",
         "<?php\n$x = 'open\n",
-        "<?php\n$x = \"id [{$r->id()}] end\";\n",
-        "<?php\n$x = \"${expr}\";\n",
+        "<?php\nf()\n",
+        "<?php\n[$a, , $b];\n",
+        "<?php\nf($a $b);\n",
+        "<?php\n$a = $b? ->c;\n",
+        "<?php\nif ($a): b(); }\n",
+        "<?php\n$a = \"$b['c']\";\n",
+        "<?php\nfunction a(static $b) {}\n",
+        "<?php\n1 = $a;\n",
+        "<?php\nclass A { $b; }\n",
+        "<?php\n$ a = 1;\n",
     ];
 
     #[test]
-    fn differential_oracle_fixtures() {
-        let mut diffs = Vec::new();
-        let mut bails = Vec::new();
-        for (index, (path, source)) in MATCH_FIXTURES.iter().enumerate() {
+    fn fixtures_match_engine() -> Result<(), String> {
+        let mut failures = Vec::new();
+        for (path, source) in MATCH_FIXTURES {
             match check(path, source.as_bytes()) {
                 Ok(true) => {}
-                Ok(false) => bails.push(index),
-                Err(diff) => diffs.push(format!("fixture {index} ({path}): {diff}")),
+                Ok(false) => failures.push(format!("given up: {path}")),
+                Err(difference) => failures.push(format!("{path}: {difference}")),
             }
         }
-        for (index, source) in BAIL_FIXTURES.iter().enumerate() {
-            match check("x.php", source.as_bytes()) {
-                Ok(false) => {}
-                Ok(true) => diffs.push(format!("bail fixture {index} matched, must bail")),
-                Err(diff) => diffs.push(format!("bail fixture {index}: {diff}")),
+        for source in BAIL_FIXTURES {
+            if reader_parsed("a.php", source.as_bytes())?.is_some() {
+                failures.push(format!("read, but no PHP: {source}"));
             }
         }
-        eprintln!(
-            "php fixtures: {} match, bails at {bails:?}",
-            MATCH_FIXTURES.len()
-        );
-        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
-        assert!(bails.is_empty(), "match fixtures must not bail: {bails:?}");
+        if failures.is_empty() {
+            return Ok(());
+        }
+        Err(failures.join("\n"))
     }
 
-    fn corpus_php_files() -> Vec<PathBuf> {
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let clone_root = manifest.join("research/corpora/laravel");
-        let root = if clone_root.is_dir() {
-            Some(clone_root)
-        } else {
-            let snapshots = manifest.join(".cache/corpus-snapshots");
-            std::fs::read_dir(&snapshots).ok().and_then(|entries| {
-                let mut found = None;
-                for entry in entries.flatten() {
-                    let candidate = entry.path().join("source/source");
-                    if candidate.join("artisan").is_file() {
-                        found = Some(candidate);
-                        break;
-                    }
-                }
-                found
+    #[test]
+    fn mutations_never_differ() -> Result<(), String> {
+        mutations_agree(MATCH_FIXTURES, b"{}[]()'\";=<>.,?:$&|\\#/*-!", check)
+    }
+
+    /// The facts of a file that the reader has to take.
+    fn read(source: &str) -> Result<Parsed, String> {
+        reader_parsed("a.php", source.as_bytes())?.ok_or_else(|| format!("given up: {source}"))
+    }
+
+    fn symbols(source: &str) -> Result<Vec<String>, String> {
+        let parsed = read(source)?;
+        let symbols = parsed.facts.symbols.iter();
+        Ok(symbols.map(|symbol| symbol.name.to_string()).collect())
+    }
+
+    /// Name and qualifier of each reference of a kind.
+    fn references(source: &str, kind: RefKind) -> Result<Vec<String>, String> {
+        let parsed = read(source)?;
+        let refs = parsed.facts.refs.iter();
+        Ok(refs
+            .filter(|reference| reference.kind == kind)
+            .map(|reference| match reference.qualifier {
+                Some(qualifier) => format!("{qualifier}.{}", reference.name),
+                None => reference.name.to_string(),
             })
-        };
-        let Some(root) = root else {
-            return Vec::new();
-        };
-        fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    if !matches!(
-                        path.file_name().and_then(|n| n.to_str()),
-                        Some("vendor" | "node_modules" | ".git")
-                    ) {
-                        walk(&path, out);
-                    }
-                } else if path.extension().is_some_and(|ext| ext == "php") {
-                    out.push(path);
-                }
+            .collect())
+    }
+
+    /// The grammar takes the last word of these names for a keyword.
+    #[test]
+    fn names_hold_any_word() -> Result<(), String> {
+        let source = "<?php\nuse A\\String;\nA\\Match::a();\nnew \\B\\Null();\nList\\C::d();\nnew class extends E\\Print {};\n";
+        assert_eq!(
+            references(source, RefKind::Call)?,
+            ["A\\Match.a", "Null", "List\\C.d"]
+        );
+        assert_eq!(references(source, RefKind::Inherit)?, ["Print"]);
+        let parsed = read(source)?;
+        let names: Vec<&str> = parsed.facts.imports[0]
+            .names
+            .iter()
+            .map(|name| name.as_str())
+            .collect();
+        assert_eq!(names, ["String"]);
+        Ok(())
+    }
+
+    /// Before PHP 7 and 8 these words were free.
+    #[test]
+    fn older_names_are_names() -> Result<(), String> {
+        let source = "<?php\nclass Object {}\nclass Match { function a() { return $b{0}; } }\nfunction match($c, $d) {}\nmatch($c, $d);\n";
+        assert_eq!(symbols(source)?, ["Object", "Match", "a", "match"]);
+        assert_eq!(references(source, RefKind::Call)?, ["match"]);
+        Ok(())
+    }
+
+    /// Types have no case, so `String` is no class; `new Self` creates the class around it.
+    #[test]
+    fn built_in_types_are_no_classes() -> Result<(), String> {
+        let source =
+            "<?php\nfunction a(String $b, ?INT $c, NULL|Row $d): SELF { return new Self; }\n";
+        assert_eq!(references(source, RefKind::Type)?, ["Row"]);
+        assert!(references(source, RefKind::Call)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_constant_names_no_method() -> Result<(), String> {
+        let source = "<?php\n$a->{NAME}($b);\nA::{NAME}();\n";
+        assert!(references(source, RefKind::Call)?.is_empty());
+        assert_eq!(references(source, RefKind::Value)?, ["$b"]);
+        Ok(())
+    }
+
+    /// `readonly` promotes a parameter without the help of `public`.
+    #[test]
+    fn promoted_parameters_are_fields() -> Result<(), String> {
+        let source =
+            "<?php\nclass A { function __construct(readonly B $b, final public C $c, D $d) {} }\n";
+        let parsed = read(source)?;
+        let fields = &parsed.facts.fields[0];
+        assert_eq!(
+            fields.names,
+            ["b", "c"].map(|name| FieldName::Text(name.to_owned()))
+        );
+        assert_eq!(fields.types, ["B", "C"]);
+        assert_eq!(parsed.facts.bindings.len(), 1);
+        Ok(())
+    }
+
+    /// Facts behind forms that the grammar rejects.
+    #[test]
+    fn the_language_wins_over_the_grammar() -> Result<(), String> {
+        for (source, calls) in [
+            ("<?= a(), b() ?>\n", vec!["a", "b"]),
+            ("<?xml version=\"1.0\"?>\n<?php a();\n", vec!["a"]),
+            ("<?php exit(1) or a();\n", vec!["a", "exit"]),
+            ("<?php yield fromCache();\n", vec!["fromCache"]),
+            ("<?php yield\nfrom a();\n", vec!["a"]),
+            ("<?php match (1) { default, => a() };\n", vec!["a"]),
+            ("<?php clone -a();\n", vec!["a"]),
+            ("<?php (void) a();\n", vec!["a"]),
+            ("<?php a(new: b());\n", vec!["b", "a"]),
+            ("<?php if (a()) ?> b\n<?php c();\n", vec!["a", "c"]),
+            (
+                "<?php switch (1) { case a() ?> <?php b(); }\n",
+                vec!["a", "b"],
+            ),
+            ("<?php declare(ticks=1, encoding='a'); b();\n", vec!["b"]),
+            ("<?php \"$b[class] {$c->d()}\";\n", vec!["$c.d"]),
+            ("<?php a(); __halt_compiler(); b( '\n", vec!["a"]),
+            ("<?php a(); // Why?", vec!["a"]),
+            ("<?php #?\na();\n", vec!["a"]),
+            ("<?php b<<<A\n{$b->c()}\nA;\n", vec!["$b.c"]),
+        ] {
+            let mut found = references(source, RefKind::Call)?;
+            found.sort();
+            let mut calls = calls;
+            calls.sort_unstable();
+            assert_eq!(found, calls, "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn traits_yield_to_several_others() -> Result<(), String> {
+        let source = "<?php\nclass A { use B, C, D { B::e insteadof C, \\D; e as final; } }\n";
+        assert_eq!(references(source, RefKind::Implement)?, ["B", "C", "D"]);
+        assert_eq!(references(source, RefKind::Type)?, ["B"]);
+        Ok(())
+    }
+
+    /// The grammar takes the line break behind a `?` into the comment, which then reaches further.
+    #[test]
+    fn a_question_does_not_document_what_is_far_away() -> Result<(), String> {
+        let parsed = read("<?php\n// Why?\n\nfunction a() {}\n// Why not?\nfunction b() {}\n")?;
+        let docs: Vec<&str> = parsed
+            .facts
+            .symbols
+            .iter()
+            .map(|symbol| &*symbol.doc)
+            .collect();
+        assert_eq!(docs, ["", "Why not?"]);
+        Ok(())
+    }
+
+    /// `queries/php.scm` once took the value for the name, the environment only from single
+    /// quotes, and gave the fields of a class without a name to the class around it.
+    #[test]
+    fn names_values_and_owners_are_told_apart() -> Result<(), String> {
+        assert_eq!(symbols("<?php\nconst A = B;\n")?, ["A"]);
+        let parsed = read("<?php\n$a = \\getenv(\"HOME\") . $_ENV[\"USER\"] . getenv(\"A$b\");\n")?;
+        let names: Vec<&str> = parsed
+            .facts
+            .envs
+            .iter()
+            .map(|read| read.name.as_str())
+            .collect();
+        assert_eq!(names, ["HOME", "USER"]);
+        let source = "<?php\nclass A { function b() { new class { public C $c; }; } }\n";
+        assert!(read(source)?.facts.fields.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn signatures_and_owners_are_whole() -> Result<(), String> {
+        let parsed = read(
+            "<?php\nclass A {\n  #[B]\n  public static function c(\n    int $d,\n  ): ?E {}\n}\n",
+        )?;
+        let method = &parsed.facts.symbols[1];
+        assert_eq!(method.kind, Some(SymKind::Method));
+        assert_eq!(method.owner, "A");
+        assert_eq!(
+            method.signature,
+            "#[B] public static function c(int $d): ?E"
+        );
+        Ok(())
+    }
+
+    /// Nested code ends the reader before it ends the stack.
+    #[test]
+    fn deep_nesting_is_given_up() -> Result<(), String> {
+        for (open, close) in [
+            ("[", "]"),
+            ("(", ")"),
+            ("clone ", ""),
+            ("{", "}"),
+            ("!(", ")"),
+        ] {
+            let depth = 20_000;
+            let value = format!("{}$a{};", open.repeat(depth), close.repeat(depth));
+            assert!(reader_parsed("a.php", format!("<?php {value}\n").as_bytes())?.is_none());
+        }
+        Ok(())
+    }
+
+    /// The public PHP corpora of the evaluation: laravel.io and a smaller framework.
+    fn corpus_php_files() -> Vec<PathBuf> {
+        let snapshots = PathBuf::from(".cache/corpus-snapshots");
+        let mut pending: Vec<PathBuf> = std::fs::read_dir(&snapshots)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path().join("source/source"))
+            .filter(|root| root.join("composer.json").is_file())
+            .collect();
+        let mut files = Vec::new();
+        while let Some(path) = pending.pop() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                pending.extend(entries.flatten().map(|entry| entry.path()));
+            } else if path.extension().is_some_and(|extension| extension == "php") {
+                files.push(path);
             }
         }
-        let mut files = Vec::new();
-        walk(&root, &mut files);
         files.sort();
         files
     }
 
-    /// Gate sample: the first 48 corpus PHP files by path. Skips silently when absent.
-    #[test]
-    fn differential_oracle_corpus_sample() {
+    /// Every file is read, with the facts of the engine wherever the grammar takes it.
+    fn corpus_matches(limit: usize) -> Result<(), String> {
         let files = corpus_php_files();
-        let mut diffs = Vec::new();
-        for path in files.iter().take(48) {
-            let Ok(source) = std::fs::read(path) else {
-                continue;
-            };
-            let name = path.to_string_lossy().into_owned();
-            if let Err(diff) = check(&name, &source) {
-                diffs.push(format!("{name}: {diff}"));
-            }
+        if files.is_empty() {
+            return Err("no PHP corpus files under .cache/corpus-snapshots".to_owned());
         }
-        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
-    }
-
-    /// Full-corpus oracle with bail-share report (ignored; run with `--ignored`).
-    #[test]
-    #[ignore = "full-corpus differential; run with --ignored"]
-    fn differential_oracle_corpus_full() {
-        let files = corpus_php_files();
-        assert!(!files.is_empty(), "laravel corpus absent");
-        let mut diffs = Vec::new();
-        let mut bailed = 0usize;
-        let mut matched = 0usize;
-        let mut bail_log: Vec<String> = Vec::new();
-        for path in &files {
-            let Ok(source) = std::fs::read(path) else {
-                continue;
-            };
-            let name = path.to_string_lossy().into_owned();
-            match check(&name, &source) {
-                Ok(true) => matched += 1,
-                Ok(false) => {
-                    bailed += 1;
-                    let engine = engine_parsed(&name, &source);
-                    if engine.facts.coverage == Coverage::Complete && bail_log.len() < 25 {
-                        bail_log.push(format!("{} ({} bytes)", name, source.len()));
-                    }
+        let (mut identical, mut rejected) = (0usize, 0usize);
+        let mut failures = Vec::new();
+        for path in files.iter().take(limit) {
+            let display = path.to_string_lossy().replace('\\', "/");
+            let source = std::fs::read(path).map_err(|error| error.to_string())?;
+            match check(&display, &source) {
+                Ok(true) => identical += 1,
+                Ok(false) => failures.push(format!("given up: {display}")),
+                Err(diff) if diff.starts_with("coverage: fast Complete != engine ParseErrors") => {
+                    rejected += 1;
                 }
-                Err(diff) => diffs.push(format!("{name}: {diff}")),
+                Err(diff) => failures.push(format!("{display}: {diff}")),
             }
         }
-        let total = files.len().max(1);
-        eprintln!(
-            "php differential: {} files, {} identical, {} bail ({:.1}%), {} diffs\nbail sample (engine Complete):\n{}",
-            files.len(),
-            matched,
-            bailed,
-            bailed as f64 * 100.0 / total as f64,
-            diffs.len(),
-            bail_log.join("\n")
-        );
-        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+        eprintln!("corpus identical={identical} rejected by the grammar={rejected}");
+        if failures.is_empty() {
+            return Ok(());
+        }
+        Err(failures.join("\n"))
     }
 
     #[test]
-    fn differential_oracle_mutations() -> Result<(), String> {
-        mutations_agree(MATCH_FIXTURES, b"{}[]()'", check)
+    #[ignore = "needs the local corpus snapshot; the gate runs it where snapshots exist"]
+    fn corpus_sample_matches_engine() -> Result<(), String> {
+        corpus_matches(48)
+    }
+
+    #[test]
+    #[ignore = "full-corpus oracle; run with --ignored"]
+    fn corpus_full_matches_engine() -> Result<(), String> {
+        corpus_matches(usize::MAX)
+    }
+
+    #[test]
+    #[ignore = "measures the projects under READER_PROBE_ROOT; run with --ignored"]
+    fn probe_projects() {
+        crate::extract::fast::support::probe("php", check);
     }
 }

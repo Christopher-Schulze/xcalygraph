@@ -155,6 +155,11 @@ pub fn extract(
         iface_members: Vec::new(),
     };
     if skim.file().is_err() {
+        super::given_up(
+            skim.tokens
+                .get(skim.pos)
+                .map_or(u32::MAX, |token| token.start),
+        );
         #[cfg(test)]
         LAST_BAIL.set(
             skim.tokens

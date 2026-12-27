@@ -2,7 +2,7 @@
 //! statements per imported name.
 
 use super::Pack;
-use crate::domain::facts::{FLAG_TEST, Import, SymKind};
+use crate::domain::facts::{self, FLAG_TEST, Import, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::name::Name;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
@@ -52,51 +52,70 @@ fn flags(definition: &Definition, context: &FileContext) -> u8 {
 /// `use A\B\C;`, `use A\B\C as D;`, `use A\B\{C, D as E};`, `use function A\f;` -> spec `A\B`,
 /// name `C`, alias.
 fn use_import(statement: &str, line: u32, _reexport: bool) -> Vec<Import> {
-    let text = statement
-        .trim()
-        .trim_start_matches("use")
-        .trim()
-        .trim_end_matches(';')
-        .trim();
+    let text = facts::normalize_space(&without_comments(statement))
+        .replace(" \\", "\\")
+        .replace("\\ ", "\\");
     let text = text
-        .trim_start_matches("function ")
-        .trim_start_matches("const ")
-        .trim();
-    let one = |path: &str, alias: Option<&str>| -> Option<Import> {
-        let path = path.trim().trim_start_matches('\\');
-        let (spec, name) = path.rsplit_once('\\').unwrap_or(("", path));
-        (!name.is_empty()).then(|| Import {
-            spec: spec.into(),
-            alias: alias.map(|alias| alias.trim().to_owned()).map(Name::from),
-            names: vec![name.into()],
-            line,
-            reexport: false,
-            type_only: false,
-        })
+        .get("use".len()..)
+        .unwrap_or_default()
+        .trim_end_matches(';');
+    let (base, group) = match without_kind(text).split_once('{') {
+        Some((base, group)) => (base.trim(), group.trim_end().trim_end_matches('}')),
+        None => ("", text),
     };
-    let split_alias = |part: &str| -> (String, Option<String>) {
-        match part.split_once(" as ") {
-            Some((path, alias)) => (path.trim().to_owned(), Some(alias.trim().to_owned())),
-            None => (part.trim().to_owned(), None),
-        }
-    };
-    if let Some((base, group)) = text.split_once('{') {
-        let base = base.trim().trim_end_matches('\\');
-        return group
-            .trim_end_matches('}')
-            .split(',')
-            .filter_map(|part| {
-                let (path, alias) = split_alias(part);
-                one(&format!("{base}\\{path}"), alias.as_deref())
-            })
-            .collect();
-    }
-    text.split(',')
+    group
+        .split(',')
         .filter_map(|part| {
-            let (path, alias) = split_alias(part);
-            one(&path, alias.as_deref())
+            let part = without_kind(part);
+            // The words are ASCII, so their places are the same in both cases.
+            let (path, alias) = match part.to_ascii_lowercase().find(" as ") {
+                Some(at) => (&part[..at], Some(part[at + " as ".len()..].trim())),
+                None => (part, None),
+            };
+            let path = format!("{base}{}", path.trim());
+            let path = path.trim_start_matches('\\');
+            let (spec, name) = path.rsplit_once('\\').unwrap_or(("", path));
+            (!name.is_empty()).then(|| Import {
+                spec: spec.into(),
+                alias: alias.map(Name::from),
+                names: vec![name.into()],
+                line,
+                reexport: false,
+                type_only: false,
+            })
         })
         .collect()
+}
+
+/// `function A\f` and `const A\B` without their first word.
+fn without_kind(part: &str) -> &str {
+    let part = part.trim();
+    ["function ", "const "]
+        .iter()
+        .find_map(|kind| {
+            let head = part.get(..kind.len())?;
+            head.eq_ignore_ascii_case(kind)
+                .then(|| part[kind.len()..].trim_start())
+        })
+        .unwrap_or(part)
+}
+
+/// An import with a blank for each comment in it.
+fn without_comments(statement: &str) -> String {
+    let mut kept = String::with_capacity(statement.len());
+    let mut rest = statement;
+    while let Some(start) = rest.find(['/', '#']) {
+        kept.push_str(&rest[..start]);
+        kept.push(' ');
+        let comment = &rest[start..];
+        let end = match comment.strip_prefix("/*") {
+            Some(body) => body.find("*/").map(|end| end + "/**/".len()),
+            None => comment.find(['\n', '\r']),
+        };
+        rest = end.map_or("", |end| &comment[end..]);
+    }
+    kept.push_str(rest);
+    kept
 }
 
 /// PHP built-in functions and classes: references to them carry no project edge.
@@ -183,6 +202,20 @@ mod tests {
         assert_eq!(
             specs("use function App\\helpers\\format;"),
             [("App\\helpers".to_owned(), "format".to_owned(), None)]
+        );
+        assert_eq!(
+            specs("Use \\App\\{ // of rows\n  function load,\n  Const MAX AS Most, /* a, b */\n};"),
+            [
+                ("App".to_owned(), "load".to_owned(), None),
+                ("App".to_owned(), "MAX".to_owned(), Some("Most".to_owned()))
+            ]
+        );
+        assert_eq!(
+            specs("use App\\Row\n  as Entry, Constant;"),
+            [
+                ("App".to_owned(), "Row".to_owned(), Some("Entry".to_owned())),
+                (String::new(), "Constant".to_owned(), None)
+            ]
         );
     }
 }

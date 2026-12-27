@@ -1,6 +1,6 @@
 //! Bash facts that need the text around a proven command: `source` paths behind variables, Bats
 //! `load`, and functions called through a command wrapper (`run f`, `try f`). One text pass for
-//! the fast skim and the grammar path, so both give the same facts.
+//! the reader and the grammar path, so both give the same facts.
 
 use std::borrow::Cow;
 
@@ -8,6 +8,7 @@ use crate::domain::facts::{
     BASH_ARGUMENT, BASH_WRAPPED_POSITIONS as WRAPPED_POSITIONS, BashSite, COMPUTED_SOURCE, Facts,
     Import, NO_BYTE, Ref, RefKind, SourceIdentity, SourceIdentityKind, SymKind, bash_wrapper_flag,
 };
+use crate::extract::fast::bash::command_names;
 
 /// Text after a command name searched for its arguments: an unclosed quote must not read the rest
 /// of the file once per command.
@@ -34,18 +35,21 @@ pub fn unescape_source_commands(source: &[u8]) -> Option<Vec<u8>> {
     rewritten
 }
 
+/// The shell that the command, or with `true` the function definition, at a byte acts on; the
+/// second value is the function around it.
+pub type SiteOf<'a> = dyn Fn(u32, Option<u32>, bool) -> BashSite + 'a;
+
 /// Completes the parsed facts of one shell file.
 pub fn complete(
     source: &str,
     facts: &mut Facts,
     builtin: fn(&str) -> bool,
     spans: &[(usize, usize)],
-    root: Option<tree_sitter::Node<'_>>,
-) -> Option<()> {
+    site: &SiteOf<'_>,
+) {
     mark_wrappers(source, facts);
     let mut found: Vec<Ref> = Vec::new();
     let mut loads = Vec::new();
-    let mut quoted_load = false;
     let local = |name: &str| facts.symbols.iter().any(|s| *s.name == *name);
     facts.refs.retain_mut(|reference| {
         if reference.kind != RefKind::Call
@@ -69,7 +73,6 @@ pub fn complete(
             return false;
         };
         if let Cow::Owned(decoded) = command {
-            quoted_load |= matches!(decoded.as_str(), "source" | "." | "load");
             if builtin(&decoded)
                 && !facts.symbols.iter().any(|symbol| {
                     *symbol.name == *decoded
@@ -94,10 +97,7 @@ pub fn complete(
                     name == "load",
                 )
             {
-                loads.push((
-                    import,
-                    shell_site(root, reference.byte, reference.scope, false),
-                ));
+                loads.push((import, site(reference.byte, reference.scope, false)));
             }
             return name == "load";
         }
@@ -154,12 +154,8 @@ pub fn complete(
         }
         true
     });
-    if quoted_load && root.is_none() {
-        return None;
-    }
-    record_sites(source, facts, spans, root, loads)?;
+    record_sites(source, facts, spans, site, loads);
     facts.refs.extend(found);
-    Some(())
 }
 
 /// Decode only a complete command word. Quote removal never turns a dynamic
@@ -219,21 +215,22 @@ fn eval_calls(source: &str, reference: &Ref, words: &[&str], found: &mut Vec<Ref
     let mut part = parts.next().copied().unwrap_or_default();
     let mut previous = reference.byte as usize;
     let mut line = reference.line;
-    command_names(&program, |node| {
-        let Some(name) = literal_command(&program[node.byte_range()]) else {
-            return;
+    for command in command_names(&program) {
+        let start = command.start;
+        let Some(name) = literal_command(&program[command]) else {
+            continue;
         };
         if !function_name(&name) {
-            return;
+            continue;
         }
-        while node.start_byte() >= base + part.len() {
+        while start >= base + part.len() {
             base += part.len() + 1;
             let Some(next) = parts.next() else {
                 return;
             };
             part = next;
         }
-        let byte = part.as_ptr() as usize - source.as_ptr() as usize + node.start_byte() - base;
+        let byte = part.as_ptr() as usize - source.as_ptr() as usize + start - base;
         line += memchr::memchr_iter(b'\n', &source.as_bytes()[previous..byte]).count() as u32;
         previous = byte;
         found.push(Ref {
@@ -244,7 +241,7 @@ fn eval_calls(source: &str, reference: &Ref, words: &[&str], found: &mut Vec<Ref
             arity: crate::domain::facts::NO_ARITY,
             ..*reference
         });
-    });
+    }
 }
 
 /// In a parameter pattern the grammar can hide a substitution in a single
@@ -284,59 +281,24 @@ pub(super) fn pattern_calls(
         .rev()
         .find(|(_, (from, to))| *from <= base && base < *to)
         .map(|(index, _)| index as u32);
-    command_names(program, |command| {
-        if command.start_byte() == 0 {
-            return;
-        }
+    let first = node.start_position().row + 1;
+    for command in command_names(program) {
+        let above = memchr::memchr_iter(b'\n', &program.as_bytes()[..command.start]).count();
         facts.refs.push(Ref {
             kind: RefKind::Call,
-            name: program[command.byte_range()].into(),
+            name: program[command.clone()].into(),
             qualifier: None,
             scope,
-            line: (node.start_position().row + command.start_position().row + 1) as u32,
-            byte: u32::try_from(base + command.start_byte()).unwrap_or(NO_BYTE),
+            line: (first + above) as u32,
+            byte: u32::try_from(base + command.start).unwrap_or(NO_BYTE),
             arity: crate::domain::facts::NO_ARITY,
         });
-    });
-}
-
-/// Visit real commands in source order without interpreting shell text or
-/// descending into definitions. Both callers supply bounded input.
-fn command_names(program: &str, mut visit: impl FnMut(tree_sitter::Node<'_>)) {
-    let mut parser = tree_sitter::Parser::new();
-    if parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .is_err()
-    {
-        return;
-    }
-    let Some(tree) = parser.parse(program.as_bytes(), None) else {
-        return;
-    };
-    let root = tree.root_node();
-    if root.has_error() {
-        return;
-    }
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if node.kind() == "function_definition" {
-            continue;
-        }
-        for index in (0..node.child_count()).rev() {
-            if let Some(child) = node.child(index) {
-                pending.push(child);
-            }
-        }
-        if node.kind() == "command_name" {
-            visit(node);
-        }
     }
 }
 
 /// The grammar supplies the boundaries of conditional and isolated commands.
-/// The skim declines such declarations before arriving here.
-fn shell_site(
-    root: Option<tree_sitter::Node<'_>>,
+pub(super) fn shell_site(
+    root: tree_sitter::Node<'_>,
     byte: u32,
     owner: Option<u32>,
     definition: bool,
@@ -347,8 +309,11 @@ fn shell_site(
         ..BashSite::default()
     };
     let start = byte as usize;
-    let mut cursor = root.and_then(|node| node.named_descendant_for_byte_range(start, start + 1));
+    let mut cursor = root.named_descendant_for_byte_range(start, start + 1);
     while let Some(node) = cursor {
+        // The first command of `a && b` always runs, also in `{ a; } && b`.
+        site.conditional |=
+            node.kind() == "list" && node.child(0).is_some_and(|first| first.end_byte() <= start);
         match node.kind() {
             "function_definition" if !definition || node.start_byte() != start => break,
             "subshell" | "command_substitution" | "process_substitution" => {
@@ -360,7 +325,6 @@ fn shell_site(
             | "while_statement"
             | "for_statement"
             | "c_style_for_statement" => site.conditional = true,
-            "list" if node.start_byte() < start => site.conditional = true,
             _ if node.next_sibling().is_some_and(|s| s.kind() == "&")
                 || node
                     .parent()
@@ -380,9 +344,9 @@ fn record_sites(
     source: &str,
     facts: &mut Facts,
     spans: &[(usize, usize)],
-    root: Option<tree_sitter::Node<'_>>,
+    site: &SiteOf<'_>,
     mut loads: Vec<(Import, BashSite)>,
-) -> Option<()> {
+) {
     let mut identities = Vec::new();
     loads.sort_by_key(|(_, site)| site.byte);
     // Only an unambiguous file-level function can install helpers on return.
@@ -408,31 +372,26 @@ fn record_sites(
                     .is_some_and(|&(_, end)| end <= call.byte as usize)
                 && activation.is_none_or(|(_, byte)| call.byte < byte)
             {
-                let outer = shell_site(root, call.byte, None, false);
+                let outer = site(call.byte, None, false);
                 if outer.end.is_none() && !outer.conditional {
                     *activation = Some((call.line, call.byte));
                 }
             }
         }
     }
-    for (import, mut site) in loads {
-        if site.end.is_none()
-            && let Some(owner) = site.owner
+    for (import, mut place) in loads {
+        if place.end.is_none()
+            && let Some(owner) = place.owner
             && let Some(Some((index, activation))) =
                 activations.get(&facts.symbols[owner as usize].name)
             && *index == owner as usize
         {
-            // The skim knows function ownership but a call in a subshell
-            // cannot install definitions in the parent shell.
-            if activation.is_some() && root.is_none() {
-                return None;
-            }
-            site.activation = *activation;
+            place.activation = *activation;
         }
         identities.push(SourceIdentity {
             kind: SourceIdentityKind::BashImportSite,
             index: facts.imports.len() as u32,
-            identity: site.encode(),
+            identity: place.encode(),
         });
         facts.imports.push(import);
     }
@@ -443,10 +402,10 @@ fn record_sites(
         if symbol.kind() != SymKind::Fn {
             continue;
         }
-        let site = shell_site(root, start as u32, symbol.parent, true);
+        let place = site(start as u32, symbol.parent, true);
         // Line order is sufficient for ordinary definitions starting a line.
-        if site.conditional
-            || site.end.is_some()
+        if place.conditional
+            || place.end.is_some()
             || source.as_bytes()[..start]
                 .iter()
                 .rev()
@@ -456,14 +415,13 @@ fn record_sites(
             identities.push(SourceIdentity {
                 kind: SourceIdentityKind::BashDefinitionSite,
                 index: index as u32,
-                identity: site.encode(),
+                identity: place.encode(),
             });
         }
     }
     if !identities.is_empty() {
         facts.source_identities = Some(identities.into_boxed_slice());
     }
-    Some(())
 }
 
 /// Bats load adds an extension. Shell source and dot preserve the path.

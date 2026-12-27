@@ -1,125 +1,63 @@
 //! Source-backed Go embed directives, before filesystem pattern resolution.
 
-use tree_sitter::Node;
-
 use super::engine::Parsed;
 use crate::domain::facts::{GoEmbed, SymKind};
 
-pub(super) fn collect(root: Node<'_>, source: &[u8], parsed: &mut Parsed) {
-    if !imports_embed(root, source) {
+/// Directives above package variables such as `//go:embed a.txt` over `var Content string`.
+pub(super) fn collect(source: &str, parsed: &mut Parsed) {
+    let embeds = parsed.facts.imports.iter().any(|import| {
+        import.spec == "embed"
+            || import.spec.contains('\\')
+                && literal(&format!("\"{}\"", import.spec)).as_deref() == Some(b"embed")
+    });
+    if !embeds {
         return;
     }
-    let mut cursor = root.walk();
-    for declaration in root.named_children(&mut cursor) {
-        if declaration.kind() != "var_declaration" {
+    let mut found = Vec::new();
+    for (index, (symbol, &(start, end))) in
+        parsed.facts.symbols.iter().zip(&parsed.spans).enumerate()
+    {
+        if symbol.kind() != SymKind::Var || symbol.parent.is_some() {
             continue;
         }
-        let mut child_cursor = declaration.walk();
-        for child in declaration.named_children(&mut child_cursor) {
-            if child.kind() == "var_spec" {
-                collect_spec(child, declaration, source, parsed);
-            } else if child.kind() == "var_spec_list" {
-                let mut list_cursor = child.walk();
-                for spec in child.named_children(&mut list_cursor) {
-                    if spec.kind() == "var_spec" {
-                        collect_spec(spec, spec, source, parsed);
-                    }
-                }
-            }
-        }
-    }
-    parsed
-        .facts
-        .go_embeds
-        .sort_by_key(|embed| (embed.line, embed.symbol));
-}
-
-fn imports_embed(root: Node<'_>, source: &[u8]) -> bool {
-    let mut cursor = root.walk();
-    for declaration in root.named_children(&mut cursor) {
-        if declaration.kind() != "import_declaration" {
+        let (Some(spec), Ok(index)) = (source.get(start..end), u32::try_from(index)) else {
             continue;
-        }
-        let mut pending = vec![declaration];
-        while let Some(node) = pending.pop() {
-            if node.kind() == "import_spec"
-                && let Some(path) = node.child_by_field_name("path")
-                && let Ok(text) = path.utf8_text(source)
-                && literal(text).as_deref() == Some(b"embed")
-            {
-                return true;
-            }
-            let mut children = node.walk();
-            pending.extend(node.named_children(&mut children));
-        }
-    }
-    false
-}
-
-fn collect_spec(spec: Node<'_>, anchor: Node<'_>, source: &[u8], parsed: &mut Parsed) {
-    if spec.child_by_field_name("type").is_none() || spec.child_by_field_name("value").is_some() {
-        return;
-    }
-    let mut cursor = spec.walk();
-    let mut names = spec.children_by_field_name("name", &mut cursor);
-    let Some(name) = names.next() else { return };
-    if names.next().is_some() {
-        return;
-    }
-    let Some(symbol) = parsed
-        .spans
-        .iter()
-        .enumerate()
-        .find_map(|(index, &(start, end))| {
-            (start == spec.start_byte()
-                && end == spec.end_byte()
-                && parsed.facts.symbols.get(index).is_some_and(|item| {
-                    item.kind() == SymKind::Var
-                        && name.utf8_text(source).is_ok_and(|name| *item.name == *name)
-                }))
-            .then(|| u32::try_from(index).ok())
-            .flatten()
-        })
-    else {
-        return;
-    };
-    let mut next_start = anchor.start_byte();
-    let mut previous = anchor.prev_named_sibling();
-    while let Some(comment) = previous {
-        if comment.kind() != "comment"
-            || !source[comment.end_byte()..next_start]
-                .iter()
-                .all(u8::is_ascii_whitespace)
-        {
-            break;
-        }
-        let Ok(text) = comment.utf8_text(source) else {
-            break;
         };
-        if !text.starts_with("//") {
+        // One name with a type and no value: `Content string`.
+        let spec = spec.strip_prefix("var").unwrap_or(spec).trim_start();
+        let typed = spec
+            .strip_prefix(symbol.name.as_str())
+            .map(str::trim_start)
+            .filter(|rest| !rest.is_empty() && !rest.starts_with(',') && !rest.contains('='));
+        if typed.is_some() {
+            above(source, start, index, &mut found);
+        }
+    }
+    found.sort_by_key(|embed| (embed.line, embed.symbol));
+    parsed.facts.go_embeds = found;
+}
+
+/// The directives in the line comments directly above the declaration at `start`.
+fn above(source: &str, start: usize, symbol: u32, found: &mut Vec<GoEmbed>) {
+    let line_start = source[..start].rfind('\n').map_or(0, |at| at + 1);
+    if !matches!(source[line_start..start].trim(), "" | "var") {
+        return;
+    }
+    let lines = &source[..line_start];
+    let mut line = u32::try_from(lines.matches('\n').count()).unwrap_or(u32::MAX);
+    for text in lines.lines().rev() {
+        let text = text.trim();
+        if !text.is_empty() && !text.starts_with("//") {
             break;
         }
-        let before = &source[..comment.start_byte()];
-        let line_start = before
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map_or(0, |p| p + 1);
-        if before[line_start..].iter().all(u8::is_ascii_whitespace)
-            && let Some(arguments) = text.strip_prefix("//go:embed ")
-            && let Some(patterns) = patterns(arguments)
-        {
-            let line = u32::try_from(comment.start_position().row + 1).unwrap_or(u32::MAX);
-            parsed
-                .facts
-                .go_embeds
-                .extend(patterns.into_iter().map(|pattern| GoEmbed {
-                    symbol,
-                    line,
-                    pattern,
-                }));
+        if let Some(patterns) = text.strip_prefix("//go:embed ").and_then(patterns) {
+            found.extend(patterns.into_iter().map(|pattern| GoEmbed {
+                symbol,
+                line,
+                pattern,
+            }));
         }
-        next_start = comment.start_byte();
-        previous = comment.prev_named_sibling();
+        line = line.saturating_sub(1);
     }
 }
 

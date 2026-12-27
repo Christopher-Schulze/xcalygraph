@@ -46,7 +46,8 @@ fn flags(definition: &Definition, context: &FileContext) -> u8 {
     )
 }
 
-/// Scala standard library types and functions visible without import.
+/// Scala standard library types and functions visible without import, and the signs that stand
+/// for a type without a name: `List[?]`, `Either[String, *]`, `F[+_]`.
 fn builtin(name: &str) -> bool {
     matches!(
         name,
@@ -93,5 +94,9 @@ fn builtin(name: &str) -> bool {
             | "assert"
             | "override"
             | "deprecated"
+            | "?"
+            | "*"
+            | "+_"
+            | "-_"
     )
 }

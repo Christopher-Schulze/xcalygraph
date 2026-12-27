@@ -16,6 +16,8 @@ enum Tok {
     Word,
     Number,
     Str,
+    /// An XML literal, or a member of one: `.<row>`, `.@id`.
+    Xml,
     Punct,
     /// End of a line, or `:` between two statements.
     Break,
@@ -27,9 +29,13 @@ struct Token {
     start: usize,
     end: usize,
     line: u32,
+    /// A word of the language.
+    keyword: bool,
+    /// `[Next]`, a name whatever it says.
+    escaped: bool,
 }
 
-/// Words that no declaration of a name has in front of an expression.
+/// Words that no declaration of a name has in front of an expression, in order.
 const KEYWORDS: &[&str] = &[
     "addhandler",
     "addressof",
@@ -141,12 +147,12 @@ const KEYWORDS: &[&str] = &[
     "typeof",
     "uinteger",
     "ulong",
+    "until",
     "ushort",
     "using",
-    "until",
+    "wend",
     "when",
     "while",
-    "wend",
     "with",
     "xor",
     "yield",
@@ -180,6 +186,27 @@ const MODIFIERS: &[&str] = &[
     "custom",
 ];
 
+/// Words of a query. A query goes on in front of them and behind them.
+const QUERY: &[&str] = &[
+    "aggregate",
+    "ascending",
+    "by",
+    "descending",
+    "distinct",
+    "equals",
+    "from",
+    "group",
+    "into",
+    "join",
+    "let",
+    "on",
+    "order",
+    "select",
+    "skip",
+    "take",
+    "where",
+];
+
 /// Words behind which a line goes on.
 const CONTINUES: &[&str] = &[
     "and",
@@ -197,6 +224,7 @@ const CONTINUES: &[&str] = &[
     "addressof",
     "await",
     "from",
+    "with",
 ];
 
 pub fn extract(
@@ -235,6 +263,9 @@ pub fn extract(
         ends: Vec::new(),
         defs: Vec::new(),
         blocks: Vec::new(),
+        statement_start: 0,
+        in_lambda: false,
+        in_query: false,
         withs: Vec::new(),
         package: Vec::new(),
         refs: Vec::new(),
@@ -386,11 +417,14 @@ struct Lexer<'t> {
 
 impl<'t> Lexer<'t> {
     fn push(&mut self, kind: Tok, start: usize, end: usize, line: u32) {
+        let keyword = kind == Tok::Word && is_keyword(&self.text[start..end]);
         self.tokens.push(Token {
             kind,
             start,
             end,
             line,
+            keyword,
+            escaped: false,
         });
     }
 
@@ -442,8 +476,33 @@ impl<'t> Lexer<'t> {
                 }
                 end
             }
-            b'"' => self.string(at, at, limit, false),
-            b'$' if bytes.get(at + 1) == Some(&b'"') => self.string(at, at + 1, limit, true),
+            b'$' if quote_at(bytes, at + 1).is_some() => self.string(at, at + 1, limit, true),
+            _ if quote_at(bytes, at).is_some() => self.string(at, at, limit, false),
+            // `\u{2018}` and `\u{2019}` open a comment as well.
+            0xe2 if matches!(bytes.get(at + 1..at + 3), Some([0x80, 0x98 | 0x99])) => line_end(at),
+            b'<' if self.xml_may_start() => match xml(bytes, at, limit) {
+                Some((end, values)) => self.xml_literal(at, end, &values),
+                None => {
+                    self.push(Tok::Punct, at, at + 1, self.line);
+                    at + 1
+                }
+            },
+            // `row.<cell>`, `row...<cell>`, `row.@id`
+            b'<' | b'@' if self.after_dot() => {
+                let from = at + 1 + usize::from(byte == b'@' && bytes.get(at + 1) == Some(&b'<'));
+                let mut end = (from..limit)
+                    .find(|&end| !is_word(bytes[end]) && !matches!(bytes[end], b'-' | b':' | b'.'))
+                    .unwrap_or(limit);
+                if byte == b'@' && from == at + 1 {
+                    end = (from..limit)
+                        .find(|&end| !is_word(bytes[end]) && !matches!(bytes[end], b'-' | b':'))
+                        .unwrap_or(limit);
+                } else if bytes.get(end) == Some(&b'>') {
+                    end += 1;
+                }
+                self.push(Tok::Xml, at, end, self.line);
+                end
+            }
             // `#1/31/2020#`
             b'#' if bytes.get(at + 1).is_some_and(u8::is_ascii_digit) => {
                 let end = memchr::memchr2(b'#', b'\n', &bytes[at + 1..limit])
@@ -456,10 +515,14 @@ impl<'t> Lexer<'t> {
                 self.push(Tok::Number, at, end, self.line);
                 end
             }
-            b'&' if bytes
-                .get(at + 1)
-                .is_some_and(|next| b"HhOoBb".contains(next))
-                && bytes.get(at + 2).is_some_and(u8::is_ascii_hexdigit) =>
+            b'&' if bytes.get(at + 1).zip(bytes.get(at + 2)).is_some_and(
+                |(base, digit)| match base {
+                    b'H' | b'h' => digit.is_ascii_hexdigit(),
+                    b'O' | b'o' => matches!(digit, b'0'..=b'7'),
+                    b'B' | b'b' => matches!(digit, b'0' | b'1'),
+                    _ => false,
+                },
+            ) =>
             {
                 self.word(at, at + 1, limit, Tok::Number)
             }
@@ -482,6 +545,10 @@ impl<'t> Lexer<'t> {
                     .unwrap_or(limit);
                 if end > at + 1 && bytes.get(end) == Some(&b']') {
                     self.push(Tok::Word, at + 1, end, self.line);
+                    if let Some(name) = self.tokens.last_mut() {
+                        name.keyword = false;
+                        name.escaped = true;
+                    }
                     return end + 1;
                 }
                 self.push(Tok::Punct, at, at + 1, self.line);
@@ -494,7 +561,16 @@ impl<'t> Lexer<'t> {
                     self.tokens.pop();
                     return line_end(at);
                 }
-                end
+                // `total%`, `name$`: the sign gives the type.
+                let typed = match bytes.get(end) {
+                    Some(b'%' | b'@') => true,
+                    Some(b'$') => quote_at(bytes, end + 1).is_none(),
+                    Some(b'!') => !bytes
+                        .get(end + 1)
+                        .is_some_and(|&next| is_word(next) || next == b'['),
+                    _ => false,
+                };
+                end + usize::from(typed && end < limit)
             }
             b':' if bytes.get(at + 1) != Some(&b'=') => {
                 if !self.line_starts() {
@@ -507,6 +583,84 @@ impl<'t> Lexer<'t> {
                 at + 1
             }
         }
+    }
+
+    /// Whether an XML literal can stand here: where a value starts. In front of a declaration or
+    /// parameter `<` opens an attribute.
+    fn xml_may_start(&self) -> bool {
+        let Some(last) = self.tokens.last() else {
+            return false;
+        };
+        match &self.text[last.start..last.end] {
+            "=" | "&" | "+" | "{" => last.kind == Tok::Punct,
+            "(" | "," => {
+                let statement = self
+                    .tokens
+                    .iter()
+                    .rev()
+                    .take_while(|token| token.kind != Tok::Break)
+                    .last();
+                last.kind == Tok::Punct && !statement.is_some_and(|first| self.declares(first))
+            }
+            word => {
+                last.kind == Tok::Word
+                    && !last.escaped
+                    && ["return", "in", "then", "else", "yield", "select"]
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(word))
+            }
+        }
+    }
+
+    /// Whether the statement with this first token declares something with parameters.
+    fn declares(&self, first: &Token) -> bool {
+        let word = &self.text[first.start..first.end];
+        word == "<"
+            || MODIFIERS
+                .iter()
+                .filter(|known| !matches!(**known, "dim" | "static"))
+                .chain(&[
+                    "sub", "function", "property", "operator", "declare", "delegate", "event",
+                    "set",
+                ])
+                .any(|known| known.eq_ignore_ascii_case(word))
+    }
+
+    fn after_dot(&self) -> bool {
+        self.tokens
+            .last()
+            .is_some_and(|last| last.kind == Tok::Punct && &self.text[last.start..last.end] == ".")
+    }
+
+    /// Notes an XML literal and reads the values inside of its `<%= .. %>`.
+    fn xml_literal(&mut self, start: usize, end: usize, values: &[(usize, usize)]) -> usize {
+        let line = self.line;
+        self.push(Tok::Xml, start, end, line);
+        let bytes = self.text.as_bytes();
+        let mut counted = start;
+        for &(from, to) in values {
+            self.count_lines(counted, from);
+            counted = to;
+            // `%` keeps the values apart.
+            self.push(Tok::Punct, from - 2, from - 1, self.line);
+            let first = self.tokens.len();
+            let mut inside = from;
+            while inside < to {
+                inside = self.next(inside, to);
+            }
+            // The value ends with `%>`, not with its line.
+            let value = self.tokens.split_off(first);
+            self.tokens
+                .extend(value.into_iter().filter(|token| token.kind != Tok::Break));
+            self.push(Tok::Punct, to, (to + 1).min(bytes.len()), self.line);
+        }
+        self.count_lines(counted, end);
+        end
+    }
+
+    fn count_lines(&mut self, from: usize, to: usize) {
+        let breaks = memchr::memchr_iter(b'\n', &self.text.as_bytes()[from..to]).count();
+        self.line += u32::try_from(breaks).unwrap_or(0);
     }
 
     fn word(&mut self, start: usize, from: usize, limit: usize, kind: Tok) -> usize {
@@ -522,17 +676,24 @@ impl<'t> Lexer<'t> {
     fn string(&mut self, start: usize, quote: usize, limit: usize, filled: bool) -> usize {
         let bytes = self.text.as_bytes();
         let line = self.line;
-        let mut at = quote + 1;
-        let mut holes: Vec<(usize, usize, u32)> = Vec::new();
+        let mut at = quote + quote_at(bytes, quote).unwrap_or(1);
+        let mut behind = limit;
+        let mut holes: Vec<(usize, usize, usize, u32)> = Vec::new();
         while at < limit {
+            if let Some(length) = quote_at(bytes, at) {
+                let Some(second) = quote_at(bytes, at + length) else {
+                    behind = at + length;
+                    break;
+                };
+                at += length + second;
+                continue;
+            }
             match bytes[at] {
-                b'"' if bytes.get(at + 1) == Some(&b'"') => at += 1,
-                b'"' => break,
                 b'\n' => self.line += 1,
                 b'{' if filled && bytes.get(at + 1) == Some(&b'{') => at += 1,
                 b'{' if filled => {
-                    let end = hole(bytes, at, limit);
-                    holes.push((at, end, self.line));
+                    let (format, end) = hole(bytes, at, limit);
+                    holes.push((at, format, end, self.line));
                     self.line += u32::try_from(memchr::memchr_iter(b'\n', &bytes[at..end]).count())
                         .unwrap_or(0);
                     at = end;
@@ -541,28 +702,24 @@ impl<'t> Lexer<'t> {
             }
             at += 1;
         }
-        let end = (at + 1).min(limit);
+        let end = behind.min(limit);
         self.push(Tok::Str, start, end, line);
         let last = self.line;
-        for (open, close, line) in holes {
+        for (open, format, close, line) in holes {
             self.line = line;
             self.push(Tok::Punct, open, open + 1, line);
             let mut inside = open + 1;
-            while inside < close {
-                inside = self.next(inside, close);
-            }
-            // `{total:N2}` ends the value at its format.
-            if self
-                .tokens
-                .last()
-                .is_some_and(|last| last.kind == Tok::Break)
-            {
-                self.tokens.pop();
+            while inside < format {
+                inside = self.next(inside, format);
             }
             self.push(Tok::Punct, close, (close + 1).min(limit), line);
         }
         self.line = last;
-        end
+        // `"a"c` is a character.
+        let character = matches!(bytes.get(end), Some(b'c' | b'C'))
+            && !filled
+            && !bytes.get(end + 1).is_some_and(|&next| is_word(next));
+        end + usize::from(character && end < limit)
     }
 
     /// `#If X Then`, `#Else`: only the first branch is read; `#Region` and the like say nothing.
@@ -584,21 +741,26 @@ impl<'t> Lexer<'t> {
     }
 }
 
-/// The `}` that closes the value at `open` in a filled string, or its format.
-fn hole(bytes: &[u8], open: usize, limit: usize) -> usize {
+/// Where the value at `open` in a filled string ends: at its format (`{total:N2}`), and at the `}`
+/// that closes it.
+fn hole(bytes: &[u8], open: usize, limit: usize) -> (usize, usize) {
     let mut depth = 0_usize;
     let mut at = open;
+    let mut format = None;
     // A value may go on in the next line; without its `}` it ends with the first one.
     let mut line = None;
     while at < limit {
         match bytes[at] {
+            b'}' if format.is_some() => return (format.unwrap_or(at), at),
+            _ if format.is_some() => {}
             b'(' | b'{' => depth += 1,
             b')' | b'}' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return at;
+                    return (at, at);
                 }
             }
+            b':' if depth == 1 => format = Some(at),
             b'"' => {
                 at += 1;
                 while at < limit && bytes[at] != b'"' {
@@ -610,7 +772,112 @@ fn hole(bytes: &[u8], open: usize, limit: usize) -> usize {
         }
         at += 1;
     }
-    line.unwrap_or(limit.saturating_sub(1)).max(open)
+    let end = line.unwrap_or(limit.saturating_sub(1)).max(open);
+    (format.unwrap_or(end).min(end), end)
+}
+
+/// The end of the XML literal at `start` and the places of the values in it, or `None` when no
+/// complete element stands there.
+fn xml(bytes: &[u8], start: usize, limit: usize) -> Option<(usize, Vec<(usize, usize)>)> {
+    let find = |from: usize, sign: &[u8]| {
+        memchr::memmem::find(bytes.get(from..limit)?, sign).map(|length| from + length)
+    };
+    let name_end = |from: usize| {
+        (from..limit)
+            .find(|&at| !is_word(bytes[at]) && !matches!(bytes[at], b'-' | b'.' | b':'))
+            .unwrap_or(limit)
+    };
+    let mut open: Vec<&[u8]> = Vec::new();
+    let mut values = Vec::new();
+    let mut at = start;
+    loop {
+        // Between the elements only a value matters.
+        at = find(at, b"<")?;
+        let rest = &bytes[at..limit];
+        let mut whole = true;
+        if rest.starts_with(b"<!--") {
+            at = find(at + 4, b"-->")? + 3;
+        } else if rest.starts_with(b"<![CDATA[") {
+            at = find(at + 9, b"]]>")? + 3;
+        } else if rest.starts_with(b"<?") {
+            // `<?xml version="1.0"?>` stands in front of its element.
+            at = find(at + 2, b"?>")? + 2;
+            whole = false;
+        } else if rest.starts_with(b"<%=") {
+            let end = find(at + 3, b"%>")?;
+            values.push((at + 3, end));
+            at = end + 2;
+            whole = false;
+        } else if rest.starts_with(b"</") {
+            let end = name_end(at + 2);
+            let close = &bytes[at + 2..end];
+            let opened = open.pop()?;
+            // `<<%= name %>>` ends with `</>`.
+            if !close.is_empty() && close != opened {
+                return None;
+            }
+            at = find(end, b">")? + 1;
+        } else {
+            let end = name_end(at + 1);
+            if end == at + 1 && !bytes[end..limit].starts_with(b"<%=") {
+                return None;
+            }
+            let name = &bytes[at + 1..end];
+            at = end;
+            loop {
+                match *bytes[..limit].get(at)? {
+                    b'>' => {
+                        open.push(name);
+                        at += 1;
+                        break;
+                    }
+                    b'/' if bytes.get(at + 1) == Some(&b'>') => {
+                        at += 2;
+                        break;
+                    }
+                    b'<' if bytes[at..limit].starts_with(b"<%=") => {
+                        let end = find(at + 3, b"%>")?;
+                        values.push((at + 3, end));
+                        at = end + 2;
+                    }
+                    quote @ (b'"' | b'\'') => {
+                        at += 2 + memchr::memchr(quote, &bytes[at + 1..limit])?;
+                    }
+                    byte if is_word(byte)
+                        || byte.is_ascii_whitespace()
+                        || matches!(byte, b'=' | b'-' | b'.' | b':') =>
+                    {
+                        at += 1;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        if whole && open.is_empty() {
+            return Some((at, values));
+        }
+    }
+}
+
+fn is_keyword(word: &str) -> bool {
+    let mut lower = [0_u8; 16];
+    let Some(lower) = lower.get_mut(..word.len()) else {
+        return false;
+    };
+    lower.copy_from_slice(word.as_bytes());
+    lower.make_ascii_lowercase();
+    KEYWORDS
+        .binary_search_by(|known| known.as_bytes().cmp(lower))
+        .is_ok()
+}
+
+/// The length of a double quote at `at`; editors also write `\u{201c}` and `\u{201d}`.
+fn quote_at(bytes: &[u8], at: usize) -> Option<usize> {
+    match bytes.get(at)? {
+        b'"' => Some(1),
+        0xe2 if matches!(bytes.get(at + 1..at + 3), Some([0x80, 0x9c | 0x9d])) => Some(3),
+        _ => None,
+    }
 }
 
 fn is_word(byte: u8) -> bool {
@@ -655,6 +922,12 @@ struct Reader<'t> {
     ends: Vec<usize>,
     defs: Vec<Def>,
     blocks: Vec<Block>,
+    /// First token of the statement in work.
+    statement_start: usize,
+    /// The statement stands in a lambda of several lines.
+    in_lambda: bool,
+    /// The statement holds a query: `From row In rows`.
+    in_query: bool,
     /// Receivers of the open `With` blocks.
     withs: Vec<String>,
     package: Vec<String>,
@@ -686,6 +959,15 @@ impl<'t> Reader<'t> {
 
     fn is(&self, index: usize, word: &str) -> bool {
         self.at(index).eq_ignore_ascii_case(word)
+            && !self.tokens.get(index).is_some_and(|token| token.escaped)
+    }
+
+    /// The word at `index` in lower case, empty for `[Next]`.
+    fn keyword(&self, index: usize) -> String {
+        if self.tokens.get(index).is_some_and(|token| token.escaped) {
+            return String::new();
+        }
+        self.at(index).to_ascii_lowercase()
     }
 
     fn one_of(&self, index: usize, words: &[&str]) -> bool {
@@ -695,7 +977,7 @@ impl<'t> Reader<'t> {
     /// A word that names something here: no keyword, unless a `.` stands in front.
     fn is_name(&self, index: usize) -> bool {
         self.kind(index) == Tok::Word
-            && (index > 0 && self.at(index - 1) == "." || !self.one_of(index, KEYWORDS))
+            && (index > 0 && self.at(index - 1) == "." || !self.tokens[index].keyword)
     }
 
     fn match_brackets(&self) -> Vec<usize> {
@@ -951,6 +1233,7 @@ impl<'t> Reader<'t> {
         // Attributes on lines of their own belong to the declaration below.
         let mut attributes = None;
         while at < self.tokens.len() {
+            self.in_lambda = !outer.is_empty();
             if self.kind(at) == Tok::Break {
                 let last = at.checked_sub(1).filter(|&last| last >= start);
                 let goes_on = depth > 0
@@ -959,8 +1242,25 @@ impl<'t> Reader<'t> {
                             || self.kind(last) == Tok::Punct
                                 && matches!(
                                     self.at(last),
-                                    "," | "=" | "+" | "-" | "*" | "/" | "&" | "<" | "." | "\\"
+                                    "," | "="
+                                        | "+"
+                                        | "-"
+                                        | "*"
+                                        | "/"
+                                        | "&"
+                                        | "<"
+                                        | "."
+                                        | "\\"
+                                        | "^"
                                 )
+                            // `a > b`; behind an attribute the `>` ends the line.
+                            || self.at(last) == ">" && self.at(start) != "<"
+                            // `<Assembly: Guid("..")>`
+                            || self.at(at) == ":"
+                                && last > start
+                                && self.at(last - 1) == "<"
+                                && self.one_of(last, &["assembly", "module"])
+                            || self.query_goes_on(start, last, at + 1)
                     });
                 if goes_on && at + 1 < self.tokens.len() {
                     at += 1;
@@ -1012,6 +1312,27 @@ impl<'t> Reader<'t> {
             }
             at += 1;
         }
+    }
+
+    /// Whether the query in the statement goes on behind the line that ends with `last`.
+    fn query_goes_on(&self, start: usize, last: usize, next: usize) -> bool {
+        let before = self.one_of(next, QUERY)
+            && !self.one_of(next + 1, &["case", "error"])
+            && !matches!(self.at(next + 1), "." | "=" | ":");
+        let behind = self.one_of(last, QUERY) || self.is(last, "while");
+        (before || behind) && self.holds_query(start, last + 1)
+    }
+
+    /// `From row In rows`, `Aggregate row In rows`
+    fn holds_query(&self, start: usize, end: usize) -> bool {
+        (start..end).any(|at| self.opens_query(at))
+    }
+
+    fn opens_query(&self, at: usize) -> bool {
+        self.one_of(at, &["from", "aggregate"])
+            && self.kind(at + 1) == Tok::Word
+            && self.one_of(at + 2, &["in", "as"])
+            && (at == 0 || self.at(at - 1) != ".")
     }
 
     /// Whether only modifiers and attributes stand between the start of the statement and `at`.
@@ -1067,6 +1388,18 @@ impl<'t> Reader<'t> {
     fn statement(&mut self, start: usize, end: usize, waiting: Option<usize>) -> Option<usize> {
         let first = self.behind_attributes(start);
         let begin = waiting.unwrap_or(start);
+        self.statement_start = start;
+        self.in_query = self.holds_query(start, end);
+        // `Failed:` is the target of a jump.
+        if end == start + 1
+            && (self.in_body() || self.in_lambda)
+            && self.at(end) == ":"
+            && self.kind(start) == Tok::Word
+            && (start == 0 || self.at(start - 1) != ":")
+            && !self.tokens[start].keyword
+        {
+            return None;
+        }
         self.attributes(start, first.min(end));
         if first >= end {
             return Some(begin);
@@ -1075,9 +1408,13 @@ impl<'t> Reader<'t> {
         while at < end && self.one_of(at, MODIFIERS) {
             at += 1;
         }
-        let word = self.at(at).to_ascii_lowercase();
+        let word = self.keyword(at);
         if word == "end" && at == first {
             self.close(at, end);
+            return None;
+        }
+        if self.in_lambda {
+            self.body(first, end);
             return None;
         }
         match word.as_str() {
@@ -1137,6 +1474,8 @@ impl<'t> Reader<'t> {
                 }
             }
             "const" if !self.in_body() => self.names(at + 1, begin, end, true),
+            // `Private Set(value As Row)`
+            "set" if self.in_body() => self.body(at, end),
             _ if self.in_body() => self.body(first, end),
             _ => match self.type_scope() {
                 Some(owner) if self.defs[owner].kind == SymKind::Enum => {
@@ -1164,7 +1503,7 @@ impl<'t> Reader<'t> {
 
     /// `End Sub`, `End Class`: closes the block and those inside that never ended.
     fn close(&mut self, at: usize, end: usize) {
-        let word = self.at(at + 1).to_ascii_lowercase();
+        let word = self.keyword(at + 1);
         if word == "with" {
             self.withs.pop();
             return;
@@ -1293,7 +1632,7 @@ impl<'t> Reader<'t> {
         }
         if self.at(at) == "(" {
             for (from, to) in self.parts(at) {
-                self.parameter(from, to, symbol);
+                self.parameter(from, to, Some(symbol));
             }
             at = self.other(at).map_or(end, |close| close + 1);
         }
@@ -1312,10 +1651,15 @@ impl<'t> Reader<'t> {
                     declared: true,
                 });
             }
+            at = behind;
+        }
+        // `Implements IRow.Load`, `Handles timer.Tick`
+        if self.one_of(at, &["implements", "handles"]) {
+            self.expression(at + 1, end);
         }
     }
 
-    fn parameter(&mut self, from: usize, to: usize, symbol: usize) {
+    fn parameter(&mut self, from: usize, to: usize, symbol: Option<usize>) {
         let mut at = self.behind_attributes(from);
         self.attributes(from, at.min(to));
         while self.one_of(at, &["optional", "byval", "byref", "paramarray"]) {
@@ -1334,7 +1678,7 @@ impl<'t> Reader<'t> {
             let behind = self.behind_type(at + 1).min(to);
             self.types_in(at + 1, behind);
             let written = self.type_text(at + 1, behind);
-            self.bind(name, &written, true, Some(symbol));
+            self.bind(name, &written, true, symbol);
             at = behind;
         }
         if self.at(at) == "=" {
@@ -1381,7 +1725,7 @@ impl<'t> Reader<'t> {
         if let Some(owner) = self.type_scope() {
             self.fields.push((owner, self.at(name).to_owned(), written));
         }
-        if self.at(at) == "=" {
+        if self.at(at) == "=" || self.is(at, "implements") {
             self.expression(at + 1, end);
         }
     }
@@ -1474,7 +1818,7 @@ impl<'t> Reader<'t> {
 
     /// One statement of a method.
     fn body(&mut self, start: usize, end: usize) {
-        let word = self.at(start).to_ascii_lowercase();
+        let word = self.keyword(start);
         match word.as_str() {
             "dim" | "static" | "using" | "const" => {
                 self.variables(start + 1, end);
@@ -1498,16 +1842,47 @@ impl<'t> Reader<'t> {
                 self.expression(behind, end);
                 return;
             }
-            "exit" | "continue" | "goto" | "option" | "next" => return,
+            "exit" | "continue" | "goto" | "option" | "next" | "on" | "resume" => return,
+            // `Set(value As Row)` of a property
+            "set" if self.at(start + 1) == "(" => {
+                for (from, to) in self.parts(start + 1) {
+                    self.parameter(from, to, self.scope());
+                }
+                return;
+            }
             _ => {}
         }
         self.expression(start, end);
+        if self.one_of(start, &["if", "else", "elseif"]) {
+            self.branches(start, end);
+            return;
+        }
         // `Refresh` and `Await store.Load` call without brackets.
         let mut from = start;
         while self.one_of(from, &["await", "call", "then", "else"]) {
             from += 1;
         }
         if from > start || self.is_name(from) || self.one_of(from, &["me", "mybase"]) {
+            self.bare_call(from, end);
+        }
+    }
+
+    /// `If a Then Refresh Else store.Load`
+    fn branches(&mut self, start: usize, end: usize) {
+        let mut from = None;
+        let mut at = start;
+        while at < end {
+            if matches!(self.at(at), "(" | "{") {
+                at = self.other(at).unwrap_or(at);
+            } else if self.one_of(at, &["then", "else"]) {
+                if let Some(from) = from {
+                    self.bare_call(from, at);
+                }
+                from = Some(at + 1 + usize::from(self.one_of(at + 1, &["await", "call"])));
+            }
+            at += 1;
+        }
+        if let Some(from) = from.filter(|&from| from < end) {
             self.bare_call(from, end);
         }
     }
@@ -1880,6 +2255,10 @@ impl<'t> Reader<'t> {
     /// The receiver in front of the `.` at `dot`, in the spelling of C#.
     fn qualifier(&self, dot: usize) -> Option<String> {
         let mut start = dot;
+        // `New Row With {.Name = .Id}` speaks of the new row, not of a `With` block around it.
+        if self.leads(dot) && self.initializes(dot) {
+            return None;
+        }
         loop {
             let mut at = start.checked_sub(1)?;
             if self.at(at) == "?" || self.at(at) == "!" {
@@ -1903,6 +2282,9 @@ impl<'t> Reader<'t> {
                         break;
                     }
                 }
+            }
+            if matches!(self.kind(at), Tok::Number | Tok::Xml) {
+                return None;
             }
             let literal = self.kind(at) == Tok::Str;
             if !literal && self.kind(at) != Tok::Word && self.at(at) != "(" {
@@ -1945,6 +2327,34 @@ impl<'t> Reader<'t> {
             return Some(format!("{}{text}", self.withs.last()?));
         }
         (!text.is_empty()).then(|| facts::clip_receiver(&text, facts::QUALIFIER_TEXT_BUDGET))
+    }
+
+    /// Whether nothing stands in front of the `.`.
+    fn leads(&self, dot: usize) -> bool {
+        dot.checked_sub(1)
+            .is_none_or(|before| match self.kind(before) {
+                Tok::Break => true,
+                Tok::Punct => !matches!(self.at(before), ")" | "}" | "?" | "." | "!"),
+                Tok::Word => self.tokens[before].keyword || self.is(before, "key"),
+                _ => false,
+            })
+    }
+
+    /// Whether the place stands in the braces behind `With`.
+    fn initializes(&self, place: usize) -> bool {
+        let mut at = place;
+        while at > self.statement_start {
+            at -= 1;
+            match self.at(at) {
+                ")" | "}" => match self.other(at) {
+                    Some(open) if open >= self.statement_start => at = open,
+                    _ => return false,
+                },
+                "{" if at > 0 && self.is(at - 1, "with") => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn reference(&mut self, kind: RefKind, token: usize, qualifier: Option<String>, arity: u8) {
@@ -1996,14 +2406,44 @@ impl<'t> Reader<'t> {
                     at = close + 1;
                     continue;
                 }
+                // `rows!Name` reads a value by its text.
+                if at > 0 && self.at(at - 1) == "!" {
+                    at += 1;
+                    continue;
+                }
+                // `From {1, 2}`, `New With {Key .Id = 1}`
+                if self.is(at, "from") && self.at(at + 1) == "{"
+                    || self.is(at, "key") && self.at(at + 1) == "."
+                {
+                    at += 1;
+                    continue;
+                }
+                if self.in_query && self.one_of(at, QUERY) {
+                    let named = self.kind(at + 1) == Tok::Word;
+                    let names = named
+                        && if self.is(at, "into") {
+                            // `Into rows = Group`, not `Into Count()`
+                            self.at(at + 2) != "("
+                        } else {
+                            self.one_of(at, &["from", "aggregate", "join", "let"])
+                                && (self.one_of(at + 2, &["in", "as"]) || self.at(at + 2) == "=")
+                        };
+                    if names {
+                        self.locals.insert(self.at(at + 1).to_ascii_lowercase());
+                    }
+                    if names || !matches!(self.at(at + 1), "." | "=" | ",") {
+                        at += 1;
+                        continue;
+                    }
+                }
                 // `TypeOf x Is Row`
-                if self.is(at, "is") && self.typed_test(from, at) {
+                if self.one_of(at, &["is", "isnot"]) && self.typed_test(from, at) {
                     let behind = self.behind_type(at + 1).min(to);
                     self.types_in(at + 1, behind);
                     at = behind.max(at + 1);
                     continue;
                 }
-                if self.one_of(at, KEYWORDS) {
+                if self.tokens[at].keyword {
                     at += 1;
                     continue;
                 }
@@ -2369,6 +2809,41 @@ mod tests {
             ("If TypeOf a Is Row Then Load()", &["- Load 0"]),
             ("Call Load(name:=1)", &["- Load 1"]),
             ("a?.b?.Load()", &["a.b Load 0"]),
+            (
+                "Dim x = <a b=\"1\"><%= Load(1) %>It's\nClass B\nLost()\n</a>\nLast()",
+                &["- Load 1", "- Last 0"],
+            ),
+            ("Dim x = <a/>\nLast()", &["- Last 0"]),
+            ("If a < b AndAlso c > d Then Load()", &["- Load 0"]),
+            ("Dim n = x.<Row>.Value & y.@Id\nLast()", &["- Last 0"]),
+            (
+                "Dim q = From r In rows\n Where r.Fits(1)\n Order By Key(r)\n Select r.Go()\nLast()",
+                &["r Fits 1", "- Key 1", "r Go 0", "- Last 0"],
+            ),
+            (
+                "Dim a = 1 >\n Load()\nDim b = 2 ^\n Load(1)",
+                &["- Load 0", "- Load 1"],
+            ),
+            (
+                "If a Then Refresh Else store.Load",
+                &["- Refresh 0", "store Load 0"],
+            ),
+            ("On Error GoTo Failed\nFailed:\nLoad()", &["- Load 0"]),
+            ("[Next]()\n[Select](1)", &["- Next 0", "- Select 1"]),
+            ("Dim c = \"a\"c, s = \"b\" &Bar(1)", &["- Bar 1"]),
+            (
+                "Dim s = $\"{Load(1):N2} {If(a, b(2)),5:Go()}\"",
+                &["- Load 1", "- b 1"],
+            ),
+            (
+                "With row\n Dim c = New Cell With {.Id = 1, .Name = .Load()}\n .Go()\nEnd With",
+                &["new Cell 0", "row Go 0"],
+            ),
+            (
+                "s = \u{201c}Load()\u{201d} \u{2019} Load()\nLast()",
+                &["- Last 0"],
+            ),
+            ("Dim t% = Load(1)", &["- Load 1"]),
         ] {
             assert_eq!(calls(body), expected, "{body}");
         }
@@ -2428,10 +2903,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn keywords_are_sorted() {
+        assert!(KEYWORDS.is_sorted());
+    }
+
+    #[test]
+    fn values_leave_words_of_a_query_and_texts_out() {
+        let code = "Class A\n Sub Run() Handles Timer.Tick\n  Dim q = From r In Rows Where r.Id = Limit Select r\n  Dim s = $\"{Total:N2}\" & \"a\"c\n  Dim v = Reader!Name\n End Sub\nEnd Class\n";
+        let refs = read(code).facts.refs;
+        let mut values: Vec<&str> = refs
+            .iter()
+            .filter(|reference| reference.kind == RefKind::Value && reference.qualifier.is_none())
+            .map(|reference| reference.name.as_str())
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, ["Limit", "Reader", "Rows", "Timer", "Total"]);
+    }
+
+    /// `Dim` in the lambda of a field declares no field, and an attribute of the assembly calls
+    /// nothing.
+    #[test]
+    fn lambdas_and_attributes_keep_to_themselves() {
+        let code = "<Assembly: Guid(\"a\")>\nClass A\n Private f As Action = Sub()\n   Dim inner As Row = Load()\n  End Sub\n Private size As Integer\n Function G(<Out> a As Row) As Row Implements IRow.G\n End Function\nEnd Class\n";
+        let facts = read(code).facts;
+        assert_eq!(facts.coverage, Coverage::Complete);
+        let names: Vec<&str> = facts.fields[0]
+            .names
+            .iter()
+            .filter_map(FieldName::text)
+            .collect();
+        assert_eq!(names, ["f", "size"]);
+        let calls: Vec<&str> = facts
+            .refs
+            .iter()
+            .filter(|reference| reference.kind == RefKind::Call)
+            .map(|reference| reference.name.as_str())
+            .collect();
+        assert_eq!(calls, ["Load"]);
+        assert!(facts.symbols.iter().any(|symbol| symbol.name == "G"));
+    }
+
     /// Every cut of a file ends, also in the middle of strings, brackets and blocks.
     #[test]
     fn cut_files_end() {
-        let code = "Module A\n<X(\"a\")> _\nFunction F(Of T)(a As T, Optional b() As Row = Nothing) As (Integer, Row)\nDim s = $\"{a.B(\"x\"):N2}{ _\n c}\", r = New Row From {1}\nRun(Function(x) x.Go(), Sub()\nWith r\n.X = #1/2/2020# & &H1F\nEnd With\nEnd Sub)\nFor Each i In r.Items : i.Go : Next\nEnd Function\n#If A Then\n[Next]?.Go()\n#End If\nEnd Module\n";
+        let code = "Module A\n<X(\"a\")> _\nFunction F(Of T)(a As T, Optional b() As Row = Nothing) As (Integer, Row)\nDim s = $\"{a.B(\"x\"):N2}{ _\n c}\", r = New Row From {1}\nRun(Function(x) x.Go(), Sub()\nWith r\n.X = #1/2/2020# & &H1F & <a b=\"<%= c %>\">{<%= d %>}</a>\nEnd With\nEnd Sub)\nFor Each i In r.Items : i.Go : Next\nEnd Function\n#If A Then\n[Next]?.Go()\n#End If\nEnd Module\n";
         for end in 0..=code.len() {
             read(&code[..end]);
             read(&code[end..]);

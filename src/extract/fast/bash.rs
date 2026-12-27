@@ -1,18 +1,20 @@
-//! Fast Bash extractor (TASK 243): token skim producing the same `Parsed` as the
-//! tree-sitter engine path (`bash.scm` plus `lang::bash::post_parse`), or bailing
-//! to the engine unchanged. Fact identity is the contract, as for every skim.
-//! Documented bail classes: heredocs (`<<` bodies), `getopts` and `coproc`
-//! commands, command substitutions inside `${...}`, backtick or quote regions the
-//! lexer cannot close, and any construct the parser cannot mirror.
+//! Shell reader: recursive descent over the words of `bash_tokens`, with the facts of the
+//! tree-sitter engine (`queries/bash.scm` and `lang::bash::post_parse`), or `None` for the engine.
+//! It reads sh, bash up to 5.3, ksh and what zsh scripts commonly use beyond them. The grammar
+//! knows few function bodies, no `coproc` and no nested backticks, and reads patterns as one leaf.
+//! The differential oracle in this file proves parity.
 
-use crate::domain::hash::FastSet as HashSet;
-
+use super::bash_tokens::{Around, Bail, Mode, Part, Shell, Word};
 use crate::domain::facts::{
-    self, Coverage, EnvAccess, EnvRead, Facts, Ref, RefKind, SymKind, Symbol,
+    self, BashSite, Coverage, EnvAccess, EnvRead, Facts, NO_ARITY, Ref, RefKind, SymKind, Symbol,
 };
+use crate::domain::hash::FastSet;
 use crate::extract::engine::{self, Hooks, Parsed};
+use crate::extract::lang::bash::{self as language, Arm};
+use smallvec::SmallVec;
+use std::ops::Range;
 
-/// Extracts Bash facts without a syntax tree, or returns `None` (bail) for the engine path.
+/// Extracts shell facts without a syntax tree, or returns `None` for the engine path.
 pub fn extract(
     path: &str,
     source: &[u8],
@@ -24,2538 +26,1687 @@ pub fn extract(
         return None;
     }
     let text = std::str::from_utf8(source).ok()?;
-    let (tokens, literals, bad) = lex(source);
-    if bad {
-        return None;
-    }
-    let mut skim = Skim {
-        src: text,
-        toks: tokens,
-        pos: 0,
-        defs: Vec::new(),
-        refs: Vec::new(),
-        plain_depth: 0,
-        source_commands: 0,
-        assigned: Vec::new(),
-        traps: Vec::new(),
-        depth: 0,
-        in_backtick: false,
-    };
-    skim.program().ok()?;
-    let traps = std::mem::take(&mut skim.traps);
-    let mut parsed = skim.assemble(path, hooks);
-    crate::extract::lang::bash::complete(text, &mut parsed, None)?;
-    for (name, line) in traps {
-        if !trap_name(&name) || (hooks.builtin)(&name) {
-            continue;
+    super::reader_starts();
+    let shell = match read_script(path, text) {
+        Ok(shell) => shell,
+        Err(at) => {
+            super::given_up(at);
+            return None;
         }
-        let scope = trap_scope(&parsed.facts.symbols, line);
-        parsed.facts.refs.push(Ref {
-            kind: RefKind::Call,
-            name: name.into(),
-            qualifier: None,
-            scope,
-            line,
-            arity: facts::NO_ARITY,
-            byte: facts::NO_BYTE,
-        });
+    };
+    let mut parsed = assemble(&shell, hooks);
+    let lines = Lines::new(text);
+    let facts = &mut parsed.facts;
+    let log = &shell.log;
+    for trap in &log.traps {
+        let call = language::trap_call(trap.action, lines.of(trap.at as usize), facts);
+        facts.refs.extend(call);
     }
+    for options in &log.loops {
+        language::options(
+            options.specification,
+            lines.of(options.command as usize),
+            &options.cases,
+            facts,
+            None,
+        );
+    }
+    language::complete(text, &mut parsed, &|byte, owner, definition| {
+        site(&shell, byte, owner, definition)
+    });
     if capture_sql {
-        let literals: Vec<(usize, &str)> = literals
+        let comments = log
+            .comments
             .iter()
-            .filter_map(|&(start, end)| text.get(start..end).map(|inner| (start, inner)))
+            .map(|&(start, end)| start as usize..end as usize)
             .collect();
-        super::super::sql::embedded_from_literals(text, &literals, &mut parsed.facts);
+        crate::extract::sql::embedded_outside(text, comments, &mut parsed.facts);
     }
     Some(parsed)
 }
 
-/// Whether a trap action name has the engine's function-name shape.
-fn trap_name(name: &str) -> bool {
-    let mut characters = name.chars();
-    characters
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && characters.all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | ':' | '.')
-        })
-}
-
-/// The innermost function symbol whose line span covers `line` (the trap scope rule).
-fn trap_scope(symbols: &[Symbol], line: u32) -> Option<u32> {
-    symbols
-        .iter()
-        .enumerate()
-        .filter(|(_, symbol)| {
-            symbol.kind() == SymKind::Fn && symbol.line <= line && line <= symbol.end_line
-        })
-        .min_by_key(|(_, symbol)| symbol.end_line.saturating_sub(symbol.line))
-        .and_then(|(index, _)| u32::try_from(index).ok())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Bk {
-    Word,
-    RawStr,
-    AnsiStr,
-    Var,
-    Punct(u8),
-    Newline,
-    Comment,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Bt {
-    pub(super) kind: Bk,
-    pub(super) start: u32,
-    pub(super) end: u32,
-    pub(super) line: u32,
-    /// Variable-name byte range for `Bk::Var`; `name_end` is 1 for a word of code, 0 for text
-    /// in quotes.
-    pub(super) name_start: u32,
-    pub(super) name_end: u32,
-}
-
-enum Frame {
-    Code { subst: bool, paren: u32 },
-    DQuote { inner_start: usize },
-    Backtick,
-}
-
-/// A pending heredoc body that starts at the next newline of its frame.
-struct Heredoc {
-    delim: Vec<u8>,
-    quoted: bool,
-    strip_tabs: bool,
-    frame_depth: usize,
-}
-
-pub(super) struct Lexer<'a> {
-    src: &'a [u8],
-    pos: usize,
-    line: u32,
-    pub(super) toks: Vec<Bt>,
-    literals: Vec<(usize, usize)>,
-    /// Names read in arithmetic and with a subscript (`${rows[0]}`): start, end, line.
-    pub(super) names: Vec<(u32, u32, u32)>,
-    pub(super) bad: bool,
-    frames: Vec<Frame>,
-    heredocs: Vec<Heredoc>,
-    arith_depth: u32,
-    in_test: bool,
-}
-
-fn lex(src: &[u8]) -> (Vec<Bt>, Vec<(usize, usize)>, bool) {
-    let lexer = scan(src);
-    (lexer.toks, lexer.literals, lexer.bad)
-}
-
-pub(super) fn scan(src: &[u8]) -> Lexer<'_> {
-    let mut lexer = Lexer {
-        src,
-        pos: 0,
-        line: 1,
-        toks: Vec::new(),
-        literals: Vec::new(),
-        names: Vec::new(),
-        bad: false,
-        frames: vec![Frame::Code {
-            subst: false,
-            paren: 0,
-        }],
-        heredocs: Vec::new(),
-        arith_depth: 0,
-        in_test: false,
+/// Reads a script in the shell that its first line or its name states. A file for `source` may say
+/// neither, so what is no bash is tried as zsh.
+pub(super) fn read_script<'a>(path: &str, text: &'a str) -> Result<Shell<'a>, u32> {
+    let first = text.lines().next().unwrap_or_default();
+    let hashbang = first.starts_with("#!");
+    let zsh = if hashbang {
+        first.contains("zsh")
+    } else {
+        path.rsplit('/')
+            .next()
+            .is_some_and(|name| name.contains("zsh"))
     };
-    lexer.run();
-    lexer
+    read(text, zsh).or_else(|at| {
+        // Words that only scripts of zsh use.
+        let names_zsh = [
+            "zsh", "setopt", "autoload", "zmodload", "compdef", "zstyle", "bindkey", "${(",
+        ]
+        .iter()
+        .any(|word| memchr::memmem::find(text.as_bytes(), word.as_bytes()).is_some());
+        if zsh || hashbang || !names_zsh {
+            return Err(at);
+        }
+        read(text, true)
+    })
 }
 
-impl<'a> Lexer<'a> {
-    fn emit(&mut self, kind: Bk, start: usize, line: u32) {
-        self.toks.push(Bt {
-            kind,
-            start: start as u32,
-            end: self.pos as u32,
-            line,
-            name_start: 0,
-            name_end: 0,
-        });
+/// Reads a whole script, or tells where it stopped.
+fn read(text: &str, zsh: bool) -> Result<Shell<'_>, u32> {
+    let mut shell = Shell::new(text, zsh);
+    let whole = shell.statements(true).and_then(|()| shell.linebreak());
+    if whole.is_err() || shell.pos < text.len() {
+        return Err(shell.pos as u32);
+    }
+    // The name of a command may hold a substitution, which ends first.
+    shell.log.calls.sort_unstable_by_key(|call| call.start);
+    shell.log.traps.sort_by_key(|trap| trap.command);
+    shell.log.loops.sort_by_key(|options| options.start);
+    Ok(shell)
+}
+
+/// The names of the commands in a program text outside of its functions, in source order; none
+/// when the text is no program.
+pub(in crate::extract) fn command_names(program: &str) -> Vec<Range<usize>> {
+    let Ok(shell) = read(program, false) else {
+        return Vec::new();
+    };
+    shell
+        .log
+        .calls
+        .iter()
+        .filter(|call| call.owner.is_none())
+        .map(|call| call.start as usize..call.end as usize)
+        .collect()
+}
+
+/// `HOME`, `API_TOKEN`: how the variables of the environment are written.
+pub(super) fn is_environment(name: &str) -> bool {
+    name != "_"
+        && name.starts_with(|ch: char| ch.is_ascii_uppercase() || ch == '_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+/// Where the lines of a text start.
+pub(super) struct Lines(Vec<u32>);
+
+impl Lines {
+    pub(super) fn new(text: &str) -> Self {
+        Lines(
+            memchr::memchr_iter(b'\n', text.as_bytes())
+                .map(|at| at as u32)
+                .collect(),
+        )
     }
 
-    /// Advances one byte, counting newlines.
-    fn bump(&mut self) {
-        if self.src.get(self.pos) == Some(&b'\n') {
-            self.line += 1;
-        }
-        self.pos += 1;
+    /// The line of a byte, from 1.
+    pub(super) fn of(&self, byte: usize) -> u32 {
+        self.0.partition_point(|&end| (end as usize) < byte) as u32 + 1
     }
+}
 
-    fn at(&self, offset: usize) -> Option<u8> {
-        self.src.get(self.pos + offset).copied()
-    }
+pub(super) struct RawDef<'a> {
+    name: &'a str,
+    start: u32,
+    end: u32,
+    body: u32,
+    owner: Option<u32>,
+    frame: Option<u32>,
+    /// How many comments stand in front of it.
+    comments: usize,
+}
 
-    fn boundary(&self) -> bool {
-        self.pos == 0
-            || matches!(
-                self.src[self.pos - 1],
-                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>'
-            )
-    }
+pub(super) struct RawCall {
+    start: u32,
+    end: u32,
+    owner: Option<u32>,
+    frame: Option<u32>,
+}
 
-    fn run(&mut self) {
-        while self.pos < self.src.len() {
-            match self.frames.last() {
-                Some(Frame::DQuote { .. }) => self.dquote_step(),
-                Some(Frame::Backtick) => self.code_step(true),
-                _ => self.code_step(false),
+/// A variable that a command of its own sets or declares.
+pub(super) struct Setting<'a> {
+    /// Where the command starts.
+    pub(super) command: u32,
+    /// `readonly`, `local`; empty for `a=1`.
+    pub(super) declares: &'a str,
+    /// The options of the declaration: `-gr`.
+    pub(super) flags: &'a str,
+    pub(super) start: u32,
+    pub(super) name: &'a str,
+    pub(super) has_value: bool,
+    /// In a subshell or substitution.
+    pub(super) nested: bool,
+}
+
+/// `trap action EXIT`
+pub(super) struct Trap<'a> {
+    command: u32,
+    action: &'a str,
+    at: u32,
+}
+
+/// A `getopts` command in the condition of a loop, with its two texts when both are literal.
+pub(super) struct Getopts<'a> {
+    condition: u32,
+    command: u32,
+    literal: Option<(&'a str, &'a str)>,
+}
+
+/// A `case` in the body of a `getopts` loop.
+pub(super) struct Case<'a> {
+    condition: u32,
+    variable: Option<&'a str>,
+    arms: Vec<Arm>,
+}
+
+/// `while getopts 'ab:' option`
+pub(super) struct OptionLoop<'a> {
+    start: u32,
+    command: u32,
+    specification: &'a str,
+    cases: Vec<Vec<Arm>>,
+}
+
+const DECLARATIONS: [&str; 5] = ["declare", "typeset", "export", "readonly", "local"];
+
+/// Words that end the commands in front of them.
+fn closes(word: &str) -> bool {
+    matches!(
+        word,
+        "then" | "elif" | "else" | "fi" | "do" | "done" | "esac" | "}"
+    )
+}
+
+/// Words that open a command of several commands.
+fn opens(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "while" | "until" | "for" | "select" | "case" | "function" | "{" | "[[" | "coproc"
+    )
+}
+
+/// The grammar takes these for numbers: `12`, `0x1`, `16#f`.
+fn is_number(word: &str) -> bool {
+    let digits = word.strip_prefix('-').unwrap_or(word);
+    digits.starts_with(|ch: char| ch.is_ascii_digit())
+        && digits
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b'x' | b'#'))
+}
+
+pub(super) fn is_variable(word: &str) -> bool {
+    word.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+// ---- lists ----
+
+impl<'a> Shell<'a> {
+    /// The commands in front of a word or sign that closes them.
+    pub(super) fn statements(&mut self, may_be_empty: bool) -> Bail<()> {
+        let mut empty = true;
+        loop {
+            self.linebreak()?;
+            if self.at(0).is_none()
+                || self.at(0) == Some(b')')
+                || self.ends_item()
+                || closes(self.peek())
+            {
+                break;
             }
-            if self.bad {
-                return;
+            let compound = self.statement()?;
+            empty = false;
+            self.blank();
+            match self.at(0) {
+                Some(b';') if self.ends_item() => break,
+                Some(b';') => self.pos += 1,
+                // `&`, and `&!` of zsh
+                Some(b'&') => {
+                    self.pos += 1;
+                    if self.zsh && matches!(self.at(0), Some(b'!' | b'|')) {
+                        self.pos += 1;
+                        self.blank();
+                        self.eat(";");
+                    }
+                }
+                None | Some(b'\n' | b')') => {}
+                // `fi done`, and `if [[ a ]] {` of zsh
+                _ if self.closes_group() => break,
+                _ if compound && (closes(self.peek()) || self.zsh && self.peek() == "{") => break,
+                _ => return Err(()),
             }
         }
-        if self.frames.len() > 1 || !self.heredocs.is_empty() {
-            self.bad = true;
+        (may_be_empty || !empty || self.zsh).then_some(()).ok_or(())
+    }
+
+    /// `;;`, `;&`, `;;&`, and `;|` of zsh
+    fn ends_item(&self) -> bool {
+        self.at(0) == Some(b';')
+            && (matches!(self.at(1), Some(b';' | b'&')) || self.zsh && self.at(1) == Some(b'|'))
+    }
+
+    /// `a && b | c &`; returns whether it ends with a command that has a closing word.
+    fn statement(&mut self) -> Bail<bool> {
+        let mut commands: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut conditional = false;
+        let compound = loop {
+            let first = commands.len();
+            let compound = self.pipeline(&mut commands)?;
+            if conditional {
+                for &frame in &commands[first..] {
+                    self.log.frames[frame].conditional = true;
+                }
+            }
+            self.blank();
+            if !self.is("&&") && !self.is("||") {
+                break compound;
+            }
+            self.pos += 2;
+            conditional = true;
+            self.linebreak()?;
+        };
+        if self.at(0) == Some(b'&') {
+            if compound {
+                // `if a; then source b; fi &`: the grammar misses that all of it runs apart.
+                super::beyond_grammar();
+            }
+            for frame in commands {
+                self.log.frames[frame].background = Some(self.last as u32);
+            }
+        }
+        Ok(compound)
+    }
+
+    fn pipeline(&mut self, commands: &mut SmallVec<[usize; 4]>) -> Bail<bool> {
+        loop {
+            let word = self.peek();
+            if word == "!" && !(self.extglob && self.at(1) == Some(b'(')) {
+                self.expect("!")?;
+                self.blank();
+                if self.at_stop() && !self.ends_item()
+                    || self.at(0) == Some(b'&') && !self.is("&&") && !self.is("&>")
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+            // In front of a simple command `time` stays a command that runs its argument.
+            if word == "time" {
+                let mark = self.mark();
+                self.expect("time")?;
+                self.blank();
+                if self.eat_word("-p") {
+                    self.blank();
+                }
+                if self.at(0) == Some(b'(') || opens(self.peek()) || self.peek() == "!" {
+                    super::beyond_grammar();
+                    continue;
+                }
+                if self.at(0) == Some(b'|') {
+                    return Err(());
+                }
+                self.back(&mark);
+            }
+            break;
+        }
+        let first = commands.len();
+        loop {
+            let place = self.place;
+            let frame = self.enter(Around::Command);
+            commands.push(frame);
+            let compound = self.deeper(Self::command)?;
+            self.place = place;
+            let piped = commands.len() > first + 1;
+            if piped {
+                self.log.frames[frame].end = Some(self.last as u32);
+            }
+            let end = self.last as u32;
+            self.blank();
+            if self.is("||") || !self.eat("|") {
+                return Ok(compound);
+            }
+            self.eat("&");
+            self.log.frames[frame].end = Some(end);
+            self.blank();
+            if self.at(0) == Some(b'\n') {
+                // The grammar can end the pipeline with the line.
+                super::beyond_grammar();
+            }
+            self.linebreak()?;
         }
     }
 
-    /// Registers a heredoc when the `<<` at `pos` opens one (peeked, not consumed):
-    /// a dynamic delimiter containing `$` is a bail class.
-    fn register_heredoc(&mut self) {
-        let mut index = self.pos + 2;
-        let strip_tabs = self.src.get(index) == Some(&b'-');
-        if strip_tabs {
-            index += 1;
+    /// One command with its redirections; returns whether a word closes it.
+    fn command(&mut self) -> Bail<bool> {
+        if self.compound()? {
+            self.redirections()?;
+            while self.zsh && self.eat_word("always") {
+                self.blank();
+                self.compound()?.then_some(()).ok_or(())?;
+                self.redirections()?;
+            }
+            return Ok(true);
         }
-        while matches!(self.src.get(index), Some(b' ' | b'\t')) {
-            index += 1;
+        match self.peek() {
+            "function" => self.function_with_keyword(),
+            "coproc" => self.coprocess(),
+            _ => self.simple(),
         }
-        let mut delim: Vec<u8> = Vec::new();
-        let mut quoted = false;
-        while let Some(&byte) = self.src.get(index) {
-            match byte {
-                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' => {
-                    break;
-                }
-                b'$' => {
-                    self.bad = true;
-                    return;
-                }
-                b'\'' => {
-                    quoted = true;
-                    index += 1;
-                    while let Some(&inner) = self.src.get(index) {
-                        if inner == b'\'' {
-                            break;
-                        }
-                        delim.push(inner);
-                        index += 1;
-                    }
-                    index += 1;
-                }
-                b'"' => {
-                    quoted = true;
-                    index += 1;
-                    while let Some(&inner) = self.src.get(index) {
-                        if inner == b'"' {
-                            break;
-                        }
-                        if inner == b'\\' {
-                            index += 1;
-                        }
-                        if let Some(&escaped) = self.src.get(index) {
-                            delim.push(escaped);
-                            index += 1;
-                        }
-                    }
-                    index += 1;
-                }
-                b'\\' => {
-                    quoted = true;
-                    index += 1;
-                    if let Some(&escaped) = self.src.get(index) {
-                        delim.push(escaped);
-                        index += 1;
-                    }
-                }
-                _ => {
-                    delim.push(byte);
-                    index += 1;
-                }
+    }
+
+    /// The redirections behind a command; returns how many, and whether one is a here document.
+    fn redirections(&mut self) -> Bail<(usize, bool)> {
+        let mut found = (0, false);
+        loop {
+            self.blank();
+            let Some(document) = self.redirection()? else {
+                return Ok(found);
+            };
+            found = (found.0 + 1, found.1 || document);
+        }
+    }
+}
+
+// ---- commands of several commands ----
+
+impl<'a> Shell<'a> {
+    /// Reads `if`, `{ .. }`, `(( .. ))` and their like when one stands here.
+    fn compound(&mut self) -> Bail<bool> {
+        if self.zsh && self.is("()") {
+            // `() { .. } a b` of zsh runs at once.
+            self.pos += 2;
+            self.nameless()?;
+            return Ok(true);
+        }
+        if self.at(0) == Some(b'(') {
+            if self.at(1) != Some(b'(') || !self.try_arithmetic(2)? {
+                self.substitution(false)?;
+            }
+            return Ok(true);
+        }
+        let word = self.peek();
+        if closes(word) || word == "!" && self.at(1) != Some(b'(') {
+            return Err(());
+        }
+        let start = self.pos;
+        match word {
+            "{" => self.group_of_commands()?,
+            "if" => self.branch(Self::conditional)?,
+            "while" | "until" => {
+                self.expect(word)?;
+                self.branch(|shell| shell.repeated(start))?;
+            }
+            "for" | "select" => {
+                self.expect(word)?;
+                let many = word == "for";
+                self.branch(|shell| shell.each(many))?;
+            }
+            "case" => {
+                self.expect(word)?;
+                self.case()?;
+            }
+            "[[" => {
+                self.expect(word)?;
+                self.condition()?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn branch(&mut self, read: impl FnOnce(&mut Self) -> Bail<()>) -> Bail<()> {
+        let place = self.place;
+        self.enter(Around::Branch);
+        read(self)?;
+        self.place = place;
+        Ok(())
+    }
+
+    /// The body of a function without a name, and its arguments.
+    fn nameless(&mut self) -> Bail<()> {
+        super::beyond_grammar();
+        self.linebreak()?;
+        self.compound()?.then_some(()).ok_or(())?;
+        loop {
+            self.blank();
+            if self.at_stop()
+                || matches!(self.at(0), Some(b'|' | b'&' | b')'))
+                || self.closes_group()
+            {
+                return Ok(());
+            }
+            if self.redirection()?.is_none() {
+                self.needed(Mode::Argument)?;
             }
         }
-        if !delim.is_empty() {
-            self.heredocs.push(Heredoc {
-                delim,
-                quoted,
-                strip_tabs,
-                frame_depth: self.frames.len(),
+    }
+
+    /// `}` ends a command of zsh without a `;` in front of it.
+    fn closes_group(&self) -> bool {
+        self.zsh && self.peek() == "}"
+    }
+
+    fn group_of_commands(&mut self) -> Bail<()> {
+        // `@test "empty" { }`: Bats adds commands of its own.
+        let test = self.text.as_bytes()[..self.pos]
+            .trim_ascii_end()
+            .ends_with(b"@t()");
+        self.expect_word("{")?;
+        self.statements(test)?;
+        self.expect_word("}")
+    }
+
+    fn conditional(&mut self) -> Bail<()> {
+        self.expect("if")?;
+        self.statements(false)?;
+        self.blank();
+        if self.zsh && self.peek() == "{" {
+            self.group_of_commands()?;
+            self.blank();
+            while self.eat_word("elif") {
+                self.statements(false)?;
+                self.group_of_commands()?;
+                self.blank();
+            }
+            if self.eat_word("else") {
+                self.group_of_commands()?;
+            }
+            return Ok(());
+        }
+        self.expect_word("then")?;
+        self.statements(false)?;
+        loop {
+            if self.eat_word("elif") {
+                self.statements(false)?;
+                self.expect_word("then")?;
+                self.statements(false)?;
+            } else {
+                if self.eat_word("else") {
+                    self.statements(false)?;
+                }
+                return self.expect_word("fi");
+            }
+        }
+    }
+
+    /// `do .. done`, or `{ .. }`
+    fn body(&mut self) -> Bail<()> {
+        self.linebreak()?;
+        if self.peek() == "{" {
+            super::beyond_grammar();
+            return self.group_of_commands();
+        }
+        self.expect_word("do")?;
+        self.statements(false)?;
+        self.expect_word("done")
+    }
+
+    /// A `while` loop behind its keyword.
+    fn repeated(&mut self, start: usize) -> Bail<()> {
+        let outer = self.place;
+        let own = start as u32;
+        self.place.condition = Some(own);
+        self.place.cases = None;
+        self.statements(false)?;
+        self.place.condition = None;
+        let mut commands = self
+            .log
+            .getopts
+            .iter()
+            .filter(|getopts| getopts.condition == own);
+        let options = match (commands.next(), commands.next()) {
+            (Some(getopts), None) => getopts
+                .literal
+                .filter(|(_, variable)| is_variable(variable))
+                .map(|texts| (getopts.command, texts)),
+            _ => None,
+        };
+        self.place.cases = options.map(|_| own);
+        self.body()?;
+        self.place.condition = outer.condition;
+        self.place.cases = outer.cases;
+        if let Some((command, (specification, variable))) = options {
+            let mut cases = Vec::new();
+            for case in &mut self.log.cases {
+                if case.condition == own && case.variable == Some(variable) {
+                    cases.push(std::mem::take(&mut case.arms));
+                }
+            }
+            self.log.loops.push(OptionLoop {
+                start: own,
+                command,
+                specification,
+                cases,
             });
         }
+        Ok(())
     }
 
-    /// At a code newline: consumes the bodies of heredocs registered in this frame,
-    /// then emits one synthetic separator newline for the parser.
-    fn heredoc_newline(&mut self) {
-        let depth = self.frames.len();
-        if !self.heredocs.iter().any(|h| h.frame_depth == depth) {
-            return;
-        }
-        let mut queue: Vec<Heredoc> = Vec::new();
-        let mut rest: Vec<Heredoc> = Vec::new();
-        for heredoc in std::mem::take(&mut self.heredocs) {
-            if heredoc.frame_depth == depth {
-                queue.push(heredoc);
-            } else {
-                rest.push(heredoc);
-            }
-        }
-        self.heredocs = rest;
-        for heredoc in &queue {
-            self.heredoc_body(heredoc);
-            if self.bad {
-                return;
-            }
-        }
-        self.toks.push(Bt {
-            kind: Bk::Newline,
-            start: self.pos as u32,
-            end: self.pos as u32,
-            line: self.line,
-            name_start: 0,
-            name_end: 0,
-        });
-    }
-
-    /// Consumes one heredoc body: lines to the delimiter line. Unquoted bodies
-    /// contribute variable reads; substitutions inside are a bail class.
-    fn heredoc_body(&mut self, heredoc: &Heredoc) {
-        loop {
-            if self.pos >= self.src.len() {
-                self.bad = true;
-                return;
-            }
-            let line_start = self.pos;
-            let mut line_end = line_start;
-            while line_end < self.src.len() && self.src[line_end] != b'\n' {
-                line_end += 1;
-            }
-            let mut cmp = line_start;
-            if heredoc.strip_tabs {
-                while cmp < line_end && self.src[cmp] == b'\t' {
-                    cmp += 1;
+    /// `for a in b; do`, `for a; do`, `for ((a=0; a<1; a++)); do`, behind the keyword.
+    fn each(&mut self, many: bool) -> Bail<()> {
+        self.blank();
+        if self.eat("((") {
+            let first = self.log.reads.len();
+            (self.arithmetic("))")? == 2).then_some(()).ok_or(())?;
+            // The grammar knows only `a=0` as an assignment.
+            for read in &self.log.reads[first..] {
+                let (start, end) = (read.start as usize, read.end as usize);
+                let behind = self.text[end..].trim_start();
+                if !read.expansion && behind.starts_with('=') && !behind.starts_with("==") {
+                    self.log.assigned.push(&self.text[start..end]);
                 }
             }
-            if self.src[cmp..line_end] == heredoc.delim[..] {
-                while self.pos < line_end {
-                    self.bump();
-                }
-                if self.pos < self.src.len() {
-                    self.bump();
-                }
-                return;
+            self.blank();
+            self.eat(";");
+        } else {
+            let variable = self.needed(Mode::Plain)?;
+            if variable.parts != 1 || variable.first != Part::Text {
+                return Err(());
             }
-            if heredoc.quoted {
-                while self.pos < line_end {
-                    self.bump();
-                }
-            } else {
-                self.heredoc_scan(line_end);
-                if self.bad {
-                    return;
-                }
-            }
-            if self.pos < self.src.len() {
-                self.bump();
-            }
-        }
-    }
-
-    /// Scans one unquoted heredoc body line for variable reads.
-    fn heredoc_scan(&mut self, line_end: usize) {
-        while self.pos < line_end {
-            match self.src[self.pos] {
-                b'\\' => {
-                    self.bump();
-                    if self.pos < line_end {
-                        self.bump();
-                    }
-                }
-                b'`' => {
-                    self.bad = true;
-                    return;
-                }
-                b'$' => {
-                    if self.at(1) == Some(b'(') {
-                        self.bad = true;
-                        return;
-                    }
-                    if self.at(1) == Some(b'{') {
-                        let at = self.pos;
-                        let line = self.line;
-                        self.braced(at, line);
-                        continue;
-                    }
-                    if matches!(self.at(1), Some(b) if b.is_ascii_alphabetic() || b == b'_' || b.is_ascii_digit())
-                    {
-                        let at = self.pos;
-                        let line = self.line;
-                        self.bump();
-                        let name_start = self.pos;
-                        while matches!(self.at(0), Some(b) if b.is_ascii_alphanumeric() || b == b'_')
-                        {
-                            self.pos += 1;
-                        }
-                        self.emit_var(at, line, name_start, self.pos);
-                    } else {
-                        self.bump();
-                    }
-                }
-                _ => self.bump(),
-            }
-        }
-    }
-
-    /// One step inside a double-quoted region: literal runs become Word tokens.
-    fn dquote_step(&mut self) {
-        let start = self.pos;
-        let line = self.line;
-        while self.pos < self.src.len() {
-            match self.src[self.pos] {
-                b'"' => {
-                    if self.pos > start {
-                        self.emit(Bk::Word, start, line);
-                    }
-                    let inner_start = match self.frames.last() {
-                        Some(Frame::DQuote { inner_start }) => *inner_start,
-                        _ => start,
-                    };
-                    let quote_at = self.pos;
-                    self.bump();
-                    self.toks.push(Bt {
-                        kind: Bk::Punct(b'"'),
-                        start: quote_at as u32,
-                        end: self.pos as u32,
-                        line: self.line,
-                        name_start: 0,
-                        name_end: 0,
-                    });
-                    // The closing quote token spans only the quote; fix the literal.
-                    self.literals.push((inner_start, self.pos - 1));
-                    self.frames.pop();
-                    return;
-                }
-                b'`' => {
-                    if self.pos > start {
-                        self.emit(Bk::Word, start, line);
-                    }
-                    let at = self.pos;
-                    self.bump();
-                    self.emit(Bk::Punct(b'`'), at, line);
-                    self.frames.push(Frame::Backtick);
-                    return;
-                }
-                b'\\' => {
-                    self.bump();
-                    if self.pos < self.src.len() {
-                        self.bump();
-                    }
-                }
-                b'$' if self.dollar_trigger() => {
-                    if self.pos > start {
-                        self.emit(Bk::Word, start, line);
-                    }
-                    self.lex_dollar(true);
-                    return;
-                }
-                _ => self.bump(),
-            }
-        }
-        if self.pos > start {
-            self.emit(Bk::Word, start, line);
-        }
-        self.bad = true;
-    }
-
-    /// Whether the `$` at `pos` opens an expansion, substitution, or locale string.
-    fn dollar_trigger(&self) -> bool {
-        match self.at(1) {
-            Some(b'(' | b'{' | b'"') => true,
-            Some(b) => {
-                b.is_ascii_alphabetic()
-                    || b == b'_'
-                    || b.is_ascii_digit()
-                    || matches!(b, b'@' | b'*' | b'#' | b'?' | b'-' | b'!' | b'$')
-            }
-            None => false,
-        }
-    }
-
-    /// One step in code context (`backtick` inside a backtick region).
-    fn code_step(&mut self, backtick: bool) {
-        let byte = self.src[self.pos];
-        let line = self.line;
-        // Whitespace between tokens.
-        if matches!(byte, b' ' | b'\t' | b'\r') {
-            self.pos += 1;
-            return;
-        }
-        if byte == b'\\' && self.at(1) == Some(b'\n') {
-            self.bump();
-            self.bump();
-            return;
-        }
-        if byte == b'\n' {
-            let at = self.pos;
-            self.bump();
-            self.emit(Bk::Newline, at, line);
-            self.heredoc_newline();
-            return;
-        }
-        if byte == b'#' && self.boundary() {
-            let at = self.pos;
-            while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
-                self.pos += 1;
-            }
-            self.emit(Bk::Comment, at, line);
-            return;
-        }
-        if backtick && byte == b'`' {
-            let at = self.pos;
-            self.bump();
-            self.emit(Bk::Punct(b'`'), at, line);
-            self.frames.pop();
-            return;
-        }
-        match byte {
-            b'<' => {
-                let at = self.pos;
-                if self.at(1) == Some(b'<') && self.arith_depth == 0 && !self.in_test {
-                    if self.at(2) == Some(b'<') {
-                        // Consume <<< as one redirect. Its last two bytes never open a heredoc.
-                        self.pos += 2;
-                    } else {
-                        self.register_heredoc();
-                    }
-                }
-                self.bump();
-                self.emit(Bk::Punct(b'<'), at, line);
-            }
-            b';' | b'|' | b'&' | b'>' => {
-                let at = self.pos;
-                self.bump();
-                self.emit(Bk::Punct(byte), at, line);
-            }
-            b'(' => {
-                let at = self.pos;
-                if matches!(self.toks.last(), Some(t) if t.kind == Bk::Punct(b'(') && t.end as usize == at)
-                {
-                    self.arith_depth += 1;
-                }
-                self.bump();
-                self.emit(Bk::Punct(b'('), at, line);
-                if let Some(Frame::Code { subst: true, paren }) = self.frames.last_mut() {
-                    *paren += 1;
-                }
-            }
-            b')' => {
-                let at = self.pos;
-                if self.arith_depth > 0
-                    && matches!(self.toks.last(), Some(t) if t.kind == Bk::Punct(b')') && t.end as usize == at)
-                {
-                    self.arith_depth -= 1;
-                }
-                let pop = matches!(
-                    self.frames.last(),
-                    Some(Frame::Code {
-                        subst: true,
-                        paren: 0
-                    })
-                );
-                self.bump();
-                self.emit(Bk::Punct(b')'), at, line);
-                if pop {
-                    self.frames.pop();
-                } else if let Some(Frame::Code { subst: true, paren }) = self.frames.last_mut() {
-                    *paren = paren.saturating_sub(1);
-                }
-            }
-            b'"' => {
-                let at = self.pos;
-                self.bump();
-                self.emit(Bk::Punct(b'"'), at, line);
-                self.frames.push(Frame::DQuote {
-                    inner_start: at + 1,
-                });
-            }
-            b'\'' => self.raw_string(),
-            b'`' => {
-                let at = self.pos;
-                self.bump();
-                self.emit(Bk::Punct(b'`'), at, line);
-                self.frames.push(Frame::Backtick);
-            }
-            b'$' if self.dollar_trigger() || self.at(1) == Some(b'\'') => self.lex_dollar(false),
-            b'{' | b'}'
-                if self.boundary()
-                    && matches!(
-                        self.at(1),
-                        None | Some(
-                            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b')' | b'>' | b'<'
-                        )
-                    ) =>
+            let name = self.written(variable);
+            (is_variable(name) || self.zsh && is_number(name))
+                .then_some(())
+                .ok_or(())?;
+            self.log.assigned.push(name);
+            self.blank();
+            while many
+                && self.zsh
+                && (is_variable(self.peek()) || is_number(self.peek()))
+                && self.peek() != "in"
+                && self.peek() != "do"
             {
-                let at = self.pos;
-                self.bump();
-                self.emit(Bk::Punct(byte), at, line);
+                // `for key value in ..`
+                super::beyond_grammar();
+                let variable = self.needed(Mode::Plain)?;
+                self.log.assigned.push(self.written(variable));
+                self.blank();
             }
-            _ => self.word(),
+            let ends = self.at(0) == Some(b';');
+            self.linebreak()?;
+            if self.eat_word("in") {
+                loop {
+                    self.blank();
+                    if self.at_stop() {
+                        break;
+                    }
+                    self.needed(Mode::Argument)?;
+                }
+                self.at(0).map(|_| ()).ok_or(())?;
+                self.eat(";");
+            } else if ends {
+                self.expect(";")?;
+            } else if self.zsh && self.at(0) == Some(b'(') {
+                self.array()?;
+                self.blank();
+                self.eat(";");
+            }
+        }
+        self.body()
+    }
+
+    /// `case a in b) c;; esac`, behind the keyword.
+    /// `(darwin|freebsd)*)` of zsh: the parentheses belong to the pattern.
+    fn pattern_group(&mut self) -> Bail<bool> {
+        if !self.zsh || self.at(0) != Some(b'(') {
+            return Ok(false);
+        }
+        let mark = self.mark();
+        let whole =
+            self.group().is_ok() && !matches!(self.at(0), None | Some(b' ' | b'\t' | b'\n' | b';'));
+        self.back(&mark);
+        Ok(whole)
+    }
+
+    fn case(&mut self) -> Bail<()> {
+        self.blank();
+        let value = self.needed(Mode::Argument)?;
+        let value = self.written(value);
+        let value = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(value);
+        let variable = value
+            .strip_prefix("${")
+            .and_then(|value| value.strip_suffix('}'))
+            .or_else(|| value.strip_prefix('$'))
+            .filter(|name| is_variable(name));
+        let lines = self.place.cases.map(|_| Lines::new(self.text));
+        let mut arms = Vec::new();
+        self.expect_word("in")?;
+        loop {
+            self.linebreak()?;
+            if self.eat_word("esac") {
+                break;
+            }
+            let place = self.place;
+            self.enter(Around::Branch);
+            let mut arm = Arm::new(lines.as_ref().map_or(0, |lines| lines.of(self.pos)));
+            if !self.pattern_group()? && self.eat("(") {
+                self.blank();
+            }
+            loop {
+                let pattern = self.needed(Mode::Pattern)?;
+                let text = self.written(pattern);
+                if text.contains('[') && !text.contains(']') || closes(text) || opens(text) {
+                    // `[a)`, `a|do)`
+                    super::beyond_grammar();
+                }
+                if lines.is_some() {
+                    if is_number(self.written(pattern)) {
+                        super::beyond_grammar();
+                    }
+                    let plain = pattern.parts == 1 && pattern.first == Part::Text;
+                    arm.add(self.written(pattern), self.literal(pattern), plain);
+                }
+                self.blank();
+                if !self.eat("|") {
+                    break;
+                }
+                self.blank();
+            }
+            self.expect(")")?;
+            if self.at(0).is_some_and(|byte| byte.is_ascii_alphanumeric()) {
+                // `a)b;;` is one word for the grammar.
+                super::beyond_grammar();
+            }
+            self.statements(true)?;
+            self.place = place;
+            arms.push(arm);
+            let ended =
+                [";;&", ";;", ";&"].iter().any(|sign| self.eat(sign)) || self.zsh && self.eat(";|");
+            if !ended && self.peek() != "esac" {
+                return Err(());
+            }
+        }
+        if let Some(condition) = self.place.cases {
+            self.log.cases.push(Case {
+                condition,
+                variable,
+                arms,
+            });
+        }
+        Ok(())
+    }
+
+    /// `[[ a == b && ( c ) ]]`, behind the opening word.
+    fn condition(&mut self) -> Bail<()> {
+        let calls = self.log.calls.len();
+        self.alternatives()?;
+        if self.log.calls.len() > calls {
+            // `[[ <(rows) ]]`: a comparison for the grammar.
+            super::beyond_grammar();
+        }
+        self.expect_word("]]")
+    }
+
+    fn alternatives(&mut self) -> Bail<()> {
+        loop {
+            self.test()?;
+            self.blank();
+            if !self.eat("&&") && !self.eat("||") {
+                return Ok(());
+            }
         }
     }
 
-    /// A single-quoted run at `pos` (no expansions inside).
-    fn raw_string(&mut self) {
-        let at = self.pos;
-        let line = self.line;
-        self.bump();
-        loop {
-            match self.src.get(self.pos) {
-                None => {
-                    self.bad = true;
-                    return;
-                }
-                Some(b'\'') => {
-                    self.bump();
-                    self.emit(Bk::RawStr, at, line);
-                    return;
-                }
-                Some(_) => self.bump(),
-            }
+    fn test(&mut self) -> Bail<()> {
+        self.linebreak()?;
+        let word = self.peek();
+        if word == "!" {
+            self.expect("!")?;
+            return self.deeper(Self::test);
         }
+        if self.eat("(") {
+            self.deeper(Self::alternatives)?;
+            self.linebreak()?;
+            self.expect(")")?;
+            return self.linebreak();
+        }
+        if word == "]]" {
+            return Err(());
+        }
+        if let [b'-', letter] = word.as_bytes()
+            && b"abcdefghknoprstuvwxzGLNORS".contains(letter)
+        {
+            self.expect(word)?;
+            self.blank();
+            return self.operand(Mode::Plain);
+        }
+        self.needed(Mode::Pattern)?;
+        self.blank();
+        // `BatsSource` joins `= *` to `==*` for the grammar.
+        let sign = if self.is("==*") { "==" } else { self.peek() };
+        let mode = match sign {
+            "]]" => return Ok(()),
+            "=" | "==" | "!=" => Mode::Pattern,
+            "=~" => Mode::Regex,
+            "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-nt" | "-ot" | "-ef" => Mode::Plain,
+            _ => match self.at(0) {
+                None | Some(b')' | b'&' | b'|') => return Ok(()),
+                Some(b'<' | b'>') if self.at(1) != Some(b'(') => {
+                    self.pos += 1;
+                    self.blank();
+                    return self.operand(Mode::Plain);
+                }
+                _ => return Err(()),
+            },
+        };
+        self.expect(sign)?;
+        self.blank();
+        self.operand(mode)
     }
 
-    /// An ANSI-C quoted run starting at `$'` (no expansions inside).
-    fn ansi_string(&mut self) {
-        let at = self.pos;
-        let line = self.line;
-        self.bump();
-        self.bump();
+    fn operand(&mut self, mode: Mode) -> Bail<()> {
+        if self.peek() == "]]" {
+            return Err(());
+        }
+        self.needed(mode)?;
+        self.linebreak()
+    }
+
+    /// `coproc a`, `coproc NAME { a; }`
+    fn coprocess(&mut self) -> Bail<bool> {
+        super::beyond_grammar();
+        self.expect("coproc")?;
+        self.blank();
+        let place = self.place;
+        let frame = self.enter(Around::Shell);
+        let opens_here = |shell: &Self| shell.at(0) == Some(b'(') || opens(shell.peek());
+        let mut name = "COPROC";
+        if !opens_here(self) {
+            let mark = self.mark();
+            let word = self.word(Mode::Plain)?;
+            self.blank();
+            if opens_here(self) {
+                name = self.written(word);
+                is_variable(name).then_some(()).ok_or(())?;
+            } else {
+                self.back(&mark);
+            }
+        }
+        self.log.written.push(name);
+        let compound = self.command()?;
+        self.place = place;
+        self.log.frames[frame].end = Some(self.last as u32);
+        Ok(compound)
+    }
+}
+
+// ---- functions ----
+
+impl<'a> Shell<'a> {
+    /// `function a { b; }`, `function a() ( b )`
+    fn function_with_keyword(&mut self) -> Bail<bool> {
+        let start = self.pos;
+        self.expect("function")?;
+        self.blank();
+        if self.zsh && self.peek() == "{" {
+            self.nameless()?;
+            return Ok(true);
+        }
+        let name = self.needed(Mode::Plain)?;
+        if name.parts != 1 || name.first != Part::Text {
+            // `function $names { .. }` defines what only the run knows.
+            self.zsh.then_some(()).ok_or(())?;
+            self.nameless()?;
+            return Ok(true);
+        }
+        self.blank();
+        if self.at(0) == Some(b'(') {
+            let mark = self.mark();
+            self.pos += 1;
+            self.blank();
+            if !self.eat(")") {
+                self.back(&mark);
+            }
+            self.blank();
+        }
+        // `function man dman { .. }` of zsh defines both.
+        let mut more: SmallVec<[&'a str; 2]> = SmallVec::new();
+        while self.zsh && !matches!(self.at(0), None | Some(b'\n' | b'(' | b'{' | b';')) {
+            super::beyond_grammar();
+            let name = self.needed(Mode::Plain)?;
+            more.push(self.written(name));
+            self.blank();
+        }
+        let index = self.log.defs.len();
+        let compound = self.function(start, self.written(name))?;
+        for name in more {
+            let def = RawDef {
+                name,
+                ..self.log.defs[index]
+            };
+            self.log.defs.push(def);
+        }
+        Ok(compound)
+    }
+
+    /// The body of a function and its redirections.
+    fn function(&mut self, start: usize, name: &'a str) -> Bail<bool> {
+        self.linebreak()?;
+        let index = self.log.defs.len();
+        let place = self.place;
+        // Comments between the head and the body say nothing about the function.
+        let comments = self
+            .log
+            .comments
+            .partition_point(|&(comment, _)| (comment as usize) < start);
+        self.log.defs.push(RawDef {
+            name,
+            start: start as u32,
+            end: 0,
+            body: self.pos as u32,
+            owner: place.owner,
+            frame: place.frame,
+            comments,
+        });
+        self.enter(Around::Function);
+        self.place.owner = Some(index as u32);
+        self.place.condition = None;
+        self.place.cases = None;
+        if !self.compound()? {
+            // `f() a` of zsh
+            self.zsh.then_some(()).ok_or(())?;
+            self.command()?;
+        }
+        let (count, document) = self.redirections()?;
+        if count > 1 || document {
+            // The grammar gives only the first one to the function.
+            super::beyond_grammar();
+        }
+        self.log.defs[index].end = self.last as u32;
+        self.place = place;
+        Ok(true)
+    }
+}
+
+// ---- simple commands ----
+
+impl<'a> Shell<'a> {
+    /// `a=1 b "$c" >d`, or the head of a function.
+    fn simple(&mut self) -> Bail<bool> {
+        let begin = self.pos;
+        let first_setting = self.log.settings.len();
+        let mut prefixed = false;
+        let mut redirected = false;
         loop {
-            match self.src.get(self.pos) {
-                None => {
-                    self.bad = true;
-                    return;
+            self.blank();
+            if self.redirection()?.is_some() {
+                redirected = true;
+            } else if !self.assignment(begin, "", redirected)? {
+                break;
+            }
+            prefixed = true;
+        }
+        if matches!(self.at(0), None | Some(b'\n' | b';' | b'&' | b'|' | b')')) {
+            return prefixed.then_some(false).ok_or(());
+        }
+        // `LANG=C sort` sets it for one command.
+        self.log.settings.truncate(first_setting);
+        let word = self.needed(Mode::Plain)?;
+        let name = self.written(word);
+        self.blank();
+        if self.at(0) == Some(b'(') && !prefixed {
+            let named = word.parts == 1 && word.first == Part::Text;
+            (named || self.zsh).then_some(()).ok_or(())?;
+            self.pos += 1;
+            self.blank();
+            self.expect(")")?;
+            if !named {
+                // `_run_$name() { .. }`
+                self.nameless()?;
+                return Ok(true);
+            }
+            return self.function(begin, name);
+        }
+        let declares = DECLARATIONS.contains(&name);
+        let cut = !matches!(name, "[" | "[[") && name.contains(['[', ']', '{', '}'])
+            || name.starts_with(['-', '\\'])
+            || name.contains("<(")
+            || name.contains(">(");
+        if cut && word.first == Part::Text {
+            // `[-f`, `local{` and `a<(b)` are single words, which the grammar cuts.
+            super::beyond_grammar();
+        }
+        let named = match word.first {
+            Part::Text => word.parts > 1 || !is_number(name),
+            Part::Single | Part::Double | Part::Variable => true,
+            Part::Computed => word.parts > 1,
+        };
+        if named && !declares && name != "unset" {
+            self.log.calls.push(RawCall {
+                start: word.start as u32,
+                end: word.end as u32,
+                owner: self.place.owner,
+                frame: self.place.frame,
+            });
+        }
+        if name == "unsetenv" {
+            super::beyond_grammar();
+        }
+        let takes_arrays = declares || matches!(name, "let" | "eval" | "alias");
+        let mut arguments: SmallVec<[Word; 4]> = SmallVec::new();
+        let mut flags = "";
+        loop {
+            self.blank();
+            if matches!(self.at(0), None | Some(b'\n' | b';' | b'|' | b')'))
+                || self.at(0) == Some(b'&') && self.at(1) != Some(b'>')
+            {
+                break;
+            }
+            if self.closes_group() {
+                super::beyond_grammar();
+                break;
+            }
+            if self.redirection()?.is_some() {
+                redirected = true;
+                continue;
+            }
+            if takes_arrays
+                && self.assignment(begin, if declares { name } else { "let" }, redirected)?
+            {
+                // `let a=(1+2)*3`
+                self.word(Mode::Argument)?;
+                continue;
+            }
+            let argument = self.needed(Mode::Argument)?;
+            if declares {
+                let text = self.written(argument);
+                if text.starts_with('-') {
+                    flags = text;
+                } else if is_variable(text) {
+                    self.log.assigned.push(text);
+                    self.set(begin, name, argument.start, text, false);
+                } else {
+                    // `export "$name"` names nothing; the grammar takes parts of it for names.
+                    super::beyond_grammar();
                 }
-                Some(b'\\') => {
-                    self.bump();
-                    if self.pos < self.src.len() {
-                        self.bump();
+                if redirected {
+                    super::beyond_grammar();
+                }
+            }
+            arguments.push(argument);
+        }
+        for setting in &mut self.log.settings[first_setting..] {
+            setting.flags = flags;
+        }
+        if redirected && name == "trap" {
+            // `trap <a EXIT`: the grammar gives the argument to the redirection.
+            super::beyond_grammar();
+        }
+        self.known_command(name, word.start, &arguments);
+        Ok(false)
+    }
+
+    /// Commands whose arguments say more than a call.
+    fn known_command(&mut self, name: &str, start: usize, arguments: &[Word]) {
+        match name {
+            "trap" => {
+                if let Some(&first) = arguments.first()
+                    && let Some(action) = self.literal(first)
+                {
+                    self.log.traps.push(Trap {
+                        command: start as u32,
+                        action,
+                        at: first.start as u32,
+                    });
+                }
+            }
+            "getopts" => {
+                let literal = arguments
+                    .first()
+                    .and_then(|&word| self.literal(word))
+                    .zip(arguments.get(1).and_then(|&word| self.literal(word)));
+                if let Some((_, variable)) = literal {
+                    self.log.written.push(variable);
+                }
+                self.log.written.extend(["OPTARG", "OPTIND"]);
+                if let Some(condition) = self.place.condition {
+                    self.log.getopts.push(Getopts {
+                        condition,
+                        command: start as u32,
+                        literal,
+                    });
+                }
+            }
+            "read" | "mapfile" | "readarray" => {
+                for &word in arguments {
+                    let text = self.written(word);
+                    if is_variable(text) {
+                        self.log.written.push(text);
                     }
                 }
-                Some(b'\'') => {
-                    self.bump();
-                    self.emit(Bk::AnsiStr, at, line);
-                    return;
-                }
-                Some(_) => self.bump(),
             }
-        }
-    }
-
-    /// A bare word at `pos`: everything up to whitespace, a metacharacter, a quote,
-    /// a backtick, or an expansion.
-    fn word(&mut self) {
-        let at = self.pos;
-        let line = self.line;
-        while self.pos < self.src.len() {
-            match self.src[self.pos] {
-                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>'
-                | b'"' | b'\'' | b'`' => break,
-                b'$' if self.dollar_trigger() || self.at(1) == Some(b'\'') => break,
-                b'\\' => {
-                    self.bump();
-                    if self.pos < self.src.len() {
-                        self.bump();
-                    }
+            "printf" => {
+                if let [option, variable, ..] = arguments
+                    && self.written(*option) == "-v"
+                {
+                    let variable = self.written(*variable);
+                    self.log.written.push(variable);
                 }
-                _ => self.bump(),
             }
-        }
-        if self.pos == at {
-            // A lone trigger byte the arms above declined (for example a bare `$`):
-            // consume it as word text so the scan always progresses.
-            self.bump();
-        }
-        self.emit(Bk::Word, at, line);
-        if let Some(word) = self.toks.last_mut() {
-            word.name_end = 1;
-        }
-        if self.arith_depth > 0 {
-            self.arithmetic_names(at, line);
-        }
-        match &self.src[at..self.pos] {
-            b"[[" => self.in_test = true,
-            b"]]" => self.in_test = false,
             _ => {}
         }
     }
 
-    /// `n+limit` is one word to the shell.
-    fn arithmetic_names(&mut self, start: usize, line: u32) {
-        let mut at = start;
-        for part in
-            self.src[start..self.pos].split(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
-        {
-            if part.first().is_some_and(|byte| !byte.is_ascii_digit()) {
-                self.names.push((at as u32, (at + part.len()) as u32, line));
-            }
-            at += part.len() + 1;
-        }
-    }
-
-    /// An expansion or substitution at `$` (`pos` is the dollar). In a double-quoted
-    /// region, specials stay literal run text handled by the caller.
-    fn lex_dollar(&mut self, in_dquote: bool) {
-        let at = self.pos;
-        let line = self.line;
-        match self.at(1) {
-            Some(b'(') => {
-                self.bump();
-                self.emit(Bk::Punct(b'$'), at, line);
-                let open = self.pos;
-                self.bump();
-                self.emit(Bk::Punct(b'('), open, line);
-                self.frames.push(Frame::Code {
-                    subst: true,
-                    paren: 0,
-                });
-            }
-            Some(b'{') => self.braced(at, line),
-            Some(b'"') if !in_dquote => {
-                self.bump();
-                self.bump();
-                self.toks.push(Bt {
-                    kind: Bk::Punct(b'"'),
-                    start: at as u32,
-                    end: self.pos as u32,
-                    line,
-                    name_start: 0,
-                    name_end: 0,
-                });
-                self.frames.push(Frame::DQuote {
-                    inner_start: at + 2,
-                });
-            }
-            Some(b'\'') if !in_dquote => self.ansi_string(),
-            Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
-                self.bump();
-                let name_start = self.pos;
-                while matches!(self.at(0), Some(b) if b.is_ascii_alphanumeric() || b == b'_') {
-                    self.pos += 1;
-                }
-                self.emit_var(at, line, name_start, self.pos);
-            }
-            Some(b) if b.is_ascii_digit() => {
-                self.bump();
-                let name_start = self.pos;
-                while matches!(self.at(0), Some(b) if b.is_ascii_alphanumeric() || b == b'_') {
-                    self.pos += 1;
-                }
-                self.emit_var(at, line, name_start, self.pos);
-            }
-            Some(b'@' | b'*' | b'#' | b'?' | b'-' | b'!' | b'$') => {
-                self.bump();
-                self.bump();
-                self.emit(Bk::Word, at, line);
-            }
-            _ => {
-                self.bump();
-                if in_dquote {
-                    self.emit(Bk::Word, at, line);
-                } else {
-                    self.emit(Bk::Punct(b'$'), at, line);
-                }
-            }
-        }
-    }
-
-    fn emit_var(&mut self, at: usize, line: u32, name_start: usize, name_end: usize) {
-        self.toks.push(Bt {
-            kind: Bk::Var,
-            start: at as u32,
-            end: self.pos as u32,
-            line,
-            name_start: name_start as u32,
-            name_end: name_end as u32,
-        });
-    }
-
-    /// A `${...}` expansion at `at`: balanced braces; the variable name is the first
-    /// name inside (a leading `#` is the length form and carries no read).
-    fn braced(&mut self, at: usize, line: u32) {
-        self.bump();
-        self.bump();
-        let content_start = self.pos;
-        let mut depth = 1u32;
-        let mut inner: Vec<(usize, usize, usize)> = Vec::new();
-        let mut inner_lines: Vec<u32> = Vec::new();
-        while self.pos < self.src.len() && depth > 0 {
-            match self.src[self.pos] {
-                b'\\' => {
-                    self.bump();
-                    if self.pos < self.src.len() {
-                        self.bump();
-                    }
-                }
-                b'$' if self.at(1) == Some(b'(') => {
-                    // A substitution inside braces is a documented bail class.
-                    self.bad = true;
-                    return;
-                }
-                b'$' if self.at(1) == Some(b'{') => {
-                    // A nested expansion reads its own variable under the same rules.
-                    let name_at = self.pos;
-                    let name_line = self.line;
-                    depth += 1;
-                    self.bump();
-                    self.bump();
-                    if let Some((name_start, name_end)) =
-                        braced_name(&self.src[self.pos..], self.pos)
-                    {
-                        inner.push((name_start, name_end, name_at));
-                        inner_lines.push(name_line);
-                    }
-                }
-                b'$' if matches!(self.at(1), Some(b) if b.is_ascii_alphabetic() || b == b'_' || b.is_ascii_digit()) =>
-                {
-                    let name_at = self.pos;
-                    let name_line = self.line;
-                    self.bump();
-                    let name_start = self.pos;
-                    while matches!(self.at(0), Some(b) if b.is_ascii_alphanumeric() || b == b'_') {
-                        self.pos += 1;
-                    }
-                    inner.push((name_start, self.pos, name_at));
-                    inner_lines.push(name_line);
-                }
-                b'}' => {
-                    depth -= 1;
-                    self.bump();
-                }
-                b'{' => {
-                    depth += 1;
-                    self.bump();
-                }
-                _ => self.bump(),
-            }
-        }
-        if depth > 0 {
-            self.bad = true;
-            return;
-        }
-        let content = &self.src[content_start..self.pos.saturating_sub(1)];
-        let skipped = usize::from(matches!(content.first(), Some(b'#' | b'!')));
-        let length = content[skipped..]
-            .iter()
-            .take_while(|&&byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            .count();
-        if content.get(skipped + length) == Some(&b'[') {
-            let start = content_start + skipped;
-            self.names
-                .push((start as u32, (start + length) as u32, line));
-        }
-        let name = braced_name(content, content_start);
-        if let Some((name_start, name_end)) = name {
-            self.emit_var(at, line, name_start, name_end);
-        }
-        for ((name_start, name_end, name_at), inner_line) in inner.into_iter().zip(inner_lines) {
-            self.emit_var(name_at, inner_line, name_start, name_end);
-        }
-    }
-}
-
-/// The read variable of a `${...}` body: the first name (skipping a leading `!`),
-/// or `None` for the length form `${#...}` and special parameters (`${@}` and kin).
-fn braced_name(content: &[u8], base: usize) -> Option<(usize, usize)> {
-    let mut index = 0;
-    if matches!(content.first(), Some(b'#' | b'!')) {
-        index = 1;
-    }
-    let start = index;
-    match content.get(index) {
-        Some(b) if b.is_ascii_alphabetic() || *b == b'_' => {
-            while matches!(content.get(index), Some(b) if b.is_ascii_alphanumeric() || *b == b'_') {
-                index += 1;
-            }
-        }
-        Some(b) if b.is_ascii_digit() => {
-            while matches!(content.get(index), Some(b) if b.is_ascii_alphanumeric() || *b == b'_') {
-                index += 1;
-            }
-        }
-        _ => return None,
-    }
-    // A subscripted read (`${arr[0]}`, `${arr[@]}`) carries no env capture.
-    if content.get(index) == Some(&b'[') {
-        return None;
-    }
-    Some((base + start, base + index))
-}
-
-struct RawDef {
-    name: String,
-    start: usize,
-    end: usize,
-    body_start: usize,
-    doc: String,
-}
-
-struct RawRef {
-    name: String,
-    byte: usize,
-    line: u32,
-}
-
-struct Skim<'a> {
-    src: &'a str,
-    toks: Vec<Bt>,
-    pos: usize,
-    defs: Vec<RawDef>,
-    refs: Vec<RawRef>,
-    plain_depth: usize,
-    source_commands: usize,
-    assigned: Vec<String>,
-    /// Trap actions resolved to literal function names: (name, line of the action).
-    traps: Vec<(String, u32)>,
-    depth: usize,
-    in_backtick: bool,
-}
-
-type ParseResult<T> = Result<T, ()>;
-
-impl<'a> Skim<'a> {
-    fn text(&self, index: usize) -> &'a str {
-        let token = &self.toks[index];
-        self.src
-            .get(token.start as usize..token.end as usize)
-            .unwrap_or_default()
-    }
-
-    /// Next significant token index at or after `index` (comments skipped, newlines kept).
-    fn sig(&self, index: usize) -> usize {
-        let mut at = index;
-        while at < self.toks.len() && self.toks[at].kind == Bk::Comment {
-            at += 1;
-        }
-        at
-    }
-
-    fn peek(&self) -> usize {
-        self.sig(self.pos)
-    }
-
-    fn at_end(&self, index: usize) -> bool {
-        index >= self.toks.len()
-    }
-
-    fn is_word(&self, index: usize, word: &str) -> bool {
-        !self.at_end(index) && self.toks[index].kind == Bk::Word && self.text(index) == word
-    }
-
-    fn is_punct(&self, index: usize, byte: u8) -> bool {
-        !self.at_end(index) && self.toks[index].kind == Bk::Punct(byte)
-    }
-
-    fn token_line(&self, index: usize) -> u32 {
-        self.toks[index].line
-    }
-
-    fn token_end(&self, index: usize) -> usize {
-        self.toks[index].end as usize
-    }
-
-    fn enter(&mut self) -> ParseResult<()> {
-        self.depth += 1;
-        if self.depth > 200 {
-            return Err(());
-        }
-        Ok(())
-    }
-
-    fn leave(&mut self) {
-        self.depth -= 1;
-    }
-
-    /// Consumes command separators. In a case body, stops before a `;;`/`;&` terminator.
-    fn separators(&mut self, case_body: bool) {
-        loop {
-            let index = self.peek();
-            if self.at_end(index) {
-                self.pos = index;
-                return;
-            }
-            match self.toks[index].kind {
-                Bk::Newline => self.pos = index + 1,
-                Bk::Punct(b';') => {
-                    if case_body {
-                        let next = self.sig(index + 1);
-                        if self.is_punct(next, b';') || self.is_punct(next, b'&') {
-                            self.pos = index;
-                            return;
-                        }
-                    }
-                    self.pos = index + 1;
-                }
-                Bk::Punct(b'&') | Bk::Punct(b'|') => self.pos = index + 1,
-                _ => {
-                    self.pos = index;
-                    return;
-                }
-            }
-        }
-    }
-
-    fn skip_newlines(&mut self) {
-        loop {
-            let index = self.peek();
-            if !self.at_end(index) && self.toks[index].kind == Bk::Newline {
-                self.pos = index + 1;
-            } else {
-                self.pos = index;
-                return;
-            }
-        }
-    }
-
-    fn program(&mut self) -> ParseResult<()> {
-        self.list(&[], &[], false)?;
-        self.separators(false);
-        if self.peek() < self.toks.len() {
-            return Err(());
-        }
-        Ok(())
-    }
-
-    /// A command list until a stop word or stop punct (left unconsumed) or the end.
-    fn list(
-        &mut self,
-        stop_words: &[&str],
-        stop_puncts: &[u8],
-        case_body: bool,
-    ) -> ParseResult<()> {
-        loop {
-            self.separators(case_body);
-            let index = self.peek();
-            if self.at_end(index) {
-                self.pos = index;
-                return Ok(());
-            }
-            if case_body && self.is_punct(index, b';') {
-                return Ok(());
-            }
-            if self.toks[index].kind == Bk::Word && stop_words.contains(&self.text(index)) {
-                self.pos = index;
-                return Ok(());
-            }
-            if matches!(self.toks[index].kind, Bk::Punct(byte) if stop_puncts.contains(&byte)) {
-                self.pos = index;
-                return Ok(());
-            }
-            self.pos = index;
-            self.command()?;
-        }
-    }
-
-    fn expect_word(&mut self, word: &str) -> ParseResult<usize> {
-        let index = self.peek();
-        if self.is_word(index, word) {
-            self.pos = index + 1;
-            return Ok(index);
-        }
-        Err(())
-    }
-
-    fn expect_punct(&mut self, byte: u8) -> ParseResult<usize> {
-        let index = self.peek();
-        if self.is_punct(index, byte) {
-            self.pos = index + 1;
-            return Ok(index);
-        }
-        Err(())
-    }
-
-    /// One command at the cursor (a compound construct or a simple command).
-    fn command(&mut self) -> ParseResult<()> {
-        self.command_inner()
-    }
-
-    fn command_inner(&mut self) -> ParseResult<()> {
-        let index = self.peek();
-        if self.at_end(index) {
-            return Err(());
-        }
-        self.pos = index;
-        match self.toks[index].kind {
-            Bk::Punct(b'{') => {
-                let before = (self.defs.len(), self.source_commands);
-                self.pos = index + 1;
-                self.enter()?;
-                self.plain_depth += 1;
-                self.list(&[], b"}", false)?;
-                self.expect_punct(b'}')?;
-                self.plain_depth -= 1;
-                self.leave();
-                self.redirects()?;
-                if before != (self.defs.len(), self.source_commands)
-                    && (self.needs_shell_scope(index) || self.ends_in_pipeline())
-                {
-                    return Err(());
-                }
-                Ok(())
-            }
-            Bk::Punct(b'(') => {
-                let next = self.sig(index + 1);
-                if self.is_punct(next, b'(') && self.toks[next].start == self.toks[index].end {
-                    self.pos = index;
-                    self.arithmetic()?;
-                } else {
-                    self.pos = index + 1;
-                    self.enter()?;
-                    self.list(&[], b")", false)?;
-                    self.expect_punct(b')')?;
-                    self.leave();
-                    self.redirects()?;
-                }
-                Ok(())
-            }
-            Bk::Punct(b'"' | b'$' | b'`' | b'<' | b'>') => self.simple_command(),
-            Bk::Punct(_) | Bk::Newline => Err(()),
-            Bk::Word => {
-                let word = self.text(index);
-                match word {
-                    "if" => self.if_command(),
-                    "while" | "until" => self.loop_command(),
-                    "for" | "select" => self.for_command(),
-                    "case" => self.case_command(),
-                    "function" => self.function_def(index, true),
-                    "[[" => {
-                        self.pos = index + 1;
-                        self.test_skip()?;
-                        self.redirects()?;
-                        Ok(())
-                    }
-                    "!" => {
-                        self.pos = index + 1;
-                        self.command()
-                    }
-                    "coproc" => Err(()),
-                    "then" | "else" | "elif" | "fi" | "do" | "done" | "esac" | "}" => Err(()),
-                    _ => {
-                        if self.function_header(index) {
-                            self.function_def(index, false)
-                        } else {
-                            self.simple_command()
-                        }
-                    }
-                }
-            }
-            _ => self.simple_command(),
-        }
-    }
-
-    fn if_command(&mut self) -> ParseResult<()> {
-        self.pos = self.peek() + 1;
-        self.enter()?;
-        self.list(&["then"], &[], false)?;
-        self.expect_word("then")?;
-        self.list(&["elif", "else", "fi"], &[], false)?;
-        loop {
-            let index = self.peek();
-            if self.is_word(index, "elif") {
-                self.pos = index + 1;
-                self.list(&["then"], &[], false)?;
-                self.expect_word("then")?;
-                self.list(&["elif", "else", "fi"], &[], false)?;
-            } else if self.is_word(index, "else") {
-                self.pos = index + 1;
-                self.list(&["fi"], &[], false)?;
-                break;
-            } else {
-                break;
-            }
-        }
-        self.expect_word("fi")?;
-        self.leave();
-        self.redirects()?;
-        Ok(())
-    }
-
-    fn loop_command(&mut self) -> ParseResult<()> {
-        self.pos = self.peek() + 1;
-        self.enter()?;
-        self.list(&["do"], &[], false)?;
-        self.expect_word("do")?;
-        self.list(&["done"], &[], false)?;
-        self.expect_word("done")?;
-        self.leave();
-        self.redirects()?;
-        Ok(())
-    }
-
-    fn for_command(&mut self) -> ParseResult<()> {
-        let keyword = self.peek();
-        self.pos = keyword + 1;
-        self.enter()?;
-        let open = self.peek();
-        let second = self.sig(open + 1);
-        if self.is_punct(open, b'(')
-            && self.is_punct(second, b'(')
-            && self.toks[second].start == self.toks[open].end
-        {
-            // C-style loop: the init segment names the loop variable.
-            self.pos = open;
-            self.arithmetic_for()?;
-        } else {
-            let var = self.peek();
-            if var >= self.toks.len() || self.toks[var].kind != Bk::Word {
-                return Err(());
-            }
-            let name = self.text(var).to_owned();
-            if !shell_variable(&name) {
-                return Err(());
-            }
-            self.assigned.push(name);
-            self.pos = var + 1;
-            if self.is_word(self.peek(), "in") {
-                self.pos = self.peek() + 1;
-                // The word list runs to the first separator.
-                loop {
-                    let index = self.peek();
-                    if self.at_end(index)
-                        || self.toks[index].kind == Bk::Newline
-                        || self.is_punct(index, b';')
-                    {
-                        break;
-                    }
-                    self.word_chain(false)?;
-                }
-            }
-            self.separators(false);
-            self.expect_word("do")?;
-        }
-        if self.is_punct(open, b'(') {
-            // The `for ((...))` path consumed its header in arithmetic_for.
-            self.separators(false);
-            self.expect_word("do")?;
-        }
-        self.list(&["done"], &[], false)?;
-        self.expect_word("done")?;
-        self.leave();
-        self.redirects()?;
-        Ok(())
-    }
-
-    fn case_command(&mut self) -> ParseResult<()> {
-        self.pos = self.peek() + 1;
-        self.enter()?;
-        // Subject words until `in` (newlines may intervene).
-        loop {
-            self.skip_newlines();
-            let index = self.peek();
-            if self.at_end(index) || self.toks[index].kind == Bk::Newline {
-                return Err(());
-            }
-            if self.is_word(index, "in") {
-                self.pos = index + 1;
-                break;
-            }
-            if self.is_punct(index, b';') {
-                return Err(());
-            }
-            self.word_chain(false)?;
-        }
-        loop {
-            self.separators(false);
-            let index = self.peek();
-            if self.at_end(index) {
-                return Err(());
-            }
-            if self.is_word(index, "esac") {
-                self.pos = index + 1;
-                break;
-            }
-            // Patterns until the `)` at depth zero. Segments of one alternative are
-            // byte-adjacent; a gap inside an alternative bails. A quoted space after `*`
-            // (`--*' '*`) is valid Bash that the grammar loses in an error region: there
-            // the skim is the better reading and deliberately differs.
-            let mut depth = 0u32;
-            let mut prev_end: Option<usize> = None;
-            loop {
-                let at = self.peek();
-                if self.at_end(at) {
-                    return Err(());
-                }
-                let tok_start = self.toks[at].start as usize;
-                if self.is_punct(at, b'|') && depth == 0 {
-                    prev_end = None;
-                    self.pos = at + 1;
-                    continue;
-                }
-                if self.is_punct(at, b'(') {
-                    depth += 1;
-                    self.pos = at + 1;
-                    prev_end = Some(self.token_end(at));
-                    continue;
-                }
-                if self.is_punct(at, b')') {
-                    if depth == 0 {
-                        self.pos = at + 1;
-                        break;
-                    }
-                    depth -= 1;
-                    self.pos = at + 1;
-                    prev_end = Some(self.token_end(at));
-                    continue;
-                }
-                if let Some(prev) = prev_end
-                    && tok_start != prev
-                {
-                    return Err(());
-                }
-                if matches!(self.toks[at].kind, Bk::Word | Bk::RawStr | Bk::AnsiStr) {
-                    prev_end = Some(self.token_end(at));
-                    self.pos = at + 1;
-                } else if self.is_punct(at, b'"') {
-                    self.pos = at;
-                    self.string_consume()?;
-                    prev_end = Some(self.token_end(self.pos - 1));
-                } else if self.subst_ahead(at) {
-                    self.subst()?;
-                    prev_end = Some(self.token_end(self.pos - 1));
-                } else if self.is_punct(at, b'`') {
-                    self.backtick()?;
-                    prev_end = Some(self.token_end(self.pos - 1));
-                } else {
-                    prev_end = Some(self.token_end(at));
-                    self.pos = at + 1;
-                }
-            }
-            self.list(&["esac"], &[], true)?;
-            // Consume a `;;` / `;&` / `;;&` terminator when present.
-            let at = self.peek();
-            if self.is_punct(at, b';') {
-                self.pos = at + 1;
-                let mut extra = self.peek();
-                if self.is_punct(extra, b';') {
-                    self.pos = extra + 1;
-                    extra = self.peek();
-                }
-                if self.is_punct(extra, b'&') {
-                    self.pos = extra + 1;
-                }
-            }
-        }
-        self.leave();
-        self.redirects()?;
-        Ok(())
-    }
-}
-
-impl<'a> Skim<'a> {
-    /// Whether token `index` (a word) starts a `name()` function header with a body.
-    fn function_header(&self, index: usize) -> bool {
-        let open = self.sig(index + 1);
-        if !self.is_punct(open, b'(') {
-            return false;
-        }
-        let close = self.sig(open + 1);
-        if !self.is_punct(close, b')') {
-            return false;
-        }
-        let mut at = close + 1;
-        loop {
-            at = self.sig(at);
-            if !self.at_end(at) && self.toks[at].kind == Bk::Newline {
-                at += 1;
-            } else {
-                break;
-            }
-        }
-        !self.at_end(at) && (self.is_punct(at, b'{') || self.is_punct(at, b'('))
-    }
-
-    fn function_def(&mut self, start_tok: usize, has_keyword: bool) -> ParseResult<()> {
-        if self.needs_shell_scope(start_tok) {
-            return Err(());
-        }
-        let name_tok = if has_keyword {
-            self.sig(start_tok + 1)
-        } else {
-            start_tok
-        };
-        if name_tok >= self.toks.len() || self.toks[name_tok].kind != Bk::Word {
-            return Err(());
-        }
-        let name = self.text(name_tok).to_owned();
-        self.pos = name_tok + 1;
-        let open = self.peek();
-        if self.is_punct(open, b'(') {
-            self.pos = open + 1;
-            self.expect_punct(b')')?;
-        } else if !has_keyword {
-            return Err(());
-        }
-        self.skip_newlines();
-        let body = self.peek();
-        if self.at_end(body) {
-            return Err(());
-        }
-        let body_start = self.toks[body].start as usize;
-        self.enter()?;
-        self.plain_depth += 1;
-        self.pos = body + 1;
-        let close_byte = if self.is_punct(body, b'{') {
-            self.list(&[], b"}", false)?;
-            let close = self.expect_punct(b'}')?;
-            self.token_end(close)
-        } else if self.is_punct(body, b'(') {
-            self.list(&[], b")", false)?;
-            let close = self.expect_punct(b')')?;
-            self.token_end(close)
-        } else {
-            return Err(());
-        };
-        self.plain_depth -= 1;
-        self.leave();
-        let end = match self.redirects()? {
-            Some(last) => last,
-            None => close_byte,
-        };
-        if self.ends_in_pipeline() {
-            return Err(());
-        }
-        let doc = self.def_doc(start_tok);
-        self.defs.push(RawDef {
+    fn set(&mut self, command: usize, declares: &'a str, start: usize, name: &'a str, value: bool) {
+        self.log.settings.push(Setting {
+            command: command as u32,
+            declares,
+            flags: "",
+            start: start as u32,
             name,
-            start: self.toks[start_tok].start as usize,
-            end,
-            body_start,
-            doc,
+            has_value: value,
+            nested: self.place.nested,
         });
-        Ok(())
     }
 
-    /// A comment chain directly above token `start_tok` (the engine doc rule).
-    fn def_doc(&self, start_tok: usize) -> String {
-        let mut expected = self.token_line(start_tok);
-        let mut lines: Vec<String> = Vec::new();
-        let mut index = start_tok;
-        while index > 0 {
-            index -= 1;
-            let token = &self.toks[index];
-            match token.kind {
-                Bk::Newline => continue,
-                Bk::Comment => {
-                    if token.line + 1 < expected {
-                        break;
-                    }
-                    let text = self.text(index);
-                    let start = token.start as usize;
-                    let trails = crate::extract::engine::trails_code(
-                        self.src.as_bytes(),
-                        start,
-                        token.line,
-                        expected,
-                    );
-                    if !trails && !(token.start == 0 && text.starts_with("#!")) {
-                        lines.push(super::strip_comment(text));
-                    }
-                    expected = token.line;
-                }
-                _ => break,
-            }
+    /// Reads `a=1`, `a[1]+=2` or `a=(1 2)` when one stands here.
+    fn assignment(&mut self, command: usize, declares: &'a str, redirected: bool) -> Bail<bool> {
+        let start = self.pos;
+        let mark = self.mark();
+        self.name();
+        let end = self.pos;
+        let name = &self.text[start..end];
+        if !is_variable(name) {
+            self.pos = start;
+            return Ok(false);
         }
-        lines.reverse();
-        facts::first_sentence(&lines.join(" "))
-    }
-
-    /// Whether token `index` opens a `$(` substitution (adjacent puncts).
-    fn subst_ahead(&self, index: usize) -> bool {
-        if !self.is_punct(index, b'$') {
-            return false;
+        let element = self.at(0) == Some(b'[');
+        if element {
+            self.subscript()?;
         }
-        let open = self.sig(index + 1);
-        self.is_punct(open, b'(') && self.toks[open].start == self.toks[index].end
-    }
-
-    /// A `$(...)` command substitution at the cursor (or a `$((...))` arithmetic
-    /// expansion when the second paren is adjacent).
-    fn subst(&mut self) -> ParseResult<()> {
-        let dollar = self.peek();
-        self.pos = dollar + 1;
-        let open = self.expect_punct(b'(')?;
-        let second = self.peek();
-        if self.is_punct(second, b'(') && self.toks[second].start == self.toks[open].end {
-            self.pos = second + 1;
-            return self.arithmetic_tail();
+        if !self.eat("=") && !self.eat("+=") {
+            self.back(&mark);
+            return Ok(false);
         }
-        self.enter()?;
-        self.list(&[], b")", false)?;
-        self.expect_punct(b')')?;
-        self.leave();
-        Ok(())
-    }
-
-    /// A backtick substitution at the cursor.
-    fn backtick(&mut self) -> ParseResult<()> {
-        let open = self.peek();
-        self.pos = open + 1;
-        self.enter()?;
-        self.in_backtick = true;
-        self.list(&[], b"`", false)?;
-        self.expect_punct(b'`')?;
-        self.in_backtick = false;
-        self.leave();
-        Ok(())
-    }
-
-    /// A double-quoted string at the cursor (the opening-quote punct is current).
-    fn string_consume(&mut self) -> ParseResult<()> {
-        let open = self.peek();
-        self.pos = open + 1;
-        loop {
-            let index = self.peek();
-            if self.at_end(index) {
+        if element || declares == "let" {
+            self.log.written.push(name);
+            self.read_name(start, end, start, false);
+        } else {
+            self.log.assigned.push(name);
+            self.set(command, declares, start, name, true);
+        }
+        if self.at(0) == Some(b'(') {
+            if redirected {
                 return Err(());
             }
-            if self.is_punct(index, b'"') {
-                self.pos = index + 1;
+            self.array()?;
+        } else {
+            self.word(Mode::Argument)?;
+        }
+        Ok(true)
+    }
+
+    /// `(1 "2" [3]=4)`
+    fn array(&mut self) -> Bail<()> {
+        self.pos += 1;
+        loop {
+            self.linebreak()?;
+            if self.eat(")") {
                 return Ok(());
             }
-            if self.subst_ahead(index) {
-                self.subst()?;
-            } else if self.is_punct(index, b'`') {
-                self.backtick()?;
-            } else {
-                self.pos = index + 1;
+            if self.at(0) == Some(b'[') {
+                let mark = self.mark();
+                self.subscript()?;
+                if self.eat("=") || self.eat("+=") {
+                    self.word(Mode::Argument)?;
+                    continue;
+                }
+                self.back(&mark);
             }
+            self.needed(Mode::Argument)?;
         }
     }
+}
 
-    /// Skips a `((...))` arithmetic command at the cursor (its first `(` is current).
-    fn arithmetic(&mut self) -> ParseResult<()> {
-        self.pos = self.peek() + 1;
-        self.expect_punct(b'(')?;
-        self.arithmetic_tail()
-    }
+// ---- facts ----
 
-    /// The `for ((init; cond; step))` header at the cursor (its first `(` is current):
-    /// records the init segment's variable, then skips to the closing `))`.
-    fn arithmetic_for(&mut self) -> ParseResult<()> {
-        self.pos = self.peek() + 1;
-        self.expect_punct(b'(')?;
-        let mut first = true;
-        loop {
-            let index = self.peek();
-            if self.at_end(index) {
-                return Err(());
-            }
-            if self.is_punct(index, b';') {
-                break;
-            }
-            if first && self.toks[index].kind == Bk::Word {
-                if let Some(name) = assignment_name(self.text(index)) {
-                    self.assigned.push(name.to_owned());
-                } else if let Some(name) = leading_name(self.text(index)) {
-                    self.assigned.push(name.to_owned());
-                }
-                first = false;
-            }
-            if self.subst_ahead(index) {
-                self.subst()?;
-            } else {
-                self.pos = index + 1;
-            }
-        }
-        self.arithmetic_tail()
-    }
-
-    /// Skips the rest of an arithmetic region after `((`, through the closing `))`.
-    fn arithmetic_tail(&mut self) -> ParseResult<()> {
-        self.enter()?;
-        let mut depth = 1u32;
-        loop {
-            let index = self.peek();
-            if self.at_end(index) {
-                return Err(());
-            }
-            if self.is_punct(index, b'(') {
-                depth += 1;
-                self.pos = index + 1;
-            } else if self.is_punct(index, b')') {
-                if depth == 1 {
-                    let close = self.sig(index + 1);
-                    if self.is_punct(close, b')') && self.toks[close].start == self.toks[index].end
-                    {
-                        self.pos = close + 1;
-                        self.leave();
-                        return Ok(());
-                    }
-                    return Err(());
-                }
-                depth -= 1;
-                self.pos = index + 1;
-            } else if self.subst_ahead(index) {
-                self.subst()?;
-            } else if self.is_punct(index, b'`') {
-                self.backtick()?;
-            } else {
-                self.pos = index + 1;
-            }
-        }
-    }
-
-    /// Skips a `[[ ... ]]` test body (the `[[` word is already consumed).
-    fn test_skip(&mut self) -> ParseResult<()> {
-        loop {
-            let index = self.peek();
-            if self.at_end(index) {
-                return Err(());
-            }
-            if self.is_word(index, "]]") {
-                self.pos = index + 1;
-                return Ok(());
-            }
-            if self.subst_ahead(index) {
-                self.subst()?;
-            } else if self.is_punct(index, b'`') {
-                self.backtick()?;
-            } else {
-                self.pos = index + 1;
-            }
-        }
-    }
-
-    /// Whether a redirect `<file`/`>file` or a digit-fd redirect starts at `index`.
-    fn redirect_start(&self, index: usize) -> bool {
-        if self.at_end(index) {
-            return false;
-        }
-        if matches!(self.toks[index].kind, Bk::Punct(b'<') | Bk::Punct(b'>')) {
-            return true;
-        }
-        if self.toks[index].kind == Bk::Word
-            && self.text(index).bytes().all(|b| b.is_ascii_digit())
-            && !self.text(index).is_empty()
-        {
-            let next = self.sig(index + 1);
-            return (self.is_punct(next, b'<') || self.is_punct(next, b'>'))
-                && self.toks[next].start == self.toks[index].end;
-        }
-        false
-    }
-
-    /// Consumes trailing redirects; returns the last target end byte when any were taken.
-    fn redirects(&mut self) -> ParseResult<Option<usize>> {
-        let mut last = None;
-        loop {
-            let index = self.peek();
-            if self.redirect_start(index) {
-                last = Some(self.consume_redirect()?);
-            } else {
-                break;
-            }
-        }
-        Ok(last)
-    }
-
-    /// One redirect at the cursor: optional fd, operator puncts, one target word
-    /// chain. Heredocs (`<<`, `<<-`) bail.
-    fn consume_redirect(&mut self) -> ParseResult<usize> {
-        let mut index = self.peek();
-        if !self.at_end(index)
-            && self.toks[index].kind == Bk::Word
-            && self.text(index).bytes().all(|b| b.is_ascii_digit())
-        {
-            self.pos = index + 1;
-            index = self.peek();
-        }
-        // Process substitution target (`cmd <(other)`): the operator is `<` or `>`
-        // directly before `(`.
-        if (self.is_punct(index, b'<') || self.is_punct(index, b'>'))
-            && self.is_punct(self.sig(index + 1), b'(')
-            && self.toks[self.sig(index + 1)].start == self.toks[index].end
-        {
-            let open = self.sig(index + 1);
-            self.pos = open + 1;
-            self.enter()?;
-            self.list(&[], b")", false)?;
-            self.expect_punct(b')')?;
-            self.leave();
-            return Ok(self.token_end(self.pos - 1));
-        }
-        let mut ops: Vec<u8> = Vec::new();
-        loop {
-            let at = self.peek();
-            // A process substitution as the target (`< <(cmd)`) is not more operators.
-            if !ops.is_empty()
-                && (self.is_punct(at, b'<') || self.is_punct(at, b'>'))
-                && self.is_punct(self.sig(at + 1), b'(')
-                && self.toks[self.sig(at + 1)].start == self.toks[at].end
-            {
-                break;
-            }
-            if matches!(self.toks.get(at).map(|t| t.kind), Some(Bk::Punct(b)) if matches!(b, b'<' | b'>' | b'&'))
-            {
-                if let Bk::Punct(byte) = self.toks[at].kind {
-                    ops.push(byte);
-                }
-                self.pos = at + 1;
-            } else {
-                break;
-            }
-        }
-        if ops.is_empty() {
-            return Err(());
-        }
-        if ops.len() >= 2 && ops[0] == b'<' && ops[1] == b'<' && ops.get(2) != Some(&b'<') {
-            // Heredoc: an adjacent `-` is the strip-tabs operator, then the delimiter.
-            let dash = self.peek();
-            if self.toks.get(dash).map(|t| t.kind) == Some(Bk::Word)
-                && self.text(dash) == "-"
-                && self.toks[dash].start == self.toks[dash - 1].end
-            {
-                self.pos = dash + 1;
-            }
-        }
-        let target = self.peek();
-        if (self.is_punct(target, b'<') || self.is_punct(target, b'>'))
-            && self.is_punct(self.sig(target + 1), b'(')
-            && self.toks[self.sig(target + 1)].start == self.toks[target].end
-        {
-            let open = self.sig(target + 1);
-            self.pos = open + 1;
-            self.enter()?;
-            self.list(&[], b")", false)?;
-            self.expect_punct(b')')?;
-            self.leave();
-            return Ok(self.token_end(self.pos - 1));
-        }
-        if self.at_end(target)
-            || self.toks[target].kind == Bk::Newline
-            || matches!(
-                self.toks[target].kind,
-                Bk::Punct(b';' | b'|' | b'&' | b')' | b'(')
-            )
-        {
-            return Err(());
-        }
-        let (_, end_tok) = self.word_chain(false)?;
-        Ok(self.token_end(end_tok - 1))
-    }
-
-    /// One argument group at the cursor: adjacent word-ish tokens (words, quoted
-    /// strings, expansions, substitutions). Returns the group's token range.
-    fn word_chain(&mut self, allow_array: bool) -> ParseResult<(usize, usize)> {
-        let first = self.peek();
-        self.pos = first;
-        self.chain_token(allow_array)?;
-        loop {
-            let next = self.pos;
-            if next >= self.toks.len() {
-                break;
-            }
-            let token = &self.toks[next];
-            let prev_end = self.toks[self.pos - 1].end;
-            if token.start != prev_end {
-                break;
-            }
-            match token.kind {
-                Bk::Word | Bk::RawStr | Bk::AnsiStr | Bk::Var | Bk::Punct(b'"') => {
-                    self.chain_token(false)?;
-                }
-                Bk::Punct(b'$') if self.subst_ahead(next) => self.subst()?,
-                Bk::Punct(b'`') if !self.in_backtick => self.backtick()?,
-                _ => break,
-            }
-        }
-        Ok((first, self.pos))
-    }
-
-    /// Consumes one chain token at the cursor.
-    fn chain_token(&mut self, allow_array: bool) -> ParseResult<()> {
-        let index = self.peek();
-        if self.at_end(index) {
-            return Err(());
-        }
-        match self.toks[index].kind {
-            Bk::Word | Bk::RawStr | Bk::AnsiStr | Bk::Var => {
-                self.pos = index + 1;
-                Ok(())
-            }
-            Bk::Punct(b'"') => self.string_consume(),
-            Bk::Punct(b'$') if self.subst_ahead(index) => self.subst(),
-            Bk::Punct(b'`') => self.backtick(),
-            Bk::Punct(b'(') if allow_array => {
-                self.pos = index + 1;
-                self.enter()?;
-                self.array_body()?;
-                self.leave();
-                Ok(())
-            }
-            _ => Err(()),
-        }
-    }
-
-    /// The inside of an array assignment after `(`: elements to the matching `)`.
-    fn array_body(&mut self) -> ParseResult<()> {
-        loop {
-            let index = self.peek();
-            if self.at_end(index) {
-                return Err(());
-            }
-            if self.is_punct(index, b')') {
-                self.pos = index + 1;
-                return Ok(());
-            }
-            if self.subst_ahead(index) {
-                self.subst()?;
-            } else if self.is_punct(index, b'`') {
-                self.backtick()?;
-            } else if self.is_punct(index, b'(') {
-                return Err(());
-            } else {
-                self.pos = index + 1;
-            }
-        }
-    }
-
-    /// Consumes the value after an assignment word at `eq_tok` (adjacent chains,
-    /// an array literal right after `=`/`+=`).
-    fn assignment_value(&mut self, eq_tok: usize) -> ParseResult<()> {
-        self.pos = eq_tok + 1;
-        let next = self.pos;
-        if next < self.toks.len()
-            && self.toks[next].kind == Bk::Punct(b'(')
-            && self.toks[next].start == self.toks[eq_tok].end
-        {
-            self.pos = next + 1;
-            self.enter()?;
-            self.array_body()?;
-            self.leave();
-            return Ok(());
-        }
-        // Adjacent continuation tokens belong to the value.
-        loop {
-            let at = self.pos;
-            if at >= self.toks.len() {
-                return Ok(());
-            }
-            let token = &self.toks[at];
-            if token.start != self.toks[at - 1].end {
-                return Ok(());
-            }
-            match token.kind {
-                Bk::Word | Bk::RawStr | Bk::AnsiStr | Bk::Var | Bk::Punct(b'"') => {
-                    self.chain_token(false)?;
-                }
-                Bk::Punct(b'$') if self.subst_ahead(at) => self.subst()?,
-                Bk::Punct(b'`') => self.backtick()?,
-                _ => return Ok(()),
-            }
-        }
-    }
-
-    // The grammar owns conditional and isolated source events. A plain
-    // function body or brace group already has an exact owner on the skim path.
-    fn needs_shell_scope(&self, token: usize) -> bool {
-        self.depth != self.plain_depth
-            || token
-                .checked_sub(1)
-                .is_some_and(|prev| matches!(self.toks[prev].kind, Bk::Punct(b'&' | b'|')))
-    }
-
-    fn ends_in_pipeline(&self) -> bool {
-        matches!(
-            self.toks.get(self.peek()).map(|tok| tok.kind),
-            Some(Bk::Punct(b'|' | b'&'))
-        )
-    }
-
-    /// A simple command: assignment prefixes, an optional name word, arguments and
-    /// redirects to the next separator.
-    fn simple_command(&mut self) -> ParseResult<()> {
-        let mut cmd_name: Option<(&str, usize, u32)> = None;
-        // Assignment prefixes (the command may consist of assignments alone).
-        loop {
-            let index = self.peek();
-            if self.at_end(index) || self.toks[index].kind != Bk::Word {
-                break;
-            }
-            let Some(name) = assignment_name(self.text(index)) else {
-                break;
-            };
-            let owned = name.to_owned();
-            self.assigned.push(owned);
-            self.assignment_value(index)?;
-            let next = self.peek();
-            if self.at_end(next)
-                || self.toks[next].kind == Bk::Newline
-                || matches!(
-                    self.toks[next].kind,
-                    Bk::Punct(b';' | b'&' | b'|' | b')' | b'}')
-                )
-            {
-                self.redirects()?;
-                return Ok(());
-            }
-            if self.redirect_start(next) {
-                self.consume_redirect()?;
-                return Ok(());
-            }
-        }
-        let mut trap_pending = false;
-        if cmd_name.is_none() {
-            // Redirects may precede the name.
-            while self.redirect_start(self.peek()) {
-                self.consume_redirect()?;
-            }
-            let name_tok = self.peek();
-            if self.at_end(name_tok) {
-                return Err(());
-            }
-            match self.toks[name_tok].kind {
-                Bk::Word | Bk::RawStr | Bk::Var | Bk::Punct(b'"') => {
-                    let (_, end) = self.word_chain(false)?;
-                    let start = self.toks[name_tok].start as usize;
-                    let word = &self.src[start..self.token_end(end - 1)];
-                    if word == "getopts" || word == "coproc" {
-                        return Err(());
-                    }
-                    if matches!(
-                        word,
-                        "then" | "else" | "elif" | "fi" | "do" | "done" | "esac"
-                    ) {
-                        return Err(());
-                    }
-                    cmd_name = Some((word, name_tok, self.token_line(name_tok)));
-                    trap_pending = word == "trap";
-                    if DECLARATION_COMMANDS.contains(&word) {
-                        return self.declaration_args();
-                    }
-                }
-                Bk::AnsiStr => {
-                    self.pos = name_tok + 1;
-                }
-                Bk::Punct(b'$') if self.subst_ahead(name_tok) => {
-                    self.subst()?;
-                }
-                Bk::Punct(b'$') => {
-                    self.pos = name_tok + 1;
-                }
-                Bk::Punct(b'`') => {
-                    self.backtick()?;
-                }
-                _ => return Err(()),
-            }
-        }
-        let mut first_group: Option<(usize, usize)> = None;
-        loop {
-            let index = self.peek();
-            if self.at_end(index) {
-                break;
-            }
-            match self.toks[index].kind {
-                Bk::Comment => {
-                    self.pos = index + 1;
-                }
-                Bk::Newline | Bk::Punct(b';' | b'&' | b'|') => break,
-                Bk::Punct(b')' | b'}' | b'`') => break,
-                Bk::Punct(b'<') | Bk::Punct(b'>') => {
-                    self.consume_redirect()?;
-                }
-                Bk::Punct(b'$') if self.subst_ahead(index) => {
-                    let start_tok = index;
-                    self.subst()?;
-                    if first_group.is_none() {
-                        first_group = Some((start_tok, self.pos));
-                    }
-                }
-                Bk::Punct(b'(') | Bk::Punct(b'{') => return Err(()),
-                Bk::Word | Bk::RawStr | Bk::AnsiStr | Bk::Var | Bk::Punct(b'"') => {
-                    if self.redirect_start(index) {
-                        self.consume_redirect()?;
-                        continue;
-                    }
-                    let (g0, g1) = self.word_chain(false)?;
-                    if first_group.is_none() {
-                        first_group = Some((g0, g1));
-                    }
-                }
-                Bk::Punct(_) => {
-                    self.pos = index + 1;
-                }
-            }
-        }
-        if let Some((word, tok, line)) = &cmd_name {
-            self.refs.push(RawRef {
-                name: (*word).to_owned(),
-                byte: self.toks[*tok].start as usize,
-                line: *line,
-            });
-        }
-        if let Some((word, token, _)) = cmd_name
-            && matches!(word, "source" | "." | "\\." | "load")
-            && first_group.is_some_and(|(first, end)| {
-                let arg = &self.src[self.toks[first].start as usize..self.token_end(end - 1)];
-                !arg.starts_with('/') && (!arg.contains(['$', '`']) || arg.contains('/'))
-            })
-        {
-            if self.needs_shell_scope(token) || self.ends_in_pipeline() {
-                return Err(());
-            }
-            self.source_commands += 1;
-        }
-        if trap_pending
-            && let Some((g0, _)) = first_group
-            && let Some(action) = self.literal_action(g0)
-        {
-            self.traps.push((action, self.token_line(g0)));
-        }
-        Ok(())
-    }
-
-    /// Arguments of a declaration command (`local`, `export`, `mapfile`, ...):
-    /// option words are skipped, every name word or assignment names a variable.
-    fn declaration_args(&mut self) -> ParseResult<()> {
-        loop {
-            let index = self.peek();
-            if self.at_end(index) {
-                return Ok(());
-            }
-            match self.toks[index].kind {
-                Bk::Comment => {
-                    self.pos = index + 1;
-                }
-                Bk::Newline => return Ok(()),
-                Bk::Punct(b';' | b'&' | b'|' | b')' | b'}' | b'`') => return Ok(()),
-                Bk::Punct(b'<') | Bk::Punct(b'>') => {
-                    self.consume_redirect()?;
-                }
-                Bk::Punct(b'$') if self.subst_ahead(index) => {
-                    self.subst()?;
-                }
-                Bk::Word => {
-                    if self.redirect_start(index) {
-                        self.consume_redirect()?;
-                        continue;
-                    }
-                    let word = self.text(index);
-                    if let Some(name) = assignment_name(word) {
-                        let owned = name.to_owned();
-                        self.assigned.push(owned);
-                        self.assignment_value(index)?;
-                    } else if word.starts_with('-') || word.starts_with('+') {
-                        self.pos = index + 1;
-                    } else {
-                        if shell_variable(word) {
-                            self.assigned.push(word.to_owned());
-                        }
-                        self.pos = index + 1;
-                        // A following adjacent value chain (`x="v"` already handled
-                        // as an assignment word; a bare name may still carry one).
-                        let next = self.pos;
-                        if next < self.toks.len()
-                            && self.toks[next].start == self.toks[index].end
-                            && matches!(
-                                self.toks[next].kind,
-                                Bk::Word | Bk::RawStr | Bk::AnsiStr | Bk::Var | Bk::Punct(b'"')
-                            )
-                        {
-                            self.word_chain(false)?;
-                        }
-                    }
-                }
-                Bk::RawStr | Bk::AnsiStr | Bk::Var | Bk::Punct(b'"') => {
-                    self.word_chain(false)?;
-                }
-                Bk::Punct(_) => {
-                    self.pos = index + 1;
-                }
-            }
-        }
-    }
-
-    /// The literal trap action of the argument group starting at token `g0`, under
-    /// the engine's `literal_value` rules for words and quoted strings.
-    fn literal_action(&self, g0: usize) -> Option<String> {
-        match self.toks[g0].kind {
-            Bk::Word => {
-                let text = self.text(g0);
-                if text
-                    .bytes()
-                    .any(|b| matches!(b, b'$' | b'`' | b'\\' | b'"' | b'\''))
-                {
-                    None
-                } else {
-                    Some(text.to_owned())
-                }
-            }
-            Bk::RawStr => {
-                let text = self.text(g0);
-                text.strip_prefix('\'')
-                    .and_then(|rest| rest.strip_suffix('\''))
-                    .filter(|inner| !inner.contains('\''))
-                    .map(ToOwned::to_owned)
-            }
-            Bk::Punct(b'"') => {
-                let start = self.toks[g0].start as usize;
-                // Find this string's closing quote token.
-                let mut index = g0 + 1;
-                while index < self.toks.len() && !self.is_punct(index, b'"') {
-                    index += 1;
-                }
-                if index >= self.toks.len() {
-                    return None;
-                }
-                let end = self.toks[index].end as usize;
-                let slice = self.src.get(start..end)?;
-                let inner = slice.strip_prefix('"')?.strip_suffix('"')?;
-                if inner.bytes().any(|b| matches!(b, b'$' | b'`' | b'\\')) {
-                    None
-                } else {
-                    Some(inner.to_owned())
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// File doc: the leading comment block (a shebang line never contributes).
-    fn file_doc(&self) -> String {
-        let mut lines: Vec<String> = Vec::new();
-        for token in &self.toks {
-            match token.kind {
-                Bk::Newline => continue,
-                Bk::Comment => {
-                    let text = &self.src[token.start as usize..token.end as usize];
-                    if !text.starts_with("#!") {
-                        lines.push(super::strip_comment(text));
-                    }
-                }
-                _ => break,
-            }
-        }
-        facts::clip_space(&lines.join(" "), 400)
-    }
-
-    fn assemble(mut self, _path: &str, hooks: &Hooks) -> Parsed {
-        let src = self.src;
-        let mut defs = std::mem::take(&mut self.defs);
-        defs.sort_by(|a, b| {
-            (a.start, std::cmp::Reverse(a.end)).cmp(&(b.start, std::cmp::Reverse(b.end)))
-        });
-        let ranges: Vec<(usize, usize)> = defs.iter().map(|def| (def.start, def.end)).collect();
-        let mut line_starts: Vec<usize> = vec![0];
-        for (index, byte) in src.as_bytes().iter().enumerate() {
-            if *byte == b'\n' {
-                line_starts.push(index + 1);
-            }
-        }
-        let line_at = |byte: usize| -> u32 {
-            line_starts.partition_point(|&start| start <= byte.min(src.len())) as u32
-        };
-        let scope_of = |position: usize| -> Option<usize> {
-            let mut best: Option<usize> = None;
-            for (index, &(start, end)) in ranges
-                [..ranges.partition_point(|&(start, _)| start <= position)]
-                .iter()
-                .enumerate()
-            {
-                if start <= position && position < end {
-                    let better = match best {
-                        None => true,
-                        Some(current) => {
-                            let (cs, ce) = ranges[current];
-                            (end - start) < (ce - cs)
-                                || ((end - start) == (ce - cs) && index > current)
-                        }
-                    };
-                    if better {
-                        best = Some(index);
-                    }
-                }
-            }
-            best
-        };
-        let mut symbols: Vec<Symbol> = Vec::with_capacity(defs.len());
-        let mut stack: Vec<usize> = Vec::new();
-        for (index, def) in defs.iter().enumerate() {
-            while let Some(&top) = stack.last() {
-                if ranges[top].0 <= def.start && def.end <= ranges[top].1 && top != index {
+/// The shell that a `source` or a function definition acts on, by what stands around it.
+fn site(shell: &Shell<'_>, byte: u32, owner: Option<u32>, definition: bool) -> BashSite {
+    let log = &shell.log;
+    let mut site = BashSite {
+        byte,
+        owner,
+        ..BashSite::default()
+    };
+    let mut frame = if definition {
+        log.defs
+            .binary_search_by_key(&byte, |def| def.start)
+            .ok()
+            .and_then(|index| log.defs[index].frame)
+    } else {
+        log.calls
+            .binary_search_by_key(&byte, |call| call.start)
+            .ok()
+            .and_then(|index| log.calls[index].frame)
+    };
+    while let Some(index) = frame {
+        let around = &log.frames[index as usize];
+        match around.around {
+            Around::Function => break,
+            Around::Branch => site.conditional = true,
+            Around::Shell | Around::Command => {
+                if around.end.is_some() {
+                    site.end = around.end;
                     break;
                 }
-                stack.pop();
+                site.conditional |= around.conditional;
+                if around.background.is_some() {
+                    site.end = around.background;
+                    break;
+                }
             }
-            let parent = stack.last().copied();
-            stack.push(index);
-            let raw = &src[def.start..def.body_start.min(src.len())];
-            let header = engine::tidy_brackets(&facts::normalize_space(raw));
-            let header = header
-                .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
-                .trim_end_matches(" =")
-                .to_owned();
-            let signature = facts::clip(&engine::compact_parameters(&header, &def.name, 160), 160);
-            symbols.push(Symbol {
-                kind: Some(SymKind::Fn),
-                name: def.name.clone().into(),
-                parent: parent.and_then(|p| u32::try_from(p).ok()),
-                owner: "".into(),
-                line: line_at(def.start),
-                end_line: line_at(
-                    if def.end > def.start && src.as_bytes().get(def.end - 1) == Some(&b'\n') {
-                        def.end
-                    } else {
-                        def.end.saturating_sub(1).max(def.start)
-                    },
-                ),
-                signature: signature.into(),
-                doc: def.doc.clone().into(),
-                terms: String::new().into(),
-                exported: true,
-                flags: 0,
-            });
         }
-        let local_functions: HashSet<&str> = symbols
-            .iter()
-            .filter(|symbol| symbol.kind() == SymKind::Fn)
-            .map(|symbol| &*symbol.name)
-            .collect();
-        let mut refs: Vec<Ref> = Vec::new();
-        for raw in &self.refs {
-            if (hooks.builtin)(&raw.name) && !local_functions.contains(raw.name.as_str()) {
-                continue;
-            }
-            refs.push(Ref {
-                kind: RefKind::Call,
-                name: raw.name.clone().into(),
-                qualifier: None,
-                scope: scope_of(raw.byte).and_then(|s| u32::try_from(s).ok()),
-                line: raw.line,
-                arity: facts::NO_ARITY,
-                byte: u32::try_from(raw.byte).unwrap_or(facts::NO_BYTE),
-            });
+        frame = around.outer;
+    }
+    site
+}
+
+/// The comment lines right above a function.
+fn doc(shell: &Shell<'_>, def: &RawDef<'_>, lines: &Lines) -> String {
+    let source = shell.text.as_bytes();
+    let mut next = def.start as usize;
+    let mut expected = lines.of(next);
+    let mut found: Vec<String> = Vec::new();
+    for &(start, end) in shell.log.comments[..def.comments].iter().rev() {
+        let (start, end) = (start as usize, end as usize);
+        let line = lines.of(start);
+        if line + 1 < expected || !source[end..next].trim_ascii().is_empty() {
+            break;
         }
-        refs.sort_by(|a, b| {
-            (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
-                b.line,
-                &b.name,
-                b.kind,
-                &b.qualifier,
-                b.scope,
-                b.byte,
-            ))
+        let text = &shell.text[start..end];
+        if !engine::trails_code(source, start, line, expected)
+            && !(start == 0 && text.starts_with("#!"))
+        {
+            found.push(super::strip_comment(text));
+        }
+        expected = line;
+        next = start;
+    }
+    found.reverse();
+    facts::first_sentence(&found.join(" "))
+}
+
+/// The comments in front of the first command.
+fn file_doc(shell: &Shell<'_>) -> String {
+    let mut found: Vec<String> = Vec::new();
+    let mut behind = 0;
+    for &(start, end) in &shell.log.comments {
+        let (start, end) = (start as usize, end as usize);
+        if !shell.text.as_bytes()[behind..start].trim_ascii().is_empty() {
+            break;
+        }
+        let text = &shell.text[start..end];
+        if !text.starts_with("#!") {
+            found.push(super::strip_comment(text));
+        }
+        behind = end;
+    }
+    facts::clip_space(&found.join(" "), 400)
+}
+
+fn assemble(shell: &Shell<'_>, hooks: &Hooks) -> Parsed {
+    let text = shell.text;
+    let log = &shell.log;
+    let lines = Lines::new(text);
+    let mut symbols: Vec<Symbol> = Vec::with_capacity(log.defs.len());
+    let mut spans = Vec::with_capacity(log.defs.len());
+    let mut functions: FastSet<&str> = FastSet::default();
+    for def in &log.defs {
+        let (start, end) = (def.start as usize, def.end as usize);
+        spans.push((start, end));
+        functions.insert(def.name);
+        let raw = facts::normalize_space(&text[start..def.body as usize]);
+        let header = engine::tidy_brackets(&raw);
+        let header = header
+            .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
+            .trim_end_matches(" =");
+        let signature = engine::compact_parameters(header, def.name, 160);
+        symbols.push(Symbol {
+            kind: Some(SymKind::Fn),
+            name: def.name.into(),
+            parent: def.owner,
+            line: lines.of(start),
+            end_line: lines.of(end.saturating_sub(1).max(start)),
+            signature: facts::clip(&signature, 160).into(),
+            doc: doc(shell, def, &lines).into(),
+            exported: true,
+            ..Symbol::default()
         });
-        let assigned: HashSet<&str> = self.assigned.iter().map(String::as_str).collect();
-        let mut envs: Vec<EnvRead> = Vec::new();
-        for token in &self.toks {
-            if token.kind != Bk::Var {
-                continue;
-            }
-            let name = &src[token.name_start as usize..token.name_end as usize];
-            if name.is_empty() || assigned.contains(name) {
-                continue;
-            }
+    }
+    let mut refs: Vec<Ref> = Vec::with_capacity(log.calls.len());
+    for call in &log.calls {
+        let name = &text[call.start as usize..call.end as usize];
+        if (hooks.builtin)(name) && !functions.contains(name) {
+            continue;
+        }
+        refs.push(Ref {
+            kind: RefKind::Call,
+            name: name.into(),
+            qualifier: None,
+            scope: call.owner,
+            line: lines.of(call.start as usize),
+            arity: NO_ARITY,
+            byte: call.start,
+        });
+    }
+    refs.sort_by(|a, b| {
+        (a.line, &a.name, a.scope, a.byte).cmp(&(b.line, &b.name, b.scope, b.byte))
+    });
+    let assigned: FastSet<&str> = log.assigned.iter().copied().collect();
+    let mut envs: Vec<EnvRead> = Vec::new();
+    for read in log.reads.iter().filter(|read| read.expansion) {
+        let name = &text[read.start as usize..read.end as usize];
+        if is_environment(name) && !assigned.contains(name) {
             envs.push(EnvRead {
                 name: name.into(),
-                scope: scope_of(token.start as usize).and_then(|s| u32::try_from(s).ok()),
-                line: token.line,
+                scope: read.owner,
+                line: lines.of(read.at as usize),
                 access: EnvAccess::Read,
             });
         }
-        envs.sort_by(|a, b| {
-            (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
-        });
-        let doc = self.file_doc();
-        Parsed {
-            facts: Facts {
-                doc,
-                coverage: Coverage::Complete,
-                symbols,
-                refs,
-                envs,
-                ..Facts::default()
-            },
-            spans: ranges,
-            identities: Vec::new(),
-            incomplete: false,
-        }
     }
-}
-
-/// Declaration-command names whose name arguments are variable assignments.
-const DECLARATION_COMMANDS: &[&str] = &["declare", "export", "local", "readonly", "typeset"];
-
-/// Whether `text` is a plain shell variable name.
-pub(super) fn shell_variable(text: &str) -> bool {
-    let mut bytes = text.bytes();
-    matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// The variable name of an assignment word (`name=...` / `name+=...`), if any.
-pub(super) fn assignment_name(text: &str) -> Option<&str> {
-    let eq = text.find('=')?;
-    let name = text[..eq].strip_suffix('+').unwrap_or(&text[..eq]);
-    if shell_variable(name) {
-        Some(name)
-    } else {
-        None
-    }
-}
-
-/// The leading name of an arithmetic word (`i++`, `i` before an operator).
-fn leading_name(text: &str) -> Option<&str> {
-    let end = text
-        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        .unwrap_or(text.len());
-    let name = &text[..end];
-    if shell_variable(name) {
-        Some(name)
-    } else {
-        None
+    envs.sort_by(|a, b| {
+        (a.line, &a.name, a.scope, a.access).cmp(&(b.line, &b.name, b.scope, b.access))
+    });
+    Parsed {
+        facts: Facts {
+            doc: file_doc(shell),
+            coverage: Coverage::Complete,
+            symbols,
+            refs,
+            envs,
+            ..Facts::default()
+        },
+        spans,
+        identities: Vec::new(),
+        incomplete: false,
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod differential_oracle {
+    use super::super::support::{first_difference, mutations_agree, probe};
+    use super::is_environment;
+    use crate::domain::facts::{RefKind, SymKind};
     use crate::domain::filetype::FileType;
     use crate::extract::engine::{self, Parsed};
+    use crate::extract::lang::{self, bash};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
 
-    fn engine_parsed_bash(path: &str, source: &[u8]) -> Result<Parsed, String> {
+    /// What the dispatch hands to both paths.
+    fn prepared(path: &str, source: &[u8]) -> Vec<u8> {
+        let bats = path
+            .ends_with(".bats")
+            .then(|| bash::BatsSource::prepare(source))
+            .flatten()
+            .map(|bats| bats.bytes);
+        let source = bats.unwrap_or_else(|| source.to_vec());
+        bash::unescape_source_commands(&source).unwrap_or(source)
+    }
+
+    fn read(path: &str, source: &[u8]) -> Option<Parsed> {
+        super::extract(path, source, false, true, &bash::PACK.hooks)
+    }
+
+    /// Whether bash itself takes the script, or `None` without a bash from this decade.
+    fn bash_takes(source: &[u8]) -> Option<bool> {
+        static KNOWN: OnceLock<bool> = OnceLock::new();
+        let known = KNOWN.get_or_init(|| {
+            Command::new("bash")
+                .args(["-c", "(( BASH_VERSINFO[0] >= 5 ))"])
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        if !known {
+            return None;
+        }
+        let takes = |options: &[&str]| -> Option<bool> {
+            let mut child = Command::new("bash")
+                .args(options)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            // Bash may stop reading at the first mistake.
+            let _ = child.stdin.take()?.write_all(source);
+            Some(child.wait().ok()?.success())
+        };
+        let zsh = || {
+            let mut child = Command::new("zsh")
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let _ = child.stdin.take()?.write_all(source);
+            Some(child.wait().ok()?.success())
+        };
+        Some(takes(&["-n"])? || takes(&["-O", "extglob", "-n"])? || zsh().unwrap_or(true))
+    }
+
+    /// The facts are equal, or the grammar rejects a script that bash takes.
+    fn check(path: &str, source: &[u8]) -> Result<bool, String> {
+        let source = prepared(path, source);
+        let Some(parsed) = read(path, &source) else {
+            return Ok(false);
+        };
         let (pack, language, query) =
-            crate::extract::lang::lookup_for_source(FileType::Bash, path, Some(source))
-                .ok_or_else(|| "Bash pack".to_owned())?;
-        let post: engine::PostParse = crate::extract::lang::bash::post_parse;
-        Ok(engine::extract_with_post_parse(
+            lang::lookup_for_source(FileType::Bash, path, Some(&source)).ok_or("no Bash pack")?;
+        let mut stated = engine::extract_with_post_parse(
             &language,
             query,
             &pack.hooks,
             path,
-            source,
+            &source,
             false,
-            &[post],
-        ))
+            &[bash::post_parse, crate::extract::sql::post_parse],
+        );
+        // The dispatch keeps only these.
+        stated.facts.envs.retain(|env| is_environment(&env.name));
+        if stated.facts.coverage != parsed.facts.coverage {
+            return if bash_takes(&source).unwrap_or(true) {
+                Ok(true)
+            } else {
+                Err("reads what bash rejects".to_owned())
+            };
+        }
+        first_difference(&parsed, &stated).map_or(Ok(true), Err)
     }
 
-    const BASH_MATCH_FIXTURES: &[&str] = &[
-        "f() { g; }\n",
-        "function f { g; }\n",
-        "function f() { g; }\n",
-        "# Doc line.\n# Second.\nf() { g; }\n",
-        "f() {\n  g() { h; }\n  g;\n}\n",
-        "f() ( g; )\n",
-        "my.func-1() { x; }\n",
-        "echo hi; ls\n",
-        "echo hi; mycmd arg\n",
-        "mycmd a b\nothercmd\n",
-        "FOO=bar mycmd x\n",
-        "x=1\ny+=2\nz=\n",
-        "local x=1\nexport y\ndeclare -r z=3\nreadonly w\n",
-        "for i in a b; do run $i; done\n",
-        "source foo.sh\n. bar.sh\nsource \"baz.sh\"\nsource 'qux.sh'\n",
-        "source $file.sh\nsource\n",
-        "source foo.sh arg1\n",
-        "echo $HOME ${USER} $1 $@ $? $$ $0 $# $- $! $*\n",
-        "echo ${arr[@]} ${#arr} ${x:-def} ${!pre*}\n",
-        "x=1\necho $x $y\n",
-        "echo \"$HOME\" '$HOME' pre${A}post\n",
-        "out=$(mycmd a); echo `othercmd`\n",
-        "mycmd | othercmd && third; fourth &\n",
-        "if mycmd; then runner; elif other; then third; else fourth; fi\n",
-        "while mycmd; do runner; done\nwhile read -r line; do echo \"$line\"; done < file\n",
-        "case $x in a) run1;; b|c) run2;; *) run3;; esac\n",
-        "[[ -n $x ]] && mycmd\n[[ $a == b* ]] || other\n",
-        "(( x = 1 + $(mycmd) ))\n",
-        "arr=(1 2 $(mycmd))\necho ${arr[0]}\n",
-        "mycmd >out.txt 2>&1 <in.txt\n",
-        "trap cleanup EXIT\ntrap 'on_err' ERR\ntrap - EXIT\n",
-        "cleanup() { echo done; }\ntrap cleanup EXIT\n",
-        "! mycmd\ntime other\nsudo mine\ncommand foo\n",
-        "\\echo hi\n'echo' hi\n\"echo\" hi\n",
-        "{ mycmd; other; }\n(mycmd; other)\n",
-        "f() { local x=1; mycmd \"$x\"; }\n",
-        "select opt in a b; do run $opt; done\n",
-        "mycmd $(othercmd $(thirdcmd))\n",
-        "case $x in --*) run;; esac\n",
-        "local x\ny=$x\ndeclare a=1\ntypeset b\nreadonly c\n",
-        "x=$y\necho $x\n",
-        "for i; do echo $i; done\n",
-        "echo ${#x} ${x#p} ${x/p/r} ${!x} ${x@Q} ${10} ${x:1:2} ${x-default}\n",
-        "echo $((x + y))\n",
-        "let x=1\nlet 'y = 2'\n",
-        "for ((i=0; i<3; i++)); do echo $i; done\n",
-        "printf -v out '%s' hi\necho $out\n",
-        "read a b\necho $a $b\n",
-        "mapfile -t arr < file\necho ${arr[0]}\n",
-        "cat <<EOF\nhello $name\nEOF\n",
-        "cat <<'EOF'\nhello $name\nEOF\n",
-        "f() { g; } >out.txt\n",
-        "f() { g; } 2>/dev/null\n",
-        "source a b c\n",
-        "source \"\"\n",
-        "$cmd arg\n${other} arg2\n",
-        "f() { trap cleanup EXIT; }\n",
-        "trap \"on_err\" ERR\ntrap 'echo hi' EXIT\ntrap -- cleanup EXIT\n",
-        "arr+=(x y)\necho $arr\n",
-        "f() {\n case $1 in\n --*) g;;\n esac\n}\ng() { h; }\n",
-        "echo $'ansi $x' \"loc $y\"\n",
-        "#! /bin/bash\n# File doc.\n# More.\n\nf() { g; }\n",
-        "\n\n# detached\n\nf() { g; }\n",
-        "f() { g; }; f\n",
-        "export -f f\n",
-        "echo {a,b} ~user *.txt\n",
-        "cmd <(other) >(third)\n",
-        "x=$(cmd) y=$((z + 1))\n",
-        "echo ${#x}\n",
-        "echo ${#arr}\n",
-        "echo ${#xy} ${#a1}\n",
-        "echo $10 $2x\n",
-        "mapfile arr\necho $arr\n",
-        "readarray -t arr <f\necho $arr\n",
-        "declare -A m\necho $m\n",
-        "echo $((x)) $(( $y + 1 ))\n",
-        "echo ${arr[0]} ${arr} ${arr[@]}\n",
-        "echo ${arr[@]} ${#arr}\n",
-        "echo ${x} ${#x}\n",
-        "echo ${arr[0]}\n",
-        "\\. foo.sh --no-use\n",
-        ". foo.sh --no-use\n",
-        "source foo.sh --flag\n",
-        "\\. \"$x.sh\" --no-use\n",
-        "source \"$x.sh\"\n",
-        "\\. \"$NVM_DIR/nvm.sh\" --no-use\n",
-        "echo hi\n\\. \"$NVM_DIR/nvm.sh\" --no-use\n",
-        "true\n\\. \"$NVM_DIR/nvm.sh\" --no-use\n",
-        "x=1\n\\. \"$NVM_DIR/nvm.sh\" --no-use\n",
-        "# comment\n\\. \"$NVM_DIR/nvm.sh\" --no-use\n",
-        "\n\\. \"$NVM_DIR/nvm.sh\" --no-use\n",
-        "\\. \"$NVM_DIR/nvm.sh\" --no-use\nsource zzz.sh\n",
-        "true\nsource a.sh b.sh\n",
-        "source a.sh b.sh\n",
-        "true\n. \"$NVM_DIR/nvm.sh\" --no-use\n",
-        "true\nsource \"$NVM_DIR/nvm.sh\" --no-use\n",
-        "true\nsource a.sh\n",
-        "true\n\\. foo.sh --no-use\n",
-        "true; \\. \"$x.sh\" --no-use\n",
-        "\\. --no-use\n",
-        "true\n\\. --no-use\n",
-        "case $x in 'a b') g;; esac\n",
-        "case $x in \"run\") g;; esac\n",
-        "case $x in 'a') g;; esac\n",
-        "case $x in a*) g;; esac\n",
-        "case $x in --*) g;; esac\n",
-        "case $x in --*'x'*) g;; esac\n",
-        "case $x in *' '*) g;; esac\n",
-        "case $x in '\"'*'\"') g;; esac\n",
-        "case $x in *'a b'*) g;; esac\n",
-        "\\. foo.sh --no-use",
-        "true\n\\. foo.sh --no-use",
-        "x=1\n\\. foo.sh --no-use",
-        "true\nsource foo.sh --no-use",
-        "source a.sh\nsource foo.sh --no-use",
-        "true;\n\\. foo.sh --no-use",
-        "true; \\. foo.sh --no-use",
-        "x=1; \\. foo.sh --no-use",
-        "x=1\nfoo bar",
-        "\n\\. foo.sh --no-use",
-        "#c\n\\. foo.sh --no-use",
-        "true\n\\. a\n\\. b",
-        "f() { true; }\n\\. foo.sh --no-use",
-        "true\n\n\\. foo.sh --no-use",
-        "x=1\n\n\\. foo.sh --no-use",
-        "true\n# c\n\\. foo.sh --no-use",
-        "mkdir -p \"$MOCKS_DIR\"\n\\. \"$NVM_DIR/nvm.sh\" --no-use",
-        "case $x in \"$(one)\") two;; \"a $(three) b\" | c) four;; esac\n",
-        "true x\n\\. foo.sh --no-use",
-        "echo hi\n\\. foo.sh --no-use",
-        "mycmd <<<\"herestring $x\"\n",
+    const FIXTURES: &[(&str, &str)] = &[
+        (
+            "functions.sh",
+            "#!/bin/bash\n# The file.\n\n# Doc.\nf() { g; }\nfunction h { i \"$X\"; } >o\nfunction k() ( l )\nm()\n{\n  n\n}\n",
+        ),
+        (
+            "branches.sh",
+            "if a; then b; elif c; then d; else e; fi\nwhile a; do b; done <f\nuntil a; do b; done\nif (a) then b; fi\n",
+        ),
+        (
+            "loops.sh",
+            "for i in a \"$B\"; do c; done\nfor i; do c; done\nfor ((i=0; i<3; i++)); do c $I; done\nselect o in a b\ndo c; done\n",
+        ),
+        (
+            "case.sh",
+            "case $x in a|b) c;; (d) e;; \"f g\") h;; esac\ncase \"$x\" in --*) a;; $E) ;; esac\n",
+        ),
+        (
+            "tests.sh",
+            "[[ -n $x && ( $a == b* || ! -f \"$F\" ) ]] && c\n[[ $a =~ ^(a|b)+$ ]] || d\n[ -f \"$G\" ] && e\n",
+        ),
+        (
+            "arithmetic.sh",
+            "(( x = 1 + $(a) )) && b\necho $((x+1)) $(( (1) )) $[1+2]\nlet y=2\n",
+        ),
+        (
+            "assignments.sh",
+            "a=1 B+=2\nc=(1 \"2\" $(d))\nX=1 run a >b 2>&1 <c\necho $B $X $Y\n",
+        ),
+        (
+            "declarations.sh",
+            "local -r a=1 b\nexport C=\"$(d)\" E\ndeclare -A m\nunset x\necho $C $E $G\n",
+        ),
+        (
+            "expansions.sh",
+            "echo \"$(a \"$(b)\")\" `c \"d\"` ${e:-$F} \"${G:-h}\" ${i#*j} ${#J} ${!K} ${l[@]} ${m/a/b}\n",
+        ),
+        (
+            "heredoc.sh",
+            "cat <<E\nx $Y $(b)\nE\ncat <<'F' | a\n$Q\nF\nd\n",
+        ),
+        (
+            "nested.sh",
+            "x=$(cat <<E\na ${B}\nE\n)\nc\na <(b) >(c)\ng <<<\"h $I\"\n",
+        ),
+        (
+            "lists.sh",
+            "a && b || c | d &\n! f | g\ntime \"h\"\n{ a; b; } | c\n(a; b) >c\n",
+        ),
+        (
+            "traps.sh",
+            "a() { b; }\ntrap a EXIT\ntrap 'a' INT\neval 'c; d' e\nrun a\n",
+        ),
+        (
+            "sources.sh",
+            ". a.sh\nif b; then source c.sh; fi\n(source d.sh)\ne && . f.sh\n. g.sh &\nh() { source i.sh; }\nh\n",
+        ),
+        (
+            "places.sh",
+            "if a; then b() { c; }; fi\n(d() { e; })\nf() { g() { h; }; g; }\n{ . j.sh; } && k\n",
+        ),
+        (
+            "getopts.sh",
+            "while getopts 'ab:' o; do\n  case $o in a|x) c;; b) d;; *) e;; esac\ndone\n",
+        ),
+        (
+            "words.sh",
+            "echo a\\ b \\\n  c # d\n\"h\" i\nj'k'\n$L m\n'echo' n\n",
+        ),
+        (
+            "sql.sh",
+            "psql -c 'SELECT id FROM rows' # 'SELECT id FROM none'\n",
+        ),
+        (
+            "suite.bats",
+            "@test \"a b\" {\n  run c\n  [ \"$status\" -eq 0 ]\n}\n",
+        ),
     ];
 
-    const BASH_BAIL_FIXTURES: &[&str] = &[
-        "while getopts \"ab:\" opt; do case $opt in a) run_a;; b) run_b $OPTARG;; esac; done\n",
-        "if getopts \"ab\" opt; then run; fi\n",
-        "cat <<EOF\n$(cat)\nEOF\n",
+    const GIVEN_UP: &[&str] = &[
+        "if a; then\n",
+        "a &&\n",
+        "#!/bin/bash\nf() a\n",
+        "a \"b\n",
+        "fi\n",
+        "#!/bin/bash\n{ a }\n",
+        "a ;; b\n",
+        "case a in b) c;;\n",
+        "[[ a b ]]\n",
+        "echo $(a\n",
+        "a > ; b\n",
+        "a & & b\n",
+        "for ((a; b)); do c; done\n",
     ];
 
     #[test]
-    fn differential_oracle_bash_fixtures_match() {
-        let mut diffs = Vec::new();
-        for (index, source) in BASH_MATCH_FIXTURES.iter().enumerate() {
-            match check_bash("x.sh", source.as_bytes()) {
+    fn fixtures_match_engine() -> Result<(), String> {
+        for (path, source) in FIXTURES {
+            match check(path, source.as_bytes()) {
                 Ok(true) => {}
-                Ok(false) => diffs.push(format!("fixture {index}: unexpected bail")),
-                Err(diff) => diffs.push(format!("fixture {index}: {diff}")),
+                Ok(false) => return Err(format!("given up:\n{source}")),
+                Err(difference) => return Err(format!("{path}: {difference}")),
             }
         }
-        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
-    }
-
-    #[test]
-    fn differential_oracle_bash_fixtures_bail() {
-        let mut diffs = Vec::new();
-        for (index, source) in BASH_BAIL_FIXTURES.iter().enumerate() {
-            match check_bash("x.sh", source.as_bytes()) {
-                Ok(true) => diffs.push(format!("fixture {index}: skim matched, expected bail")),
-                Ok(false) => {}
-                Err(diff) => diffs.push(format!("fixture {index}: {diff}")),
+        for source in GIVEN_UP {
+            if read("x.sh", source.as_bytes()).is_some() {
+                return Err(format!("read:\n{source}"));
             }
-        }
-        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
-    }
-
-    #[test]
-    fn quoted_spaces_after_a_star_keep_the_rest_of_the_file() -> Result<(), String> {
-        for pattern in ["--*' '*", "--*'a b'*", "x*' '*", "--only=*\" \"*"] {
-            let source = format!("f() {{\n  case $x in {pattern}) g;; esac\n  h\n}}\nf\n");
-            let parsed = super::extract(
-                "x.sh",
-                source.as_bytes(),
-                false,
-                false,
-                &crate::extract::lang::bash::PACK.hooks,
-            )
-            .ok_or_else(|| format!("{pattern}: bail"))?;
-            let calls: Vec<(&str, Option<u32>, u32)> = parsed
-                .facts
-                .refs
-                .iter()
-                .map(|call| (call.name.as_str(), call.scope, call.line))
-                .collect();
-            assert_eq!(
-                calls,
-                [("g", Some(0), 2), ("h", Some(0), 3), ("f", None, 5)],
-                "{pattern}"
-            );
         }
         Ok(())
     }
 
-    fn check_bash(path: &str, source: &[u8]) -> Result<bool, String> {
-        let rewritten = crate::extract::lang::bash::unescape_source_commands(source);
-        let source = rewritten.as_deref().unwrap_or(source);
-        let (pack, _, _) =
-            crate::extract::lang::lookup_for_source(FileType::Bash, path, Some(source))
-                .ok_or_else(|| "Bash pack".to_owned())?;
-        match super::extract(path, source, false, false, &pack.hooks) {
-            None => Ok(false),
-            Some(skim) => {
-                let engine = engine_parsed_bash(path, source)?;
-                match super::super::support::first_difference(&skim, &engine) {
-                    None => Ok(true),
-                    Some(diff) => Err(format!("{path}: {diff}")),
-                }
+    #[test]
+    fn mutations_never_differ() -> Result<(), String> {
+        mutations_agree(FIXTURES, b"{}[]()'\";=<|&", check)
+    }
+
+    /// The calls outside of words that only name a function, with the function around them.
+    fn calls(source: &str) -> Result<Vec<String>, String> {
+        let parsed =
+            read("x.sh", source.as_bytes()).ok_or_else(|| format!("given up: {source}"))?;
+        let facts = &parsed.facts;
+        let mut refs: Vec<_> = facts
+            .refs
+            .iter()
+            .filter(|call| call.kind == RefKind::Call && call.qualifier.is_none())
+            .collect();
+        refs.sort_by_key(|call| call.byte);
+        Ok(refs
+            .iter()
+            .map(|call| match call.scope {
+                Some(scope) => format!("{}.{}", facts.symbols[scope as usize].name, call.name),
+                None => call.name.to_string(),
+            })
+            .collect())
+    }
+
+    /// Forms that the grammar rejects or misreads still give their facts.
+    #[test]
+    fn forms_beyond_the_grammar_are_read() -> Result<(), String> {
+        for (source, expected) in [
+            ("f() for i in a; do b; done\n", &["f.b"][..]),
+            ("f() while a; do b; done\n", &["f.a", "f.b"]),
+            ("f() case a in b) c;; esac\n", &["f.c"]),
+            ("coproc a b\ncoproc N { c; }\n", &["a", "c"]),
+            ("time { a; b; }\n", &["a", "b"]),
+            ("for i in a; { b; }\n", &["b"]),
+            ("a ${b:-$(c)} \"${d#$(e)}\"\n", &["a", "c", "e"]),
+            ("a `b \\`c\\``\n", &["a", "b", "c"]),
+            ("a \"`b \\\"$(c)\\\"`\"\n", &["a", "b", "c"]),
+            ("a <<E\n`b` $((1+2))\nE\nc\n", &["a", "b", "c"]),
+            ("a <<$(b)\nx\n$(b)\nc\n", &["a", "c"]),
+            (
+                "a <<\"E F\" <<-G\n$(x)\nE F\n\t$(b)\n\tG\nc\n",
+                &["a", "b", "c"],
+            ),
+            ("a=$(b <<E\nx\nE)\nc\n", &["b", "c"]),
+            ("a $((b); c)\n", &["a", "b", "c"]),
+            ("a ${ b; }\n", &["a", "b"]),
+            (
+                "case a in --*' '*) b;; @(c|d)) e;& f) g;;& esac\nh\n",
+                &["b", "e", "g", "h"],
+            ),
+            (
+                "if a;then b;fi;if [[ a =~ (b|c d)$ ]];then c;fi\n",
+                &["a", "b", "c"],
+            ),
+            ("a\r\nif b; then\r\n  c\r\nfi\r\n", &["a", "b", "c"]),
+            ("#!/bin/sh\na \"${b:-it's}\"\nc\n", &["a", "c"]),
+            ("a {b,c}{1..3} 2>&1 {d}>e &>f\ng\n", &["a", "g"]),
+            ("a \\# b # $(c)\n#$(d)\ne\n", &["a", "e"]),
+        ] {
+            let found = calls(source)?;
+            if found != expected {
+                return Err(format!("{source}: {found:?}"));
             }
+        }
+        Ok(())
+    }
+
+    /// `source` acts only on the shell it runs in.
+    #[test]
+    fn sources_know_their_shell() -> Result<(), String> {
+        for (source, end, conditional) in [
+            (". a.sh\n", None, false),
+            ("b && . a.sh\n", None, true),
+            ("{ . a.sh; } && b\n", None, false),
+            ("if b; then . a.sh; fi\n", None, true),
+            ("(. a.sh; b)\n", Some(11), false),
+            (". a.sh | b\n", Some(6), false),
+            ("b | . a.sh\n", Some(10), false),
+            ("b && . a.sh &\n", Some(11), true),
+            ("coproc . a.sh\n", Some(13), false),
+        ] {
+            let parsed =
+                read("x.sh", source.as_bytes()).ok_or_else(|| format!("given up: {source}"))?;
+            let sites = parsed.facts.source_identities.unwrap_or_default();
+            let [site] = &*sites else {
+                return Err(format!("{source}: {sites:?}"));
+            };
+            let site = crate::domain::facts::BashSite::decode(&site.identity).ok_or("no site")?;
+            if (site.end, site.conditional) != (end, conditional) {
+                return Err(format!("{source}: {:?} {}", site.end, site.conditional));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn options_name_their_arms() -> Result<(), String> {
+        let source =
+            "while getopts 'ab:c' o; do\n case \"${o}\" in\n  a|x) f;;\n  b) g;;\n esac\ndone\n";
+        let parsed = read("x.sh", source.as_bytes()).ok_or("given up")?;
+        let options: Vec<(&str, &str, u32)> = parsed
+            .facts
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind() == SymKind::Option)
+            .map(|symbol| (symbol.name.as_str(), symbol.signature.as_str(), symbol.line))
+            .collect();
+        let expected = [
+            ("-a", "arg=none;case=3", 1),
+            ("-b", "arg=required;case=4", 1),
+            ("-c", "arg=none;case=none", 1),
+        ];
+        (options == expected)
+            .then_some(())
+            .ok_or_else(|| format!("{options:?}"))
+    }
+
+    fn collect(folder: &Path, files: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path.is_dir() {
+                collect(&path, files);
+            } else if path
+                .extension()
+                .is_some_and(|extension| ["sh", "bash", "bats"].iter().any(|own| extension == *own))
+            {
+                files.push(path);
+            }
+        }
+    }
+
+    /// Every UTF-8 script of the corpora is read, with the facts of the engine wherever the
+    /// grammar takes it.
+    #[test]
+    #[ignore = "needs the local corpus snapshots; run with --ignored"]
+    fn corpus_matches_engine() -> Result<(), String> {
+        let mut files = Vec::new();
+        collect(Path::new(".cache/corpus-snapshots"), &mut files);
+        if files.is_empty() {
+            return Err("no shell corpus files".to_owned());
+        }
+        files.sort();
+        let mut failures = Vec::new();
+        for path in &files {
+            let name = path.to_string_lossy();
+            let source = std::fs::read(path).map_err(|error| error.to_string())?;
+            if std::str::from_utf8(&source).is_err() {
+                continue;
+            }
+            match check(&name, &source) {
+                Ok(true) => {}
+                Ok(false) if bash_takes(&prepared(&name, &source)) == Some(false) => {}
+                Ok(false) => failures.push(format!("given up: {name}")),
+                Err(difference) => failures.push(format!("{name}: {difference}")),
+            }
+        }
+        eprintln!("corpus files={} failures={}", files.len(), failures.len());
+        failures
+            .is_empty()
+            .then_some(())
+            .ok_or_else(|| failures.join("\n"))
+    }
+
+    #[test]
+    #[ignore = "measures the projects under READER_PROBE_ROOT; run with --ignored"]
+    fn probe_projects() {
+        for extension in ["sh", "bash", "bats", "zsh"] {
+            probe(extension, check);
         }
     }
 }

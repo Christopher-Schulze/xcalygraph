@@ -239,3 +239,63 @@ fn luau_exports_are_symbols() -> TestResult {
     assert!(card.contains("rows.luau:1"), "{card}");
     Ok(())
 }
+
+/// `use Lib\{function load}` imports `load`, not a name with two words.
+#[test]
+fn php_group_imports_reach_their_function() -> TestResult {
+    let root = support::exclusive_dir("php-group")?;
+    fs::write(
+        root.join("a.php"),
+        "<?php\nnamespace App;\nuse Lib\\{function load, const MOST};\nfunction run() { return load(MOST); }\n",
+    )?;
+    fs::write(
+        root.join("b.php"),
+        "<?php\nnamespace Lib;\nconst MOST = 5;\nfunction load($a) { return $a; }\n",
+    )?;
+    let card = answer(&root, &["show", "load"])?;
+    assert!(
+        card.contains("< App.run ") || card.contains("< run "),
+        "{card}"
+    );
+    Ok(())
+}
+
+/// Functions of zsh, also those without a name and with a `}` behind the last command.
+#[test]
+fn zsh_functions_are_found() -> TestResult {
+    let root = support::exclusive_dir("zsh-functions")?;
+    fs::write(
+        root.join("rows.zsh"),
+        "function load { print -r -- ${(q)1} }\n() { local a; load $a }\nopen() { for k v in $@; do load $k; done }\n",
+    )?;
+    let card = answer(&root, &["show", "load"])?;
+    assert!(card.contains("rows.zsh:1"), "{card}");
+    assert!(card.contains("< open "), "{card}");
+    Ok(())
+}
+
+/// A build file is a list of commands, and `def` in front of a type hides nothing.
+#[test]
+fn groovy_commands_and_closures_are_calls() -> TestResult {
+    let root = support::exclusive_dir("groovy-commands")?;
+    fs::write(
+        root.join("Rows.groovy"),
+        "class Rows {\n  def static List<String> load(int id) { [] }\n  def open(ids) { ids.each { id -> load id } }\n}\n",
+    )?;
+    let card = answer(&root, &["show", "Rows.load"])?;
+    assert!(card.contains("< Rows.open "), "{card}");
+    Ok(())
+}
+
+/// The written type of a value says more than the function that makes it.
+#[test]
+fn scala_values_have_their_written_type() -> TestResult {
+    let root = support::exclusive_dir("scala-types")?;
+    fs::write(
+        root.join("Rows.scala"),
+        "trait Store:\n  def load(): Int\n\nobject Main:\n  def make() = null\n  def run(): Int =\n    val store: Store = make()\n    store.load()\n",
+    )?;
+    let card = answer(&root, &["show", "Store.load"])?;
+    assert!(card.contains("< Main.run "), "{card}");
+    Ok(())
+}

@@ -39,16 +39,18 @@ pub fn post_parse(
     }
     let identities = capture_identities.then_some(&mut parsed.identities);
     extract_constructs(source, root, &parsed.spans, &mut parsed.facts, identities);
-    // With a syntax tree every source event has a known enclosing shell.
-    let _ = complete(&text, parsed, Some(root));
+    complete(&text, parsed, &|byte, owner, definition| {
+        super::bash_idioms::shell_site(root, byte, owner, definition)
+    });
 }
 
-/// Facts both extraction paths add from the source text. None requests a grammar pass.
-pub fn complete(source: &str, parsed: &mut engine::Parsed, root: Option<Node<'_>>) -> Option<()> {
-    super::bash_idioms::complete(source, &mut parsed.facts, builtin, &parsed.spans, root)
+/// Facts both extraction paths add from the source text. `site` tells which shell a command or a
+/// definition at a byte acts on.
+pub fn complete(source: &str, parsed: &mut engine::Parsed, site: &SiteOf<'_>) {
+    super::bash_idioms::complete(source, &mut parsed.facts, builtin, &parsed.spans, site);
 }
 
-pub use super::bash_idioms::unescape_source_commands;
+pub use super::bash_idioms::{SiteOf, unescape_source_commands};
 
 /// Bats rewrites a test header as a function before Bash sees it. Give both parsers
 /// the same brace scope without moving any body bytes or interpreting the title.
@@ -180,6 +182,36 @@ enum CaseHandler {
     Ambiguous,
 }
 
+/// One arm of a `case`: the options that its patterns name.
+#[derive(Default)]
+pub struct Arm {
+    line: u32,
+    explicit: Vec<char>,
+    fallback: bool,
+    unsupported: bool,
+}
+
+impl Arm {
+    pub fn new(line: u32) -> Self {
+        Arm {
+            line,
+            ..Arm::default()
+        }
+    }
+
+    /// Notes one pattern. `literal` is its value when it is one text, `plain` says that it is
+    /// written without quotes.
+    pub fn add(&mut self, written: &str, literal: Option<&str>, plain: bool) {
+        if plain && written.trim() == "*" {
+            self.fallback = true;
+        } else if let Some(character) = case_option(written, literal, plain) {
+            self.explicit.push(character);
+        } else {
+            self.unsupported = true;
+        }
+    }
+}
+
 fn extract_constructs(
     source: &[u8],
     root: Node<'_>,
@@ -232,14 +264,37 @@ fn extract_getopts(
     if !shell_variable(variable) {
         return;
     }
-    let Some(options) = parse_option_spec(specification) else {
-        return;
-    };
     let Some(body) = statement.child_by_field_name("body") else {
         return;
     };
-    let handlers = case_handlers(body, variable, &options, source);
-    let specification_line = source_line(*command);
+    let cases: Vec<Vec<Arm>> = loop_cases(body)
+        .into_iter()
+        .filter(|case| case_variable(*case, source).as_deref() == Some(variable))
+        .map(|case| arms(case, source))
+        .collect();
+    let line = source_line(*command);
+    options(
+        specification,
+        line,
+        &cases,
+        facts,
+        identities.as_deref_mut(),
+    );
+}
+
+/// The options of `getopts specification name` on a line, and the arms that handle them. `cases`
+/// holds every `case` over the variable in the loop.
+pub fn options(
+    specification: &str,
+    line: u32,
+    cases: &[Vec<Arm>],
+    facts: &mut crate::domain::facts::Facts,
+    mut identities: Option<&mut Vec<Option<String>>>,
+) {
+    let Some(options) = parse_option_spec(specification) else {
+        return;
+    };
+    let handlers = case_handlers(cases, &options);
     for option in options {
         let (case, handler_kind) = match handlers
             .get(&option.character)
@@ -262,8 +317,8 @@ fn extract_getopts(
             name: format!("-{}", option.character).into(),
             parent: None,
             owner: String::new().into(),
-            line: specification_line,
-            end_line: specification_line,
+            line,
+            end_line: line,
             signature: signature.into(),
             doc: String::new().into(),
             terms: String::new().into(),
@@ -281,14 +336,21 @@ fn trap_reference(
     source: &[u8],
     facts: &crate::domain::facts::Facts,
 ) -> Option<crate::domain::facts::Ref> {
+    let action = *field_nodes(command, "argument").first()?;
+    trap_call(literal_value(action, source)?, source_line(action), facts)
+}
+
+/// The call of the function that a literal trap action names.
+pub fn trap_call(
+    name: &str,
+    line: u32,
+    facts: &crate::domain::facts::Facts,
+) -> Option<crate::domain::facts::Ref> {
     use crate::domain::facts::{NO_ARITY, Ref, RefKind, SymKind};
 
-    let action = *field_nodes(command, "argument").first()?;
-    let name = literal_value(action, source)?;
     if name.starts_with('-') || !function_name(name) || builtin(name) {
         return None;
     }
-    let line = source_line(action);
     let scope = facts
         .symbols
         .iter()
@@ -309,21 +371,12 @@ fn trap_reference(
     })
 }
 
-fn case_handlers(
-    body: Node<'_>,
-    variable: &str,
-    options: &[OptionSpec],
-    source: &[u8],
-) -> HashMap<char, CaseHandler> {
+fn case_handlers(cases: &[Vec<Arm>], options: &[OptionSpec]) -> HashMap<char, CaseHandler> {
     let mut handlers: HashMap<char, CaseHandler> = options
         .iter()
         .map(|option| (option.character, CaseHandler::None))
         .collect();
-    let cases: Vec<Node<'_>> = loop_cases(body)
-        .into_iter()
-        .filter(|case| case_variable(*case, source).as_deref() == Some(variable))
-        .collect();
-    let [case] = cases.as_slice() else {
+    let [case] = cases else {
         if cases.len() > 1 {
             handlers
                 .values_mut()
@@ -331,23 +384,7 @@ fn case_handlers(
         }
         return handlers;
     };
-    for item in (0..case.child_count()).filter_map(|index| case.child(index)) {
-        if item.kind() != "case_item" {
-            continue;
-        }
-        let line = source_line(item);
-        let mut explicit = HashSet::default();
-        let mut fallback = false;
-        let mut unsupported = false;
-        for value in field_nodes(item, "value") {
-            if wildcard(value, source) {
-                fallback = true;
-            } else if let Some(character) = case_option(value, source) {
-                explicit.insert(character);
-            } else {
-                unsupported = true;
-            }
-        }
+    for arm in case {
         for option in options {
             let Some(handler) = handlers.get_mut(&option.character) else {
                 continue;
@@ -355,11 +392,11 @@ fn case_handlers(
             if *handler != CaseHandler::None {
                 continue;
             }
-            *handler = if explicit.contains(&option.character) {
-                CaseHandler::Explicit(line)
-            } else if fallback {
-                CaseHandler::Fallback(line)
-            } else if unsupported {
+            *handler = if arm.explicit.contains(&option.character) {
+                CaseHandler::Explicit(arm.line)
+            } else if arm.fallback {
+                CaseHandler::Fallback(arm.line)
+            } else if arm.unsupported {
                 CaseHandler::Ambiguous
             } else {
                 CaseHandler::None
@@ -367,6 +404,31 @@ fn case_handlers(
         }
     }
     handlers
+}
+
+fn arms(case: Node<'_>, source: &[u8]) -> Vec<Arm> {
+    (0..case.child_count())
+        .filter_map(|index| case.child(index))
+        .filter(|item| item.kind() == "case_item")
+        .map(|item| {
+            let mut arm = Arm::new(source_line(item));
+            for value in field_nodes(item, "value") {
+                let written = value.utf8_text(source).unwrap_or_default();
+                let written = written.trim();
+                // The grammar takes the `a` of `a|b)` for a pattern.
+                let letter = value.kind() == "extglob_pattern"
+                    && written.bytes().all(|byte| byte.is_ascii_alphanumeric());
+                let literal = if letter {
+                    Some(written)
+                } else {
+                    literal_value(value, source)
+                };
+                let plain = matches!(value.kind(), "word" | "extglob_pattern");
+                arm.add(written, literal, plain);
+            }
+            arm
+        })
+        .collect()
 }
 
 fn condition_getopts_commands<'tree>(condition: Node<'tree>, source: &[u8]) -> Vec<Node<'tree>> {
@@ -430,28 +492,20 @@ fn case_variable(case: Node<'_>, source: &[u8]) -> Option<String> {
     shell_variable(name).then(|| name.to_owned())
 }
 
-fn case_option(value: Node<'_>, source: &[u8]) -> Option<char> {
-    if value.kind() == "word"
-        && let Some(text) = value.utf8_text(source).ok()?.strip_prefix('\\')
-    {
+fn case_option(written: &str, literal: Option<&str>, plain: bool) -> Option<char> {
+    let single = |text: &str| {
         let mut characters = text.chars();
         let character = characters.next()?;
-        if character.is_ascii_graphic() && characters.next().is_none() {
-            return Some(character);
-        }
+        characters.next().is_none().then_some(character)
+    };
+    if plain && let Some(text) = written.strip_prefix('\\') {
+        return single(text).filter(char::is_ascii_graphic);
     }
-    let text = literal_value(value, source)?;
-    if value.kind() == "word" && text.chars().any(|ch| matches!(ch, '*' | '?' | '[' | '\\')) {
+    let text = literal?;
+    if plain && text.contains(['*', '?', '[', '\\']) {
         return None;
     }
-    let mut characters = text.chars();
-    let character = characters.next()?;
-    characters.next().is_none().then_some(character)
-}
-
-fn wildcard(value: Node<'_>, source: &[u8]) -> bool {
-    value.kind() == "extglob_pattern"
-        && value.utf8_text(source).is_ok_and(|text| text.trim() == "*")
+    single(text)
 }
 
 fn parse_option_spec(specification: &str) -> Option<Vec<OptionSpec>> {

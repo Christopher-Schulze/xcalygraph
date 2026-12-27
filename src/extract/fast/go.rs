@@ -4,7 +4,7 @@
 //! understand with certainty: a syntax error, an unusual construct, an unterminated literal,
 //! a match-limit risk (the engine cursor stops at 4096 matches; the skim bails well before),
 //! a SQL-bearing string literal when `capture_sql` asks the engine's SQL post-parse to run
-//! (that pass needs the syntax tree), an `embed` import (the tree-based `go:embed` scan), or
+//! (that pass needs the syntax tree), or
 //! `capture_identities` (signature identities follow tree-sitter leaf boundaries).
 //!
 //! The skim mirrors the engine contract measured by the differential oracle in
@@ -113,7 +113,8 @@ pub fn extract(
     }
     let text = std::str::from_utf8(source).ok()?;
     let tokens: Vec<Token> = Lexer::new(source).collect();
-    if tokens.iter().any(|token| token.bad) {
+    if let Some(bad) = tokens.iter().find(|token| token.bad) {
+        super::given_up(bad.start);
         return None;
     }
     let literals: Vec<(usize, &str)> = if capture_sql {
@@ -132,24 +133,26 @@ pub fn extract(
     if words_invalid(text, &tokens) {
         return None;
     }
-    // The grammar errors on a file that ends right after a token with no newline
-    // terminator (truncations); bail rather than complete.
-    let last_code_end = tokens
+    let ends = tokens
         .iter()
-        .rev()
-        .find(|t| !matches!(t.kind, Tok::LineComment | Tok::BlockComment))
-        .map(|t| t.end as usize);
-    if let Some(end) = last_code_end
-        && !text[end..].contains('\n')
-    {
-        return None;
+        .rfind(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
+        .is_some_and(|token| text[token.end as usize..].contains('\n'));
+    super::reader_starts();
+    if !ends {
+        // The grammar asks for a line break behind the last token, the language does not.
+        super::beyond_grammar();
     }
     let mut skim = Skim::new(path, text, tokens);
-    skim.file().ok()?;
-    if skim.embed {
+    if skim.file().is_err() {
+        super::given_up(
+            skim.tokens
+                .get(skim.pos)
+                .map_or(u32::MAX, |token| token.start),
+        );
         return None;
     }
     let mut parsed = skim.assemble(path, hooks);
+    super::super::go_embed::collect(text, &mut parsed);
     if capture_sql {
         super::super::sql::embedded_from_literals(text, &literals, &mut parsed.facts);
     }
@@ -358,7 +361,6 @@ struct Skim<'a> {
     envs: Vec<RawEnv>,
     imports: Vec<Import>,
     matches: usize,
-    embed: bool,
     peek_pos: std::cell::Cell<usize>,
     peek_idx: std::cell::Cell<[usize; 3]>,
 }
@@ -385,7 +387,6 @@ impl<'a> Skim<'a> {
             envs: Vec::new(),
             imports: Vec::new(),
             matches: 0,
-            embed: false,
             peek_pos: std::cell::Cell::new(usize::MAX),
             peek_idx: std::cell::Cell::new([0; 3]),
         }
@@ -675,13 +676,6 @@ impl<'a> Skim<'a> {
             }
             self.next_code()?;
             let spec = engine::unquote(self.text(&path_token)).to_owned();
-            // The embed check compares the unescaped path, as the engine's
-            // `go:embed` scan does (`"em\x62ed"` imports embed too).
-            if super::super::go_embed::literal(self.text(&path_token)).as_deref()
-                == Some(b"embed".as_slice())
-            {
-                self.embed = true;
-            }
             self.imports.push(Import {
                 spec: spec.into(),
                 alias: alias.map(crate::domain::name::Name::from),
@@ -1614,6 +1608,15 @@ impl<'a> Skim<'a> {
             // parses like any literal body with no type of its own.
             if self.at_punct(b'{') {
                 self.parse_literal_body(false, false)?;
+                // The key of a map can be one, too: `{{1, 2}: {3}}`.
+                if self.eat_punct(b':') {
+                    if self.at_punct(b'{') {
+                        self.parse_literal_body(false, false)?;
+                    } else {
+                        let value = self.parse_expr(false)?;
+                        self.emit_value(&value, true)?;
+                    }
+                }
             } else {
                 let reads = self.reads.len();
                 let key = self.parse_expr(false)?;
@@ -1822,13 +1825,38 @@ impl<'a> Skim<'a> {
             Tok::Punct if self.text(&first) == "(" => {
                 self.next_code()?;
                 let from = self.pos;
-                self.parse_expr(false)?;
-                let pointer = self.pointer_operand(from);
-                self.expect_punct(b')')?;
+                let before = self.snapshot();
+                if self.parse_expr(false).is_ok() && self.at_punct(b')') {
+                    let pointer = self.pointer_operand(from);
+                    self.next_code()?;
+                    (
+                        Head::Paren {
+                            start: first.start as usize,
+                            pointer,
+                        },
+                        Shape::Other,
+                    )
+                } else {
+                    // `([]string)(nil)`, `(func(Row) error)(nil)`, `(*[4]byte)(rows)`
+                    self.rollback(before);
+                    let info = self.parse_type()?;
+                    self.expect_punct(b')')?;
+                    if !self.at_punct(b'(') {
+                        return Err(());
+                    }
+                    (Head::TypeExpr { info }, Shape::Other)
+                }
+            }
+            Tok::Punct if self.text(&first) == "." => {
+                // `.5` is a dot and a number for the lexer.
+                self.next_code()?;
+                let number = self.next_code()?;
+                if number.kind != Tok::Number || number.start != first.end {
+                    return Err(());
+                }
                 (
-                    Head::Paren {
+                    Head::Other {
                         start: first.start as usize,
-                        pointer,
                     },
                     Shape::Other,
                 )
@@ -2029,7 +2057,10 @@ impl<'a> Skim<'a> {
                         // A conversion to a written type earns no value references for its
                         // arguments in the engine.
                         let suppress = matches!(head, Head::TypeExpr { .. });
-                        self.parse_call_args(suppress, false)?;
+                        let (arity, _) = self.parse_call_args(suppress, false)?;
+                        if suppress && arity != 1 {
+                            return Err(());
+                        }
                         shape = if matches!(head, Head::Other { .. }) {
                             Shape::Call
                         } else {
@@ -2169,7 +2200,10 @@ impl<'a> Skim<'a> {
             if after_tok.kind == Tok::Punct && self.text(after_tok) == ":" {
                 let eq = code_at(&self.tokens, after + 1)?;
                 let eq_tok = &self.tokens[eq];
-                if eq_tok.kind == Tok::Punct && self.text(eq_tok) == "=" {
+                if eq_tok.kind == Tok::Punct
+                    && self.text(eq_tok) == "="
+                    && eq_tok.start == after_tok.end
+                {
                     return Some(names);
                 }
             }
@@ -2359,7 +2393,8 @@ impl<'a> Skim<'a> {
             Some("select") => return self.scoped(Self::parse_select),
             Some("return") => {
                 self.next_code()?;
-                if !self.at_punct(b';') && !self.at_punct(b'}') && !self.at_eof() {
+                // A line break ends the statement: `return` in front of `case` or a label.
+                if self.same_line_cont() && !self.at_punct(b';') && !self.at_punct(b'}') {
                     loop {
                         let shape = self.parse_expr(false)?;
                         self.emit_value(&shape, false)?;
@@ -2422,6 +2457,10 @@ impl<'a> Skim<'a> {
         {
             self.next_code()?;
             self.next_code()?;
+            // `retry: for {`
+            if self.same_line_cont() && !self.at_punct(b';') && !self.at_punct(b'}') {
+                return self.parse_stmt();
+            }
             return Ok(());
         }
         self.parse_simple_stmt(false)
@@ -2543,7 +2582,9 @@ impl<'a> Skim<'a> {
         }
     }
 
-    fn header_is_type_switch(&self) -> bool {
+    /// Whether the header ends in `.(type)`, and whether a statement stands in front of it.
+    fn header_is_type_switch(&self) -> (bool, bool) {
+        let mut initial = false;
         let mut paren = 0i32;
         let mut bracket = 0i32;
         let mut brace = 0i32;
@@ -2575,15 +2616,16 @@ impl<'a> Skim<'a> {
                         .is_some_and(|t| t.kind == Tok::Word && self.text(t) == "type")
                     && codes.get(index + 3).is_some_and(|t| self.text(t) == ")") =>
                 {
-                    return true;
+                    return (true, initial);
                 }
+                ";" => initial |= paren == 0 && bracket == 0 && brace == 0,
                 _ => {}
             }
             if paren < 0 || bracket < 0 {
                 break;
             }
         }
-        false
+        (false, initial)
     }
 
     fn parse_clause_statements(&mut self) -> SkimResult<()> {
@@ -2621,7 +2663,12 @@ impl<'a> Skim<'a> {
 
     fn parse_switch(&mut self) -> SkimResult<()> {
         self.next_code()?; // `switch`
-        let type_switch = self.header_is_type_switch();
+        let (type_switch, initial) = self.header_is_type_switch();
+        if type_switch && initial {
+            // `switch row := load(); row.(type) {`: only the last part can name the guard.
+            self.parse_simple_stmt(true)?;
+            self.expect_punct(b';')?;
+        }
         self.header_assign = false;
         // A type-switch guard is its own grammar node, not a short_var_declaration: its
         // name is a local of every clause.
@@ -2852,10 +2899,9 @@ impl<'a> Skim<'a> {
         let mut seen_init = false;
         loop {
             if grouped && self.at_punct(b')') {
-                // The grammar errors when a const/var group's closing paren shares the
-                // last spec's line (see the differential probes); bail to the engine.
+                // `const ( A = 1; B = 2 )` on one line is an error of the grammar only.
                 if self.peek_code().is_some_and(|t| t.line == self.last_line) {
-                    return Err(());
+                    super::beyond_grammar();
                 }
                 self.next_code()?;
                 break;

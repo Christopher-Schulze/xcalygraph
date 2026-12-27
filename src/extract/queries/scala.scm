@@ -10,8 +10,9 @@
 (full_enum_case name: (identifier) @name) @definition.class
 (function_definition name: (identifier) @name) @definition.function
 (function_declaration name: (identifier) @name) @definition.function
-(function_definition return_type: (_) @return.type) @return
-(function_declaration return_type: (_) @return.type) @return
+; An operator is no symbol, so its result would become the one of the class around it.
+(function_definition name: (identifier) return_type: (_) @return.type) @return
+(function_declaration name: (identifier) return_type: (_) @return.type) @return
 (type_definition name: (type_identifier) @name) @definition.type
 (compilation_unit (val_definition pattern: (identifier) @name) @definition.variable)
 (package_clause body: (template_body (val_definition pattern: (identifier) @name) @definition.variable))
@@ -37,19 +38,26 @@
 (val_definition pattern: (identifier) @binding.name type: (_) @binding.type) @binding
 (val_definition
   pattern: (identifier) @binding.name
-  value: (instance_expression [(type_identifier) (generic_type)] @binding.type)) @binding
+  value: (instance_expression [(type_identifier) (generic_type) (stable_type_identifier)] @binding.type)) @binding
 (val_definition
   pattern: (identifier) @binding.name
   value: (call_expression function: (identifier) @binding.ctor)
   (#match? @binding.ctor "^[A-Z]")) @binding
+; `val rows: List[Row] = load()`: the written type says more than the callee.
 (val_definition
   pattern: (identifier) @binding.name
+  !type
   value: (call_expression function: (identifier) @binding.call)
   (#match? @binding.call "^[a-z_]")) @binding
 
 (class_parameter name: (identifier) @field.name type: (_) @field.type) @field
-(template_body (val_definition pattern: (identifier) @field.name type: (_) @field.type) @field)
-(template_body (var_definition pattern: (identifier) @field.name type: (_) @field.type) @field)
+; Not of `new Row { val id: Int = 1 }`, whose members are none of the class around it.
+(class_definition body: (template_body (val_definition pattern: (identifier) @field.name type: (_) @field.type) @field))
+(class_definition body: (template_body (var_definition pattern: (identifier) @field.name type: (_) @field.type) @field))
+(object_definition body: (template_body (val_definition pattern: (identifier) @field.name type: (_) @field.type) @field))
+(object_definition body: (template_body (var_definition pattern: (identifier) @field.name type: (_) @field.type) @field))
+(trait_definition body: (template_body (val_definition pattern: (identifier) @field.name type: (_) @field.type) @field))
+(trait_definition body: (template_body (var_definition pattern: (identifier) @field.name type: (_) @field.type) @field))
 
 (call_expression
   function: (field_expression value: (identifier) @_system field: (identifier) @_getenv)

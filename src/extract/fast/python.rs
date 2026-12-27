@@ -20,6 +20,14 @@ use crate::extract::engine::{self, Definition, FileContext, Hooks, Parsed};
 /// cursor limit. Past it the skim bails to the engine.
 const MATCH_LIMIT: u32 = 4_000_000;
 
+/// Adds one piece of a method head with its length.
+fn push(identity: &mut String, fragment: &str) {
+    identity.push(':');
+    identity.push_str(&fragment.len().to_string());
+    identity.push(':');
+    identity.push_str(fragment);
+}
+
 fn bail<T>() -> Option<T> {
     None
 }
@@ -40,8 +48,17 @@ pub fn extract(
     if source.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return bail();
     }
+    super::reader_starts();
     let mut parser = Parser::new(source, hooks, path)?;
-    parser.parse_module()?;
+    if parser.parse_module().is_none() {
+        super::given_up(
+            parser
+                .toks
+                .get(parser.pos)
+                .map_or(u32::MAX, |token| token.start),
+        );
+        return None;
+    }
     parser.stmt_ends.sort_unstable();
     let mut parsed = parser.assemble(hooks, capture_sql);
     parser.post_parse(&mut parsed);
@@ -272,6 +289,16 @@ struct ListCapture {
     lambda_param: bool,
 }
 
+/// What the parts of a bare tuple can be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Items {
+    Values,
+    /// In front of `in` or behind `del`.
+    Targets,
+    /// The statement decides behind them.
+    Either,
+}
+
 struct Parser<'a> {
     src: &'a [u8],
     text: &'a str,
@@ -385,27 +412,17 @@ impl<'a> Parser<'a> {
         let mut line_indent = vec![0u32];
         let mut indent = 0u32;
         let mut at_line_start = true;
-        let mut mixed = false;
-        let mut has_tab = false;
-        let mut has_space = false;
         for (index, &byte) in src.iter().enumerate() {
             if at_line_start {
                 match byte {
                     b' ' => {
-                        has_space = true;
                         indent += 1;
                     }
                     b'\t' => {
-                        has_tab = true;
                         indent += 8 - (indent % 8);
                     }
                     _ => {
-                        if has_tab && has_space {
-                            mixed = true;
-                        }
                         line_indent.push(indent);
-                        has_tab = false;
-                        has_space = false;
                         indent = 0;
                         at_line_start = false;
                     }
@@ -415,15 +432,10 @@ impl<'a> Parser<'a> {
                 line_starts.push((index + 1) as u32);
                 at_line_start = true;
                 indent = 0;
-                has_tab = false;
-                has_space = false;
             }
         }
         if at_line_start {
             line_indent.push(indent);
-        }
-        if mixed {
-            return bail();
         }
         let mut toks: Vec<Token> = Vec::new();
         let mut comments = Vec::new();
@@ -1025,6 +1037,7 @@ impl<'a> Parser<'a> {
             && let Some(index) = self.peek()
             && self.is_punct_tok(index, b'*')
             && self.peek2_is_punct(index, b'*')
+            && self.augop_len().is_none()
         {
             self.bump()?;
             self.bump()?;
@@ -1289,12 +1302,13 @@ impl<'a> Parser<'a> {
 
     /// A return value or an annotated assignment value.
     fn parse_tuple_expr(&mut self) -> Option<u32> {
-        let first = self.parse_conditional()?;
-        self.tuple_tail(first, false)
+        let first = self.parse_display_item(true)?;
+        self.tuple_tail(first, Items::Values)
     }
 
     /// A bare tuple ends at the logical newline. Its last comma belongs to its span.
-    fn tuple_tail(&mut self, first: u32, target: bool) -> Option<u32> {
+    fn tuple_tail(&mut self, first: u32, items_are: Items) -> Option<u32> {
+        let target = items_are != Items::Values;
         if !self
             .peek()
             .is_some_and(|index| self.is_punct_tok(index, b','))
@@ -1317,13 +1331,14 @@ impl<'a> Parser<'a> {
                         || self.is_punct_tok(index, b';')
                         || (target && self.is_punct_tok(index, b'='))
                 })
+                || items_are == Items::Targets && self.peek_word("in")
             {
                 break self.toks[comma].end;
             }
-            let item = if target {
+            let item = if items_are == Items::Targets {
                 self.parse_target_item()?
             } else {
-                self.parse_conditional()?
+                self.parse_display_item(true)?
             };
             items.push(item);
             if !self
@@ -1513,7 +1528,8 @@ impl<'a> Parser<'a> {
             }
             continuation = false;
             // Adjacent literal: concatenation.
-            if let Some(next) = self.peek()
+            if !self.at_eol()
+                && let Some(next) = self.peek()
                 && self.toks[next].kind == Tok::Str
             {
                 concatenated = true;
@@ -1572,8 +1588,8 @@ impl<'a> Parser<'a> {
                 }
                 if self.is_punct_tok(next, b'{') {
                     self.bump()?;
+                    // It reads its own closing brace.
                     self.parse_interp()?;
-                    self.expect_punct(b'}')?;
                     continue;
                 }
                 if self.toks[next].kind == Tok::Str {
@@ -1781,7 +1797,7 @@ impl<'a> Parser<'a> {
 
     fn parse_target_tuple(&mut self) -> Option<u32> {
         let first = self.parse_target_item()?;
-        self.tuple_tail(first, true)
+        self.tuple_tail(first, Items::Targets)
     }
 
     fn parse_display_item(&mut self, allow_star: bool) -> Option<u32> {
@@ -2329,8 +2345,8 @@ impl<'a> Parser<'a> {
             EK::Lambda => {
                 self.in_default += 1;
                 for index in expr.y..(expr.y + expr.z) {
-                    let child = self.elems[index as usize];
-                    self.walk(child)?;
+                    // `lambda row, by=key: ..` reads `key`.
+                    self.direct_value(self.elems[index as usize])?;
                 }
                 self.in_default -= 1;
                 self.walk(expr.x)
@@ -3316,6 +3332,53 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `[T, *Ts, **P, N: int = bool]` behind the name of a class, function or alias.
+    fn type_parameters(&mut self) -> Option<()> {
+        let open = !self.at_eol()
+            && self
+                .peek()
+                .is_some_and(|index| self.is_punct_tok(index, b'['));
+        if !open {
+            return Some(());
+        }
+        self.bump()?;
+        self.nest += 1;
+        loop {
+            while self
+                .peek()
+                .is_some_and(|index| self.is_punct_tok(index, b'*'))
+            {
+                self.bump()?;
+            }
+            let name = self.expect_ident_token()?;
+            super::beyond_grammar_at(self.toks[name].start as usize);
+            for &sign in b":=" {
+                if self
+                    .peek()
+                    .is_some_and(|index| self.is_punct_tok(index, sign))
+                {
+                    self.bump()?;
+                    let written = self.parse_conditional()?;
+                    self.walk_type(written)?;
+                }
+            }
+            if self
+                .peek()
+                .is_some_and(|index| self.is_punct_tok(index, b','))
+            {
+                self.bump()?;
+            }
+            if self
+                .peek()
+                .is_some_and(|index| self.is_punct_tok(index, b']'))
+            {
+                self.bump()?;
+                self.nest -= 1;
+                return Some(());
+            }
+        }
+    }
+
     fn try_parse_type_alias(&mut self) -> Option<StmtOut> {
         // `type NAME = expr`: only when the shape is unambiguous.
         let first = self.peek()?;
@@ -3324,10 +3387,28 @@ impl<'a> Parser<'a> {
             return None;
         }
         let third = self.next_code(second + 1)?;
-        if !(self.is_punct_tok(third, b'=') && !self.peek2_is_punct(third, b'=')) {
+        if self.toks[second].line != self.toks[first].line
+            || !self.is_punct_tok(third, b'[')
+                && !(self.is_punct_tok(third, b'=') && !self.peek2_is_punct(third, b'='))
+        {
             return None;
         }
-        bail()
+        self.bump()?;
+        // The grammar takes the new name for a type that is used.
+        super::beyond_grammar_at(self.toks[second].start as usize);
+        self.bump()?;
+        self.type_parameters()?;
+        self.expect_punct(b'=')?;
+        let value = self.parse_conditional()?;
+        self.walk_type(value)?;
+        let end = self.exprs[value as usize].end;
+        self.expect_eol()?;
+        Some(StmtOut {
+            kind: "other",
+            sig: StmtSig::Other,
+            end,
+            docstring: None,
+        })
     }
 
     fn declared_type_of(&self, type_expr: u32) -> String {
@@ -3354,7 +3435,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_stmt(&mut self, ctx: Ctx) -> Option<StmtOut> {
-        let first = self.parse_conditional()?;
+        let first = self.parse_display_item(true)?;
+        let alone = !self
+            .peek()
+            .is_some_and(|index| self.is_punct_tok(index, b','));
+        if alone && self.exprs[first as usize].kind == EK::Starred {
+            return bail();
+        }
         if self.at_single_equals() {
             return self.parse_assignment_chain(ctx, first);
         }
@@ -3366,7 +3453,7 @@ impl<'a> Parser<'a> {
             .is_some_and(|index| self.is_punct_tok(index, b','))
         {
             // Bare tuple target or expression statement.
-            let target = self.tuple_tail(first, true)?;
+            let target = self.tuple_tail(first, Items::Either)?;
             if self.at_single_equals() {
                 return self.parse_assignment_chain(ctx, target);
             }
@@ -3421,7 +3508,8 @@ impl<'a> Parser<'a> {
         loop {
             self.bump()?; // '='
             self.tick()?;
-            let segment = self.parse_conditional()?;
+            let segment = self.parse_display_item(true)?;
+            let segment = self.tuple_tail(segment, Items::Either)?;
             if self.at_single_equals() {
                 targets.push(segment);
                 continue;
@@ -3429,7 +3517,7 @@ impl<'a> Parser<'a> {
             rhs_final = segment;
             break;
         }
-        let rhs = self.tuple_tail(rhs_final, false)?;
+        let rhs = rhs_final;
         for &target in &targets {
             if !self.valid_target(target) {
                 return bail();
@@ -3636,7 +3724,7 @@ impl<'a> Parser<'a> {
             self.bump()?;
         }
         self.tick()?;
-        let rhs = self.parse_conditional()?;
+        let rhs = self.parse_tuple_expr()?;
         self.walk_target(target, RefKind::ReadWrite)?;
         self.walk(rhs)?;
         self.push_pp_write(target, None, false);
@@ -4021,37 +4109,124 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if let Some(candidate) = merged {
-                    identity.push(':');
-                    identity.push_str(&candidate.len().to_string());
-                    identity.push(':');
-                    identity.push_str(candidate);
+                    push(&mut identity, candidate);
                     index += take - 1;
                     continue;
                 }
             }
             if token.kind == Tok::Str {
-                let text = self.tok_text_of(token);
-                let bytes = text.as_bytes();
-                let mut at = 0usize;
-                while at < bytes.len()
-                    && matches!(
-                        bytes[at],
-                        b'r' | b'R' | b'b' | b'B' | b'u' | b'U' | b'f' | b'F'
-                    )
+                let first = index - 1;
+                let mut behind = self.text_end(first)?;
+                let parts = behind > first + 1;
+                let mut several = false;
+                while self
+                    .toks
+                    .get(behind)
+                    .is_some_and(|next| next.kind == Tok::Str && next.start < end)
                 {
-                    if matches!(bytes[at], b'f' | b'F') {
-                        return None;
-                    }
-                    at += 1;
+                    behind = self.text_end(behind)?;
+                    several = true;
                 }
+                if several || !parts {
+                    // Texts side by side are one piece, whatever they hold.
+                    let last = self.toks[behind - 1].end;
+                    push(&mut identity, self.text_of(token.start, last));
+                } else {
+                    self.formatted_fragments(first, behind, &mut identity)?;
+                }
+                index = behind;
+                continue;
             }
-            let fragment = self.tok_text_of(token);
-            identity.push(':');
-            identity.push_str(&fragment.len().to_string());
-            identity.push(':');
-            identity.push_str(fragment);
+            push(&mut identity, self.tok_text_of(token));
         }
         Some(identity)
+    }
+
+    /// The token behind the text that starts at `index`, with all its `{..}`.
+    fn text_end(&self, index: usize) -> Option<usize> {
+        let mut at = index;
+        while self.toks.get(at)?.kind == Tok::Str && self.tok_text(at).ends_with('{') {
+            let mut depth = 0usize;
+            at += 1;
+            loop {
+                let token = self.toks.get(at)?;
+                if token.kind == Tok::Str {
+                    at = self.text_end(at)?;
+                    continue;
+                }
+                at += 1;
+                match (token.kind, self.src[token.start as usize]) {
+                    (Tok::Punct, b'{') => depth += 1,
+                    (Tok::Punct, b'}') if depth == 0 => break,
+                    (Tok::Punct, b'}') => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        Some(at + 1)
+    }
+
+    /// The pieces of `f"a{b!r}c"`, as the grammar cuts it.
+    fn formatted_fragments(
+        &self,
+        first: usize,
+        behind: usize,
+        identity: &mut String,
+    ) -> Option<()> {
+        let mut at = first;
+        while at < behind {
+            let text = self.tok_text(at);
+            if self.toks[at].kind != Tok::Str {
+                if matches!(text, "!" | ":") || self.toks[at].kind == Tok::RawStr {
+                    // Conversions and formats are nodes of their own.
+                    super::beyond_grammar();
+                }
+                push(identity, text);
+                at += 1;
+                continue;
+            }
+            let nested = at > first && !self.tok_text(at - 1).ends_with('}');
+            if nested {
+                let end = self.text_end(at)?;
+                if end > at + 1 {
+                    self.formatted_fragments(at, end, identity)?;
+                } else {
+                    push(identity, text);
+                }
+                at = end;
+                continue;
+            }
+            let opening = if at == first {
+                let quote = text.find(['"', '\''])?;
+                let mark = &text[quote..];
+                let triple = mark.starts_with("\"\"\"") || mark.starts_with("\'\'\'");
+                quote + if triple { 3 } else { 1 }
+            } else {
+                0
+            };
+            let closing = if text.ends_with('{') {
+                1
+            } else {
+                let quote = self.tok_text(first).trim_start_matches(char::is_alphabetic);
+                if quote.starts_with("\"\"\"") || quote.starts_with("\'\'\'") {
+                    3
+                } else {
+                    1
+                }
+            };
+            let content = opening..text.len().checked_sub(closing)?;
+            for piece in [
+                &text[..opening],
+                text.get(content.clone())?,
+                &text[content.end..],
+            ] {
+                if !piece.is_empty() {
+                    push(identity, piece);
+                }
+            }
+            at += 1;
+        }
+        Some(())
     }
 
     fn parse_function(
@@ -4084,6 +4259,7 @@ impl<'a> Parser<'a> {
         }
         let name = self.tok_text(name_tok).to_owned();
         self.tick()?;
+        self.type_parameters()?;
         self.expect_punct(b'(')?;
         let (_, first_param) = self.parse_def_params()?;
         self.expect_punct(b')')?;
@@ -4334,6 +4510,7 @@ impl<'a> Parser<'a> {
         }
         let name = self.tok_text(name_tok).to_owned();
         self.tick()?;
+        self.type_parameters()?;
         let has_bases = self
             .peek()
             .is_some_and(|index| self.is_punct_tok(index, b'('));
@@ -4831,7 +5008,7 @@ impl<'a> Parser<'a> {
             return bail();
         }
         self.expect_word("in")?;
-        let condition = self.parse_conditional()?;
+        let condition = self.parse_tuple_expr()?;
         self.walk(condition)?;
         if self.at_eol() {
             return bail();
@@ -4851,6 +5028,33 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parentheses in front of `:` that hold an `as` of their own.
+    fn groups_with_items(&self) -> bool {
+        let Some(open) = self.peek().filter(|&index| self.is_punct_tok(index, b'(')) else {
+            return false;
+        };
+        let (mut depth, mut named, mut index) = (0usize, false, open);
+        loop {
+            let token = &self.toks[index];
+            if token.kind == Tok::Punct {
+                match self.src[index_byte(token)] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    _ => {}
+                }
+            } else if depth == 1 {
+                named |= self.tok_text(index) == "as";
+            }
+            let Some(next) = self.next_code(index + 1) else {
+                return false;
+            };
+            if depth == 0 {
+                return named && self.is_punct_tok(next, b':');
+            }
+            index = next;
+        }
+    }
+
     fn parse_with(&mut self, asynchronous: bool, level: u32) -> Option<StmtOut> {
         let first = self.peek()?;
         let start = self.toks[first].start;
@@ -4859,7 +5063,20 @@ impl<'a> Parser<'a> {
             self.bump()?;
         }
         self.expect_word("with")?;
+        // `with (open(a) as b, open(c) as d):`
+        let grouped = self.groups_with_items();
+        if grouped {
+            self.bump()?;
+            self.nest += 1;
+        }
         loop {
+            if grouped
+                && self
+                    .peek()
+                    .is_some_and(|index| self.is_punct_tok(index, b')'))
+            {
+                break;
+            }
             let value = self.parse_conditional()?;
             let mut target: Option<u32> = None;
             if self.peek_word("as") {
@@ -4963,6 +5180,10 @@ impl<'a> Parser<'a> {
                 continue;
             }
             break;
+        }
+        if grouped {
+            self.expect_punct(b')')?;
+            self.nest -= 1;
         }
         self.expect_punct(b':')?;
         let suite = self.parse_suite(level, Ctx::Suite)?;

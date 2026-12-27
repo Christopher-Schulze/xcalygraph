@@ -6,8 +6,13 @@
 //! the gate (small fixed sample) and over the frozen corpora with `--ignored` (in
 //! `cargo test --locked --bins -- --ignored differential_oracle`).
 
+use crate::domain::filetype::FileType;
+use crate::extract::engine::{Hooks, Parsed};
+
 #[cfg(feature = "lang-bash")]
 pub mod bash;
+#[cfg(feature = "lang-bash")]
+mod bash_tokens;
 #[cfg(feature = "lang-bash")]
 pub mod bash_variables;
 #[cfg(feature = "lang-c")]
@@ -28,6 +33,10 @@ pub mod erlang;
 mod erlang_tokens;
 #[cfg(feature = "lang-go")]
 pub mod go;
+#[cfg(feature = "lang-groovy")]
+pub mod groovy;
+#[cfg(feature = "lang-groovy")]
+mod groovy_tokens;
 #[cfg(feature = "lang-java")]
 pub mod java;
 #[cfg(feature = "lang-julia")]
@@ -43,6 +52,8 @@ pub mod lua;
 mod lua_tokens;
 #[cfg(feature = "lang-php")]
 pub mod php;
+#[cfg(feature = "lang-php")]
+mod php_tokens;
 #[cfg(feature = "lang-python")]
 pub mod python;
 #[cfg(feature = "lang-ruby")]
@@ -51,6 +62,10 @@ pub mod ruby;
 mod ruby_tokens;
 #[cfg(feature = "lang-rust")]
 pub mod rust;
+#[cfg(feature = "lang-scala")]
+pub mod scala;
+#[cfg(feature = "lang-scala")]
+mod scala_tokens;
 #[cfg(feature = "lang-swift")]
 pub mod swift;
 #[cfg(feature = "lang-typescript")]
@@ -62,6 +77,102 @@ pub mod zig;
 #[cfg(feature = "lang-zig")]
 mod zig_tokens;
 
+/// The facts of a file whose language has a token reader, or `None` for the engine.
+pub fn read(
+    file_type: FileType,
+    path: &str,
+    source: &[u8],
+    capture_identities: bool,
+    capture_sql: bool,
+    hooks: &Hooks,
+) -> Option<Parsed> {
+    // Rust and Python have forms of their own under other endings, such as `.pyi`.
+    let written = match file_type {
+        FileType::Rust => path.ends_with(".rs"),
+        FileType::Python => path.ends_with(".py"),
+        _ => true,
+    };
+    let &(_, extract) = READERS
+        .iter()
+        .find(|(known, _)| *known == file_type)
+        .filter(|_| written)?;
+    let source = if file_type == FileType::Python {
+        source.into()
+    } else {
+        readable(source)
+    };
+    extract(path, &source, capture_identities, capture_sql, hooks)
+}
+
+type Reader = fn(&str, &[u8], bool, bool, &Hooks) -> Option<Parsed>;
+
+const READERS: &[(FileType, Reader)] = &[
+    #[cfg(feature = "lang-go")]
+    (FileType::Go, go::extract),
+    #[cfg(feature = "lang-rust")]
+    (FileType::Rust, rust::extract),
+    #[cfg(feature = "lang-python")]
+    (FileType::Python, python::extract),
+    #[cfg(feature = "lang-typescript")]
+    (FileType::TypeScript, typescript::extract),
+    #[cfg(feature = "lang-typescript")]
+    (FileType::JavaScript, typescript::extract),
+    #[cfg(feature = "lang-c")]
+    (FileType::C, c::extract),
+    #[cfg(feature = "lang-cpp")]
+    (FileType::Cpp, c::extract_cpp),
+    #[cfg(feature = "lang-bash")]
+    (FileType::Bash, bash::extract),
+    #[cfg(feature = "lang-php")]
+    (FileType::Php, php::extract),
+    #[cfg(feature = "lang-java")]
+    (FileType::Java, java::extract),
+    #[cfg(feature = "lang-erlang")]
+    (FileType::Erlang, erlang::extract),
+    #[cfg(feature = "lang-kotlin")]
+    (FileType::Kotlin, kotlin::extract),
+    #[cfg(feature = "lang-csharp")]
+    (FileType::CSharp, csharp::extract),
+    #[cfg(feature = "lang-dart")]
+    (FileType::Dart, dart::extract),
+    #[cfg(feature = "lang-lua")]
+    (FileType::Lua, lua::extract),
+    #[cfg(feature = "lang-zig")]
+    (FileType::Zig, zig::extract),
+    #[cfg(feature = "lang-swift")]
+    (FileType::Swift, swift::extract),
+    #[cfg(feature = "lang-ruby")]
+    (FileType::Ruby, ruby::extract),
+    #[cfg(feature = "lang-elixir")]
+    (FileType::Elixir, elixir::extract),
+    #[cfg(feature = "lang-julia")]
+    (FileType::Julia, julia::extract),
+    #[cfg(feature = "lang-scala")]
+    (FileType::Scala, scala::extract),
+    #[cfg(feature = "lang-groovy")]
+    (FileType::Groovy, groovy::extract),
+];
+
+/// Bytes of another encoding, as in old comments and texts, stand as `?`, and a byte order mark as
+/// blanks; every place stays.
+fn readable(source: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    const MARK: &[u8] = b"\xef\xbb\xbf";
+    if std::str::from_utf8(source).is_ok() {
+        if !source.starts_with(MARK) {
+            return source.into();
+        }
+        let mut bytes = source.to_vec();
+        bytes[..MARK.len()].fill(b' ');
+        return bytes.into();
+    }
+    let mut bytes = Vec::with_capacity(source.len());
+    for chunk in source.utf8_chunks() {
+        bytes.extend_from_slice(chunk.valid().as_bytes());
+        bytes.resize(bytes.len() + chunk.invalid().len(), b'?');
+    }
+    bytes.into()
+}
+
 /// One comment's text with its markers removed, per line (mirrors the engine).
 #[cfg(any(
     feature = "lang-bash",
@@ -71,11 +182,13 @@ mod zig_tokens;
     feature = "lang-elixir",
     feature = "lang-erlang",
     feature = "lang-go",
+    feature = "lang-groovy",
     feature = "lang-java",
     feature = "lang-kotlin",
     feature = "lang-lua",
     feature = "lang-php",
     feature = "lang-ruby",
+    feature = "lang-scala",
     feature = "lang-swift",
     feature = "lang-typescript",
     feature = "lang-zig"
@@ -150,9 +263,11 @@ fn strip_comment(text: &str) -> String {
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-elixir",
+    feature = "lang-groovy",
     feature = "lang-kotlin",
     feature = "lang-lua",
     feature = "lang-ruby",
+    feature = "lang-scala",
     feature = "lang-swift",
     feature = "lang-zig"
 ))]
@@ -181,13 +296,19 @@ thread_local! {
 
 /// Forgets what the reader of the file before has noted.
 #[cfg(any(
+    feature = "lang-bash",
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-erlang",
+    feature = "lang-go",
+    feature = "lang-groovy",
     feature = "lang-java",
     feature = "lang-kotlin",
     feature = "lang-lua",
+    feature = "lang-php",
+    feature = "lang-python",
     feature = "lang-ruby",
+    feature = "lang-scala",
     feature = "lang-swift",
     feature = "lang-zig"
 ))]
@@ -205,7 +326,12 @@ fn reader_starts() {
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-erlang",
+    feature = "lang-go",
+    feature = "lang-groovy",
+    feature = "lang-php",
+    feature = "lang-python",
     feature = "lang-ruby",
+    feature = "lang-scala",
     feature = "lang-swift",
     feature = "lang-zig"
 ))]
@@ -216,13 +342,19 @@ fn beyond_grammar_at(_byte: usize) {
 
 /// Notes a valid form that the grammar rejects, so a test does not compare the file.
 #[cfg(any(
+    feature = "lang-bash",
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-erlang",
+    feature = "lang-go",
+    feature = "lang-groovy",
     feature = "lang-java",
     feature = "lang-kotlin",
     feature = "lang-lua",
+    feature = "lang-php",
+    feature = "lang-python",
     feature = "lang-ruby",
+    feature = "lang-scala",
     feature = "lang-swift",
     feature = "lang-zig"
 ))]
@@ -233,14 +365,21 @@ fn beyond_grammar() {
 
 /// Notes the byte in front of which a reader stops, for the report of the probe.
 #[cfg(any(
+    feature = "lang-bash",
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-erlang",
+    feature = "lang-go",
+    feature = "lang-groovy",
     feature = "lang-java",
     feature = "lang-kotlin",
     feature = "lang-lua",
+    feature = "lang-php",
+    feature = "lang-python",
     feature = "lang-ruby",
+    feature = "lang-scala",
     feature = "lang-swift",
+    feature = "lang-typescript",
     feature = "lang-zig"
 ))]
 fn given_up(_byte: u32) {
@@ -256,13 +395,16 @@ fn given_up(_byte: u32) {
         feature = "lang-dart",
         feature = "lang-erlang",
         feature = "lang-go",
+        feature = "lang-groovy",
         feature = "lang-java",
         feature = "lang-julia",
         feature = "lang-kotlin",
         feature = "lang-lua",
+        feature = "lang-php",
         feature = "lang-python",
         feature = "lang-ruby",
         feature = "lang-rust",
+        feature = "lang-scala",
         feature = "lang-swift",
         feature = "lang-typescript",
         feature = "lang-zig"
@@ -713,6 +855,11 @@ mod tests {
         "package p\nfunc f() { g := T{X: 1}; _ = g; h := makeT(); _ = h; sink(g, h) }\ntype T struct{ X int }\nfunc sink(a, b any) {}\nfunc makeT() T { return T{} }\n",
         "package p\nimport \"os\"\nfunc f() { _ = os.Getenv(\"HOME\"); _, _ = os.LookupEnv(\"PATH\") }\n",
         "package p\n// Doc for F.\nfunc F() {\n// inside\nx := 1\n_ = x\n}\n",
+        "package p\nimport \"embed\"\n//go:embed a.txt \"b c\"\nvar rows embed.FS\nvar (\n\t//go:embed d\n\tone []byte\n\ttwo string = \"\"\n)\n",
+        "package p\nfunc f(x any) { switch y := g(x); y.(type) { case T: h(y) }; switch y := g(x); z := y.(type) { case T: h(z) } }\ntype T struct{}\nfunc g(x any) any { return x }\nfunc h(x any) {}\n",
+        "package p\nfunc f(n int) {\n\tswitch n {\n\tcase 1:\n\t\treturn\n\tcase 2:\n\t\tgoto done\n\t}\n\treturn\ndone:\n\tn = 1\n}\n",
+        "package p\nvar a = ([]string)(nil)\nvar b = (func(int) T)(nil)\nvar c = (*[4]byte)(d)\nvar e = (chan T)(nil)\nvar g = .5 + (3 * .25)\n",
+        "package p\nvar rows = map[*T][]int{{A: 1}: {2}, {3}: nil}\ntype T struct{ A int }\n",
         "package p\nfunc F[T any, U comparable](a T, b U) (T, U) { return a, b }\n",
         "package p\nfunc f() { m := map[string]int{\"k\": 1}; _ = m[\"k\"]; l := []int{1, 2}; _ = l }\n",
         "package p\nfunc f(ch chan int) { go func() { ch <- 1 }(); defer func() {}(); <-ch }\n",
@@ -786,7 +933,10 @@ mod tests {
             }
         }
         assert!(diffs.is_empty(), "{}", diffs.join("\n"));
-        assert_eq!(bails, [2, 8], "fixtures the fast path does not read");
+        assert!(
+            bails.is_empty(),
+            "fixtures the fast path does not read: {bails:?}"
+        );
     }
 
     #[cfg(feature = "lang-go")]
@@ -809,6 +959,13 @@ mod tests {
                 String::from_utf8_lossy(source)
             );
         }
+    }
+
+    #[cfg(feature = "lang-go")]
+    #[test]
+    #[ignore = "needs READER_PROBE_ROOT"]
+    fn probe_projects() {
+        super::support::probe("go", check);
     }
 
     #[cfg(feature = "lang-go")]
@@ -1750,6 +1907,15 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    #[ignore = "needs READER_PROBE_ROOT"]
+    fn probe_scripts() {
+        for extension in ["ts", "tsx", "js", "jsx", "mjs", "mts"] {
+            super::support::probe(extension, check_ts);
+        }
+    }
+
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
     fn differential_oracle_ts_corpus_sample() {
@@ -2106,6 +2272,22 @@ mod tests_python {
 
     const PY_FIXTURES: &[(&str, &str)] = &[
         (
+            "generic.py",
+            "type Rows[T: Row] = list[T]\ntype Alias = Row\nclass Box[T, *Ts](Base):\n    def load[U: Row](self, x: U, *, y=f\"a{z!r:>{w}}b\") -> U:\n        return x\n",
+        ),
+        (
+            "heads.py",
+            "class A:\n    def a(self, b=f\"c ({d.e})\", f='g' f'{h}'):\n        pass\n    def i(self, j=f\"\"\"{k}\"\"\"):\n        pass\n",
+        ),
+        (
+            "loops.py",
+            "def f(a, b):\n    for x in a, *b:\n        g(x)\n    for y, in a:\n        y **= 2, 3\n    with (open(a) as c, open(b),):\n        *d, e = c, *b\n    k = l, m = e\n    yield a, b or c\n    return a, *b\n",
+        ),
+        (
+            "formats.py",
+            "x = f\"{a:>{b}} {c:.{d}f}{e:#x}{g[1:2]:{h}.{i}}{j(k=l):%Y-%m}\"\ny = 'a'\n'doc'\nz = r\"\"\"\\\n\"\"\"\ndef t():\n    'b' 'c'\n",
+        ),
+        (
             "targets.py",
             "def move(box, items):\n    first, (box.key, _) = items\n    box.count += 2\n    del box.left, box.right\n    for box.row, box.col in items:\n        box.cache[box.key] = box.row\n    box.owner.name = box.key\n",
         ),
@@ -2170,11 +2352,7 @@ mod tests_python {
     ];
 
     /// Sources the skim must refuse (Ok(false)): constructs outside its grammar subset.
-    const PY_QUIRKS: &[&str] = &[
-        "def f[T](x: T) -> T:\n    return x\n",
-        "type Alias = int\n",
-        "x = (\n",
-    ];
+    const PY_QUIRKS: &[&str] = &["x = (\n"];
 
     fn engine_parsed_py(path: &str, source: &[u8]) -> Parsed {
         let (pack, language, query) =
@@ -2540,6 +2718,12 @@ def handler(rows):
         }
         files.sort();
         files
+    }
+
+    #[test]
+    #[ignore = "needs READER_PROBE_ROOT"]
+    fn probe_projects() {
+        super::support::probe("py", check_py);
     }
 
     #[test]
@@ -3173,6 +3357,12 @@ macro_rules! build {
     }
 
     #[test]
+    #[ignore = "needs READER_PROBE_ROOT"]
+    fn probe_projects() {
+        super::support::probe("rs", check_rs);
+    }
+
+    #[test]
     #[ignore = "corpus differential oracle"]
     fn differential_oracle_rust_corpus() {
         let files = corpus_rs_files();
@@ -3291,5 +3481,34 @@ macro_rules! build {
         eprintln!("fast  : {fast_best:.3}s ({:.1} MB/s)", mb / fast_best);
         eprintln!("engine: {engine_best:.3}s ({:.1} MB/s)", mb / engine_best);
         eprintln!("ratio : {:.1}x", engine_best / fast_best);
+    }
+}
+
+#[cfg(all(test, feature = "lang-java"))]
+mod encoding_tests {
+    use crate::domain::filetype::FileType;
+
+    /// A comment in Latin-1 costs no fact and moves no place.
+    #[test]
+    fn other_encodings_are_read() -> Result<(), String> {
+        let source =
+            b"/* Gr\xfc\xdfe */\nclass Row {\n  String open() { return load(\"\xe4\"); }\n}\n";
+        let (pack, _, _) =
+            crate::extract::lang::lookup_for_source(FileType::Java, "Row.java", Some(source))
+                .ok_or("no pack")?;
+        let parsed = super::read(FileType::Java, "Row.java", source, false, true, &pack.hooks)
+            .ok_or("given up")?;
+        let names: Vec<(&str, u32)> = parsed
+            .facts
+            .symbols
+            .iter()
+            .map(|symbol| (symbol.name.as_str(), symbol.line))
+            .collect();
+        let call = source.windows(4).position(|word| word == b"load");
+        let found = parsed.facts.refs.iter().find(|call| call.name == "load");
+        if names != [("Row", 2), ("open", 3)] || found.map(|found| found.byte as usize) != call {
+            return Err(format!("{names:?} {found:?}"));
+        }
+        Ok(())
     }
 }

@@ -11,7 +11,7 @@
 ; Spock feature methods (`def "does x"()`) misparse with `def` as name: their calls belong to
 ; the specification class.
 (function_definition name: (identifier) @name (#not-eq? @name "def")) @definition.function
-(function_definition type: (_) @return.type) @return
+(function_definition type: (_) @return.type (#not-eq? @return.type "def")) @return
 (constructor_declaration name: (identifier) @name (#not-eq? @name "def")) @definition.method
 (field_declaration
   (modifiers) @_modifiers
@@ -19,7 +19,7 @@
   (#match? @_modifiers "static")
   (#match? @_modifiers "final")) @definition.constant
 (enum_constant name: (identifier) @name) @definition.constant
-(method_declaration type: (_) @return.type) @return
+(method_declaration type: (_) @return.type (#not-eq? @return.type "def")) @return
 
 (import_declaration) @import.tree @import
 
@@ -35,6 +35,7 @@
 
 (method_invocation !object name: (identifier) @name) @reference.call
 (juxt_function_call name: (identifier) @name) @reference.call
+(juxt_function_call name: (field_access object: (_) @qualifier field: (identifier) @name)) @reference.call
 (method_invocation object: (_) @qualifier name: (identifier) @name) @reference.call
 (object_creation_expression type: (type_identifier) @name) @reference.call
 (object_creation_expression type: (generic_type (type_identifier) @name)) @reference.call
@@ -44,7 +45,10 @@
 (annotation name: (identifier) @name) @reference.type
 (scoped_type_identifier (_) @qualifier . (type_identifier) @name .) @reference.type
 
-(formal_parameter type: (_) @binding.type name: (identifier) @binding.name) @binding
+(formal_parameter
+  type: (_) @binding.type
+  name: (identifier) @binding.name
+  (#not-any-of? @binding.type "var" "def")) @binding
 (local_variable_declaration
   type: (_) @binding.type
   declarator: (variable_declarator name: (identifier) @binding.name)
@@ -61,16 +65,22 @@
     name: (identifier) @binding.name
     value: (method_invocation !object name: (identifier) @binding.call))
   (#any-of? @_var "var" "def")) @binding
-(enhanced_for_statement type: (_) @binding.type name: (identifier) @binding.name) @binding
+(enhanced_for_statement
+  type: (_) @binding.type
+  name: (identifier) @binding.name
+  (#not-any-of? @binding.type "var" "def")) @binding
 
-(field_declaration
+; Not of `new Row() { int id }`, whose members are none of the class around it.
+((field_declaration
   type: (_) @field.type
   declarator: (variable_declarator name: (identifier) @field.name)) @field
+  (#not-any-of? @field.type "var" "def")
+  (#outside? @field "object_creation_expression" "enum_constant"))
 
 (method_invocation
   object: (identifier) @_system
   name: (identifier) @_getenv
-  arguments: (argument_list . (string_literal) @env.name)
+  arguments: (argument_list . [(string_literal) (character_literal)] @env.name)
   (#eq? @_system "System")
   (#eq? @_getenv "getenv")) @env
 
