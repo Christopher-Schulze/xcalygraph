@@ -991,7 +991,7 @@ fn render_answer_body(
         let named = index.name_line(first.node).is_some_and(|(_, name)| {
             query
                 .split_whitespace()
-                .any(|word| exact_name_token(word).eq_ignore_ascii_case(name))
+                .any(|word| exact_name_token(word).eq_ignore_ascii_case(&name))
         });
         let space = if !named && query.split_whitespace().nth(2).is_some() {
             writer.remaining() / 2

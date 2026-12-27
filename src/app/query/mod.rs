@@ -194,7 +194,8 @@ pub(super) fn members_within(index: &Index, owner: u32) -> Vec<u32> {
         |node: u32| matches!(index.node(node), Node::Symbol(symbol) if symbol.kind().is_type());
     let mut found: Vec<u32> = Vec::new();
     if !is_type(owner) {
-        return found;
+        // A link into a section uses the document as well.
+        return index.headings_within(owner);
     }
     let mut seen: std::collections::HashSet<u32> = index.derived.interface_parts(owner).collect();
     let mut open: Vec<u32> = seen.iter().copied().collect();
@@ -536,6 +537,9 @@ impl Index {
         let Node::Symbol(symbol) = self.node(node) else {
             return self.label(node);
         };
+        if let Some(section) = self.section_of(node) {
+            return Cow::Owned(format!("{} in {section}", self.string(symbol.name)));
+        }
         let module = self
             .derived
             .modules()
@@ -557,6 +561,75 @@ impl Index {
             }
             _ => qualified,
         }
+    }
+
+    /// Headings inside a document or below a heading, in line order.
+    pub fn headings_within(&self, node: u32) -> Vec<u32> {
+        let lines = match self.node(node) {
+            Node::Symbol(symbol) if symbol.kind() == SymKind::Heading => {
+                symbol.line + 1..=symbol.end_line
+            }
+            Node::Symbol(_) => return Vec::new(),
+            Node::File(_) => 1..=u32::MAX,
+        };
+        let file = self.file_of(node);
+        let mut found: Vec<u32> = (file.first_symbol..file.first_symbol + file.symbol_count)
+            .filter(|&other| {
+                self.derived.symbol_at(other as usize).is_some_and(|other| {
+                    other.kind() == SymKind::Heading && lines.contains(&other.line)
+                })
+            })
+            .collect();
+        found.sort_by_key(|&heading| self.line_of(heading));
+        found
+    }
+
+    /// Headings around a heading, outermost first.
+    pub fn sections(&self, node: u32) -> Vec<&str> {
+        let mut names = Vec::new();
+        let mut node = node;
+        while let Node::Symbol(symbol) = self.node(node) {
+            names.push(self.string(symbol.name));
+            if symbol.parent == u32::MAX {
+                break;
+            }
+            node = symbol.parent;
+        }
+        names.reverse();
+        names.pop();
+        names
+    }
+
+    /// The outer section that tells a heading from its namesakes in the same document: `Limits`
+    /// of an obsolete version is another requirement than `Limits` of the current one.
+    pub fn section_of(&self, node: u32) -> Option<Cow<'_, str>> {
+        self.outer_section(node).map(plain_title)
+    }
+
+    fn outer_section(&self, node: u32) -> Option<&str> {
+        let Node::Symbol(symbol) = self.node(node) else {
+            return None;
+        };
+        if symbol.kind() != SymKind::Heading || symbol.parent == u32::MAX {
+            return None;
+        }
+        let name = self.string(symbol.name);
+        let file = self.file_of(node);
+        let own = self.sections(node);
+        let others: Vec<Vec<&str>> = (file.first_symbol..file.first_symbol + file.symbol_count)
+            .filter(|&other| other != node)
+            .filter(|&other| {
+                self.derived.symbol_at(other as usize).is_some_and(|other| {
+                    other.kind() == SymKind::Heading && self.string(other.name) == name
+                })
+            })
+            .map(|other| self.sections(other))
+            .collect();
+        let apart = (0..own.len())
+            .find(|&at| others.iter().any(|other| other.get(at) != own.get(at)))
+            .map(|at| own[at]);
+        // Without a namesake only the validity of the text matters.
+        apart.or_else(|| own.into_iter().find(|name| limits_validity(name)))
     }
 
     /// Qualified name of a symbol: its stored prefix and its name.
@@ -589,6 +662,17 @@ impl Index {
 
     /// One symbol as a grouped text line and JSON record.
     pub fn write_symbol(&self, writer: &mut Writer, node: u32, score: Option<f32>) -> bool {
+        self.write_listed(writer, node, score, self.section_of(node))
+    }
+
+    /// [`Self::write_symbol`] with the section that a list around it does not show already.
+    pub fn write_listed(
+        &self,
+        writer: &mut Writer,
+        node: u32,
+        score: Option<f32>,
+        section: Option<Cow<'_, str>>,
+    ) -> bool {
         let Node::Symbol(symbol) = self.node(node) else {
             let path = self.path_of(node);
             let mut record = vec![("t", Value::Str("file")), ("path", Value::Str(path))];
@@ -600,7 +684,9 @@ impl Index {
         let path = self.path_of(node);
         let summary = self.summary(symbol);
         // The signature carries the kind; symbols without one show kind and name.
-        let text = if self.string(symbol.signature).is_empty() {
+        let text = if let Some(section) = &section {
+            format!("{} heading {summary} in {section}", symbol.line)
+        } else if self.string(symbol.signature).is_empty() {
             format!("{} {} {}", symbol.line, symbol.kind().id(), summary)
         } else {
             format!("{} {}", symbol.line, summary)
@@ -614,6 +700,10 @@ impl Index {
             ("kind", Value::Str(symbol.kind().id())),
             ("name", Value::Str(&qualified)),
             ("sig", Value::Str(self.string(symbol.signature))),
+            (
+                "section",
+                Value::Str(section.as_deref().unwrap_or_default()),
+            ),
         ];
         if let Some(score) = score {
             record.push(("score", Value::Float(score)));
@@ -623,7 +713,7 @@ impl Index {
 
     /// Line and name of a further hit, without its signature: that is one `show path:line` away.
     /// `None` for a file, which its path names.
-    pub fn name_line(&self, node: u32) -> Option<(u32, &str)> {
+    pub fn name_line(&self, node: u32) -> Option<(u32, Cow<'_, str>)> {
         let Node::Symbol(symbol) = self.node(node) else {
             return None;
         };
@@ -633,7 +723,45 @@ impl Index {
         } else {
             name
         };
+        let name = match self.section_of(node) {
+            Some(section) => Cow::Owned(format!("{name} in {section}")),
+            None => Cow::Borrowed(name),
+        };
         Some((symbol.line, name))
+    }
+}
+
+/// A section title that says for which version or how long its text holds.
+fn limits_validity(title: &str) -> bool {
+    title
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '.'))
+        .any(|word| {
+            let word = word.to_ascii_lowercase();
+            let number = word.strip_prefix('v').unwrap_or(&word);
+            let release = number.contains('.')
+                && number
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+            release
+                || word.starts_with("deprecat")
+                || matches!(
+                    word.as_str(),
+                    "version" | "obsolete" | "legacy" | "superseded" | "unreleased" | "removed"
+                )
+                || word.len() > 1
+                    && word.starts_with('v')
+                    && word[1..].bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// `[1.19.0](https://...)` as `1.19.0`.
+fn plain_title(title: &str) -> Cow<'_, str> {
+    match title.split_once("](") {
+        Some((text, rest)) => {
+            let rest = rest.split_once(')').map_or("", |(_, rest)| rest);
+            Cow::Owned(format!("{}{rest}", text.replacen('[', "", 1)))
+        }
+        None => Cow::Borrowed(title),
     }
 }
 

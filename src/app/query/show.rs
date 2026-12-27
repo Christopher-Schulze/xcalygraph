@@ -9,7 +9,7 @@ use std::path::Path;
 use super::creation::{self, CREATING};
 use super::output::{Value, Writer};
 use super::{Filter, Index, Node};
-use crate::domain::facts::Coverage;
+use crate::domain::facts::{Coverage, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{EdgeKind, is_env_write};
 use crate::infra::store::derived::EdgeRecord;
@@ -86,6 +86,8 @@ pub(super) fn write_scope(writer: &mut Writer, path: &str, line: u32, byte: usiz
 
 /// Lines per section unless `--all`.
 const SECTION_LINES: usize = 10;
+/// Document sections per symbol unless `--all`.
+const DOCUMENTS: usize = 2;
 /// Indentation levels of neighbours under a hit of `find`.
 const CARD_INDENT: usize = 2;
 
@@ -203,7 +205,7 @@ pub fn render(
     };
     deferred::write(index, &mut writer, node, selected, options.sites);
     if let (Node::Symbol(symbol), Some(language)) = (index.node(node), language)
-        && matches!(symbol.kind(), super::SymKind::Fn | super::SymKind::Method)
+        && matches!(symbol.kind(), SymKind::Fn | SymKind::Method)
         && file.role().is_extracted()
         && !filter.exact
     {
@@ -294,12 +296,14 @@ pub fn render(
                     .is_some_and(|symbol| symbol.parent == u32::MAX && filter.symbol(index, symbol))
             })
             .collect();
+        let top = outline(index, filter, top, cap.saturating_mul(3));
         for (shown, symbol) in top.iter().enumerate() {
             if shown >= cap.saturating_mul(3) {
                 writer.skip(top.len() - shown);
                 break;
             }
-            index.write_symbol(&mut writer, *symbol, None);
+            // The headings above it stand in the same list.
+            index.write_listed(&mut writer, *symbol, None, None);
         }
         false
     };
@@ -324,11 +328,12 @@ pub fn render(
     );
     let tests = tests_of(index, filter, node);
     write_tests(index, &mut writer, &tests, cap, 0);
+    let documented = documents(index, filter, &mut writer, node, options.all);
     envs(index, filter, &mut writer, node, cap);
     if options.sites {
         direct_sites(index, filter, &mut writer, node);
     }
-    if !has_subtypes && !has_incoming && !used_through_members && tests.is_empty() {
+    if !has_subtypes && !has_incoming && !used_through_members && !documented && tests.is_empty() {
         super::write_inbound_note(
             index,
             filter,
@@ -590,12 +595,22 @@ fn header(index: &Index, writer: &mut Writer, node: u32) {
         Node::Symbol(symbol) => {
             let path = index.path_of(node);
             let qualified = index.qualified(symbol);
+            // The version or part of the document decides what a section is worth.
+            let around = if symbol.kind() == SymKind::Heading {
+                index.sections(node).join(" > ")
+            } else {
+                String::new()
+            };
             let text = format!(
                 "{path}:{}-{} {} {}",
                 symbol.line,
                 symbol.end_line,
                 symbol.kind().id(),
-                index.short_label(node)
+                if around.is_empty() {
+                    index.short_label(node)
+                } else {
+                    index.string(symbol.name).into()
+                }
             );
             let signature = index.string(symbol.signature);
             let doc = index.string(symbol.doc);
@@ -608,9 +623,13 @@ fn header(index: &Index, writer: &mut Writer, node: u32) {
                 ("name", Value::Str(&qualified)),
                 ("sig", Value::Str(signature)),
                 ("doc", Value::Str(doc)),
+                ("section", Value::Str(&around)),
             ];
             writer.line(&text, &record);
             if !writer.is_json() {
+                if !around.is_empty() {
+                    writer.line(&format!("in {around}"), &[]);
+                }
                 if !signature.is_empty() {
                     writer.line(signature, &[]);
                 }
@@ -686,9 +705,13 @@ fn members(
     cap: usize,
     listed: &HashSet<u32>,
 ) {
+    let sections = index.headings_within(node).into_iter().filter(
+        |&inner| matches!(index.node(inner), Node::Symbol(symbol) if symbol.parent == node),
+    );
     let members: Vec<u32> = index
         .derived
         .members(node)
+        .chain(sections)
         .filter(|&member| filter.node(index, member) && !listed.contains(&member))
         .collect();
     for (shown, member) in members.iter().enumerate() {
@@ -1376,6 +1399,50 @@ fn write_tests(
             },
         );
     }
+}
+
+/// A page under one title lists its sections as well, as many levels as fit completely.
+fn outline(index: &Index, filter: &Filter, top: Vec<u32>, room: usize) -> Vec<u32> {
+    let is_heading = |node: u32| matches!(index.node(node), Node::Symbol(symbol) if symbol.kind() == SymKind::Heading);
+    if !matches!(top[..], [only] if is_heading(only)) {
+        return top;
+    }
+    let mut within = index.headings_within(top[0]);
+    within.retain(|&node| filter.node(index, node));
+    let mut listed = top.clone();
+    let mut level = top;
+    while !level.is_empty() {
+        level = within
+            .iter()
+            .copied()
+            .filter(|&node| {
+                matches!(index.node(node), Node::Symbol(symbol) if level.contains(&symbol.parent))
+            })
+            .collect();
+        if listed.len() + level.len() > room {
+            break;
+        }
+        listed.extend(&level);
+    }
+    listed.sort_unstable_by_key(|&node| index.line_of(node));
+    listed
+}
+
+/// Document sections that name a symbol: where its requirement or usage is written down.
+fn documents(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, all: bool) -> bool {
+    if !matches!(index.node(node), Node::Symbol(_)) {
+        return false;
+    }
+    let mut sections = edges(
+        index,
+        filter,
+        index.derived.incoming(node),
+        &[EdgeKind::Mentions],
+    );
+    sections.sort_by(|a, b| rank_of(index, b.node).total_cmp(&rank_of(index, a.node)));
+    let cap = if all { usize::MAX } else { DOCUMENTS };
+    relation(index, writer, ("<", "in"), &sections, cap, Some(node), 0);
+    !sections.is_empty()
 }
 
 fn envs(index: &Index, filter: &Filter, writer: &mut Writer, node: u32, cap: usize) {

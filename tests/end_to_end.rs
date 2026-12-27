@@ -15,6 +15,7 @@ mod constructors;
 mod contract_handlers;
 mod declared_names;
 mod declared_types;
+mod document_sections;
 mod fields;
 mod filesystem_coverage;
 mod former_name;

@@ -20,17 +20,23 @@ pub fn pdf(content: &[u8]) -> Facts {
         Err(_) if contains(content, b"/Encrypt") => return unreadable("encrypted PDF"),
         Err(_) => return unreadable("malformed PDF"),
     };
-    let pages: Vec<u32> = document.get_pages().keys().copied().collect();
+    let pages = document.get_pages();
     let toc = document.get_toc().map(|toc| toc.toc).unwrap_or_default();
     let mut outline = Outline::with_text(pages.len() as u32);
     let mut coverage = Coverage::Complete;
     let mut entries = toc.iter().peekable();
-    for &page in &pages {
+    for (&page, &id) in &pages {
         while let Some(entry) = entries.next_if(|entry| entry.page as u32 <= page) {
             outline.heading(entry.level, &entry.title, (entry.page as u32).max(1));
         }
         outline.at(page);
         match document.extract_text_with_limit(&[page], PART_LIMIT) {
+            // A scan: the page holds something, but no text that a search can find.
+            Ok(text) if text.trim().is_empty() => {
+                if document.get_page_images(id).is_ok_and(|i| !i.is_empty()) {
+                    coverage = coverage.max(Coverage::ParseErrors);
+                }
+            }
             Ok(text) => {
                 for line in text.lines() {
                     outline.text(line);
@@ -756,6 +762,13 @@ fn workbook_sheets(xml: &str, coverage: &mut Coverage) -> Vec<(String, String)> 
                 if tag.local_name().as_ref() == "sheet" =>
             {
                 if let (Some(name), Some(id)) = (attribute(&tag, "name"), attribute(&tag, "r:id")) {
+                    let hidden = attribute(&tag, "state")
+                        .is_some_and(|state| matches!(state.as_str(), "hidden" | "veryHidden"));
+                    let name = if hidden {
+                        format!("{name} (hidden)")
+                    } else {
+                        name
+                    };
                     sheets.push((name, id));
                 } else {
                     *reader.coverage = (*reader.coverage).max(Coverage::ParseErrors);
@@ -1117,7 +1130,7 @@ mod tests {
 
     #[test]
     fn xlsx_sheets_and_strings() {
-        let workbook = r#"<workbook><sheets><sheet name="Limits" sheetId="1" r:id="rId1"/><sheet name="Owners" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+        let workbook = r#"<workbook><sheets><sheet name="Limits" sheetId="1" r:id="rId1"/><sheet name="Owners" sheetId="2" state="hidden" r:id="rId2"/></sheets></workbook>"#;
         let relations = r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="/xl/worksheets/sheet2.xml"/></Relationships>"#;
         let shared = r#"<sst><si><t>max_rows</t></si><si><r><t>retry</t></r><r><t> budget</t></r></si></sst>"#;
         let sheet1 = r#"<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>10</v></c></row><row><c r="A2" t="s"><v>1</v></c><c r="B2" t="inlineStr"><is><t>per job</t></is></c></row></sheetData></worksheet>"#;
@@ -1134,7 +1147,7 @@ mod tests {
             .iter()
             .map(|symbol| symbol.name.as_ref())
             .collect();
-        assert_eq!(sheets, ["Limits", "Owners"]);
+        assert_eq!(sheets, ["Limits", "Owners (hidden)"]);
         let terms: Vec<(&str, u32, &str)> = facts
             .symbols
             .iter()
@@ -1144,7 +1157,7 @@ mod tests {
             terms,
             [
                 ("Limits", 1, "max rows retry budget per job"),
-                ("Owners", 2, "team ops")
+                ("Owners (hidden)", 2, "team ops")
             ]
         );
     }
@@ -1184,6 +1197,40 @@ mod tests {
             .as_bytes(),
         );
         pdf
+    }
+
+    #[test]
+    fn a_scanned_pdf_page_is_not_complete() {
+        let sample = String::from_utf8_lossy(&sample_pdf()).into_owned();
+        assert_eq!(pdf(sample.as_bytes()).coverage, Coverage::Complete);
+        // Same lengths, so every offset of the file stays valid.
+        let text = "BT /F1 12 Tf 10 100 Td (Store design notes) Tj ET";
+        let blank = sample.replace(text, &" ".repeat(text.len()));
+        assert_eq!(pdf(blank.as_bytes()).coverage, Coverage::Complete);
+        let fonts = "<< /Font << /F1 9 0 R >> >> >>\nendobj\n4 0";
+        assert!(blank.contains(fonts));
+        let image = "<< /XObject << /I 11 0 R >> >> >>\nendobj\n4 0";
+        let object = "11 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\nx\nendstream\nendobj\n";
+        // Without a valid table the reader finds the objects by their numbers.
+        let scan = blank
+            .replace(fonts, image)
+            .replace("xref\n0 11", &format!("{object}xref\n0 11"));
+        let mut offsets: Vec<usize> = (1..=11)
+            .filter_map(|number| scan.find(&format!("{number} 0 obj\n")))
+            .collect();
+        offsets[0] = scan.find("1 0 obj\n").unwrap_or_default();
+        let start = scan.find("xref\n0 11").unwrap_or_default();
+        let mut rebuilt = scan[..start].to_owned();
+        rebuilt.push_str("xref\n0 12\n0000000000 65535 f \n");
+        for offset in offsets {
+            rebuilt.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        rebuilt.push_str(&format!(
+            "trailer\n<< /Size 12 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n"
+        ));
+        let facts = pdf(rebuilt.as_bytes());
+        assert_eq!(facts.lines, 2);
+        assert_eq!(facts.coverage, Coverage::ParseErrors);
     }
 
     fn stream(content: &str) -> String {

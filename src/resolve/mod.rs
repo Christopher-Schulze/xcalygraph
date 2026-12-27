@@ -101,7 +101,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 295;
+pub const RESOLVE_VERSION: u32 = 296;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2794,9 +2794,11 @@ impl<'a> Index<'a> {
             .get(target_file as usize + 1)
             .copied()
             .unwrap_or(self.symbols.len() as u32);
-        let headings: Ids = (start..end)
+        let mut headings: Ids = (start..end)
             .filter(|&symbol| self.symbols[symbol as usize].kind == SymKind::Heading)
             .collect();
+        // Sections that continue a long one stand behind the headings.
+        headings.sort_by_key(|&heading| self.symbols[heading as usize].line);
         if fragment.is_empty() || headings.is_empty() {
             return if target_file == file {
                 Outcome::Unresolved
@@ -2805,13 +2807,22 @@ impl<'a> Index<'a> {
             };
         }
         let wanted = fragment.to_lowercase();
-        match headings
-            .iter()
-            .find(|&&heading| heading_slug(&self.symbols[heading as usize].name) == wanted)
-        {
-            Some(&heading) => exact(heading),
-            None => Outcome::Unresolved,
+        // The second `Limits` of a page is `#limits-1`, unless a heading has that name itself.
+        let mut taken: HashMap<String, usize> = HashMap::default();
+        for heading in headings {
+            let base = heading_slug(&self.symbols[heading as usize].name);
+            let mut slug = base.clone();
+            while taken.contains_key(&slug) {
+                let count = taken.entry(base.clone()).or_default();
+                *count += 1;
+                slug = format!("{base}-{count}");
+            }
+            if slug == wanted {
+                return exact(heading);
+            }
+            taken.insert(slug, 0);
         }
+        Outcome::Unresolved
     }
 
     /// Names of the namespaces enclosing a symbol, outermost first.
@@ -10183,10 +10194,18 @@ fn js_owner<'s>(signature: &'s str, name: &str) -> Option<(&'s str, char)> {
     (is_identifier(table) && table != left).then_some((table, '.'))
 }
 
-/// GitHub heading anchor: lowercase, spaces to `-`, letters, digits, `-` and `_` kept.
+/// GitHub heading anchor: lowercase, spaces to `-`, letters, digits, `-` and `_` kept. Of a link
+/// `[text](target)` only the text counts.
 fn heading_slug(title: &str) -> String {
-    title
-        .trim()
+    let mut text = String::with_capacity(title.len());
+    let mut rest = title;
+    while let Some(at) = rest.find("](") {
+        let (label, target) = rest.split_at(at);
+        text.push_str(label);
+        rest = target.split_once(')').map_or("", |(_, rest)| rest);
+    }
+    text.push_str(rest);
+    text.trim()
         .to_lowercase()
         .chars()
         .filter_map(|ch| match ch {
