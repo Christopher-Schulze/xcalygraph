@@ -21,6 +21,7 @@ mod mentions;
 pub mod names;
 pub mod output;
 pub mod path;
+mod release;
 pub mod show;
 
 #[cfg(test)]

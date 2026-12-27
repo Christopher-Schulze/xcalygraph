@@ -1,0 +1,1069 @@
+//! Which exits leave a locally acquired resource unreleased.
+//! A language adapter lowers one function to `Op`; the walk below keeps, per acquisition,
+//! every status that some modelled path can give it. Branches join by union, so an exit
+//! where all paths agree stays distinct from one where only some do.
+//! The function itself supplies the contract: it releases the same variable somewhere.
+
+use super::show::snippet;
+use super::{Value, Writer};
+use crate::domain::filetype::FileType;
+use tree_sitter::Node;
+
+mod go;
+mod python;
+mod typescript;
+
+/// Limits of the bit sets. A larger function gets no verdict instead of a partial one.
+const MAX_SITES: usize = 64;
+const MAX_PASSES: usize = 64;
+const MAX_SOURCE: usize = 64 * 1024;
+/// Scripts are parsed as a whole file.
+const MAX_FILE: usize = 1024 * 1024;
+/// Executed operations per function. Nested loops repeat until their states stop growing.
+const MAX_STEPS: usize = 100_000;
+
+/// A function value under one of these names, returned by a call, is its cleanup.
+const CLEANUPS: [&str; 7] = [
+    "cancel",
+    "cleanup",
+    "release",
+    "unlock",
+    "closer",
+    "dispose",
+    "unsubscribe",
+];
+
+const ABSENT: u8 = 1;
+/// The variable still refers to the unreleased resource.
+const HELD: u8 = 2;
+const DEFERRED: u8 = 8;
+const RELEASED: u8 = 16;
+const RETURNED: u8 = 32;
+/// The variable was rebound. A loss is recorded where that happens.
+const DONE: u8 = 64;
+/// Returned, but already released or released on the way out.
+const CLOSED: u8 = 128;
+
+/// An ordinary error, and a cancellation or exit that `except Exception` misses.
+const ERROR: u8 = 1;
+const CANCEL: u8 = 2;
+
+const NIL: u8 = 1;
+const SET: u8 = 2;
+
+pub(super) type Var = usize;
+pub(super) type Flag = usize;
+
+/// One acquisition of one variable. `flag` is the error result bound with it.
+pub(super) struct Site<'t> {
+    var: Var,
+    node: Node<'t>,
+    flag: Option<Flag>,
+    lock: bool,
+    /// Variables handed to the acquiring call. Releasing one can release this resource.
+    from: Vec<Var>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Fact {
+    /// The error result is nil (`NIL`) or not (`SET`).
+    Flag(Flag, u8),
+    Var(Var, u8),
+}
+
+/// Alternatives of facts that hold together. One empty alternative says nothing.
+pub(super) type Facts = Vec<Vec<Fact>>;
+
+#[derive(Clone, Copy)]
+pub(super) enum Status {
+    Known(u8),
+    Copy(Flag),
+}
+
+pub(super) enum Op<'t> {
+    Acquire(usize),
+    Release(Var, Node<'t>),
+    /// Handed to a call, a value or a closure. A later release here proves a loan,
+    /// unless the hand-off produced a value that can own the resource now.
+    Pass(Var, usize),
+    Clobber(Var, Node<'t>),
+    SetFlag(Flag, u8),
+    /// An error derived from another one: nil exactly when that one is.
+    CopyFlag(Flag, Flag),
+    Defer(Var),
+    DeferBlock(usize, Vec<Op<'t>>),
+    If {
+        yes: Facts,
+        no: Facts,
+        then: Vec<Op<'t>>,
+        other: Vec<Op<'t>>,
+    },
+    Switch(Vec<Vec<Op<'t>>>),
+    Loop {
+        label: Option<&'t str>,
+        endless: bool,
+        body: Vec<Op<'t>>,
+        step: Vec<Op<'t>>,
+    },
+    /// Target of a break without repetition.
+    Block(Option<&'t str>, bool, Vec<Op<'t>>),
+    Return {
+        node: Node<'t>,
+        vars: Vec<Var>,
+        flag: Option<(Flag, Status)>,
+    },
+    /// This call or await can raise.
+    Throw(Node<'t>, u8),
+    /// An explicit raise, an exit of its own.
+    Raise(Node<'t>, u8),
+    Try {
+        body: Vec<Op<'t>>,
+        handlers: Vec<Handler<'t>>,
+        other: Vec<Op<'t>>,
+        finally: Vec<Op<'t>>,
+    },
+    Break(Option<&'t str>),
+    Continue(Option<&'t str>),
+    Stop,
+}
+
+pub(super) struct Handler<'t> {
+    /// `ERROR` and `CANCEL` as far as the clause can match them.
+    kinds: u8,
+    /// The clause matches everything of these kinds.
+    certain: bool,
+    body: Vec<Op<'t>>,
+}
+
+#[derive(Default)]
+pub(super) struct Function<'t> {
+    pub sites: Vec<Site<'t>>,
+    /// Receiving syntax and whether it can only borrow.
+    pub passes: Vec<(Node<'t>, bool)>,
+    /// Locks whose release or later acquisition belongs to the caller.
+    pub lent: Vec<Var>,
+    /// Released operand per variable, as written.
+    pub keys: Vec<&'t str>,
+    pub flags: usize,
+    pub defers: usize,
+    pub body: Vec<Op<'t>>,
+}
+
+/// More alternatives than this say nothing instead of costing a walk each.
+const MAX_ALTERNATIVES: usize = 8;
+
+fn both(left: &Facts, right: &Facts) -> Facts {
+    if left.len() * right.len() > MAX_ALTERNATIVES {
+        return vec![Vec::new()];
+    }
+    left.iter()
+        .flat_map(|a| right.iter().map(move |b| [a.as_slice(), b].concat()))
+        .collect()
+}
+
+fn either(mut left: Facts, right: Facts) -> Facts {
+    left.extend(right);
+    if left.len() > MAX_ALTERNATIVES {
+        return vec![Vec::new()];
+    }
+    left
+}
+
+#[derive(Clone, PartialEq)]
+struct State {
+    masks: Vec<u8>,
+    passes: Vec<u64>,
+    flags: Vec<u8>,
+    /// Sites acquired together with the current value of each flag.
+    tied: Vec<u64>,
+    /// Per deferred block: 1 may be missing, 2 may be registered.
+    defers: Vec<u8>,
+}
+
+impl State {
+    fn join(&mut self, other: &State) {
+        let without = |masks: &[u8]| {
+            let held = |i: usize, mask: &u8| u64::from(mask & HELD == 0) << i;
+            masks
+                .iter()
+                .enumerate()
+                .fold(0, |set, (i, mask)| set | held(i, mask))
+        };
+        let (mine, theirs) = (without(&self.masks), without(&other.masks));
+        let bytes = |a: &mut [u8], b: &[u8]| a.iter_mut().zip(b).for_each(|(a, b)| *a |= b);
+        bytes(&mut self.masks, &other.masks);
+        bytes(&mut self.flags, &other.flags);
+        bytes(&mut self.defers, &other.defers);
+        self.passes
+            .iter_mut()
+            .zip(&other.passes)
+            .for_each(|(a, b)| *a |= b);
+        // A side without the resource agrees with whatever the other side knows.
+        for (a, b) in self.tied.iter_mut().zip(&other.tied) {
+            *a = (*a | mine) & (b | theirs);
+        }
+    }
+}
+
+fn merge(into: &mut Option<State>, from: Option<State>) {
+    match (into.as_mut(), from) {
+        (Some(a), Some(b)) => a.join(&b),
+        (None, b) => *into = b,
+        (Some(_), None) => {}
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Loop,
+    /// `break` leaves a switch but not a labelled plain block.
+    Block {
+        breaks: bool,
+    },
+    /// End of a deferred block, where its own returns stop.
+    Deferred,
+    Try,
+}
+
+struct Thrown<'t> {
+    node: Node<'t>,
+    kinds: u8,
+    /// A handler on the way can match it, but its type does not say so.
+    doubt: bool,
+    state: State,
+}
+
+struct Frame<'a, 't> {
+    label: Option<&'t str>,
+    kind: Kind,
+    left: Option<State>,
+    next: Option<State>,
+    finally: &'a [Op<'t>],
+    thrown: Vec<Thrown<'t>>,
+}
+
+impl<'a, 't> Frame<'a, 't> {
+    fn new(label: Option<&'t str>, kind: Kind) -> Self {
+        Frame {
+            label,
+            kind,
+            left: None,
+            next: None,
+            finally: &[],
+            thrown: Vec::new(),
+        }
+    }
+}
+
+struct Exit<'t> {
+    node: Node<'t>,
+    /// Kinds of an exception that leaves without a `raise` here; 0 for a written exit.
+    thrown: u8,
+    doubt: bool,
+    state: State,
+}
+
+/// An unreleased instance whose variable receives another value.
+struct Loss<'t> {
+    site: usize,
+    node: Node<'t>,
+    /// Unreleased on every path here, and replaced by another acquisition.
+    certain: bool,
+    passes: u64,
+}
+
+struct Walk<'a, 't> {
+    function: &'a Function<'t>,
+    frames: Vec<Frame<'a, 't>>,
+    blocks: Vec<Option<&'a [Op<'t>]>>,
+    exits: Vec<Exit<'t>>,
+    /// Hand-offs followed by a release of the same instance.
+    loans: Vec<u64>,
+    /// Variables released while no acquisition of this function could be held.
+    entered: Vec<bool>,
+    /// Variables with a release of their own; equal names can be different variables.
+    settled: Vec<bool>,
+    /// Releases per instance, true while every visit found it already released.
+    again: Vec<(usize, Node<'t>, bool)>,
+    lost: Vec<Loss<'t>>,
+    steps: usize,
+}
+
+impl<'a, 't> Walk<'a, 't> {
+    fn each(&self, var: Var) -> impl Iterator<Item = usize> + use<'a, 't> {
+        let function = self.function;
+        (0..function.sites.len()).filter(move |&i| function.sites[i].var == var)
+    }
+
+    fn assume(&self, state: &mut State, facts: &[Fact]) -> bool {
+        for fact in facts {
+            match *fact {
+                Fact::Flag(flag, value) => {
+                    state.flags[flag] &= value;
+                    if state.flags[flag] == 0 {
+                        return false;
+                    }
+                    if value == SET {
+                        let mut tied = state.tied[flag];
+                        while tied != 0 {
+                            let site = tied.trailing_zeros() as usize;
+                            tied &= tied - 1;
+                            state.masks[site] = ABSENT;
+                        }
+                    }
+                }
+                Fact::Var(var, value) => {
+                    for site in self.each(var) {
+                        let mask = &mut state.masks[site];
+                        if value == NIL {
+                            *mask &= !(HELD | RELEASED | DEFERRED);
+                            if *mask == 0 {
+                                *mask = ABSENT;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn repeated(&mut self, state: &State, var: Var, node: Node<'t>) {
+        for site in self.each(var) {
+            let mask = state.masks[site];
+            if mask == ABSENT {
+                continue;
+            }
+            // Another acquisition can be the one that this release belongs to.
+            let twice = mask & !DONE == RELEASED
+                && self
+                    .each(var)
+                    .all(|other| state.masks[other] & (HELD | DEFERRED) == 0);
+            match self.again.iter_mut().find(|a| a.0 == site && a.1 == node) {
+                Some(entry) => entry.2 &= twice,
+                None => self.again.push((site, node, twice)),
+            }
+        }
+    }
+
+    fn release(&mut self, state: &mut State, var: Var, to: u8) {
+        self.settled[var] = true;
+        if self.each(var).all(|site| state.masks[site] == ABSENT) {
+            self.entered[var] = true;
+        }
+        for site in self.each(var) {
+            let mask = &mut state.masks[site];
+            if *mask & (HELD | DEFERRED | RETURNED) != 0 {
+                self.loans[site] |= state.passes[site];
+                let to = if *mask & RETURNED != 0 {
+                    to | CLOSED
+                } else {
+                    to
+                };
+                *mask = *mask & !(HELD | DEFERRED | RETURNED) | to;
+            }
+        }
+        // Closing the owner or the wrapped value can close this one as well.
+        let function = self.function;
+        for (site, wrapper) in function.sites.iter().enumerate() {
+            let inner = function.keys[wrapper.var]
+                .strip_prefix(function.keys[var])
+                .is_some_and(|rest| rest.starts_with('.'));
+            if state.masks[site] & HELD != 0 && (inner || wrapper.from.contains(&var)) {
+                state.masks[site] |= to;
+            }
+        }
+    }
+
+    // Any value but a new acquisition can also be a deliberate hand-over.
+    fn rebind(&mut self, state: &mut State, var: Var, node: Node<'t>, acquires: bool) {
+        for site in self.each(var) {
+            let mask = state.masks[site];
+            if mask & HELD != 0 {
+                let certain = acquires && mask & !(ABSENT | DONE) == HELD;
+                let passes = state.passes[site];
+                match self
+                    .lost
+                    .iter_mut()
+                    .find(|l| l.site == site && l.node == node)
+                {
+                    Some(loss) => {
+                        loss.certain &= certain;
+                        loss.passes |= passes;
+                    }
+                    None => self.lost.push(Loss {
+                        site,
+                        node,
+                        certain,
+                        passes,
+                    }),
+                }
+            }
+            state.masks[site] = mask & ABSENT | if mask & !ABSENT != 0 { DONE } else { 0 };
+        }
+    }
+
+    fn leave(&mut self, node: Node<'t>, state: State) -> Option<()> {
+        let mut state = Some(state);
+        for block in (0..self.function.defers).rev() {
+            let Some(before) = state.take() else { break };
+            let registered = before.defers[block];
+            if registered & 2 == 0 {
+                state = Some(before);
+                continue;
+            }
+            let ops = self.blocks[block]?;
+            // Its own returns end the deferred function only.
+            let skipped = (registered & 1 != 0).then(|| before.clone());
+            let frames = std::mem::take(&mut self.frames);
+            self.frames.push(Frame::new(None, Kind::Deferred));
+            let mut after = self.run(ops, before)?;
+            let inner = self.frames.pop()?;
+            merge(&mut after, inner.left);
+            merge(&mut after, skipped);
+            self.frames = frames;
+            state = after;
+        }
+        if let Some(state) = state {
+            self.record(node, 0, false, state);
+        }
+        Some(())
+    }
+
+    fn record(&mut self, node: Node<'t>, thrown: u8, doubt: bool, state: State) {
+        let same = |e: &&mut Exit<'t>| e.node == node && (e.thrown == 0) == (thrown == 0);
+        if let Some(exit) = self.exits.iter_mut().find(same) {
+            exit.state.join(&state);
+            exit.thrown |= thrown;
+            exit.doubt |= doubt;
+        } else {
+            self.exits.push(Exit {
+                node,
+                thrown,
+                doubt,
+                state,
+            });
+        }
+    }
+
+    // An exception stops at the nearest try. One site stands for all with the same state.
+    fn throw(&mut self, thrown: Thrown<'t>) {
+        let near = self.frames.iter_mut().rev().find(|f| f.kind == Kind::Try);
+        let Some(frame) = near else {
+            let written = matches!(thrown.node.kind(), "raise_statement" | "throw_statement");
+            let kinds = if written { 0 } else { thrown.kinds };
+            self.record(thrown.node, kinds, thrown.doubt, thrown.state);
+            return;
+        };
+        let known = frame.thrown.iter().any(|other| {
+            other.kinds == thrown.kinds
+                && other.doubt == thrown.doubt
+                && other.node.kind() == thrown.node.kind()
+                && other.state == thrown.state
+        });
+        if !known {
+            frame.thrown.push(thrown);
+        }
+    }
+
+    // Leave all frames above `keep`, running each finalizer on the way.
+    fn unwind(&mut self, keep: usize, state: State) -> Option<Option<State>> {
+        let mut above = self.frames.split_off(keep);
+        let mut state = Some(state);
+        for at in (0..above.len()).rev() {
+            let Some(before) = state.take() else { break };
+            if above[at].finally.is_empty() {
+                state = Some(before);
+                continue;
+            }
+            // The finalizer itself still runs inside the frames around its try.
+            let outer = above[..at].iter().map(|f| {
+                let mut frame = Frame::new(f.label, f.kind);
+                frame.finally = f.finally;
+                frame
+            });
+            self.frames.extend(outer);
+            state = self.run(above[at].finally, before)?;
+            let inner = self.frames.split_off(keep);
+            // What leaves the finalizer reaches the real frames.
+            for (frame, inner) in above.iter_mut().zip(inner) {
+                merge(&mut frame.left, inner.left);
+                merge(&mut frame.next, inner.next);
+                frame.thrown.extend(inner.thrown);
+            }
+        }
+        self.frames.extend(above);
+        Some(state)
+    }
+
+    fn protect(
+        &mut self,
+        body: &'a [Op<'t>],
+        handlers: &'a [Handler<'t>],
+        other: &'a [Op<'t>],
+        finally: &'a [Op<'t>],
+        state: State,
+    ) -> Option<Option<State>> {
+        let guarded = |finally| {
+            let mut frame = Frame::new(None, Kind::Try);
+            frame.finally = finally;
+            frame
+        };
+        self.frames.push(guarded(finally));
+        let mut after = self.run(body, state)?;
+        let mut pending = self.frames.pop()?.thrown;
+        self.frames.push(guarded(finally));
+        if let Some(state) = after.take() {
+            after = self.run(other, state)?;
+        }
+        for handler in handlers {
+            let mut entry = None;
+            for thrown in &mut pending {
+                if thrown.kinds & handler.kinds != 0 {
+                    merge(&mut entry, Some(thrown.state.clone()));
+                    if handler.certain {
+                        thrown.kinds &= !handler.kinds;
+                    } else {
+                        thrown.doubt = true;
+                    }
+                }
+            }
+            pending.retain(|thrown| thrown.kinds != 0);
+            if let Some(entry) = entry {
+                merge(&mut after, self.run(&handler.body, entry)?);
+            }
+        }
+        pending.extend(self.frames.pop()?.thrown);
+        if let Some(state) = after.take() {
+            after = self.run(finally, state)?;
+        }
+        for thrown in pending {
+            if let Some(state) = self.run(finally, thrown.state)? {
+                self.throw(Thrown { state, ..thrown });
+            }
+        }
+        Some(after)
+    }
+
+    /// The state behind the operations, `None` inside when none of them completes.
+    fn run(&mut self, ops: &'a [Op<'t>], state: State) -> Option<Option<State>> {
+        let mut state = state;
+        for op in ops {
+            self.steps += 1;
+            if self.steps > MAX_STEPS {
+                return None;
+            }
+            match op {
+                Op::Acquire(site) => {
+                    let acquired = &self.function.sites[*site];
+                    self.rebind(&mut state, acquired.var, acquired.node, true);
+                    state.masks[*site] = HELD;
+                    state.passes[*site] = 0;
+                    if let Some(flag) = self.function.sites[*site].flag {
+                        state.tied[flag] |= 1 << site;
+                    }
+                }
+                Op::Release(var, node) => {
+                    self.repeated(&state, *var, *node);
+                    self.release(&mut state, *var, RELEASED);
+                }
+                Op::Defer(var) => self.release(&mut state, *var, DEFERRED),
+                Op::Pass(var, pass) => {
+                    for site in self.each(*var) {
+                        if state.masks[site] & HELD != 0 {
+                            state.passes[site] |= 1 << pass;
+                        }
+                    }
+                }
+                Op::Clobber(var, node) => self.rebind(&mut state, *var, *node, false),
+                Op::SetFlag(flag, value) => {
+                    state.flags[*flag] = *value;
+                    state.tied[*flag] = 0;
+                }
+                Op::CopyFlag(flag, from) => {
+                    state.flags[*flag] = state.flags[*from];
+                    state.tied[*flag] = state.tied[*from];
+                }
+                Op::DeferBlock(block, ops) => {
+                    self.blocks[*block] = Some(ops);
+                    state.defers[*block] = 2;
+                }
+                Op::If {
+                    yes,
+                    no,
+                    then,
+                    other,
+                } => {
+                    let mut after = None;
+                    for (facts, ops) in [(yes, then), (no, other)] {
+                        let mut entry = None;
+                        for alternative in facts {
+                            let mut side = state.clone();
+                            if self.assume(&mut side, alternative) {
+                                merge(&mut entry, Some(side));
+                            }
+                        }
+                        if let Some(entry) = entry {
+                            merge(&mut after, self.run(ops, entry)?);
+                        }
+                    }
+                    let Some(next) = after else { return Some(None) };
+                    state = next;
+                }
+                Op::Switch(arms) => {
+                    let mut after = None;
+                    for arm in arms {
+                        merge(&mut after, self.run(arm, state.clone())?);
+                    }
+                    let Some(next) = after else { return Some(None) };
+                    state = next;
+                }
+                Op::Block(label, breaks, ops) => {
+                    self.frames
+                        .push(Frame::new(*label, Kind::Block { breaks: *breaks }));
+                    let mut after = self.run(ops, state)?;
+                    merge(&mut after, self.frames.pop()?.left);
+                    let Some(next) = after else { return Some(None) };
+                    state = next;
+                }
+                Op::Loop {
+                    label,
+                    endless,
+                    body,
+                    step,
+                } => {
+                    let mut left = None;
+                    loop {
+                        self.frames.push(Frame::new(*label, Kind::Loop));
+                        let mut again = self.run(body, state.clone())?;
+                        let frame = self.frames.pop()?;
+                        merge(&mut again, frame.next);
+                        merge(&mut left, frame.left);
+                        if let Some(end) = again {
+                            again = self.run(step, end)?;
+                        }
+                        let mut grown = state.clone();
+                        if let Some(again) = again {
+                            grown.join(&again);
+                        }
+                        if grown == state {
+                            break;
+                        }
+                        state = grown;
+                    }
+                    if !endless {
+                        merge(&mut left, Some(state));
+                    }
+                    let Some(next) = left else { return Some(None) };
+                    state = next;
+                }
+                Op::Return { node, vars, flag } => {
+                    for var in vars {
+                        for site in self.each(*var) {
+                            // Returning the owner of a lock leaves the lock where it is.
+                            if self.function.sites[site].lock {
+                                continue;
+                            }
+                            let mask = &mut state.masks[site];
+                            if *mask & HELD != 0 {
+                                *mask = *mask & !HELD | RETURNED;
+                            } else if *mask & (DEFERRED | RELEASED) != 0 && *mask & RETURNED == 0 {
+                                *mask |= CLOSED;
+                            }
+                        }
+                    }
+                    if let Some((flag, value)) = flag {
+                        state.flags[*flag] = match value {
+                            Status::Known(value) => *value,
+                            Status::Copy(from) => state.flags[*from],
+                        };
+                    }
+                    if let Some(state) = self.unwind(0, state)? {
+                        // Inside a deferred block the outermost frame is its end.
+                        match self.frames.first_mut() {
+                            Some(frame) if frame.kind == Kind::Deferred => {
+                                merge(&mut frame.left, Some(state));
+                            }
+                            _ => self.leave(*node, state)?,
+                        }
+                    }
+                    return Some(None);
+                }
+                Op::Throw(node, kinds) => self.throw(Thrown {
+                    node: *node,
+                    kinds: *kinds,
+                    doubt: false,
+                    state: state.clone(),
+                }),
+                Op::Raise(node, kinds) => {
+                    self.throw(Thrown {
+                        node: *node,
+                        kinds: *kinds,
+                        doubt: false,
+                        state,
+                    });
+                    return Some(None);
+                }
+                Op::Try {
+                    body,
+                    handlers,
+                    other,
+                    finally,
+                } => match self.protect(body, handlers, other, finally, state)? {
+                    Some(next) => state = next,
+                    None => return Some(None),
+                },
+                Op::Break(label) => {
+                    let at = self.frames.iter().rposition(|f| match label {
+                        Some(_) => f.label == *label,
+                        None => matches!(f.kind, Kind::Loop | Kind::Block { breaks: true }),
+                    })?;
+                    let end = self.unwind(at + 1, state)?;
+                    merge(&mut self.frames[at].left, end);
+                    return Some(None);
+                }
+                Op::Continue(label) => {
+                    let at = self.frames.iter().rposition(|f| {
+                        f.kind == Kind::Loop && (label.is_none() || f.label == *label)
+                    })?;
+                    let end = self.unwind(at + 1, state)?;
+                    merge(&mut self.frames[at].next, end);
+                    return Some(None);
+                }
+                Op::Stop => return Some(None),
+            }
+        }
+        Some(Some(state))
+    }
+}
+
+/// Exits per group unless `--all`.
+const GROUP: usize = 3;
+
+struct Row<'a> {
+    name: &'a str,
+    line: u32,
+    byte: usize,
+    detail: String,
+    /// A finding that needs no question: open on every path to an exit, or returned closed.
+    defect: bool,
+    /// Lines that select this row.
+    lines: Vec<u32>,
+}
+
+/// The nearest enclosing test with the arm that holds the exit.
+fn guard(exit: Node<'_>, source: &str, first: u32) -> String {
+    let mut node = exit;
+    while let Some(parent) = node.parent() {
+        if parent.child_by_field_name("parameters").is_some() {
+            break;
+        }
+        if let Some(test) = parent.child_by_field_name("condition")
+            && test != node
+        {
+            let word = if parent.child_by_field_name("alternative") == Some(node) {
+                "unless"
+            } else {
+                "if"
+            };
+            let line = first + test.start_position().row as u32;
+            return format!(" {word} :{line} {}", snippet(test, source));
+        }
+        node = parent;
+    }
+    String::new()
+}
+
+fn evaluate<'a>(
+    function: &'a Function<'_>,
+    end: Node<'_>,
+    source: &str,
+    first: u32,
+    all: bool,
+) -> Option<Vec<Row<'a>>> {
+    let sites = function.sites.len();
+    if sites == 0 || sites > MAX_SITES || function.passes.len() > MAX_PASSES {
+        return None;
+    }
+    let mut walk = Walk {
+        function,
+        frames: Vec::new(),
+        blocks: vec![None; function.defers],
+        exits: Vec::new(),
+        loans: vec![0; sites],
+        entered: vec![false; function.keys.len()],
+        settled: vec![false; function.keys.len()],
+        again: Vec::new(),
+        lost: Vec::new(),
+        steps: 0,
+    };
+    let start = State {
+        masks: vec![ABSENT; sites],
+        passes: vec![0; sites],
+        flags: vec![NIL | SET; function.flags],
+        tied: vec![0; function.flags],
+        defers: vec![1; function.defers],
+    };
+    if let Some(state) = walk.run(&function.body, start)? {
+        walk.leave(end, state)?;
+    }
+    walk.exits.sort_by_key(|exit| {
+        if exit.node == end {
+            end.end_byte()
+        } else {
+            exit.node.start_byte()
+        }
+    });
+    let line = |node: Node<'_>| first + node.start_position().row as u32;
+    let borrows = function
+        .passes
+        .iter()
+        .enumerate()
+        .fold(0, |set, (i, pass)| set | u64::from(pass.1) << i);
+    let receiver = |handed: u64| {
+        let pass = function.passes[handed.trailing_zeros() as usize].0;
+        format!(" to :{} {}", line(pass), snippet(pass, source))
+    };
+    let mut rows = Vec::new();
+    for (i, site) in function.sites.iter().enumerate() {
+        if !walk.settled[site.var]
+            || site.lock && (walk.entered[site.var] || function.lent.contains(&site.var))
+        {
+            continue;
+        }
+        let mut lines = vec![line(site.node)];
+        let mut groups: [(&str, Vec<String>); 6] = [
+            ("open", Vec::new()),
+            ("returned closed", Vec::new()),
+            ("open?", Vec::new()),
+            ("returned", Vec::new()),
+            ("deferred", Vec::new()),
+            ("released", Vec::new()),
+        ];
+        let mut raised = None;
+        let mut guarded = false;
+        for exit in &walk.exits {
+            let mask = exit.state.masks[i] & !ABSENT;
+            // Settled and rebound before: nothing of it reaches this exit by name.
+            if mask & !DONE == 0 {
+                continue;
+            }
+            let unreleased = mask & HELD != 0;
+            let settled = mask & !HELD != 0;
+            let handed = exit.state.passes[i] & !(walk.loans[i] & borrows);
+            if exit.thrown != 0 {
+                // One raising call per instance is enough to show the gap.
+                guarded |= !unreleased;
+                // An exit that no handler can catch is the better witness.
+                if !settled
+                    && handed == 0
+                    && raised.is_none_or(|known: &Exit<'_>| known.doubt && !exit.doubt)
+                {
+                    raised = Some(exit);
+                }
+                continue;
+            }
+            let group = match (unreleased, settled) {
+                (true, false) if handed == 0 && !exit.doubt => 0,
+                (true, _) => 2,
+                _ if mask & CLOSED != 0 && mask & RETURNED == 0 => 1,
+                _ if mask & RETURNED != 0 => 3,
+                _ if mask & DEFERRED != 0 => 4,
+                _ => 5,
+            };
+            let place = if exit.node == end {
+                first + end.end_position().row as u32
+            } else {
+                line(exit.node)
+            };
+            lines.push(place);
+            let mut text = format!(":{place}");
+            if group < 3 && exit.node != end {
+                text.push_str(&guard(exit.node, source, first));
+            }
+            if unreleased && handed != 0 {
+                text.push_str(&receiver(handed));
+            }
+            groups[group].1.push(text);
+        }
+        let mut detail = snippet(site.node, source);
+        for (word, exits) in &groups {
+            if exits.is_empty() {
+                continue;
+            }
+            let shown = if all { exits.len() } else { GROUP };
+            detail.push_str(&format!(" | {word} "));
+            detail.push_str(&exits[..exits.len().min(shown)].join(", "));
+            if exits.len() > shown {
+                detail.push_str(&format!(" +{}", exits.len() - shown));
+            }
+        }
+        let mut defect = !groups[0].1.is_empty() || !groups[1].1.is_empty();
+        if let Some(exit) = raised {
+            let word = if exit.thrown == CANCEL {
+                "cancel"
+            } else {
+                "raise"
+            };
+            detail.push_str(&format!(
+                " | open{} on {word} :{} {}",
+                if exit.doubt { "?" } else { "" },
+                line(exit.node),
+                snippet(exit.node, source)
+            ));
+            lines.push(line(exit.node));
+            // The function protects this instance against other exceptions.
+            defect |= guarded && !exit.doubt;
+        }
+        for loss in walk.lost.iter().filter(|loss| loss.site == i) {
+            let handed = loss.passes & !(walk.loans[i] & borrows);
+            let certain = loss.certain && handed == 0;
+            let mark = if certain { "" } else { "?" };
+            detail.push_str(&format!(" | lost{mark} :{}", line(loss.node)));
+            if handed != 0 {
+                detail.push_str(&receiver(handed));
+            }
+            lines.push(line(loss.node));
+            defect |= certain;
+        }
+        for (_, node, _) in walk.again.iter().filter(|a| a.0 == i && a.2) {
+            detail.push_str(&format!(" | again :{}", line(*node)));
+            defect |= site.lock;
+        }
+        if lines.len() > 1 {
+            rows.push(Row {
+                name: function.keys[site.var],
+                line: lines[0],
+                byte: site.node.start_byte(),
+                detail,
+                defect,
+                lines,
+            });
+        }
+    }
+    Some(rows)
+}
+
+/// Rows of the function around `line`. Without a question only defects appear.
+pub(super) fn write(
+    writer: &mut Writer,
+    path: &str,
+    language: FileType,
+    (first, last): (u32, u32),
+    selected: Option<u32>,
+    all: bool,
+) {
+    let verbs = match language {
+        FileType::Go => go::RELEASES.as_slice(),
+        FileType::Python => python::RELEASES.as_slice(),
+        FileType::TypeScript | FileType::JavaScript => typescript::RELEASES.as_slice(),
+        _ => return,
+    };
+    if writer.is_full() {
+        return;
+    }
+    let Some(source) = writer.source(path) else {
+        return;
+    };
+    let Some((offset, body)) = super::show::function_lines(source, first, last) else {
+        return;
+    };
+    // Most functions name no release; they cost one scan and no parse.
+    let released = verbs.iter().any(|verb| body.contains(&verb[1..]))
+        || language == FileType::Go && body.contains("defer")
+        || language == FileType::Python && body.contains("closing(");
+    if body.len() > MAX_SOURCE || source.len() > MAX_FILE || !released {
+        return;
+    }
+    // A method or arrow function has no syntax of its own outside its file.
+    let script = matches!(language, FileType::TypeScript | FileType::JavaScript);
+    let (code, start, origin) = if script {
+        (source, 0, 1)
+    } else {
+        let code = body.trim_start_matches([' ', '\t']);
+        (code, offset + body.len() - code.len(), first)
+    };
+    let Some(tree) = super::local::parse(path, code, language) else {
+        return;
+    };
+    let root = tree.root_node();
+    let function = if script {
+        outermost(root, offset..offset + body.len())
+    } else {
+        named_function(root)
+    };
+    let rows = function.and_then(|function| {
+        let end = function.child_by_field_name("body")?;
+        let lowered = match language {
+            FileType::Go => go::lower(function, code),
+            FileType::Python => python::lower(function, code),
+            _ => typescript::lower(function, code),
+        }?;
+        let rows = evaluate(&lowered, end, code, origin, all)?;
+        let rows = rows.into_iter().filter(|row| match selected {
+            Some(line) => row.lines.contains(&line),
+            None => all || row.defect,
+        });
+        Some(
+            rows.map(|row| (row.name.to_owned(), row.line, start + row.byte, row.detail))
+                .collect::<Vec<_>>(),
+        )
+    });
+    for (name, line, byte, detail) in rows.unwrap_or_default() {
+        writer.location_line(
+            &format!("release {name}"),
+            path,
+            line,
+            &format!("+{byte} {detail}"),
+            &[
+                ("t", Value::Str("release")),
+                ("name", Value::Str(&name)),
+                ("path", Value::Str(path)),
+                ("line", Value::Int(u64::from(line))),
+                ("byte", Value::Int(byte as u64)),
+                ("text", Value::Str(&detail)),
+                ("conf", Value::Str("inferred")),
+            ],
+        );
+    }
+}
+
+/// The function of a symbol that spans these bytes.
+fn outermost(root: Node<'_>, span: std::ops::Range<usize>) -> Option<Node<'_>> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if span.contains(&node.start_byte())
+            && node.end_byte() <= span.end
+            && node
+                .child_by_field_name("body")
+                .is_some_and(|b| b.kind() == "statement_block")
+            && node
+                .child_by_field_name("parameters")
+                .or(node.child_by_field_name("parameter"))
+                .is_some()
+        {
+            return (!node.has_error()).then_some(node);
+        }
+        let children: Vec<_> = node
+            .named_children(&mut node.walk())
+            .filter(|n| n.start_byte() < span.end && n.end_byte() > span.start)
+            .collect();
+        stack.extend(children.into_iter().rev());
+    }
+    None
+}
+
+/// The one definition of a parsed excerpt, below decorators.
+fn named_function(root: Node<'_>) -> Option<Node<'_>> {
+    let mut node = root
+        .named_children(&mut root.walk())
+        .find(|n| n.kind() != "comment")?;
+    if node.kind() == "decorated_definition" {
+        node = node.child_by_field_name("definition")?;
+    }
+    (matches!(
+        node.kind(),
+        "function_declaration" | "method_declaration" | "function_definition"
+    ) && !node.has_error())
+    .then_some(node)
+}

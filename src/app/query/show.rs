@@ -202,6 +202,20 @@ pub fn render(
         None
     };
     deferred::write(index, &mut writer, node, selected, options.sites);
+    if let (Node::Symbol(symbol), Some(language)) = (index.node(node), language)
+        && matches!(symbol.kind(), super::SymKind::Fn | super::SymKind::Method)
+        && file.role().is_extracted()
+        && !filter.exact
+    {
+        super::release::write(
+            &mut writer,
+            index.path_of(node),
+            language,
+            (symbol.line, symbol.end_line),
+            selected,
+            options.sites,
+        );
+    }
     let returned = returned::write_scopes(index, &mut writer, node, options.sites, selected);
     if let (Some(line), Some(language)) = (selected, language)
         && !matches!(language, FileType::Go | FileType::Python)

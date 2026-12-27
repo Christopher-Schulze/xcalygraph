@@ -5,12 +5,13 @@ description: Code graph CLI, no setup. Before reads use `silphscope find WORDS` 
 
 # SilphScope
 
-Auto-index in shared temp. Check `path:line`. `?` inferred, else source-based. Verify runtime use before deletion even after `audit`.
+Auto-index in shared temp. Check `path:line`. `?` inferred, else source-based. Verify use before deletion.
 
 ## Choose
 
-- `find` behavior. `~` links hits (`>line` site). Prefer operations to helpers/constructors/callees.
+- `find` behavior. `~` links hits (`>line` site). Prefer operations to helpers.
 - `show NAME`: Go `defer` LIFO if reached, `pending` pre-defer (#1 first), `init`, `order?`, `:=`. `scope` line: Py yield/pass/guard/call/except/exits (~:N same), JS/TS catch/.catch, Java/C#/PHP/Dart/Kotlin/Scala/Groovy/Pascal/Julia/ObjC/Apex/VB.NET `try`, Erlang/Elixir `after`, R `on.exit`, Lisp `unwind-protect`, Swift/Zig `defer`, C `goto`, C++ `decl`, Rust `drop`/`?`/`Err`, Ruby `ensure`, sh `trap`/defs. `find`/`show path:line`: TS `local` + owner. `--all`: uses (`@`, `+N` file byte), Py `sites` (`partial`).
+- `release x` (Go/Py/JS/TS): `open` exit skips release, `to` receiver.
 - Route/cmd/job: `show "GET /users/:id"` handler, `behind` guards.
 - `show Type.field`: `w` write, `r` read, `rw` both. `--all`: `value` inputs, Py `scope` guard/next, bool writes→exit, `arg1` first, `writes` entries, `discarded` unused result, `?` unknown/choice.
 - `impact` file/symbol/`--diff`. `audit` review. `path FROM TO`: hops, sites, guard, `<` reversed; `--without CHECK` bypass.
@@ -31,6 +32,6 @@ Flags: `-p GLOB` (path), `-l go,rust`, `-k fn,method`, `--exact` (omit inferred)
 - Card: `m` member, `<m` its user, `f` fields, `^` supertype, `v` implementation, `t` test (`checks result:9`), `t2` via caller (`@2` to caller, `@` to target), `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
 - `coverage` `path-only`/`metadata`/failure: no counts.
 - `impact`: `>8 f` uses f, `?` per cause. Go diff uses pre-defer. `t` test, `r` run, `c` co-change only. `moved?`/`sig?`/`uncertain?` inferred.
-- `+N more`: raise `-b`, narrow `-p` or `--all` (show, impact, audit except 10 hotspots). Audit `used:N` symbol uses, `ref:N` file refs. Shallow Git omits roots.
+- `+N more`: raise `-b`, narrow `-p` or `--all` (show, impact, audit except 10 hotspots). Audit `used:N` symbol uses, `ref:N` file refs.
 
 Exit: 0 answer, 2 usage, 3 ambiguous (pick one), 4 no match. 5 stale (`--read-only`): omit flag.
