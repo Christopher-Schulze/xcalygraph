@@ -1460,7 +1460,14 @@ impl<'a> Skim<'a> {
                         break;
                     }
                     let text = self.text(index);
-                    if !(token.start == 0 && text.starts_with("#!")) {
+                    let start = token.start as usize;
+                    let trails = crate::extract::engine::trails_code(
+                        self.src.as_bytes(),
+                        start,
+                        token.line,
+                        expected,
+                    );
+                    if !trails && !(token.start == 0 && text.starts_with("#!")) {
                         lines.push(super::strip_comment(text));
                     }
                     expected = token.line;

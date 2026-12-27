@@ -413,7 +413,11 @@ impl Skim<'_> {
             if end_line + 1 < expected {
                 break;
             }
-            lines.push(super::strip_comment(text));
+            let start = token.start as usize;
+            if !crate::extract::engine::trails_code(self.src.as_bytes(), start, end_line, expected)
+            {
+                lines.push(super::strip_comment(text));
+            }
             expected = token.line;
         }
         lines.reverse();

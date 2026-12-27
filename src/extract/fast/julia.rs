@@ -3203,10 +3203,13 @@ impl<'a> JSkim<'a> {
         let mut lines = Vec::new();
         let mut current_line = line - 1;
         while let Some((code_before, text)) = self.comment_on_line(current_line) {
+            if code_before {
+                break;
+            }
             if !text.is_empty() {
                 lines.push(text);
             }
-            if code_before || current_line <= 1 {
+            if current_line <= 1 {
                 break;
             }
             current_line -= 1;

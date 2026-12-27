@@ -2990,7 +2990,10 @@ impl<'a> Skim<'a> {
             if end_line + 1 < expected {
                 break;
             }
-            if !(token.start == 0 && text.starts_with("#!")) {
+            let start = token.start as usize;
+            let trails =
+                crate::extract::engine::trails_code(self.src.as_bytes(), start, end_line, expected);
+            if !trails && !(token.start == 0 && text.starts_with("#!")) {
                 lines.push(strip_comment(text));
             }
             expected = token.line;

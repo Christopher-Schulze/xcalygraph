@@ -111,6 +111,12 @@
 (variable_declarator
   name: (identifier) @binding.name
   value: (as_expression (_) @_asserted . [(type_identifier) (predefined_type)] @binding.type)) @binding
+; `const x = missing ? undefined : value as Name`: either that type or nothing.
+(variable_declarator
+  name: (identifier) @binding.name
+  value: (ternary_expression
+    consequence: [(undefined) (null)]
+    alternative: (as_expression (_) @_asserted . [(type_identifier) (predefined_type)] @binding.type))) @binding
 ; The grammar nests the assertion in an unparenthesized await expression.
 (variable_declarator
   name: (identifier) @binding.name

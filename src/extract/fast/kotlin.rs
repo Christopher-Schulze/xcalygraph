@@ -565,7 +565,14 @@ impl<'a> Skim<'a> {
             if text.starts_with("//!") || text.starts_with("/*!") {
                 break;
             }
-            comments.push(super::strip_comment(text));
+            if !crate::extract::engine::trails_code(
+                self.text.as_bytes(),
+                cstart,
+                end_line,
+                expected,
+            ) {
+                comments.push(super::strip_comment(text));
+            }
             expected = self.line_at(cstart);
         }
         comments.reverse();

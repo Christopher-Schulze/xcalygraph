@@ -520,7 +520,15 @@ impl<'a> Skim<'a> {
                 if end_line + 1 < expected {
                     break;
                 }
-                lines.push(super::strip_comment(text));
+                let start = token.start as usize;
+                if !crate::extract::engine::trails_code(
+                    self.src.as_bytes(),
+                    start,
+                    end_line,
+                    expected,
+                ) {
+                    lines.push(super::strip_comment(text));
+                }
                 expected = token.line;
                 continue;
             }
@@ -566,7 +574,10 @@ impl<'a> Skim<'a> {
                 .src
                 .get(self.tokens[start_at].start as usize..self.tokens[end].end as usize)
                 .unwrap_or_default();
-            lines.push(super::strip_comment(text));
+            let start = self.tokens[start_at].start as usize;
+            if !crate::extract::engine::trails_code(self.src.as_bytes(), start, line, expected) {
+                lines.push(super::strip_comment(text));
+            }
             expected = line;
             full = start_at;
         }

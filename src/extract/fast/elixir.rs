@@ -486,7 +486,13 @@ impl<'a> Skim<'a> {
             if text.starts_with("//!") || text.starts_with("/*!") {
                 break;
             }
-            if token.start != 0 || !text.starts_with("#!") {
+            let trails = crate::extract::engine::trails_code(
+                self.text.as_bytes(),
+                cstart,
+                end_line,
+                expected,
+            );
+            if !trails && (token.start != 0 || !text.starts_with("#!")) {
                 lines.push(super::strip_comment(text));
             }
             expected = self.line_at(cstart);

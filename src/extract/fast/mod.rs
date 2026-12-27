@@ -686,6 +686,30 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
         (
+            "casts.ts",
+            "import { open, Row, Box } from './a';\nconst plain = <Row>open();\nexport function f(input: unknown, small: boolean) {\n  (<Row>input).save(<any>small);\n  const made = <Box<Row>>new Box().fill<Row>(1);\n  const sum = <number>input + 1;\n  const pick = <Row | undefined>open()?.next(1);\n  const none = small ? undefined : input as Row;\n  const other = small ? open() : input as Row;\n  const generic = <T>(value: T): T => value;\n  const typed = <T,>(value: T) => value;\n  use(<{ x: string }>input, <Row[]>[], (<() => void>input)());\n  return <Row>Box.as<Row>(input).last(none, other);\n}\n",
+        ),
+        (
+            "non_null_operands.ts",
+            "import { Part, open } from './a';\nexport function f(a?: Part, b?: Part, w?: Part[]) {\n  if (a && !b!.ready() && !w!.at(-1)!.close(a!.size)) { a!.go(); }\n  const both = a && b!.make();\n  const sum = a!.size + b!.size;\n  delete a!.rows[b!.key];\n  run(a!.x - b!.y, !a!.z);\n  return typeof a!.run() === 'x' || open()!.rest!.next();\n}\n",
+        ),
+        (
+            "sole_members.ts",
+            "// Registers the clean-up.\nadd({ dispose() { stop(); } });\n// Keeps one.\nconst one = { run() {} };\n// Not of the member.\nexport const make = () => ({ close() {} });\ncall(1,\n  // Of the brace.\n  { schedule: () => stop() });\n// A part of both.\ntype Both = Base & { publish(): void };\n// Above.\nexport function lone(): Base & { flush(): void } { return open(); }\ninterface Holder { /** Of the field. */ deep: { /* inside */ a: string; }; b: { c: number /* behind */ } }\n",
+        ),
+        (
+            "module_types.ts",
+            "type Module = typeof import('node:module') & { x: 1 };\nlet loaded: typeof import('./page') | undefined;\nexport type Action = import('./actions').Changed;\nexport function f(this: import('mocha').Context, a: Pick<import('./types').Row, 'id'>) {}\nconst page = await load<typeof import('./other')>();\n",
+        ),
+        (
+            "small_forms.ts",
+            "import { arch, type } from 'os';\nexport interface Problems<T> { get key(): Row; set key(row: Row); get: string; set(a: T): void; readonly a: number }\nclass Shell { env: typeof process.env = process.env; #all: Promise<typeof process.env>; }\ntype();\n",
+        ),
+        (
+            "trailing_comments.ts",
+            "export const first = 1; // about first\nexport const second = 2; // about second\n// Above third.\nexport const third = 3;\n/** Kept. */\n@Marked() // not this\nexport class Fourth {\n  a: string; // about a\n  b(): void {} /* about b */\n  c(): void {}\n  d(): unknown /* about d */;\n  e(): void {}\n}\nenum Kind { One, // about one\n  Two }\n",
+        ),
+        (
             "members.ts",
             "enum Color { Red = 'r', Green, 'quoted' = 3 }\nclass Limits {\n  /** Top. */\n  static readonly MAX: number = 5;\n  private static low = 1;\n  static #secret = 3;\n  static make = () => 1;\n  declare static x: number;\n  plain = 4;\n}\nfunction f(c: Color) { return c === Color.Red && Limits.MAX > low; }\n",
         ),
@@ -1158,7 +1182,6 @@ mod tests {
         ("x.ts", "f<A().g<B>();\n"),
         ("x.ts", "new Set<string();\n"),
         ("x.ts", "let t: unique = Symbol();\n"),
-        ("x.ts", "import { type } from \"a\";\n"),
         ("x.ts", "import { \"a\" } from \"a\";\n"),
         ("x.ts", "const n = 503x;\n"),
         ("x.ts", "const n = 0e ;\n"),
@@ -1496,23 +1519,25 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     fn bail_context(source: &[u8]) -> String {
         let Some(byte) = super::typescript::LAST_BAIL.take() else {
-            return "outside the parser".to_owned();
+            return format!("refused by {}", super::typescript::LAST_GATE.get());
         };
         let byte = byte as usize;
         let text = |from: usize, to: usize| {
             String::from_utf8_lossy(&source[from..to.min(source.len())])
                 .replace(['\n', '\t', '\r'], " ")
         };
+        let gate = super::typescript::LAST_GATE.get();
         format!(
-            "{}>>{}",
+            "{gate}: {}>>{}",
             text(byte.saturating_sub(60), byte),
             text(byte, byte + 60)
         )
     }
 
     /// Real-world JavaScript recall/correctness measurement on the large tree: byte-weighted
-    /// skim verdicts over every `.js`/`.cjs`/`.mjs` file under `/Applications` or the directory
-    /// `JS_PROBE_ROOT`, with bail classes grouped by the source around the bail position.
+    /// skim verdicts over every `.js`/`.cjs`/`.mjs` file, or the ones with the extensions
+    /// `JS_PROBE_EXTENSIONS` (`ts,mts`), under `/Applications` or the directory `JS_PROBE_ROOT`,
+    /// with bail classes grouped by the source around the bail position.
     /// Measurement harness for the skim recall tasks; ignored by default.
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     #[test]
@@ -1521,24 +1546,28 @@ mod tests {
         use rayon::prelude::*;
         let root = std::env::var_os("JS_PROBE_ROOT").unwrap_or_else(|| "/Applications".into());
         let root = std::path::Path::new(&root);
+        let extensions =
+            std::env::var("JS_PROBE_EXTENSIONS").unwrap_or_else(|_| "js,cjs,mjs".to_owned());
+        let extensions: Vec<&str> = extensions.split(',').collect();
         let mut paths: Vec<std::path::PathBuf> = Vec::new();
-        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        fn walk(dir: &std::path::Path, extensions: &[&str], out: &mut Vec<std::path::PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    walk(&path, out);
-                } else if matches!(
-                    path.extension().and_then(|e| e.to_str()),
-                    Some("js" | "cjs" | "mjs")
-                ) {
+                    walk(&path, extensions, out);
+                } else if path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extensions.contains(&extension))
+                {
                     out.push(path);
                 }
             }
         }
-        walk(root, &mut paths);
+        walk(root, &extensions, &mut paths);
         paths.sort();
         let sample: Vec<&std::path::PathBuf> = paths.iter().collect();
         let results: Vec<String> = sample

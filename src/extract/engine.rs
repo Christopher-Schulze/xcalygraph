@@ -546,6 +546,12 @@ pub fn extract_with_post_parse(
                 let tree = first_branches(&mut parser, path, parse_source, &tree).unwrap_or(tree);
                 let root = tree.root_node();
                 let mut parsed = collect(query, hooks, path, source, root, capture_identities);
+                #[cfg(feature = "lang-typescript")]
+                if matches!(plain, std::borrow::Cow::Owned(_)) {
+                    let hidden = super::lang::typescript::hidden_modules(source);
+                    parsed.facts.imports.extend(hidden);
+                    sort_imports(&mut parsed.facts.imports);
+                }
                 for post_parse in post_parse {
                     post_parse(source, root, &mut parsed, capture_identities);
                 }
@@ -554,6 +560,20 @@ pub fn extract_with_post_parse(
             None => failed_parse(capture_identities),
         }
     })
+}
+
+/// The one order of imports on both routes.
+pub(super) fn sort_imports(imports: &mut [Import]) {
+    imports.sort_by(|a, b| {
+        (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
+            b.line,
+            &b.spec,
+            &b.names,
+            &b.alias,
+            b.reexport,
+            b.type_only,
+        ))
+    });
 }
 
 /// Reads a C-family or C# file with the first branch of each condition alone, where an `#if` that
@@ -1523,6 +1543,16 @@ fn collect(
             {
                 continue;
             }
+            // `run(a.x - b!.y)` reads a difference, no member: see `receiver_start`.
+            #[cfg(feature = "lang-typescript")]
+            let receiver = get("qualifier")
+                .filter(|_| super::lang::typescript::is_typescript_path(path))
+                .map(|node| (node, super::lang::typescript::receiver_start(node)))
+                .filter(|&(node, start)| start != node.start_byte());
+            #[cfg(feature = "lang-typescript")]
+            if kind == Some(RefKind::Value) && receiver.is_some() {
+                continue;
+            }
             let reference = refs.entry(reference_key).or_default();
             if priority(kind) < priority(reference.kind) {
                 continue;
@@ -1618,6 +1648,11 @@ fn collect(
                     .then(|| rust_chain_link(qualifier, source))
                     .flatten();
                 let qualifier_text = || {
+                    #[cfg(feature = "lang-typescript")]
+                    if let Some((node, start)) = receiver {
+                        let text = std::str::from_utf8(&source[start..node.end_byte()]);
+                        return std::borrow::Cow::Borrowed(text.unwrap_or_default());
+                    }
                     let source_text = match qualifier.parent() {
                         // Kotlin `a.b.Base` lists its names side by side.
                         Some(list) if list.kind() == "user_type" && kind != Some(RefKind::Type) => {
@@ -1761,6 +1796,15 @@ fn collect(
                     // only plain declarators bind values.
                     if resolved_name
                         .is_some_and(|(_, _, saw_function, wrapped)| wrapped && saw_function)
+                    {
+                        continue;
+                    }
+                    // `const sum = a + b!.size()` is a sum, no call: see `receiver_start`.
+                    #[cfg(feature = "lang-typescript")]
+                    if super::lang::typescript::is_typescript_path(path)
+                        && get("binding.call").is_some_and(|call| {
+                            super::lang::typescript::receiver_start(call) != call.start_byte()
+                        })
                     {
                         continue;
                     }
@@ -3688,16 +3732,7 @@ fn assemble(assembly: Assembly) -> Parsed {
     } else {
         Vec::new()
     };
-    facts_imports.sort_by(|a, b| {
-        (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-            b.line,
-            &b.spec,
-            &b.names,
-            &b.alias,
-            b.reexport,
-            b.type_only,
-        ))
-    });
+    sort_imports(&mut facts_imports);
     #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
     let module_values = refs.values().any(|raw| raw.named).then(|| {
         let owners = super::lang::typescript::member_owners(&facts_imports, &symbols);
@@ -6812,6 +6847,27 @@ fn is_c_family(node: Node) -> bool {
     root.kind() == "translation_unit"
 }
 
+/// A comment behind code on its line belongs to that code, not to what the next lines declare:
+/// `const FIRST = 1; // of all`. Comments that are documentation by their form document what
+/// follows. `end` is the last line of the comment, `next` the first of what stands below it.
+pub(super) fn trails_code(source: &[u8], start: usize, end: u32, next: u32) -> bool {
+    let text = &source[start..];
+    let documents = text.starts_with(b"///") && !text.starts_with(b"////")
+        || text.starts_with(b"/**") && !text.starts_with(b"/**/");
+    if end >= next || documents {
+        return false;
+    }
+    let line = memchr::memrchr(b'\n', &source[..start]).map_or(0, |at| at + 1);
+    let mut before = source[line..start].trim_ascii();
+    while let Some(comment) = before.strip_suffix(b"*/") {
+        let Some(open) = memchr::memmem::rfind(comment, b"/*") else {
+            return false;
+        };
+        before = comment[..open].trim_ascii_end();
+    }
+    !before.is_empty()
+}
+
 fn doc_comment(node: Node, source: &[u8], python: bool) -> String {
     let anchor = anchor(node);
     let mut expected_row = anchor.start_position().row;
@@ -6843,7 +6899,13 @@ fn doc_comment(node: Node, source: &[u8], python: bool) -> String {
             if text.starts_with("//!") || text.starts_with("/*!") {
                 break;
             }
-            if sibling.start_byte() != 0 || !text.starts_with("#!") {
+            let trails = trails_code(
+                source,
+                sibling.start_byte(),
+                end_row as u32,
+                expected_row as u32,
+            );
+            if !trails && (sibling.start_byte() != 0 || !text.starts_with("#!")) {
                 lines.push(strip_comment(text));
             }
         }

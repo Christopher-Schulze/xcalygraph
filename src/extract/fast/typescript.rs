@@ -33,6 +33,14 @@ const MAX_MATCHES: usize = 4_000_000;
 thread_local! {
     /// Start byte of the last token read before the last syntax bail, for the oracle report.
     pub(super) static LAST_BAIL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The check that refused the last file before or behind the parser, for the same report.
+    pub(super) static LAST_GATE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// Names the check that the file is at, for the oracle report.
+fn gate(_name: &'static str) {
+    #[cfg(test)]
+    LAST_GATE.set(_name);
 }
 
 /// Skim entry mirroring `go::extract`: `Some` only on a complete identical parse.
@@ -45,6 +53,7 @@ pub fn extract(
 ) -> Option<Parsed> {
     #[cfg(test)]
     LAST_BAIL.set(None);
+    gate("path or encoding");
     // A NUL byte ends the grammar's scanner early.
     if capture_identities || !skim_extension(path) || memchr::memchr(0, source).is_some() {
         return None;
@@ -60,16 +69,20 @@ pub fn extract(
                 .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
     };
     let ascii = source.is_ascii();
+    gate("bad token");
     if tokens
         .iter()
         .any(|token| token.bad || !ascii && foreign(token))
     {
         return None;
     }
+    gate("refused tokens");
     if refused_tokens(&tokens, source) {
         return None;
     }
+    gate("brackets");
     let pairs = bracket_pairs(&tokens, source)?;
+    gate("syntax");
     let literals: Vec<(usize, &str)> = if capture_sql {
         sql_literals(text, &tokens)
     } else {
@@ -130,7 +143,6 @@ pub fn extract(
         decorated: None,
         opaque: Vec::new(),
         import_statements: Vec::new(),
-        bang_chain: usize::MAX,
         lifted: false,
         long_paths: 0,
         declarator_value: usize::MAX,
@@ -148,6 +160,9 @@ pub fn extract(
                 .map(|token| token.start),
         );
         return None;
+    }
+    if !skim.unsupported.get() {
+        gate("assembly");
     }
     let mut parsed = skim.assemble(hooks)?;
     if capture_sql {
@@ -643,8 +658,6 @@ struct Skim<'a> {
     /// Bytes of syntax whose grammar leaves differ from the lexer's tokens.
     opaque: Vec<usize>,
     import_statements: Vec<(usize, usize)>,
-    /// Start of the last postfix chain that continued after a `!`.
-    bang_chain: usize,
     /// The last operand was a call whose function is its whole operand group.
     lifted: bool,
     /// Type names of three or more parts read so far.
@@ -1544,7 +1557,7 @@ impl<'a> Skim<'a> {
                 .filter(|token| Self::is_comment(token))?
                 .end as usize;
         }
-        self.unsupported.set(true);
+        self.refuse("comment behind a cut value", end);
         None
     }
 
@@ -1628,6 +1641,15 @@ impl<'a> Skim<'a> {
         }
     }
 
+    /// Leaves the file to the engine once it is read.
+    fn refuse(&self, reason: &'static str, _at: usize) {
+        if !self.unsupported.replace(true) {
+            gate(reason);
+            #[cfg(test)]
+            LAST_BAIL.set(u32::try_from(_at).ok());
+        }
+    }
+
     /// White space for the grammar's scanner; what it makes of other Unicode spaces and line
     /// separators depends on the platform, so they leave the file to the engine.
     fn scanner_space(&self, at: usize) -> bool {
@@ -1638,7 +1660,7 @@ impl<'a> Skim<'a> {
                     rest.starts_with(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
                 });
                 if foreign {
-                    self.unsupported.set(true);
+                    self.refuse("foreign white space", at);
                 }
                 false
             }
@@ -3236,12 +3258,24 @@ impl<'a> Skim<'a> {
         }
     }
 
-    /// `import("mod").Name`: member syntax without type names. Type arguments do not parse.
+    /// `import("mod").Name`: loads the module for its types, in member syntax without type names.
+    /// Type arguments do not parse.
     fn parse_import_type(&mut self) -> SkimResult<()> {
+        let line = self.end_line_of(self.last_end);
         self.expect_punct(b'(')?;
-        if !matches!(self.next_code()?.kind, Tok::Str | Tok::Rune) {
+        let module = self.next_code()?;
+        if !matches!(module.kind, Tok::Str | Tok::Rune) {
             return Err(());
         }
+        let spec = self.unquoted(&module)?;
+        self.imports.push(Import {
+            spec: spec.into(),
+            alias: None,
+            names: Vec::new(),
+            line,
+            reexport: false,
+            type_only: false,
+        });
         self.expect_punct(b')')?;
         while self.eat_punct(b'.') {
             self.next_name()?;
@@ -3259,8 +3293,20 @@ impl<'a> Skim<'a> {
         }
         let head = self.next_code()?;
         // `typeof process.env.X` also matches the environment pattern.
+        let environment = self.text(&head) == "process"
+            && !self
+                .cursor()
+                .and_then(|dot| Some((dot, self.code_after(dot)?)))
+                .is_some_and(|(dot, name)| {
+                    let next = self.code_after(name);
+                    self.punct_at(dot, b'.')
+                        && self.text(&self.tokens[name]) == "env"
+                        && next.is_some_and(|next| {
+                            !b".[?!".iter().any(|&sign| self.punct_at(next, sign))
+                        })
+                });
         if head.kind != Tok::Word
-            || self.text(&head) == "process"
+            || environment
             || self.text(&head) != "this" && is_reserved_word(self.text(&head))
         {
             return Err(());
@@ -3951,8 +3997,11 @@ impl<'a> Skim<'a> {
             return self.parse_arrow_from(start, Some(name)).map(Some);
         }
         if self.at_punct(b'<') {
-            // `<T>value` assertions are left to the engine.
-            return self.parse_arrow_from(start, None).map(Some);
+            if is_async || !self.is_ts || self.generic_arrow() {
+                return self.parse_arrow_from(start, None).map(Some);
+            }
+            self.restore(snap);
+            return Ok(None);
         }
         if self.at_punct(b'(') {
             match self.after_parenthesis() {
@@ -3966,6 +4015,20 @@ impl<'a> Skim<'a> {
         }
         self.restore(snap);
         Ok(None)
+    }
+
+    /// Probe `<T>(params) =>`; any other `<T>` in front of an expression asserts its type.
+    fn generic_arrow(&mut self) -> bool {
+        let snap = self.snapshot();
+        let found = self.parse_type_params().is_ok()
+            && self.at_punct(b'(')
+            && match self.after_parenthesis() {
+                AfterParenthesis::Arrow => true,
+                AfterParenthesis::Colon => self.arrow_with_return_type(),
+                _ => false,
+            };
+        self.restore(snap);
+        found
     }
 
     /// Probe `(params): Type =>` without keeping its facts.
@@ -4091,10 +4154,15 @@ impl<'a> Skim<'a> {
             binding.conditional |= binding.owner == owner;
         }
         self.cond_depth += 1;
+        let absent = (self.at_word("undefined") || self.at_word("null")) && self.peek_punct2(b':');
         let consequence = self.nested(Self::parse_assignment_expr)?;
         self.expect_punct(b':')?;
         let alternative = self.nested(Self::parse_assignment_expr)?;
         self.cond_depth -= 1;
+        // `ready ? load() : other as Row`: the first value can have any type.
+        if !absent {
+            self.last_assertion = None;
+        }
         let functions = [consequence, alternative]
             .iter()
             .filter_map(|arm| match arm {
@@ -4216,6 +4284,15 @@ impl<'a> Skim<'a> {
             }
             return Ok(Shape::Await(Box::new(inner)));
         }
+        // `<Row>value`
+        if self.is_ts && self.at_punct(b'<') {
+            self.parse_type_arguments()?;
+            self.nest_depth += 1;
+            self.parse_unary(None)?;
+            self.nest_depth -= 1;
+            self.lifted = false;
+            return Ok(Shape::Other);
+        }
         let update = self.op_at(b"++") || self.op_at(b"--");
         let prefix = update
             || self.at_word("typeof")
@@ -4226,14 +4303,9 @@ impl<'a> Skim<'a> {
             return self.parse_postfix(true, group);
         }
         self.eat_op(if update { 2 } else { 1 });
-        let operand = self.peek_code().ok_or(())?.start as usize;
         self.nest_depth += 1;
         let shape = self.parse_unary(inner_group)?;
         self.nest_depth -= 1;
-        // The grammar binds `!` after a unary operand looser than the operator.
-        if self.bang_chain == operand {
-            return Err(());
-        }
         if self.lifted {
             return Ok(shape);
         }
@@ -4290,7 +4362,6 @@ impl<'a> Skim<'a> {
         } else {
             self.parse_primary()?
         };
-        let mut asserted = false;
         let mut lifted = false;
         loop {
             let object_end = self.last_end;
@@ -4312,7 +4383,6 @@ impl<'a> Skim<'a> {
                     return Err(());
                 }
                 self.next_code()?;
-                asserted = true;
                 shape = Shape::Target;
                 continue;
             }
@@ -4409,9 +4479,6 @@ impl<'a> Skim<'a> {
             } else {
                 break;
             };
-            if asserted {
-                self.bang_chain = start;
-            }
             shape = next;
         }
         // Arguments hold operands of their own, so the result is known only here.
@@ -5730,14 +5797,16 @@ impl<'a> Skim<'a> {
                 return Ok(IfaceMember::Unnamed);
             }
         }
-        // Accessor signatures are left to the engine; `abstract` is no member name.
-        if mapped_sign
-            || self.at_word("abstract")
-            || matches!(self.peek_word(), Some("get" | "set"))
-                && self.modifier_ahead()
-                && !self.newline_after_next()
-        {
+        // `abstract` is no member name.
+        if mapped_sign || self.at_word("abstract") {
             return Err(());
+        }
+        // `get key(): Row`, `set key(row: Row)`: methods of that name.
+        let accessor = matches!(self.peek_word(), Some("get" | "set"))
+            && self.modifier_ahead()
+            && !self.newline_after_next();
+        if accessor {
+            self.next_code()?;
         }
         let token = *self.peek_code().ok_or(())?;
         let literal = match token.kind {
@@ -5752,6 +5821,9 @@ impl<'a> Skim<'a> {
         let name_span = (name_byte, self.last_end);
         let name = word.clone().map(FieldName::Text).or(literal);
         let optional = self.eat_punct(b'?');
+        if accessor && (optional || !self.at_punct(b'(')) {
+            return Err(());
+        }
         if self.at_punct(b'(') || self.at_punct(b'<') {
             if self.newline_before_next() {
                 return Err(());
@@ -5977,8 +6049,8 @@ impl<'a> Skim<'a> {
                 && !self.peek2_word("as");
             if type_only {
                 self.next_code()?;
-            } else if self.at_word("type") {
-                // `type`, `type as`, `type as as X`: ambiguous in the grammar.
+            } else if self.at_word("type") && self.peek2_word("as") {
+                // `type as`, `type as as X`: ambiguous in the grammar.
                 return Err(());
             }
             let name = self.next_code()?;
@@ -6415,7 +6487,7 @@ impl<'a> Skim<'a> {
         ];
         let opaque = self.opaque.partition_point(|&byte| byte < start);
         if self.opaque.get(opaque).is_some_and(|&byte| byte < end) {
-            self.unsupported.set(true);
+            self.refuse("opaque text", start);
         }
         let mut identity = node_kind.to_owned();
         let mut index = self
@@ -6466,13 +6538,21 @@ impl<'a> Skim<'a> {
         token.line + newlines
     }
 
+    fn trails_code(&self, comment: &Token, next: u32) -> bool {
+        let (start, end) = (
+            comment.start as usize,
+            comment.line + self.newlines(comment),
+        );
+        crate::extract::engine::trails_code(self.src.as_bytes(), start, end, next)
+    }
+
     fn doc_comment_for(&self, def: &RawDef) -> String {
         if self.doc_kills.contains(&def.end) {
             return String::new();
         }
         let mut lines: Vec<String> = Vec::new();
         let mut index = self.token_index_at(def.anchor_start).unwrap_or(0);
-        self.check_brace_anchor(index, def);
+        index = self.brace_anchor(index, def).unwrap_or(index);
         let mut expected = self.line_at(def.anchor_start);
         while let Some(previous) = index.checked_sub(1) {
             let token = self.tokens[previous];
@@ -6485,7 +6565,9 @@ impl<'a> Skim<'a> {
                 {
                     break;
                 }
-                lines.push(super::strip_comment(text));
+                if !self.trails_code(&token, expected) {
+                    lines.push(super::strip_comment(text));
+                }
                 index = previous;
             } else if let Ok(decorator) = self
                 .decorators
@@ -6500,12 +6582,12 @@ impl<'a> Skim<'a> {
             } else {
                 // A separator has no node: a comment before it is a sibling as well.
                 if matches!(self.text(&token), "," | ";")
-                    && previous
-                        .checked_sub(1)
-                        .is_some_and(|before| Self::is_comment(&self.tokens[before]))
-                    && self.inner_comments.binary_search(&(previous - 1)).is_err()
+                    && let Some(before) = previous.checked_sub(1)
+                    && Self::is_comment(&self.tokens[before])
+                    && !self.trails_code(&self.tokens[before], expected)
+                    && self.inner_comments.binary_search(&before).is_err()
                 {
-                    self.unsupported.set(true);
+                    self.refuse("comment before a separator", token.start as usize);
                 }
                 break;
             }
@@ -6535,18 +6617,75 @@ impl<'a> Skim<'a> {
             .unwrap_or_default()
     }
 
-    /// The only member of a brace that opens on its line takes the documentation above the whole
-    /// construct; which construct that is needs the tree.
-    fn check_brace_anchor(&self, index: usize, def: &RawDef) {
-        let Some(open) = index
-            .checked_sub(1)
-            .filter(|&open| self.punct_at(open, b'{'))
-        else {
-            return;
+    /// The construct around a brace has a part in front of it: `add({`, `run() {`, `key: {`,
+    /// `x = {`, `class Row {`. Documentation above it then belongs to the whole, never to the
+    /// brace.
+    fn stands_behind_a_sibling(&self, open: usize) -> bool {
+        // Words that leave the brace the first part of what they start.
+        const OPENING: [&str; 32] = [
+            "return",
+            "throw",
+            "await",
+            "yield",
+            "typeof",
+            "void",
+            "delete",
+            "else",
+            "do",
+            "try",
+            "finally",
+            "default",
+            "export",
+            "import",
+            "case",
+            "new",
+            "in",
+            "of",
+            "instanceof",
+            "class",
+            "static",
+            "extends",
+            "implements",
+            "keyof",
+            "readonly",
+            "async",
+            "enum",
+            "declare",
+            "const",
+            "let",
+            "var",
+            "if",
+        ];
+        let token = |back: usize| {
+            let token = self.tokens.get(open.checked_sub(back)?)?;
+            (!Self::is_comment(token)).then_some(token)
         };
+        let (Some(last), Some(before)) = (token(1), token(2)) else {
+            return false;
+        };
+        let names = |token: &Token| token.kind == Tok::Word && !OPENING.contains(&self.text(token));
+        match (last.kind, self.text(last)) {
+            (Tok::Word, _) => names(last),
+            (Tok::Punct, ")" | "=" | ">" | ",") => true,
+            (Tok::Punct, ":") => self.text(before) != "default",
+            // Arguments of a call, a further part of a type or a condition.
+            (Tok::Punct, "(" | "&" | "|") => {
+                names(before) || matches!(self.text(before), ")" | "]" | "}" | ">")
+            }
+            _ => false,
+        }
+    }
+
+    /// The only member of a brace that opens on its line takes the documentation above the whole
+    /// construct; which construct that is needs the tree. A comment in front of the brace is a part
+    /// of its own beside it, so the brace is the construct.
+    fn brace_anchor(&self, index: usize, def: &RawDef) -> Option<usize> {
+        let open = index
+            .checked_sub(1)
+            .filter(|&open| self.punct_at(open, b'{'))?;
         let line = self.line_at(def.start);
         if self.tokens[open].line != line {
-            return;
+            return None;
         }
         let mut close = self
             .tokens
@@ -6554,17 +6693,30 @@ impl<'a> Skim<'a> {
         while self.punct_at(close, b',') || self.punct_at(close, b';') {
             close += 1;
         }
-        if self.pairs[open] as usize != close {
-            return;
+        if self.pairs[open] as usize != close || self.stands_behind_a_sibling(open) {
+            return None;
+        }
+        let element = |at: Option<usize>, signs: &[u8]| {
+            at.is_some_and(|at| signs.iter().any(|&sign| self.punct_at(at, sign)))
+        };
+        let before = (0..open)
+            .rev()
+            .find(|&at| !Self::is_comment(&self.tokens[at]));
+        if before.is_some_and(|before| before + 1 < open)
+            && element(before, b",([")
+            && element(self.code_after(close), b",)]")
+        {
+            return Some(open);
         }
         let commented = self.tokens[..open]
             .iter()
             .rev()
             .take_while(|token| token.line + self.newlines(token) + 1 >= line)
-            .any(Self::is_comment);
+            .any(|token| Self::is_comment(token) && !self.trails_code(token, line));
         if commented {
-            self.unsupported.set(true);
+            self.refuse("comment beside a decorated line", def.start);
         }
+        None
     }
 
     /// String statement at raw token `index`: a docstring for the engine.
@@ -6833,6 +6985,7 @@ impl<'a> Skim<'a> {
                 }
             }
             if counts.values().any(|&count| count > 1) {
+                gate("repeated interface");
                 return None;
             }
         }
@@ -7129,16 +7282,7 @@ impl<'a> Skim<'a> {
         }
         // Imports sort and the export-clause marking pass.
         let mut facts_imports = std::mem::take(&mut self.imports);
-        facts_imports.sort_by(|a, b| {
-            (a.line, &a.spec, &a.names, &a.alias, a.reexport, a.type_only).cmp(&(
-                b.line,
-                &b.spec,
-                &b.names,
-                &b.alias,
-                b.reexport,
-                b.type_only,
-            ))
-        });
+        engine::sort_imports(&mut facts_imports);
         engine::mark_local_exports(&facts_imports, &mut symbols);
         let mut stated = super::super::js_types::read(
             self.path,
@@ -7265,8 +7409,13 @@ impl<'a> Skim<'a> {
                     span,
                     value,
                 } => {
-                    if *tag == 'p' && self.has_comment(span.0, span.1) {
-                        self.unsupported.set(true);
+                    // Between the colon and the type a comment is the first part of the type.
+                    let simple = matches!(
+                        value,
+                        Some((value, _)) if matches!(value.as_str(), "string" | "number" | "boolean")
+                    );
+                    if *tag == 'p' && simple && self.has_comment(span.0, span.1) {
+                        self.refuse("comment in an interface member", span.0);
                     }
                     let (kind, value) = if *tag == 'p' {
                         let value = match value {

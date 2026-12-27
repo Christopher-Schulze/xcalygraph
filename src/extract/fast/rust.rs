@@ -856,7 +856,11 @@ impl<'a> Parser<'a> {
                 if text.starts_with("//!") || text.starts_with("/*!") {
                     break;
                 }
-                lines.push(strip_comment(text));
+                let start = token.start as usize;
+                let (end, next) = (self.end_row0(at) as u32, expected_row as u32);
+                if !crate::extract::engine::trails_code(self.src, start, end, next) {
+                    lines.push(strip_comment(text));
+                }
                 expected_row = self.row0(at);
                 current = self.prev_any(at);
             } else if self.is_punct(at, b']')

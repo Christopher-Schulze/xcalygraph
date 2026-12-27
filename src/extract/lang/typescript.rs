@@ -67,6 +67,41 @@ pub(in crate::extract) fn is_typescript_path(path: &str) -> bool {
     })
 }
 
+/// Where a receiver starts for the language. The grammar binds the `!` behind an operand looser
+/// than the operators in front of it: `a && b!.run()` is `(a && b)!.run()` in the tree.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn receiver_start(node: tree_sitter::Node) -> usize {
+    let mut node = node;
+    loop {
+        let first = match node.kind() {
+            "member_expression" | "subscript_expression" => node.child_by_field_name("object"),
+            "call_expression" => node.child_by_field_name("function"),
+            // `<Row>table.first<Row>().name` asserts the type of the whole.
+            "type_assertion" => node.named_child(node.named_child_count() as u32 - 1),
+            "non_null_expression" => {
+                let mut operand = node.named_child(0);
+                while let Some(inner) = operand {
+                    let last = match inner.kind() {
+                        "binary_expression" => inner.child_by_field_name("right"),
+                        "unary_expression" => inner.child_by_field_name("argument"),
+                        "new_expression" if inner.child_by_field_name("arguments").is_none() => {
+                            inner.child_by_field_name("constructor")
+                        }
+                        _ => break,
+                    };
+                    operand = last;
+                }
+                operand
+            }
+            _ => None,
+        };
+        match first {
+            Some(first) => node = first,
+            None => return node.start_byte(),
+        }
+    }
+}
+
 /// Length of `typeof import("spec")` when `text` starts with it as the only type argument of a
 /// call: `load<typeof import("./page")>()`.
 #[cfg(feature = "lang-typescript")]
@@ -78,6 +113,31 @@ pub(in crate::extract) fn module_type_argument(text: &[u8]) -> Option<usize> {
         .strip_prefix(&[quote, b')', b'>', b'('])
         .is_some()
         .then(|| text.len() - rest.len() + close + 2)
+}
+
+/// The modules that [`known_syntax`] hides from the grammar.
+#[cfg(feature = "lang-typescript")]
+pub(in crate::extract) fn hidden_modules(source: &[u8]) -> Vec<crate::domain::facts::Import> {
+    let mut lines = 1;
+    let mut from = 0;
+    memchr::memmem::find_iter(source, b"<typeof import(")
+        .filter_map(|position| {
+            let argument = &source[position + 1..];
+            let argument = &argument[..module_type_argument(argument)?];
+            lines += memchr::memchr_iter(b'\n', &source[from..position]).count() as u32;
+            from = position;
+            let spec = argument.strip_prefix(b"typeof import(")?;
+            let spec = std::str::from_utf8(&spec[1..spec.len() - 2]).ok()?;
+            Some(crate::domain::facts::Import {
+                spec: spec.into(),
+                alias: None,
+                names: Vec::new(),
+                line: lines,
+                reexport: false,
+                type_only: false,
+            })
+        })
+        .collect()
 }
 
 /// Position of `type` when `text` starts with `export type *`.
