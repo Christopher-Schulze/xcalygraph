@@ -686,6 +686,18 @@ mod tests {
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_FIXTURES: &[(&str, &str)] = &[
         (
+            "elements.tsx",
+            "import { Theme, Row, Page as P } from './a';\nconst Ctx = createContext(1);\nexport function View({ rows, on, ...rest }: Props) {\n  const list = rows.map(row => <Row key={row.id} data-id=\"a 'b'\" {...rest} onClick={() => on(row)} />);\n  if (rows.length < 2 && on) { return <></>; }\n  return (\n    <Theme.Provider value={rest}>\n      {/* about */}\n      <P<Item> title='don\"t' icon={<Icon/>} hidden svg:href=\"x&amp;y\">\n        Don't // stop &amp; go `now` &nbsp; {on ? <b>yes</b> : `no ${<i>{rows}</i>}`} {on}\n        {}{...list}\n        <a.b.C /><lower-case>{list.map(function (x) { return <li>{x}</li>; })}</lower-case>\n      </P>\n    </Theme.Provider>\n  );\n}\nconst id = <T,>(value: T) => value;\nconst typed = <T extends Row>(value: T): T => value;\nconst regex = <p>{/a<b/.test(x)}</p>;\nView.defaultProps = { icon: <Icon size={2}/> };\n",
+        ),
+        (
+            "plain.tsx",
+            "const Item = styled('li', { keep: (p) => p !== 'open' })<{ open?: boolean; row: RowProps }>(({ theme }) => ({ a: 1 }));\nconst Bar = styled(Item)<BarProps>({ b: rows() < limit });\nconst el = <div className=\"x\">it's</div>;\nfunction later() { return el; }\n",
+        ),
+        (
+            "elements.jsx",
+            "const React = require('react');\nmodule.exports = class Box extends React.Component {\n  render() { return <Box.Item a={this.props.a}>{this.state.b}</Box.Item>; }\n};\n",
+        ),
+        (
             "casts.ts",
             "import { open, Row, Box } from './a';\nconst plain = <Row>open();\nexport function f(input: unknown, small: boolean) {\n  (<Row>input).save(<any>small);\n  const made = <Box<Row>>new Box().fill<Row>(1);\n  const sum = <number>input + 1;\n  const pick = <Row | undefined>open()?.next(1);\n  const none = small ? undefined : input as Row;\n  const other = small ? open() : input as Row;\n  const generic = <T>(value: T): T => value;\n  const typed = <T,>(value: T) => value;\n  use(<{ x: string }>input, <Row[]>[], (<() => void>input)());\n  return <Row>Box.as<Row>(input).last(none, other);\n}\n",
         ),
@@ -1434,8 +1446,8 @@ mod tests {
     fn differential_oracle_ts_fixtures() {
         let mut failures = Vec::new();
         for (index, (path, source)) in TS_FIXTURES.iter().enumerate() {
-            // JSX and ambient modules are the engine's.
-            let expected = !path.ends_with(".tsx") && !source.contains("declare module");
+            // Ambient modules are the engine's.
+            let expected = !source.contains("declare module");
             let result = check_ts(path, source.as_bytes());
             if result != Ok(expected) {
                 failures.push(format!("fixture {index} ({path}): {result:?}"));

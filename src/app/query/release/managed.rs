@@ -1,4 +1,5 @@
-//! Java, C#, Kotlin, Swift and Ruby: a method of the resource releases it (`in.close()`), or a helper that names it
+//! Java, C#, Kotlin, Swift and Ruby: a method of the resource releases it (`in.close()`), or a helper
+//! that names it
 //! (`closeQuietly(in)`). `try (..)`, `using` and `lock` release by themselves and are no
 //! obligation of the function. Any call can throw.
 

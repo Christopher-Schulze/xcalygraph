@@ -6,9 +6,8 @@
 //! frozen TS/JS corpora.
 //!
 //! Coverage boundary: `.ts`/`.mts`/`.cts` and `.mjs`/`.js`/`.cjs` files skim;
-//! `.tsx` and `.jsx` bail (JSX shapes follow tree-sitter leaf boundaries),
-//! ambient module/global augmentations bail (their evidence walk is
-//! tree-based), and `capture_identities` bails like every fast extractor.
+//! `.tsx` and `.jsx` with their elements; ambient module/global
+//! augmentations bail (their evidence walk is tree-based), and `capture_identities` bails like every fast extractor.
 
 use crate::domain::facts;
 use crate::domain::facts::{
@@ -59,6 +58,7 @@ pub fn extract(
         return None;
     }
     let text = std::str::from_utf8(source).ok()?;
+    let jsx = !matches!(path.rsplit('.').next(), Some("ts" | "mts" | "cts"));
     let tokens: Vec<Token> = Lexer::new_ts(source).collect();
     let foreign = |token: &Token| {
         let word = &source[token.start as usize..token.end as usize];
@@ -127,6 +127,8 @@ pub fn extract(
         is_ts,
         test_role: engine::js_test_role(path),
         has_module_syntax: false,
+        jsx,
+        has_element: false,
         has_complex_export: false,
         default_object: None,
         member_values: engine::MemberValues::default(),
@@ -316,7 +318,10 @@ fn plain_number(text: &[u8]) -> bool {
 
 fn skim_extension(path: &str) -> bool {
     match path.rsplit('.').next() {
-        Some(ext) => matches!(ext, "ts" | "mts" | "cts" | "mjs" | "js" | "cjs"),
+        Some(ext) => matches!(
+            ext,
+            "ts" | "tsx" | "mts" | "cts" | "mjs" | "js" | "jsx" | "cjs"
+        ),
         None => false,
     }
 }
@@ -630,6 +635,9 @@ struct Skim<'a> {
     is_ts: bool,
     test_role: bool,
     has_module_syntax: bool,
+    /// `<` in front of a name opens an element and asserts no type.
+    jsx: bool,
+    has_element: bool,
     has_complex_export: bool,
     default_object: Option<(usize, engine::DefaultObject)>,
     member_values: engine::MemberValues,
@@ -4284,8 +4292,12 @@ impl<'a> Skim<'a> {
             }
             return Ok(Shape::Await(Box::new(inner)));
         }
+        if self.jsx && self.at_element() {
+            self.nested(Self::parse_element)?;
+            return Ok(Shape::Other);
+        }
         // `<Row>value`
-        if self.is_ts && self.at_punct(b'<') {
+        if self.is_ts && !self.jsx && self.at_punct(b'<') {
             self.parse_type_arguments()?;
             self.nest_depth += 1;
             self.parse_unary(None)?;
@@ -4317,6 +4329,137 @@ impl<'a> Skim<'a> {
             // `typeof`/`delete`/`void`/`!` on `module.exports`: no callable export identity.
         }
         Ok(Shape::Other)
+    }
+
+    fn at_element(&self) -> bool {
+        self.peek_code()
+            .is_some_and(|token| token.kind == Tok::JsxOpen)
+    }
+
+    /// `<Row key={id} {...rest}>text {value}</Row>`, `<Row />` or `<>..</>`.
+    fn parse_element(&mut self) -> SkimResult<()> {
+        self.bump()?;
+        self.next_code()?;
+        self.has_element = true;
+        if !self.eat_punct(b'>') {
+            self.parse_element_name()?;
+            if self.at_punct(b'<') {
+                self.parse_type_arguments()?;
+            }
+            loop {
+                if self.eat_punct(b'/') {
+                    self.expect_punct(b'>')?;
+                    return Ok(());
+                }
+                if self.eat_punct(b'>') {
+                    break;
+                }
+                if self.at_punct(b'{') {
+                    self.parse_element_braces()?;
+                    continue;
+                }
+                self.next_word()?;
+                if self.eat_punct(b':') {
+                    self.next_word()?;
+                }
+                if self.eat_punct(b'=') {
+                    if self.at_punct(b'{') {
+                        self.parse_element_braces()?;
+                    } else if self.at_element() {
+                        self.nested(Self::parse_element)?;
+                    } else if self.next_code()?.kind != Tok::Str {
+                        return Err(());
+                    }
+                }
+            }
+        }
+        loop {
+            let token = *self.peek_code().ok_or(())?;
+            match token.kind {
+                Tok::JsxText => {
+                    self.next_code()?;
+                }
+                Tok::JsxOpen if self.peek_punct2(b'/') => {
+                    self.next_code()?;
+                    self.next_code()?;
+                    if self.peek_punct2(b'.')
+                        && let Some(first) = self.peek_code().copied()
+                    {
+                        self.record_name(&first);
+                    }
+                    while !self.eat_punct(b'>') {
+                        let part = self.next_code()?;
+                        if part.kind != Tok::Word && !matches!(self.text(&part), "." | ":") {
+                            return Err(());
+                        }
+                    }
+                    return Ok(());
+                }
+                Tok::JsxOpen => self.nested(Self::parse_element)?,
+                _ => self.parse_element_braces()?,
+            }
+        }
+    }
+
+    fn next_word(&mut self) -> SkimResult<Token> {
+        let token = self.next_code()?;
+        (token.kind == Tok::Word).then_some(token).ok_or(())
+    }
+
+    /// The use of a component; a lowercase tag is an element of HTML.
+    fn parse_element_name(&mut self) -> SkimResult<()> {
+        let first = self.next_word()?;
+        let start = first.start as usize;
+        let mut last = first;
+        let mut object_end = start;
+        let mut parts = 1;
+        if self.eat_punct(b':') {
+            self.next_word()?;
+            return Ok(());
+        }
+        while self.eat_punct(b'.') {
+            object_end = last.end as usize;
+            last = self.next_word()?;
+            parts += 1;
+        }
+        let name = self.text(&last);
+        if parts == 1 {
+            if name.starts_with(|first: char| first.is_ascii_uppercase()) {
+                self.emit_ref(RefKind::Call, name, None, start, NO_ARITY)?;
+            }
+            return Ok(());
+        }
+        self.record_name(&first);
+        // `<ThemeContext.Provider>` provides the context: a use of `ThemeContext`.
+        if parts == 2 && matches!(name, "Provider" | "Consumer") {
+            self.emit_ref(RefKind::Value, self.text(&first), None, start, NO_ARITY)?;
+        }
+        let byte = last.start as usize;
+        self.emit_ref(
+            RefKind::Call,
+            name,
+            Some((start, object_end)),
+            byte,
+            NO_ARITY,
+        )
+    }
+
+    /// `{value}`, `{...rest}`, `{}` or `{/* comment */}` in an element.
+    fn parse_element_braces(&mut self) -> SkimResult<()> {
+        self.expect_punct(b'{')?;
+        if self.eat_punct(b'}') {
+            return Ok(());
+        }
+        if self.eat_ellipsis() {
+            self.bracketed(Self::parse_assignment_expr)?;
+        } else {
+            let shape = self.bracketed(Self::parse_sequence)?;
+            if matches!(shape, Shape::Ident { .. }) {
+                self.emit_value(&shape)?;
+            }
+        }
+        self.expect_punct(b'}')?;
+        Ok(())
     }
 
     /// `await (x).y`: the JavaScript grammar reads a call of the name `await` when a postfix
@@ -4410,9 +4553,12 @@ impl<'a> Skim<'a> {
             } else if allow_calls
                 && self.is_ts
                 && self.at_punct(b'<')
-                && matches!(shape, Shape::Ident { .. } | Shape::Member { .. })
+                && matches!(
+                    shape,
+                    Shape::Ident { .. } | Shape::Member { .. } | Shape::Call { .. }
+                )
             {
-                // `f<T>(x)`: committed only when the type arguments close before a call; a
+                // `f<T>(x)`, `styled("div")<Props>(x)`: committed only when the type arguments close before a call; a
                 // comparison falls through to the binary operators.
                 let snap = self.snapshot();
                 let arguments = self.peek_code().ok_or(())?.start as usize;
@@ -7334,6 +7480,8 @@ impl<'a> Skim<'a> {
                 "declaration"
             } else if self.has_module_syntax {
                 "indicator"
+            } else if self.has_element {
+                "jsx"
             } else {
                 "none"
             };

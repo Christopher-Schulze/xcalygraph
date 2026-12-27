@@ -69,3 +69,22 @@ fn a_module_named_in_a_type_is_a_dependency() -> TestResult {
     }
     Ok(())
 }
+
+/// The text of an element is no code: what stands behind an apostrophe or a lone `&` is read.
+#[test]
+fn the_text_of_an_element_hides_nothing() -> TestResult {
+    let root = support::exclusive_dir("tsx-text")?;
+    fs::write(root.join("disks.ts"), DISKS)?;
+    fs::write(
+        root.join("view.tsx"),
+        "import { Disk } from './disks';\nexport function View() {\n  return <p title=\"a\">Don't stop & go {later()}</p>;\n}\nexport function later() {\n  const disk = new Disk();\n  return disk.close();\n}\nconst Bar = styled('a')<BarProps>({});\ninterface BarProps { open: boolean }\nexport const page = <View />;\n",
+    )?;
+    let card = answer(&root, &["show", "Disk.close"])?;
+    assert!(card.contains("< later "), "{card}");
+    assert!(!card.contains("coverage"), "{card}");
+    let view = answer(&root, &["show", "View", "--all"])?;
+    assert!(view.contains("view.tsx:11"), "{view}");
+    let props = answer(&root, &["show", "BarProps", "--all"])?;
+    assert!(props.contains("view.tsx:9"), "{props}");
+    Ok(())
+}

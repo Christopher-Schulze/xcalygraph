@@ -19,6 +19,10 @@ pub enum Tok {
     LineComment,
     BlockComment,
     Punct,
+    /// The `<` that opens or closes a JSX element.
+    JsxOpen,
+    /// Text between JSX tags.
+    JsxText,
 }
 
 /// One borrowed token: byte range `[start, end)` in the source and its 1-based start line.
@@ -42,12 +46,29 @@ enum Prev {
     Operator,
 }
 
+/// Where the scan stands inside JSX.
+#[derive(Clone, Copy)]
+enum Jsx {
+    /// Between `<` and `>`, with the open brackets of its type arguments.
+    Tag {
+        closing: bool,
+        slash: bool,
+        angles: usize,
+    },
+    /// Between the tags of an element.
+    Children,
+    /// In `{ .. }`, inside as many template substitutions.
+    Braces { depth: usize, substitutions: usize },
+}
+
 pub struct Lexer<'a> {
     src: &'a [u8],
     pos: usize,
     line: u32,
-    /// TypeScript/JavaScript mode: regex literals and template substitutions.
+    /// TypeScript/JavaScript mode: regex literals, template substitutions and JSX elements.
     ts: bool,
+    /// Open JSX constructs, outermost first.
+    elements: Vec<Jsx>,
     /// Python mode: `#` comments, prefixed and triple-quoted strings, f-strings.
     py: bool,
     /// Rust mode: nested block comments, raw and byte/C strings, char-vs-lifetime quotes.
@@ -158,6 +179,7 @@ impl<'a> Lexer<'a> {
             head: false,
             dot: false,
             in_template: false,
+            elements: Vec::new(),
             subst_depths: Vec::new(),
             fstr_stack: Vec::new(),
             interp_depths: Vec::new(),
@@ -503,6 +525,206 @@ impl<'a> Lexer<'a> {
             pos,
             ..Lexer::new(src)
         }
+    }
+
+    /// Whether the `<` here opens an element: `<Row key={id}`, `<br/>`, or `<Row>` with its
+    /// `</Row` further on. `<Row>value` states a type, `<T,>(x) => ..` is a function.
+    fn opens_element(&self) -> bool {
+        /// Words that start a type.
+        const TYPES: [&[u8]; 8] = [
+            b"const",
+            b"keyof",
+            b"typeof",
+            b"unique",
+            b"readonly",
+            b"new",
+            b"abstract",
+            b"infer",
+        ];
+        if self.prev == Prev::Operand {
+            return false;
+        }
+        let rest = &self.src[self.pos + 1..];
+        let part = |byte: &u8| is_word_part(*byte) || matches!(byte, b'$' | b'-' | b'.' | b':');
+        let length = rest.iter().take_while(|byte| part(byte)).count();
+        let (name, behind) = rest.split_at(length);
+        let Some(first) = name.first() else {
+            return rest.first() == Some(&b'>');
+        };
+        if !is_word_start(*first) && *first != b'$' || TYPES.contains(&name) {
+            return false;
+        }
+        let trim = |bytes: &'a [u8]| bytes.trim_ascii_start();
+        let mut behind = trim(behind);
+        if behind.first() == Some(&b'<') {
+            // `<Table<Row> rows={rows}>`
+            let mut depth = 0usize;
+            let end = behind.iter().position(|byte| {
+                match byte {
+                    b'<' => depth += 1,
+                    b'>' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            let Some(end) = end else { return false };
+            behind = trim(&behind[end + 1..]);
+        }
+        match behind.first() {
+            Some(b'/' | b'{') => true,
+            Some(b'>') => {
+                let closing = [b"</".as_slice(), name].concat();
+                memchr::memmem::find(behind, &closing).is_some()
+            }
+            Some(byte) if is_word_start(*byte) => match behind.strip_prefix(b"extends") {
+                Some(more) => matches!(trim(more).first(), Some(b'=' | b'/' | b'>')),
+                None => true,
+            },
+            _ => false,
+        }
+    }
+
+    /// The `&` starts a character reference that is none: `&nbsp;` and `&#160;` are, `a && b` and
+    /// `a & b` start none.
+    fn broken_reference(&self, at: usize) -> bool {
+        let rest = &self.src[at + 1..];
+        if !rest
+            .first()
+            .is_some_and(|next| next.is_ascii_alphabetic() || *next == b'#')
+        {
+            return false;
+        }
+        let Some(end) = rest.iter().take(31).position(|byte| *byte == b';') else {
+            return true;
+        };
+        !match &rest[..end] {
+            [b'#', b'x' | b'X', digits @ ..] => {
+                (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_hexdigit)
+            }
+            [b'#', digits @ ..] => {
+                (1..=5).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
+            }
+            name => name.iter().all(u8::is_ascii_alphabetic),
+        }
+    }
+
+    /// One token of a tag: a name with its dashes, a string without escapes, or a sign.
+    fn tag_token(&mut self) -> Token {
+        let start = self.pos;
+        let line = self.line;
+        let byte = self.src[start];
+        self.pos += 1;
+        if let Some(Jsx::Tag { slash, .. }) = self.elements.last_mut()
+            && byte != b'>'
+        {
+            *slash = byte == b'/';
+        }
+        match byte {
+            b'"' | b'\'' => {
+                let mut bad = false;
+                loop {
+                    match self.src.get(self.pos) {
+                        None => {
+                            bad = true;
+                            break;
+                        }
+                        Some(&b'\n') => self.line += 1,
+                        Some(&b'&') => bad |= self.broken_reference(self.pos),
+                        Some(quote) if *quote == byte => {
+                            self.pos += 1;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                    self.pos += 1;
+                }
+                self.emit(Tok::Str, start, line, bad)
+            }
+            _ if is_word_start(byte) || byte == b'$' => {
+                while self
+                    .src
+                    .get(self.pos)
+                    .is_some_and(|b| is_word_part(*b) || matches!(b, b'$' | b'-'))
+                {
+                    self.pos += 1;
+                }
+                self.emit(Tok::Word, start, line, false)
+            }
+            b'{' => {
+                self.elements.push(Jsx::Braces {
+                    depth: 1,
+                    substitutions: self.subst_depths.len(),
+                });
+                self.emit(Tok::Punct, start, line, false)
+            }
+            b'>' => {
+                let mut whole = false;
+                match self.elements.last_mut() {
+                    Some(Jsx::Tag { angles, .. }) if *angles > 0 => *angles -= 1,
+                    Some(&mut Jsx::Tag { closing, slash, .. }) => {
+                        self.elements.pop();
+                        if closing {
+                            self.elements.pop();
+                        } else if !slash {
+                            self.elements.push(Jsx::Children);
+                        }
+                        whole = closing || slash;
+                    }
+                    _ => {}
+                }
+                let token = self.emit(Tok::Punct, start, line, false);
+                if whole {
+                    self.prev = Prev::Operand;
+                }
+                token
+            }
+            _ => {
+                if let (b'<', Some(Jsx::Tag { angles, .. })) = (byte, self.elements.last_mut()) {
+                    *angles += 1;
+                }
+                self.emit(Tok::Punct, start, line, false)
+            }
+        }
+    }
+
+    /// Text, the next tag or `{` between the tags of an element.
+    fn child_token(&mut self) -> Option<Token> {
+        let start = self.pos;
+        let line = self.line;
+        let mut bad = false;
+        let mut blank = true;
+        while let Some(&byte) = self.src.get(self.pos) {
+            match byte {
+                b'<' | b'{' => break,
+                b'>' | b'}' => bad = true,
+                b'&' => bad |= self.broken_reference(self.pos),
+                b'\n' => self.line += 1,
+                _ => {}
+            }
+            blank &= byte.is_ascii_whitespace();
+            self.pos += 1;
+        }
+        if !blank {
+            return Some(self.emit(Tok::JsxText, start, line, bad));
+        }
+        let (start, line) = (self.pos, self.line);
+        let byte = *self.src.get(start)?;
+        self.pos += 1;
+        if byte == b'{' {
+            self.elements.push(Jsx::Braces {
+                depth: 1,
+                substitutions: self.subst_depths.len(),
+            });
+            return Some(self.emit(Tok::Punct, start, line, false));
+        }
+        let rest = &self.src[self.pos..];
+        let closing = rest.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'/');
+        self.elements.push(Jsx::Tag {
+            closing,
+            slash: false,
+            angles: 0,
+        });
+        Some(self.emit(Tok::JsxOpen, start, line, false))
     }
 
     fn regex_allowed(&self) -> bool {
@@ -1619,6 +1841,10 @@ impl<'a> Iterator for Lexer<'a> {
             let start = self.pos;
             return self.template_segment(start);
         }
+        let in_tag = matches!(self.elements.last(), Some(Jsx::Tag { .. }));
+        if matches!(self.elements.last(), Some(Jsx::Children)) {
+            return self.child_token();
+        }
         if self.in_py_fstring() {
             let start = self.pos;
             return self.py_segment(start);
@@ -1732,6 +1958,17 @@ impl<'a> Iterator for Lexer<'a> {
                         }
                     }
                     return Some(self.emit(Tok::BlockComment, start, line, bad));
+                }
+                _ if in_tag => return Some(self.tag_token()),
+                b'<' if self.ts && self.opens_element() => {
+                    let start = self.pos;
+                    self.pos += 1;
+                    self.elements.push(Jsx::Tag {
+                        closing: false,
+                        slash: false,
+                        angles: 0,
+                    });
+                    return Some(self.emit(Tok::JsxOpen, start, self.line, false));
                 }
                 b'/' if self.rb => {
                     let start = self.pos;
@@ -2231,6 +2468,14 @@ impl<'a> Iterator for Lexer<'a> {
                     return Some(self.emit(Tok::Number, start, line, false));
                 }
                 b'{' if self.ts => {
+                    if let Some(Jsx::Braces {
+                        depth,
+                        substitutions,
+                    }) = self.elements.last_mut()
+                        && *substitutions == self.subst_depths.len()
+                    {
+                        *depth += 1;
+                    }
                     if let Some(depth) = self.subst_depths.last_mut() {
                         *depth += 1;
                     }
@@ -2243,6 +2488,19 @@ impl<'a> Iterator for Lexer<'a> {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 1;
+                    if let Some(Jsx::Braces {
+                        depth,
+                        substitutions,
+                    }) = self.elements.last_mut()
+                        && *substitutions == self.subst_depths.len()
+                    {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            self.elements.pop();
+                        }
+                        // A substitution around the element keeps its own count.
+                        return Some(self.emit(Tok::Punct, start, line, false));
+                    }
                     let closes = self.subst_depths.last().is_some_and(|depth| *depth == 1);
                     let token = self.emit(Tok::Punct, start, line, false);
                     if closes {
