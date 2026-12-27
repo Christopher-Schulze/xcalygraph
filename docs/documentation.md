@@ -851,7 +851,7 @@ Acceptance limits, never the goal. Reference: Apple Silicon laptop, warm filesys
 | refresh after a single-file change | max 500 ms |
 | query compute (`find`, `show`) | max 10 ms |
 | index size | max 30 MB |
-| bytes written per single-file change | changed fact shard + file table + patched `derived` sections; max 20 MB |
+| bytes written per single-file change | bodies, comments and words: changed fact shard and changed blocks, max 2 MB; declarations: the image whole, max 20 MB |
 | peak RSS, full build | max 400 MB |
 | skill size | max 1000 tokens |
 
@@ -936,7 +936,7 @@ Index files and when they are written:
 
 - Encoding: little-endian fixed-size records, strings as offset and length into string tables, sections aligned to 64 bytes. The header holds magic, format version, payload length and the checksums of the block table and of the directory; the last directory entry is a table with one XXH3-64 per 64 KiB block of every section.
 - `derived` has 128 segments by the top 7 bits of a 40-bit path hash, each with its symbols, outgoing symbol and file edges and incoming edges, plus global sections: strings, files, modules, search postings, per-file surface hashes and ambiguous names, directory fingerprints and rule-file records. Files are ordered by segment, symbols keep their order within a file, and node numbers count symbols first, then files.
-- Writes go to an exclusively created temporary file in the same directory and are renamed, without fsync; an existing entry or symlink is skipped, never opened. `derived` clones the current image (`clonefile` or `FICLONE`), patches the changed sections and renames the clone; it is rewritten whole when no valid image or clone is available or more than half of the file would be free space.
+- Writes go to an exclusively created temporary file in the same directory and are renamed, without fsync; an existing entry or symlink is skipped, never opened. `derived` and `files` are cloned (`clonefile` or `FICLONE`), the changed 4 KiB blocks are written into the clone and it is renamed. Each section has a 64th of its size free behind it, so a few more names stay in place; a section that outgrows its place moves to the end. The file is written whole when no valid file or clone is available, when more than half of it changed, or when more than half would be free space.
 - Reads are zero-copy. Opening checks header, directory, section bounds and block table; a query then verifies the blocks it touches, each once.
 - Listing and cleanup recognize the current format and formats 35 to 37. Query refresh rebuilds older formats.
 

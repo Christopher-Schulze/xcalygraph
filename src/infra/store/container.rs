@@ -18,6 +18,8 @@ pub const FORMAT_VERSION: u32 = 38;
 const BLOCK: usize = 64 * 1024;
 const HEADER_LEN: usize = 64;
 const ALIGN: usize = 64;
+/// Unit in which a patch looks for changes and writes them.
+const DISK_BLOCK: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -62,16 +64,25 @@ fn block_table(sections: &[&[u8]]) -> Vec<u8> {
     table
 }
 
+/// Free bytes behind a section of a file that edits patch: an edit that adds a few names then changes the blocks
+/// it touches, instead of moving the section to the end of the file.
+const fn slack(kind: Kind, len: usize) -> usize {
+    match kind {
+        Kind::Image | Kind::Files if len > 0 => len / 64 + ALIGN,
+        _ => 0,
+    }
+}
+
 /// Directory (padded to alignment) and block table for `sections`, with the
 /// directory entry ranges in order, the block table last.
-fn layout(sections: &[&[u8]]) -> (Vec<u8>, Vec<u8>, Vec<(u64, u64)>) {
+fn layout(kind: Kind, sections: &[&[u8]]) -> (Vec<u8>, Vec<u8>, Vec<(u64, u64)>) {
     let entries = sections.len() + 1;
     let table_len = align(entries * 16);
     let mut offset = (HEADER_LEN + table_len) as u64;
     let mut ranges = Vec::with_capacity(entries);
     for section in sections {
         ranges.push((offset, section.len() as u64));
-        offset = align(offset as usize + section.len()) as u64;
+        offset = align(offset as usize + section.len() + slack(kind, section.len())) as u64;
     }
     let blocks = block_table(sections);
     ranges.push((offset, blocks.len() as u64));
@@ -84,7 +95,7 @@ fn layout(sections: &[&[u8]]) -> (Vec<u8>, Vec<u8>, Vec<(u64, u64)>) {
 }
 
 pub fn build(kind: Kind, sections: &[&[u8]]) -> Vec<u8> {
-    let (directory, blocks, ranges) = layout(sections);
+    let (directory, blocks, ranges) = layout(kind, sections);
     let total = align(
         ranges
             .last()
@@ -95,7 +106,7 @@ pub fn build(kind: Kind, sections: &[&[u8]]) -> Vec<u8> {
     image.extend_from_slice(&directory);
     for section in sections {
         image.extend_from_slice(section);
-        image.resize(align(image.len()), 0);
+        image.resize(align(image.len() + slack(kind, section.len())), 0);
     }
     image.extend_from_slice(&blocks);
     image.resize(total, 0);
@@ -124,16 +135,20 @@ pub fn write(path: &Path, image: &[u8]) -> io::Result<u64> {
 /// Streams a large image: the same bytes as [`build`] plus [`write`] without a second copy of the
 /// sections in memory. An existing byte-identical image is left untouched.
 pub fn write_sections(path: &Path, kind: Kind, sections: &[&[u8]]) -> io::Result<u64> {
-    let (directory, blocks, ranges) = layout(sections);
-    let padding = [0u8; ALIGN];
+    let (directory, blocks, ranges) = layout(kind, sections);
+    let padding = [0u8; 4096];
     let mut parts: Vec<&[u8]> = Vec::with_capacity(sections.len() * 2 + 3);
     parts.push(&directory);
     let mut end = HEADER_LEN + directory.len();
     for section in sections {
         parts.push(section);
         end += section.len();
-        parts.push(&padding[..align(end) - end]);
-        end = align(end);
+        let next = align(end + slack(kind, section.len()));
+        while end < next {
+            let free = (next - end).min(padding.len());
+            parts.push(&padding[..free]);
+            end += free;
+        }
     }
     parts.push(&blocks);
     end += blocks.len();
@@ -233,9 +248,9 @@ fn unused_temp_name(path: &Path) -> io::Result<std::path::PathBuf> {
     ))
 }
 
-/// Writes `sections` over the image at `path` by cloning it and patching only the
-/// changed sections (same-length ones in place, others appended with the table
-/// updated), then renaming the clone over `path`. Returns logical bytes written.
+/// Writes `sections` over the image at `path` by cloning it and patching only the changed blocks
+/// (a section that outgrows its place is appended with the table updated), then renaming the
+/// clone over `path`. Returns logical bytes written.
 /// An existing byte-identical image is left untouched. Fails whenever no valid
 /// image of this kind is present or cloning is unavailable; the caller then
 /// rewrites the whole image with [`write_sections`].
@@ -248,11 +263,10 @@ pub fn patch_sections(path: &Path, kind: Kind, sections: &[&[u8]]) -> io::Result
             "section count changed",
         ));
     }
-    if sections
-        .iter()
-        .enumerate()
-        .all(|(index, section)| existing.section(index) == *section)
-    {
+    let changed: Vec<usize> = (0..sections.len())
+        .filter(|&index| existing.section(index) != sections[index])
+        .collect();
+    if changed.is_empty() {
         return Ok(0);
     }
     // Rewrite whole once more than half of the file is free space (abandoned
@@ -266,6 +280,22 @@ pub fn patch_sections(path: &Path, kind: Kind, sections: &[&[u8]]) -> io::Result
             "image mostly free space",
         ));
     }
+    // One write of the whole is faster than many into a clone once most of it changes.
+    let differing: usize = changed
+        .iter()
+        .map(|&index| {
+            let old = existing.section(index).chunks(DISK_BLOCK);
+            let new = sections[index].chunks(DISK_BLOCK);
+            let same = new.clone().zip(old).filter(|(new, old)| new == old);
+            sections[index].len() - same.map(|(new, _)| new.len()).sum::<usize>()
+        })
+        .sum();
+    if differing > live / 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "image mostly changed",
+        ));
+    }
     let temp = unused_temp_name(path)?;
     let result = clone_file(path, &temp).and_then(|()| {
         #[cfg(unix)]
@@ -273,7 +303,7 @@ pub fn patch_sections(path: &Path, kind: Kind, sections: &[&[u8]]) -> io::Result
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644));
         }
-        patch_clone(&existing, &temp, sections)
+        patch_clone(&existing, &temp, kind, sections, &changed)
     });
     match result {
         Ok(bytes) => {
@@ -299,32 +329,71 @@ fn live_bytes(existing: &Container, count: usize) -> usize {
     live + align(count * 4 + blocks * 8)
 }
 
-fn patch_clone(existing: &Container, temp: &Path, sections: &[&[u8]]) -> io::Result<u64> {
+/// Writes the parts of `new` that differ from what lies at `offset`, whole disk blocks at a time.
+/// Returns the bytes written.
+fn write_changed(file: &File, offset: usize, old: &[u8], new: &[u8]) -> io::Result<u64> {
+    use std::os::unix::fs::FileExt;
+    let mut written = 0;
+    let mut write = |from: usize, to: usize| {
+        written += (to - from) as u64;
+        file.write_all_at(&new[from..to], (offset + from) as u64)
+    };
+    let (mut at, mut pending) = (0, None);
+    while at < new.len() {
+        let boundary = ((offset + at) / DISK_BLOCK + 1) * DISK_BLOCK - offset;
+        let end = boundary.min(new.len());
+        if old.get(at..end) != Some(&new[at..end]) {
+            pending.get_or_insert(at);
+        } else if let Some(from) = pending.take() {
+            write(from, at)?;
+        }
+        at = end;
+    }
+    if let Some(from) = pending {
+        write(from, new.len())?;
+    }
+    Ok(written)
+}
+
+fn patch_clone(
+    existing: &Container,
+    temp: &Path,
+    kind: Kind,
+    sections: &[&[u8]],
+    changed: &[usize],
+) -> io::Result<u64> {
     use std::os::unix::fs::FileExt;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(temp)?;
     let mut written: u64 = 0;
-    let mut end = file.metadata()?.len() as usize;
-    let padding = [0u8; ALIGN];
-    for (index, section) in sections.iter().enumerate() {
+    let old_table = existing.table_range();
+    // The block table is the last part of the file; what moves takes its place.
+    let mut end = old_table.start;
+    let mut places: Vec<usize> = (0..sections.len())
+        .map(|index| existing.section_range(index).start)
+        .chain([old_table.start])
+        .collect();
+    places.sort_unstable();
+    for &index in changed {
+        let section = sections[index];
         let range = existing.section_range(index);
-        if existing.section(index) == *section {
-            continue;
-        }
-        if section.len() == range.end - range.start {
-            file.write_all_at(section, range.start as u64)?;
-            written += section.len() as u64;
+        let next = places[places.partition_point(|&place| place <= range.start)..].first();
+        // An empty section has no place of its own.
+        let room = next.map_or(0, |next| next - range.start);
+        let offset = if !range.is_empty() && section.len() <= room {
+            let old = existing.section(index);
+            written += write_changed(&file, range.start, old, section)?;
+            range.start
         } else {
-            let offset = align(end);
-            if offset > end {
-                file.write_all_at(&padding[..offset - end], end as u64)?;
-                written += (offset - end) as u64;
-            }
+            let offset = end;
             file.write_all_at(section, offset as u64)?;
             written += section.len() as u64;
-            end = offset + section.len();
+            end = align(offset + section.len() + slack(kind, section.len()));
+            offset
+        };
+        if offset != range.start || section.len() != range.len() {
             let mut entry = [0u8; 16];
             entry[..8].copy_from_slice(&(offset as u64).to_le_bytes());
             entry[8..].copy_from_slice(&(section.len() as u64).to_le_bytes());
@@ -333,20 +402,23 @@ fn patch_clone(existing: &Container, temp: &Path, sections: &[&[u8]]) -> io::Res
         }
     }
     let blocks = block_table(sections);
-    let table_offset = align(end);
-    if table_offset > end {
-        file.write_all_at(&padding[..table_offset - end], end as u64)?;
-        written += (table_offset - end) as u64;
+    let table_offset = end;
+    if table_offset == old_table.start {
+        let old = existing.map.get(old_table).unwrap_or_default();
+        written += write_changed(&file, table_offset, old, &blocks)?;
+    } else {
+        file.write_all_at(&blocks, table_offset as u64)?;
+        written += blocks.len() as u64;
     }
-    file.write_all_at(&blocks, table_offset as u64)?;
-    written += blocks.len() as u64;
     let count = sections.len();
     let mut entry = [0u8; 16];
     entry[..8].copy_from_slice(&(table_offset as u64).to_le_bytes());
     entry[8..].copy_from_slice(&(blocks.len() as u64).to_le_bytes());
     file.write_all_at(&entry, (HEADER_LEN + count * 16) as u64)?;
     written += 16;
+    // Nothing but zeros may follow the table.
     let new_len = align(table_offset + blocks.len());
+    file.set_len((table_offset + blocks.len()) as u64)?;
     file.set_len(new_len as u64)?;
     let directory_len = align((count + 1) * 16);
     let mut directory = vec![0u8; directory_len];
@@ -473,6 +545,17 @@ impl Container {
 
     pub fn section_range(&self, index: usize) -> Range<usize> {
         self.sections.get(index).cloned().unwrap_or_default()
+    }
+
+    /// Where the block table lies, the last part of the file.
+    fn table_range(&self) -> Range<usize> {
+        let entry = HEADER_LEN + self.sections.len() * 16;
+        let number = |at: usize| {
+            let bytes = self.map.get(at..at + 8).and_then(|raw| raw.try_into().ok());
+            bytes.map_or(0, |raw| u64::from_le_bytes(raw) as usize)
+        };
+        let start = number(entry);
+        start..start + number(entry + 8)
     }
 
     /// Bytes of section `index`; empty when absent.
@@ -688,6 +771,89 @@ mod tests {
     }
 
     #[test]
+    fn a_small_change_writes_the_blocks_it_touches() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new("container-blocks")?;
+        let path = dir.path().join("derived");
+        let mut names = vec![b'n'; 512 * 1024];
+        let lists = vec![b'l'; 256 * 1024];
+        write_sections(&path, Kind::Image, &[&names, &lists])?;
+        let length = fs::metadata(&path)?.len();
+        // More names than before, and one byte in the middle.
+        names.extend_from_slice(b"timingCheck");
+        names[300 * 1024] = b'x';
+        let bytes = match patch_sections(&path, Kind::Image, &[&names, &lists]) {
+            Ok(bytes) => bytes,
+            // No cloning on this file system.
+            Err(_) => return Ok(()),
+        };
+        assert!(bytes < 16 * 1024, "{bytes} bytes written");
+        assert_eq!(
+            fs::metadata(&path)?.len(),
+            length,
+            "the file keeps its size"
+        );
+        let fresh = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
+        assert_eq!(fresh.section(0), names);
+        assert!(fresh.verify_range(0, 0..names.len()) && fresh.verify_range(1, 0..lists.len()));
+        Ok(())
+    }
+
+    /// Sections that grow, shrink, empty and change in any order read as written after every
+    /// patch, and a reader opened before keeps what it saw.
+    #[test]
+    fn any_sequence_of_patches_reads_as_written() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new("container-sequence")?;
+        let path = dir.path().join("derived");
+        let mut state = 7_u64;
+        let mut random = |limit: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695);
+            (state >> 33) as usize % limit
+        };
+        let mut sections: Vec<Vec<u8>> = (0..6)
+            .map(|index| vec![index as u8; index * 7_000])
+            .collect();
+        let store = |sections: &[Vec<u8>]| -> io::Result<()> {
+            let slices: Vec<&[u8]> = sections.iter().map(Vec::as_slice).collect();
+            patch_sections(&path, Kind::Image, &slices)
+                .or_else(|_| write_sections(&path, Kind::Image, &slices))
+                .map(|_| ())
+        };
+        store(&sections)?;
+        for step in 0..300 {
+            let before = sections.clone();
+            let reader = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
+            for _ in 0..=random(3) {
+                let section = &mut sections[random(6)];
+                match random(5) {
+                    0 => section.extend(vec![b'g'; random(300)]),
+                    1 => section.extend(vec![b'G'; random(20_000)]),
+                    2 => section.truncate(random(section.len() + 1)),
+                    3 => section.clear(),
+                    _ if !section.is_empty() => {
+                        let at = random(section.len());
+                        section[at] = section[at].wrapping_add(1);
+                    }
+                    _ => {}
+                }
+            }
+            store(&sections)?;
+            let fresh = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
+            for (index, expected) in sections.iter().enumerate() {
+                assert_eq!(
+                    fresh.section(index),
+                    expected,
+                    "step {step}, section {index}"
+                );
+                assert!(fresh.verify_range(index, 0..expected.len()), "step {step}");
+                assert_eq!(reader.section(index), before[index], "step {step}, reader");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fragmented_image_falls_back_to_a_whole_rewrite() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("container-fragmented")?;
         let path = dir.path().join("derived");
@@ -706,7 +872,7 @@ mod tests {
             let copy = dir.path().join("copy");
             fs::copy(&path, &copy)?;
             let existing = Container::open(&path, Kind::Image).map_err(|e| e.to_string())?;
-            patch_clone(&existing, &copy, &small)?;
+            patch_clone(&existing, &copy, Kind::Image, &small, &[0])?;
             fs::rename(&copy, &path)?;
         }
         let fragmented = fs::metadata(&path)?.len();

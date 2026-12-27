@@ -69,6 +69,12 @@ pub fn shard_named(name: &str) -> Option<usize> {
         .filter(|&shard: &usize| digits && shard < SHARDS)
 }
 
+/// Patches the changed blocks where that is possible, else writes the whole.
+fn replace_sections(path: &Path, kind: Kind, sections: &[&[u8]]) -> io::Result<u64> {
+    container::patch_sections(path, kind, sections)
+        .or_else(|_| container::write_sections(path, kind, sections))
+}
+
 /// Section bytes after verifying their blocks: loaders that consume a whole
 /// section (meta, files, facts, git) must not trust unverified bytes, unlike
 /// the derived image whose accessors verify the ranges they touch.
@@ -170,10 +176,7 @@ impl Store {
             encoder.u8(record.file_type.map_or(0, |file_type| file_type as u8));
             previous = &record.path;
         }
-        container::write(
-            &self.path("files"),
-            &container::build(Kind::Files, &[&encoder.bytes]),
-        )
+        replace_sections(&self.path("files"), Kind::Files, &[&encoder.bytes])
     }
 
     /// Source hash and facts of every file in the shard, sorted by path.
@@ -292,11 +295,7 @@ impl Store {
     /// Writes the `derived` file from its sections, patching a clone of the
     /// existing image when possible and rewriting it whole otherwise.
     pub fn write_derived(&self, sections: &[&[u8]]) -> io::Result<u64> {
-        let path = self.path("derived");
-        match container::patch_sections(&path, Kind::Image, sections) {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => container::write_sections(&path, Kind::Image, sections),
-        }
+        replace_sections(&self.path("derived"), Kind::Image, sections)
     }
 
     /// Stamps the last use (for `ls`), at most once an hour so queries stay write-free.
