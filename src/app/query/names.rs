@@ -230,12 +230,9 @@ fn lookup_unfiltered(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
     // segment bounds the symbol name (`name_candidate`); the full qualified name is built only
     // for those candidates instead of once per symbol.
     let seg = normalized.rsplit('.').next().unwrap_or(&normalized);
-    let mut candidates: Vec<u32> = Vec::new();
-    for (node, symbol) in index.derived.symbols_iter().enumerate() {
-        if name_candidate(index, symbol, seg) && filter.symbol(index, symbol) {
-            candidates.push(node as u32);
-        }
-    }
+    let candidates = index
+        .derived
+        .symbols_where(|symbol| name_candidate(index, symbol, seg) && filter.symbol(index, symbol));
     let dotted = |node: u32| -> String {
         match index.node(node) {
             Node::Symbol(symbol) => index.qualified(symbol).replace("::", "."),

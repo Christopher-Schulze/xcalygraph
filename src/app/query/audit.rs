@@ -1,7 +1,9 @@
 //! `audit`: dead code, unused exports, cycles, stale doc references, env drift, hidden coupling
 //! and hotspots (`docs/documentation.md`, Resolution and Command line).
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use super::output::{OutputFact, Value, Writer, json_object};
 use super::{Filter, Index, Node, mentions};
@@ -316,16 +318,21 @@ pub fn render(
         return writer.finish_unquantified();
     }
     let owners = member_owners(index);
+    crate::infra::alloc_stats::stage("audit-owners");
     let Unreferenced {
         mut dead,
         mut unused,
         mut own_file,
     } = unreferenced(index, filter, &owners);
+    crate::infra::alloc_stats::stage("audit-unreferenced");
     let mut outer = Outer::new(index, root);
     dead.retain(|&node| !outer.may_call(node, &owners));
     unused.retain(|&node| !outer.is_registered(node));
+    crate::infra::alloc_stats::stage("audit-outer");
     let mut drift = drift(index, filter, root);
+    crate::infra::alloc_stats::stage("audit-drift");
     let mut assets = unreferenced_assets(index, filter);
+    crate::infra::alloc_stats::stage("audit-assets");
     let named = mentions::named(
         index,
         root,
@@ -345,6 +352,7 @@ pub fn render(
     }
     assets.retain(|path| !named.assets.contains(path));
     drift.retain(|one| !one.read || !named.settings.contains(one.name));
+    crate::infra::alloc_stats::stage("audit-mentions");
     let mut section =
         |keyword, reason, lines| write_section(&mut writer, keyword, reason, lines, all);
     for (name, reason, nodes) in [
@@ -369,16 +377,19 @@ pub fn render(
             .map(|node| symbol_fact(index, node, name, all));
         section(name, reason, facts.collect());
     }
+    crate::infra::alloc_stats::stage("audit-symbols");
     section(
         "cycles",
         "static groups, check type-only or lazy links",
         cycles(index, filter),
     );
+    crate::infra::alloc_stats::stage("audit-cycles");
     section(
         "stale",
         "target unresolved, check generated docs",
         stale(index, filter, root),
     );
+    crate::infra::alloc_stats::stage("audit-stale");
     section(
         "drift",
         "no indexed counterpart, check deployment settings",
@@ -392,6 +403,7 @@ pub fn render(
         "no indexed reference, check dynamic paths",
         assets.collect(),
     );
+    crate::infra::alloc_stats::stage("audit-rest");
     if let Some(history) = history {
         section(
             "coupling",
@@ -404,6 +416,7 @@ pub fn render(
             hotspots(index, filter, history),
         );
     }
+    crate::infra::alloc_stats::stage("audit-history");
     writer.finish()
 }
 
@@ -812,6 +825,7 @@ fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> U
     let mut unused = Vec::new();
     let mut seen_interfaces = HashSet::new();
     let library = is_go_library(index);
+    let ambiguous: HashSet<u32> = index.derived.ambiguous_names().iter().copied().collect();
     for (id, symbol) in index.derived.symbols_iter().enumerate() {
         let node = id as u32;
         let kind = symbol.kind();
@@ -878,7 +892,7 @@ fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> U
                     })
             };
             if incoming().all(|edge| own(edge.node))
-                && !index.derived.is_ambiguous_name(index.string(symbol.name))
+                && !ambiguous.contains(&symbol.name)
                 && !(kind.is_type()
                     && parts().any(|part| {
                         members_used_outside(index, part) || has_entry_member(index, part)
@@ -890,7 +904,7 @@ fn unreferenced(index: &Index, filter: &Filter, owners: &HashMap<u32, u32>) -> U
             && export_semantics(index.file_of(node).file_type())
             // A framework route (`page /x`, `GET /api/x`) using it is its outside caller.
             && incoming().all(|edge| !outside_file(edge.node))
-            && !index.derived.is_ambiguous_name(index.string(symbol.name))
+            && !ambiguous.contains(&symbol.name)
             && !(kind.is_type()
                 && parts().any(|part| {
                     index.derived.members(part).any(|member| {
@@ -1104,9 +1118,58 @@ fn tells_history(path: &str) -> bool {
 struct Documents<'a> {
     index: &'a Index,
     root: &'a std::path::Path,
+    /// Files read so far: many references stand in one document.
+    texts: RefCell<HashMap<String, Rc<str>>>,
+    /// Symbols by name, worth its pass over the index only for many references.
+    named: Option<HashMap<&'a str, Vec<u32>>>,
 }
 
-impl Documents<'_> {
+/// References from which on a table of all names is cheaper than a scan for each.
+const MANY_REFERENCES: usize = 8;
+
+impl<'a> Documents<'a> {
+    fn new(index: &'a Index, root: &'a std::path::Path, references: usize) -> Self {
+        let named = (references >= MANY_REFERENCES).then(|| {
+            let mut named: HashMap<&str, Vec<u32>> = HashMap::new();
+            for (node, symbol) in (0u32..).zip(index.derived.symbols_iter()) {
+                named
+                    .entry(index.string(symbol.name))
+                    .or_default()
+                    .push(node);
+            }
+            named
+        });
+        Documents {
+            index,
+            root,
+            texts: RefCell::default(),
+            named,
+        }
+    }
+
+    fn read(&self, path: &str) -> Rc<str> {
+        if let Some(text) = self.texts.borrow().get(path) {
+            return Rc::clone(text);
+        }
+        let content = read_source(&self.root.join(path)).unwrap_or_default();
+        let text: Rc<str> = String::from_utf8_lossy(&content).into();
+        self.texts
+            .borrow_mut()
+            .insert(path.to_owned(), Rc::clone(&text));
+        text
+    }
+
+    fn symbols_named(&self, name: &str) -> Vec<u32> {
+        match &self.named {
+            Some(named) => named.get(name).cloned().unwrap_or_default(),
+            None => (0u32..)
+                .zip(self.index.derived.symbols_iter())
+                .filter(|(_, symbol)| self.index.string(symbol.name) == name)
+                .map(|(node, _)| node)
+                .collect(),
+        }
+    }
+
     /// Whether the target is neither explained by the text nor on disk without being indexed.
     fn misses(&self, path: &str, line: u32, text: &str) -> bool {
         // A path of the host starts at the root of its own tree, never at that of this machine.
@@ -1140,12 +1203,8 @@ impl Documents<'_> {
     }
 
     fn explain(&self, path: &str, line: u32, reference: &str) -> bool {
-        let read = |path: &str| {
-            let content = read_source(&self.root.join(path)).unwrap_or_default();
-            String::from_utf8_lossy(&content).into_owned()
-        };
         // `[^1]: text` is a footnote, `[Tree](@ref)` a directive of Documenter.jl.
-        let text = read(path);
+        let text = self.read(path);
         let own = text
             .lines()
             .nth((line as usize).saturating_sub(1))
@@ -1167,7 +1226,7 @@ impl Documents<'_> {
         // `FAQ.md#license` with `<h3 name="license">`
         if let Some((target, anchor)) = reference.split_once('#') {
             if let Some(page) = beside(target) {
-                let text = read(&page);
+                let text = self.read(&page);
                 return ["name", "id"].iter().any(|key| {
                     text.contains(&format!("{key}=\"{anchor}\""))
                         || text.contains(&format!("{key}='{anchor}'"))
@@ -1206,10 +1265,10 @@ impl Documents<'_> {
                     || reference.ends_with(&format!("/{entry}"))
                     || reference.starts_with(&format!("{entry}/")))
         };
-        if read(".gitignore").lines().any(ignored) {
+        if self.read(".gitignore").lines().any(ignored) {
             return true;
         }
-        self.is_known_member(&reference.replace("::", "."), read)
+        self.is_known_member(&reference.replace("::", "."))
     }
 
     fn has_heading(&self, page: &str, anchor: &str) -> bool {
@@ -1232,7 +1291,7 @@ impl Documents<'_> {
     }
 
     /// `AxiosError.ERR_NETWORK`: the file of the type, or of one it is built on, has the word.
-    fn is_known_member(&self, reference: &str, read: impl Fn(&str) -> String) -> bool {
+    fn is_known_member(&self, reference: &str) -> bool {
         let Some((head, last)) = reference.rsplit_once('.') else {
             return false;
         };
@@ -1242,17 +1301,19 @@ impl Documents<'_> {
         let head = head.rsplit('.').next().unwrap_or(head);
         let derived = &self.index.derived;
         // `Plug.Static` is a module.
-        let is_declared = |(node, symbol): (usize, &SymbolRecord)| {
-            let name = self.index.string(symbol.name);
-            name == reference || name == last && self.index.label(node as u32).ends_with(reference)
-        };
-        if derived.symbols_iter().enumerate().any(is_declared) {
+        let declared = self
+            .symbols_named(last)
+            .into_iter()
+            .any(|node| self.index.label(node).ends_with(reference));
+        if declared || !self.symbols_named(reference).is_empty() {
             return true;
         }
-        let types = derived.symbols_iter().enumerate().filter(|(_, symbol)| {
-            symbol.kind().is_type() && self.index.string(symbol.name) == head
+        let mut nodes = self.symbols_named(head);
+        nodes.retain(|&node| {
+            derived
+                .symbol_at(node as usize)
+                .is_some_and(|symbol| symbol.kind().is_type())
         });
-        let mut nodes: Vec<u32> = types.map(|(node, _)| node as u32).collect();
         let bases = nodes
             .iter()
             .flat_map(|&node| derived.outgoing(node))
@@ -1261,7 +1322,7 @@ impl Documents<'_> {
         nodes.extend(bases);
         let paths: BTreeSet<&str> = nodes.iter().map(|&node| self.index.path_of(node)).collect();
         paths.into_iter().any(|path| {
-            read(path)
+            self.read(path)
                 .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
                 .any(|word| word == last)
         })
@@ -1270,7 +1331,7 @@ impl Documents<'_> {
 
 /// Targets that this file or symbol names and the root does not hold, with their lines.
 pub(super) fn missing(index: &Index, root: &std::path::Path, node: u32) -> Vec<(u32, String)> {
-    let documents = Documents { index, root };
+    let documents = Documents::new(index, root, 1);
     let path = index.path_of(node);
     let mut found: Vec<(u32, String)> = index
         .derived
@@ -1286,7 +1347,7 @@ pub(super) fn missing(index: &Index, root: &std::path::Path, node: u32) -> Vec<(
 }
 
 fn stale(index: &Index, filter: &Filter, root: &std::path::Path) -> Vec<AuditFact> {
-    let documents = Documents { index, root };
+    let documents = Documents::new(index, root, index.derived.stale().len());
     let mut lines: Vec<(String, u32, String)> = index
         .derived
         .stale()

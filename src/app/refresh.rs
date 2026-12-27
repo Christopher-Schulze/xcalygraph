@@ -389,6 +389,13 @@ fn write_derived(
             OldImage::new(&plan.derived, records, &counts)?,
         ))
     });
+    // Equal surfaces and counts keep every node number, so most search postings stay as they are.
+    let reuse = clean
+        .as_ref()
+        .map(|(changed, old)| derived::search_reuse::Reuse {
+            old: old.derived,
+            changed: changed.iter().copied().collect(),
+        });
     let graph = match &clean {
         Some((changed, old)) => resolve::build_with_clean(records, facts, changed, old),
         None => resolve::build(records, facts),
@@ -399,6 +406,7 @@ fn write_derived(
         &all_hashes,
         dir_fingerprints,
         rule_inputs,
+        reuse.as_ref(),
         |sections| {
             stage("derive");
             workspace.store.write_derived(sections)

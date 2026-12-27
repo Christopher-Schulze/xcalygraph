@@ -61,7 +61,7 @@ fn census(root: &Path, scratch: &Path) -> Result<[BTreeSet<Site>; 3], Box<dyn Er
         .map(|edge| site(edge, |node| resolved_name(&graph, node)))
         .collect();
     let nodes = (graph.symbols.len() + graph.files.len()) as u32;
-    let bytes = build_image(graph, &[], &[], &[], |sections| {
+    let bytes = build_image(graph, &[], &[], &[], None, |sections| {
         container::build(Kind::Image, sections)
     });
     fs::write(scratch, bytes)?;

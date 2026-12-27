@@ -3448,6 +3448,58 @@ fn impact_diff_respects_symbol_file_and_test_filters() -> TestResult {
     Ok(())
 }
 
+/// A body edit takes the search index of the other files over from the previous image. Words, users
+/// and lengths of what it touches change, and the image equals a fresh one in every section.
+#[test]
+fn a_body_edit_keeps_the_search_index_equal_to_a_fresh_one() -> TestResult {
+    let dir = TempDir::new("search-reuse")?;
+    let root = dir.0.join("repo");
+    let index = dir.0.join("index");
+    for file in 0..40 {
+        let next = (file + 1) % 40;
+        let other = (file + 2) % 40;
+        let mut text =
+            format!("from m{next} import f{next}_0\nfrom m{other} import f{other}_0\n\n\n");
+        for function in 0..6 {
+            text.push_str(&format!(
+                "def f{file}_{function}(value):\n    \"\"\"Common words of {file}.\"\"\"\n    alpha{function} = 1\n    f{next}_0(value)\n    return None\n\n\n"
+            ));
+        }
+        dir.write(&format!("repo/m{file}.py"), &text)?;
+    }
+    assert!(run_in(&root, &index, &["index"])?.status.success());
+    let source = root.join("m7.py");
+    let start = fs::read_to_string(&source)?;
+    let edits = [
+        // Another callee, so one symbol loses and one gains a user; new and vanished words.
+        start.replace("f8_0(value)", "f9_0(value)"),
+        start.replace("alpha3", "aardvark"),
+        start
+            .replace("alpha3", "zzzword")
+            .replace("Common words of 7", "Common words of zebra"),
+        start.clone(),
+    ];
+    for (step, text) in edits.iter().enumerate() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&source, text)?;
+        assert!(run_in(&root, &index, &["index"])?.status.success());
+        let fresh = dir.0.join(format!("fresh-{step}"));
+        assert!(run_in(&root, &fresh, &["index"])?.status.success());
+        assert_eq!(
+            derived_image(&index)?,
+            derived_image(&fresh)?,
+            "step {step}"
+        );
+    }
+    let users = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(String::from_utf8(
+            run_in(&root, &index, &["find", name])?.stdout,
+        )?)
+    };
+    assert!(users("alpha3")?.contains("m7.py") && !users("aardvark")?.contains("m7.py"));
+    Ok(())
+}
+
 /// The single derived image below an index base.
 fn derived_image(base: &Path) -> io::Result<Vec<u8>> {
     let mut stores = fs::read_dir(base)?.collect::<io::Result<Vec<_>>>()?;

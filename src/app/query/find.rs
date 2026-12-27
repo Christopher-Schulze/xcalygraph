@@ -887,6 +887,9 @@ fn finish_hits(index: &Index, mut writer: Writer, hits: &[Hit], start: usize) ->
     writer.finish()
 }
 
+/// Lines of a TypeScript file up to which `find` parses it for local names beside other hits.
+const LOCAL_LINES: u32 = 8_000;
+
 /// [`render`] with the first answer: the top hit's source and neighbours follow its line, so
 /// an agent can conclude without a second call (about 20,000 tokens of re-sent context).
 pub fn render_answer(
@@ -931,6 +934,11 @@ pub fn render_answer(
             index.file_of(posting.node).role() == crate::domain::role::Role::Test
         });
         for posting in files {
+            // One name inside a huge file is not worth its whole parse beside other hits.
+            if !hits.is_empty() && index.file_of(posting.node).lines > LOCAL_LINES {
+                clipped = true;
+                continue;
+            }
             super::local::named(&mut probe, index.path_of(posting.node), name);
             if probe.is_full() {
                 clipped = true;

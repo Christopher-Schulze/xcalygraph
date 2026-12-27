@@ -4,14 +4,16 @@
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 
+pub mod search_reuse;
+
 use super::codec::{Decoder, Encoder};
 use super::container::{Container, Kind};
 use crate::domain::corpus::{DirFingerprint, RuleInput};
 use crate::domain::facts::{Coverage, FLAG_TYPESCRIPT_AUGMENTATION, SymKind};
 use crate::domain::filetype::FileType;
 use crate::domain::graph::{
-    Confidence, Edge, EdgeKind, FLAG_TYPESCRIPT_GLOBAL_INTERFACE, Graph, STABLE_SEGMENTS, SiteKind,
-    path_segment,
+    Confidence, Edge, EdgeKind, FLAG_TYPESCRIPT_GLOBAL_INTERFACE, Graph, GraphFile, GraphSymbol,
+    STABLE_SEGMENTS, SiteKind, path_segment,
 };
 use crate::domain::hash::FastMap;
 use crate::domain::name::Name;
@@ -322,7 +324,12 @@ struct Built {
 /// Serializes the graph and its search index into record vectors. The fingerprint
 /// side data (TASK 232) is interned first, in sorted path order, so string ids
 /// are deterministic; graph strings follow it.
-fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]) -> Built {
+fn build_records(
+    mut graph: Graph,
+    dirs: &[DirFingerprint],
+    inputs: &[RuleInput],
+    reuse: Option<(&Derived, &[u32])>,
+) -> Built {
     let graph = &mut graph;
     let nodes = graph.node_count();
     let (positions, occurrence_groups, occurrences) = encode_occurrences(graph);
@@ -333,11 +340,20 @@ fn build_records(mut graph: Graph, dirs: &[DirFingerprint], inputs: &[RuleInput]
     crate::infra::alloc_stats::stage("derive-adjacency");
     // The search index only needs the names of callers; edges are its peak's largest input. It
     // runs before the records exist and is the last reader of the body words.
-    let used_by = used_by_names(graph);
+    let patched = reuse.and_then(|(old, changed)| {
+        let edges = (&forward_offsets[..], &forward[..]);
+        search_reuse::patched(graph, old, changed, edges)
+    });
+    let index = match patched {
+        Some(index) => index,
+        None => {
+            let used_by = used_by_names(graph, |_| true);
+            graph.edges = Vec::new();
+            search_index(graph, &used_by)
+        }
+    };
     graph.edges = Vec::new();
-    let index = search_index(graph, &used_by);
     crate::infra::alloc_stats::stage("derive-search");
-    drop(used_by);
     let mut strings =
         Interner::new(graph.files.len() + graph.symbols.len() * 2 + dirs.len() + inputs.len());
     let mut sorted_dirs: Vec<&DirFingerprint> = dirs.iter().collect();
@@ -557,6 +573,12 @@ struct SegmentRanges {
     files: Vec<std::ops::Range<usize>>,
 }
 
+/// Moves every item to its place: `order[new]` is the old position.
+fn reordered<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut items: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    order.iter().filter_map(|&old| items[old].take()).collect()
+}
+
 /// Reorders files and symbols segment-major (by stable path hash) and remaps every node
 /// reference. Each file's symbols stay contiguous (`first_symbol` is recomputed), so segment
 /// ranges are contiguous in the new numbering and the symbol-first node numbering is preserved.
@@ -613,34 +635,25 @@ fn permute(mut graph: Graph) -> (Graph, SegmentRanges, Vec<u32>) {
     let seg_files = segment_starts(&|_| 1);
     let old_files_count: Vec<u32> = graph.files.iter().map(|file| file.symbol_count).collect();
     let seg_symbols = segment_starts(&|file| old_files_count[file] as usize);
-    let old_files = std::mem::take(&mut graph.files);
     let mut first = 0u32;
-    graph.files = file_order
-        .iter()
-        .map(|&old| {
-            let mut file = old_files[old].clone();
-            file.first_symbol = first;
-            first += file.symbol_count;
-            file
-        })
-        .collect();
-    let old_symbols = std::mem::take(&mut graph.symbols);
-    graph.symbols = symbol_order
-        .iter()
-        .map(|&old| {
-            let mut symbol = old_symbols[old].clone();
-            symbol.file = new_file[old_symbols[old].file as usize];
-            if symbol.parent != u32::MAX {
-                symbol.parent = new_dense[symbol.parent as usize];
-            }
-            symbol
-        })
-        .collect();
+    graph.files = reordered(std::mem::take(&mut graph.files), &file_order);
+    for file in &mut graph.files {
+        file.first_symbol = first;
+        first += file.symbol_count;
+    }
+    graph.symbols = reordered(std::mem::take(&mut graph.symbols), &symbol_order);
+    for symbol in &mut graph.symbols {
+        symbol.file = new_file[symbol.file as usize];
+        if symbol.parent != u32::MAX {
+            symbol.parent = new_dense[symbol.parent as usize];
+        }
+    }
     for edge in graph.edges.iter_mut().chain(&mut graph.occurrences) {
         edge.source = node(edge.source);
         edge.target = node(edge.target);
     }
-    graph.occurrences.sort_unstable_by_key(|edge| {
+    crate::infra::alloc_stats::stage("permute-move");
+    graph.occurrences.par_sort_unstable_by_key(|edge| {
         (
             edge.source,
             edge.target,
@@ -651,7 +664,7 @@ fn permute(mut graph: Graph) -> (Graph, SegmentRanges, Vec<u32>) {
             edge.confidence,
         )
     });
-    graph.edges.sort_by_key(|edge| {
+    graph.edges.par_sort_by_key(|edge| {
         (
             edge.source,
             edge.target,
@@ -685,7 +698,6 @@ fn permute(mut graph: Graph) -> (Graph, SegmentRanges, Vec<u32>) {
     for entry in &mut graph.ambiguous_by_file {
         entry.0 = new_file[entry.0 as usize];
     }
-    graph.stable_ids = Vec::new();
     (
         graph,
         SegmentRanges {
@@ -703,6 +715,7 @@ pub fn build_image<R>(
     surface_hashes: &[u64],
     dir_fingerprints: &[DirFingerprint],
     rule_inputs: &[RuleInput],
+    reuse: Option<&search_reuse::Reuse<'_>>,
     sink: impl FnOnce(&[&[u8]]) -> R,
 ) -> R {
     let symbol_count = graph.symbols.len();
@@ -715,7 +728,13 @@ pub fn build_image<R>(
             hashes[new_file[old] as usize] = hash;
         }
     }
-    let built = build_records(graph, dir_fingerprints, rule_inputs);
+    let changed: Vec<u32> = reuse
+        .iter()
+        .flat_map(|reuse| &reuse.changed)
+        .map(|&file| new_file[file as usize])
+        .collect();
+    let reuse = reuse.map(|reuse| (reuse.old, &changed[..]));
+    let built = build_records(graph, dir_fingerprints, rule_inputs, reuse);
     crate::infra::alloc_stats::stage("derive-records");
     let mut sections: Vec<&[u8]> = vec![&[]; section::IMAGE_COUNT];
     sections[section::STRINGS] = &built.strings_blob;
@@ -925,15 +944,15 @@ fn adjacency(
 /// Caller and user names kept per symbol for the `used_by` search field.
 const USED_BY_NAMES: usize = 16;
 
-struct SearchIndex {
-    tokens: Vec<(Name, u32, u32)>,
+struct SearchIndex<'a> {
+    tokens: Vec<(&'a str, u32, u32)>,
     postings: Vec<u8>,
     lengths: Vec<LengthRecord>,
     averages: [f32; FIELDS],
 }
 
 /// Tokens with start and count, and their encoded postings.
-type EncodedPart = (Vec<(Name, u32, u32)>, Vec<u8>);
+type EncodedPart = (Vec<(&'static str, u32, u32)>, Vec<u8>);
 
 fn token_part(token: &str) -> usize {
     token
@@ -942,7 +961,7 @@ fn token_part(token: &str) -> usize {
         .map_or(0, |byte| usize::from(*byte))
 }
 
-fn used_by_names(graph: &Graph) -> Vec<String> {
+fn used_by_names(graph: &Graph, wanted: impl Fn(usize) -> bool) -> Vec<String> {
     let symbol_count = graph.symbols.len();
     // Names of the callers and users of each symbol, distinct, at most USED_BY_NAMES.
     let mut used_by: Vec<String> = vec![String::new(); symbol_count];
@@ -952,6 +971,7 @@ fn used_by_names(graph: &Graph) -> Vec<String> {
             || source >= symbol_count
             || target >= symbol_count
             || source == target
+            || !wanted(target)
             || crate::domain::graph::is_selector(&graph.symbols[target].name)
         {
             continue;
@@ -1084,7 +1104,75 @@ fn tokenize_fields(
     }
 }
 
-fn search_index(graph: &mut Graph, used_by: &[String]) -> SearchIndex {
+fn tokenize_symbol(
+    symbol: &GraphSymbol,
+    used_by: &str,
+    node: u32,
+    builder: &mut ChunkBuilder,
+    record: &mut LengthRecord,
+) {
+    // `mod name;` declarations repeat the module file's own path match.
+    if symbol.kind == SymKind::Mod && symbol.line == symbol.end_line {
+        return;
+    }
+    let parent = symbol
+        .qualified
+        .strip_suffix(symbol.name.as_str())
+        .unwrap_or_default();
+    let mut fields = [""; FIELDS];
+    fields[search::NAME] = &symbol.name;
+    fields[search::PARENT] = parent;
+    fields[search::SIGNATURE] = &symbol.signature;
+    fields[search::DOC] = &symbol.doc;
+    let field = if symbol.kind == SymKind::Heading {
+        search::TEXT
+    } else {
+        search::BODY
+    };
+    fields[field] = &symbol.terms;
+    fields[search::USED_BY] = used_by;
+    tokenize_fields(&fields, node, builder, record);
+}
+
+fn tokenize_file(
+    file: &GraphFile,
+    node: u32,
+    builder: &mut ChunkBuilder,
+    record: &mut LengthRecord,
+) {
+    let mut fields = [""; FIELDS];
+    fields[search::NAME] = file.path.rsplit('/').next().unwrap_or(&file.path);
+    fields[search::PATH] = &file.path;
+    fields[search::DOC] = &file.doc;
+    // Config key paths and env names weigh like a signature.
+    fields[search::SIGNATURE] = &file.keys;
+    fields[search::BODY] = &file.terms;
+    tokenize_fields(&fields, node, builder, record);
+}
+
+/// Mean token count per field over all nodes.
+fn averages(lengths: &[LengthRecord]) -> [f32; FIELDS] {
+    let mut averages = [1f32; FIELDS];
+    if lengths.is_empty() {
+        return averages;
+    }
+    for (field, average) in averages.iter_mut().enumerate() {
+        let total: u64 = lengths
+            .iter()
+            .map(|record| u64::from(record.lengths[field]))
+            .sum();
+        *average = (total as f32 / lengths.len() as f32).max(0.01);
+    }
+    averages
+}
+
+fn encode_posting(encoder: &mut Encoder, posting: PostingRecord, previous: u32) {
+    encoder.var_u32(posting.node - previous);
+    // The text field has the top bits: rotated into the low bits, a varint stays short.
+    encoder.var_u32(posting.packed.rotate_left(4));
+}
+
+fn search_index(graph: &mut Graph, used_by: &[String]) -> SearchIndex<'static> {
     let nodes = graph.node_count();
     let symbol_count = graph.symbols.len();
     const CHUNK: usize = 4096;
@@ -1105,26 +1193,7 @@ fn search_index(graph: &mut Graph, used_by: &[String]) -> SearchIndex {
                 let mut record = LengthRecord {
                     lengths: [0; FIELDS],
                 };
-                // `mod name;` declarations repeat the module file's own path match.
-                if !(symbol.kind == SymKind::Mod && symbol.line == symbol.end_line) {
-                    let parent = symbol
-                        .qualified
-                        .strip_suffix(symbol.name.as_str())
-                        .unwrap_or_default();
-                    let mut fields = [""; FIELDS];
-                    fields[search::NAME] = &symbol.name;
-                    fields[search::PARENT] = parent;
-                    fields[search::SIGNATURE] = &symbol.signature;
-                    fields[search::DOC] = &symbol.doc;
-                    let field = if symbol.kind == SymKind::Heading {
-                        search::TEXT
-                    } else {
-                        search::BODY
-                    };
-                    fields[field] = &symbol.terms;
-                    fields[search::USED_BY] = &used_by[node];
-                    tokenize_fields(&fields, node as u32, builder, &mut record);
-                }
+                tokenize_symbol(symbol, &used_by[node], node as u32, builder, &mut record);
                 lengths.push(record);
                 symbol.terms = String::new();
             }
@@ -1149,14 +1218,7 @@ fn search_index(graph: &mut Graph, used_by: &[String]) -> SearchIndex {
                 let mut record = LengthRecord {
                     lengths: [0; FIELDS],
                 };
-                let mut fields = [""; FIELDS];
-                fields[search::NAME] = file.path.rsplit('/').next().unwrap_or(&file.path);
-                fields[search::PATH] = &file.path;
-                fields[search::DOC] = &file.doc;
-                // Config key paths and env names weigh like a signature.
-                fields[search::SIGNATURE] = &file.keys;
-                fields[search::BODY] = &file.terms;
-                tokenize_fields(&fields, node as u32, builder, &mut record);
+                tokenize_file(file, node as u32, builder, &mut record);
                 lengths.push(record);
                 file.terms = String::new();
             }
@@ -1178,18 +1240,6 @@ fn search_index(graph: &mut Graph, used_by: &[String]) -> SearchIndex {
     for symbol in 0..symbol_count {
         let file_node = symbol_count + graph.symbols[symbol].file as usize;
         lengths[symbol].lengths[search::PATH] = lengths[file_node].lengths[search::PATH];
-    }
-    let mut averages = [0f32; FIELDS];
-    for (field, average) in averages.iter_mut().enumerate() {
-        let total: u64 = lengths
-            .iter()
-            .map(|record| u64::from(record.lengths[field]))
-            .sum();
-        *average = if nodes == 0 {
-            1.0
-        } else {
-            (total as f32 / nodes as f32).max(0.01)
-        };
     }
     // One sorted token list; tokens split by first byte encode alone and concatenate. Chunks cover
     // ascending node ranges, so a token's chunks in order keep its postings sorted by node.
@@ -1226,14 +1276,11 @@ fn search_index(graph: &mut Graph, used_by: &[String]) -> SearchIndex {
                     let chunk = &chunks[chunk as usize];
                     for posting in chunk.postings(token as usize) {
                         count += 1;
-                        encoder.var_u32(posting.node - previous);
-                        // The text field has the top bits: rotated into the low bits, a varint
-                        // stays short.
-                        encoder.var_u32(posting.packed.rotate_left(4));
+                        encode_posting(&mut encoder, *posting, previous);
                         previous = posting.node;
                     }
                 }
-                tokens.push((run[0].0, start, count));
+                tokens.push((run[0].0.as_str(), start, count));
             }
             (tokens, encoder.bytes)
         })
@@ -1256,8 +1303,8 @@ fn search_index(graph: &mut Graph, used_by: &[String]) -> SearchIndex {
     SearchIndex {
         tokens,
         postings: encoder.bytes,
+        averages: averages(&lengths),
         lengths,
-        averages,
     }
 }
 
@@ -1530,6 +1577,22 @@ impl Derived {
         })
     }
 
+    /// Checksums of what [`search_reuse`] copies.
+    fn verify_search_sections(&self) -> bool {
+        [
+            section::STRINGS,
+            section::STRING_OFFSETS,
+            section::TOKENS,
+            section::POSTINGS,
+            section::LENGTHS,
+        ]
+        .iter()
+        .all(|&index| {
+            let len = self.container.section(index).len();
+            self.container.verify_range(index, 0..len)
+        })
+    }
+
     /// All symbols in dense order, chained from the segment sections without copying.
     pub fn symbols_iter(&self) -> impl Iterator<Item = &SymbolRecord> + '_ {
         let parts: Vec<&[SymbolRecord]> = if self.is_image() {
@@ -1543,6 +1606,31 @@ impl Derived {
             vec![self.slice(section::SYMBOLS)]
         };
         parts.into_iter().flatten()
+    }
+
+    /// Symbols that pass, in dense order; the segments are looked through in parallel.
+    pub fn symbols_where(&self, pass: impl Fn(&SymbolRecord) -> bool + Sync) -> Vec<u32> {
+        if !self.is_image() {
+            return (0u32..)
+                .zip(self.symbols_iter())
+                .filter(|(_, symbol)| pass(symbol))
+                .map(|(node, _)| node)
+                .collect();
+        }
+        (0..STABLE_SEGMENTS)
+            .into_par_iter()
+            .flat_map_iter(|segment| {
+                let symbols = self
+                    .seg_cast::<SymbolRecord>(segment, section::SEG_SYMBOLS)
+                    .unwrap_or_default();
+                let first = self.ranges[segment].symbols.start as u32;
+                let pass = &pass;
+                (first..)
+                    .zip(symbols)
+                    .filter(move |(_, symbol)| pass(symbol))
+                    .map(|(node, _)| node)
+            })
+            .collect()
     }
 
     /// One symbol by global dense index, read from its segment without materializing.
@@ -2038,6 +2126,11 @@ impl Derived {
             .any(|&id| self.string(id) == name)
     }
 
+    /// Interned names of ambiguous references; equal names have equal ids.
+    pub fn ambiguous_names(&self) -> &[u32] {
+        self.slice(section::AMBIGUOUS)
+    }
+
     pub fn lengths(&self) -> &[LengthRecord] {
         self.slice(section::LENGTHS)
     }
@@ -2167,7 +2260,6 @@ mod tests {
                 symbol(1, u32::MAX, "gamma", "alpha.gamma", 5),
                 symbol(1, 2, "delta", "alpha.gamma.delta", 8),
             ],
-            stable_ids: Vec::new(),
             occurrences: vec![
                 edge(0, 2, EdgeKind::Calls, 10),
                 Edge {
@@ -2201,7 +2293,7 @@ mod tests {
         };
         let root = crate::infra::testdir::TestDir::new("derived-image-roundtrip")?;
         let path = root.path().join("derived");
-        let bytes = build_image(graph, &[], &[], &[], |sections| {
+        let bytes = build_image(graph, &[], &[], &[], None, |sections| {
             crate::infra::store::container::build(Kind::Image, sections)
         });
         fs::write(&path, &bytes)?;

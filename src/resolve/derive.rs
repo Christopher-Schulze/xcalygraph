@@ -1,5 +1,7 @@
 //! Derived data: rank, module graph, cycles and layers (`docs/documentation.md`, Resolution, derived items).
 
+use rayon::prelude::*;
+
 use super::Ids;
 use super::modules::ModuleMap;
 use crate::domain::facts::{FLAG_GENERATED, FLAG_TEST, SymKind};
@@ -125,6 +127,9 @@ fn layers(count: usize, edges: &[ModuleEdge], components: &[u32]) -> Ids {
 }
 
 /// PageRank over symbol edges; test and generated symbols take no part.
+/// Nodes from which on another worker pays off.
+const PARALLEL_NODES: usize = 4096;
+
 fn rank(graph: &mut Graph) {
     let count = graph.symbols.len();
     if count == 0 {
@@ -169,24 +174,60 @@ fn rank(graph: &mut Graph) {
         links.push((edge.source, edge.target, weight));
     }
     let active_count = active.iter().filter(|&&a| a).count().max(1) as f32;
+    // Incoming links per target in link order: every target adds up its own, in parallel, and in
+    // the order of one pass over all links, so each sum keeps its bits.
+    let mut starts = vec![0u32; count + 1];
+    for &(_, target, _) in &links {
+        starts[target as usize + 1] += 1;
+    }
+    for node in 0..count {
+        starts[node + 1] += starts[node];
+    }
+    let mut cursor = starts.clone();
+    let mut incoming = vec![(0u32, 0f32); links.len()];
+    for &(source, target, weight) in &links {
+        let slot = &mut cursor[target as usize];
+        incoming[*slot as usize] = (source, weight);
+        *slot += 1;
+    }
+    drop((cursor, links));
+    let dangling: Vec<u32> = (0..symbols)
+        .filter(|&node| active[node as usize] && out_weight[node as usize] == 0.0)
+        .collect();
     let mut scores: Vec<f32> = active
         .iter()
         .map(|&a| if a { 1.0 / active_count } else { 0.0 })
         .collect();
+    let mut shares = vec![0f32; count];
+    let mut next = vec![0f32; count];
     for _ in 0..ITERATIONS {
-        let dangling: f32 = scores
-            .iter()
-            .enumerate()
-            .filter(|&(node, _)| active[node] && out_weight[node] == 0.0)
-            .map(|(_, score)| score)
-            .sum();
-        let base = (1.0 - DAMPING + DAMPING * dangling) / active_count;
-        let mut next: Vec<f32> = active.iter().map(|&a| if a { base } else { 0.0 }).collect();
-        for &(source, target, weight) in &links {
-            next[target as usize] +=
-                DAMPING * scores[source as usize] * weight / out_weight[source as usize];
-        }
-        scores = next;
+        let (lost, ()) = rayon::join(
+            || {
+                dangling
+                    .iter()
+                    .map(|&node| scores[node as usize])
+                    .sum::<f32>()
+            },
+            || {
+                // A weight is 1 or 0.5, and halving is exact in any order.
+                let shares = shares.par_iter_mut().with_min_len(PARALLEL_NODES);
+                shares.enumerate().for_each(|(node, share)| {
+                    if out_weight[node] > 0.0 {
+                        *share = DAMPING * scores[node] / out_weight[node];
+                    }
+                });
+            },
+        );
+        let base = (1.0 - DAMPING + DAMPING * lost) / active_count;
+        let targets = next.par_iter_mut().with_min_len(PARALLEL_NODES);
+        targets.enumerate().for_each(|(node, score)| {
+            let own = starts[node] as usize..starts[node + 1] as usize;
+            let start = if active[node] { base } else { 0.0 };
+            *score = incoming[own].iter().fold(start, |sum, &(source, weight)| {
+                sum + shares[source as usize] * weight
+            });
+        });
+        std::mem::swap(&mut scores, &mut next);
     }
     for (symbol, score) in graph.symbols.iter_mut().zip(scores) {
         symbol.rank = score;

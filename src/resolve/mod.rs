@@ -9338,6 +9338,7 @@ impl<'a> Index<'a> {
             })
             .map(|(file, _, name)| (file, name.to_owned()))
             .collect();
+        crate::infra::alloc_stats::stage("graph-pairs");
         // The peak of a large tree comes next: the lookup tables have served their purpose.
         self.by_name = HashMap::default();
         self.types_by_name = HashMap::default();
@@ -9345,6 +9346,7 @@ impl<'a> Index<'a> {
         self.ruby = std::sync::OnceLock::new();
         self.types = HashMap::default();
         self.file_imports = Vec::new();
+        crate::infra::alloc_stats::stage("graph-free");
         let symbol_count = self.symbols.len() as u32;
         let symbols = std::mem::take(&mut self.symbols);
         let mut graph = Graph {
@@ -9396,6 +9398,7 @@ impl<'a> Index<'a> {
                     .unwrap_or_default(),
             });
         }
+        crate::infra::alloc_stats::stage("graph-files");
         let mut edges: Vec<Edge> = Vec::new();
         let mut externals: BTreeMap<(u32, String), u32> = BTreeMap::new();
         let mut module_imports: BTreeMap<(u32, u32), u32> = BTreeMap::new();
@@ -9443,8 +9446,9 @@ impl<'a> Index<'a> {
         edges.extend(contract_edges);
         #[cfg(test)]
         tests::record_resolved(&graph, &edges);
+        crate::infra::alloc_stats::stage("graph-collect");
         graph.edges = dedupe_edges(edges, &mut graph.occurrences);
-        graph.stable_ids = crate::domain::graph::stable_ids(&graph.files, &graph.symbols);
+        crate::infra::alloc_stats::stage("graph-dedupe");
         graph.module_edges = module_imports
             .into_iter()
             .map(
@@ -9504,6 +9508,7 @@ impl<'a> Index<'a> {
         graph.envs.sort();
         graph.ambiguous_names.sort_unstable();
         graph.ambiguous_names.dedup();
+        crate::infra::alloc_stats::stage("graph-sites");
         derive::finish(&mut graph, &self.modules);
         graph
     }

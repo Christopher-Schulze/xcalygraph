@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use memmap2::Mmap;
 use xxhash_rust::xxh3::xxh3_64;
@@ -429,7 +430,8 @@ pub struct Container {
     /// First flat block-checksum index of each section.
     block_starts: Vec<usize>,
     checksums: Vec<u64>,
-    verified: std::sync::Mutex<Vec<u64>>,
+    /// One bit per block whose checksum was compared.
+    verified: Vec<AtomicU64>,
 }
 
 impl Container {
@@ -457,7 +459,7 @@ impl Container {
             kind,
             block_starts,
             checksums,
-            verified: std::sync::Mutex::new(vec![0; words]),
+            verified: (0..words).map(|_| AtomicU64::new(0)).collect(),
         })
     }
 
@@ -497,14 +499,15 @@ impl Container {
         let first = range.start / BLOCK;
         let last = (range.end.saturating_sub(1)) / BLOCK;
         let blocks = (range_of.end - range_of.start).div_ceil(BLOCK);
-        let mut words = match self.verified.lock() {
-            Ok(words) => words,
-            Err(poisoned) => poisoned.into_inner(),
-        };
         for block in first..=last.min(blocks.saturating_sub(1)) {
             let global = start + block;
-            let (word, bit) = (global / 64, 1u64 << (global % 64));
-            if words.get(word).is_some_and(|value| value & bit != 0) {
+            let Some(word) = self.verified.get(global / 64) else {
+                return false;
+            };
+            let bit = 1u64 << (global % 64);
+            // The bytes are mapped before any thread reads them, so the bit alone is shared:
+            // two threads can at most check the same block twice.
+            if word.load(Ordering::Relaxed) & bit != 0 {
                 continue;
             }
             let chunk_start = block * BLOCK;
@@ -515,9 +518,7 @@ impl Container {
             if xxh3_64(chunk) != self.checksums[global] {
                 return false;
             }
-            if let Some(slot) = words.get_mut(word) {
-                *slot |= bit;
-            }
+            word.fetch_or(bit, Ordering::Relaxed);
         }
         true
     }

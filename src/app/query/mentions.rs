@@ -2,12 +2,13 @@
 //! type position, a template, a call by a string or an image in a page, but the name stands
 //! there. One pass over the indexed files answers for all candidates.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::Index;
 use crate::domain::facts::SymKind;
 use crate::domain::filetype::FileType;
+use crate::domain::hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::domain::role::Role;
 use crate::infra::scan::read_source;
 
@@ -45,7 +46,7 @@ struct Candidate<'a> {
 pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> Named<'a> {
     use rayon::prelude::*;
     let candidates = candidates(index, wanted);
-    let mut assets: HashMap<String, Vec<&'a str>> = HashMap::new();
+    let mut assets: HashMap<String, Vec<&'a str>> = HashMap::default();
     let mut spaced: Vec<&'a str> = Vec::new();
     // A filtered or already referenced sibling still disambiguates a literal path.
     for &path in &wanted.assets {
@@ -78,9 +79,9 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
     if candidates.is_empty() && assets.is_empty() && wanted.settings.is_empty() {
         return Named::default();
     }
-    let mut declared: HashSet<(&str, u32, &str)> = HashSet::new();
+    let mut declared: HashSet<(&str, u32, &str)> = HashSet::default();
     // `def other(_hidden): return _hidden`: the parameter, not the function of that name.
-    let mut parameters: HashMap<(&str, &str), Vec<(u32, u32)>> = HashMap::new();
+    let mut parameters: HashMap<(&str, &str), Vec<(u32, u32)>> = HashMap::default();
     for (id, symbol) in index.derived.symbols_iter().enumerate() {
         let name = index.string(symbol.name);
         if candidates.contains_key(name) {
@@ -101,6 +102,21 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
             }
         }
     }
+    crate::infra::alloc_stats::stage("mentions-setup");
+    let lengths = candidates
+        .keys()
+        .map(String::len)
+        .chain(wanted.settings.iter().map(|name| name.len()))
+        .fold(0u64, |set, length| set | 1 << length.min(63));
+    let endings: HashSet<&str> = assets
+        .keys()
+        .filter_map(|name| name.rsplit_once('.'))
+        .map(|(_, ending)| ending)
+        .collect();
+    let spaced: Vec<_> = spaced
+        .into_iter()
+        .map(|asset| (memchr::memmem::Finder::new(last(asset)), asset))
+        .collect();
     let one_file = |path: &str, role: Role, file_type: Option<FileType>| -> Named<'a> {
         let mut found = Named::default();
         let content = read_source(&root.join(path)).unwrap_or_default();
@@ -109,15 +125,15 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
         }
         let text = String::from_utf8_lossy(&content);
         if !assets.is_empty() {
-            images(path, &text, &assets, &mut found.assets);
+            images(path, &text, &assets, &endings, &mut found.assets);
             if !icons.is_empty() && path.ends_with(".blade.php") {
                 blade_mentions(&text, &icons, &mut found.assets);
             }
             found.assets.extend(
                 spaced
                     .iter()
-                    .copied()
-                    .filter(|asset| text.contains(last(asset))),
+                    .filter(|(name, _)| name.find(text.as_bytes()).is_some())
+                    .map(|&(_, asset)| asset),
             );
         }
         if file_type == Some(FileType::Markdown) && !wanted.exported.is_empty() {
@@ -136,22 +152,24 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
                 Some(FileType::Html | FileType::Vue | FileType::Svelte)
             );
         for (line, code) in code_lines(&text, hash_starts_comment(file_type)) {
-            let words = code.split(|ch: char| {
-                !(ch.is_alphanumeric() || matches!(ch, '_' | '$') || markup && ch == '-')
-            });
-            for word in words.filter(|word| !word.is_empty()) {
+            for_each_word(code, markup, |word| {
+                // Few lengths and a hash for the rest: most words of a project are no candidate.
+                let bare = word.strip_prefix("c-").unwrap_or(word);
+                if (1 << word.len().min(63) | 1 << bare.len().min(63)) & lengths == 0 {
+                    return;
+                }
                 if let Some(&setting) = wanted.settings.get(word)
                     && sets(code, word)
                 {
                     found.settings.insert(setting);
                 }
                 // `<c-related-code-tabs>`
-                let word = word.strip_prefix("c-").unwrap_or(word);
+                let word = bare;
                 let Some(named) = candidates.get(word) else {
-                    continue;
+                    return;
                 };
                 if declared.contains(&(path, line, word)) {
-                    continue;
+                    return;
                 }
                 let functions = parameters.get(&(path, word));
                 let hidden = functions.is_some_and(|functions| {
@@ -173,7 +191,7 @@ pub(super) fn named<'a>(index: &'a Index, root: &Path, wanted: &Wanted<'a>) -> N
                     !other && one.is_used_at(path, line, markup || qualified)
                 });
                 found.symbols.extend(uses.map(|one| one.node));
-            }
+            });
         }
         found
     };
@@ -248,7 +266,7 @@ impl Candidate<'_> {
 }
 
 fn candidates<'a>(index: &'a Index, wanted: &Wanted<'a>) -> HashMap<String, Vec<Candidate<'a>>> {
-    let mut found: HashMap<String, Vec<Candidate<'_>>> = HashMap::new();
+    let mut found: HashMap<String, Vec<Candidate<'_>>> = HashMap::default();
     let private = wanted.private.iter().map(|&node| (node, true));
     let all = private.chain(wanted.exported.iter().map(|&node| (node, false)));
     for (node, private) in all {
@@ -282,7 +300,7 @@ fn candidates<'a>(index: &'a Index, wanted: &Wanted<'a>) -> HashMap<String, Vec<
 /// A literal Blade Icons set registers SVGs as prefixed components. The default set also
 /// accepts the bare stem as an icon argument. Leave computed configurations unresolved.
 fn blade_icons<'a>(index: &Index, root: &Path, paths: &[&'a str]) -> HashMap<String, &'a str> {
-    let mut icons = HashMap::new();
+    let mut icons = HashMap::default();
     let config = "config/blade-icons.php";
     if !paths.iter().any(|path| path.ends_with(".svg"))
         || !index
@@ -366,17 +384,30 @@ fn images<'a>(
     path: &str,
     text: &str,
     assets: &HashMap<String, Vec<&'a str>>,
+    endings: &HashSet<&str>,
     found: &mut HashSet<&'a str>,
 ) {
-    let parts = text.split(|ch: char| {
-        !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '@' | '+' | '~'))
-    });
-    for part in parts {
-        let part = part.trim_end_matches('.');
-        let name = last(part);
-        if !name.contains('.') {
+    let within =
+        |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '@' | '+' | '~');
+    // Every name ends with a dot and one of few endings, so only the dots are looked at.
+    for dot in memchr::memchr_iter(b'.', text.as_bytes()) {
+        let rest = &text[dot + 1..];
+        let end = rest
+            .find(|ch: char| !within(ch) || matches!(ch, '.' | '/'))
+            .unwrap_or(rest.len());
+        if !endings.contains(&rest[..end])
+            || rest[end..].trim_start_matches('.').starts_with(within)
+        {
             continue;
         }
+        let start = text[..dot]
+            .char_indices()
+            .rev()
+            .take_while(|&(_, ch)| within(ch))
+            .last()
+            .map_or(dot, |(at, _)| at);
+        let part = &text[start..dot + 1 + end];
+        let name = last(part);
         let Some(same) = assets.get(name) else {
             continue;
         };
@@ -571,6 +602,34 @@ fn hash_starts_comment(file_type: Option<FileType>) -> bool {
 }
 
 /// Lines with their comments cut off; `hash`: whether `#` starts one.
+/// Runs of letters, digits, `_` and `$`, in markup with `-`.
+fn for_each_word<'t>(code: &'t str, markup: bool, mut emit: impl FnMut(&'t str)) {
+    if !code.is_ascii() {
+        let words = code.split(|ch: char| {
+            !(ch.is_alphanumeric() || matches!(ch, '_' | '$') || markup && ch == '-')
+        });
+        words.filter(|word| !word.is_empty()).for_each(emit);
+        return;
+    }
+    let part = |byte: u8| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || markup && byte == b'-'
+    };
+    let mut start = None;
+    for (at, &byte) in code.as_bytes().iter().enumerate() {
+        match (part(byte), start) {
+            (true, None) => start = Some(at),
+            (false, Some(from)) => {
+                emit(&code[from..at]);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = start {
+        emit(&code[from..]);
+    }
+}
+
 fn code_lines(text: &str, hash: bool) -> impl Iterator<Item = (u32, &str)> {
     let mut block = false;
     text.lines().enumerate().filter_map(move |(index, line)| {
@@ -586,7 +645,10 @@ fn code_lines(text: &str, hash: bool) -> impl Iterator<Item = (u32, &str)> {
         if comment || hash && start.starts_with('#') {
             return None;
         }
-        if let Some((front, rest)) = code.split_once("/*")
+        // Most lines hold neither sign, and one byte search is cheaper than two of a pair.
+        let slash = memchr::memchr(b'/', code.as_bytes()).is_some();
+        if slash
+            && let Some((front, rest)) = code.split_once("/*")
             // `'src/*.ts'` opens no comment.
             && (front.is_empty() || front.ends_with([' ', '\t', ';', '{', ',', '(']))
             && !rest.contains("*/")
@@ -594,8 +656,11 @@ fn code_lines(text: &str, hash: bool) -> impl Iterator<Item = (u32, &str)> {
             block = true;
             code = front;
         }
-        for sign in [" // ", " -- "] {
-            code = code.split_once(sign).map_or(code, |(front, _)| front);
+        if slash {
+            code = code.split_once(" // ").map_or(code, |(front, _)| front);
+        }
+        if memchr::memchr(b'-', code.as_bytes()).is_some() {
+            code = code.split_once(" -- ").map_or(code, |(front, _)| front);
         }
         if hash {
             code = code.split_once(" # ").map_or(code, |(front, _)| front);
