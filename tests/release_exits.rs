@@ -652,3 +652,71 @@ fn cpp_values_with_an_owner_give_no_finding() -> TestResult {
     }
     Ok(())
 }
+
+fn kotlin(body: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let source = format!("class App {{\n\tfun run(p: String, n: Int): Int {{\n{body}\t}}\n}}\n");
+    rows("App.kt", &source, "run", &[])
+}
+
+#[test]
+fn kotlin_exits_follow_branches_and_scope_functions() -> TestResult {
+    let open = "\t\tval file = FileInputStream(p)\n";
+    let pairs = [
+        (
+            format!("{open}\t\tif (n < 0) return -1\n\t\tfile.close()\n\t\treturn 0\n"),
+            &["release file", "open :4 if :4 n < 0", "released :6"][..],
+            format!("{open}\t\tif (n < 0) {{ file.close(); return -1 }}\n\t\tfile.close()\n\t\treturn 0\n"),
+        ),
+        // `use` protects from its first line on.
+        (
+            format!("{open}\t\tcheck(p)\n\t\treturn file.use {{ it.read() }}\n"),
+            &["open on raise :4 check(p)", "released :5"][..],
+            format!("\t\tcheck(p)\n{open}\t\treturn file.use {{ it.read() }}\n"),
+        ),
+        (
+            format!("{open}\t\twhen (n) {{\n\t\t\t1 -> return 1\n\t\t\telse -> file.close()\n\t\t}}\n\t\treturn 0\n"),
+            &["open :5 if :5 1", "released :8"][..],
+            format!("{open}\t\twhen (n) {{\n\t\t\t1 -> file.close()\n\t\t\telse -> file.close()\n\t\t}}\n\t\treturn 0\n"),
+        ),
+        // `it` is the file.
+        (
+            format!("{open}\t\tif (n < 0) return -1\n\t\tfile.let {{ it.close() }}\n\t\treturn 0\n"),
+            &["open :4 if :4 n < 0", "released :6"][..],
+            format!("{open}\t\tfile.let {{ it.close() }}\n\t\tif (n < 0) return -1\n\t\treturn 0\n"),
+        ),
+        (
+            "\t\tval file = open(p) ?: return -1\n\t\tif (n < 0) return -2\n\t\tfile.close()\n\t\treturn 0\n".to_owned(),
+            &["open :4 if :4 n < 0", "released :6"][..],
+            "\t\tval file = open(p) ?: return -1\n\t\tfile.close()\n\t\tif (n < 0) return -2\n\t\treturn 0\n".to_owned(),
+        ),
+        // The lambda runs in place, so its `return` leaves the function.
+        (
+            format!("{open}\t\tsynchronized(gate) {{\n\t\t\tif (n < 0) return -1\n\t\t}}\n\t\tfile.close()\n\t\treturn 0\n"),
+            &["open :5 if :5 n < 0"][..],
+            format!("{open}\t\tsynchronized(gate) {{\n\t\t\tif (n < 0) n++\n\t\t}}\n\t\tfile.close()\n\t\treturn 0\n"),
+        ),
+        (
+            "\t\tgate.lock()\n\t\tif (n < 0) return -1\n\t\tgate.unlock()\n\t\treturn 0\n".to_owned(),
+            &["release gate", "open :4 if :4 n < 0"][..],
+            "\t\tgate.lock()\n\t\ttry {\n\t\t\tif (n < 0) return -1\n\t\t} finally {\n\t\t\tgate.unlock()\n\t\t}\n\t\treturn 0\n".to_owned(),
+        ),
+    ];
+    for (open, pieces, repaired) in pairs {
+        expect(&kotlin(&open)?, pieces).map_err(|error| format!("{open}: {error}"))?;
+        expect(&kotlin(&repaired)?, &[]).map_err(|error| format!("{repaired}: {error}"))?;
+    }
+    for body in [
+        // No value, no obligation.
+        "\t\tval file = open(p) ?: return -1\n\t\tfile.close()\n\t\treturn 0\n".to_owned(),
+        "\t\tval file = open(p)\n\t\tif (file == null) return -1\n\t\tfile.close()\n\t\treturn 0\n".to_owned(),
+        // `it` is the file.
+        "\t\tvar file: Input? = null\n\t\ttry {\n\t\t\tfile = open(p)\n\t\t\tif (n < 0) return -1\n\t\t} finally {\n\t\t\tfile?.let { it.close() }\n\t\t}\n\t\treturn 0\n".to_owned(),
+        // The register owns what it accepts.
+        format!("{open}\t\tif (!accept(file)) {{\n\t\t\tfile.close()\n\t\t\treturn -1\n\t\t}}\n\t\treturn 0\n"),
+        // A clock does not fail.
+        format!("{open}\t\tval start = System.nanoTime()\n\t\treturn file.use {{ it.read() }}\n"),
+    ] {
+        expect(&kotlin(&body)?, &[]).map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}

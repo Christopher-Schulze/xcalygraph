@@ -1,4 +1,4 @@
-//! Java and C#: a method of the resource releases it (`in.close()`), or a helper that names it
+//! Java, C# and Kotlin: a method of the resource releases it (`in.close()`), or a helper that names it
 //! (`closeQuietly(in)`). `try (..)`, `using` and `lock` release by themselves and are no
 //! obligation of the function. Any call can throw.
 
@@ -8,7 +8,7 @@ use super::{
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-pub(super) const RELEASES: [&str; 14] = [
+pub(super) const RELEASES: [&str; 16] = [
     "close",
     "Close",
     "CloseAsync",
@@ -23,6 +23,8 @@ pub(super) const RELEASES: [&str; 14] = [
     "shutdown",
     "shutdownNow",
     "unlock",
+    "recycle",
+    "use",
 ];
 /// Helpers that take the resource: `closeQuietly(in)`, `JdbcUtils.closeStatement(s)`.
 const HELPERS: [&str; 4] = ["close", "Close", "dispose", "Dispose"];
@@ -92,13 +94,41 @@ const STORES: [&str; 14] = [
     "add", "put", "set", "push", "offer", "register", "addLast", "addFirst", "Add", "Push",
     "Enqueue", "Register", "TryAdd", "Set",
 ];
-const CALLS: [&str; 3] = [
+const CALLS: [&str; 4] = [
+    "call_expression",
     "method_invocation",
     "invocation_expression",
     "object_creation_expression",
 ];
+/// Calls that build or read plain values: an exception there is no exit to plan for.
+const PLAIN: [&str; 20] = [
+    "append",
+    "Append",
+    "toString",
+    "ToString",
+    "println",
+    "WriteLine",
+    "currentTimeMillis",
+    "nanoTime",
+    "elapsedRealtime",
+    "equals",
+    "Equals",
+    "isEmpty",
+    "size",
+    "length",
+    "listOf",
+    "mapOf",
+    "setOf",
+    "buildString",
+    "toByte",
+    "toByteArray",
+];
 /// Code that runs at a time this walk does not know.
-const LATER: [&str; 5] = [
+const LATER: [&str; 9] = [
+    "lambda_literal",
+    "object_literal",
+    "anonymous_function",
+    "function_declaration",
     "lambda_expression",
     "anonymous_method_expression",
     "local_function_statement",
@@ -106,31 +136,37 @@ const LATER: [&str; 5] = [
     "class_declaration",
 ];
 
-struct Lower<'s, 't> {
-    source: &'s str,
+pub(super) struct Lower<'s, 't> {
+    pub(super) source: &'s str,
+    kotlin: bool,
     keys: HashSet<&'s str>,
     /// Operands that the function unlocks, with the method that does.
     locks: HashSet<(&'s str, &'static str)>,
     vars: HashMap<(usize, &'s str), Var>,
-    scopes: Vec<(&'s str, usize)>,
+    pub(super) scopes: Vec<(&'s str, usize)>,
     decls: usize,
     out: Function<'t>,
 }
 
-fn named(node: Node<'_>) -> Vec<Node<'_>> {
+pub(super) fn named(node: Node<'_>) -> Vec<Node<'_>> {
     node.named_children(&mut node.walk())
         .filter(|n| !n.kind().contains("comment"))
         .collect()
 }
 
 /// `(Reader) (await open())` is still what `open` gives.
-fn bare(mut node: Node<'_>) -> Node<'_> {
+pub(super) fn bare(mut node: Node<'_>) -> Node<'_> {
     loop {
         let inner = match node.kind() {
-            "parenthesized_expression" | "await_expression" | "argument" => {
+            "parenthesized_expression" | "await_expression" | "argument" | "value_argument" => {
                 named(node).into_iter().last()
             }
             "cast_expression" => node.child_by_field_name("value"),
+            // `file as Stream`, `file!!`
+            "as_expression" => node.child_by_field_name("left"),
+            "unary_expression" if node.child(1).is_some_and(|op| op.kind() == "!!") => {
+                node.child_by_field_name("argument")
+            }
             // `file!` of C#
             "postfix_unary_expression" if node.child(1).is_some_and(|op| op.kind() == "!") => {
                 node.named_child(0)
@@ -145,7 +181,7 @@ fn bare(mut node: Node<'_>) -> Node<'_> {
 }
 
 /// Receiver and name of a call: `in.close()`, `s?.Dispose()`, `open(p)`, `new Reader(in)`.
-fn parts<'t>(call: Node<'t>, source: &'t str) -> Option<(Option<Node<'t>>, &'t str)> {
+pub(super) fn parts<'t>(call: Node<'t>, source: &'t str) -> Option<(Option<Node<'t>>, &'t str)> {
     let text = |node: Node<'_>| &source[node.byte_range()];
     match call.kind() {
         "method_invocation" => Some((
@@ -153,6 +189,21 @@ fn parts<'t>(call: Node<'t>, source: &'t str) -> Option<(Option<Node<'t>>, &'t s
             text(call.child_by_field_name("name")?),
         )),
         "object_creation_expression" => Some((None, text(call.child_by_field_name("type")?))),
+        "call_expression" => {
+            let mut function = named(call).into_iter().next()?;
+            if function.kind() == "call_expression" {
+                function = named(function).into_iter().next()?;
+            }
+            // The grammar reads `!register(file)` as a call of `!register`.
+            if function.kind() == "unary_expression" {
+                function = function.child_by_field_name("argument")?;
+            }
+            if function.kind() != "navigation_expression" {
+                return Some((None, text(function)));
+            }
+            let parts = named(function);
+            Some((parts.first().copied(), text(*parts.last()?)))
+        }
         "invocation_expression" => {
             let function = call.child_by_field_name("function")?;
             match function.kind() {
@@ -174,8 +225,23 @@ fn parts<'t>(call: Node<'t>, source: &'t str) -> Option<(Option<Node<'t>>, &'t s
     }
 }
 
-fn arguments(call: Node<'_>) -> Vec<Node<'_>> {
+pub(super) fn arguments(call: Node<'_>) -> Vec<Node<'_>> {
+    // `open(path) { .. }` of Kotlin is a call of a call.
+    let parts = (call.kind() == "call_expression").then(|| named(call));
+    let list = parts.and_then(|parts| {
+        let inner = parts.first().copied();
+        let list = parts
+            .into_iter()
+            .find(|part| part.kind() == "value_arguments");
+        match (list, inner) {
+            (None, Some(inner)) if inner.kind() == "call_expression" => named(inner)
+                .into_iter()
+                .find(|part| part.kind() == "value_arguments"),
+            (list, _) => list,
+        }
+    });
     call.child_by_field_name("arguments")
+        .or(list)
         .map_or(Vec::new(), named)
 }
 
@@ -193,10 +259,16 @@ pub(super) fn lower<'t>(
     function: Node<'t>,
     source: &'t str,
     known: &'t Known,
+    kotlin: bool,
 ) -> Option<Function<'t>> {
-    let body = function.child_by_field_name("body")?;
+    let body = if kotlin {
+        super::kotlin::body(function)?
+    } else {
+        function.child_by_field_name("body")?
+    };
     let mut lower = Lower {
         source,
+        kotlin,
         keys: HashSet::new(),
         locks: HashSet::new(),
         vars: HashMap::new(),
@@ -216,12 +288,16 @@ pub(super) fn lower<'t>(
     if lower.keys.is_empty() && lower.locks.is_empty() {
         return None;
     }
-    lower.out.body = lower.block(body)?;
+    lower.out.body = if kotlin {
+        lower.sequence(body, body)?
+    } else {
+        lower.block(body)?
+    };
     Some(lower.out)
 }
 
 impl<'t> Lower<'t, 't> {
-    fn text(&self, node: Node<'_>) -> &'t str {
+    pub(super) fn text(&self, node: Node<'_>) -> &'t str {
         &self.source[node.byte_range()]
     }
 
@@ -229,8 +305,16 @@ impl<'t> Lower<'t, 't> {
         let mut local = HashSet::new();
         let mut stack = vec![(body, false)];
         while let Some((node, scoped)) = stack.pop() {
-            if LATER.contains(&node.kind()) {
+            // The lambda of `synchronized(gate) { .. }` belongs to the function.
+            if LATER.contains(&node.kind()) && !(self.kotlin && node.kind() == "lambda_literal") {
                 continue;
+            }
+            if node.kind() == "property_declaration"
+                && let Some(name) = named(node)
+                    .into_iter()
+                    .find(|part| part.kind() == "variable_declaration")
+            {
+                local.extend(named(name).first().map(|name| self.text(*name)));
             }
             for operand in self.released(node) {
                 self.keys.insert(self.text(operand));
@@ -275,8 +359,16 @@ impl<'t> Lower<'t, 't> {
             return Vec::new();
         };
         let identifier = |node: Node<'t>| (node.kind() == "identifier").then_some(node);
-        if let Some(receiver) = receiver.map(bare).and_then(identifier)
+        let whose = |node| {
+            if self.kotlin {
+                super::kotlin::subject(node, self.source)
+            } else {
+                node
+            }
+        };
+        if let Some(receiver) = receiver.map(bare).and_then(identifier).map(whose)
             && RELEASES.contains(&name)
+            && (name != "use" || super::kotlin::lambda(call).is_some())
         {
             return vec![receiver];
         }
@@ -314,10 +406,16 @@ impl<'t> Lower<'t, 't> {
         while let Some(node) = parent.filter(|node| node.kind() == "await_expression") {
             parent = node.parent();
         }
-        parent.is_some_and(|node| node.kind() == "expression_statement")
+        // Kotlin has no node around an expression that stands alone.
+        parent.is_some_and(|node| {
+            matches!(
+                node.kind(),
+                "expression_statement" | "block" | "lambda_literal"
+            )
+        })
     }
 
-    fn declare(&mut self, name: &'t str) {
+    pub(super) fn declare(&mut self, name: &'t str) {
         self.decls += 1;
         self.scopes.push((name, self.decls));
     }
@@ -331,7 +429,7 @@ impl<'t> Lower<'t, 't> {
         var
     }
 
-    fn followed(&mut self, node: Node<'t>) -> Option<Var> {
+    pub(super) fn followed(&mut self, node: Node<'t>) -> Option<Var> {
         let node = bare(node);
         let name = self.text(node);
         if node.kind() != "identifier" || !self.keys.contains(name) {
@@ -342,7 +440,7 @@ impl<'t> Lower<'t, 't> {
         Some(self.variable(decl, name))
     }
 
-    fn pass(&mut self, var: Var, witness: Node<'t>, ops: &mut Vec<Op<'t>>) {
+    pub(super) fn pass(&mut self, var: Var, witness: Node<'t>, ops: &mut Vec<Op<'t>>) {
         let borrows = self.borrows(witness);
         self.hand(var, (witness, borrows), ops);
     }
@@ -373,15 +471,31 @@ impl<'t> Lower<'t, 't> {
         }) {
             parent = node.parent();
         }
-        parent.is_none_or(|node| {
-            !matches!(
-                node.kind(),
-                "variable_declarator" | "assignment_expression" | "return_statement"
-            )
-        })
+        // `if (!register(in)) in.close()`: with success it belongs to the register.
+        let tested = std::iter::successors(Some(call), Node::parent)
+            .take_while(|node| !node.kind().ends_with("statement") && node.kind() != "block")
+            .any(|node| {
+                node.parent()
+                    .is_some_and(|parent| parent.child_by_field_name("condition") == Some(node))
+            });
+        !tested
+            && parent.is_none_or(|node| {
+                !matches!(
+                    node.kind(),
+                    "variable_declarator"
+                        | "assignment_expression"
+                        | "return_statement"
+                        | "property_declaration"
+                        | "assignment"
+                        | "return_expression"
+                )
+            })
     }
 
     fn value(&mut self, node: Node<'t>, witness: Node<'t>, ops: &mut Vec<Op<'t>>) -> Option<()> {
+        if self.kotlin {
+            return self.kotlin(node, witness, None, ops);
+        }
         match node.kind() {
             "identifier" => {
                 if let Some(var) = self.followed(node) {
@@ -429,7 +543,7 @@ impl<'t> Lower<'t, 't> {
         Some(())
     }
 
-    fn captured(&mut self, inner: Node<'t>, ops: &mut Vec<Op<'t>>) {
+    pub(super) fn captured(&mut self, inner: Node<'t>, ops: &mut Vec<Op<'t>>) {
         let mut stack = named(inner);
         while let Some(node) = stack.pop() {
             if let Some(var) = self.followed(node) {
@@ -439,7 +553,7 @@ impl<'t> Lower<'t, 't> {
         }
     }
 
-    fn call(&mut self, call: Node<'t>, ops: &mut Vec<Op<'t>>) -> Option<()> {
+    pub(super) fn call(&mut self, call: Node<'t>, ops: &mut Vec<Op<'t>>) -> Option<()> {
         if let Some((operand, method, takes)) = self.lock(call)
             && self.locks.contains(&(operand, method))
         {
@@ -475,9 +589,9 @@ impl<'t> Lower<'t, 't> {
                 self.value(argument, call, ops)?;
             }
         }
-        // An anonymous class behind `new Listener() { .. }`.
+        // An anonymous class behind `new Listener() { .. }`, a lambda behind `launch { .. }`.
         for part in named(call) {
-            if LATER.contains(&part.kind()) {
+            if LATER.contains(&part.kind()) || part.kind() == "annotated_lambda" {
                 self.captured(part, ops);
             }
         }
@@ -492,16 +606,20 @@ impl<'t> Lower<'t, 't> {
 
     /// `new Object()`, `new Latch(1)`, `LOG.info(..)`: nobody plans for an exception here.
     fn harmless(&self, call: Node<'t>) -> bool {
-        if call.kind() == "object_creation_expression" {
+        let built = parts(call, self.source).is_some_and(|(_, name)| {
+            self.kotlin && name.starts_with(|first: char| first.is_ascii_uppercase())
+        });
+        if call.kind() == "object_creation_expression" || built {
             return arguments(call)
                 .into_iter()
                 .all(|argument| bare(argument).kind().ends_with("literal"));
         }
-        let receiver = parts(call, self.source).and_then(|(receiver, _)| receiver);
-        receiver.is_some_and(|receiver| {
-            let name = self.text(receiver).trim_start_matches('_');
-            name.eq_ignore_ascii_case("log") || name.eq_ignore_ascii_case("logger")
-        })
+        let (receiver, name) = parts(call, self.source).unwrap_or((None, ""));
+        PLAIN.contains(&name)
+            || receiver.is_some_and(|receiver| {
+                let name = self.text(receiver).trim_start_matches('_');
+                name.eq_ignore_ascii_case("log") || name.eq_ignore_ascii_case("logger")
+            })
     }
 
     fn acquire(&mut self, var: Var, node: Node<'t>, call: Option<Node<'t>>, ops: &mut Vec<Op<'t>>) {
@@ -535,7 +653,7 @@ impl<'t> Lower<'t, 't> {
         ops.push(Op::Acquire(at));
     }
 
-    fn assign(
+    pub(super) fn assign(
         &mut self,
         node: Node<'t>,
         target: Node<'t>,
@@ -549,7 +667,18 @@ impl<'t> Lower<'t, 't> {
             }
             return Some(());
         };
-        let call = Some(bare(value)).filter(|value| CALLS.contains(&value.kind()));
+        // `open(path) ?: return`
+        let mut made = bare(value);
+        if self.kotlin
+            && made.kind() == "binary_expression"
+            && made
+                .child_by_field_name("operator")
+                .is_some_and(|operator| operator.kind() == "?:")
+            && let Some(left) = made.child_by_field_name("left")
+        {
+            made = bare(left);
+        }
+        let call = Some(made).filter(|value| CALLS.contains(&value.kind()));
         let name = self.text(target);
         // `in = new Buffered(in)` keeps one responsibility under one name, `b = b.with(x)` too.
         let continues = call.is_some_and(|call| {
@@ -565,7 +694,9 @@ impl<'t> Lower<'t, 't> {
         let kept = call
             .and_then(|call| Some((call, parts(call, self.source)?.1)))
             .is_some_and(|(call, name)| {
-                if call.kind() == "object_creation_expression" {
+                // Kotlin builds an object without `new`.
+                let class = name.starts_with(|first: char| first.is_ascii_uppercase());
+                if call.kind() == "object_creation_expression" || self.kotlin && class {
                     let class = name.split('<').next().unwrap_or(name);
                     return MEMORY.iter().any(|memory| class.starts_with(memory))
                         || COLLECTIONS.iter().any(|kind| class.ends_with(kind));
@@ -585,7 +716,11 @@ impl<'t> Lower<'t, 't> {
         Some(())
     }
 
-    fn facts(&mut self, test: Node<'t>) -> (Facts, Facts) {
+    fn is_null(&self, node: Node<'_>) -> bool {
+        node.kind() == "null_literal" || self.text(node) == "null"
+    }
+
+    pub(super) fn facts(&mut self, test: Node<'t>) -> (Facts, Facts) {
         let unknown = || (vec![Vec::new()], vec![Vec::new()]);
         let test = bare(test);
         let field = |name| test.child_by_field_name(name);
@@ -617,8 +752,8 @@ impl<'t> Lower<'t, 't> {
                             (either(yes, yes2), both(&no, &no2))
                         }
                     }
-                    "==" | "!=" => {
-                        let (value, other) = if left.kind() == "null_literal" {
+                    "==" | "!=" | "===" | "!==" => {
+                        let (value, other) = if self.is_null(left) {
                             (right, left)
                         } else {
                             (left, right)
@@ -629,11 +764,11 @@ impl<'t> Lower<'t, 't> {
                         let Some(var) = self.followed(value) else {
                             return unknown();
                         };
-                        if other.kind() != "null_literal" {
+                        if !self.is_null(other) {
                             return unknown();
                         }
                         let (yes, no) = present(var);
-                        if operator.kind() == "==" {
+                        if operator.kind().starts_with('=') {
                             (no, yes)
                         } else {
                             (yes, no)

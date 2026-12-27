@@ -11,6 +11,7 @@ use tree_sitter::Node;
 
 mod c;
 mod go;
+mod kotlin;
 mod managed;
 mod python;
 mod typescript;
@@ -808,7 +809,7 @@ struct Row<'a> {
 fn guard(exit: Node<'_>, source: &str, first: u32) -> String {
     let mut node = exit;
     while let Some(parent) = node.parent() {
-        if parent.child_by_field_name("parameters").is_some() {
+        if parent.child_by_field_name("parameters").is_some() || parent.kind() == "function_body" {
             break;
         }
         // `case 3:` is no test of its own.
@@ -822,7 +823,12 @@ fn guard(exit: Node<'_>, source: &str, first: u32) -> String {
         if let Some(test) = parent.child_by_field_name("condition")
             && test != node
         {
-            let word = if parent.child_by_field_name("alternative") == Some(node) {
+            // The second arm of Kotlin has no name.
+            let arms = parent.named_children(&mut parent.walk()).count();
+            let second = parent.kind() == "if_expression"
+                && arms == 3
+                && parent.named_child(2) == Some(node);
+            let word = if second || parent.child_by_field_name("alternative") == Some(node) {
                 "unless"
             } else {
                 "if"
@@ -949,8 +955,12 @@ fn evaluate<'a>(
         ];
         let mut raised = None;
         // A clean-up that fails itself is no path that someone forgot.
-        let unsure =
-            |exit: &Exit<'_>| exit.doubt || function.careful && cleans_up(exit.node, site.node);
+        // Neither is the next round of a loop after a success that needs none.
+        let unsure = |exit: &Exit<'_>| {
+            exit.doubt
+                || function.careful && cleans_up(exit.node, site.node)
+                || handed_on && exit.node.start_byte() <= site.node.end_byte()
+        };
         // Released by a handler or finalizer, or by a call registered for the end.
         let mut guarded = walk.rescued & 1 << i != 0;
         for exit in &walk.exits {
@@ -1101,11 +1111,19 @@ impl Known {
 fn cleans_up(node: Node<'_>, site: Node<'_>) -> bool {
     std::iter::successors(node.parent(), Node::parent)
         .take_while(|parent| !parent.byte_range().contains(&site.start_byte()))
-        .any(|parent| matches!(parent.kind(), "catch_clause" | "finally_clause"))
+        .any(|parent| {
+            matches!(
+                parent.kind(),
+                "catch_clause" | "finally_clause" | "catch_block" | "finally_block"
+            )
+        })
 }
 
 fn written_raise(node: Node<'_>) -> bool {
-    matches!(node.kind(), "raise_statement" | "throw_statement")
+    matches!(
+        node.kind(),
+        "raise_statement" | "throw_statement" | "throw_expression"
+    )
 }
 
 /// The function whose result an acquisition binds.
@@ -1128,19 +1146,21 @@ fn maker<'s>(acquisition: Node<'_>, source: &'s str) -> &'s str {
 }
 
 /// One arm of a `switch`, in the grammars of C, Java and C#.
-const CASES: [&str; 4] = [
+const CASES: [&str; 5] = [
     "case_statement",
     "switch_block_statement_group",
     "switch_rule",
     "switch_section",
+    "when_entry",
 ];
-const LOOPS: [&str; 6] = [
+const LOOPS: [&str; 7] = [
     "while_statement",
     "for_statement",
     "do_statement",
     "enhanced_for_statement",
     "foreach_statement",
     "for_range_loop",
+    "do_while_statement",
 ];
 
 /// The tests around a node, innermost first, up to its loop.
@@ -1150,7 +1170,7 @@ fn tests_around(node: Node<'_>) -> Vec<Node<'_>> {
     while let Some(parent) = node.parent() {
         match parent.kind() {
             // What stands in the test itself always runs.
-            kind if (kind == "if_statement" || CASES.contains(&kind))
+            kind if (matches!(kind, "if_statement" | "if_expression") || CASES.contains(&kind))
                 && parent.child_by_field_name("condition") != Some(node) =>
             {
                 tests.push(parent);
@@ -1236,6 +1256,7 @@ fn callee<'s>(call: Node<'_>, source: &'s str) -> &'s str {
     ["function", "name", "type"]
         .iter()
         .find_map(|field| call.child_by_field_name(field))
+        .or_else(|| call.named_child(0))
         .map_or("", |function| &source[function.byte_range()])
 }
 
@@ -1295,7 +1316,11 @@ fn examine<T>(
     // A method or arrow function has no syntax of its own outside its file.
     let script = matches!(
         language,
-        FileType::TypeScript | FileType::JavaScript | FileType::Java | FileType::CSharp
+        FileType::TypeScript
+            | FileType::JavaScript
+            | FileType::Java
+            | FileType::CSharp
+            | FileType::Kotlin
     );
     let (code, start, origin) = if script {
         (source, 0, 1)
@@ -1310,7 +1335,13 @@ fn examine<T>(
     } else {
         named_function(root)
     }?;
-    let end = function.child_by_field_name("body")?;
+    let end = function.child_by_field_name("body").or_else(|| {
+        // Kotlin gives its parts no names.
+        let mut parts = function.walk();
+        function
+            .named_children(&mut parts)
+            .find(|part| part.kind() == "function_body")
+    })?;
     let lowered = match language {
         FileType::C | FileType::Cpp => {
             let file = c::File {
@@ -1320,7 +1351,9 @@ fn examine<T>(
             };
             c::lower(function, code, known, file)
         }
-        FileType::CSharp | FileType::Java => managed::lower(function, code, known),
+        FileType::CSharp | FileType::Java | FileType::Kotlin => {
+            managed::lower(function, code, known, language == FileType::Kotlin)
+        }
         FileType::Go => go::lower(function, code, known),
         FileType::Python => python::lower(function, code, known),
         FileType::TypeScript | FileType::JavaScript => typescript::lower(function, code, known),
@@ -1395,7 +1428,7 @@ pub(super) fn write(
 ) {
     let verbs = match language {
         FileType::C | FileType::Cpp => &[],
-        FileType::CSharp | FileType::Java => managed::RELEASES.as_slice(),
+        FileType::CSharp | FileType::Java | FileType::Kotlin => managed::RELEASES.as_slice(),
         FileType::Go => go::RELEASES.as_slice(),
         FileType::Python => python::RELEASES.as_slice(),
         FileType::TypeScript | FileType::JavaScript => typescript::RELEASES.as_slice(),
@@ -1445,6 +1478,13 @@ pub(super) fn write(
 fn outermost(root: Node<'_>, span: std::ops::Range<usize>) -> Option<Node<'_>> {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
+        let kotlin = node.kind() == "function_declaration"
+            && node
+                .named_children(&mut node.walk())
+                .any(|part| part.kind() == "function_body");
+        if kotlin && span.contains(&node.start_byte()) && node.end_byte() <= span.end {
+            return (!node.has_error()).then_some(node);
+        }
         if span.contains(&node.start_byte())
             && node.end_byte() <= span.end
             && node.child_by_field_name("body").is_some_and(|b| {
