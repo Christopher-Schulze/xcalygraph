@@ -20,7 +20,7 @@ use crate::infra::git;
 use crate::infra::scan::read_source;
 use crate::infra::store::derived::EdgeRecord;
 
-const AFFECTING: [EdgeKind; 8] = [
+const AFFECTING: [EdgeKind; 9] = [
     EdgeKind::Calls,
     EdgeKind::Uses,
     EdgeKind::Inherits,
@@ -29,6 +29,7 @@ const AFFECTING: [EdgeKind; 8] = [
     EdgeKind::Queries,
     EdgeKind::Writes,
     EdgeKind::Embeds,
+    EdgeKind::Runs,
 ];
 
 /// Lines per section; tests and run commands are never displaced by long change lists.

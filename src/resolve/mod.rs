@@ -101,7 +101,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 296;
+pub const RESOLVE_VERSION: u32 = 297;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -3595,6 +3595,14 @@ impl<'a> Index<'a> {
                             None => Outcome::Unresolved,
                         }
                     }
+                    RefKind::Path | RefKind::Run
+                        if matches!(
+                            reference.qualifier.as_deref(),
+                            Some(facts::HOST_REQUIRED | facts::HOST_OPTIONAL | facts::UNIT_NAME)
+                        ) =>
+                    {
+                        self.resolve_host(file, reference)
+                    }
                     RefKind::Path => match self.resolve_path(file, &reference.name) {
                         Outcome::Targets(targets, _)
                             if reference.qualifier.as_deref() == Some(facts::COMPUTED_BASE) =>
@@ -4211,7 +4219,10 @@ impl<'a> Index<'a> {
                     // Literal paths in code may name generated or remote files; only documents
                     // promise that their references exist.
                     let from_doc = self.input.files[file as usize].role == Role::Doc;
-                    if (from_doc || reference.kind != RefKind::Path) && self.is_stale(reference) {
+                    let required = reference.qualifier.as_deref() == Some(facts::HOST_REQUIRED);
+                    if required
+                        || (from_doc || reference.kind != RefKind::Path) && self.is_stale(reference)
+                    {
                         resolved
                             .stale
                             .push((source, reference.line, reference.name));
@@ -4451,6 +4462,83 @@ impl<'a> Index<'a> {
     /// What a task runs: a script path (a directory means its `main.go`, `main.rs`, `__main__.py`
     /// or `index` file), a task of the same file (`needs`, prerequisites, `depends_on`), or a
     /// Makefile target (`make t`) or package script (`npm run t`) elsewhere, nearest first.
+    /// A path of the host or the name of a unit. The place of the definition proves where the root
+    /// of the host lies: `etc/systemd/system/app.service` puts `/opt/app` at `opt/app`. A
+    /// definition kept elsewhere, such as `deploy/app.service`, is installed later, so its
+    /// program is only inferred from the end of the path and never missing.
+    fn resolve_host(&self, file: u32, reference: &Ref) -> Outcome {
+        let path = self.input.files[file as usize].path.as_str();
+        let name = reference.name.as_str();
+        if reference.qualifier.as_deref() == Some(facts::UNIT_NAME) {
+            let folder = |symbol: u32| {
+                let other = &self.input.files[self.symbols[symbol as usize].file as usize].path;
+                modules::parent_dir(other)
+            };
+            let units: Ids = self
+                .by_name
+                .get(name)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&symbol| self.symbols[symbol as usize].kind == SymKind::Svc)
+                .collect();
+            // The own folder, or the one above a drop-in, before other places.
+            let own = modules::parent_dir(path);
+            let near = units
+                .iter()
+                .copied()
+                .find(|&symbol| folder(symbol) == own)
+                .or_else(|| {
+                    let above = modules::parent_dir(own);
+                    units
+                        .iter()
+                        .copied()
+                        .find(|&symbol| folder(symbol) == above)
+                });
+            return match (near, units.as_slice()) {
+                (Some(unit), _) | (None, &[unit]) => exact(unit),
+                (None, []) => Outcome::External,
+                _ => Outcome::Ambiguous,
+            };
+        }
+        let files = self.symbols.len() as u32;
+        if let Some(root) = facts::host_root(path) {
+            let target = normalize_path(&format!("{root}{}", name.trim_start_matches('/')));
+            return match self.path_index.get(target.as_str()) {
+                Some(&found) if found != file => exact(files + found),
+                Some(_) => Outcome::External,
+                None if reference.qualifier.as_deref() == Some(facts::HOST_REQUIRED) => {
+                    Outcome::Unresolved
+                }
+                None => Outcome::External,
+            };
+        }
+        if reference.kind != RefKind::Run {
+            return Outcome::External;
+        }
+        let parts: Vec<&str> = name.split('/').filter(|part| !part.is_empty()).collect();
+        for skip in 0..parts.len().saturating_sub(1) {
+            let end = parts[skip..].join("/");
+            let mut found = self.input.files.iter().enumerate().filter(|(_, other)| {
+                other
+                    .path
+                    .strip_suffix(end.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
+            });
+            match (found.next(), found.next()) {
+                (Some((only, _)), None) => {
+                    return Outcome::Targets(
+                        smallvec::smallvec![(files + only as u32, Confidence::Inferred)],
+                        Confidence::Inferred,
+                    );
+                }
+                (Some(_), Some(_)) => return Outcome::Ambiguous,
+                _ => {}
+            }
+        }
+        Outcome::External
+    }
+
     fn resolve_run(&self, file: u32, reference: &Ref) -> Outcome {
         let name = reference.name.as_str();
         let task_kind = |symbol: u32| {

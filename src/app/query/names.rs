@@ -14,9 +14,31 @@ use crate::infra::store::derived::SymbolRecord;
 /// Every form obeys the shared filter; an excluded file or `path:line` target is no match.
 pub fn lookup(index: &Index, filter: &Filter, name: &str) -> Vec<u32> {
     let mut found = lookup_unfiltered(index, filter, name);
+    for node in &mut found {
+        *node = whole_unit(index, *node);
+    }
     found.retain(|&node| filter.includes(index, node));
     one_per_group(index, &mut found);
     found
+}
+
+/// The unit that a file is as a whole: `show etc/systemd/system/app.service` asks for the service.
+fn whole_unit(index: &Index, node: u32) -> u32 {
+    let Node::File(file) = index.node(node) else {
+        return node;
+    };
+    let only = file.first_symbol;
+    match index.derived.symbol_at(only as usize) {
+        Some(symbol)
+            if file.symbol_count == 1
+                && symbol.kind() == SymKind::Svc
+                && symbol.line == 1
+                && symbol.end_line >= file.lines =>
+        {
+            only
+        }
+        _ => node,
+    }
 }
 
 /// Of several declarations of one type the one that stands for it, else the first.

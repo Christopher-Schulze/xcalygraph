@@ -9,13 +9,14 @@ use super::{Filter, Index};
 use crate::domain::graph::EdgeKind;
 use crate::infra::store::derived::EdgeRecord;
 
-const KINDS: [EdgeKind; 6] = [
+const KINDS: [EdgeKind; 7] = [
     EdgeKind::Calls,
     EdgeKind::Uses,
     EdgeKind::Inherits,
     EdgeKind::Implements,
     EdgeKind::Imports,
     EdgeKind::Embeds,
+    EdgeKind::Runs,
 ];
 
 /// One hop of a path: the node reached, whether the hop ran against edge direction and whether

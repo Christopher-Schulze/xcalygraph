@@ -42,6 +42,7 @@ mod rust_name_resolution;
 mod rust_nested_fn_method;
 mod rust_test_entrypoints;
 mod search_diversity;
+mod service_units;
 mod signature_identity;
 mod type_members;
 mod typescript_aliases;

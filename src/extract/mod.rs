@@ -220,6 +220,7 @@ pub mod test_checks;
 ))]
 mod token_text;
 mod tree_reads;
+mod units;
 #[cfg(any(
     feature = "lang-c",
     feature = "lang-cpp",
@@ -250,7 +251,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 342;
+const EXTRACTION_VERSION: u32 = 343;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -368,6 +369,9 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         if record.role == Role::Config {
             config::extract(&record.path, file_type, &text, &mut facts);
             config::retain_in_root_paths(&record.path, file_type, &mut facts);
+        }
+        if file_type == FileType::Text && units::extract(&record.path, &text, &mut facts) {
+            return without_identities(facts, capture_identities);
         }
         if file_type == FileType::Csv {
             // A data table: its first rows say what it holds, the rest would only add sections.

@@ -326,6 +326,26 @@ pub fn render(
         cap,
         Direction::Out,
     );
+    let missing = super::audit::missing(index, options.root, node);
+    for (shown, (line, target)) in missing.iter().enumerate() {
+        if shown >= cap {
+            writer.skip(missing.len() - shown);
+            break;
+        }
+        writer.location_line(
+            &format!("! missing {target}"),
+            index.path_of(node),
+            *line,
+            "",
+            &[
+                ("t", Value::Str("note")),
+                ("rel", Value::Str("stale")),
+                ("name", Value::Str(target)),
+                ("path", Value::Str(index.path_of(node))),
+                ("line", Value::Int(u64::from(*line))),
+            ],
+        );
+    }
     let tests = tests_of(index, filter, node);
     write_tests(index, &mut writer, &tests, cap, 0);
     let documented = documents(index, filter, &mut writer, node, options.all);

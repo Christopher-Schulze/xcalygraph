@@ -818,11 +818,14 @@ fn tasks(index: &Index, filter: &Filter) -> Vec<MapFact> {
             .outgoing(node)
             .iter()
             .filter(|edge| edge.kind() == EdgeKind::Runs)
-            .map(|edge| index.label(edge.node).into_owned())
+            .map(|edge| index.short_label(edge.node).into_owned())
             .collect();
         let run_count = runs.len();
         let fact = MapFact::Task {
-            symbol: symbol_line(index, node, "task"),
+            symbol: SymbolFact {
+                name: index.short_label(node).into_owned(),
+                ..symbol_line(index, node, "task")
+            },
             runs,
         };
         found.push((run_count, fact.text(), fact));

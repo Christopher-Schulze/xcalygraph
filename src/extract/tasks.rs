@@ -279,7 +279,11 @@ fn interpreter_script<'a>(program: &str, args: &'a [&'a str]) -> Option<&'a str>
     args.get(index).copied().filter(|path| is_script_path(path))
 }
 
-fn invoked_script<'a>(program: &str, command: &'a str, args: &'a [&'a str]) -> Option<&'a str> {
+pub(super) fn invoked_script<'a>(
+    program: &str,
+    command: &'a str,
+    args: &'a [&'a str],
+) -> Option<&'a str> {
     match program {
         "." | "source" => args.first().copied().filter(|path| is_script_path(path)),
         "bun" if args.first() == Some(&"test") => {

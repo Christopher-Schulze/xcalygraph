@@ -127,12 +127,16 @@ pub(super) fn retain_in_root_paths(path: &str, file_type: FileType, facts: &mut 
             || seen.insert(reference.name)
     });
     facts.refs = refs;
-    facts.refs.retain(|reference| {
+    facts.refs.retain_mut(|reference| {
         if reference.kind != RefKind::Path || looked_up(reference) {
             return true;
         }
         if reference.name.starts_with('/') {
-            return file_type != FileType::Text;
+            // `include /etc/nginx/mime.types;` names the host, not the folder of the file.
+            if file_type == FileType::Text {
+                reference.qualifier = Some(facts::HOST_OPTIONAL.into());
+            }
+            return true;
         }
         let mut depth = path.bytes().filter(|byte| *byte == b'/').count();
         for part in reference.name.split('/') {

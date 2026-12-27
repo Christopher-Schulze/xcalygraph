@@ -359,6 +359,30 @@ pub const CXX_OPERATOR_RVALUE: u8 = 254;
 /// repository file is an inference, a missing one proves nothing.
 pub const COMPUTED_BASE: &str = "silphscope:computed-base";
 
+/// Qualifiers of a path of the host that a service definition names: one that has to exist when
+/// the service starts, and one that may be missing or that only the program reads.
+pub const HOST_REQUIRED: &str = "silphscope:host";
+pub const HOST_OPTIONAL: &str = "silphscope:host-optional";
+/// Folders of a host that hold service definitions and server configuration.
+const HOST_FOLDERS: [&str; 4] = [
+    "etc/",
+    "usr/lib/systemd/",
+    "lib/systemd/",
+    "var/spool/cron/",
+];
+
+/// The folder that stands for `/` of the host, proved by the place of a definition:
+/// `image/etc/cron.d/app` puts `/opt` at `image/opt`.
+pub fn host_root(path: &str) -> Option<&str> {
+    HOST_FOLDERS.iter().find_map(|folder| {
+        let at = path.find(folder)?;
+        (at == 0 || path.as_bytes()[at - 1] == b'/').then(|| &path[..at])
+    })
+}
+
+/// Qualifier of the name of a systemd unit.
+pub const UNIT_NAME: &str = "silphscope:unit";
+
 /// Import path prefix of a Bash `source` below a directory the script does not prove
 /// (`"$LIB/log.sh"`): the single file of the root with that path end is an inference.
 pub const COMPUTED_SOURCE: &str = "silphscope:computed-source/";

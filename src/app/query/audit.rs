@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::output::{OutputFact, Value, Writer, json_object};
 use super::{Filter, Index, Node, mentions};
-use crate::domain::facts::Coverage;
+use crate::domain::facts::{Coverage, host_root};
 use crate::domain::facts::{
     EnvSource, FLAG_DECLARATION, FLAG_ENTRY, FLAG_GENERATED, FLAG_TEST, SymKind,
 };
@@ -1107,6 +1107,38 @@ struct Documents<'a> {
 }
 
 impl Documents<'_> {
+    /// Whether the target is neither explained by the text nor on disk without being indexed.
+    fn misses(&self, path: &str, line: u32, text: &str) -> bool {
+        // A path of the host starts at the root of its own tree, never at that of this machine.
+        if let Some(target) = text.strip_prefix('/') {
+            let Some(host) = host_root(path).map(|host| self.root.join(host)) else {
+                return false;
+            };
+            // A few files of a host say nothing about folders they leave out.
+            let known = host
+                .join(target)
+                .parent()
+                .is_some_and(std::path::Path::is_dir)
+                || host.join("usr/bin").is_dir();
+            return known && !host.join(target).exists();
+        }
+        if self.explain(path, line, text) {
+            return false;
+        }
+        // Paths count only below an existing top-level directory: examples like `a/b.lua`
+        // in a convention table are no repository references.
+        let first = text.split('/').next().unwrap_or_default();
+        if text.contains('/') && !self.root.join(first).is_dir() {
+            return false;
+        }
+        let text = text
+            .rsplit_once(':')
+            .filter(|(_, lines)| lines.chars().all(|ch| ch.is_ascii_digit() || ch == '-'))
+            .map_or(text, |(path, _)| path);
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        !(self.root.join(dir).join(text).exists() || self.root.join(text).exists())
+    }
+
     fn explain(&self, path: &str, line: u32, reference: &str) -> bool {
         let read = |path: &str| {
             let content = read_source(&self.root.join(path)).unwrap_or_default();
@@ -1236,6 +1268,23 @@ impl Documents<'_> {
     }
 }
 
+/// Targets that this file or symbol names and the root does not hold, with their lines.
+pub(super) fn missing(index: &Index, root: &std::path::Path, node: u32) -> Vec<(u32, String)> {
+    let documents = Documents { index, root };
+    let path = index.path_of(node);
+    let mut found: Vec<(u32, String)> = index
+        .derived
+        .stale()
+        .iter()
+        .filter(|record| record[0] == node && !tells_history(path))
+        .map(|record| (record[1], index.string(record[2]).to_owned()))
+        .filter(|(line, text)| documents.misses(path, *line, text))
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 fn stale(index: &Index, filter: &Filter, root: &std::path::Path) -> Vec<AuditFact> {
     let documents = Documents { index, root };
     let mut lines: Vec<(String, u32, String)> = index
@@ -1252,22 +1301,7 @@ fn stale(index: &Index, filter: &Filter, root: &std::path::Path) -> Vec<AuditFac
                 index.string(record[2]).to_owned(),
             )
         })
-        .filter(|(path, line, text)| !documents.explain(path, *line, text))
-        // Ignored or untracked files exist on disk without being indexed.
-        .filter(|(path, _, text)| {
-            // Paths count only below an existing top-level directory: examples like `a/b.lua`
-            // in a convention table are no repository references.
-            let first = text.split('/').next().unwrap_or_default();
-            if text.contains('/') && !root.join(first).is_dir() {
-                return false;
-            }
-            let text = text
-                .rsplit_once(':')
-                .filter(|(_, lines)| lines.chars().all(|ch| ch.is_ascii_digit() || ch == '-'))
-                .map_or(text.as_str(), |(path, _)| path);
-            let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
-            !(root.join(dir).join(text).exists() || root.join(text).exists())
-        })
+        .filter(|(path, line, text)| documents.misses(path, *line, text))
         .collect();
     lines.sort();
     lines.dedup();
