@@ -770,9 +770,10 @@ pub fn quiet<'a>(
     if root_fd < 0 {
         return false;
     }
-    // Small trees go sequential: spawning the pool would cost more allocations
-    // (and time) than the check itself.
-    let matched = if dirs.len() <= 4096 {
+    // Small trees go sequential: up to about this many directories starting the threads costs as
+    // much as they save. Every command waits for this check.
+    const SEQUENTIAL: usize = 128;
+    let matched = if dirs.len() <= SEQUENTIAL {
         chunk_matches(root_fd, dirs, string)
     } else {
         let chunk = (dirs.len() / (rayon::current_num_threads() * 4).max(1)).max(64);

@@ -13,6 +13,7 @@ use crate::domain::filetype::FileType;
 use crate::domain::graph::{
     EdgeKind, ModuleEdge, env_definition_source, is_env_definition, is_env_read, is_env_write,
 };
+use crate::domain::hash::FastSet;
 use crate::domain::role::Role;
 
 const MODULE_LINES: usize = 40;
@@ -724,7 +725,7 @@ fn reach(index: &Index, filter: &Filter, start: u32, limit: usize) -> usize {
         Node::Symbol(_) => Vec::new(),
     };
     open.push(start);
-    let mut seen: HashSet<u32> = open.iter().copied().collect();
+    let mut seen: FastSet<u32> = open.iter().copied().collect();
     while let Some(node) = open.pop() {
         for edge in index.derived.outgoing(node) {
             if seen.len() >= limit {
@@ -755,6 +756,9 @@ fn symbol_line(index: &Index, node: u32, rel: &'static str) -> SymbolFact {
 fn entrypoints(index: &Index, filter: &Filter) -> Vec<MapFact> {
     let mut found: Vec<(bool, f32, u32)> = Vec::new();
     for (id, symbol) in index.derived.symbols_iter().enumerate() {
+        if symbol.flags & FLAG_ENTRY == 0 {
+            continue;
+        }
         let id = id as u32;
         let kind = symbol.kind();
         let file = index.file_of(id);
@@ -762,8 +766,7 @@ fn entrypoints(index: &Index, filter: &Filter) -> Vec<MapFact> {
         let class = kind.is_type() && file.file_type() != Some(FileType::Swift);
         // Rails calls the public methods of a controller.
         let hidden = file.file_type() == Some(FileType::Ruby) && symbol.exported == 0;
-        let starts = symbol.flags & FLAG_ENTRY != 0
-            && symbol.flags & FLAG_TEST == 0
+        let starts = symbol.flags & FLAG_TEST == 0
             && file.role() != Role::Test
             && !matches!(kind, SymKind::Task | SymKind::Svc)
             && !class
@@ -792,13 +795,18 @@ fn entrypoints(index: &Index, filter: &Filter) -> Vec<MapFact> {
     let programs = found.iter().take_while(|(called, _, _)| !called).count();
     if programs <= MOST_PROGRAMS {
         let limit = REACHED_NODES / programs.max(1);
-        found[..programs].sort_by_cached_key(|&(_, _, node)| {
-            let generated = index.file_of(node).role() == Role::Gen;
-            (
-                generated,
-                std::cmp::Reverse(reach(index, filter, node, limit)),
-            )
-        });
+        let mut ordered: Vec<_> = found[..programs]
+            .par_iter()
+            .map(|&program| {
+                let generated = index.file_of(program.2).role() == Role::Gen;
+                let reached = reach(index, filter, program.2, limit);
+                ((generated, std::cmp::Reverse(reached)), program)
+            })
+            .collect();
+        ordered.sort_by_key(|(order, _)| *order);
+        for (place, (_, program)) in found.iter_mut().zip(ordered) {
+            *place = program;
+        }
     }
     found
         .into_iter()
