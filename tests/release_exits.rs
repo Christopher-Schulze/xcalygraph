@@ -777,3 +777,70 @@ fn swift_exits_follow_defer_guard_and_try() -> TestResult {
     }
     Ok(())
 }
+
+fn ruby(body: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    rows("app.rb", &format!("def run(p, n)\n{body}end\n"), "run", &[])
+}
+
+#[test]
+fn ruby_exits_follow_ensure_modifiers_and_blocks() -> TestResult {
+    let open = "\tf = File.open(p)\n";
+    let read = "\tbegin\n\t\tf.read\n\tensure\n\t\tf.close\n\tend\n";
+    let pairs = [
+        (
+            format!("{open}\treturn 1 if n < 0\n\tf.close\n\tnil\n"),
+            &["release f", "open :3 if :3 n < 0", "released :5"][..],
+            format!("{open}\tif n < 0\n\t\tf.close\n\t\treturn 1\n\tend\n\tf.close\n\tnil\n"),
+        ),
+        // The call stands in front of the `begin` that protects the file.
+        (
+            format!("{open}\tcheck(p)\n{read}"),
+            &["open on raise :3 check(p)", "released :8"][..],
+            format!("\tcheck(p)\n{open}{read}"),
+        ),
+        (
+            format!("{open}\tunless n\n\t\traise ArgumentError, \"n\"\n\tend\n\tf.close\n\tnil\n"),
+            &["open :4 unless :3 n", "released :7"][..],
+            format!("{open}\tunless n\n\t\tf.close\n\t\traise ArgumentError, \"n\"\n\tend\n\tf.close\n\tnil\n"),
+        ),
+        // A `return` in the block of an iterator leaves the method.
+        (
+            format!("{open}\tlist.each do |x|\n\t\treturn x if x > n\n\tend\n\tf.close\n\tnil\n"),
+            &["open :4 if :4 x > n"][..],
+            format!("{open}\tlist.each do |x|\n\t\tnext if x > n\n\tend\n\tf.close\n\tnil\n"),
+        ),
+        (
+            format!("{open}\tcase n\n\twhen 1, 2 then return 1\n\telse f.close\n\tend\n\tnil\n"),
+            &["open :4 if :4 when 1, 2"][..],
+            format!("{open}\tcase n\n\twhen 1, 2 then f.close\n\telse f.close\n\tend\n\tnil\n"),
+        ),
+        (
+            "\t@gate.lock\n\treturn 1 if n < 0\n\t@gate.unlock\n\tnil\n".to_owned(),
+            &["release @gate", "open :3 if :3 n < 0"][..],
+            "\t@gate.lock\n\tbegin\n\t\treturn 1 if n < 0\n\tensure\n\t\t@gate.unlock\n\tend\n\tnil\n".to_owned(),
+        ),
+    ];
+    for (open, pieces, repaired) in pairs {
+        expect(&ruby(&open)?, pieces).map_err(|error| format!("{open}: {error}"))?;
+        expect(&ruby(&repaired)?, &[]).map_err(|error| format!("{repaired}: {error}"))?;
+    }
+    let early = "\treturn 1 if n < 0\n";
+    for body in [
+        // The block of `open` closes the file, memory needs no release.
+        format!("\tf = File.open(p) {{ |g| g.read }}\n{early}\tf.close\n\tnil\n"),
+        format!("\tf = StringIO.new\n{early}\tf.close\n\tnil\n"),
+        // A record of a table.
+        format!("\tf = Firm.create(p)\n{early}\tf.destroy\n\tnil\n"),
+        // Another method can close later what it gave.
+        format!("\tf = start_server(p)\n{early}\tf.close\n\tnil\n"),
+        format!("{open}\treturn 1 if f.nil?\n\tf.close\n\tnil\n"),
+        // The method returns what its last line gives.
+        format!("{open}\tif n < 0\n\t\tf.close\n\t\treturn 1\n\tend\n\tf\n"),
+        format!("{open}\tf.close\n\tf = File.open(\"b\")\n"),
+        // `block_given?` asks and does not fail.
+        format!("{open}\treturn f unless block_given?\n{read}"),
+    ] {
+        expect(&ruby(&body)?, &[]).map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}

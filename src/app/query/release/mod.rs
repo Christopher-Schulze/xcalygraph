@@ -14,6 +14,7 @@ mod go;
 mod kotlin;
 mod managed;
 mod python;
+mod ruby;
 mod swift;
 mod typescript;
 
@@ -235,6 +236,8 @@ enum Kind {
 
 struct Thrown<'t> {
     node: Node<'t>,
+    /// `throw`, `raise`: an exit that the function spells out.
+    written: bool,
     kinds: u8,
     /// A handler on the way can match it, but its type does not say so.
     doubt: bool,
@@ -265,6 +268,8 @@ impl<'a, 't> Frame<'a, 't> {
 
 struct Exit<'t> {
     node: Node<'t>,
+    /// A `throw` or `raise` of the function itself.
+    written: bool,
     /// Kinds of an exception that leaves without a `raise` here; 0 for a written exit.
     thrown: u8,
     doubt: bool,
@@ -447,12 +452,12 @@ impl<'a, 't> Walk<'a, 't> {
             state = after;
         }
         if let Some(state) = state {
-            self.record(node, 0, false, state);
+            self.record(node, false, 0, false, state);
         }
         Some(())
     }
 
-    fn record(&mut self, node: Node<'t>, thrown: u8, doubt: bool, state: State) {
+    fn record(&mut self, node: Node<'t>, written: bool, thrown: u8, doubt: bool, state: State) {
         let same = |e: &&mut Exit<'t>| e.node == node && (e.thrown == 0) == (thrown == 0);
         if let Some(exit) = self.exits.iter_mut().find(same) {
             exit.state.join(&state);
@@ -461,6 +466,7 @@ impl<'a, 't> Walk<'a, 't> {
         } else {
             self.exits.push(Exit {
                 node,
+                written,
                 thrown,
                 doubt,
                 state,
@@ -472,18 +478,20 @@ impl<'a, 't> Walk<'a, 't> {
     fn throw(&mut self, thrown: Thrown<'t>) {
         let near = self.frames.iter_mut().rev().find(|f| f.kind == Kind::Try);
         let Some(frame) = near else {
-            let kinds = if written_raise(thrown.node) {
-                0
-            } else {
-                thrown.kinds
-            };
-            self.record(thrown.node, kinds, thrown.doubt, thrown.state);
+            let kinds = if thrown.written { 0 } else { thrown.kinds };
+            self.record(
+                thrown.node,
+                thrown.written,
+                kinds,
+                thrown.doubt,
+                thrown.state,
+            );
             return;
         };
         let known = frame.thrown.iter().any(|other| {
             other.kinds == thrown.kinds
                 && other.doubt == thrown.doubt
-                && other.node.kind() == thrown.node.kind()
+                && other.written == thrown.written
                 && other.state == thrown.state
         });
         if !known {
@@ -744,6 +752,7 @@ impl<'a, 't> Walk<'a, 't> {
                 }
                 Op::Throw(node, kinds) => self.throw(Thrown {
                     node: *node,
+                    written: false,
                     kinds: *kinds,
                     doubt: false,
                     state: state.clone(),
@@ -751,6 +760,7 @@ impl<'a, 't> Walk<'a, 't> {
                 Op::Raise(node, kinds) => {
                     self.throw(Thrown {
                         node: *node,
+                        written: true,
                         kinds: *kinds,
                         doubt: false,
                         state,
@@ -817,7 +827,12 @@ fn guard(exit: Node<'_>, source: &str, first: u32) -> String {
         if CASES.contains(&parent.kind()) {
             let line = first + parent.start_position().row as u32;
             let head = source[parent.byte_range()].lines().next().unwrap_or("");
-            let head = head.split_once(':').map_or(head, |(head, _)| head);
+            // `when 1 then return` of Ruby, where a colon starts a symbol.
+            let head = match head.split_once(" then ") {
+                Some((head, _)) => head,
+                None if parent.kind() == "when" => head,
+                None => head.split_once(':').map_or(head, |(head, _)| head),
+            };
             let head = head.split_once("->").map_or(head, |(head, _)| head);
             return format!(" if :{line} {}", head.trim());
         }
@@ -834,11 +849,9 @@ fn guard(exit: Node<'_>, source: &str, first: u32) -> String {
             let second = parent.kind() == "if_expression"
                 && arms == 3
                 && parent.named_child(2) == Some(node);
-            let word = if second || parent.child_by_field_name("alternative") == Some(node) {
-                "unless"
-            } else {
-                "if"
-            };
+            let turned = parent.kind().starts_with("unless");
+            let other = second || parent.child_by_field_name("alternative") == Some(node);
+            let word = if other != turned { "unless" } else { "if" };
             let line = first + test.start_position().row as u32;
             return format!(" {word} :{line} {}", snippet(test, source));
         }
@@ -945,7 +958,7 @@ fn evaluate<'a>(
                 walk.ended[other]
                     && walk.exits.iter().any(|exit| {
                         exit.thrown == 0
-                            && !written_raise(exit.node)
+                            && !exit.written
                             && exit.state.masks[other] & (RELEASED | DEFERRED | DONE) != 0
                     })
             });
@@ -1120,18 +1133,14 @@ fn cleans_up(node: Node<'_>, site: Node<'_>) -> bool {
         .any(|parent| {
             matches!(
                 parent.kind(),
-                "catch_clause" | "finally_clause" | "catch_block" | "finally_block"
+                "catch_clause"
+                    | "finally_clause"
+                    | "catch_block"
+                    | "finally_block"
+                    | "rescue"
+                    | "ensure"
             )
         })
-}
-
-fn written_raise(node: Node<'_>) -> bool {
-    matches!(
-        node.kind(),
-        "raise_statement" | "throw_statement" | "throw_expression"
-    ) || node
-        .named_child(0)
-        .is_some_and(|word| word.kind() == "throw_keyword")
 }
 
 /// The function whose result an acquisition binds.
@@ -1154,15 +1163,16 @@ fn maker<'s>(acquisition: Node<'_>, source: &'s str) -> &'s str {
 }
 
 /// One arm of a `switch`, in the grammars of C, Java and C#.
-const CASES: [&str; 6] = [
+const CASES: [&str; 7] = [
     "case_statement",
     "switch_block_statement_group",
     "switch_rule",
     "switch_section",
     "when_entry",
     "switch_entry",
+    "when",
 ];
-const LOOPS: [&str; 8] = [
+const LOOPS: [&str; 12] = [
     "while_statement",
     "for_statement",
     "do_statement",
@@ -1171,6 +1181,10 @@ const LOOPS: [&str; 8] = [
     "for_range_loop",
     "do_while_statement",
     "repeat_while_statement",
+    "while",
+    "until",
+    "do_block",
+    "block_body",
 ];
 
 /// The tests around a node, innermost first, up to its loop.
@@ -1180,8 +1194,17 @@ fn tests_around(node: Node<'_>) -> Vec<Node<'_>> {
     while let Some(parent) = node.parent() {
         match parent.kind() {
             // What stands in the test itself always runs.
-            kind if (matches!(kind, "if_statement" | "if_expression" | "guard_statement")
-                || CASES.contains(&kind))
+            kind if (matches!(
+                kind,
+                "if_statement"
+                    | "if_expression"
+                    | "guard_statement"
+                    | "if"
+                    | "unless"
+                    | "elsif"
+                    | "if_modifier"
+                    | "unless_modifier"
+            ) || CASES.contains(&kind))
                 && parent.child_by_field_name("condition") != Some(node) =>
             {
                 tests.push(parent);
@@ -1365,7 +1388,7 @@ fn examine<T>(
             };
             c::lower(function, code, known, file)
         }
-        FileType::CSharp | FileType::Java | FileType::Kotlin | FileType::Swift => {
+        FileType::CSharp | FileType::Java | FileType::Kotlin | FileType::Ruby | FileType::Swift => {
             managed::lower(function, code, known, language)
         }
         FileType::Go => go::lower(function, code, known),
@@ -1442,7 +1465,7 @@ pub(super) fn write(
 ) {
     let verbs = match language {
         FileType::C | FileType::Cpp => &[],
-        FileType::CSharp | FileType::Java | FileType::Kotlin | FileType::Swift => {
+        FileType::CSharp | FileType::Java | FileType::Kotlin | FileType::Ruby | FileType::Swift => {
             managed::RELEASES.as_slice()
         }
         FileType::Go => go::RELEASES.as_slice(),
@@ -1533,7 +1556,11 @@ fn named_function(root: Node<'_>) -> Option<Node<'_>> {
     }
     (matches!(
         node.kind(),
-        "function_declaration" | "method_declaration" | "function_definition"
+        "function_declaration"
+            | "method_declaration"
+            | "function_definition"
+            | "method"
+            | "singleton_method"
     ) && !node.has_error())
     .then_some(node)
 }

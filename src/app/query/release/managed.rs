@@ -1,4 +1,4 @@
-//! Java, C#, Kotlin and Swift: a method of the resource releases it (`in.close()`), or a helper that names it
+//! Java, C#, Kotlin, Swift and Ruby: a method of the resource releases it (`in.close()`), or a helper that names it
 //! (`closeQuietly(in)`). `try (..)`, `using` and `lock` release by themselves and are no
 //! obligation of the function. Any call can throw.
 
@@ -9,7 +9,7 @@ use crate::domain::filetype::FileType;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-pub(super) const RELEASES: [&str; 17] = [
+pub(super) const RELEASES: [&str; 19] = [
     "close",
     "Close",
     "CloseAsync",
@@ -26,6 +26,8 @@ pub(super) const RELEASES: [&str; 17] = [
     "unlock",
     "recycle",
     "deallocate",
+    "close!",
+    "unlink",
     "use",
 ];
 /// Helpers that take the resource: `closeQuietly(in)`, `JdbcUtils.closeStatement(s)`.
@@ -98,7 +100,8 @@ const STORES: [&str; 14] = [
     "add", "put", "set", "push", "offer", "register", "addLast", "addFirst", "Add", "Push",
     "Enqueue", "Register", "TryAdd", "Set",
 ];
-pub(super) const CALLS: [&str; 4] = [
+pub(super) const CALLS: [&str; 5] = [
+    "call",
     "call_expression",
     "method_invocation",
     "invocation_expression",
@@ -128,7 +131,11 @@ const PLAIN: [&str; 20] = [
     "toByteArray",
 ];
 /// Code that runs at a time this walk does not know.
-const LATER: [&str; 9] = [
+const LATER: [&str; 13] = [
+    "do_block",
+    "lambda",
+    "method",
+    "singleton_method",
     "lambda_literal",
     "object_literal",
     "anonymous_function",
@@ -144,6 +151,7 @@ pub(super) struct Lower<'s, 't> {
     pub(super) source: &'s str,
     kotlin: bool,
     swift: bool,
+    ruby: bool,
     /// The expression stands behind `try`, without which nothing throws in Swift.
     pub(super) tried: bool,
     /// Second names of a variable: `guard let file = file`.
@@ -215,6 +223,10 @@ pub(super) fn parts<'t>(call: Node<'t>, source: &'t str) -> Option<(Option<Node<
             text(call.child_by_field_name("name")?),
         )),
         "object_creation_expression" => Some((None, text(call.child_by_field_name("type")?))),
+        "call" => Some((
+            call.child_by_field_name("receiver"),
+            text(call.child_by_field_name("method")?),
+        )),
         "call_expression" => {
             let mut function = named(call).into_iter().next()?;
             if function.kind() == "call_expression" {
@@ -309,6 +321,7 @@ pub(super) fn lower<'t>(
         source,
         kotlin,
         swift,
+        ruby: language == FileType::Ruby,
         tried: false,
         aliases: Vec::new(),
         keys: HashSet::new(),
@@ -332,6 +345,8 @@ pub(super) fn lower<'t>(
     }
     lower.out.body = if kotlin {
         lower.sequence(body, body)?
+    } else if language == FileType::Ruby {
+        lower.ruby_body(body, body)?
     } else if swift {
         let mut ops = Vec::new();
         for part in named(body) {
@@ -359,6 +374,13 @@ impl<'t> Lower<'t, 't> {
             // The lambda of `synchronized(gate) { .. }` belongs to the function.
             if LATER.contains(&node.kind()) && !(self.kotlin && node.kind() == "lambda_literal") {
                 continue;
+            }
+            if self.ruby && node.kind() == "assignment" {
+                let left = node.child_by_field_name("left");
+                local.extend(
+                    left.filter(|left| is_name(*left))
+                        .map(|left| self.text(left)),
+                );
             }
             if self.swift {
                 stack.extend(super::swift::deferred(node, self.source).map(|block| {
@@ -445,6 +467,8 @@ impl<'t> Lower<'t, 't> {
         };
         if let Some(receiver) = receiver.map(bare).and_then(identifier).map(whose)
             && RELEASES.contains(&name)
+            // A record of Ruby is destroyed in its table.
+            && !(self.ruby && name == "destroy")
             && (name != "use" || super::kotlin::lambda(call).is_some())
         {
             return vec![receiver];
@@ -488,7 +512,17 @@ impl<'t> Lower<'t, 't> {
         parent.is_some_and(|node| {
             matches!(
                 node.kind(),
-                "expression_statement" | "block" | "lambda_literal" | "statements"
+                "expression_statement"
+                    | "block"
+                    | "lambda_literal"
+                    | "statements"
+                    | "body_statement"
+                    | "block_body"
+                    | "begin"
+                    | "then"
+                    | "else"
+                    | "ensure"
+                    | "do"
             )
         })
     }
@@ -572,6 +606,7 @@ impl<'t> Lower<'t, 't> {
                         | "property_declaration"
                         | "assignment"
                         | "return_expression"
+                        | "return"
                 )
             })
     }
@@ -582,6 +617,9 @@ impl<'t> Lower<'t, 't> {
         }
         if self.swift {
             return self.swift(node, witness, ops);
+        }
+        if self.ruby {
+            return self.ruby(node, witness, ops);
         }
         match node.kind() {
             "identifier" => {
@@ -709,6 +747,8 @@ impl<'t> Lower<'t, 't> {
         }
         let (receiver, name) = parts(call, self.source).unwrap_or((None, ""));
         PLAIN.contains(&name)
+            // `block_given?`
+            || name.ends_with('?')
             || receiver.is_some_and(|receiver| {
                 let name = self.text(receiver).trim_start_matches('_');
                 name.eq_ignore_ascii_case("log") || name.eq_ignore_ascii_case("logger")
@@ -803,6 +843,22 @@ impl<'t> Lower<'t, 't> {
 
     /// The result stays with its owner, or nothing is lost with it.
     pub(super) fn keeps(&self, call: Node<'t>) -> bool {
+        // `File.open(path) { |file| .. }` closes it, `StringIO.new` is memory.
+        if self.ruby {
+            let owner = call
+                .child_by_field_name("receiver")
+                .map_or("", |owner| self.text(owner));
+            // Another method can give what it closes itself later: `io = start_server`.
+            let creates = ["new", "open", "accept", "connect", "create"];
+            let made = parts(call, self.source)
+                .is_some_and(|(_, name)| creates.iter().any(|word| name.contains(word)));
+            if !made
+                || call.child_by_field_name("block").is_some()
+                || matches!(owner, "StringIO" | "Array" | "Hash" | "Set" | "String")
+            {
+                return true;
+            }
+        }
         let name = parts(call, self.source).map(|(_, name)| name);
         name.is_some_and(|name| {
             // Kotlin builds an object without `new`.
