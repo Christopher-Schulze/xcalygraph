@@ -383,7 +383,8 @@ fn touch_stamp(path: &Path, previous: &fs::Metadata) -> io::Result<()> {
 fn deflate(bytes: &[u8]) -> io::Result<Vec<u8>> {
     let mut encoder = flate2::write::DeflateEncoder::new(
         Vec::with_capacity(bytes.len() / 2),
-        flate2::Compression::fast(),
+        // A fifth smaller than the fastest level in the same time.
+        flate2::Compression::new(4),
     );
     encoder.write_all(bytes)?;
     encoder.finish()

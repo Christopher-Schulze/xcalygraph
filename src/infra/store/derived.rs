@@ -4,6 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 
+mod posting_code;
 pub mod search_reuse;
 
 use super::codec::{Decoder, Encoder};
@@ -169,7 +170,7 @@ pub struct RuleInputRecord {
 }
 
 /// Term frequency of one token per field of one node, 4 bits per field (capped at 15);
-/// posting lists are sorted by node and stored as varint pairs (node delta, packed).
+/// posting lists are sorted by node and stored as in `posting_code`.
 #[derive(Debug, Clone, Copy)]
 pub struct PostingRecord {
     pub node: u32,
@@ -1181,9 +1182,7 @@ fn averages(lengths: &[LengthRecord]) -> [f32; FIELDS] {
 }
 
 fn encode_posting(encoder: &mut Encoder, posting: PostingRecord, previous: u32) {
-    encoder.var_u32(posting.node - previous);
-    // The text field has the top bits: rotated into the low bits, a varint stays short.
-    encoder.var_u32(posting.packed.rotate_left(4));
+    posting_code::encode(encoder, posting.node - previous, posting.packed);
 }
 
 fn search_index(graph: &mut Graph, used_by: &[String]) -> SearchIndex<'static> {
@@ -2092,11 +2091,10 @@ impl Derived {
             return Vec::new();
         };
         let record = tokens[found];
-        // Two varints per posting, at most five bytes each: verify the blocks the
-        // decoded range can overlap before the bytes are scored.
+        // Verify the blocks the decoded range can overlap before the bytes are scored.
         let section_len = self.container.section(section::POSTINGS).len();
         let end = (record.start as usize)
-            .saturating_add(record.count as usize * 10)
+            .saturating_add(record.count as usize * posting_code::LONGEST)
             .min(section_len);
         if !self
             .container
@@ -2113,14 +2111,11 @@ impl Derived {
         let mut list = Vec::with_capacity(record.count as usize);
         let mut node = 0u32;
         for _ in 0..record.count {
-            let (Ok(delta), Ok(packed)) = (decoder.var_u32(), decoder.var_u32()) else {
+            let Ok((delta, packed)) = posting_code::decode(&mut decoder) else {
                 break;
             };
             node = node.wrapping_add(delta);
-            list.push(PostingRecord {
-                node,
-                packed: packed.rotate_right(4),
-            });
+            list.push(PostingRecord { node, packed });
         }
         list
     }

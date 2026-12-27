@@ -4,7 +4,7 @@
 
 use super::{
     ChunkBuilder, Derived, EdgeRecord, Encoder, FIELDS, Graph, LengthRecord, PostingRecord,
-    SearchIndex, averages, section, tokenize_file, tokenize_symbol, used_by_names,
+    SearchIndex, averages, posting_code, section, tokenize_file, tokenize_symbol, used_by_names,
 };
 use crate::domain::search;
 use crate::infra::store::codec::Decoder;
@@ -203,8 +203,7 @@ impl<'a> Piece<'a> {
         let mut node = 0u32;
         let mut stale = false;
         for _ in 0..count {
-            node = node.wrapping_add(decoder.var_u32().ok()?);
-            decoder.var_u32().ok()?;
+            node = node.wrapping_add(posting_code::decode(&mut decoder).ok()?.0);
             stale |= *dirty.get(node as usize)?;
         }
         if !stale && added.is_empty() {
@@ -219,8 +218,8 @@ impl<'a> Piece<'a> {
         let mut node = 0u32;
         let mut added = added.iter().copied().peekable();
         for _ in 0..count {
-            node = node.wrapping_add(decoder.var_u32().ok()?);
-            let packed = decoder.var_u32().ok()?.rotate_right(4);
+            let (distance, packed) = posting_code::decode(&mut decoder).ok()?;
+            node = node.wrapping_add(distance);
             while let Some(posting) = added.next_if(|posting| posting.node < node) {
                 kept.push(posting);
             }

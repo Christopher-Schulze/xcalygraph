@@ -1,8 +1,7 @@
 //! Tokenization and BM25F fields of the search index (`docs/documentation.md`, Resolution and Query semantics).
 
 /// Indexed fields of a node, in posting order.
-/// Ordered by posting frequency: term frequencies are packed 4 bits per field into a varint, so
-/// the most common fields take the low bits and most postings encode in one byte.
+/// Term frequencies are packed 4 bits per field.
 pub const FIELDS: usize = 8;
 pub const BODY: usize = 0;
 pub const NAME: usize = 1;
