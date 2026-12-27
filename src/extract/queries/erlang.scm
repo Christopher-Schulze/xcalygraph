@@ -10,7 +10,7 @@
 (behaviour_attribute name: (atom) @name) @reference.implement
 
 (call expr: (atom) @name) @reference.call
-(remote module: (remote_module module: (atom) @qualifier) fun: (call expr: (atom) @name) @reference.call)
+(remote module: (remote_module module: (_) @qualifier) fun: (call expr: (atom) @name) @reference.call)
 
 (remote
   module: (remote_module module: (atom) @_os)

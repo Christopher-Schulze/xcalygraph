@@ -3,7 +3,7 @@
 //! Erlang pack hooks), or bails so the engine runs unchanged. Fact identity is the contract:
 //! the differential oracle in `tests` proves it over fixtures here and over the cowboy corpus.
 
-use super::lexer::{Lexer, Tok, Token};
+use super::lexer::{Tok, Token};
 use crate::domain::facts::{
     self, Coverage, EnvAccess, EnvRead, Facts, Import, NO_BYTE, Ref, RefKind, SymKind, Symbol,
 };
@@ -32,71 +32,19 @@ pub fn extract(
     if text.starts_with('\u{feff}') {
         return None;
     }
-    let tokens: Vec<Token> = Lexer::new_erl(source).collect();
-    if tokens.iter().any(|token| token.bad) {
+    super::reader_starts();
+    let tokens = super::erlang_tokens::tokens(source);
+    if let Some(bad) = tokens.iter().find(|token| token.bad) {
+        super::given_up(bad.start);
         return None;
     }
-    // Erlang number tokens must spell a number (`1binary` is a parse error
-    // even though the lexer reads it as one alphanumeric run).
-    if tokens.iter().any(|token| {
-        token.kind == Tok::Number
-            && !erlang_number_valid(
-                text.get(token.start as usize..token.end as usize)
-                    .unwrap_or_default(),
-            )
-    }) {
-        return None;
+    let sig: Vec<usize> = (0..tokens.len())
+        .filter(|&index| !matches!(tokens[index].kind, Tok::LineComment | Tok::BlockComment))
+        .collect();
+    if text.lines().next_back().is_some() && !text.ends_with('\n') {
+        // The grammar wants a line break behind the last form.
+        super::beyond_grammar();
     }
-    // Significant tokens: everything but comments. `$char` literals keep
-    // their `$` as an operand marker while the char byte (and any escape
-    // letter) is folded away so it never reads as syntax.
-    let bytes = text.as_bytes();
-    let mut sig: Vec<usize> = Vec::with_capacity(tokens.len());
-    let mut position = 0;
-    while position < tokens.len() {
-        let token = &tokens[position];
-        if !matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
-            let is_dollar =
-                token.kind == Tok::Punct && bytes.get(token.start as usize) == Some(&b'$');
-            if is_dollar {
-                let next = tokens.get(position + 1);
-                let adjacent = next.is_some_and(|next| {
-                    next.start == token.end
-                        && !matches!(next.kind, Tok::LineComment | Tok::BlockComment)
-                });
-                if adjacent {
-                    sig.push(position);
-                    position += 1;
-                    // An escaped char (`$\n`): also fold the escape letter.
-                    let escaped = tokens.get(position).is_some_and(|token| {
-                        token.kind == Tok::Punct && bytes.get(token.start as usize) == Some(&b'\\')
-                    });
-                    if escaped {
-                        position += 1;
-                    }
-                    position += 1;
-                    continue;
-                }
-                if bytes.get(token.end as usize) == Some(&b'\n') {
-                    position += 1;
-                    continue;
-                }
-            }
-            sig.push(position);
-        }
-        position += 1;
-    }
-    // The grammar errors on a file that ends right after a token with no newline
-    // terminator (truncations); bail rather than complete.
-    let &last = sig.last()?;
-    let last_token = &tokens[last];
-    if !(last_token.kind == Tok::Punct && bytes.get(last_token.start as usize) == Some(&b'.')) {
-        return None;
-    }
-    if !text[last_token.end as usize..].contains('\n') {
-        return None;
-    }
-    let match_of = brackets(&tokens, &sig, bytes)?;
     let literals: Vec<(usize, &str)> = if capture_sql {
         tokens
             .iter()
@@ -116,15 +64,20 @@ pub fn extract(
         hooks,
         tokens,
         sig,
-        match_of,
+        pos: 0,
         defs: Vec::new(),
         refs: Vec::new(),
         imports: Vec::new(),
         envs: Vec::new(),
         package: None,
-        suppress: HashSet::default(),
+        marks: Vec::new(),
+        depth: 0,
+        catches: false,
     };
-    skim.scan().ok()?;
+    if skim.scan().is_err() {
+        super::given_up(skim.tok(skim.pos).start);
+        return None;
+    }
     if skim.defs.len() + skim.refs.len() + skim.imports.len() + skim.envs.len() > MAX_MATCHES {
         return None;
     }
@@ -133,83 +86,6 @@ pub fn extract(
         super::super::sql::embedded_from_literals(text, &literals, &mut parsed.facts);
     }
     Some(parsed)
-}
-
-/// Whether a lexer number token spells an Erlang integer or float:
-/// decimal digits with `_` separators, a `base#digits` form, an optional
-/// fractional part, and an optional exponent. Letters outside the
-/// exponent or base digits are invalid.
-fn erlang_number_valid(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
-    let digits = |index: &mut usize| {
-        let start = *index;
-        while *index < bytes.len() && (bytes[*index].is_ascii_digit() || bytes[*index] == b'_') {
-            *index += 1;
-        }
-        *index > start
-    };
-    if !digits(&mut index) {
-        return false;
-    }
-    if bytes.get(index) == Some(&b'#') {
-        index += 1;
-        let start = index;
-        while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
-        {
-            index += 1;
-        }
-        return index > start && index == bytes.len();
-    }
-    if bytes.get(index) == Some(&b'.') {
-        index += 1;
-        if !digits(&mut index) {
-            return false;
-        }
-    }
-    if matches!(bytes.get(index), Some(b'e' | b'E')) {
-        index += 1;
-        if matches!(bytes.get(index), Some(b'+' | b'-')) {
-            index += 1;
-        }
-        if !digits(&mut index) {
-            return false;
-        }
-    }
-    index == bytes.len()
-}
-
-/// Matching sig index for every bracket token (`(`/`[`/`{` and closers), `-1` otherwise.
-fn brackets(tokens: &[Token], sig: &[usize], bytes: &[u8]) -> Option<Vec<i32>> {
-    let mut matching = vec![-1i32; sig.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    for (position, &full) in sig.iter().enumerate() {
-        let token = &tokens[full];
-        if token.kind != Tok::Punct {
-            continue;
-        }
-        match bytes[token.start as usize] {
-            b'(' | b'[' | b'{' => stack.push(position),
-            b')' | b']' | b'}' => {
-                let open = stack.pop()?;
-                let pair = (
-                    bytes[tokens[sig[open]].start as usize],
-                    bytes[token.start as usize],
-                );
-                if !matches!(pair, (b'(', b')') | (b'[', b']') | (b'{', b'}')) {
-                    return None;
-                }
-                matching[open] = i32::try_from(position).ok()?;
-                matching[position] = i32::try_from(open).ok()?;
-            }
-            _ => {}
-        }
-    }
-    if stack.is_empty() {
-        Some(matching)
-    } else {
-        None
-    }
 }
 
 struct RawDef {
@@ -244,14 +120,37 @@ struct Skim<'a> {
     hooks: &'a Hooks,
     tokens: Vec<Token>,
     sig: Vec<usize>,
-    match_of: Vec<i32>,
+    pos: usize,
     defs: Vec<RawDef>,
     refs: Vec<RawRef>,
     imports: Vec<Import>,
     envs: Vec<RawEnv>,
     package: Option<String>,
-    suppress: HashSet<usize>,
+    /// The forms so far that can stand between a comment and its function: first and last token.
+    marks: Vec<(usize, usize)>,
+    depth: usize,
+    /// The pattern of a `catch` is read, where `:` parts class, reason and stack.
+    catches: bool,
 }
+
+const MAX_DEPTH: usize = 200;
+
+/// Reserved words that are never atoms. Quoted forms arrive as `Rune` tokens and stay eligible.
+const KEYWORDS: &[&str] = &[
+    "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case",
+    "catch", "cond", "div", "end", "fun", "if", "let", "not", "of", "or", "orelse", "receive",
+    "rem", "try", "when", "xor",
+];
+
+/// Signs between two operands, longest first; in types `|`, `..` and `::` stand there, too.
+const SIGNS: [&str; 20] = [
+    "=:=", "=/=", "++", "--", "==", "/=", "=<", ">=", "?=", "::", ":>", "..", "+", "-", "*", "/",
+    "<", ">", "=", "!",
+];
+
+const WORDS: [&str; 12] = [
+    "div", "rem", "band", "and", "bor", "bxor", "bsl", "bsr", "or", "xor", "orelse", "andalso",
+];
 
 impl<'a> Skim<'a> {
     fn tok(&self, index: usize) -> Token {
@@ -267,7 +166,7 @@ impl<'a> Skim<'a> {
         }
     }
 
-    fn txt(&self, index: usize) -> &str {
+    fn txt(&self, index: usize) -> &'a str {
         let token = self.tok(index);
         self.src
             .get(token.start as usize..token.end as usize)
@@ -280,710 +179,1080 @@ impl<'a> Skim<'a> {
 
     fn punct(&self, index: usize, byte: u8) -> bool {
         let token = self.tok(index);
-        token.kind == Tok::Punct
-            && self
-                .src
-                .as_bytes()
-                .get(token.start as usize)
-                .copied()
-                .unwrap_or(0)
-                == byte
+        token.kind == Tok::Punct && self.src.as_bytes().get(token.start as usize) == Some(&byte)
     }
 
-    fn at_end(&self, index: usize) -> bool {
-        index >= self.sig.len()
+    fn at(&self, byte: u8) -> bool {
+        self.punct(self.pos, byte)
     }
 
-    fn match_at(&self, index: usize) -> Bail<usize> {
-        match self.match_of.get(index).copied() {
-            Some(value) if value >= 0 => usize::try_from(value).map_err(|_| ()),
-            _ => Err(()),
-        }
+    fn eat(&mut self, byte: u8) -> bool {
+        let found = self.at(byte);
+        self.pos += usize::from(found);
+        found
     }
 
-    fn opener(&self, index: usize) -> bool {
-        self.punct(index, b'(') || self.punct(index, b'[') || self.punct(index, b'{')
+    fn expect(&mut self, byte: u8) -> Bail<()> {
+        self.eat(byte).then_some(()).ok_or(())
     }
 
-    fn closer(&self, index: usize) -> bool {
-        self.punct(index, b')') || self.punct(index, b']') || self.punct(index, b'}')
+    fn at_word(&self, word: &str) -> bool {
+        self.word_is(self.pos, word)
     }
 
-    /// An Erlang atom: a lower-case word or a quoted atom (a `Rune` token).
+    fn eat_word(&mut self, word: &str) -> bool {
+        let found = self.at_word(word);
+        self.pos += usize::from(found);
+        found
+    }
+
+    fn adjacent(&self, index: usize) -> bool {
+        index > 0 && index < self.sig.len() && self.tok(index - 1).end == self.tok(index).start
+    }
+
+    /// The operator of these bytes stands at `index` without a gap.
+    fn glued(&self, index: usize, operator: &str) -> bool {
+        operator.bytes().enumerate().all(|(offset, byte)| {
+            self.punct(index + offset, byte) && (offset == 0 || self.adjacent(index + offset))
+        })
+    }
+
+    fn eat_glued(&mut self, operator: &str) -> bool {
+        let found = self.glued(self.pos, operator);
+        self.pos += if found { operator.len() } else { 0 };
+        found
+    }
+
+    /// An atom: a lower-case word that is no keyword, or a quoted one.
     fn is_atom(&self, index: usize) -> bool {
-        let token = self.tok(index);
-        match token.kind {
+        match self.tok(index).kind {
             Tok::Rune => true,
-            Tok::Word => self
-                .txt(index)
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_lowercase()),
+            Tok::Word => {
+                let word = self.txt(index);
+                !self.is_variable(index) && !KEYWORDS.contains(&word)
+            }
             _ => false,
         }
     }
 
-    /// Top-level comma count plus one inside the parens at `open` (0 when empty).
-    /// Counts over the full token list so `$char` arguments (folded out of
-    /// the significant stream) still count, and binary segments
-    /// (`<<...>>`) are one argument despite their bracket-free commas.
-    fn count_args(&self, open: usize) -> Bail<usize> {
-        let close = self.match_at(open)?;
-        if close == open + 1 && self.sig[open] + 1 == self.sig[close] {
-            return Ok(0);
-        }
-        if self.punct(close - 1, b',') {
-            return Err(());
-        }
-        let bytes = self.src.as_bytes();
-        let punct_at = |full: usize, byte: u8| {
-            self.tokens[full].kind == Tok::Punct
-                && bytes.get(self.tokens[full].start as usize) == Some(&byte)
-        };
-        let mut count = 0usize;
-        let mut saw_arg = false;
-        let mut depth = 0i32;
-        let mut binary_depth = 0usize;
-        // Adjacent operands at depth 0 (e.g. `f(N M)`) are a parse error.
-        let mut prev_operand = false;
-        let mut last_was_operator = false;
-        let mut expect_operand = true;
-        let mut after_hash = false;
-        let mut record_name = false;
-        let mut prev_dot = false;
-        // Per-level (prev_operand, expect_operand, last_was_operator,
-        // after_hash, record_name, prev_dot, saw_token) so adjacency inside
-        // nested groups is judged with a fresh expectation at each level.
-        let mut stack: Vec<(bool, bool, bool, bool, bool, bool, bool)> = Vec::new();
-        let mut saw_level = false;
-        // Whether each level is a map literal (`#{...}`).
-        let mut level_map: Vec<bool> = Vec::new();
-        // Whether the current map field already saw its `=>`/`:=` pair.
-        let mut level_map_op: Vec<bool> = Vec::new();
-        // Whether a clause arrow was seen at each level: `;` separates
-        // clauses only after an arrow on the same level.
-        let mut level_arrow: Vec<bool> = vec![false];
-        // Whether a clause head is open at each level (an arrow may follow).
-        let mut level_head: Vec<bool> = vec![false];
-        // Block frames (case/receive/if/try/begin/fun) per bracket level:
-        // whether each open block is past its clause arrow. Commas inside
-        // a clause body are expression separators, not argument separators.
-        let mut level_frames: Vec<Vec<bool>> = vec![Vec::new()];
-        let mut full = self.sig[open] + 1;
-        let end = self.sig[close];
-        while full < end {
-            let token = &self.tokens[full];
-            if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
-                full += 1;
-                continue;
-            }
-            if punct_at(full, b'$') {
-                saw_arg = true;
-                if binary_depth == 0 {
-                    if prev_operand {
-                        return Err(());
-                    }
-                    prev_operand = true;
-                    last_was_operator = false;
-                    expect_operand = false;
-                    after_hash = false;
-                    record_name = false;
-                    prev_dot = false;
-                }
-                full += 1;
-                if full < end && self.tokens[full].start == token.end {
-                    let escaped = punct_at(full, b'\\');
-                    full += 1;
-                    if escaped && full < end && self.tokens[full].start == self.tokens[full - 1].end
-                    {
-                        full += 1;
-                    }
-                }
-                continue;
-            }
-            saw_arg = true;
-            if !(token.kind == Tok::Punct
-                && matches!(bytes[token.start as usize], b')' | b']' | b'}'))
-            {
-                saw_level = true;
-            }
-            if matches!(token.kind, Tok::Punct) {
-                match bytes[token.start as usize] {
-                    b'(' | b'[' | b'{' => {
-                        if bytes[token.start as usize] == b'(' && binary_depth == 0 {
-                            // `mod:name = (...)` inside arguments likewise.
-                            let mut prevs: Vec<usize> = Vec::new();
-                            let mut look = full;
-                            while look > 0 && prevs.len() < 3 {
-                                look -= 1;
-                                if matches!(
-                                    self.tokens[look].kind,
-                                    Tok::LineComment | Tok::BlockComment
-                                ) {
-                                    continue;
-                                }
-                                prevs.push(look);
-                            }
-                            if prevs.len() == 3
-                                && self.tokens[prevs[0]].kind == Tok::Punct
-                                && !matches!(
-                                    bytes[self.tokens[prevs[0]].start as usize],
-                                    b')' | b']' | b'}'
-                                )
-                                && matches!(self.tokens[prevs[1]].kind, Tok::Word | Tok::Rune)
-                                && punct_at(prevs[2], b':')
-                            {
-                                return Err(());
-                            }
-                            // An empty group `( )` is no expression.
-                            let prev_operand = !prevs.is_empty()
-                                && ((matches!(self.tokens[prevs[0]].kind, Tok::Word | Tok::Rune)
-                                    && {
-                                        let tok = &self.tokens[prevs[0]];
-                                        let word = self
-                                            .src
-                                            .get(tok.start as usize..tok.end as usize)
-                                            .unwrap_or_default();
-                                        tok.kind != Tok::Word
-                                            || !matches!(
-                                                word,
-                                                "case"
-                                                    | "receive"
-                                                    | "try"
-                                                    | "if"
-                                                    | "begin"
-                                                    | "catch"
-                                                    | "of"
-                                                    | "after"
-                                                    | "when"
-                                                    | "cond"
-                                                    | "andalso"
-                                                    | "orelse"
-                                                    | "and"
-                                                    | "or"
-                                                    | "rem"
-                                                    | "div"
-                                                    | "band"
-                                                    | "bor"
-                                                    | "bxor"
-                                                    | "bsl"
-                                                    | "bsr"
-                                                    | "not"
-                                                    | "bnot"
-                                                    | "end"
-                                            )
-                                    })
-                                    || matches!(
-                                        bytes[self.tokens[prevs[0]].start as usize],
-                                        b')' | b']' | b'}'
-                                    ));
-                            let mut look = full + 1;
-                            while look < end
-                                && matches!(
-                                    self.tokens[look].kind,
-                                    Tok::LineComment | Tok::BlockComment
-                                )
-                            {
-                                look += 1;
-                            }
-                            if !prev_operand && punct_at(look, b')') {
-                                return Err(());
-                            }
-                        }
-                        if bytes[token.start as usize] == b'{' && record_name && binary_depth == 0 {
-                            let sig_open = self.sig.partition_point(|&s| s < full);
-                            if self.sig.get(sig_open) == Some(&full) {
-                                let tuple_close = self.match_at(sig_open)?;
-                                if !self.record_fields_valid(sig_open, tuple_close)? {
-                                    return Err(());
-                                }
-                            }
-                        }
-                        if binary_depth == 0 {
-                            if prev_operand && bytes[token.start as usize] != b'(' && !record_name {
-                                return Err(());
-                            }
-                            prev_operand = true;
-                            last_was_operator = false;
-                            expect_operand = false;
-                            after_hash = false;
-                            record_name = false;
-                            prev_dot = false;
-                        }
-                        stack.push((
-                            prev_operand,
-                            expect_operand,
-                            last_was_operator,
-                            after_hash,
-                            record_name,
-                            prev_dot,
-                            saw_level,
-                        ));
-                        saw_level = false;
-                        let is_map = bytes[token.start as usize] == b'{' && {
-                            let mut look = full;
-                            let mut found = false;
-                            while look > 0 {
-                                look -= 1;
-                                if matches!(
-                                    self.tokens[look].kind,
-                                    Tok::LineComment | Tok::BlockComment
-                                ) {
-                                    continue;
-                                }
-                                found = punct_at(look, b'#');
-                                break;
-                            }
-                            found
-                        };
-                        level_map.push(is_map);
-                        level_map_op.push(false);
-                        level_arrow.push(false);
-                        level_head.push(false);
-                        level_frames.push(Vec::new());
-                        prev_operand = false;
-                        expect_operand = true;
-                        last_was_operator = false;
-                        after_hash = false;
-                        record_name = false;
-                        prev_dot = false;
-                        depth += 1;
-                    }
-                    b')' | b']' | b'}' => {
-                        depth -= 1;
-                        level_map.pop();
-                        level_map_op.pop();
-                        level_arrow.pop();
-                        level_head.pop();
-                        level_frames.pop();
-                        // A trailing operator inside the group just closed
-                        // (`{By=}`) is a parse error.
-                        if binary_depth == 0 && expect_operand && saw_level {
-                            return Err(());
-                        }
-                        if let Some((prev, expect, last, hash, name, dot, saw)) = stack.pop() {
-                            prev_operand = prev;
-                            expect_operand = expect;
-                            last_was_operator = last;
-                            after_hash = hash;
-                            record_name = name;
-                            prev_dot = dot;
-                            saw_level = saw;
-                        }
-                        if binary_depth == 0 {
-                            prev_operand = true;
-                            last_was_operator = false;
-                            expect_operand = false;
-                            after_hash = false;
-                            record_name = false;
-                            prev_dot = false;
-                        }
-                    }
-                    b'<' if punct_at(full + 1, b'<')
-                        && self.tokens[full + 1].start == token.end =>
-                    {
-                        let sig_pos = self.sig.partition_point(|&s| s < full);
-                        if self.sig.get(sig_pos) == Some(&full) {
-                            let Some(after) = self.binary_close(sig_pos + 2, self.sig.len())?
-                            else {
-                                return Err(());
-                            };
-                            if !self.binary_segments_valid(sig_pos + 2, after - 2)? {
-                                return Err(());
-                            }
-                        }
-                        binary_depth += 1;
-                        expect_operand = false;
-                        after_hash = false;
-                        record_name = false;
-                        prev_dot = false;
-                        full += 1;
-                    }
-                    b'>' if punct_at(full + 1, b'>')
-                        && self.tokens[full + 1].start == token.end
-                        && binary_depth > 0 =>
-                    {
-                        binary_depth -= 1;
-                        if binary_depth == 0 {
-                            prev_operand = true;
-                            last_was_operator = false;
-                            expect_operand = false;
-                            after_hash = false;
-                            record_name = false;
-                            prev_dot = false;
-                        }
-                        full += 1;
-                    }
-                    b',' => {
-                        if binary_depth == 0 {
-                            if expect_operand {
-                                return Err(());
-                            }
-                            if level_map.last().copied().unwrap_or(false)
-                                && let Some(top) = level_map_op.last_mut()
-                            {
-                                *top = false;
-                            }
-                            prev_operand = false;
-                            last_was_operator = false;
-                            expect_operand = true;
-                            after_hash = false;
-                            record_name = false;
-                            prev_dot = false;
-                            if depth == 0
-                                && !level_frames
-                                    .last()
-                                    .is_some_and(|frames| frames.iter().any(|body| *body))
-                            {
-                                count += 1;
-                            }
-                        }
-                    }
-                    _ => {
-                        if binary_depth == 0 {
-                            if punct_at(full, b'\\') {
-                                // A backslash outside a char/string literal.
-                                return Err(());
-                            }
-                            if (punct_at(full, b'=')
-                                && punct_at(full + 1, b'>')
-                                && self.tokens[full + 1].start == token.end)
-                                || (punct_at(full, b':')
-                                    && (punct_at(full + 1, b'=') || punct_at(full + 1, b':'))
-                                    && self.tokens[full + 1].start == token.end)
-                            {
-                                // Map/type operator pair (`=>`, `:=`, `::`):
-                                // only inside a map, in operator position.
-                                if expect_operand || !level_map.last().copied().unwrap_or(false) {
-                                    return Err(());
-                                }
-                                if let Some(top) = level_map_op.last_mut() {
-                                    *top = true;
-                                }
-                                expect_operand = true;
-                                full += 1;
-                            } else if punct_at(full, b':')
-                                && level_map.last().copied().unwrap_or(false)
-                            {
-                                // A lone `:` is no map field separator.
-                                return Err(());
-                            } else if punct_at(full, b'=')
-                                && level_map.last().copied().unwrap_or(false)
-                                && !level_map_op.last().copied().unwrap_or(false)
-                            {
-                                // `=` is no map field separator.
-                                return Err(());
-                            } else if punct_at(full, b';') {
-                                if !level_arrow.last().copied().unwrap_or(false) {
-                                    return Err(());
-                                }
-                                let sig_pos = self.sig.partition_point(|&s| s < full);
-                                if self.sig.get(sig_pos) == Some(&full)
-                                    && !self.clause_arrow_ahead(sig_pos + 1, self.sig.len())?
-                                {
-                                    return Err(());
-                                }
-                                if let Some(top) = level_arrow.last_mut() {
-                                    *top = false;
-                                }
-                                if let Some(top) = level_head.last_mut() {
-                                    *top = true;
-                                }
-                                if let Some(frame) =
-                                    level_frames.last_mut().and_then(|frames| frames.last_mut())
-                                {
-                                    *frame = false;
-                                }
-                                expect_operand = true;
-                            } else if punct_at(full, b'-')
-                                && punct_at(full + 1, b'>')
-                                && self.tokens[full + 1].start == token.end
-                            {
-                                // Clause arrow inside the arguments.
-                                if expect_operand || !level_head.last().copied().unwrap_or(false) {
-                                    return Err(());
-                                }
-                                if let Some(top) = level_arrow.last_mut() {
-                                    *top = true;
-                                }
-                                if let Some(top) = level_head.last_mut() {
-                                    *top = false;
-                                }
-                                if let Some(frame) =
-                                    level_frames.last_mut().and_then(|frames| frames.last_mut())
-                                {
-                                    *frame = true;
-                                }
-                                expect_operand = true;
-                                full += 1;
-                            } else if punct_at(full, b'?') || punct_at(full, b'#') {
-                                // Macro/record operand prefix.
-                                if punct_at(full, b'?') {
-                                    let mut look = full + 1;
-                                    while look < end
-                                        && matches!(
-                                            self.tokens[look].kind,
-                                            Tok::LineComment | Tok::BlockComment
-                                        )
-                                    {
-                                        look += 1;
-                                    }
-                                    if look >= end
-                                        || !matches!(self.tokens[look].kind, Tok::Word | Tok::Rune)
-                                    {
-                                        return Err(());
-                                    }
-                                }
-                                if punct_at(full, b'#') {
-                                    // `#name` must be a record tuple or field
-                                    // access; `#{` is a map.
-                                    let mut look = full + 1;
-                                    while look < end
-                                        && matches!(
-                                            self.tokens[look].kind,
-                                            Tok::LineComment | Tok::BlockComment
-                                        )
-                                    {
-                                        look += 1;
-                                    }
-                                    let mut ok = punct_at(look, b'{');
-                                    if !ok
-                                        && look < end
-                                        && matches!(self.tokens[look].kind, Tok::Word | Tok::Rune)
-                                    {
-                                        let mut after = look + 1;
-                                        while after < end
-                                            && matches!(
-                                                self.tokens[after].kind,
-                                                Tok::LineComment | Tok::BlockComment
-                                            )
-                                        {
-                                            after += 1;
-                                        }
-                                        ok = punct_at(after, b'{')
-                                            || punct_at(after, b'.')
-                                            || punct_at(after, b':');
-                                    }
-                                    if !ok {
-                                        return Err(());
-                                    }
-                                }
-                                after_hash = punct_at(full, b'#');
-                                record_name = false;
-                                prev_dot = false;
-                            } else if expect_operand {
-                                if !punct_at(full, b'-') && !punct_at(full, b'+') {
-                                    return Err(());
-                                }
-                            } else {
-                                expect_operand = true;
-                            }
-                            if punct_at(full, b'.') {
-                                prev_dot = true;
-                                after_hash = false;
-                            } else if !punct_at(full, b'#') {
-                                after_hash = false;
-                                record_name = false;
-                                prev_dot = false;
-                            }
-                            prev_operand = false;
-                            last_was_operator = true;
-                        }
-                    }
-                }
-            } else if binary_depth == 0 {
-                let text = self
-                    .src
-                    .get(token.start as usize..token.end as usize)
-                    .unwrap_or_default();
-                let boundary = token.kind == Tok::Word
-                    && matches!(
-                        text,
-                        "case"
-                            | "receive"
-                            | "try"
-                            | "if"
-                            | "begin"
-                            | "fun"
-                            | "catch"
-                            | "of"
-                            | "after"
-                            | "end"
-                            | "when"
-                            | "cond"
-                            | "andalso"
-                            | "orelse"
-                            | "and"
-                            | "or"
-                            | "rem"
-                            | "div"
-                            | "band"
-                            | "bor"
-                            | "bxor"
-                            | "bsl"
-                            | "bsr"
-                            | "not"
-                            | "bnot"
-                    );
-                record_name = after_hash || (record_name && prev_dot);
-                after_hash = false;
-                prev_dot = false;
-                if boundary {
-                    match text {
-                        "end" => {
-                            if expect_operand {
-                                return Err(());
-                            }
-                            if let Some(frames) = level_frames.last_mut() {
-                                frames.pop();
-                            }
-                            prev_operand = true;
-                            expect_operand = false;
-                        }
-                        "case" | "receive" | "try" | "if" | "begin" | "cond" => {
-                            if !expect_operand {
-                                return Err(());
-                            }
-                            if matches!(text, "case" | "if") {
-                                let sig_pos = self.sig.partition_point(|&s| s < full);
-                                if self.sig.get(sig_pos) == Some(&full)
-                                    && !self.clause_arrow_ahead(sig_pos + 1, self.sig.len())?
-                                {
-                                    return Err(());
-                                }
-                            }
-                            if text == "receive" {
-                                let sig_pos = self.sig.partition_point(|&s| s < full);
-                                if self.sig.get(sig_pos) == Some(&full)
-                                    && !self.receive_arrow_valid(sig_pos + 1, self.sig.len())?
-                                {
-                                    return Err(());
-                                }
-                            }
-                            if matches!(text, "receive" | "if")
-                                && let Some(top) = level_head.last_mut()
-                            {
-                                *top = true;
-                            }
-                            if let Some(frames) = level_frames.last_mut() {
-                                frames.push(matches!(text, "try" | "begin"));
-                            }
-                            prev_operand = false;
-                            expect_operand = true;
-                        }
-                        "fun" => {
-                            if !expect_operand {
-                                return Err(());
-                            }
-                            let sig_pos = self.sig.partition_point(|&s| s < full);
-                            let next = sig_pos + 1;
-                            let ok = self.sig.get(sig_pos) == Some(&full)
-                                && (self.punct(next, b'(')
-                                    || (matches!(self.tok(next).kind, Tok::Word | Tok::Rune)
-                                        && (self.punct(next + 1, b'(')
-                                            || self.punct(next + 1, b'/')
-                                            || (self.punct(next + 1, b':')
-                                                && matches!(
-                                                    self.tok(next + 2).kind,
-                                                    Tok::Word | Tok::Rune
-                                                )
-                                                && self.punct(next + 3, b'/')))));
-                            if !ok || !self.fun_head_valid(sig_pos, self.sig.len())? {
-                                return Err(());
-                            }
-                            let clause_form = self.punct(next, b'(')
-                                || (matches!(self.tok(next).kind, Tok::Word | Tok::Rune)
-                                    && self.punct(next + 1, b'('));
-                            if clause_form && let Some(top) = level_head.last_mut() {
-                                *top = true;
-                            }
-                            if clause_form && let Some(frames) = level_frames.last_mut() {
-                                frames.push(false);
-                            }
-                            prev_operand = false;
-                            expect_operand = true;
-                        }
-                        "of" | "when" => {
-                            if expect_operand {
-                                return Err(());
-                            }
-                            let sig_pos = self.sig.partition_point(|&s| s < full);
-                            if self.sig.get(sig_pos) == Some(&full)
-                                && !self.clause_arrow_ahead(sig_pos + 1, self.sig.len())?
-                            {
-                                return Err(());
-                            }
-                            if let Some(top) = level_head.last_mut() {
-                                *top = true;
-                            }
-                            prev_operand = false;
-                            expect_operand = true;
-                        }
-                        "after" => {
-                            let sig_pos = self.sig.partition_point(|&s| s < full);
-                            if expect_operand
-                                && !(sig_pos > 0 && self.word_is(sig_pos - 1, "receive"))
-                            {
-                                return Err(());
-                            }
-                            if self.sig.get(sig_pos) == Some(&full)
-                                && !self.clause_arrow_ahead(sig_pos + 1, self.sig.len())?
-                            {
-                                return Err(());
-                            }
-                            if let Some(top) = level_head.last_mut() {
-                                *top = true;
-                            }
-                            prev_operand = false;
-                            expect_operand = true;
-                        }
-                        "andalso" | "orelse" | "and" | "or" | "rem" | "div" | "band" | "bor"
-                        | "bxor" | "bsl" | "bsr" => {
-                            if expect_operand {
-                                return Err(());
-                            }
-                            prev_operand = false;
-                            expect_operand = true;
-                        }
-                        "not" | "bnot" => {
-                            if !expect_operand {
-                                return Err(());
-                            }
-                            prev_operand = false;
-                            expect_operand = true;
-                        }
-                        _ => {
-                            if text == "catch"
-                                && let Some(top) = level_head.last_mut()
-                            {
-                                *top = true;
-                            }
-                            prev_operand = false;
-                            expect_operand = true;
-                        }
-                    }
-                    last_was_operator = false;
-                } else {
-                    if prev_operand {
-                        return Err(());
-                    }
-                    prev_operand = true;
-                    last_was_operator = false;
-                    expect_operand = false;
-                }
-            }
-            full += 1;
-        }
-        if last_was_operator || (expect_operand && saw_arg) {
-            return Err(());
-        }
-        Ok(if saw_arg { count + 1 } else { 0 })
+    fn is_variable(&self, index: usize) -> bool {
+        self.tok(index).kind == Tok::Word
+            && self
+                .txt(index)
+                .starts_with(|ch: char| ch == '_' || ch.is_uppercase())
     }
 
-    /// Documentation for a declaration whose first significant token is the sig
-    /// index `start`: the comment chain directly above it, where whole
-    /// attribute statements between the comments and the declaration are
-    /// stepped over (the engine chains through attributes).
+    fn deeper<T>(&mut self, read: impl FnOnce(&mut Self) -> Bail<T>) -> Bail<T> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(());
+        }
+        let result = read(self);
+        self.depth -= 1;
+        result
+    }
+
+    /// Index just past the bracket matching the opener at `index`.
+    fn balance_end(&self, index: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for at in index..self.sig.len() {
+            if b"([{".iter().any(|&byte| self.punct(at, byte)) {
+                depth += 1;
+            } else if b")]}".iter().any(|&byte| self.punct(at, byte)) {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+        }
+        None
+    }
+
+    // ---- forms ----
+
+    fn scan(&mut self) -> Bail<()> {
+        // The function whose clauses can go on.
+        let mut open = false;
+        while self.pos < self.sig.len() {
+            if self.at(b'-') {
+                open = false;
+                self.attribute()?;
+            } else if self.at(b'?') {
+                open = false;
+                self.macro_call()?;
+                if !self.eat(b'.') {
+                    self.eat(b';');
+                }
+            } else {
+                self.clause(open)?;
+                open = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// The dot behind a form; a blank or the end of the file follows it.
+    fn end_form(&mut self) -> Bail<()> {
+        self.expect(b'.')?;
+        (!self.adjacent(self.pos)).then_some(()).ok_or(())
+    }
+
+    fn clause(&mut self, open: bool) -> Bail<()> {
+        let name = self.pos;
+        self.is_atom(name).then_some(()).ok_or(())?;
+        self.pos += 1;
+        self.expect(b'(')?;
+        let params = self.expressions(b')')?;
+        if self.eat_word("when") {
+            self.guard()?;
+        }
+        self.body()?;
+        if self.at(b';') {
+            self.pos += 1;
+            // Another clause follows; a macro can stand for one.
+            (self.is_atom(self.pos) || self.at(b'?'))
+                .then_some(())
+                .ok_or(())?;
+        } else {
+            self.end_form()?;
+        }
+        let end = self.tok(self.pos - 1).end as usize;
+        let written = self.txt(name);
+        if open
+            && let Some(last) = self.defs.last_mut()
+            && last.kind == SymKind::Fn
+            && last.name == written
+            && last.params == params
+        {
+            last.end = end;
+            return Ok(());
+        }
+        let start = self.tok(name).start as usize;
+        self.defs.push(RawDef {
+            name: self.txt(name).to_owned(),
+            kind: SymKind::Fn,
+            start,
+            end,
+            sig_end: end,
+            name_start: start,
+            params,
+            doc: self.doc_for(name),
+        });
+        Ok(())
+    }
+
+    /// `-module(shop).`, `-spec load(integer()) -> row().`
+    fn attribute(&mut self) -> Bail<()> {
+        let first = self.pos;
+        self.pos += 1;
+        if self.at(b'?') {
+            // `-?TYPE(row()).`
+            super::beyond_grammar();
+            self.macro_call()?;
+            return self.end_form();
+        }
+        // `-if(..)` and `-else.` are words of the language elsewhere.
+        let named = matches!(self.tok(self.pos).kind, Tok::Word | Tok::Rune);
+        (named && !self.is_variable(self.pos))
+            .then_some(())
+            .ok_or(())?;
+        let name = engine::unquote(self.txt(self.pos)).to_owned();
+        self.pos += 1;
+        // A comment above `-spec` belongs to the function below it.
+        let mut marks = false;
+        match name.as_str() {
+            "module" | "behaviour" | "behavior" => {
+                self.expect(b'(')?;
+                let named = self.pos;
+                self.name()?;
+                self.expect(b')')?;
+                if !self.is_atom(named) {
+                    // `-behaviour(?SERVER).`
+                } else if name == "module" {
+                    self.package = Some(engine::unquote(self.txt(named)).to_owned());
+                } else {
+                    self.call(RefKind::Implement, named, None, 0);
+                }
+                marks = true;
+            }
+            "include" => {
+                self.expect(b'(')?;
+                if self.tok(self.pos).kind == Tok::Str {
+                    let token = self.tok(self.pos);
+                    self.import(self.txt(self.pos), token.line);
+                }
+                self.expressions(b')')?;
+            }
+            "import" => {
+                self.expect(b'(')?;
+                let module = self.pos;
+                self.is_atom(module).then_some(()).ok_or(())?;
+                self.import(self.txt(module), self.tok(module).line);
+                self.pos += 1;
+                self.expect(b',')?;
+                self.functions()?;
+                self.expect(b')')?;
+                marks = true;
+            }
+            "export" | "export_type" | "optional_callbacks" => {
+                self.expect(b'(')?;
+                self.functions()?;
+                self.expect(b')')?;
+                marks = true;
+            }
+            "record" => return self.record(first),
+            "define" => self.define()?,
+            "spec" | "callback" => {
+                self.specification()?;
+                marks = name == "spec";
+            }
+            "type" | "opaque" | "nominal" => {
+                let group = self.eat(b'(');
+                self.name()?;
+                self.expect(b'(')?;
+                self.expressions(b')')?;
+                self.eat_glued("::").then_some(()).ok_or(())?;
+                self.expression()?;
+                if group {
+                    self.expect(b')')?;
+                }
+            }
+            "ifdef" | "ifndef" | "undef" => {
+                self.expect(b'(')?;
+                (!self.at(b'?')).then_some(()).ok_or(())?;
+                self.name()?;
+                self.expect(b')')?;
+            }
+            "include_lib" => {
+                self.expect(b'(')?;
+                self.expressions(b')')?;
+            }
+            "else" | "endif" => {}
+            "if" | "elif" => self.expression()?,
+            _ => {
+                // `-export([load/1]).`, `-file("a.hrl", 1).`, `-compile export_all.`
+                if self.eat(b'(') {
+                    let count = self.expressions(b')')?;
+                    if count != 1 && !matches!(name.as_str(), "file" | "feature" | "import_record")
+                    {
+                        // Any other attribute has one value.
+                        super::beyond_grammar();
+                    }
+                } else {
+                    let start = self.pos;
+                    self.expression()?;
+                    if (start..self.pos).any(|index| self.glued(index, "::")) {
+                        // A type belongs to `-type` and `-spec`.
+                        super::beyond_grammar();
+                    }
+                }
+                marks = self.punct(self.pos - 1, b')');
+            }
+        }
+        if marks {
+            self.marks.push((first, self.pos));
+        }
+        self.end_form()
+    }
+
+    /// `[load/1, store/2]`; a macro can stand for an entry.
+    fn functions(&mut self) -> Bail<()> {
+        if self.at(b'?') {
+            super::beyond_grammar();
+            return self.macro_call();
+        }
+        self.expect(b'[')?;
+        while !self.eat(b']') {
+            if self.at(b'?') {
+                self.macro_call()?;
+            } else {
+                self.name()?;
+            }
+            if self.eat(b'/') {
+                self.arity()?;
+            } else {
+                super::beyond_grammar();
+                (self.at(b',') || self.at(b']')).then_some(()).ok_or(())?;
+                (self.punct(self.pos - 2, b'?') || self.punct(self.pos - 1, b')'))
+                    .then_some(())
+                    .ok_or(())?;
+            }
+            if !self.eat(b',') {
+                return self.expect(b']');
+            }
+            (!self.at(b']')).then_some(()).ok_or(())?;
+        }
+        Ok(())
+    }
+
+    fn arity(&mut self) -> Bail<()> {
+        let wanted = if self.eat(b'?') {
+            Tok::Word
+        } else {
+            self.tok(self.pos).kind
+        };
+        (self.tok(self.pos).kind == wanted && matches!(wanted, Tok::Number | Tok::Word))
+            .then_some(())
+            .ok_or(())?;
+        self.pos += 1;
+        Ok(())
+    }
+
+    /// `id = 0 :: integer(), name :: string(), _ = '_'}`
+    fn record_fields(&mut self) -> Bail<()> {
+        if self.eat(b'}') {
+            return Ok(());
+        }
+        loop {
+            if self.at(b'?') {
+                self.macro_call()?;
+            } else {
+                self.name()?;
+            }
+            let compares = ["==", "=<", "=:=", "=/="]
+                .iter()
+                .any(|sign| self.glued(self.pos, sign));
+            if !compares && self.eat(b'=') {
+                self.expression()?;
+            }
+            if self.eat_glued("::") {
+                self.expression()?;
+            }
+            if !self.eat(b',') {
+                return self.expect(b'}');
+            }
+        }
+    }
+
+    fn import(&mut self, text: &str, line: u32) {
+        if let engine::ImportExpansion::Text(expand) = self.hooks.expand_import {
+            self.imports.extend(expand(text, line, false));
+        }
+    }
+
+    /// `-record(row, {id = 0 :: integer(), name}).`
+    fn record(&mut self, first: usize) -> Bail<()> {
+        let group = self.eat(b'(');
+        let native = self.eat(b'#');
+        let name = self.pos;
+        self.name()?;
+        if !native {
+            self.eat(b',');
+        }
+        self.expect(b'{')?;
+        self.record_fields()?;
+        if group {
+            self.expect(b')')?;
+        }
+        self.end_form()?;
+        if !self.is_atom(name) {
+            return Ok(());
+        }
+        let end = self.tok(self.pos - 1).end as usize;
+        self.defs.push(RawDef {
+            name: self.txt(name).to_owned(),
+            kind: SymKind::Struct,
+            start: self.tok(first).start as usize,
+            end,
+            sig_end: end,
+            name_start: self.tok(name).start as usize,
+            params: 0,
+            doc: self.doc_for(first),
+        });
+        Ok(())
+    }
+
+    /// `-define(LOG(X), io:format(X)).`; the replacement can be any piece of code.
+    fn define(&mut self) -> Bail<()> {
+        let open = self.pos;
+        let close = self.balance_end(open).ok_or(())? - 1;
+        self.expect(b'(')?;
+        matches!(self.tok(self.pos).kind, Tok::Word | Tok::Rune)
+            .then_some(())
+            .ok_or(())?;
+        self.pos += 1;
+        if self.eat(b'(') && !self.eat(b')') {
+            loop {
+                self.is_variable(self.pos).then_some(()).ok_or(())?;
+                self.pos += 1;
+                if !self.eat(b',') {
+                    break;
+                }
+            }
+            self.expect(b')')?;
+        }
+        self.expect(b',')?;
+        let kept = (self.pos, self.refs.len(), self.envs.len());
+        if self.guard().is_err() || self.pos != close {
+            // Clauses, half an expression or nothing.
+            super::beyond_grammar();
+            self.pos = kept.0;
+            self.refs.truncate(kept.1);
+            self.envs.truncate(kept.2);
+            while self.pos < close {
+                self.loose_call()?;
+            }
+        }
+        self.expect(b')')
+    }
+
+    /// A call in code that is no expression of its own.
+    fn loose_call(&mut self) -> Bail<()> {
+        let name = self.pos;
+        self.pos += 1;
+        let opens = self.is_atom(name) && self.punct(self.pos, b'(');
+        let named = name > 0 && (self.punct(name - 1, b'#') || self.punct(name - 1, b'?'));
+        if !opens || named {
+            return Ok(());
+        }
+        let end = self.balance_end(self.pos).ok_or(())?;
+        if self.glued(end, "->") || self.word_is(end, "when") {
+            // The head of a clause.
+            return Ok(());
+        }
+        let arity = self.count_items(self.pos).ok_or(())?;
+        let module =
+            (name > 1 && self.punct(name - 1, b':')).then(|| self.txt(name - 2).to_owned());
+        self.call(RefKind::Call, name, module, arity);
+        Ok(())
+    }
+
+    /// How many items the bracket at `open` holds.
+    fn count_items(&self, open: usize) -> Option<u8> {
+        let end = self.balance_end(open)?;
+        let mut count = u8::from(end > open + 2);
+        let mut at = open + 1;
+        while at + 1 < end {
+            if b"([{".iter().any(|&byte| self.punct(at, byte)) {
+                at = self.balance_end(at)?;
+                continue;
+            }
+            count = count.saturating_add(u8::from(self.punct(at, b',')));
+            at += 1;
+        }
+        Some(count)
+    }
+
+    /// `load(Id) -> row() when Id :: integer(); (atom()) -> ok`
+    fn specification(&mut self) -> Bail<()> {
+        let group = self.punct(self.pos, b'(');
+        self.pos += usize::from(group);
+        if self.punct(self.pos + 1, b':') {
+            self.pos += 2;
+        }
+        let named = self.is_atom(self.pos) || self.is_variable(self.pos);
+        if self.at(b'?') {
+            self.pos += 1;
+        } else {
+            named.then_some(()).ok_or(())?;
+        }
+        self.pos += 1;
+        loop {
+            self.expect(b'(')?;
+            self.expressions(b')')?;
+            self.eat_glued("->").then_some(()).ok_or(())?;
+            self.expression()?;
+            if self.eat_word("when") {
+                loop {
+                    if !(self.is_variable(self.pos) && self.glued(self.pos + 1, "::")) {
+                        // `is_subtype(Id, integer())` of older sources
+                        self.is_atom(self.pos).then_some(()).ok_or(())?;
+                        self.punct(self.pos + 1, b'(').then_some(()).ok_or(())?;
+                        super::beyond_grammar();
+                    }
+                    self.expression()?;
+                    if !self.eat(b',') {
+                        break;
+                    }
+                }
+            }
+            if !self.eat(b';') {
+                break;
+            }
+        }
+        if group {
+            self.expect(b')')?;
+        }
+        Ok(())
+    }
+
+    // ---- expressions ----
+
+    fn call(&mut self, kind: RefKind, index: usize, qualifier: Option<String>, arity: u8) {
+        let token = self.tok(index);
+        self.refs.push(RawRef {
+            kind,
+            name: self.txt(index).to_owned(),
+            qualifier,
+            byte: token.start as usize,
+            line: token.line,
+            arity,
+        });
+    }
+
+    /// `a, b`; returns how many.
+    fn sequence(&mut self) -> Bail<usize> {
+        let mut count = 0;
+        loop {
+            self.expression()?;
+            count += 1;
+            if !self.eat(b',') {
+                return Ok(count);
+            }
+        }
+    }
+
+    /// Items up to the bracket, which is taken.
+    fn expressions(&mut self, close: u8) -> Bail<usize> {
+        if self.eat(close) {
+            return Ok(0);
+        }
+        let count = self.sequence()?;
+        self.expect(close)?;
+        Ok(count)
+    }
+
+    /// `is_list(X), X > 1; true`
+    fn guard(&mut self) -> Bail<()> {
+        loop {
+            self.sequence()?;
+            if !self.eat(b';') {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `-> a, b`
+    fn body(&mut self) -> Bail<()> {
+        self.eat_glued("->").then_some(()).ok_or(())?;
+        self.sequence().map(|_| ())
+    }
+
+    /// The tokens of the operator here; which one binds first changes no fact.
+    fn operator(&self) -> usize {
+        if self.tok(self.pos).kind == Tok::Word {
+            return usize::from(WORDS.contains(&self.txt(self.pos)));
+        }
+        let other = ["->", "=>", ":=", "||", "<-", "<=", "<:", ">>", "<<"];
+        if other.iter().any(|sign| self.glued(self.pos, sign)) {
+            return 0;
+        }
+        if self.catches && (self.at(b'|') || self.at(b':')) {
+            return 0;
+        }
+        if self.at(b'|') {
+            return 1;
+        }
+        SIGNS
+            .iter()
+            .find(|sign| self.glued(self.pos, sign))
+            .map_or(0, |sign| sign.len())
+    }
+
+    fn expression(&mut self) -> Bail<()> {
+        self.deeper(|skim| {
+            let mut start = skim.pos;
+            skim.operand()?;
+            loop {
+                let length = skim.operator();
+                let types = skim.glued(skim.pos, "::") || skim.glued(skim.pos, ":>");
+                if types && !(skim.pos == start + 1 && skim.is_variable(start)) {
+                    // `id = 0 :: integer()`: the type of a field.
+                    return Ok(());
+                }
+                if length == 0 && skim.at(b'?') {
+                    // `start(Row ?AND_MORE)`: the macro brings its own operator.
+                    super::beyond_grammar();
+                } else if length == 0 {
+                    return Ok(());
+                }
+                skim.pos += length;
+                start = skim.pos;
+                skim.operand()?;
+            }
+        })
+    }
+
+    fn operand(&mut self) -> Bail<()> {
+        while self.at(b'-') && !self.glued(self.pos, "->")
+            || self.at(b'+')
+            || self.at_word("not")
+            || self.at_word("bnot")
+            || self.at_word("catch")
+        {
+            self.pos += 1;
+        }
+        self.primary()?;
+        self.suffixes()
+    }
+
+    /// `:load(1)`, `#row{..}`, `#row.id`, `#{..}` and `(..)` behind a value.
+    fn suffixes(&mut self) -> Bail<()> {
+        let mut remote = false;
+        loop {
+            let sign = ["::", ":=", ":>"]
+                .iter()
+                .any(|sign| self.glued(self.pos, sign));
+            if self.at(b':') && !sign && !self.catches {
+                if std::mem::replace(&mut remote, true) {
+                    return Err(());
+                }
+                self.pos += 1;
+                self.primary()?;
+            } else if self.at(b'#') {
+                self.record_or_map()?;
+            } else if self.at(b'(') {
+                let (open, name) = (self.pos, self.pos - 1);
+                self.pos += 1;
+                let count = self.expressions(b')')?;
+                let named = self.is_atom(name)
+                    && !(name > 0 && (self.punct(name - 1, b'#') || self.punct(name - 1, b'?')))
+                    && !(name > 1 && self.punct(name - 1, b'.') && self.adjacent(name));
+                if named {
+                    self.called(name, open, u8::try_from(count).unwrap_or(u8::MAX - 1));
+                }
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    fn called(&mut self, name: usize, open: usize, arity: u8) {
+        let mut module = None;
+        if name > 1 && self.punct(name - 1, b':') && !self.glued(name - 2, "::") {
+            let last = name - 2;
+            let mut first = last;
+            if self.punct(last, b')') {
+                // `(module()):load()`: the bracket in front.
+                while first > 0 && self.balance_end(first) != Some(name - 1) {
+                    first -= 1;
+                }
+            }
+            while first > 0 && self.punct(first - 1, b'?') {
+                first -= 1;
+            }
+            let from = self.tok(first).start as usize;
+            module = self.src.get(from..self.tok(last).end as usize);
+        }
+        if module == Some("os")
+            && self.txt(name) == "getenv"
+            && self.tok(open + 1).kind == Tok::Str
+            && (self.punct(open + 2, b')') || self.punct(open + 2, b','))
+        {
+            let token = self.tok(name - 2);
+            self.envs.push(RawEnv {
+                text: engine::unquote(self.txt(open + 1)).to_owned(),
+                byte: token.start as usize,
+                line: token.line,
+            });
+        }
+        let module = module.map(|text| facts::clip_space(text, facts::QUALIFIER_TEXT_BUDGET));
+        self.call(RefKind::Call, name, module, arity);
+    }
+
+    /// `#row{id = 1}`, `#row.id`, `#shop:row{}`, `#{a => 1}`
+    fn record_or_map(&mut self) -> Bail<()> {
+        self.expect(b'#')?;
+        if self.eat(b'{') {
+            return self.fields();
+        }
+        self.name()?;
+        if self.eat(b':') {
+            self.name()?;
+        }
+        if self.at(b'.') && self.adjacent(self.pos + 1) {
+            self.pos += 1;
+            return self.name();
+        }
+        self.expect(b'{')?;
+        self.record_fields()
+    }
+
+    /// `row`, `?ROW` or `Row`
+    fn name(&mut self) -> Bail<()> {
+        self.eat(b'?');
+        matches!(self.tok(self.pos).kind, Tok::Word | Tok::Rune)
+            .then_some(())
+            .ok_or(())?;
+        self.pos += 1;
+        Ok(())
+    }
+
+    /// `a => 1, b := 2}` or `K => V || K := V <- Map}`
+    fn fields(&mut self) -> Bail<()> {
+        if self.eat(b'}') {
+            return Ok(());
+        }
+        loop {
+            self.expression()?;
+            if self.eat_glued("=>") || self.eat_glued(":=") {
+                self.expression()?;
+            } else {
+                // A macro stands for a field.
+                super::beyond_grammar();
+            }
+            if !self.eat(b',') {
+                break;
+            }
+        }
+        self.generators()?;
+        self.expect(b'}')
+    }
+
+    /// `|| X <- List, X > 1`
+    fn generators(&mut self) -> Bail<()> {
+        if !self.eat_glued("||") {
+            return Ok(());
+        }
+        loop {
+            self.expression()?;
+            if self.eat_glued(":=") {
+                self.expression()?;
+            }
+            if ["<:-", "<:=", "<-", "<="]
+                .iter()
+                .any(|sign| self.eat_glued(sign))
+            {
+                self.expression()?;
+            }
+            if !self.eat(b',') && !self.eat_glued("&&") {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A value; what stands in its brackets is no part of a `catch` pattern itself.
+    fn primary(&mut self) -> Bail<()> {
+        let outer = std::mem::replace(&mut self.catches, false);
+        let read = self.one_primary();
+        self.catches = outer;
+        read
+    }
+
+    fn one_primary(&mut self) -> Bail<()> {
+        let index = self.pos;
+        match self.tok(index).kind {
+            Tok::Number | Tok::RawStr | Tok::Rune => self.pos += 1,
+            Tok::Str => self.texts()?,
+            Tok::Word => {
+                let word = self.txt(index);
+                self.pos += 1;
+                match word {
+                    "begin" => {
+                        self.sequence()?;
+                        self.end_word()?;
+                    }
+                    "case" => {
+                        self.expression()?;
+                        self.eat_word("of").then_some(()).ok_or(())?;
+                        self.clauses(false)?;
+                        self.end_word()?;
+                    }
+                    "if" => {
+                        loop {
+                            self.guard()?;
+                            self.body()?;
+                            if !self.eat(b';') {
+                                break;
+                            }
+                        }
+                        self.end_word()?;
+                    }
+                    "receive" => {
+                        self.clauses(false)?;
+                        if self.eat_word("after") {
+                            self.expression()?;
+                            self.body()?;
+                        }
+                        self.end_word()?;
+                    }
+                    "try" => self.attempt()?,
+                    "maybe"
+                        if !(self.at(b'(') && self.adjacent(self.pos)) && !self.ends_value() =>
+                    {
+                        self.sequence()?;
+                        if self.eat_word("else") {
+                            self.clauses(false)?;
+                        }
+                        self.end_word()?;
+                    }
+                    "fun" => self.function()?,
+                    _ if KEYWORDS.contains(&word) => return Err(()),
+                    _ => {}
+                }
+            }
+            Tok::Punct => match self
+                .src
+                .as_bytes()
+                .get(self.tok(index).start as usize)
+                .ok_or(())?
+            {
+                b'?' => {
+                    self.macro_call()?;
+                    if self.tok(self.pos).kind == Tok::Str {
+                        self.texts()?;
+                    }
+                }
+                b'(' => {
+                    self.pos += 1;
+                    self.expression()?;
+                    self.expect(b')')?;
+                }
+                b'{' => {
+                    self.pos += 1;
+                    self.expressions(b'}')?;
+                }
+                b'[' => {
+                    self.pos += 1;
+                    if !self.eat(b']') {
+                        self.sequence()?;
+                        self.generators()?;
+                        self.expect(b']')?;
+                    }
+                }
+                b'#' => self.record_or_map()?,
+                b'<' if self.glued(index, "<<") => self.binary()?,
+                b'.' if self.glued(index, "...") => self.pos += 3,
+                _ => return Err(()),
+            },
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+
+    /// Nothing of an expression follows.
+    fn ends_value(&self) -> bool {
+        self.pos >= self.sig.len()
+            || self.operator() > 0
+            || b",;.)]}|:=".iter().any(|&byte| self.at(byte))
+            || self.glued(self.pos, "->")
+            || ["of", "end", "when", "after"]
+                .iter()
+                .any(|word| self.at_word(word))
+    }
+
+    fn end_word(&mut self) -> Bail<()> {
+        self.eat_word("end").then_some(()).ok_or(())
+    }
+
+    /// `"a" ?B "c"` is one text.
+    fn texts(&mut self) -> Bail<()> {
+        loop {
+            if self.tok(self.pos).kind == Tok::Str {
+                self.pos += 1;
+            } else if self.at(b'?') && !self.glued(self.pos, "?=") {
+                self.macro_call()?;
+            } else if self.is_variable(self.pos) {
+                self.pos += 1;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `?LOG("a", X)`, `??X`
+    fn macro_call(&mut self) -> Bail<()> {
+        self.expect(b'?')?;
+        self.eat(b'?');
+        matches!(self.tok(self.pos).kind, Tok::Word | Tok::Rune)
+            .then_some(())
+            .ok_or(())?;
+        self.pos += 1;
+        if !self.at(b'(') {
+            return Ok(());
+        }
+        let open = self.pos;
+        let kept = (self.refs.len(), self.envs.len());
+        self.pos += 1;
+        if self.macro_arguments().is_err() {
+            // An argument can be any piece of code.
+            super::beyond_grammar();
+            self.refs.truncate(kept.0);
+            self.envs.truncate(kept.1);
+            let end = self.balance_end(open).ok_or(())?;
+            self.pos = open + 1;
+            while self.pos < end {
+                self.loose_call()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn macro_arguments(&mut self) -> Bail<()> {
+        if self.eat(b')') {
+            return Ok(());
+        }
+        loop {
+            self.expression()?;
+            if self.eat_word("when") {
+                self.expression()?;
+            }
+            if !self.eat(b',') {
+                return self.expect(b')');
+            }
+        }
+    }
+
+    /// `Pattern when Guard -> Body; ...`; in `catch` a pattern can be `error:Reason:Stack`.
+    fn clauses(&mut self, catches: bool) -> Bail<()> {
+        if self.at_word("end") || self.at_word("after") {
+            return Ok(());
+        }
+        loop {
+            let macros = self.at(b'?');
+            if catches {
+                self.caught()?;
+            } else {
+                self.expression()?;
+            }
+            // `?CLAUSES;` stands for whole clauses.
+            let whole = macros && (self.at(b';') || self.at_word("end") || self.at_word("after"));
+            if !whole {
+                if self.eat_word("when") {
+                    self.guard()?;
+                }
+                if macros && !self.glued(self.pos, "->") {
+                    // `?WITH_STACKTRACE(Class, Reason, Stack) log(Stack)`: the arrow is in it.
+                    super::beyond_grammar();
+                    self.eat(b',');
+                    self.sequence()?;
+                } else {
+                    self.body()?;
+                }
+            }
+            if !self.eat(b';') {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `Reason`, `error:Reason` or `error:Reason:Stack`
+    fn caught(&mut self) -> Bail<()> {
+        let name = self.pos + usize::from(self.at(b'?'));
+        let classed = self.is_atom(name) || self.is_variable(name);
+        let classed = classed && self.punct(name + 1, b':') && !self.glued(name + 1, "::");
+        if classed {
+            self.pos = name + 2;
+        }
+        let outer = std::mem::replace(&mut self.catches, true);
+        let read = self.expression();
+        self.catches = outer;
+        read?;
+        if classed && self.at(b':') && !self.glued(self.pos, "::") {
+            self.pos += 1;
+            self.is_variable(self.pos).then_some(()).ok_or(())?;
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    fn attempt(&mut self) -> Bail<()> {
+        self.sequence()?;
+        if self.eat_word("of") {
+            self.clauses(false)?;
+        }
+        let mut handled = false;
+        if self.eat_word("catch") {
+            handled = true;
+            self.clauses(true)?;
+        }
+        if self.eat_word("after") {
+            handled = true;
+            self.sequence()?;
+        }
+        handled.then_some(()).ok_or(())?;
+        self.end_word()
+    }
+
+    /// `fun load/1`, `fun shop:load/1`, `fun(X) -> X end`, or the type `fun((row()) -> ok)`
+    fn function(&mut self) -> Bail<()> {
+        let named = self.is_variable(self.pos) && self.punct(self.pos + 1, b'(');
+        if !self.at(b'(') && !named {
+            self.name()?;
+            if self.eat(b':') {
+                self.name()?;
+            }
+            self.expect(b'/')?;
+            return self.arity();
+        }
+        let open = self.pos + usize::from(named);
+        let end = self.balance_end(open).ok_or(())?;
+        if !self.glued(end, "->") && !self.word_is(end, "when") {
+            // A type.
+            self.pos = open + 1;
+            if self.eat(b')') {
+                return Ok(());
+            }
+            self.expect(b'(')?;
+            self.expressions(b')')?;
+            self.eat_glued("->").then_some(()).ok_or(())?;
+            self.expression()?;
+            return self.expect(b')');
+        }
+        loop {
+            self.pos += usize::from(self.is_variable(self.pos));
+            self.expect(b'(')?;
+            self.expressions(b')')?;
+            if self.eat_word("when") {
+                self.guard()?;
+            }
+            self.body()?;
+            if !self.eat(b';') {
+                return self.end_word();
+            }
+        }
+    }
+
+    /// `<<Size:8, Rest/binary>>` or `<< <<X>> || X <- List >>`
+    fn binary(&mut self) -> Bail<()> {
+        self.pos += 2;
+        if self.eat_glued(">>") {
+            return Ok(());
+        }
+        self.deeper(|skim| {
+            loop {
+                skim.piece()?;
+                if skim.eat(b':') {
+                    skim.piece()?;
+                }
+                if skim.eat(b'/') {
+                    skim.unit()?;
+                    while skim.eat(b'-') {
+                        skim.unit()?;
+                    }
+                }
+                if !skim.eat(b',') {
+                    break;
+                }
+            }
+            skim.generators()?;
+            skim.eat_glued(">>").then_some(()).ok_or(())
+        })
+    }
+
+    fn piece(&mut self) -> Bail<()> {
+        while self.at(b'-') || self.at(b'+') || self.at_word("bnot") {
+            self.pos += 1;
+        }
+        self.primary()?;
+        while self.at(b'*') {
+            self.pos += 1;
+            self.primary()?;
+        }
+        Ok(())
+    }
+
+    /// `binary`, `unit:8`, `?TYPE`
+    fn unit(&mut self) -> Bail<()> {
+        let unit = self.at_word("unit");
+        self.name()?;
+        if unit {
+            self.expect(b':')?;
+            self.arity()?;
+        }
+        Ok(())
+    }
+
     fn doc_for(&self, start: usize) -> String {
         let mut lines: Vec<String> = Vec::new();
         let mut expected = self.tok(start).line;
@@ -1012,33 +1281,16 @@ impl<'a> Skim<'a> {
                 expected = token.line;
                 continue;
             }
-            // A whole attribute statement (`-spec ... .`) is stepped over:
-            // its terminating dot at sig `dot` leads back to the `-atom(`.
-            if token.kind == Tok::Punct && text == "." {
-                let Some(dot) = self.sig.iter().rposition(|&found| found == full) else {
-                    break;
-                };
-                if dot == 0 || !self.punct(dot - 1, b')') {
-                    break;
-                }
-                let Ok(open) = self.match_at(dot - 1) else {
-                    break;
-                };
-                if open < 2
-                    || !self.is_atom(open - 1)
-                    || !self.punct(open - 2, b'-')
-                    // The `-` must start a statement (file start or after a
-                    // terminator), and the attribute end must sit directly
-                    // above the declaration line.
-                    || !(open - 2 == 0
-                        || self.punct(open - 3, b'.')
-                        || self.punct(open - 3, b';'))
-                    || self.tok(dot).line + 1 < expected
-                {
-                    break;
-                }
-                expected = self.tok(open - 2).line;
-                full = self.sig[open - 2];
+            // `-spec load(integer()) -> row().` between the comment and its function
+            if let Some(&(first, dot)) = self
+                .marks
+                .iter()
+                .rev()
+                .find(|&&(_, dot)| self.sig[dot] == full)
+                && self.tok(dot).line + 1 >= expected
+            {
+                expected = self.tok(first).line;
+                full = self.sig[first];
                 continue;
             }
             break;
@@ -1070,1512 +1322,6 @@ impl<'a> Skim<'a> {
         facts::clip_space(&lines.join(" "), 400)
     }
 
-    /// Clause head at sig `index`: atom, parameter list, optional `when`
-    /// guards, then `->`. Returns the parameter count when the shape matches.
-    fn clause_params(&self, index: usize) -> Bail<Option<usize>> {
-        if !self.is_atom(index) || !self.punct(index + 1, b'(') {
-            return Ok(None);
-        }
-        let close = self.match_at(index + 1)?;
-        let params = self.count_args(index + 1)?;
-        let mut cursor = close + 1;
-        if self.word_is(cursor, "when") {
-            cursor += 1;
-            // A guard cannot start with a binary operator or the arrow.
-            if self.punct(cursor, b'>')
-                || self.punct(cursor, b'<')
-                || self.punct(cursor, b'=')
-                || self.punct(cursor, b'/')
-                || self.punct(cursor, b'*')
-                || self.punct(cursor, b'%')
-                || (self.punct(cursor, b'-') && self.punct(cursor + 1, b'>'))
-            {
-                return Ok(None);
-            }
-            // Operand/operator alternation across the guard: adjacent
-            // operands, a leading binary operator, or a trailing operator
-            // cannot be a guard.
-            let mut expect_operand = true;
-            let mut inner = cursor;
-            loop {
-                if self.at_end(inner) {
-                    return Ok(None);
-                }
-                if self.opener(inner) {
-                    expect_operand = false;
-                    inner = self.match_at(inner)?;
-                } else if self.punct(inner, b'-')
-                    && self.punct(inner + 1, b'>')
-                    && self.tok(inner + 1).start == self.tok(inner).end
-                {
-                    return Ok(if expect_operand { None } else { Some(params) });
-                } else if self.punct(inner, b';') || self.punct(inner, b'.') {
-                    return Ok(None);
-                } else if self.closer(inner) {
-                    if expect_operand {
-                        return Ok(None);
-                    }
-                } else if self.punct(inner, b',')
-                    || self.word_is(inner, "andalso")
-                    || self.word_is(inner, "orelse")
-                    || self.word_is(inner, "and")
-                    || self.word_is(inner, "or")
-                    || self.word_is(inner, "rem")
-                    || self.word_is(inner, "div")
-                    || self.word_is(inner, "band")
-                    || self.word_is(inner, "bor")
-                    || self.word_is(inner, "bxor")
-                    || self.word_is(inner, "bsl")
-                    || self.word_is(inner, "bsr")
-                {
-                    if expect_operand {
-                        return Ok(None);
-                    }
-                    expect_operand = true;
-                } else if self.word_is(inner, "not") || self.word_is(inner, "bnot") {
-                    expect_operand = true;
-                } else if self.tok(inner).kind == Tok::Punct {
-                    if self.punct(inner, b'$') {
-                        if !expect_operand {
-                            return Ok(None);
-                        }
-                        expect_operand = false;
-                    } else if expect_operand {
-                        if !self.punct(inner, b'-') && !self.punct(inner, b'+') {
-                            return Ok(None);
-                        }
-                    } else {
-                        expect_operand = true;
-                    }
-                } else {
-                    if !expect_operand {
-                        return Ok(None);
-                    }
-                    expect_operand = false;
-                }
-                inner += 1;
-            }
-        }
-        if self.punct(cursor, b'-') && self.punct(cursor + 1, b'>') {
-            Ok(Some(params))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// A `.` glued between two operand tokens on both sides, outside a
-    /// record-field access (`#state.count`): the grammar reads no
-    /// terminator there, and most such splices are parse errors.
-    fn glued_operand_dot(&self, index: usize) -> bool {
-        if !self.punct(index, b'.') || index == 0 || self.at_end(index + 1) {
-            return false;
-        }
-        let token = self.tok(index);
-        let operand = |kind: Tok| matches!(kind, Tok::Word | Tok::Rune | Tok::Number | Tok::Str);
-        self.tok(index - 1).end == token.start
-            && self.tok(index + 1).start == token.end
-            && operand(self.tok(index - 1).kind)
-            && operand(self.tok(index + 1).kind)
-            && !(index >= 2 && self.punct(index - 2, b'#'))
-    }
-
-    /// A record-field dot (`#state.count`): glued on both sides with a `#`
-    /// before the record name. Never a terminator.
-    fn record_field_dot(&self, index: usize) -> bool {
-        index >= 2
-            && self.punct(index, b'.')
-            && self.tok(index - 1).end == self.tok(index).start
-            && !self.at_end(index + 1)
-            && self.tok(index + 1).start == self.tok(index).end
-            && matches!(self.tok(index - 1).kind, Tok::Word | Tok::Rune)
-            && self.punct(index - 2, b'#')
-    }
-
-    /// A `.` that terminates a clause or attribute.
-    fn is_terminator(&self, index: usize) -> bool {
-        self.punct(index, b'.') && !self.glued_operand_dot(index) && !self.record_field_dot(index)
-    }
-
-    fn push_import(&mut self, text: String, line: u32) -> Bail<()> {
-        match self.hooks.expand_import {
-            engine::ImportExpansion::Text(expand) => {
-                self.imports.extend(expand(&text, line, false));
-            }
-            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-            engine::ImportExpansion::Tree(_) => return Err(()),
-        }
-        Ok(())
-    }
-
-    /// Attribute statement at the `-` sig index `index`: module, record,
-    /// behaviour, include and import facts; the terminating dot is verified
-    /// but not consumed (the scan walks the tokens for nested calls).
-    fn parse_attribute(&mut self, index: usize) -> Bail<()> {
-        if !self.is_atom(index + 1) {
-            return Err(());
-        }
-        let name = self.txt(index + 1).to_owned();
-        self.suppress.insert(index + 1);
-        // Only the fact-bearing attributes wrap their arguments in parens
-        // right after the name; `-type`/`-spec` run to the terminating dot.
-        if !matches!(
-            name.as_str(),
-            "module"
-                | "record"
-                | "behaviour"
-                | "behavior"
-                | "include"
-                | "import"
-                | "define"
-                | "export"
-        ) {
-            // A type or spec head (`-type state()`, `-spec f(integer())`,
-            // `-spec mod:f()`) is no call in the grammar.
-            if matches!(
-                name.as_str(),
-                "type" | "typep" | "opaque" | "nominal" | "spec" | "callback"
-            ) {
-                let head = index + 2;
-                let is_spec = matches!(name.as_str(), "spec" | "callback");
-                let close = if self.is_atom(head) && self.punct(head + 1, b'(') {
-                    self.suppress.insert(head);
-                    self.count_args(head + 1)?;
-                    self.match_at(head + 1)?
-                } else if is_spec
-                    && self.is_atom(head)
-                    && self.punct(head + 1, b':')
-                    && self.is_atom(head + 2)
-                    && self.punct(head + 3, b'(')
-                {
-                    self.suppress.insert(head + 2);
-                    self.count_args(head + 3)?;
-                    self.match_at(head + 3)?
-                } else {
-                    return Err(());
-                };
-                let cursor = close + 1;
-                if is_spec {
-                    // `-spec head(args) -> sig; sig.` — glued arrow, then
-                    // type expressions to the terminating dot.
-                    if !(self.punct(cursor, b'-')
-                        && self.punct(cursor + 1, b'>')
-                        && self.tok(cursor + 1).start == self.tok(cursor).end)
-                    {
-                        return Err(());
-                    }
-                    let end = self.attr_value_end(cursor + 2);
-                    if !self.type_exprs_valid(cursor + 2, end)? {
-                        return Err(());
-                    }
-                } else {
-                    // `-type name(args) :: type.` — double colon, then the
-                    // type expression to the terminating dot.
-                    if !(self.punct(cursor, b':') && self.punct(cursor + 1, b':')) {
-                        return Err(());
-                    }
-                    let end = self.attr_value_end(cursor + 2);
-                    if cursor + 2 >= end || self.body_has_adjacent_operands(cursor + 2, end)? {
-                        return Err(());
-                    }
-                }
-            } else if matches!(
-                name.as_str(),
-                "export_type"
-                    | "export_record"
-                    | "import_record"
-                    | "optional_callbacks"
-                    | "compile"
-                    | "file"
-                    | "deprecated"
-                    | "feature"
-                    | "undef"
-                    | "ifdef"
-                    | "ifndef"
-                    | "else"
-                    | "endif"
-                    | "include_lib"
-            ) {
-                if !self.punct(index + 2, b'(') && !self.is_terminator(index + 2) {
-                    return Err(());
-                }
-            } else {
-                // Unknown attribute name: the grammar's wild attribute takes
-                // a bare value expression, never a call shape or bare dot,
-                // and the value must start with an operand.
-                let value = index + 2;
-                let operand_start = matches!(
-                    self.tok(value).kind,
-                    Tok::Word | Tok::Rune | Tok::Number | Tok::Str
-                ) || self.punct(value, b'[')
-                    || self.punct(value, b'{')
-                    || self.punct(value, b'-')
-                    || self.punct(value, b'+')
-                    || self.punct(value, b'?')
-                    || self.punct(value, b'#');
-                if !operand_start {
-                    return Err(());
-                }
-                // The wild value is a plain expression: validate it like a
-                // clause body (type-shaped splices such as
-                // `-ype state() :: ...` are parse errors).
-                let end = self.attr_value_end(value);
-                if self.body_has_adjacent_operands(value, end)? {
-                    return Err(());
-                }
-            }
-            return Ok(());
-        }
-        if !self.punct(index + 2, b'(') {
-            return Err(());
-        }
-        let close = self.match_at(index + 2)?;
-        if !self.punct(close + 1, b'.') {
-            return Err(());
-        }
-        // No clause separator at the top level of an attribute argument list.
-        let mut inner = index + 3;
-        while inner < close {
-            if self.opener(inner) {
-                inner = self.match_at(inner)?;
-            } else if self.punct(inner, b';') {
-                return Err(());
-            }
-            inner += 1;
-        }
-        let first = index + 3;
-        match name.as_str() {
-            "module" => {
-                if first >= close || first + 1 != close || !self.is_atom(first) {
-                    return Err(());
-                }
-                self.package = Some(engine::unquote(self.txt(first)).to_owned());
-            }
-            "record" => {
-                if first >= close || !self.is_atom(first) {
-                    return Err(());
-                }
-                // Optional comma, then the field tuple; fields are
-                // `name [= expr] [:: type]` separated by commas.
-                let mut cur = first + 1;
-                if self.punct(cur, b',') {
-                    cur += 1;
-                }
-                if cur < close {
-                    if !self.punct(cur, b'{') {
-                        return Err(());
-                    }
-                    let tuple_close = self.match_at(cur)?;
-                    if tuple_close + 1 != close {
-                        return Err(());
-                    }
-                    if !self.record_fields_valid(cur, tuple_close)? {
-                        return Err(());
-                    }
-                }
-                let end = self.tok(close + 1).end as usize;
-                let doc = self.doc_for(index);
-                self.defs.push(RawDef {
-                    name: self.txt(first).to_owned(),
-                    kind: SymKind::Struct,
-                    start: self.tok(index).start as usize,
-                    end,
-                    sig_end: end,
-                    name_start: self.tok(first).start as usize,
-                    params: 0,
-                    doc,
-                });
-            }
-            "behaviour" | "behavior" => {
-                if first >= close || first + 1 != close || !self.is_atom(first) {
-                    return Err(());
-                }
-                self.refs.push(RawRef {
-                    kind: RefKind::Implement,
-                    name: self.txt(first).to_owned(),
-                    qualifier: None,
-                    byte: self.tok(first).start as usize,
-                    line: self.tok(first).line,
-                    arity: 0,
-                });
-            }
-            "include" => {
-                if first >= close || first + 1 != close || self.tok(first).kind != Tok::Str {
-                    return Err(());
-                }
-                self.push_import(self.txt(first).to_owned(), self.tok(first).line)?;
-            }
-            "import" => {
-                if first >= close || !self.is_atom(first) {
-                    return Err(());
-                }
-                // Grammar shape: module, comma, fa list, nothing else.
-                if !self.punct(first + 1, b',') || !self.punct(first + 2, b'[') {
-                    return Err(());
-                }
-                let list_close = self.match_at(first + 2)?;
-                if list_close + 1 != close || !self.fa_list_valid(first + 2, list_close)? {
-                    return Err(());
-                }
-                self.push_import(self.txt(first).to_owned(), self.tok(first).line)?;
-            }
-            "export" => {
-                // Entries are `name/arity` pairs inside one list.
-                if !self.punct(first, b'[') {
-                    return Err(());
-                }
-                let list_close = self.match_at(first)?;
-                if list_close + 1 != close || !self.fa_list_valid(first, list_close)? {
-                    return Err(());
-                }
-            }
-            "define" => {
-                // `-define(NAME[, (args)], body)`: a macro name, an optional
-                // argument list, a comma, and a body are required.
-                if first >= close || !matches!(self.tok(first).kind, Tok::Word | Tok::Rune) {
-                    return Err(());
-                }
-                let mut cursor = first + 1;
-                if self.punct(cursor, b'(') {
-                    // The macro head (`-define(NAME(args), body)`) is no call.
-                    self.suppress.insert(first);
-                    self.count_args(cursor)?;
-                    cursor = self.match_at(cursor)? + 1;
-                }
-                if !self.punct(cursor, b',') || cursor + 1 >= close {
-                    return Err(());
-                }
-                if self.body_has_adjacent_operands(cursor + 1, close)? {
-                    return Err(());
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Call and environment references for the atom token at sig `index`.
-    fn generic_call(&mut self, index: usize) -> Bail<()> {
-        if self.suppress.contains(&index) || !self.is_atom(index) {
-            return Ok(());
-        }
-        let word = self.txt(index).to_owned();
-        if self.tok(index).kind == Tok::Word && KEYWORDS.contains(&word.as_str()) {
-            return Ok(());
-        }
-        if index > 0 && (self.punct(index - 1, b'?') || self.punct(index - 1, b'#')) {
-            return Ok(());
-        }
-        if index >= 2 && self.punct(index - 1, b':') && self.is_atom(index - 2) {
-            if self.punct(index + 1, b'(') {
-                let arity = self.count_args(index + 1)? as u8;
-                let module = self.txt(index - 2).to_owned();
-                self.refs.push(RawRef {
-                    kind: RefKind::Call,
-                    name: word.clone(),
-                    qualifier: Some(module.clone()),
-                    byte: self.tok(index).start as usize,
-                    line: self.tok(index).line,
-                    arity,
-                });
-                if module == "os" && word == "getenv" {
-                    let close = self.match_at(index + 1)?;
-                    let arg = index + 2;
-                    if arg < close && self.tok(arg).kind == Tok::Str {
-                        self.envs.push(RawEnv {
-                            text: engine::unquote(self.txt(arg)).to_owned(),
-                            byte: self.tok(index - 2).start as usize,
-                            line: self.tok(index - 2).line,
-                        });
-                    }
-                }
-            }
-            return Ok(());
-        }
-        if self.punct(index + 1, b'(') {
-            let arity = self.count_args(index + 1)? as u8;
-            self.refs.push(RawRef {
-                kind: RefKind::Call,
-                name: word,
-                qualifier: None,
-                byte: self.tok(index).start as usize,
-                line: self.tok(index).line,
-                arity,
-            });
-        }
-        Ok(())
-    }
-
-    fn clause_mergeable(&self, name_idx: usize, params: usize, last_term: Option<usize>) -> bool {
-        let Some(term) = last_term else {
-            return false;
-        };
-        if term + 1 != name_idx {
-            return false;
-        }
-        let Some(last) = self.defs.last() else {
-            return false;
-        };
-        last.kind == SymKind::Fn && last.name == self.txt(name_idx) && last.params == params
-    }
-
-    /// The glued `->` sig index of the clause head at `name_idx`.
-    fn clause_arrow(&self, index: usize) -> Bail<Option<usize>> {
-        let mut cursor = index + 1;
-        if self.punct(cursor, b'(') {
-            cursor = self.match_at(cursor)? + 1;
-        }
-        if self.word_is(cursor, "when") {
-            cursor += 1;
-            loop {
-                if self.at_end(cursor) {
-                    return Ok(None);
-                }
-                if self.opener(cursor) {
-                    cursor = self.match_at(cursor)?;
-                } else if self.punct(cursor, b'-')
-                    && self.punct(cursor + 1, b'>')
-                    && self.tok(cursor + 1).start == self.tok(cursor).end
-                {
-                    return Ok(Some(cursor));
-                } else if self.punct(cursor, b';') || self.punct(cursor, b'.') {
-                    return Ok(None);
-                }
-                cursor += 1;
-            }
-        }
-        if self.punct(cursor, b'-')
-            && self.punct(cursor + 1, b'>')
-            && self.tok(cursor + 1).start == self.tok(cursor).end
-        {
-            Ok(Some(cursor))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Whether the clause body tokens in `from..to` cannot be an expression
-    /// sequence: adjacent operands, a binary operator where an operand
-    /// belongs, or a trailing operator at the end.
-    fn body_has_adjacent_operands(&self, from: usize, to: usize) -> Bail<bool> {
-        self.body_invalid(from, to, false)
-    }
-
-    fn body_invalid(&self, from: usize, to: usize, allow_top_arrow: bool) -> Bail<bool> {
-        let mut expect_operand = true;
-        // Saved expectation per bracket level; groups are descended into so
-        // adjacency inside tuples and patterns is judged too.
-        let mut stack: Vec<bool> = Vec::new();
-        // Whether each level is a map literal (`#{...}`): the operator
-        // pairs `=>`/`:=`/`::` are only valid there.
-        let mut level_map: Vec<bool> = Vec::new();
-        // Whether the current map field already saw its `=>`/`:=` pair.
-        let mut level_map_op: Vec<bool> = Vec::new();
-        // Whether a clause arrow was seen at each level (`;` needs one).
-        let mut level_arrow: Vec<bool> = vec![false];
-        // Whether a clause head is open at each level (an arrow may follow).
-        let mut level_head: Vec<bool> = vec![allow_top_arrow];
-        let mut saw_level = false;
-        let mut saw_stack: Vec<bool> = Vec::new();
-        let mut index = from;
-        while index < to {
-            if !self.closer(index) {
-                saw_level = true;
-            }
-            if self.opener(index) {
-                if self.punct(index, b'(') && index + 1 < to {
-                    // An empty group `( )` is no expression (call parens
-                    // after a callee are fine; keyword operators are not
-                    // callees, except `fun` parameter lists).
-                    let prev_word = index > 0 && self.tok(index - 1).kind == Tok::Word;
-                    let prev_keyword = prev_word
-                        && matches!(
-                            self.txt(index - 1),
-                            "case"
-                                | "receive"
-                                | "try"
-                                | "if"
-                                | "begin"
-                                | "catch"
-                                | "of"
-                                | "after"
-                                | "when"
-                                | "cond"
-                                | "andalso"
-                                | "orelse"
-                                | "and"
-                                | "or"
-                                | "rem"
-                                | "div"
-                                | "band"
-                                | "bor"
-                                | "bxor"
-                                | "bsl"
-                                | "bsr"
-                                | "not"
-                                | "bnot"
-                                | "end"
-                        );
-                    let prev_operand = index > 0
-                        && ((matches!(self.tok(index - 1).kind, Tok::Word | Tok::Rune)
-                            && !prev_keyword)
-                            || self.closer(index - 1));
-                    if !prev_operand && self.match_at(index)? == index + 1 {
-                        return Ok(true);
-                    }
-                }
-                if self.punct(index, b'(')
-                    && index >= 3
-                    && self.tok(index - 1).kind == Tok::Punct
-                    && !self.closer(index - 1)
-                    && matches!(self.tok(index - 2).kind, Tok::Word | Tok::Rune)
-                    && self.punct(index - 3, b':')
-                {
-                    // `mod:name <op> (...)`: a remote name must be called
-                    // directly; an operator before the parens is an error.
-                    return Ok(true);
-                }
-                if !expect_operand && (self.punct(index, b'[') || self.punct(index, b'{')) {
-                    // A list/tuple after an operand is adjacency, except the
-                    // record tuple attached to `#name` / `#mod.name`.
-                    let record_tuple = self.punct(index, b'{')
-                        && ((index >= 2 && self.punct(index - 2, b'#'))
-                            || (index >= 4 && self.punct(index - 4, b'#')));
-                    if !record_tuple {
-                        return Ok(true);
-                    }
-                }
-                if self.punct(index, b'{')
-                    && ((index >= 2 && self.punct(index - 2, b'#'))
-                        || (index >= 4 && self.punct(index - 4, b'#')))
-                {
-                    // Record tuple: fields follow the field grammar, not
-                    // generic expression adjacency.
-                    let close = self.match_at(index)?;
-                    if !self.record_fields_valid(index, close)? {
-                        return Ok(true);
-                    }
-                    expect_operand = false;
-                    index = close + 1;
-                    continue;
-                }
-                stack.push(expect_operand);
-                saw_stack.push(saw_level);
-                saw_level = false;
-                level_map
-                    .push(self.punct(index, b'{') && index >= 1 && self.punct(index - 1, b'#'));
-                level_map_op.push(false);
-                level_arrow.push(false);
-                level_head.push(false);
-                expect_operand = true;
-                index += 1;
-                continue;
-            }
-            if self.closer(index) {
-                let matched = stack.pop().is_some();
-                if !matched && expect_operand {
-                    return Ok(true);
-                }
-                if matched {
-                    // Trailing operator inside the closed group.
-                    if expect_operand && saw_level {
-                        return Ok(true);
-                    }
-                    level_map.pop();
-                    level_map_op.pop();
-                    level_arrow.pop();
-                    level_head.pop();
-                    saw_level = saw_stack.pop().unwrap_or(false);
-                }
-                expect_operand = false;
-                index += 1;
-                continue;
-            }
-            if self.punct(index, b'-')
-                && self.punct(index + 1, b'>')
-                && self.tok(index + 1).start == self.tok(index).end
-                && index + 1 < to
-            {
-                if expect_operand || !level_head.last().copied().unwrap_or(false) {
-                    return Ok(true);
-                }
-                if let Some(top) = level_arrow.last_mut() {
-                    *top = true;
-                }
-                if let Some(top) = level_head.last_mut() {
-                    *top = false;
-                }
-                expect_operand = true;
-                index += 2;
-                continue;
-            }
-            if index + 1 < to
-                && self.tok(index + 1).start == self.tok(index).end
-                && ((self.punct(index, b'=') && self.punct(index + 1, b'>'))
-                    || (self.punct(index, b':')
-                        && (self.punct(index + 1, b'=') || self.punct(index + 1, b':'))))
-            {
-                // Map/type operator pair (`=>`, `:=`, `::`): only inside a
-                // map, and only in operator position.
-                if expect_operand || !level_map.last().copied().unwrap_or(false) {
-                    return Ok(true);
-                }
-                if let Some(top) = level_map_op.last_mut() {
-                    *top = true;
-                }
-                expect_operand = true;
-                index += 2;
-                continue;
-            }
-            if self.punct(index, b'<')
-                && self.punct(index + 1, b'<')
-                && self.tok(index + 1).start == self.tok(index).end
-            {
-                // A binary segment is one operand; skip to its `>>`.
-                let Some(inner) = self.binary_close(index + 2, to)? else {
-                    return Err(());
-                };
-                if inner > to || !self.binary_segments_valid(index + 2, inner - 2)? {
-                    return Ok(true);
-                }
-                expect_operand = false;
-                index = inner;
-                continue;
-            }
-            if self.tok(index).kind == Tok::Word {
-                match self.txt(index) {
-                    "end" => {
-                        if expect_operand {
-                            return Ok(true);
-                        }
-                        expect_operand = false;
-                    }
-                    // Operand starters: only where an operand belongs.
-                    "case" | "receive" | "try" | "if" | "begin" | "cond" => {
-                        if !expect_operand {
-                            return Ok(true);
-                        }
-                        if matches!(self.txt(index), "case" | "if")
-                            && !self.clause_arrow_ahead(index + 1, to)?
-                        {
-                            return Ok(true);
-                        }
-                        if self.txt(index) == "receive"
-                            && !self.receive_arrow_valid(index + 1, to)?
-                        {
-                            return Ok(true);
-                        }
-                        if matches!(self.txt(index), "receive" | "if")
-                            && let Some(top) = level_head.last_mut()
-                        {
-                            *top = true;
-                        }
-                        expect_operand = true;
-                    }
-                    // `fun` takes a clause head or a `name/arity` reference.
-                    "fun" => {
-                        if !expect_operand {
-                            return Ok(true);
-                        }
-                        let next = index + 1;
-                        let ok = self.punct(next, b'(')
-                            || (matches!(self.tok(next).kind, Tok::Word | Tok::Rune)
-                                && (self.punct(next + 1, b'(')
-                                    || self.punct(next + 1, b'/')
-                                    || (self.punct(next + 1, b':')
-                                        && matches!(
-                                            self.tok(next + 2).kind,
-                                            Tok::Word | Tok::Rune
-                                        )
-                                        && self.punct(next + 3, b'/'))));
-                        if !ok || !self.fun_head_valid(index, to)? {
-                            return Ok(true);
-                        }
-                        let clause_form = self.punct(next, b'(')
-                            || (matches!(self.tok(next).kind, Tok::Word | Tok::Rune)
-                                && self.punct(next + 1, b'('));
-                        if clause_form && let Some(top) = level_head.last_mut() {
-                            *top = true;
-                        }
-                        expect_operand = true;
-                    }
-                    // `of`/`when` follow a scrutinee or pattern.
-                    "of" | "when" => {
-                        if expect_operand {
-                            return Ok(true);
-                        }
-                        if !self.clause_arrow_ahead(index + 1, to)? {
-                            return Ok(true);
-                        }
-                        if let Some(top) = level_head.last_mut() {
-                            *top = true;
-                        }
-                        expect_operand = true;
-                    }
-                    "after" => {
-                        if expect_operand && !(index > 0 && self.word_is(index - 1, "receive")) {
-                            return Ok(true);
-                        }
-                        if !self.clause_arrow_ahead(index + 1, to)? {
-                            return Ok(true);
-                        }
-                        if let Some(top) = level_head.last_mut() {
-                            *top = true;
-                        }
-                        expect_operand = true;
-                    }
-                    "catch" => {
-                        if let Some(top) = level_head.last_mut() {
-                            *top = true;
-                        }
-                        expect_operand = true;
-                    }
-                    // Binary word operators follow an operand.
-                    "andalso" | "orelse" | "and" | "or" | "rem" | "div" | "band" | "bor"
-                    | "bxor" | "bsl" | "bsr" => {
-                        if expect_operand {
-                            return Ok(true);
-                        }
-                        expect_operand = true;
-                    }
-                    // Unary word operators start an operand.
-                    "not" | "bnot" => {
-                        if !expect_operand {
-                            return Ok(true);
-                        }
-                        expect_operand = true;
-                    }
-                    _ => {
-                        if !expect_operand {
-                            return Ok(true);
-                        }
-                        expect_operand = false;
-                    }
-                }
-            } else if matches!(self.tok(index).kind, Tok::Rune | Tok::Number | Tok::Str) {
-                if !expect_operand {
-                    return Ok(true);
-                }
-                expect_operand = false;
-            } else if self.punct(index, b';') {
-                if expect_operand || !level_arrow.last().copied().unwrap_or(false) {
-                    return Ok(true);
-                }
-                if !self.clause_arrow_ahead(index + 1, to)? {
-                    return Ok(true);
-                }
-                if let Some(top) = level_arrow.last_mut() {
-                    *top = false;
-                }
-                if let Some(top) = level_head.last_mut() {
-                    *top = true;
-                }
-                expect_operand = true;
-            } else if self.punct(index, b',') {
-                if expect_operand {
-                    return Ok(true);
-                }
-                if level_map.last().copied().unwrap_or(false)
-                    && let Some(top) = level_map_op.last_mut()
-                {
-                    *top = false;
-                }
-                expect_operand = true;
-            } else if self.tok(index).kind == Tok::Punct {
-                if self.punct(index, b'\\') {
-                    // A backslash outside a char/string literal is invalid.
-                    return Ok(true);
-                }
-                if self.punct(index, b':') && level_map.last().copied().unwrap_or(false) {
-                    // A lone `:` is no map field separator (pairs are
-                    // consumed by the operator-pair branch above).
-                    return Ok(true);
-                }
-                if self.punct(index, b'=')
-                    && level_map.last().copied().unwrap_or(false)
-                    && !level_map_op.last().copied().unwrap_or(false)
-                {
-                    // `=` is no map field separator.
-                    return Ok(true);
-                }
-                if self.punct(index, b'$') {
-                    // `$char` literal: the `$` marker is the operand.
-                    if !expect_operand {
-                        return Ok(true);
-                    }
-                    expect_operand = false;
-                } else if self.punct(index, b'#') {
-                    // Macro/record operand prefix: the following name is the operand.
-                    if !self.punct(index + 1, b'{')
-                        && !(matches!(self.tok(index + 1).kind, Tok::Word | Tok::Rune)
-                            && (self.punct(index + 2, b'{')
-                                || self.punct(index + 2, b'.')
-                                || self.punct(index + 2, b':')))
-                    {
-                        // `#name` must be a record tuple or field access
-                        // (a bare `#name` is a parse error); `#{` is a map.
-                        return Ok(true);
-                    }
-                    expect_operand = true;
-                } else if self.punct(index, b'?') {
-                    // Macro operand prefix: a macro name must follow.
-                    if !matches!(self.tok(index + 1).kind, Tok::Word | Tok::Rune) {
-                        return Ok(true);
-                    }
-                    expect_operand = true;
-                } else if expect_operand {
-                    if !self.punct(index, b'-') && !self.punct(index, b'+') {
-                        return Ok(true);
-                    }
-                } else {
-                    expect_operand = true;
-                }
-            } else {
-                if !expect_operand {
-                    return Ok(true);
-                }
-                expect_operand = false;
-            }
-            index += 1;
-        }
-        Ok(expect_operand || !stack.is_empty())
-    }
-
-    /// Sig index of the terminator ending the attribute value at `from`
-    /// (or the end of the token stream when unterminated).
-    fn attr_value_end(&self, from: usize) -> usize {
-        let mut depth = 0i32;
-        let mut nesting = 0i32;
-        let mut cursor = from;
-        while cursor < self.sig.len() {
-            if depth == 0 && nesting == 0 && self.is_terminator(cursor) {
-                return cursor;
-            }
-            if self.tok(cursor).kind == Tok::Word {
-                match self.txt(cursor) {
-                    "case" | "receive" | "if" | "try" | "begin" => nesting += 1,
-                    "fun" if self.punct(cursor + 1, b'(') => nesting += 1,
-                    "end" => nesting -= 1,
-                    _ => {}
-                }
-            }
-            if self.opener(cursor) {
-                depth += 1;
-            } else if self.closer(cursor) {
-                depth -= 1;
-            }
-            cursor += 1;
-        }
-        cursor
-    }
-
-    /// Whether the type expressions in `from..to` (separated by `;` at
-    /// depth 0) are each a well-formed expression-shaped token sequence.
-    fn type_exprs_valid(&self, from: usize, to: usize) -> Bail<bool> {
-        let mut segment = from;
-        let mut index = from;
-        while index < to {
-            if self.opener(index) {
-                index = self.match_at(index)? + 1;
-                continue;
-            }
-            if self.punct(index, b';') {
-                if segment == index || self.body_invalid(segment, index, true)? {
-                    return Ok(false);
-                }
-                segment = index + 1;
-            }
-            index += 1;
-        }
-        Ok(segment < to && !self.body_invalid(segment, to, true)?)
-    }
-
-    /// Sig index just past the `>>` closing the binary whose content
-    /// starts at `from`, or `None` when unbalanced within `limit`.
-    fn binary_close(&self, from: usize, limit: usize) -> Bail<Option<usize>> {
-        let mut binary_depth = 1usize;
-        let mut index = from;
-        while index < limit {
-            if self.opener(index) {
-                index = self.match_at(index)? + 1;
-            } else if self.punct(index, b'<')
-                && self.punct(index + 1, b'<')
-                && self.tok(index + 1).start == self.tok(index).end
-            {
-                binary_depth += 1;
-                index += 2;
-            } else if self.punct(index, b'>')
-                && self.punct(index + 1, b'>')
-                && self.tok(index + 1).start == self.tok(index).end
-            {
-                binary_depth -= 1;
-                index += 2;
-                if binary_depth == 0 {
-                    return Ok(Some(index));
-                }
-            } else {
-                index += 1;
-            }
-        }
-        Ok(None)
-    }
-
-    /// Whether each binary segment in the content range `from..to` is a
-    /// well-formed `value [: size] [/ types]` sequence.
-    fn binary_segments_valid(&self, from: usize, to: usize) -> Bail<bool> {
-        if from >= to {
-            return Ok(true);
-        }
-        // Binary comprehension: head segments, `||`, generators.
-        let mut pipe_depth = 0usize;
-        let mut scan = from;
-        while scan + 1 < to {
-            if self.opener(scan) {
-                scan = self.match_at(scan)? + 1;
-                continue;
-            }
-            if self.punct(scan, b'<')
-                && self.punct(scan + 1, b'<')
-                && self.tok(scan + 1).start == self.tok(scan).end
-            {
-                pipe_depth += 1;
-                scan += 2;
-                continue;
-            }
-            if self.punct(scan, b'>')
-                && self.punct(scan + 1, b'>')
-                && self.tok(scan + 1).start == self.tok(scan).end
-                && pipe_depth > 0
-            {
-                pipe_depth -= 1;
-                scan += 2;
-                continue;
-            }
-            if pipe_depth == 0
-                && self.punct(scan, b'|')
-                && self.punct(scan + 1, b'|')
-                && self.tok(scan + 1).start == self.tok(scan).end
-            {
-                return Ok(scan > from
-                    && self.binary_segments_valid(from, scan)?
-                    && !self.body_has_adjacent_operands(scan + 2, to)?);
-            }
-            scan += 1;
-        }
-        let mut segment = from;
-        let mut binary_depth = 0usize;
-        let mut index = from;
-        while index < to {
-            if self.opener(index) {
-                index = self.match_at(index)? + 1;
-                continue;
-            }
-            if self.punct(index, b'<')
-                && self.punct(index + 1, b'<')
-                && self.tok(index + 1).start == self.tok(index).end
-            {
-                binary_depth += 1;
-                index += 2;
-                continue;
-            }
-            if self.punct(index, b'>')
-                && self.punct(index + 1, b'>')
-                && self.tok(index + 1).start == self.tok(index).end
-                && binary_depth > 0
-            {
-                binary_depth -= 1;
-                index += 2;
-                continue;
-            }
-            if self.punct(index, b',') && binary_depth == 0 {
-                if segment == index || !self.binary_segment_valid(segment, index)? {
-                    return Ok(false);
-                }
-                segment = index + 1;
-            }
-            index += 1;
-        }
-        Ok(segment < to && self.binary_segment_valid(segment, to)?)
-    }
-
-    /// Whether one binary segment `value [: size] [/ types]` in
-    /// `from..to` is well-formed: the value is an expression and the
-    /// type specifiers are `-`-separated atoms with an optional
-    /// `:size` after `unit`-style words.
-    fn binary_segment_valid(&self, from: usize, to: usize) -> Bail<bool> {
-        let mut slash = None;
-        let mut binary_depth = 0usize;
-        let mut index = from;
-        while index < to {
-            if self.opener(index) {
-                index = self.match_at(index)? + 1;
-                continue;
-            }
-            if self.punct(index, b'<')
-                && self.punct(index + 1, b'<')
-                && self.tok(index + 1).start == self.tok(index).end
-            {
-                binary_depth += 1;
-                index += 2;
-                continue;
-            }
-            if self.punct(index, b'>')
-                && self.punct(index + 1, b'>')
-                && self.tok(index + 1).start == self.tok(index).end
-                && binary_depth > 0
-            {
-                binary_depth -= 1;
-                index += 2;
-                continue;
-            }
-            if binary_depth == 0 && self.punct(index, b'/') {
-                slash = Some(index);
-                break;
-            }
-            index += 1;
-        }
-        let value_end = slash.unwrap_or(to);
-        if value_end == from || self.body_has_adjacent_operands(from, value_end)? {
-            return Ok(false);
-        }
-        let Some(slash) = slash else {
-            return Ok(true);
-        };
-        let mut cur = slash + 1;
-        if cur >= to {
-            return Ok(false);
-        }
-        loop {
-            if !matches!(self.tok(cur).kind, Tok::Word | Tok::Rune) {
-                return Ok(false);
-            }
-            cur += 1;
-            if cur == to {
-                return Ok(true);
-            }
-            if self.punct(cur, b'-') {
-                cur += 1;
-                if cur >= to {
-                    return Ok(false);
-                }
-                continue;
-            }
-            if self.punct(cur, b':') {
-                cur += 1;
-                if self.opener(cur) {
-                    cur = self.match_at(cur)? + 1;
-                } else if matches!(self.tok(cur).kind, Tok::Number | Tok::Word | Tok::Rune) {
-                    cur += 1;
-                } else {
-                    return Ok(false);
-                }
-                if cur == to {
-                    return Ok(true);
-                }
-                if self.punct(cur, b'-') {
-                    cur += 1;
-                    if cur >= to {
-                        return Ok(false);
-                    }
-                    continue;
-                }
-                return Ok(false);
-            }
-            return Ok(false);
-        }
-    }
-
-    /// Whether the receive at `from` (just past the keyword) reaches its
-    /// first clause arrow, or starts directly with the `after` clause.
-    fn receive_arrow_valid(&self, from: usize, to: usize) -> Bail<bool> {
-        let mut nesting = 0i32;
-        let mut index = from;
-        while index < to {
-            if self.opener(index) {
-                index = self.match_at(index)? + 1;
-                continue;
-            }
-            if self.punct(index, b'-')
-                && self.punct(index + 1, b'>')
-                && self.tok(index + 1).start == self.tok(index).end
-                && nesting == 0
-            {
-                return Ok(true);
-            }
-            if self.tok(index).kind == Tok::Word {
-                match self.txt(index) {
-                    "case" | "receive" | "if" | "try" | "begin" => nesting += 1,
-                    "fun" if self.punct(index + 1, b'(') => nesting += 1,
-                    "end" => {
-                        if nesting == 0 {
-                            return Ok(false);
-                        }
-                        nesting -= 1;
-                    }
-                    "after" if nesting == 0 => return Ok(index == from),
-                    _ => {}
-                }
-            }
-            if nesting == 0 && self.punct(index, b';') {
-                return Ok(false);
-            }
-            index += 1;
-        }
-        Ok(false)
-    }
-
-    /// Whether a glued `->` appears from sig `from` before the clause
-    /// list ends (`end` or `;` at nesting depth 0). Bracketed groups are
-    /// jumped; block keywords track nesting.
-    fn clause_arrow_ahead(&self, from: usize, to: usize) -> Bail<bool> {
-        let mut nesting = 0i32;
-        let mut index = from;
-        while index < to {
-            if self.opener(index) {
-                index = self.match_at(index)? + 1;
-                continue;
-            }
-            if self.punct(index, b'-')
-                && self.punct(index + 1, b'>')
-                && self.tok(index + 1).start == self.tok(index).end
-                && nesting == 0
-            {
-                return Ok(true);
-            }
-            if self.tok(index).kind == Tok::Word {
-                match self.txt(index) {
-                    "case" | "receive" | "if" | "try" | "begin" => nesting += 1,
-                    "fun" if self.punct(index + 1, b'(') => nesting += 1,
-                    "end" => {
-                        if nesting == 0 {
-                            return Ok(false);
-                        }
-                        nesting -= 1;
-                    }
-                    _ => {}
-                }
-            }
-            if nesting == 0 && self.punct(index, b';') {
-                return Ok(false);
-            }
-            index += 1;
-        }
-        Ok(false)
-    }
-
-    /// Whether the anonymous-fun head at sig `fun` reaches a glued `->`
-    /// after its parameter list (reference forms pass trivially).
-    fn fun_head_valid(&self, fun: usize, limit: usize) -> Bail<bool> {
-        let next = fun + 1;
-        let open = if self.punct(next, b'(') {
-            next
-        } else if matches!(self.tok(next).kind, Tok::Word | Tok::Rune) && self.punct(next + 1, b'(')
-        {
-            next + 1
-        } else {
-            return Ok(true);
-        };
-        let arrow = |cursor: usize| {
-            self.punct(cursor, b'-')
-                && self.punct(cursor + 1, b'>')
-                && self.tok(cursor + 1).start == self.tok(cursor).end
-        };
-        let mut cursor = self.match_at(open)? + 1;
-        if self.word_is(cursor, "when") {
-            cursor += 1;
-            loop {
-                if cursor >= limit {
-                    return Ok(false);
-                }
-                if self.opener(cursor) {
-                    cursor = self.match_at(cursor)? + 1;
-                } else if arrow(cursor) {
-                    return Ok(true);
-                } else if self.punct(cursor, b';') || self.punct(cursor, b'.') {
-                    return Ok(false);
-                }
-                cursor += 1;
-            }
-        }
-        Ok(arrow(cursor))
-    }
-
-    /// Whether the bracket list at `open..=close` holds only `name/arity`
-    /// entries separated by commas (export/import fa lists).
-    fn fa_list_valid(&self, open: usize, close: usize) -> Bail<bool> {
-        let mut cur = open + 1;
-        while cur < close {
-            if !self.is_atom(cur)
-                || !self.punct(cur + 1, b'/')
-                || !matches!(self.tok(cur + 2).kind, Tok::Number | Tok::Word)
-            {
-                return Ok(false);
-            }
-            cur += 3;
-            if cur == close {
-                break;
-            }
-            if !self.punct(cur, b',') {
-                return Ok(false);
-            }
-            cur += 1;
-            if cur == close {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Whether the record tuple at `tuple_open..=tuple_close` holds only
-    /// fields of the shape `name [= expr] [:: type]`, comma-separated.
-    fn record_fields_valid(&self, tuple_open: usize, tuple_close: usize) -> Bail<bool> {
-        let mut field = tuple_open + 1;
-        while field < tuple_close {
-            if !self.is_atom(field) {
-                return Ok(false);
-            }
-            field += 1;
-            if self.punct(field, b'=') {
-                let expr_end = self.field_expr_end(field + 1, tuple_close)?;
-                if expr_end == field + 1 || self.body_has_adjacent_operands(field + 1, expr_end)? {
-                    return Ok(false);
-                }
-                field = expr_end;
-            }
-            if self.punct(field, b':') && self.punct(field + 1, b':') {
-                let expr_end = self.field_expr_end(field + 2, tuple_close)?;
-                if expr_end == field + 2 || self.body_has_adjacent_operands(field + 2, expr_end)? {
-                    return Ok(false);
-                }
-                field = expr_end;
-            }
-            if field == tuple_close {
-                break;
-            }
-            if !self.punct(field, b',') {
-                return Ok(false);
-            }
-            field += 1;
-            if field == tuple_close {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// End of a record-field expression: the next depth-0 `,`, `}` or
-    /// glued `::` at or after `from`, skipping bracketed groups and
-    /// binary segments.
-    fn field_expr_end(&self, from: usize, limit: usize) -> Bail<usize> {
-        let mut index = from;
-        while index < limit {
-            if self.opener(index) {
-                index = self.match_at(index)? + 1;
-                continue;
-            }
-            if self.punct(index, b'<')
-                && self.punct(index + 1, b'<')
-                && self.tok(index + 1).start == self.tok(index).end
-            {
-                let mut binary_depth = 1usize;
-                index += 2;
-                while index < limit {
-                    if self.opener(index) {
-                        index = self.match_at(index)? + 1;
-                    } else if self.punct(index, b'<')
-                        && self.punct(index + 1, b'<')
-                        && self.tok(index + 1).start == self.tok(index).end
-                    {
-                        binary_depth += 1;
-                        index += 2;
-                    } else if self.punct(index, b'>')
-                        && self.punct(index + 1, b'>')
-                        && self.tok(index + 1).start == self.tok(index).end
-                    {
-                        binary_depth -= 1;
-                        index += 2;
-                        if binary_depth == 0 {
-                            break;
-                        }
-                    } else {
-                        index += 1;
-                    }
-                }
-                if binary_depth > 0 {
-                    return Err(());
-                }
-                continue;
-            }
-            if self.punct(index, b',') || self.punct(index, b'}') {
-                return Ok(index);
-            }
-            if self.punct(index, b':')
-                && self.punct(index + 1, b':')
-                && self.tok(index + 1).start == self.tok(index).end
-            {
-                return Ok(index);
-            }
-            index += 1;
-        }
-        Ok(limit)
-    }
-
-    fn finish_clause(
-        &mut self,
-        name_idx: usize,
-        params: usize,
-        mergeable: bool,
-        doc: String,
-        end: usize,
-    ) {
-        if mergeable
-            && let Some(last) = self.defs.last_mut()
-            && last.kind == SymKind::Fn
-            && last.params == params
-        {
-            last.end = end;
-            return;
-        }
-        self.defs.push(RawDef {
-            name: self.txt(name_idx).to_owned(),
-            kind: SymKind::Fn,
-            start: self.tok(name_idx).start as usize,
-            end,
-            sig_end: end,
-            name_start: self.tok(name_idx).start as usize,
-            params,
-            doc,
-        });
-    }
-
-    fn scan(&mut self) -> Bail<()> {
-        #[derive(PartialEq)]
-        enum State {
-            Top,
-            InAttr,
-            InClause,
-        }
-        let mut state = State::Top;
-        let mut depth = 0i32;
-        let mut nesting = 0i32;
-        // (name sig index, params, mergeable, doc) of the clause being walked.
-        let mut pending: Option<(usize, usize, bool, String)> = None;
-        let mut last_term: Option<usize> = None;
-        let mut index = 0usize;
-        while index < self.sig.len() {
-            self.generic_call(index)?;
-            if self.tok(index).kind == Tok::Word {
-                match self.txt(index) {
-                    "case" | "receive" | "if" | "try" | "begin" => nesting += 1,
-                    "fun" if self.punct(index + 1, b'(') => nesting += 1,
-                    "end" => {
-                        nesting -= 1;
-                        if nesting < 0 {
-                            return Err(());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            match state {
-                State::Top => {
-                    if self.punct(index, b'-') && self.is_atom(index + 1) {
-                        self.parse_attribute(index)?;
-                        state = State::InAttr;
-                    } else if self.is_atom(index) {
-                        let Some(params) = self.clause_params(index)? else {
-                            return Err(());
-                        };
-                        self.suppress.insert(index);
-                        let mergeable = self.clause_mergeable(index, params, last_term);
-                        let doc = self.doc_for(index);
-                        pending = Some((index, params, mergeable, doc));
-                        state = State::InClause;
-                    } else if self.punct(index, b'.') {
-                        // A stray terminator between declarations; two in
-                        // a row (`..`) are a parse error.
-                        if index > 0 && self.is_terminator(index - 1) {
-                            return Err(());
-                        }
-                        last_term = Some(index);
-                    } else {
-                        return Err(());
-                    }
-                }
-                State::InAttr => {
-                    if self.glued_operand_dot(index) {
-                        return Err(());
-                    }
-                    if depth == 0 && nesting == 0 && self.punct(index, b';') {
-                        return Err(());
-                    }
-                    if depth == 0 && nesting == 0 && self.is_terminator(index) {
-                        state = State::Top;
-                    }
-                }
-                State::InClause => {
-                    if self.glued_operand_dot(index) {
-                        return Err(());
-                    }
-                    if depth == 0 && nesting == 0 && self.punct(index, b';') {
-                        let (name_idx, params, mergeable, doc) = pending.take().ok_or(())?;
-                        let arrow = self.clause_arrow(name_idx)?.ok_or(())?;
-                        if self.body_has_adjacent_operands(arrow + 2, index)? {
-                            return Err(());
-                        }
-                        // The clause separator belongs to the fun_decl node.
-                        let end = self.tok(index).end as usize;
-                        self.finish_clause(name_idx, params, mergeable, doc, end);
-                        last_term = Some(index);
-                        let next = index + 1;
-                        if self.at_end(next) || !self.is_atom(next) {
-                            return Err(());
-                        }
-                        let Some(next_params) = self.clause_params(next)? else {
-                            return Err(());
-                        };
-                        self.suppress.insert(next);
-                        let next_mergeable = self.clause_mergeable(next, next_params, last_term);
-                        let next_doc = self.doc_for(next);
-                        pending = Some((next, next_params, next_mergeable, next_doc));
-                    } else if depth == 0 && nesting == 0 && self.is_terminator(index) {
-                        let (name_idx, params, mergeable, doc) = pending.take().ok_or(())?;
-                        let arrow = self.clause_arrow(name_idx)?.ok_or(())?;
-                        if self.body_has_adjacent_operands(arrow + 2, index)? {
-                            return Err(());
-                        }
-                        let end = self.tok(index).end as usize;
-                        self.finish_clause(name_idx, params, mergeable, doc, end);
-                        last_term = Some(index);
-                        state = State::Top;
-                    }
-                }
-            }
-            if self.opener(index) {
-                depth += 1;
-            } else if self.closer(index) {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(());
-                }
-            }
-            index += 1;
-        }
-        if depth != 0 || nesting != 0 || pending.is_some() || state != State::Top {
-            return Err(());
-        }
-        Ok(())
-    }
-}
-
-/// Reserved words that are never atoms in call position. Quoted forms arrive
-/// as `Rune` tokens and stay eligible.
-const KEYWORDS: &[&str] = &[
-    "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case",
-    "catch", "cond", "div", "end", "fun", "if", "let", "not", "of", "or", "orelse", "query",
-    "receive", "rem", "try", "when", "xor",
-];
-
-impl<'a> Skim<'a> {
     fn assemble(mut self) -> Parsed {
         self.defs.sort_by_key(|def| def.start);
         let ranges: Vec<(usize, usize)> =
@@ -2794,6 +1540,26 @@ mod differential_oracle {
 
     const MATCH_FIXTURES: &[(&str, &str)] = &[
         (
+            "forms.erl",
+            "-module(forms).\n-export([load/2, store/1]).\n-export_type([row/0]).\n-compile({inline, [store/1]}).\n-ifdef(TEST).\n-include_lib(\"eunit/include/eunit.hrl\").\n-else.\n-define(LIMIT, 16#ff).\n-endif.\n-record(row, {id = 0 :: integer(), name :: string() | undefined, next}).\n-type row() :: #row{} | {atom(), [pos_integer(), ...]}.\n-callback run(term()) -> ok | {error, Reason :: term()}.\n",
+        ),
+        (
+            "forms.erl",
+            "%% Loads one row.\n-spec load(Id, fun((row()) -> ok)) -> row() when Id :: integer().\nload(Id, Done) when is_integer(Id), Id > 0; Id =:= any ->\n    Row = store:get(Id),\n    Done(Row#row.name),\n    Row#row{id = Id, next = fun store/1};\nload(_, _) ->\n    erlang:error(badarg).\n",
+        ),
+        (
+            "forms.erl",
+            "f(Mod, Rows) ->\n    Mod:load(1),\n    ?MODULE:g(2),\n    try open(\"a\" ?NAME \"b\") of\n        {ok, File} -> File\n    catch\n        error:[{enoent, _} | _]:Stack -> log(Stack);\n        _:_ -> none\n    after\n        close()\n    end,\n    [Id || #row{id = Id} <- Rows, Id rem 2 == 0] ++ [H | T].\n",
+        ),
+        (
+            "forms.erl",
+            "g(Bin) ->\n    <<Size:8, Rest:Size/binary-unit:8, _/bits>> = Bin,\n    Map = #{a => 1, \"b\" => $\"},\n    New = Map#{a := 2},\n    All = << <<X:16>> || <<X:16>> <= Rest >>,\n    Fun = fun Loop(0) -> ok; Loop(N) -> Loop(N - 1) end,\n    receive {msg, M} when M > 1 -> Fun(M) after 5000 -> New end,\n    if All == <<>> -> -1; true -> not false end.\n",
+        ),
+        (
+            "forms.erl",
+            "h(X) ->\n    maybe\n        {ok, Y} ?= k(X),\n        begin catch l(Y) end\n    else\n        _ -> m\n    end.\n",
+        ),
+        (
             "x.erl",
             "-module(counter).\n-export([inc/1, get/0]).\ninc(N) when N > 0 -> N + 1;\ninc(0) -> 1.\nget() -> 0.\n",
         ),
@@ -2832,7 +1598,11 @@ mod differential_oracle {
         ("x.erl", "g() -> ok.\n-behaviour(gen_server).\n"),
     ];
 
-    const BAIL_FIXTURES: &[(&str, &str)] = &[("x.erl", "f() -> 1"), ("x.erl", "f() -> \"abc.\n")];
+    const BAIL_FIXTURES: &[(&str, &str)] = &[
+        ("x.erl", "f() -> 1"),
+        ("x.erl", "f() -> \"abc.\n"),
+        ("x.erl", "f() -> [1.\n"),
+    ];
 
     #[test]
     fn fixtures_match_engine() -> Result<(), String> {
@@ -2851,8 +1621,14 @@ mod differential_oracle {
     }
 
     #[test]
+    #[ignore = "measures the projects under READER_PROBE_ROOT; run with --ignored"]
+    fn probe_projects() {
+        crate::extract::fast::support::probe("erl", check);
+    }
+
+    #[test]
     fn mutations_never_differ() -> Result<(), String> {
-        mutations_agree(MATCH_FIXTURES, b"{}[]()'\";=<", check)
+        mutations_agree(MATCH_FIXTURES, b"{}[]()'\";=<.#?:$|", check)
     }
 
     const COWBOY_ROOT: &str = ".cache/corpus-snapshots/76d04501919fb8781030b698e9efdb82bdc313c29e04746575b42b9259fcab3c/source/source";

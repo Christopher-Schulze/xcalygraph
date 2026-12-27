@@ -6903,7 +6903,10 @@ fn doc_comment(node: Node, source: &[u8], python: bool) -> String {
     while let Some(sibling) = current {
         let kind = sibling.kind();
         let end_row = sibling.end_position().row;
-        let decoration = kind.contains("attribute") || kind.contains("decorator");
+        let decoration = kind.contains("attribute")
+            || kind.contains("decorator")
+            // `-spec load(integer()) -> row().` of Erlang
+            || kind == "spec";
         if !(kind.contains("comment") || decoration) || end_row + 1 < expected_row {
             break;
         }

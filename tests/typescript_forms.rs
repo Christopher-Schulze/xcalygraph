@@ -163,3 +163,19 @@ fn ruby_comments_texts_and_names_are_read() -> TestResult {
     }
     Ok(())
 }
+
+/// `Module:load()` calls a module that is known only when it runs, `?MODULE:load()` this one, and
+/// a comment above `-spec` belongs to the function.
+#[test]
+fn erlang_modules_and_comments_are_read() -> TestResult {
+    let root = support::exclusive_dir("erlang-modules")?;
+    fs::write(
+        root.join("shop.erl"),
+        "-module(shop).\n-export([f/2, g/0, load/1]).\nf(Module, X) -> Module:load(X).\ng() -> ?MODULE:load($\").\n%% Loads one row.\n-spec load(integer()) -> ok.\nload(X) -> X.\n",
+    )?;
+    let card = answer(&root, &["show", "load"])?;
+    assert!(card.contains("< g "), "{card}");
+    assert!(!card.contains("< f "), "{card}");
+    assert!(card.contains("Loads one row."), "{card}");
+    Ok(())
+}

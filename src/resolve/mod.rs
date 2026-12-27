@@ -101,7 +101,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 300;
+pub const RESOLVE_VERSION: u32 = 301;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -1707,11 +1707,26 @@ impl<'a> Index<'a> {
                     reference.arity,
                 ))
             }
-            Some(FileType::Erlang) if qualifier.starts_with(|ch: char| ch.is_ascii_lowercase()) => {
+            Some(FileType::Erlang) => {
+                let own;
+                let qualifier = if qualifier == "?MODULE" {
+                    let path = self.input.files[file as usize].path.as_str();
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    own = name.split('.').next().unwrap_or(name).to_owned();
+                    &own
+                } else {
+                    qualifier.trim_matches('\'')
+                };
+                if !qualifier.starts_with(|ch: char| ch.is_ascii_lowercase()) {
+                    // `Module:load()`: which module is known only when it runs.
+                    return Some(Outcome::Unresolved);
+                }
                 let Some(module) = self.modules.get(&format!("erl:{qualifier}")) else {
                     return Some(Outcome::External);
                 };
-                let found = self.module_symbol(module, &reference.name, None);
+                // `-define(limit, 5)` is no function `limit`.
+                let mut found = self.module_symbol(module, &reference.name, None);
+                found.retain(|symbol| self.symbols[*symbol as usize].kind.is_callable());
                 Some(pick_members(
                     self,
                     found,

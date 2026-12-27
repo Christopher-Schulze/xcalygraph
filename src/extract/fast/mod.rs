@@ -16,6 +16,8 @@ pub mod c;
 pub mod elixir;
 #[cfg(feature = "lang-erlang")]
 pub mod erlang;
+#[cfg(feature = "lang-erlang")]
+mod erlang_tokens;
 #[cfg(feature = "lang-go")]
 pub mod go;
 #[cfg(feature = "lang-java")]

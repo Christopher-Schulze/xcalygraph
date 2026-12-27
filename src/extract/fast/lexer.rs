@@ -75,8 +75,6 @@ pub struct Lexer<'a> {
     rs: bool,
     /// C mode: physical lines counted through backslash-newline splices in literals.
     c: bool,
-    /// Erlang mode: `%` line comments and `@` inside atoms.
-    erl: bool,
     /// Java mode: `"""` opens a text block, one string token.
     java: bool,
     /// Kotlin mode: nested block comments, `"""` raw strings, backtick
@@ -89,7 +87,8 @@ pub struct Lexer<'a> {
     /// strings with `#{}` interpolations split into segments, `%` literals
     /// and heredocs rejected as bad, `@`/`$` variables as words, newline
     /// tokens, and `?`/`!` identifier suffixes.
-    /// Ruby has a tokenizer of its own (`ruby_tokens`), whose tokens are ready here.
+    /// Ruby and Erlang have tokenizers of their own (`ruby_tokens`, `erlang_tokens`), whose
+    /// tokens are ready here.
     ready: Option<std::vec::IntoIter<Token>>,
     /// Elixir mode: `#` comments, newline tokens, quoted strings with
     /// `#{}` interpolations, triple heredocs, sigils as opaque tokens,
@@ -165,7 +164,6 @@ impl<'a> Lexer<'a> {
             py: false,
             rs: false,
             c: false,
-            erl: false,
             java: false,
             kt: false,
             sw: false,
@@ -256,7 +254,7 @@ impl<'a> Lexer<'a> {
     #[cfg(feature = "lang-erlang")]
     pub fn new_erl(src: &'a [u8]) -> Self {
         Lexer {
-            erl: true,
+            ready: Some(super::erlang_tokens::tokens(src).into_iter()),
             ..Lexer::new(src)
         }
     }
@@ -1771,17 +1769,6 @@ impl<'a> Iterator for Lexer<'a> {
                 b'/' if self.regex_allowed() => {
                     return Some(self.regex_token());
                 }
-                b'%' if self.erl => {
-                    let start = self.pos;
-                    let line = self.line;
-                    while let Some(&b) = self.src.get(self.pos) {
-                        if b == b'\n' {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                    return Some(self.emit(Tok::LineComment, start, line, false));
-                }
                 b'#' if self.el => {
                     let start = self.pos;
                     let line = self.line;
@@ -2102,10 +2089,7 @@ impl<'a> Iterator for Lexer<'a> {
                     let line = self.line;
                     self.pos += 1;
                     while let Some(&b) = self.src.get(self.pos) {
-                        if is_word_part(b)
-                            || ((self.ts || self.sw) && b == b'$')
-                            || (self.erl && b == b'@')
-                        {
+                        if is_word_part(b) || ((self.ts || self.sw) && b == b'$') {
                             self.pos += 1;
                         } else {
                             break;
@@ -2138,7 +2122,7 @@ impl<'a> Iterator for Lexer<'a> {
                         if b.is_ascii_alphanumeric()
                             || b == b'_'
                             || (b == b'.'
-                                && ((!self.rs && !self.erl && !self.sw && !self.el)
+                                && ((!self.rs && !self.sw && !self.el)
                                     || self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit)
                                     || self.rs && self.ends_float(start)))
                         {
