@@ -4767,7 +4767,7 @@ fn type_argument_count(name: Node) -> u8 {
     let mut owner = name.parent();
     // `printer.Box[int]`: the qualified wrapper sits between the name and the generic type.
     while let Some(node) = owner {
-        if node.kind() == "qualified_type" {
+        if matches!(node.kind(), "qualified_type" | "scoped_type_identifier") {
             owner = node.parent();
         } else {
             break;
@@ -4793,12 +4793,14 @@ fn type_argument_count(name: Node) -> u8 {
 
 fn arity(call: Node) -> u8 {
     // Elixir `x |> f(y)`: the pipe passes the first argument.
-    if call.parent().is_some_and(|parent| {
-        parent.kind() == "binary_operator"
-            && parent
-                .child_by_field_name("operator")
-                .is_some_and(|op| op.kind() == "|>")
-    }) {
+    if call.kind() == "call"
+        && call.parent().is_some_and(|parent| {
+            parent.kind() == "binary_operator"
+                && parent
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "|>")
+        })
+    {
         return facts::NO_ARITY;
     }
     // Objective-C `[receiver part:a other:b]`: the arguments are direct children.

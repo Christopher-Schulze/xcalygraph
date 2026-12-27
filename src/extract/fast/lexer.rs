@@ -77,6 +77,8 @@ pub struct Lexer<'a> {
     c: bool,
     /// Erlang mode: `%` line comments and `@` inside atoms.
     erl: bool,
+    /// Java mode: `"""` opens a text block, one string token.
+    java: bool,
     /// Kotlin mode: nested block comments, `"""` raw strings, backtick
     /// identifiers, `$`-templates split like Python f-strings.
     kt: bool,
@@ -170,6 +172,7 @@ impl<'a> Lexer<'a> {
             rs: false,
             c: false,
             erl: false,
+            java: false,
             kt: false,
             sw: false,
             rb: false,
@@ -525,6 +528,33 @@ impl<'a> Lexer<'a> {
             pos,
             ..Lexer::new(src)
         }
+    }
+
+    /// Java mode.
+    #[cfg(any(test, feature = "lang-java"))]
+    pub fn new_java(src: &'a [u8]) -> Self {
+        Lexer {
+            java: true,
+            ..Lexer::new(src)
+        }
+    }
+
+    /// A text block from its quotes on.
+    fn text_block(&mut self) -> Token {
+        let start = self.pos;
+        let line = self.line;
+        self.pos += 3;
+        while let Some(&byte) = self.src.get(self.pos) {
+            if self.src[self.pos..].starts_with(b"\"\"\"") {
+                self.pos += 3;
+                return self.emit(Tok::Str, start, line, false);
+            }
+            self.line += u32::from(byte == b'\n');
+            self.pos +=
+                1 + usize::from(byte == b'\\' && self.src.get(self.pos + 1) != Some(&b'\n'));
+        }
+        self.pos = self.src.len();
+        self.emit(Tok::Str, start, line, true)
     }
 
     /// Whether the `<` here opens an element: `<Row key={id}`, `<br/>`, or `<Row>` with its
@@ -1960,6 +1990,9 @@ impl<'a> Iterator for Lexer<'a> {
                     return Some(self.emit(Tok::BlockComment, start, line, bad));
                 }
                 _ if in_tag => return Some(self.tag_token()),
+                b'"' if self.java && self.src[self.pos..].starts_with(b"\"\"\"") => {
+                    return Some(self.text_block());
+                }
                 b'<' if self.ts && self.opens_element() => {
                     let start = self.pos;
                     self.pos += 1;
@@ -2370,8 +2403,7 @@ impl<'a> Iterator for Lexer<'a> {
                     return Some(self.emit(kind, start, line, bad));
                 }
                 // `.5`, where no operand can own the dot.
-                b'.' if self.ts
-                    && self.regex_allowed()
+                b'.' if (self.java || self.ts && self.regex_allowed())
                     && self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit) =>
                 {
                     let start = self.pos;

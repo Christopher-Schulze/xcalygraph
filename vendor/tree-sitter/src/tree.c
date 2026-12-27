@@ -7,6 +7,11 @@
 #include "./tree_cursor.h"
 #include "./tree.h"
 
+static uint32_t ts_tree__next_id(void) {
+  static volatile uint32_t count = 0;
+  return atomic_inc(&count);
+}
+
 TSTree *ts_tree_new(
   Subtree root, const TSLanguage *language,
   const TSRange *included_ranges, unsigned included_range_count
@@ -21,6 +26,7 @@ TSTree *ts_tree_new(
   result->included_ranges = ts_calloc(included_range_count, sizeof(TSRange));
   memcpy(result->included_ranges, included_ranges, included_range_count * sizeof(TSRange));
   result->included_range_count = included_range_count;
+  result->id = ts_tree__next_id();
   return result;
 }
 
@@ -101,6 +107,7 @@ void ts_tree_edit(TSTree *self, const TSInputEdit *edit) {
 
   SubtreePool pool = ts_subtree_pool_new(0);
   self->root = ts_subtree_edit(self->root, edit, &pool);
+  self->id = ts_tree__next_id();
   ts_subtree_pool_delete(&pool);
 }
 

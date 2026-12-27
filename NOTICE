@@ -10,8 +10,9 @@ names of the built-in keywords, normalized and sorted.
 tree-sitter
 Source: https://github.com/tree-sitter/tree-sitter (crate tree-sitter 0.27.1)
 License: MIT, see vendor/tree-sitter/LICENSE
-Vendored in vendor/tree-sitter with one change in src/query.c and its bindings: Query::new skips the
-parse-table analysis of patterns and claims no match shortcut; Query::new_analyzed runs it. The WebAssembly libc in
+Vendored in vendor/tree-sitter with two changes. In src/query.c and its bindings Query::new skips the
+parse-table analysis of patterns and claims no match shortcut; Query::new_analyzed runs it. In src/node.c
+ts_node_parent keeps its last path per thread (src/tree.h and src/tree.c number the trees for it). The WebAssembly libc in
 src/wasm-stdlib is left out except imports.txt, which the build script reads; WebAssembly is off.
 
 tree-sitter grammar tables (rare languages)

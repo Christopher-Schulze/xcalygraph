@@ -121,6 +121,19 @@ fn strip_comment(text: &str) -> String {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Where the last reader gave its file up.
+    static GIVEN_UP: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
+
+/// Notes the byte in front of which a reader stops, for the report of the probe.
+#[cfg(feature = "lang-java")]
+fn given_up(_byte: u32) {
+    #[cfg(test)]
+    GIVEN_UP.set(_byte);
+}
+
 #[cfg(all(
     test,
     any(
@@ -134,6 +147,68 @@ fn strip_comment(text: &str) -> String {
     )
 ))]
 mod support {
+    /// Compares every file with the extension under `READER_PROBE_ROOT` with the engine and prints
+    /// the share of bytes read, the differences and the files given up, largest first.
+    pub(crate) fn probe(extension: &str, check: fn(&str, &[u8]) -> Result<bool, String>) {
+        use rayon::prelude::*;
+        let mut pending: Vec<std::path::PathBuf> = std::env::var_os("READER_PROBE_ROOT")
+            .map(Into::into)
+            .into_iter()
+            .collect();
+        let mut paths = Vec::new();
+        while let Some(path) = pending.pop() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                pending.extend(entries.flatten().map(|entry| entry.path()));
+            } else if path.extension().is_some_and(|found| found == extension) {
+                paths.push(path);
+            }
+        }
+        let mut rows: Vec<(usize, String, String)> = paths
+            .par_iter()
+            .filter_map(|path| {
+                let name = path.to_string_lossy().into_owned();
+                let source = std::fs::read(path).ok()?;
+                super::GIVEN_UP.set(u32::MAX);
+                let verdict = match check(&name, &source) {
+                    Ok(true) => String::new(),
+                    Ok(false) => {
+                        let at = (super::GIVEN_UP.get() as usize).min(source.len());
+                        let from = at.saturating_sub(60);
+                        let to = (at + 40).min(source.len());
+                        let text = |part: &[u8]| {
+                            let text = String::from_utf8_lossy(part);
+                            text.split_whitespace().collect::<Vec<_>>().join(" ")
+                        };
+                        format!(
+                            "given up: {} >>{}",
+                            text(&source[from..at]),
+                            text(&source[at..to])
+                        )
+                    }
+                    Err(difference) => difference,
+                };
+                Some((source.len(), verdict, name))
+            })
+            .collect();
+        rows.sort_by(|a, b| b.cmp(a));
+        let bytes = |keep: &dyn Fn(&str) -> bool| -> usize {
+            rows.iter()
+                .filter(|row| keep(&row.1))
+                .map(|row| row.0)
+                .sum()
+        };
+        eprintln!(
+            "{extension}: {} files, {} bytes, {} read, {} given up",
+            rows.len(),
+            bytes(&|_| true),
+            bytes(&str::is_empty),
+            bytes(&|verdict| verdict.starts_with("given up")),
+        );
+        for (size, verdict, name) in rows.iter().filter(|row| !row.1.is_empty()) {
+            eprintln!("{size} {name}: {verdict}");
+        }
+    }
+
     use crate::extract::engine::Parsed;
 
     fn vec_diff<T: PartialEq + std::fmt::Debug>(
@@ -311,16 +386,37 @@ mod support {
         };
         let mut checked = 0;
         let mut identical = 0;
+        let mut failures: Vec<String> = Vec::new();
         let mut mutant = Vec::new();
         for (path, source) in fixtures {
             let bytes = source.as_bytes();
             let mut verify = |input: &[u8]| -> Result<(), String> {
-                let same = check(path, input).map_err(|diff| {
-                    format!("{diff} in {path}:\n{}", String::from_utf8_lossy(input))
-                })?;
                 checked += 1;
-                identical += usize::from(same);
-                Ok(())
+                match check(path, input) {
+                    Ok(same) => identical += usize::from(same),
+                    Err(difference) => {
+                        // The line that the mutation changed.
+                        let same = input.iter().zip(bytes).take_while(|(a, b)| a == b).count();
+                        let from = input[..same]
+                            .iter()
+                            .rposition(|b| *b == b'\n')
+                            .map_or(0, |at| at + 1);
+                        let line = input[from..]
+                            .split(|b| *b == b'\n')
+                            .next()
+                            .unwrap_or_default();
+                        failures.push(format!(
+                            "{difference} in {path}: {}",
+                            String::from_utf8_lossy(line)
+                        ));
+                    }
+                }
+                // One report names several causes.
+                if failures.len() < 20 {
+                    Ok(())
+                } else {
+                    Err(failures.join("\n"))
+                }
             };
             // The test harness already schedules the languages. Borrow each prefix
             // and reuse one buffer for deletion and every insertion at that site.
@@ -349,6 +445,9 @@ mod support {
                 start += run.len();
                 at(start)?;
             }
+        }
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
         }
         eprintln!("mutations: {checked} checked, {identical} identical, rest bailed");
         if identical == 0 {

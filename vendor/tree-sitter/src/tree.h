@@ -25,6 +25,8 @@ struct TSTree {
 #endif
   TSRange *included_ranges;
   unsigned included_range_count;
+  // Unique among all trees of the process; the path cache of ts_node_parent belongs to one.
+  uint32_t id;
 };
 
 TSTree *ts_tree_new(Subtree root, const TSLanguage *language, const TSRange *included_ranges, unsigned included_range_count);

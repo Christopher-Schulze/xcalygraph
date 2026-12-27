@@ -544,15 +544,57 @@ TSStateId ts_node_next_parse_state(TSNode self) {
   return ts_language_next_state(language, state, symbol);
 }
 
+// The nodes from the root to the last parent that was asked for. A walk upwards asks for a chain
+// of parents and neighbours ask for the same one, so most walks start close to their end.
+#define PARENT_PATH_LENGTH 128
+#if defined(_MSC_VER) && !defined(__clang__)
+#define THREAD_LOCAL __declspec(thread)
+#else
+#define THREAD_LOCAL _Thread_local
+#endif
+static THREAD_LOCAL struct {
+  uint32_t tree;
+  uint32_t length;
+  TSNode nodes[PARENT_PATH_LENGTH];
+} parent_path;
+
 TSNode ts_node_parent(TSNode self) {
   TSNode node = ts_tree_root_node(self.tree);
   if (node.id == self.id) return ts_node__null();
+
+  uint32_t length = 0;
+  uint32_t start_byte = ts_node_start_byte(self);
+  uint32_t end_byte = ts_node_end_byte(self);
+  // An empty node can stand at the edge of several others, so its walk starts at the root.
+  if (parent_path.tree == self.tree->id && start_byte < end_byte) {
+    for (uint32_t i = parent_path.length; i > 0; i--) {
+      TSNode known = parent_path.nodes[i - 1];
+      if (known.id == self.id && i > 1) return parent_path.nodes[i - 2];
+      uint32_t known_start = ts_node_start_byte(known);
+      uint32_t known_end = ts_node_end_byte(known);
+      if (
+        known_start <= start_byte && end_byte <= known_end &&
+        end_byte - start_byte < known_end - known_start
+      ) {
+        node = known;
+        length = i;
+        break;
+      }
+    }
+  }
+  if (length == 0) {
+    parent_path.tree = self.tree->id;
+    parent_path.nodes[0] = node;
+    length = 1;
+  }
 
   while (true) {
     TSNode next_node = ts_node_child_with_descendant(node, self);
     if (next_node.id == self.id || ts_node_is_null(next_node)) break;
     node = next_node;
+    if (length < PARENT_PATH_LENGTH) parent_path.nodes[length++] = node;
   }
+  parent_path.length = length;
 
   return node;
 }

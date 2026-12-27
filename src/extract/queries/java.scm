@@ -25,10 +25,13 @@
 (import_declaration) @import.tree @import
 
 (superclass (type_identifier) @name) @reference.inherit
-(superclass (scoped_type_identifier (_) @qualifier . (type_identifier) @name .)) @reference.inherit
-(super_interfaces (type_list (scoped_type_identifier (_) @qualifier . (type_identifier) @name .))) @reference.implement
-(super_interfaces (type_list (generic_type (scoped_type_identifier (_) @qualifier . (type_identifier) @name .)))) @reference.implement
+(superclass (scoped_type_identifier . (_) @qualifier (type_identifier) @name .)) @reference.inherit
+(super_interfaces (type_list (scoped_type_identifier . (_) @qualifier (type_identifier) @name .))) @reference.implement
+(super_interfaces (type_list (generic_type (scoped_type_identifier . (_) @qualifier (type_identifier) @name .)))) @reference.implement
 (superclass (generic_type (type_identifier) @name)) @reference.inherit
+(superclass (generic_type (scoped_type_identifier . (_) @qualifier (type_identifier) @name .))) @reference.inherit
+(extends_interfaces (type_list (scoped_type_identifier . (_) @qualifier (type_identifier) @name .))) @reference.inherit
+(extends_interfaces (type_list (generic_type (scoped_type_identifier . (_) @qualifier (type_identifier) @name .)))) @reference.inherit
 (super_interfaces (type_list (type_identifier) @name)) @reference.implement
 (super_interfaces (type_list (generic_type (type_identifier) @name))) @reference.implement
 (extends_interfaces (type_list (type_identifier) @name)) @reference.inherit
@@ -38,11 +41,11 @@
 (method_invocation object: (_) @qualifier name: (identifier) @name) @reference.call
 (object_creation_expression type: (type_identifier) @name) @reference.call
 (object_creation_expression type: (generic_type (type_identifier) @name)) @reference.call
-(method_reference (_) @qualifier (identifier) @name .) @reference.call
+(method_reference . (_) @qualifier (identifier) @name .) @reference.call
 (type_identifier) @name @reference.type
 (marker_annotation name: (identifier) @name) @reference.type
 (annotation name: (identifier) @name) @reference.type
-(scoped_type_identifier (_) @qualifier . (type_identifier) @name .) @reference.type
+(scoped_type_identifier . (_) @qualifier (type_identifier) @name .) @reference.type
 
 (formal_parameter type: (_) @binding.type name: (identifier) @binding.name) @binding
 (local_variable_declaration

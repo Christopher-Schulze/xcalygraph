@@ -310,7 +310,7 @@ TypeScript interface cards include direct identifier-named properties, with vali
 
 ### Reading without the grammar
 
-A hand-written token reader (`src/extract/fast/`) reads a file first. It gives the facts of the tree-sitter engine or gives the whole file up, and the engine reads that file instead. A differential test compares both on fixtures, on mutated fixtures and on public corpora; `probe_js_bails_applications` groups what the TypeScript reader gives up by its cause.
+A hand-written token reader (`src/extract/fast/`) reads a file first. It gives the facts of the tree-sitter engine or gives the whole file up, and the engine reads that file instead. A differential test compares both on fixtures, on mutated fixtures and on public corpora; `probe_js_bails_applications` groups what the TypeScript reader gives up by its cause, and `probe_projects` prints for the projects under `READER_PROBE_ROOT` the bytes read, every difference and the place where a file was given up.
 
 JSX is part of the TypeScript and JavaScript lexer (`Lexer::new_ts`), so every token-based reader (types of locals, routes, guards, JSON fields, commands) sees elements as elements. An apostrophe, a backtick or `//` in the text of an element is text. The `<` in front of an operand opens an element in these cases:
 
@@ -332,13 +332,17 @@ Share of source bytes read without the grammar, measured 2026-12-27 (files above
 | vscode, `.ts` and `.js` | 15,939 | 98 % | `declare module`, comments in front of a separator, `import x = require()` |
 | material-ui, all scripts (unseen) | 14,807 | 97 % | `declare module`, names such as `as` |
 | excalidraw, `.ts` and `.tsx` (unseen) | 818 | 95 % | `declare global` |
-| Java (zookeeper, gson, retrofit) | | 14 % | validation of types, casts and annotations |
+| Java: kafka, guava, zookeeper, gson, retrofit (118.9 MB; guava and kafka unseen) | 11,247 | 99.99 % | templates such as `int MAJOR=${version};`, which are no Java |
 | Kotlin (ktor, kotlinpoet, retrofit) | | 10 % | |
 | Swift (Alamofire, Kingfisher) | | 2 % | |
 | Ruby (puma, sidekiq) | | 6 % | |
 | Erlang (rebar3, cowboy) | | 6 % | |
 | C (redis, libuv) | | 31 % | |
 | C++ (leveldb, headers of redis) | | 25 % | |
+
+The Java reader (`src/extract/fast/java.rs`) is a parser by recursive descent over the tokens: declarations, statements and expressions, casts and lambdas decided by looking ahead, text blocks, records, switch rules and patterns, modules. Two forms go to the engine: record patterns (`case Pair(int a, int b)`) and sources that are not valid. The grammar rejects `@Nullable Object @Nullable ... names`; the reader takes it.
+
+The engine asks tree-sitter for the parent of a node very often, and tree-sitter answers by walking down from the root. The vendored copy keeps the last path per thread and starts at the deepest node around the target (`vendor/tree-sitter/src/node.c`). Measured 2026-12-27 on six languages, the part of the engine behind the parser needs 11 % (Java) to 24 % (Ruby) less time.
 
 A given-up file costs time only: the grammar reads 1 to 2 MB/s per core, a token reader 6 to 9.
 
