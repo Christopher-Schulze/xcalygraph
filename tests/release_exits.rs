@@ -586,3 +586,69 @@ fn csharp_exits_follow_using_and_awaited_calls() -> TestResult {
     }
     Ok(())
 }
+
+fn cpp(body: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let source = format!(
+        "static Node *shown(Tree *t) {{\n\treturn static_cast<Node *>(tree_get(t));\n}}\n\nint run(const char *p, int n) {{\n{body}}}\n"
+    );
+    rows("app.cpp", &source, "run", &[])
+}
+
+#[test]
+fn cpp_exits_follow_new_delete_throw_and_catch() -> TestResult {
+    let node = "\tauto *node = new Node(n);\n";
+    let pairs = [
+        (
+            format!("{node}\tif (n < 0)\n\t\tthrow Error(p);\n\tdelete node;\n\treturn 0;\n"),
+            &["release node", "open :8 if :7 (n < 0)", "released :10"][..],
+            format!("{node}\tif (n < 0) {{\n\t\tdelete node;\n\t\tthrow Error(p);\n\t}}\n\tdelete node;\n\treturn 0;\n"),
+        ),
+        // A handler that comes back without the release.
+        (
+            format!("{node}\ttry {{\n\t\tload(p);\n\t}} catch (const Error &e) {{\n\t\treturn -1;\n\t}}\n\tdelete node;\n\treturn 0;\n"),
+            &["open :10"][..],
+            format!("{node}\ttry {{\n\t\tload(p);\n\t}} catch (const Error &e) {{\n\t\tdelete node;\n\t\treturn -1;\n\t}}\n\tdelete node;\n\treturn 0;\n"),
+        ),
+        (
+            "\tauto *b = static_cast<char *>(std::malloc(n));\n\tif (auto k = size(p); k > 2)\n\t\treturn 1;\n\tstd::free(b);\n\treturn 0;\n".to_owned(),
+            &["release b", "open :8 if :7 (auto k = size(p); k > 2)"][..],
+            "\tauto *b = static_cast<char *>(std::malloc(n));\n\tif (auto k = size(p); k > 2) {\n\t\tstd::free(b);\n\t\treturn 1;\n\t}\n\tstd::free(b);\n\treturn 0;\n".to_owned(),
+        ),
+        (
+            "\tmutex_.lock();\n\tif (n < 0)\n\t\treturn 1;\n\tmutex_.unlock();\n\treturn 0;\n".to_owned(),
+            &["release mutex_", "open :8 if :7 (n < 0)"][..],
+            "\tmutex_.lock();\n\tif (n < 0) {\n\t\tmutex_.unlock();\n\t\treturn 1;\n\t}\n\tmutex_.unlock();\n\treturn 0;\n".to_owned(),
+        ),
+    ];
+    for (open, pieces, repaired) in pairs {
+        expect(&cpp(&open)?, pieces).map_err(|error| format!("{open}: {error}"))?;
+        expect(&cpp(&repaired)?, &[]).map_err(|error| format!("{repaired}: {error}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cpp_values_with_an_owner_give_no_finding() -> TestResult {
+    let node = "\tauto *node = new Node(n);\n";
+    let rest = "\tif (n < 0)\n\t\treturn 1;\n\tdelete node;\n\treturn 0;\n";
+    for body in [
+        // Handed to an object that can own it.
+        format!("{node}\tstd::unique_ptr<Node> owner(node);\n{rest}"),
+        format!("{node}\tlist.push_back(std::move(node));\n{rest}"),
+        format!("{node}\tauto done = [&] {{ delete node; }};\n{rest}"),
+        // Shown by a view, by a function of this file, or built in a given place.
+        format!("\tauto *node = view->current();\n{rest}"),
+        format!("\tauto *node = shown(tree);\n{rest}"),
+        format!("\tauto *node = new (place) Node(n);\n{rest}"),
+        // An object by value ends with its scope, a guard gives its lock back.
+        "\tauto name = normalize(p);\n\tif (n < 0)\n\t\treturn 1;\n\tdelete_file(name);\n\treturn 0;\n".to_owned(),
+        "\tstd::unique_lock guard(mutex_, std::defer_lock);\n\tguard.lock();\n\tif (n < 0)\n\t\treturn 1;\n\tguard.unlock();\n\treturn 0;\n".to_owned(),
+        // The caller can hold the lock.
+        "\tif (n > 0)\n\t\tmutex_.lock();\n\tmutex_.unlock();\n\tif (p)\n\t\tmutex_.lock();\n\treturn 0;\n".to_owned(),
+        // The answer whether there is a descriptor waits in a variable.
+        "\tint fd;\n\tbool again;\n\tdo {\n\t\tfd = accept(n);\n\t\tagain = fd == -1 && errno == EINTR;\n\t} while (again);\n\tclose(fd);\n\treturn 0;\n".to_owned(),
+    ] {
+        expect(&cpp(&body)?, &[]).map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}

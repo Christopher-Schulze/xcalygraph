@@ -1,8 +1,11 @@
-//! C: a function that takes the resource as its argument releases it (`fclose(f)`), locks come in
+//! C and C++: a function that takes the resource as its argument releases it (`fclose(f)`), locks come in
 //! pairs, and a forward `goto` runs the clean-up behind its label. Such a jump is read as a copy
 //! of that part, so an exit names the jump that led there.
 
-use super::{Fact, Facts, Function, Known, NIL, Op, Operand, SET, Site, Var, both, either};
+use super::{
+    ERROR, Fact, Facts, Function, Handler, Known, NIL, Op, Operand, SET, Site, Var, both, either,
+};
+use crate::domain::filetype::FileType;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -116,8 +119,75 @@ const MEASURES: [&str; 12] = [
 /// Marks of a declaration that the compiler cleans up at the end of its scope.
 const SCOPED: [&str; 5] = ["cleanup", "_autofree", "_autoptr", "_auto(", "__free("];
 
+/// The file of the function, where its callees can stand too.
+#[derive(Clone, Copy)]
+pub(super) struct File<'s> {
+    pub path: &'s str,
+    pub source: &'s str,
+    pub language: FileType,
+}
+
+impl File<'_> {
+    /// A function of this file that only shows what something else keeps: every value it returns
+    /// is a part, a lookup or nothing.
+    fn shows(&self, name: &str) -> bool {
+        let finder = memchr::memmem::Finder::new(name);
+        let body = finder.find_iter(self.source.as_bytes()).find_map(|at| {
+            let before = self.source[..at].chars().next_back()?;
+            let rest = &self.source[at..];
+            let list = &rest[name.len()..];
+            if !before.is_whitespace() && !"*&:".contains(before) || !list.starts_with('(') {
+                return None;
+            }
+            // Its own line follows the type, and its end stands in the first column.
+            let open = list.find('{')?;
+            let end = open + list[open..].find("\n}")? + 2;
+            (!list[..open].contains([';', '='])).then(|| &rest[..name.len() + end])
+        });
+        let Some(code) = body.map(|body| format!("int {body}")) else {
+            return false;
+        };
+        let Some(tree) = super::super::local::parse(self.path, &code, self.language) else {
+            return false;
+        };
+        let mut shows = false;
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "return_statement" {
+                let Some(value) = named(node).into_iter().next().map(bare) else {
+                    continue;
+                };
+                let text = &code[value.byte_range()];
+                let value = if value.kind() == "call_expression" && text.contains("_cast<") {
+                    value
+                        .child_by_field_name("arguments")
+                        .and_then(|arguments| arguments.named_child(0))
+                        .map_or(value, bare)
+                } else {
+                    value
+                };
+                let part = match value.kind() {
+                    "field_expression" | "subscript_expression" | "pointer_expression" => true,
+                    "call_expression" => value
+                        .child_by_field_name("function")
+                        .is_some_and(|function| is_lookup(&code[function.byte_range()])),
+                    _ => false,
+                };
+                if part {
+                    shows = true;
+                } else if !is_failure(text) {
+                    return false;
+                }
+            }
+            stack.extend(named(node));
+        }
+        shows
+    }
+}
+
 struct Lower<'s, 't> {
     source: &'s str,
+    file: File<'s>,
     /// Names of the variables that the function releases.
     keys: HashSet<&'s str>,
     /// Lock operands that the function unlocks, by the name of the pair and the operand.
@@ -142,6 +212,8 @@ struct Lower<'s, 't> {
     handed: HashMap<usize, Vec<Var>>,
     /// Hand-offs per side of the test on the status of a call.
     sides: HashMap<(usize, bool), usize>,
+    /// Depth of `try` blocks. Outside of them an exception is no exit that the walk follows.
+    guarded: usize,
     /// The jump whose clean-up is being read.
     jump: Option<Node<'t>>,
     out: Function<'t>,
@@ -158,7 +230,8 @@ fn bare(mut node: Node<'_>) -> Node<'_> {
     loop {
         let inner = match node.kind() {
             "parenthesized_expression" => named(node).into_iter().next(),
-            "cast_expression" => node.child_by_field_name("value"),
+            // C++ can declare something in front of its test: `if (auto n = size(); n > 2)`.
+            "cast_expression" | "condition_clause" => node.child_by_field_name("value"),
             _ => None,
         };
         match inner {
@@ -166,6 +239,12 @@ fn bare(mut node: Node<'_>) -> Node<'_> {
             None => return node,
         }
     }
+}
+
+/// `open(p)`, `new Node(p)`; `new (place) Node` takes no memory.
+fn creates(node: Node<'_>) -> bool {
+    node.kind() == "call_expression"
+        || node.kind() == "new_expression" && node.child_by_field_name("placement").is_none()
 }
 
 /// Lowercase words of `ZSTD_freeCCtx` and `g_object_unref`.
@@ -274,10 +353,12 @@ pub(super) fn lower<'t>(
     function: Node<'t>,
     source: &'t str,
     known: &'t Known,
+    file: File<'t>,
 ) -> Option<Function<'t>> {
     let body = function.child_by_field_name("body")?;
     let mut lower = Lower {
         source,
+        file,
         keys: HashSet::new(),
         locks: HashSet::new(),
         vars: HashMap::new(),
@@ -292,6 +373,7 @@ pub(super) fn lower<'t>(
         pending: HashMap::new(),
         handed: HashMap::new(),
         sides: HashMap::new(),
+        guarded: 0,
         jump: None,
         out: Function {
             careful: true,
@@ -321,8 +403,26 @@ impl<'t> Lower<'t, 't> {
     }
 
     fn name(&self, call: Node<'_>) -> Option<&'t str> {
-        let function = call.child_by_field_name("function")?;
+        let mut function = call.child_by_field_name("function")?;
+        // `std::free`, `make<T>`
+        while let "qualified_identifier" | "template_function" = function.kind() {
+            function = function.child_by_field_name("name")?;
+        }
         (function.kind() == "identifier").then(|| self.text(function))
+    }
+
+    /// Without parentheses and casts, `static_cast<char *>(block)` included.
+    fn bare<'n>(&self, node: Node<'n>) -> Node<'n> {
+        let mut node = bare(node);
+        while node.kind() == "call_expression"
+            && self.name(node).is_some_and(|name| name.ends_with("_cast"))
+            && let Some(inner) = node
+                .child_by_field_name("arguments")
+                .and_then(|arguments| arguments.named_child(0))
+        {
+            node = bare(inner);
+        }
+        node
     }
 
     /// What the function gives back by itself.
@@ -333,6 +433,13 @@ impl<'t> Lower<'t, 't> {
         let mut stack = vec![body];
         while let Some(node) = stack.pop() {
             match node.kind() {
+                // It runs at another time.
+                "lambda_expression" => continue,
+                "delete_expression" => {
+                    if let Some(operand) = self.released(node) {
+                        self.keys.insert(self.text(operand));
+                    }
+                }
                 "call_expression" => {
                     if let Some(operand) = self.released(node) {
                         self.keys.insert(self.text(operand));
@@ -341,7 +448,11 @@ impl<'t> Lower<'t, 't> {
                         self.locks.insert((pair, operand));
                     }
                     if self.name(node).is_some_and(|name| name.contains("realloc")) {
-                        resized.extend(self.arguments(node).first().map(|p| self.text(bare(*p))));
+                        resized.extend(
+                            self.arguments(node)
+                                .first()
+                                .map(|p| self.text(self.bare(*p))),
+                        );
                     }
                 }
                 "declaration" => {
@@ -349,12 +460,19 @@ impl<'t> Lower<'t, 't> {
                     let measures = node
                         .child_by_field_name("type")
                         .is_some_and(|kind| self.measures(kind));
+                    // An object of C++ by value has a destructor.
+                    let class = self.file.language == FileType::Cpp
+                        && node
+                            .child_by_field_name("type")
+                            .is_some_and(|kind| self.is_class(kind));
                     let kept = SCOPED.iter().any(|mark| text.contains(mark))
                         || text.starts_with("static ");
                     for part in named(node) {
                         let Some(name) = declared(part) else {
                             continue;
                         };
+                        let value = part.child_by_field_name("value");
+                        let made = value.is_some_and(|value| value.kind() == "new_expression");
                         // `char *name` points to something, `char name` does not.
                         let direct = match part.kind() {
                             "init_declarator" => part
@@ -362,7 +480,9 @@ impl<'t> Lower<'t, 't> {
                                 .is_some_and(|inner| inner.kind() == "identifier"),
                             kind => kind == "identifier",
                         };
-                        if kept || measures && direct {
+                        // `Lock guard(mutex)` is read as a function.
+                        let object = part.kind() == "function_declarator";
+                        if kept || object || (measures || class && !made) && direct {
                             scoped.insert(self.text(name));
                         } else {
                             local.insert(self.text(name));
@@ -373,11 +493,24 @@ impl<'t> Lower<'t, 't> {
             }
             stack.extend(node.named_children(&mut node.walk()));
         }
+        // `std::unique_lock guard(mutex)` gives itself back.
+        self.locks.retain(|(pair, operand)| {
+            !pair.starts_with('.') || !local.contains(operand) && !scoped.contains(operand)
+        });
         // What the function did not declare outlives it. A block that `realloc` moves changes its
         // name on success only.
         self.keys.retain(|name| {
             local.contains(name) && !scoped.contains(name) && !resized.contains(name)
         });
+    }
+
+    /// `std::string`, `Slice`, `auto`, but not `FILE`, `HANDLE` or `socket_t`.
+    fn is_class(&self, kind: Node<'_>) -> bool {
+        let name = self.text(kind);
+        kind.kind() != "primitive_type"
+            && kind.kind() != "sized_type_specifier"
+            && !name.ends_with("_t")
+            && name.contains(|ch: char| ch.is_ascii_lowercase())
     }
 
     fn measures(&self, kind: Node<'_>) -> bool {
@@ -403,15 +536,19 @@ impl<'t> Lower<'t, 't> {
     /// The variable that a call gives back: `fclose(f)`, `av_freep(&p)`. With several variables
     /// the call does not say which.
     fn released(&self, call: Node<'t>) -> Option<Node<'t>> {
+        if call.kind() == "delete_expression" {
+            let operand = self.bare(named(call).into_iter().last()?);
+            return (operand.kind() == "identifier").then_some(operand);
+        }
         let name = self.name(call)?;
         if !is_release(name) || lock_pair(name).is_some() {
             return None;
         }
         let mut operands = self.arguments(call).into_iter().filter_map(|argument| {
-            let argument = bare(argument);
+            let argument = self.bare(argument);
             let inner = match argument.kind() {
                 "pointer_expression" if self.text(argument).starts_with('&') => {
-                    bare(argument.child_by_field_name("argument")?)
+                    self.bare(argument.child_by_field_name("argument")?)
                 }
                 _ => argument,
             };
@@ -422,6 +559,25 @@ impl<'t> Lower<'t, 't> {
     }
 
     fn lock(&self, call: Node<'t>) -> Option<(String, bool, &'t str)> {
+        // A result that somebody reads says whether the lock was taken.
+        let alone = call
+            .parent()
+            .is_some_and(|parent| parent.kind() == "expression_statement");
+        // `mutex.lock()`
+        if let Some(function) = call.child_by_field_name("function")
+            && function.kind() == "field_expression"
+        {
+            let (pair, locks) = match self.text(function.child_by_field_name("field")?) {
+                "lock" | "Lock" => (".", true),
+                "unlock" | "Unlock" => (".", false),
+                "lock_shared" => (".shared", true),
+                "unlock_shared" => (".shared", false),
+                _ => return None,
+            };
+            let operand = self.text(function.child_by_field_name("argument")?);
+            let whole = self.arguments(call).is_empty() && (alone || !locks);
+            return whole.then(|| (pair.to_owned(), locks, operand));
+        }
         let name = self.name(call)?;
         let (pair, locks) = lock_pair(name)?;
         let arguments = self.arguments(call);
@@ -436,17 +592,22 @@ impl<'t> Lower<'t, 't> {
             (None, [operand]) => self.text(*operand),
             (None, []) => name.trim_end_matches("_lock").trim_end_matches("_unlock"),
         };
-        // A result that somebody reads says whether the lock was taken.
-        let taken = !locks
-            || call
-                .parent()
-                .is_some_and(|parent| parent.kind() == "expression_statement");
-        taken.then_some((pair, locks, operand))
+        (alone || !locks).then_some((pair, locks, operand))
     }
 
     /// The result of the call can belong to the caller.
     fn gives(&self, call: Node<'t>) -> bool {
-        self.name(call).is_none_or(|name| !is_lookup(name))
+        // `view->current()` shows what the view keeps, `factory->create()` does not.
+        if let Some(function) = call.child_by_field_name("function")
+            && function.kind() == "field_expression"
+            && let Some(field) = function.child_by_field_name("field")
+        {
+            return words(self.text(field)).iter().any(|word| {
+                CREATES.contains(&word.as_str()) || word == "take" || word == "release"
+            });
+        }
+        self.name(call)
+            .is_none_or(|name| !is_lookup(name) && !self.file.shows(name))
     }
 
     fn declare(&mut self, name: &'t str) -> usize {
@@ -481,7 +642,7 @@ impl<'t> Lower<'t, 't> {
 
     /// The variable of an expression that is nothing but one of the followed names.
     fn followed(&mut self, node: Node<'t>) -> Option<Var> {
-        let node = bare(node);
+        let node = self.bare(node);
         let name = self.text(node);
         (node.kind() == "identifier" && self.keys.contains(name)).then(|| self.var(name))
     }
@@ -539,6 +700,41 @@ impl<'t> Lower<'t, 't> {
                 }
             }
             "call_expression" => self.call(node, ops)?,
+            "delete_expression" => {
+                match self
+                    .released(node)
+                    .and_then(|operand| self.followed(operand))
+                {
+                    Some(var) => ops.push(Op::Release(var, node)),
+                    None => {
+                        for part in named(node) {
+                            self.value(part, node, ops)?;
+                        }
+                    }
+                }
+            }
+            "new_expression" => {
+                for argument in self.arguments(node) {
+                    self.value(argument, node, ops)?;
+                }
+                self.throws(node, ops);
+            }
+            "lambda_expression" => {
+                let mut stack = named(node);
+                while let Some(part) = stack.pop() {
+                    if let Some(var) = self.followed(part) {
+                        self.pass(var, node, ops);
+                    }
+                    stack.extend(named(part));
+                }
+            }
+            // `if (FILE *file = open(path))`
+            "declaration" => {
+                let name = node.child_by_field_name("declarator").and_then(declared);
+                if let (Some(name), Some(value)) = (name, node.child_by_field_name("value")) {
+                    self.bind(node, name, value, ops)?;
+                }
+            }
             "assignment_expression" => {
                 let left = node.child_by_field_name("left")?;
                 let right = node.child_by_field_name("right")?;
@@ -552,7 +748,7 @@ impl<'t> Lower<'t, 't> {
                     self.value(right, node, ops)?;
                     // `loop->heap = heap = alloc()`
                     if left.kind() != "identifier"
-                        && bare(right).kind() == "assignment_expression"
+                        && self.bare(right).kind() == "assignment_expression"
                         && let Some(var) = self.tested(right)
                     {
                         self.pass(var, node, ops);
@@ -561,12 +757,12 @@ impl<'t> Lower<'t, 't> {
             }
             // Reading through a pointer or comparing it hands nothing over.
             "field_expression" | "subscript_expression" | "pointer_expression" => {
-                let inner = bare(node.child_by_field_name("argument")?);
+                let inner = self.bare(node.child_by_field_name("argument")?);
                 if self.text(node).starts_with('&') {
                     // Whoever has the address of a part can reach and release the whole.
                     let mut root = inner;
                     while let "field_expression" | "subscript_expression" = root.kind() {
-                        root = bare(root.child_by_field_name("argument")?);
+                        root = self.bare(root.child_by_field_name("argument")?);
                     }
                     if let Some(var) = self.followed(root) {
                         self.pass(var, node, ops);
@@ -585,15 +781,22 @@ impl<'t> Lower<'t, 't> {
                 }
             }
             "binary_expression" | "unary_expression" | "update_expression" => {
+                // `failed = fd == -1`: a later test of `failed` asks for the value.
+                let kept = matches!(witness.kind(), "init_declarator" | "assignment_expression");
+                if kept
+                    && let Some(var) = named(node).into_iter().find_map(|part| self.tested(part))
+                {
+                    self.hand(var, (node, false), ops);
+                }
                 for part in named(node) {
-                    if bare(part).kind() != "identifier" {
-                        self.value(part, node, ops)?;
+                    if self.bare(part).kind() != "identifier" {
+                        self.value(part, if kept { witness } else { node }, ops)?;
                     }
                 }
             }
             "conditional_expression" => {
                 let test = node.child_by_field_name("condition")?;
-                if bare(test).kind() != "identifier" {
+                if self.bare(test).kind() != "identifier" {
                     self.value(test, node, ops)?;
                 }
                 for part in ["consequence", "alternative"] {
@@ -641,16 +844,30 @@ impl<'t> Lower<'t, 't> {
             self.value(function, call, ops)?;
         }
         let library = self.name(call).is_some_and(is_library);
+        // `std::move(p)` is the value itself on its way to another owner.
+        let moves = matches!(self.name(call), Some("move" | "forward" | "exchange"));
         for argument in self.arguments(call) {
-            let nested = bare(argument).kind() == "call_expression";
-            if released.is_none() && !library || nested {
+            let nested = self.bare(argument).kind() == "call_expression";
+            if moves && let Some(var) = self.followed(argument) {
+                self.hand(var, (call, false), ops);
+            } else if released.is_none() && !library || nested {
                 self.value(argument, call, ops)?;
             }
         }
         if let Some(var) = released {
             ops.push(Op::Release(var, call));
         }
+        if !library {
+            self.throws(call, ops);
+        }
         Some(())
+    }
+
+    /// Inside `try` a call can lead to the handlers.
+    fn throws(&self, call: Node<'t>, ops: &mut Vec<Op<'t>>) {
+        if self.guarded > 0 {
+            ops.push(Op::Throw(call, ERROR));
+        }
     }
 
     fn acquire(&mut self, var: Var, node: Node<'t>, call: Option<Node<'t>>, ops: &mut Vec<Op<'t>>) {
@@ -675,7 +892,7 @@ impl<'t> Lower<'t, 't> {
         ops.push(Op::Acquire(at));
         self.fresh = call.map(|call| {
             // `open(in, &status)`: with the sign, for what the call itself writes.
-            let arguments = self.arguments(call).into_iter().map(bare);
+            let arguments = self.arguments(call).into_iter().map(|node| self.bare(node));
             let names = arguments.filter(|argument| {
                 argument.kind() == "identifier" || self.text(*argument).starts_with('&')
             });
@@ -694,7 +911,7 @@ impl<'t> Lower<'t, 't> {
         ops: &mut Vec<Op<'t>>,
     ) -> Option<()> {
         self.value(value, node, ops)?;
-        let inner = bare(value);
+        let inner = self.bare(value);
         self.remember(target, inner);
         self.aliases.remove(self.text(target));
         if inner.kind() == "assignment_expression"
@@ -705,11 +922,11 @@ impl<'t> Lower<'t, 't> {
         let Some(var) = self.followed(target) else {
             return Some(());
         };
-        let call = (inner.kind() == "call_expression").then_some(inner);
+        let call = Some(inner).filter(|inner| creates(*inner));
         // `list = push(list, x)` keeps one responsibility under one name.
         let continues = call.is_some_and(|call| {
             self.arguments(call).iter().any(|argument| {
-                let argument = self.text(bare(*argument)).trim_start_matches('&');
+                let argument = self.text(self.bare(*argument)).trim_start_matches('&');
                 argument == self.text(target)
             })
         });
@@ -726,9 +943,11 @@ impl<'t> Lower<'t, 't> {
 
     /// The followed variable that a test looks at; `(p = open())` tests `p`.
     fn tested(&mut self, node: Node<'t>) -> Option<Var> {
-        let mut node = bare(node);
+        let mut node = self.bare(node);
         if node.kind() == "assignment_expression" {
-            node = bare(node.child_by_field_name("left")?);
+            node = self.bare(node.child_by_field_name("left")?);
+        } else if node.kind() == "declaration" {
+            node = node.child_by_field_name("declarator").and_then(declared)?;
         }
         self.followed(node)
             .or_else(|| self.aliases.get(self.text(node)).copied())
@@ -736,7 +955,7 @@ impl<'t> Lower<'t, 't> {
 
     fn facts(&mut self, test: Node<'t>) -> (Facts, Facts) {
         let unknown = || (vec![Vec::new()], vec![Vec::new()]);
-        let test = bare(test);
+        let test = self.bare(test);
         let present = |var| {
             (
                 vec![vec![Fact::Var(var, SET)]],
@@ -744,7 +963,7 @@ impl<'t> Lower<'t, 't> {
             )
         };
         match test.kind() {
-            "identifier" | "assignment_expression" => {
+            "identifier" | "assignment_expression" | "declaration" => {
                 self.tested(test).map_or_else(unknown, present)
             }
             "unary_expression" if self.text(test).starts_with('!') => {
@@ -790,7 +1009,7 @@ impl<'t> Lower<'t, 't> {
                         None => return unknown(),
                     },
                 };
-                let value = self.text(bare(value));
+                let value = self.text(self.bare(value));
                 let failure = is_failure(value);
                 let (yes, no) = present(var);
                 match (operator.kind(), turned) {
@@ -810,7 +1029,7 @@ impl<'t> Lower<'t, 't> {
 
     /// A followed variable that the test compares with anything but a failure.
     fn compared(&mut self, test: Node<'t>) -> Option<Var> {
-        let test = bare(test);
+        let test = self.bare(test);
         if test.kind() != "binary_expression" {
             return None;
         }
@@ -823,7 +1042,7 @@ impl<'t> Lower<'t, 't> {
                     Some(var) => (var, right),
                     None => (self.tested(right)?, left),
                 };
-                let value = bare(value);
+                let value = self.bare(value);
                 (matches!(value.kind(), "identifier" | "field_expression")
                     && !is_failure(self.text(value)))
                 .then_some(var)
@@ -879,7 +1098,7 @@ impl<'t> Lower<'t, 't> {
         other: &dyn Fn(&mut Self) -> Option<Vec<Op<'t>>>,
         ops: &mut Vec<Op<'t>>,
     ) -> Option<()> {
-        let inner = bare(test);
+        let inner = self.bare(test);
         let fresh = self.fresh.clone();
         if inner.kind() == "binary_expression"
             && let Some(operator) = inner.child_by_field_name("operator")
@@ -938,7 +1157,7 @@ impl<'t> Lower<'t, 't> {
     /// The side of a test on which a call has surely failed: `rc < 0`, `f(p) != X_OK`. A bare
     /// number does not say which value is the good one.
     fn failing(&self, test: Node<'t>) -> Option<bool> {
-        let test = bare(test);
+        let test = self.bare(test);
         if test.kind() == "call_expression"
             && self.name(test).is_some_and(|name| HINTS.contains(&name))
         {
@@ -948,7 +1167,7 @@ impl<'t> Lower<'t, 't> {
             return None;
         }
         let left = test.child_by_field_name("left")?;
-        let value = self.text(bare(test.child_by_field_name("right")?));
+        let value = self.text(self.bare(test.child_by_field_name("right")?));
         let good = value.ends_with("OK") || value.ends_with("SUCCESS");
         let bad = is_failure(value) && value != "0";
         match test.child_by_field_name("operator")?.kind() {
@@ -1010,6 +1229,44 @@ impl<'t> Lower<'t, 't> {
         })
     }
 
+    /// `Closer closer(file);`: the arguments look like the types of parameters.
+    fn construct(&mut self, object: Node<'t>, ops: &mut Vec<Op<'t>>) {
+        let mut stack: Vec<_> = object
+            .child_by_field_name("parameters")
+            .into_iter()
+            .collect();
+        while let Some(node) = stack.pop() {
+            let name = self.text(node);
+            if matches!(node.kind(), "type_identifier" | "identifier") && self.keys.contains(name) {
+                let var = self.var(name);
+                self.hand(var, (object, false), ops);
+            }
+            stack.extend(named(node));
+        }
+    }
+
+    /// A declaration with a value, which is evaluated before the name exists.
+    fn bind(
+        &mut self,
+        node: Node<'t>,
+        name: Node<'t>,
+        value: Node<'t>,
+        ops: &mut Vec<Op<'t>>,
+    ) -> Option<()> {
+        self.value(value, node, ops)?;
+        self.declare(self.text(name));
+        let value = self.bare(value);
+        if !self.keys.contains(self.text(name)) {
+            self.remember(name, value);
+        } else if let Some(var) = self.followed(name)
+            && creates(value)
+            && self.gives(value)
+        {
+            self.acquire(var, node, Some(value), ops);
+        }
+        Some(())
+    }
+
     fn statement(&mut self, node: Node<'t>, ops: &mut Vec<Op<'t>>) -> Option<()> {
         if node.kind() != "if_statement" {
             self.fresh = None;
@@ -1024,26 +1281,14 @@ impl<'t> Lower<'t, 't> {
                     let Some(name) = declared(part) else {
                         continue;
                     };
+                    if part.kind() == "function_declarator" {
+                        self.construct(part, ops);
+                    }
                     let value = (part.kind() == "init_declarator")
                         .then(|| part.child_by_field_name("value"))
                         .flatten();
                     match value {
-                        // The value is evaluated before the name exists.
-                        Some(value) if self.keys.contains(self.text(name)) => {
-                            self.value(value, part, ops)?;
-                            self.declare(self.text(name));
-                            let call = Some(bare(value)).filter(|v| v.kind() == "call_expression");
-                            if let Some(var) = self.followed(name)
-                                && call.is_some_and(|call| self.gives(call))
-                            {
-                                self.acquire(var, part, call, ops);
-                            }
-                        }
-                        Some(value) => {
-                            self.value(value, part, ops)?;
-                            self.declare(self.text(name));
-                            self.remember(name, bare(value));
-                        }
+                        Some(value) => self.bind(part, name, value, ops)?,
                         None => {
                             self.declare(self.text(name));
                         }
@@ -1055,14 +1300,58 @@ impl<'t> Lower<'t, 't> {
                     return Some(());
                 };
                 self.value(inner, inner, ops)?;
-                if bare(inner).kind() == "call_expression" {
-                    if self.stops(bare(inner)) {
+                if self.bare(inner).kind() == "call_expression" {
+                    if self.stops(self.bare(inner)) {
                         ops.push(Op::Stop);
                     }
-                    self.assured(bare(inner), ops);
+                    self.assured(self.bare(inner), ops);
                 }
             }
-            "return_statement" => self.exit(node, ops)?,
+            "return_statement" | "co_return_statement" => self.exit(node, ops)?,
+            "throw_statement" => {
+                for value in named(node) {
+                    self.value(value, node, ops)?;
+                }
+                ops.push(Op::Raise(node, ERROR));
+            }
+            "try_statement" => {
+                self.guarded += 1;
+                let body = self.block(node.child_by_field_name("body")?)?;
+                self.guarded -= 1;
+                let mut handlers = Vec::new();
+                for clause in named(node) {
+                    if clause.kind() == "catch_clause" {
+                        handlers.push(Handler {
+                            kinds: ERROR,
+                            certain: true,
+                            body: self.block(clause.child_by_field_name("body")?)?,
+                        });
+                    }
+                }
+                ops.push(Op::Try {
+                    body,
+                    handlers,
+                    other: Vec::new(),
+                    finally: Vec::new(),
+                });
+            }
+            "for_range_loop" => {
+                let list = node.child_by_field_name("right")?;
+                self.value(list, node, ops)?;
+                let body = self.within(|lower| {
+                    let name = node.child_by_field_name("declarator").and_then(declared);
+                    if let Some(name) = name {
+                        lower.declare(lower.text(name));
+                    }
+                    lower.block(node.child_by_field_name("body")?)
+                })?;
+                ops.push(Op::Loop {
+                    label: None,
+                    endless: false,
+                    body,
+                    step: Vec::new(),
+                });
+            }
             "goto_statement" => self.jump(node, ops)?,
             "labeled_statement" => {
                 for inner in named(node).into_iter().skip(1) {
@@ -1075,6 +1364,11 @@ impl<'t> Lower<'t, 't> {
                 let test = node.child_by_field_name("condition")?;
                 let then = node.child_by_field_name("consequence")?;
                 let other = node.child_by_field_name("alternative");
+                if let Some(first) = test.child_by_field_name("initializer") {
+                    for part in named(first) {
+                        self.statement(part, ops)?;
+                    }
+                }
                 self.branch(
                     test,
                     &|lower| lower.block(then),
@@ -1244,7 +1538,7 @@ impl<'t> Lower<'t, 't> {
         let body = node.child_by_field_name("body")?;
         let test = node.child_by_field_name("condition");
         let forever = test.is_none_or(|test| {
-            let text = self.text(bare(test));
+            let text = self.text(self.bare(test));
             matches!(text, "1" | "true" | "TRUE")
         });
         let mut inner = Vec::new();
@@ -1253,7 +1547,7 @@ impl<'t> Lower<'t, 't> {
             Some(test) if node.kind() == "do_statement" => {
                 inner = self.block(body)?;
                 // `do { .. } while (0)` runs once.
-                if self.text(bare(test)) == "0" {
+                if self.text(self.bare(test)) == "0" {
                     inner.push(Op::Break(None));
                 } else {
                     self.branch(test, &|_| Some(Vec::new()), &leave, &mut inner)?;
@@ -1332,6 +1626,8 @@ fn declared(mut node: Node<'_>) -> Option<Node<'_>> {
             | "pointer_declarator"
             | "array_declarator"
             | "attributed_declarator"
+            | "reference_declarator"
+            | "function_declarator"
             | "parenthesized_declarator" => node
                 .child_by_field_name("declarator")
                 .or_else(|| named(node).into_iter().next())?,

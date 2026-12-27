@@ -603,6 +603,15 @@ impl<'a, 't> Walk<'a, 't> {
                 }
                 Op::Release(var, node) => {
                     self.repeated(&state, *var, *node);
+                    // Without a test around it this unlock can give up the lock of the caller.
+                    if self.function.careful
+                        && self.each(*var).all(|site| {
+                            self.function.sites[site].lock && state.masks[site] & ABSENT != 0
+                        })
+                        && tests_around(*node).is_empty()
+                    {
+                        self.entered[*var] = true;
+                    }
                     self.release(&mut state, *var, RELEASED);
                 }
                 Op::Defer(var) => self.release(&mut state, *var, DEFERRED),
@@ -1109,6 +1118,7 @@ fn maker<'s>(acquisition: Node<'_>, source: &'s str) -> &'s str {
                 | "method_invocation"
                 | "invocation_expression"
                 | "object_creation_expression"
+                | "new_expression"
         ) {
             return callee(node, source);
         }
@@ -1124,12 +1134,13 @@ const CASES: [&str; 4] = [
     "switch_rule",
     "switch_section",
 ];
-const LOOPS: [&str; 5] = [
+const LOOPS: [&str; 6] = [
     "while_statement",
     "for_statement",
     "do_statement",
     "enhanced_for_statement",
     "foreach_statement",
+    "for_range_loop",
 ];
 
 /// The tests around a node, innermost first, up to its loop.
@@ -1301,7 +1312,14 @@ fn examine<T>(
     }?;
     let end = function.child_by_field_name("body")?;
     let lowered = match language {
-        FileType::C => c::lower(function, code, known),
+        FileType::C | FileType::Cpp => {
+            let file = c::File {
+                path,
+                source,
+                language,
+            };
+            c::lower(function, code, known, file)
+        }
         FileType::CSharp | FileType::Java => managed::lower(function, code, known),
         FileType::Go => go::lower(function, code, known),
         FileType::Python => python::lower(function, code, known),
@@ -1376,7 +1394,7 @@ pub(super) fn write(
     all: bool,
 ) {
     let verbs = match language {
-        FileType::C => &[],
+        FileType::C | FileType::Cpp => &[],
         FileType::CSharp | FileType::Java => managed::RELEASES.as_slice(),
         FileType::Go => go::RELEASES.as_slice(),
         FileType::Python => python::RELEASES.as_slice(),
@@ -1394,7 +1412,8 @@ pub(super) fn write(
     };
     // Most functions name no release; they cost one scan and no parse.
     let released = verbs.iter().any(|verb| body.contains(&verb[1..]))
-        || language == FileType::C && c::may_release(body)
+        || matches!(language, FileType::C | FileType::Cpp) && c::may_release(body)
+        || language == FileType::Cpp && body.contains("delete")
         || language == FileType::Go && body.contains("defer")
         || language == FileType::Python && body.contains("closing(");
     if !released {
