@@ -9,6 +9,7 @@ use super::{Value, Writer};
 use crate::domain::filetype::FileType;
 use tree_sitter::Node;
 
+mod c;
 mod go;
 mod python;
 mod typescript;
@@ -144,6 +145,8 @@ pub(super) struct Function<'t> {
     pub lent: Vec<Var>,
     /// Released operand per variable, as written.
     pub keys: Vec<&'t str>,
+    /// C: a variable takes borrowed values as well, and locks can nest.
+    pub careful: bool,
     pub flags: usize,
     pub defers: usize,
     pub body: Vec<Op<'t>>,
@@ -283,6 +286,8 @@ struct Walk<'a, 't> {
     entered: Vec<bool>,
     /// Variables with a release of their own; equal names can be different variables.
     settled: Vec<bool>,
+    /// Acquisitions that some path releases.
+    given: Vec<bool>,
     /// Releases per instance, true while every visit found it already released.
     again: Vec<(usize, Node<'t>, bool)>,
     lost: Vec<Loss<'t>>,
@@ -354,6 +359,7 @@ impl<'a, 't> Walk<'a, 't> {
         for site in self.each(var) {
             let mask = &mut state.masks[site];
             if *mask & (HELD | DEFERRED | RETURNED) != 0 {
+                self.given[site] = true;
                 self.loans[site] |= state.passes[site];
                 let to = if *mask & RETURNED != 0 {
                     to | CLOSED
@@ -764,6 +770,13 @@ fn guard(exit: Node<'_>, source: &str, first: u32) -> String {
         if parent.child_by_field_name("parameters").is_some() {
             break;
         }
+        // `case 3:` of C, which is no test of its own.
+        if parent.kind() == "case_statement" {
+            let line = first + parent.start_position().row as u32;
+            let head = source[parent.byte_range()].lines().next().unwrap_or("");
+            let head = head.split_once(':').map_or(head, |(head, _)| head);
+            return format!(" if :{line} {}", head.trim());
+        }
         if let Some(test) = parent.child_by_field_name("condition")
             && test != node
         {
@@ -815,6 +828,7 @@ fn evaluate<'a>(
             .iter()
             .map(|key| known.releases(key))
             .collect(),
+        given: vec![false; sites],
         again: Vec::new(),
         lost: Vec::new(),
         steps: 0,
@@ -853,6 +867,19 @@ fn evaluate<'a>(
         {
             continue;
         }
+        if function.careful {
+            // A value of the same variable that only `find` gave is not what `free` takes.
+            let maker = |site: &Site<'_>| maker(site.node, source);
+            let alike = |other: usize| {
+                walk.given[other]
+                    && function.sites[other].var == site.var
+                    && maker(&function.sites[other]) == maker(site)
+            };
+            let nested = site.lock && walk.lost.iter().any(|loss| loss.site == i);
+            if nested || !(0..sites).any(alike) {
+                continue;
+            }
+        }
         let mut lines = vec![line(site.node)];
         let mut groups: [(&str, Vec<String>); 6] = [
             ("open", Vec::new()),
@@ -885,9 +912,12 @@ fn evaluate<'a>(
                 }
                 continue;
             }
+            let doubt = exit.doubt || function.careful && correlated(site.node, exit.node, source);
             let group = match (unreleased, settled) {
-                (true, false) if handed == 0 && !exit.doubt => 0,
+                (true, false) if handed == 0 && !doubt => 0,
                 (true, _) => 2,
+                // `close_file(temporary)` of C can leave the object itself.
+                _ if mask & CLOSED != 0 && function.careful => 3,
                 _ if mask & CLOSED != 0 && mask & RETURNED == 0 => 1,
                 _ if mask & RETURNED != 0 => 3,
                 _ if mask & DEFERRED != 0 => 4,
@@ -939,7 +969,9 @@ fn evaluate<'a>(
         }
         for loss in walk.lost.iter().filter(|loss| loss.site == i) {
             let handed = loss.passes & !(walk.loans[i] & borrows);
-            let certain = loss.certain && handed == 0;
+            let certain = loss.certain
+                && handed == 0
+                && !(function.careful && unrelated(site.node, loss.node));
             let mark = if certain { "" } else { "?" };
             detail.push_str(&format!(" | lost{mark} :{}", line(loss.node)));
             if handed != 0 {
@@ -998,6 +1030,104 @@ impl Known {
             .iter()
             .any(|operand| operand.name == key && operand.loans.iter().any(|loan| loan == call))
     }
+}
+
+/// The function whose result an acquisition binds.
+fn maker<'s>(acquisition: Node<'_>, source: &'s str) -> &'s str {
+    let mut stack = vec![acquisition];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "call_expression" {
+            return callee(node, source);
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+    ""
+}
+
+/// The tests around a node, innermost first, up to its loop.
+fn tests_around(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut tests = Vec::new();
+    let mut node = node;
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            // What stands in the test itself always runs.
+            "if_statement" | "case_statement"
+                if parent.child_by_field_name("condition") != Some(node) =>
+            {
+                tests.push(parent);
+            }
+            "while_statement" | "for_statement" | "do_statement" => break,
+            _ => {}
+        }
+        node = parent;
+    }
+    tests
+}
+
+/// The second acquisition stands behind a test of its own, so both need not happen in turn.
+fn unrelated(site: Node<'_>, loss: Node<'_>) -> bool {
+    tests_around(loss)
+        .first()
+        .is_some_and(|test| site == loss || !test.byte_range().contains(&site.start_byte()))
+}
+
+/// An acquisition behind a test and an exit that need not follow it: another arm of the same test,
+/// the next round of the loop, or a test in between that asks for the same thing.
+fn correlated(site: Node<'_>, exit: Node<'_>, source: &str) -> bool {
+    let around = tests_around(site);
+    let Some(outermost) = around.last() else {
+        return false;
+    };
+    let inside = |node: Node<'_>, place: Node<'_>| node.byte_range().contains(&place.start_byte());
+    let other_arm = around.iter().any(|test| {
+        let whole = if test.kind() == "case_statement" {
+            test.parent().unwrap_or(*test)
+        } else {
+            *test
+        };
+        let arm = if test.kind() == "case_statement" {
+            Some(*test)
+        } else {
+            test.named_children(&mut test.walk())
+                .find(|arm| inside(*arm, site))
+        };
+        inside(whole, exit) && arm.is_some_and(|arm| !inside(arm, exit))
+    });
+    if exit.start_byte() < site.start_byte() || other_arm {
+        return true;
+    }
+    let names = |test: Node<'_>| {
+        let mut names = Vec::new();
+        let mut stack: Vec<_> = test.child_by_field_name("condition").into_iter().collect();
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind(), "identifier" | "field_expression") {
+                names.push(&source[node.byte_range()]);
+            } else {
+                stack.extend(node.named_children(&mut node.walk()));
+            }
+        }
+        names
+    };
+    let asked: Vec<&str> = around.iter().flat_map(|test| names(*test)).collect();
+    // Every test between the end of the outermost one and the exit.
+    let mut root = *outermost;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.end_byte() <= site.end_byte() || node.start_byte() > exit.start_byte() {
+            continue;
+        }
+        if node.kind() == "if_statement"
+            && node.start_byte() > site.end_byte()
+            && names(node).iter().any(|name| asked.contains(name))
+        {
+            return true;
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+    false
 }
 
 /// `hook` of `hook(response)`.
@@ -1076,6 +1206,7 @@ fn examine<T>(
     }?;
     let end = function.child_by_field_name("body")?;
     let lowered = match language {
+        FileType::C => c::lower(function, code, known),
         FileType::Go => go::lower(function, code, known),
         FileType::Python => python::lower(function, code, known),
         FileType::TypeScript | FileType::JavaScript => typescript::lower(function, code, known),
@@ -1149,6 +1280,7 @@ pub(super) fn write(
     all: bool,
 ) {
     let verbs = match language {
+        FileType::C => &[],
         FileType::Go => go::RELEASES.as_slice(),
         FileType::Python => python::RELEASES.as_slice(),
         FileType::TypeScript | FileType::JavaScript => typescript::RELEASES.as_slice(),
@@ -1165,6 +1297,7 @@ pub(super) fn write(
     };
     // Most functions name no release; they cost one scan and no parse.
     let released = verbs.iter().any(|verb| body.contains(&verb[1..]))
+        || language == FileType::C && c::may_release(body)
         || language == FileType::Go && body.contains("defer")
         || language == FileType::Python && body.contains("closing(");
     if !released {

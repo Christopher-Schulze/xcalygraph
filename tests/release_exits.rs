@@ -358,3 +358,118 @@ fn a_cited_line_and_json_carry_the_same_verdict_after_an_edit() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+fn c(body: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let source = format!("#include <stdio.h>\nint run(const char *p, int n) {{\n{body}}}\n");
+    rows("app.c", &source, "run", &[])
+}
+
+const FILE: &str = "\tFILE *f = fopen(p, \"r\");\n\tif (!f)\n\t\treturn -1;\n";
+
+/// Each pair differs in one thing: the first has a finding, the second must have none.
+#[test]
+fn c_exits_name_the_jump_that_leaves_a_resource_open() -> TestResult {
+    let pairs = [
+        (
+            format!("{FILE}\tif (n < 0)\n\t\treturn -2;\n\tfclose(f);\n\treturn 0;\n"),
+            &["release f", "open :7 if :6 (n < 0)", "released :9"][..],
+            format!("{FILE}\tif (n < 0) {{\n\t\tfclose(f);\n\t\treturn -2;\n\t}}\n\tfclose(f);\n\treturn 0;\n"),
+        ),
+        // A jump runs the clean-up behind its label and nothing else.
+        (
+            format!("{FILE}\tif (n < 0)\n\t\tgoto out;\n\tn = 1;\nclose:\n\tfclose(f);\nout:\n\treturn n;\n"),
+            &["open :7 if :6 (n < 0)"][..],
+            format!("{FILE}\tif (n < 0)\n\t\tgoto close;\n\tn = 1;\nclose:\n\tfclose(f);\nout:\n\treturn n;\n"),
+        ),
+        // A negative descriptor is none.
+        (
+            "\tint fd;\n\tif ((fd = open(p, 0)) < 0)\n\t\treturn -1;\n\tif (n == 3)\n\t\treturn -2;\n\tclose(fd);\n\treturn 0;\n".to_owned(),
+            &["release fd", "open :7 if :6 (n == 3)"][..],
+            "\tint fd;\n\tif ((fd = open(p, 0)) < 0)\n\t\treturn -1;\n\tclose(fd);\n\treturn 0;\n".to_owned(),
+        ),
+        // A case without a jump at its end runs into the next one.
+        (
+            format!("{FILE}\tswitch (n) {{\n\tcase 1:\n\t\tfclose(f);\n\tcase 2:\n\t\treturn 0;\n\t}}\n\tfclose(f);\n\treturn 1;\n"),
+            &["open? :10"][..],
+            format!("{FILE}\tswitch (n) {{\n\tcase 1:\n\tcase 2:\n\t\tfclose(f);\n\t\treturn 0;\n\t}}\n\tfclose(f);\n\treturn 1;\n"),
+        ),
+        // The library only reads from the file.
+        (
+            format!("\tchar b[9];\n{FILE}\tif (fread(b, 1, 9, f) < 9)\n\t\treturn -2;\n\tfclose(f);\n\treturn 0;\n"),
+            &["open :8 if :7 (fread(b, 1, 9, f) < 9)"][..],
+            format!("{FILE}\tif (adopt(f))\n\t\treturn 0;\n\tfclose(f);\n\treturn 0;\n"),
+        ),
+        // What was refused is freed, what was accepted belongs to the receiver.
+        (
+            "\tchar *b = malloc(n);\n\tn++;\n\tif (measure(b) < 0)\n\t\treturn -1;\n\tfree(b);\n\treturn 0;\n".to_owned(),
+            &["open :6 if :5 (measure(b) < 0)"][..],
+            "\tchar *b = malloc(n);\n\tn++;\n\tif (append(list, b) < 0) {\n\t\tfree(b);\n\t\treturn -1;\n\t}\n\treturn 0;\n".to_owned(),
+        ),
+        // The same question at the acquisition and at the exit.
+        (
+            "\tchar *b = NULL;\n\tif (n > 1)\n\t\tb = malloc(n);\n\tif (ready)\n\t\treturn -1;\n\tfree(b);\n\treturn 0;\n".to_owned(),
+            &["open :7 if :6 (ready)"][..],
+            "\tchar *b = NULL;\n\tif (n > 1)\n\t\tb = malloc(n);\n\tif (n < 1)\n\t\treturn -1;\n\tfree(b);\n\treturn 0;\n".to_owned(),
+        ),
+    ];
+    for (open, pieces, repaired) in pairs {
+        let found = c(&open)?;
+        if pieces[0].starts_with("open?") {
+            expect(&found, &[])?;
+        } else {
+            expect(&found, pieces)?;
+        }
+        expect(&c(&repaired)?, &[])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn c_values_that_belong_to_others_are_no_resource() -> TestResult {
+    let leave = "\tif (n < 0)\n\t\treturn -2;\n";
+    for body in [
+        // Looked up, only a later value of the variable is owned.
+        format!("\tchar *b = find_name(p);\n{leave}\tb = strdup(p);\n\tfree(b);\n\treturn 0;\n"),
+        // The function gives back what another call made.
+        format!(
+            "\tchar *b = current_name(p);\n{leave}\tb = strdup(p);\n\tfree(b);\n\treturn 0;\n"
+        ),
+        // It outlives the function.
+        format!("\tstatic char *b;\n\tb = malloc(9);\n{leave}\tfree(b);\n\treturn 0;\n"),
+        format!("\tcache = malloc(9);\n{leave}\tfree(cache);\n\treturn 0;\n"),
+        // The compiler releases it.
+        format!("\t__attribute__((cleanup(drop))) char *b = malloc(9);\n{leave}\tfree(b);\n\treturn 0;\n"),
+        // The call says through its own argument whether there is a value.
+        "\tint bad;\n\tchar *b = load(p, &bad);\n\tif (bad)\n\t\treturn -1;\n\tfree(b);\n\treturn 0;\n".to_owned(),
+        "\tchar *b, *c;\n\tc = b = malloc(9);\n\tif (!c)\n\t\treturn -1;\n\tfree(b);\n\treturn 0;\n".to_owned(),
+        "\tchar *b = malloc(9);\n\tassert(b == NULL);\n\tb = malloc(3);\n\tfree(b);\n\treturn 0;\n".to_owned(),
+        format!("\tchar *b = malloc(9);\n\tkeep->name = b;\n{leave}\tfree(b);\n\treturn 0;\n"),
+        format!("\tint size = byte_count(p);\n\tsize_t all = total_size(p);\n{leave}\tstat_free(all);\n\treturn size;\n"),
+    ] {
+        expect(&c(&body)?, &[]).map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn c_locks_belong_to_their_pair_and_operand() -> TestResult {
+    let lock = "\tpthread_mutex_lock(&d->mu);\n\tif (n)\n";
+    let rest = "\tpthread_mutex_unlock(&d->mu);\n\treturn 0;\n";
+    let found = c(&format!("{lock}\t\treturn -1;\n{rest}"))?;
+    expect(
+        &found,
+        &["release &d->mu", "open :5 if :4 (n)", "released :7"],
+    )?;
+    for body in [
+        format!("{lock}\t\tgoto out;\n\tn = 2;\nout:\n{rest}"),
+        // The lock of the caller, given up for a while.
+        "\tpthread_mutex_unlock(&d->mu);\n\tif (n)\n\t\treturn -1;\n\tpthread_mutex_lock(&d->mu);\n\treturn 0;\n".to_owned(),
+        // A lock that can be refused.
+        "\tif (mutex_trylock(&d->mu))\n\t\treturn -1;\n\tmutex_unlock(&d->mu);\n\treturn 0;\n".to_owned(),
+        // Two locks with one operand.
+        "\tpeers_rlock(d);\n\tpeer_lock(d);\n\tpeer_unlock(d);\n\tpeers_unlock(d);\n\treturn 0;\n".to_owned(),
+    ] {
+        expect(&c(&body)?, &[]).map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}
