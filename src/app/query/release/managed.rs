@@ -1,14 +1,15 @@
-//! Java, C# and Kotlin: a method of the resource releases it (`in.close()`), or a helper that names it
+//! Java, C#, Kotlin and Swift: a method of the resource releases it (`in.close()`), or a helper that names it
 //! (`closeQuietly(in)`). `try (..)`, `using` and `lock` release by themselves and are no
 //! obligation of the function. Any call can throw.
 
 use super::{
     ERROR, Fact, Facts, Function, Handler, Known, NIL, Op, Operand, SET, Site, Var, both, either,
 };
+use crate::domain::filetype::FileType;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-pub(super) const RELEASES: [&str; 16] = [
+pub(super) const RELEASES: [&str; 17] = [
     "close",
     "Close",
     "CloseAsync",
@@ -24,10 +25,13 @@ pub(super) const RELEASES: [&str; 16] = [
     "shutdownNow",
     "unlock",
     "recycle",
+    "deallocate",
     "use",
 ];
 /// Helpers that take the resource: `closeQuietly(in)`, `JdbcUtils.closeStatement(s)`.
 const HELPERS: [&str; 4] = ["close", "Close", "dispose", "Dispose"];
+/// Functions of C that Swift calls directly.
+const FREES: [&str; 5] = ["free", "fclose", "closedir", "munmap", "freeaddrinfo"];
 /// Methods that take and give back a lock.
 const LOCKS: [(&str, &str); 7] = [
     ("lock", "unlock"),
@@ -94,7 +98,7 @@ const STORES: [&str; 14] = [
     "add", "put", "set", "push", "offer", "register", "addLast", "addFirst", "Add", "Push",
     "Enqueue", "Register", "TryAdd", "Set",
 ];
-const CALLS: [&str; 4] = [
+pub(super) const CALLS: [&str; 4] = [
     "call_expression",
     "method_invocation",
     "invocation_expression",
@@ -139,6 +143,11 @@ const LATER: [&str; 9] = [
 pub(super) struct Lower<'s, 't> {
     pub(super) source: &'s str,
     kotlin: bool,
+    swift: bool,
+    /// The expression stands behind `try`, without which nothing throws in Swift.
+    pub(super) tried: bool,
+    /// Second names of a variable: `guard let file = file`.
+    pub(super) aliases: Vec<(&'s str, Var)>,
     keys: HashSet<&'s str>,
     /// Operands that the function unlocks, with the method that does.
     locks: HashSet<(&'s str, &'static str)>,
@@ -154,6 +163,18 @@ pub(super) fn named(node: Node<'_>) -> Vec<Node<'_>> {
         .collect()
 }
 
+/// `closeQuietly`, but not `closed` or `disposed(by: bag)`.
+fn is_helper(name: &str) -> bool {
+    HELPERS.iter().any(|helper| {
+        name.strip_prefix(helper)
+            .is_some_and(|rest| !rest.starts_with(|next: char| next.is_ascii_lowercase()))
+    })
+}
+
+fn is_name(node: Node<'_>) -> bool {
+    matches!(node.kind(), "identifier" | "simple_identifier")
+}
+
 /// `(Reader) (await open())` is still what `open` gives.
 pub(super) fn bare(mut node: Node<'_>) -> Node<'_> {
     loop {
@@ -163,12 +184,17 @@ pub(super) fn bare(mut node: Node<'_>) -> Node<'_> {
             }
             "cast_expression" => node.child_by_field_name("value"),
             // `file as Stream`, `file!!`
-            "as_expression" => node.child_by_field_name("left"),
+            "as_expression" => node
+                .child_by_field_name("left")
+                .or(node.child_by_field_name("expr")),
+            "try_expression" => node.child_by_field_name("expr"),
             "unary_expression" if node.child(1).is_some_and(|op| op.kind() == "!!") => {
                 node.child_by_field_name("argument")
             }
             // `file!` of C#
-            "postfix_unary_expression" if node.child(1).is_some_and(|op| op.kind() == "!") => {
+            "postfix_unary_expression" | "postfix_expression"
+                if node.child(1).is_some_and(|op| op.kind() == "!") =>
+            {
                 node.named_child(0)
             }
             _ => None,
@@ -197,6 +223,11 @@ pub(super) fn parts<'t>(call: Node<'t>, source: &'t str) -> Option<(Option<Node<
             // The grammar reads `!register(file)` as a call of `!register`.
             if function.kind() == "unary_expression" {
                 function = function.child_by_field_name("argument")?;
+            }
+            // `file.close` of Swift has its name in a suffix.
+            if let Some(suffix) = function.child_by_field_name("suffix") {
+                let name = suffix.child_by_field_name("suffix")?;
+                return Some((function.child_by_field_name("target"), text(name)));
             }
             if function.kind() != "navigation_expression" {
                 return Some((None, text(function)));
@@ -232,6 +263,13 @@ pub(super) fn arguments(call: Node<'_>) -> Vec<Node<'_>> {
         let inner = parts.first().copied();
         let list = parts
             .into_iter()
+            .flat_map(|part| {
+                if part.kind() == "call_suffix" {
+                    named(part)
+                } else {
+                    vec![part]
+                }
+            })
             .find(|part| part.kind() == "value_arguments");
         match (list, inner) {
             (None, Some(inner)) if inner.kind() == "call_expression" => named(inner)
@@ -259,8 +297,9 @@ pub(super) fn lower<'t>(
     function: Node<'t>,
     source: &'t str,
     known: &'t Known,
-    kotlin: bool,
+    language: FileType,
 ) -> Option<Function<'t>> {
+    let (kotlin, swift) = (language == FileType::Kotlin, language == FileType::Swift);
     let body = if kotlin {
         super::kotlin::body(function)?
     } else {
@@ -269,6 +308,9 @@ pub(super) fn lower<'t>(
     let mut lower = Lower {
         source,
         kotlin,
+        swift,
+        tried: false,
+        aliases: Vec::new(),
         keys: HashSet::new(),
         locks: HashSet::new(),
         vars: HashMap::new(),
@@ -290,6 +332,12 @@ pub(super) fn lower<'t>(
     }
     lower.out.body = if kotlin {
         lower.sequence(body, body)?
+    } else if swift {
+        let mut ops = Vec::new();
+        for part in named(body) {
+            ops.extend(lower.swift_block(part)?);
+        }
+        ops
     } else {
         lower.block(body)?
     };
@@ -303,11 +351,23 @@ impl<'t> Lower<'t, 't> {
 
     fn contract(&mut self, body: Node<'t>) {
         let mut local = HashSet::new();
+        let mut renamed = Vec::new();
+        // Locks that some call takes only perhaps: `gate.tryLock()`, `gate.lock(before: limit)`.
+        let mut refusable = HashSet::new();
         let mut stack = vec![(body, false)];
         while let Some((node, scoped)) = stack.pop() {
             // The lambda of `synchronized(gate) { .. }` belongs to the function.
             if LATER.contains(&node.kind()) && !(self.kotlin && node.kind() == "lambda_literal") {
                 continue;
+            }
+            if self.swift {
+                stack.extend(super::swift::deferred(node, self.source).map(|block| {
+                    let inner = named(block).into_iter().next();
+                    (inner.unwrap_or(block), scoped)
+                }));
+                let names = super::swift::declared(node).into_iter();
+                local.extend(names.map(|name| self.text(name)));
+                renamed.extend(super::swift::renamed(node));
             }
             if node.kind() == "property_declaration"
                 && let Some(name) = named(node)
@@ -319,8 +379,18 @@ impl<'t> Lower<'t, 't> {
             for operand in self.released(node) {
                 self.keys.insert(self.text(operand));
             }
-            if let Some((operand, method, false)) = self.lock(node) {
-                self.locks.insert((operand, method));
+            match self.lock(node) {
+                Some((operand, method, false)) => {
+                    self.locks.insert((operand, method));
+                }
+                Some(_) => {}
+                None => {
+                    if let Some((Some(receiver), name)) = parts(node, self.source)
+                        && (name.starts_with("try") || LOCKS.iter().any(|(take, _)| *take == name))
+                    {
+                        refusable.insert(self.text(receiver));
+                    }
+                }
             }
             // A number, a flag or a text holds nothing.
             let plain = node.parent().is_some_and(|parent| {
@@ -350,6 +420,13 @@ impl<'t> Lower<'t, 't> {
             let children = named(node);
             stack.extend(children.into_iter().map(|child| (child, scoped)));
         }
+        self.locks
+            .retain(|(operand, _)| !refusable.contains(operand));
+        for (name, value) in renamed {
+            if self.keys.contains(self.text(name)) {
+                self.keys.insert(self.text(value));
+            }
+        }
         self.keys.retain(|name| local.contains(name));
     }
 
@@ -358,7 +435,7 @@ impl<'t> Lower<'t, 't> {
         let Some((receiver, name)) = parts(call, self.source) else {
             return Vec::new();
         };
-        let identifier = |node: Node<'t>| (node.kind() == "identifier").then_some(node);
+        let identifier = |node: Node<'t>| is_name(node).then_some(node);
         let whose = |node| {
             if self.kotlin {
                 super::kotlin::subject(node, self.source)
@@ -372,7 +449,8 @@ impl<'t> Lower<'t, 't> {
         {
             return vec![receiver];
         }
-        if HELPERS.iter().any(|helper| name.starts_with(helper)) {
+        let frees = self.swift && receiver.is_none() && FREES.contains(&name);
+        if frees || is_helper(name) {
             // `closeNodeScope(node, true)` closes something else.
             let all: Option<Vec<_>> = arguments(call)
                 .into_iter()
@@ -410,7 +488,7 @@ impl<'t> Lower<'t, 't> {
         parent.is_some_and(|node| {
             matches!(
                 node.kind(),
-                "expression_statement" | "block" | "lambda_literal"
+                "expression_statement" | "block" | "lambda_literal" | "statements"
             )
         })
     }
@@ -432,7 +510,13 @@ impl<'t> Lower<'t, 't> {
     pub(super) fn followed(&mut self, node: Node<'t>) -> Option<Var> {
         let node = bare(node);
         let name = self.text(node);
-        if node.kind() != "identifier" || !self.keys.contains(name) {
+        if !is_name(node) {
+            return None;
+        }
+        if let Some((_, var)) = self.aliases.iter().rev().find(|(known, _)| *known == name) {
+            return Some(*var);
+        }
+        if !self.keys.contains(name) {
             return None;
         }
         let scope = self.scopes.iter().rev().find(|(known, _)| *known == name);
@@ -495,6 +579,9 @@ impl<'t> Lower<'t, 't> {
     fn value(&mut self, node: Node<'t>, witness: Node<'t>, ops: &mut Vec<Op<'t>>) -> Option<()> {
         if self.kotlin {
             return self.kotlin(node, witness, None, ops);
+        }
+        if self.swift {
+            return self.swift(node, witness, ops);
         }
         match node.kind() {
             "identifier" => {
@@ -574,9 +661,8 @@ impl<'t> Lower<'t, 't> {
             .collect();
         let (receiver, name) = parts(call, self.source)?;
         if let Some(receiver) = receiver {
-            let ends = ENDS.contains(&name) && arguments(call).is_empty()
-                || HELPERS.iter().any(|helper| name.starts_with(helper));
-            if bare(receiver).kind() != "identifier" {
+            let ends = ENDS.contains(&name) && arguments(call).is_empty() || is_helper(name);
+            if !is_name(bare(receiver)) {
                 self.value(receiver, call, ops)?;
             } else if let Some(var) = self.followed(receiver).filter(|_| ends)
                 && !released.contains(&var)
@@ -585,12 +671,15 @@ impl<'t> Lower<'t, 't> {
             }
         }
         for argument in arguments(call) {
-            if released.is_empty() || bare(argument).kind() != "identifier" {
+            if released.is_empty() || !is_name(bare(argument)) {
                 self.value(argument, call, ops)?;
             }
         }
         // An anonymous class behind `new Listener() { .. }`, a lambda behind `launch { .. }`.
-        for part in named(call) {
+        let suffix = named(call)
+            .into_iter()
+            .find(|part| part.kind() == "call_suffix");
+        for part in named(suffix.unwrap_or(call)) {
             if LATER.contains(&part.kind()) || part.kind() == "annotated_lambda" {
                 self.captured(part, ops);
             }
@@ -598,7 +687,11 @@ impl<'t> Lower<'t, 't> {
         for var in released {
             ops.push(Op::Release(var, call));
         }
-        if !self.harmless(call) {
+        if if self.swift {
+            self.tried
+        } else {
+            !self.harmless(call)
+        } {
             ops.push(Op::Throw(call, ERROR));
         }
         Some(())
@@ -622,7 +715,13 @@ impl<'t> Lower<'t, 't> {
             })
     }
 
-    fn acquire(&mut self, var: Var, node: Node<'t>, call: Option<Node<'t>>, ops: &mut Vec<Op<'t>>) {
+    pub(super) fn acquire(
+        &mut self,
+        var: Var,
+        node: Node<'t>,
+        call: Option<Node<'t>>,
+        ops: &mut Vec<Op<'t>>,
+    ) {
         let owner = call
             .and_then(|call| parts(call, self.source))
             .and_then(|(receiver, _)| receiver);
@@ -662,7 +761,7 @@ impl<'t> Lower<'t, 't> {
     ) -> Option<()> {
         self.value(value, node, ops)?;
         let Some(var) = self.followed(target) else {
-            if target.kind() != "identifier" {
+            if !is_name(target) {
                 self.value(target, node, ops)?;
             }
             return Some(());
@@ -691,29 +790,33 @@ impl<'t> Lower<'t, 't> {
                     .into_iter()
                     .any(|argument| self.text(bare(argument)) == name)
         });
-        let kept = call
-            .and_then(|call| Some((call, parts(call, self.source)?.1)))
-            .is_some_and(|(call, name)| {
-                // Kotlin builds an object without `new`.
-                let class = name.starts_with(|first: char| first.is_ascii_uppercase());
-                if call.kind() == "object_creation_expression" || self.kotlin && class {
-                    let class = name.split('<').next().unwrap_or(name);
-                    return MEMORY.iter().any(|memory| class.starts_with(memory))
-                        || COLLECTIONS.iter().any(|kind| class.ends_with(kind));
-                }
-                let getter = name.starts_with("get") || name.starts_with("Get");
-                LOOKUPS.contains(&name)
-                    || getter && !OPENED.iter().any(|opened| name.ends_with(opened))
-            });
         if continues {
             return Some(());
         }
-        if call.is_some() && !kept {
+        if call.is_some_and(|call| !self.keeps(call)) {
             self.acquire(var, node, call, ops);
         } else {
             ops.push(Op::Clobber(var, node));
         }
         Some(())
+    }
+
+    /// The result stays with its owner, or nothing is lost with it.
+    pub(super) fn keeps(&self, call: Node<'t>) -> bool {
+        let name = parts(call, self.source).map(|(_, name)| name);
+        name.is_some_and(|name| {
+            // Kotlin builds an object without `new`.
+            let class = name.starts_with(|first: char| first.is_ascii_uppercase());
+            if call.kind() == "object_creation_expression" || (self.kotlin || self.swift) && class {
+                let class = name.split('<').next().unwrap_or(name);
+                // A file handle of Swift closes itself.
+                return self.swift && class == "FileHandle"
+                    || MEMORY.iter().any(|memory| class.starts_with(memory))
+                    || COLLECTIONS.iter().any(|kind| class.ends_with(kind));
+            }
+            let getter = name.starts_with("get") || name.starts_with("Get");
+            LOOKUPS.contains(&name) || getter && !OPENED.iter().any(|opened| name.ends_with(opened))
+        })
     }
 
     fn is_null(&self, node: Node<'_>) -> bool {

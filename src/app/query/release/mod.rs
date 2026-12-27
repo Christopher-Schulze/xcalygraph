@@ -14,6 +14,7 @@ mod go;
 mod kotlin;
 mod managed;
 mod python;
+mod swift;
 mod typescript;
 
 /// Limits of the bit sets. A larger function gets no verdict instead of a partial one.
@@ -820,6 +821,11 @@ fn guard(exit: Node<'_>, source: &str, first: u32) -> String {
             let head = head.split_once("->").map_or(head, |(head, _)| head);
             return format!(" if :{line} {}", head.trim());
         }
+        if let Some((failed, text)) = swift::test(parent, node, source) {
+            let word = if failed { "unless" } else { "if" };
+            let line = first + parent.start_position().row as u32;
+            return format!(" {word} :{line} {}", super::show::abbreviated(text));
+        }
         if let Some(test) = parent.child_by_field_name("condition")
             && test != node
         {
@@ -1123,7 +1129,9 @@ fn written_raise(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
         "raise_statement" | "throw_statement" | "throw_expression"
-    )
+    ) || node
+        .named_child(0)
+        .is_some_and(|word| word.kind() == "throw_keyword")
 }
 
 /// The function whose result an acquisition binds.
@@ -1146,14 +1154,15 @@ fn maker<'s>(acquisition: Node<'_>, source: &'s str) -> &'s str {
 }
 
 /// One arm of a `switch`, in the grammars of C, Java and C#.
-const CASES: [&str; 5] = [
+const CASES: [&str; 6] = [
     "case_statement",
     "switch_block_statement_group",
     "switch_rule",
     "switch_section",
     "when_entry",
+    "switch_entry",
 ];
-const LOOPS: [&str; 7] = [
+const LOOPS: [&str; 8] = [
     "while_statement",
     "for_statement",
     "do_statement",
@@ -1161,6 +1170,7 @@ const LOOPS: [&str; 7] = [
     "foreach_statement",
     "for_range_loop",
     "do_while_statement",
+    "repeat_while_statement",
 ];
 
 /// The tests around a node, innermost first, up to its loop.
@@ -1170,7 +1180,8 @@ fn tests_around(node: Node<'_>) -> Vec<Node<'_>> {
     while let Some(parent) = node.parent() {
         match parent.kind() {
             // What stands in the test itself always runs.
-            kind if (matches!(kind, "if_statement" | "if_expression") || CASES.contains(&kind))
+            kind if (matches!(kind, "if_statement" | "if_expression" | "guard_statement")
+                || CASES.contains(&kind))
                 && parent.child_by_field_name("condition") != Some(node) =>
             {
                 tests.push(parent);
@@ -1220,7 +1231,10 @@ fn correlated(site: Node<'_>, exit: Node<'_>, source: &str) -> bool {
         let mut names = Vec::new();
         let mut stack: Vec<_> = test.child_by_field_name("condition").into_iter().collect();
         while let Some(node) = stack.pop() {
-            if matches!(node.kind(), "identifier" | "field_expression") {
+            if matches!(
+                node.kind(),
+                "identifier" | "simple_identifier" | "field_expression"
+            ) {
                 names.push(&source[node.byte_range()]);
             } else {
                 stack.extend(node.named_children(&mut node.walk()));
@@ -1351,8 +1365,8 @@ fn examine<T>(
             };
             c::lower(function, code, known, file)
         }
-        FileType::CSharp | FileType::Java | FileType::Kotlin => {
-            managed::lower(function, code, known, language == FileType::Kotlin)
+        FileType::CSharp | FileType::Java | FileType::Kotlin | FileType::Swift => {
+            managed::lower(function, code, known, language)
         }
         FileType::Go => go::lower(function, code, known),
         FileType::Python => python::lower(function, code, known),
@@ -1428,7 +1442,9 @@ pub(super) fn write(
 ) {
     let verbs = match language {
         FileType::C | FileType::Cpp => &[],
-        FileType::CSharp | FileType::Java | FileType::Kotlin => managed::RELEASES.as_slice(),
+        FileType::CSharp | FileType::Java | FileType::Kotlin | FileType::Swift => {
+            managed::RELEASES.as_slice()
+        }
         FileType::Go => go::RELEASES.as_slice(),
         FileType::Python => python::RELEASES.as_slice(),
         FileType::TypeScript | FileType::JavaScript => typescript::RELEASES.as_slice(),
@@ -1447,6 +1463,7 @@ pub(super) fn write(
     let released = verbs.iter().any(|verb| body.contains(&verb[1..]))
         || matches!(language, FileType::C | FileType::Cpp) && c::may_release(body)
         || language == FileType::Cpp && body.contains("delete")
+        || language == FileType::Swift && body.contains("free")
         || language == FileType::Go && body.contains("defer")
         || language == FileType::Python && body.contains("closing(");
     if !released {

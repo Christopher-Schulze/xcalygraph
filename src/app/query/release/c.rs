@@ -293,7 +293,7 @@ fn is_library(name: &str) -> bool {
 }
 
 /// `NULL`, `-1`, `(iconv_t)-1`, `INVALID_SOCKET`, `ANET_ERR`
-fn is_failure(value: &str) -> bool {
+pub(super) fn is_failure(value: &str) -> bool {
     const PARTS: [&str; 7] = ["NULL", "NIL", "INVALID", "BAD", "FAIL", "ERR", "NONE"];
     let constant = value
         .chars()

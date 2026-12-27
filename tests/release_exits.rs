@@ -720,3 +720,60 @@ fn kotlin_exits_follow_branches_and_scope_functions() -> TestResult {
     }
     Ok(())
 }
+
+fn swift(body: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let source = format!("func run(p: String, n: Int) throws -> Int {{\n{body}}}\n");
+    rows("App.swift", &source, "run", &[])
+}
+
+#[test]
+fn swift_exits_follow_defer_guard_and_try() -> TestResult {
+    let bytes = "\tlet bytes = UnsafeMutablePointer<Int>.allocate(capacity: n)\n";
+    let pairs = [
+        (
+            "\tgate.lock()\n\tif n < 0 { return -1 }\n\tgate.unlock()\n\treturn 0\n".to_owned(),
+            &["release gate", "open :3 if :3 n < 0", "released :5"][..],
+            "\tgate.lock()\n\tdefer { gate.unlock() }\n\tif n < 0 { return -1 }\n\treturn 0\n".to_owned(),
+        ),
+        // Only a call behind `try` leaves the function.
+        (
+            format!("{bytes}\ttry load(p)\n\tdefer {{ bytes.deallocate() }}\n\ttry load(p)\n\treturn 0\n"),
+            &["release bytes", "open on raise :3 load(p)", "released :6"][..],
+            format!("{bytes}\tload(p)\n\tdefer {{ bytes.deallocate() }}\n\ttry load(p)\n\treturn 0\n"),
+        ),
+        // The value exists behind `guard let`.
+        (
+            "\tguard let file = open(p) else { return 1 }\n\tguard n > 2, p != \"\" else { return 3 }\n\tfile.close()\n\treturn 0\n".to_owned(),
+            &["open :3 unless :3 n > 2, p != \"\"", "released :5"][..],
+            "\tguard let file = open(p) else { return 1 }\n\tfile.close()\n\treturn 0\n".to_owned(),
+        ),
+        (
+            "\tvar file: File? = nil\n\tdo {\n\t\tfile = try open(p)\n\t\ttry load(p)\n\t} catch {\n\t\treturn 2\n\t}\n\tif let kept = file { kept.close() }\n\treturn 0\n".to_owned(),
+            &["open :7", "released :10"][..],
+            "\tvar file: File? = nil\n\tdo {\n\t\tfile = try open(p)\n\t} catch {\n\t\treturn 2\n\t}\n\tif let kept = file { kept.close() }\n\treturn 0\n".to_owned(),
+        ),
+        (
+            "\tlet fd = socket(n)\n\tswitch n {\n\tcase 1: return 1\n\tdefault: close(fd)\n\t}\n\treturn 0\n".to_owned(),
+            &["open :4 if :4 case 1"][..],
+            "\tlet fd = socket(n)\n\tswitch n {\n\tcase 1: fallthrough\n\tdefault: close(fd); return 1\n\t}\n}\n\nfunc rest() {\n".to_owned(),
+        ),
+    ];
+    for (open, pieces, repaired) in pairs {
+        expect(&swift(&open)?, pieces).map_err(|error| format!("{open}: {error}"))?;
+        expect(&swift(&repaired)?, &[]).map_err(|error| format!("{repaired}: {error}"))?;
+    }
+    for body in [
+        "\tlet handle = open(p)\n\tif handle == INVALID_HANDLE_VALUE { return 1 }\n\tclose(handle)\n\treturn 0\n",
+        // It closes itself when nobody holds it any more.
+        "\tlet file = FileHandle(forReadingAtPath: p)\n\tif n < 0 { return 1 }\n\tfile.close()\n\treturn 0\n",
+        // `disposed(by:)` takes the bag and releases nothing.
+        "\tvar bag = Bag()\n\tsource.drive(p).disposed(by: bag)\n\tbag = Bag()\n\treturn 0\n",
+        // This lock can also be taken in ways that fail.
+        "\tgate.lock()\n\tgate.unlock()\n\tcheck(gate.lock(before: n))\n\tgate.unlock()\n\treturn 0\n",
+        // Another closure at another time.
+        "\tlet file = open(p)\n\tqueue.async { file.close() }\n\tif n < 0 { return 1 }\n\tfile.close()\n\treturn 0\n",
+    ] {
+        expect(&swift(body)?, &[]).map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}
