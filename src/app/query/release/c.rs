@@ -668,6 +668,7 @@ impl<'t> Lower<'t, 't> {
                 flag: None,
                 lock: call.is_none(),
                 from,
+                part: false,
             });
             sites.len() - 1
         });

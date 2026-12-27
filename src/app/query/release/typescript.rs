@@ -399,6 +399,7 @@ impl<'t> Lower<'t> {
                             flag: None,
                             lock: false,
                             from,
+                            part: false,
                         });
                         self.out.sites.len() - 1
                     });

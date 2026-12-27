@@ -473,3 +473,116 @@ fn c_locks_belong_to_their_pair_and_operand() -> TestResult {
     }
     Ok(())
 }
+
+fn java(body: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let source =
+        format!("class App {{\n\tint run(String p, int n) throws Exception {{\n{body}\t}}\n}}\n");
+    rows("App.java", &source, "run", &[])
+}
+
+fn csharp(body: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let source =
+        format!("class App {{\n\tasync Task<int> Run(string p, int n) {{\n{body}\t}}\n}}\n");
+    rows("App.cs", &source, "Run", &[])
+}
+
+const INPUT: &str = "\t\tvar in = new FileInputStream(p);\n";
+
+#[test]
+fn java_exits_without_a_release_are_open_and_their_repairs_are_not() -> TestResult {
+    let read = "\t\ttry {\n\t\t\tn = in.read();\n\t\t} finally {\n\t\t\tin.close();\n\t\t}\n\t\treturn n;\n";
+    let pairs = [
+        (
+            format!("{INPUT}\t\tif (n < 0) return -1;\n\t\tin.close();\n\t\treturn 0;\n"),
+            &["release in", "open :4 if :4 (n < 0)", "released :6"][..],
+            format!("{INPUT}\t\tif (n < 0) {{ in.close(); return -1; }}\n\t\tin.close();\n\t\treturn 0;\n"),
+        ),
+        // The call stands in front of the `try` that protects the file.
+        (
+            format!("{INPUT}\t\tcheck(p);\n{read}"),
+            &["open on raise :4 check(p)", "released :10"][..],
+            format!("\t\tcheck(p);\n{INPUT}{read}"),
+        ),
+        // `case` of the old form runs into the next one.
+        (
+            format!("{INPUT}\t\tswitch (n) {{\n\t\t\tcase 1: return 1;\n\t\t\tdefault: in.close();\n\t\t}}\n\t\treturn 0;\n"),
+            &["open :5 if :5 case 1", "released :8"][..],
+            format!("{INPUT}\t\tswitch (n) {{\n\t\t\tcase 1: n++;\n\t\t\tdefault: in.close(); return 1;\n\t\t}}\n"),
+        ),
+        (
+            "\t\tgate.lock();\n\t\tif (n < 0) return -1;\n\t\tgate.unlock();\n\t\treturn 0;\n".to_owned(),
+            &["release gate", "open :4 if :4 (n < 0)"][..],
+            "\t\tgate.lock();\n\t\ttry {\n\t\t\tif (n < 0) return -1;\n\t\t} finally {\n\t\t\tgate.unlock();\n\t\t}\n\t\treturn 0;\n".to_owned(),
+        ),
+        (
+            format!("{INPUT}\t\tn = in.read();\n\t\tin = new FileInputStream(\"b\");\n\t\tin.close();\n\t\treturn n;\n"),
+            &["lost :5"][..],
+            format!("{INPUT}\t\tn = in.read();\n\t\tin.close();\n\t\tin = new FileInputStream(\"b\");\n\t\tin.close();\n\t\treturn n;\n"),
+        ),
+    ];
+    for (open, pieces, repaired) in pairs {
+        expect(&java(&open)?, pieces).map_err(|error| format!("{open}: {error}"))?;
+        expect(&java(&repaired)?, &[]).map_err(|error| format!("{repaired}: {error}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn java_values_without_an_obligation_give_no_finding() -> TestResult {
+    let early = "\t\tif (n < 0) return -1;\n";
+    for body in [
+        // The statement releases it.
+        "\t\ttry (var in = new FileInputStream(p)) {\n\t\t\tif (n < 0) return -1;\n\t\t\tin.close();\n\t\t}\n\t\treturn 0;\n".to_owned(),
+        // Success hands the file on, only a failure closes it.
+        format!("{INPUT}\t\ttry {{\n\t\t\tstart(in);\n\t\t}} catch (IOException e) {{\n\t\t\tin.close();\n\t\t\tthrow e;\n\t\t}}\n\t\treturn 0;\n"),
+        format!("{INPUT}\t\tif (known(p)) {{\n\t\t\tin.close();\n\t\t\tthrow new IllegalStateException(p);\n\t\t}}\n\t\treturn 0;\n"),
+        // No protection anywhere: nobody planned for an exception.
+        format!("{INPUT}\t\tn = in.read();\n\t\tin.close();\n\t\tcheck(p);\n\t\treturn n;\n"),
+        // The clean-up itself fails.
+        format!("{INPUT}\t\ttry {{\n\t\t\tn = in.read();\n\t\t}} finally {{\n\t\t\tcount(n);\n\t\t\tin.close();\n\t\t}}\n\t\treturn n;\n"),
+        // A part of something else, memory, a number.
+        format!("\t\tvar user = session.getUser();\n{early}\t\tuser.close();\n\t\treturn 0;\n"),
+        format!("\t\tvar out = new ByteArrayOutputStream();\n{early}\t\tout.close();\n\t\treturn 0;\n"),
+        format!("\t\tint count = method.count();\n{early}\t\tcloseAll(count);\n\t\treturn 0;\n"),
+        format!("\t\tvar node = new Node(n);\n{early}\t\tcloseScope(node, true);\n\t\treturn 0;\n"),
+        // The name of the method says that the writer ends here.
+        "\t\tvar w = new Writer(p);\n\t\tw.rollback();\n\t\tw = new Writer(p);\n\t\tw.close();\n\t\treturn 0;\n".to_owned(),
+        // The connection closes its statements.
+        "\t\tvar s = con.createStatement();\n\t\ts.run();\n\t\ts = con.createStatement();\n\t\ts.close();\n\t\treturn 0;\n".to_owned(),
+        // A lock that the same thread takes twice.
+        "\t\tgate.lock();\n\t\ttry {\n\t\t\tgate.lock();\n\t\t\tgate.unlock();\n\t\t} finally {\n\t\t\tgate.unlock();\n\t\t}\n\t\treturn 0;\n".to_owned(),
+        // Two variables of one name.
+        "\t\tif (n > 1) { var in = new FileInputStream(p); keep(in); return 1; }\n\t\tvar in = new FileInputStream(p);\n\t\tin.close();\n\t\treturn 0;\n".to_owned(),
+    ] {
+        expect(&java(&body)?, &[]).map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn csharp_exits_follow_using_and_awaited_calls() -> TestResult {
+    let open = "\t\tvar file = await OpenAsync(p);\n";
+    let found = csharp(&format!(
+        "{open}\t\tif (n < 0) return -1;\n\t\tfile.Dispose();\n\t\treturn 0;\n"
+    ))?;
+    expect(
+        &found,
+        &["release file", "open :4 if :4 n < 0", "released :6"],
+    )?;
+    let found = csharp(
+        "\t\tawait gate.WaitAsync();\n\t\tawait Load(p);\n\t\ttry { Save(p); } finally { gate.Release(); }\n\t\treturn 0;\n",
+    )?;
+    expect(&found, &["release gate", "open on raise :4 Load(p)"])?;
+    for body in [
+        "\t\tusing var file = await OpenAsync(p);\n\t\tif (n < 0) return -1;\n\t\tfile.Dispose();\n\t\treturn 0;\n".to_owned(),
+        format!("{open}\t\ttry {{\n\t\t\tif (n < 0) return -1;\n\t\t}} finally {{\n\t\t\tfile?.Dispose();\n\t\t}}\n\t\treturn 0;\n"),
+        format!("{open}\t\tif (file is null) return -1;\n\t\tfile.Dispose();\n\t\treturn 0;\n"),
+        // Waiting for the lock is no exit that holds it.
+        "\t\tawait gate.WaitAsync();\n\t\ttry { Save(p); } finally { gate.Release(); }\n\t\treturn 0;\n".to_owned(),
+        // `Wait` with a limit can be refused.
+        "\t\tif (!gate.Wait(5)) return -1;\n\t\tgate.Release();\n\t\treturn 0;\n".to_owned(),
+    ] {
+        expect(&csharp(&body)?, &[]).map_err(|error| format!("{body}: {error}"))?;
+    }
+    Ok(())
+}

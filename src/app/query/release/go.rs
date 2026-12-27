@@ -453,6 +453,7 @@ impl<'t> Lower<'t, 't> {
                 flag,
                 lock,
                 from,
+                part: false,
             });
             sites.len() - 1
         });
