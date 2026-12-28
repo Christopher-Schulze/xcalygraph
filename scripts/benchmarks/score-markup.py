@@ -70,6 +70,12 @@ for kind, confidence, source, line, target, target_line, name, _, holder, sort i
     if sort != "file" or spot not in edges:
         edges[spot] = "" if sort == "file" or (markup(source) and holder == os.path.basename(source).split(".")[0]) else holder
 
+# A call through an interface runs a method of a class that implements it.
+implementers = {(row[2], row[4]) for row in rows(EDGES) if row[0] in ("implements", "inherits")}
+called = collections.defaultdict(set)
+for key, numbers in lines.items():
+    for number in numbers:
+        called[key[0], number, names[key]].update(target[0] for target in key[2])
 counts, found, incorrect = collections.Counter(), set(), []
 right = collections.Counter()
 for (kind, confidence, source, line, target, target_line, name), holder in sorted(edges.items()):
@@ -85,6 +91,8 @@ for (kind, confidence, source, line, target, target_line, name), holder in sorte
         found |= match
         for form in {forms[key] for key in match}:
             right[form, label] += 1
+    elif any((target, stated) in implementers for stated in called[source, int(line), name]):
+        counts[label, "override of the target"] += 1
     else:
         verdict = "wrong source" if near else "wrong"
         counts[label, verdict] += 1
@@ -101,4 +109,4 @@ for form, total in sorted(collections.Counter(forms.values()).items(), key=lambd
     own = [key for key in forms if forms[key] == form]
     print(f"  {form}: {total} ({sum(exact[key] for key in own)} exact), found {sum(key in found for key in own)}")
 for label in ("exact", "inferred"):
-    print(f"  {label}: " + ", ".join(f"{verdict} {counts[label, verdict]}" for verdict in ("correct", "wrong source", "wrong")))
+    print(f"  {label}: " + ", ".join(f"{verdict} {counts[label, verdict]}" for verdict in ("correct", "override of the target", "wrong source", "wrong")))

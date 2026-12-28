@@ -129,7 +129,8 @@ for row in rows("edges"):
         verdict = "one of several"
     elif kind in ("calls", "tests") and any(path == other and name.lower() == item[4].split(".")[-1].lower() for a, b, other, line_ in [key_ for key_ in by_source[file, source]] for item in decls[other] if item[1] == line_):
         verdict = "another overload"
-    elif kind in ("runs", "references", "mentions", "imports"):
+    elif kind in ("runs", "references", "mentions", "imports") or "/" in source_name:
+        # `GET /services/apexrest/rows` leads to its method; the reference knows no addresses.
         verdict = "other relation"
     else:
         verdict = "wrong"

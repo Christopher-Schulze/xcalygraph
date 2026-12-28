@@ -1,15 +1,19 @@
 """Score emitted PowerShell edges against the relations of powershell-calls.py, by form and proof.
 
-Usage: score-powershell.py WORK CORPUS
+Usage: score-powershell.py WORK CORPUS ROOT
   Reads CORPUS.calls.tsv, .methods.tsv, .sites.tsv, .names.tsv and .edges.tsv in WORK. Writes
   CORPUS.wrong.tsv (every edge that is not right, with the reason) and CORPUS.missed.tsv.
+  The reference states no variables: a relation to one, by its `$` in the line below ROOT, is unproven.
   Found and missed count pairs of source file and declaration; right and wrong count edges.
 """
 
 import collections
+import functools
+import os
+import re
 import sys
 
-work, corpus = sys.argv[1:3]
+work, corpus, root = sys.argv[1:4]
 KINDS = {"calls": "call", "tests": "call", "uses": "type", "references": "type", "inherits": "inherit", "imports": "import"}
 GROUP = {"command": "call", "method": "call", "new": "call", "type": "type", "inherit": "inherit", "import": "import",
          "property": "property", "mock": "mock", "export": "export"}
@@ -20,6 +24,16 @@ ORDER = ["scope", "file", "dot", "module", "import", "type", "package", "unique"
 def rows(kind):
     with open(f"{work}/{corpus}.{kind}.tsv", encoding="utf-8") as lines:
         return [line.rstrip("\n").split("\t") for line in lines]
+
+
+@functools.cache
+def text(source):
+    with open(os.path.join(root, source), encoding="utf-8", errors="replace") as lines:
+        return lines.read().split("\n")
+
+
+def variable(source, line, name):
+    return re.search(rf"\$(?:\{{)?(?:\w+:)?{re.escape(name)}\b", text(source)[line - 1], re.I) is not None
 
 
 stated, by_line = collections.defaultdict(list), collections.defaultdict(list)
@@ -74,6 +88,8 @@ for kind, confidence, source, line, target, target_line, name, source_line, sour
         counts[group, label, "override"] += 1
         continue
     reason = f"other declaration ({same[0][1]}: {same[0][0][0]}:{same[0][0][1]})" if same else reasons.get((source, line, name.casefold()), "no such relation")
+    if reason == "no such relation" and kind == "uses" and variable(source, line, name):
+        reason = "a variable"
     verdict = "wrong" if same or reason in ("no such relation", "command of PowerShell or Pester", "declared only in another function, block or test", "not exported", "member of an outer type") else "unproven"
     counts[group, label, verdict] += 1
     wrong.append((verdict, label, group, source, line, name, f"{target}:{target_line}", reason))

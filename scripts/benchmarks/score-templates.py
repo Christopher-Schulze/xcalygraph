@@ -4,7 +4,9 @@ Usage: score-templates.py USES EDGES SUFFIXES INCORRECT MISSED [FORM,FORM...]
   USES comes from blade-uses.php, ejs-uses.mjs or jinja-uses.py; EDGES is an edge dump of the same
   tree. SUFFIXES name the templates (`.blade.php`, `.html,.j2`). A pair is one source file, one
   target file and one target name; relations of host code to templates count as well. FORMs are left
-  out of the total. Links to static files and calls inside an inline script are not judged. Writes the relations that no reference states and the pairs without a relation.
+  out of the total. Links to static files, calls inside an inline script and names that no reference
+  states on that line (the parser does not know the type of `$user`) are not judged. Writes the
+  relations that contradict a reference and the pairs without a relation.
 """
 import collections
 import sys
@@ -37,7 +39,10 @@ for form, source, line, holder, _, target, first, last, name in rows(USES):
     lines[key].add(int(line))
     held.setdefault(key, holder)
 
-at_place = collections.defaultdict(set)
+at_place, stated = collections.defaultdict(set), collections.defaultdict(set)
+for key, numbers in lines.items():
+    for number in numbers:
+        stated[key[0], number].add(key[2])
 for key in forms:
     at_place[key[0], key[1]].add(key)
 templates = {path for source, target, _ in forms for path in (source, target) if path.endswith(SUFFIXES)}
@@ -64,6 +69,8 @@ for edge in rows(EDGES):
         counts[label, "correct"] += 1
         if not any(int(line) in lines[key] for key in match):
             seen["other line"] += 1
+    elif name not in stated[source, int(line)]:
+        counts["not judged", kind] += 1
     else:
         counts[label, "wrong"] += 1
         incorrect.append((label, kind, source, line, f"{target}:{target_line}", name))

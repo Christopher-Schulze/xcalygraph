@@ -41,4 +41,4 @@ python3 -I scripts/benchmarks/powershell-calls.py "${root}" \
 [[ -s "${WORK}/corpus.calls.tsv" ]] || { echo "measure-powershell-oracle.sh: no relations in ${root}" >&2; exit 1; }
 SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${WORK}/corpus.edges.tsv" \
   "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
-python3 -I scripts/benchmarks/score-powershell.py "${WORK}" corpus
+python3 -I scripts/benchmarks/score-powershell.py "${WORK}" corpus "${root}"

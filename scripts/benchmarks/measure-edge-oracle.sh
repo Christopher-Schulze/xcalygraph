@@ -10,6 +10,8 @@
 #   compiler project per nested tsconfig.json.
 #   Indexers (development tools, on PATH or in SCIP_TOOLS, default ~/.local/share/scip-tools):
 #   scip, scip-go, rust-analyzer, scip-python, scip-typescript.
+#   The index of a corpus is taken once and kept in .cache/references/compiler/; delete it there
+#   after an update of an indexer.
 #   Output: .cache/edge-oracle/run.*/ with per-corpus edges, oracle references and verdicts, plus
 #   summary.tsv: corpus, language, kind, confidence, edges, correct, incorrect, unknown, precision,
 #   target (the compiler names the target on that line, the caller's ownership stays unproven),
@@ -43,7 +45,11 @@ PATH="${TOOLS}:${PATH}"
 for tool in cargo git python3 scip; do
   command -v "${tool}" >/dev/null || { echo "measure-edge-oracle.sh: ${tool} is required" >&2; exit 1; }
 done
-if ! bash "${REPO_ROOT}/scripts/utils/verification-lock.sh"; then
+# A caller that built the test program passes it on; without it the guard builds one.
+dump=(cargo test -q --locked --bin silphscope --)
+if [[ -x "${SILPHSCOPE_EDGE_DUMPER:-}" && "$1" != --sites ]]; then
+  dump=("${SILPHSCOPE_EDGE_DUMPER}")
+elif ! bash "${REPO_ROOT}/scripts/utils/verification-lock.sh"; then
   exec bash "${REPO_ROOT}/scripts/utils/guard-benchmark.sh" \
     bash "${REPO_ROOT}/scripts/benchmarks/measure-edge-oracle.sh" "$@"
 fi
@@ -142,12 +148,25 @@ for corpus in "$@"; do
     fi
     export SILPHSCOPE_DUMP_RESOLVED="${WORK}/${corpus}.resolved.tsv"
     SILPHSCOPE_DUMP_ROOT="${copy}" SILPHSCOPE_DUMP_FILE="${WORK}/${corpus}.edges.tsv" \
-      cargo test -q --locked --bin silphscope resolve::tests::precision_tools::dump_edges -- --ignored --exact >/dev/null
+      "${dump[@]}" --ignored --exact resolve::tests::precision_tools::dump_edges >/dev/null
   )
-  index_corpus "${language}" "${copy}" "${WORK}/${corpus}.scip" > "${WORK}/${corpus}.index.log" 2>&1 || {
-    echo "measure-edge-oracle.sh: ${corpus}: indexer failed; see ${WORK}/${corpus}.index.log" >&2
-    exit 1
-  }
+  # The compiler index depends on the revision and the rules of index_corpus alone.
+  kept="${REPO_ROOT}/.cache/references/compiler/${corpus}"
+  key="$({ printf '%s %s\n' "${revision}" "${site_binary:+sites}"
+    sed -n '/^index_corpus() {/,/^}/p' "${BASH_SOURCE[0]}"; } | shasum -a 256 | cut -d' ' -f1)"
+  if [[ "$(cat "${kept}.key" 2>/dev/null)" == "${key}" ]]; then
+    cp "${kept}.scip" "${WORK}/"
+    [[ ! -f "${kept}.projects" ]] || cp "${kept}.projects" "${WORK}/"
+  else
+    index_corpus "${language}" "${copy}" "${WORK}/${corpus}.scip" > "${WORK}/${corpus}.index.log" 2>&1 || {
+      echo "measure-edge-oracle.sh: ${corpus}: indexer failed; see ${WORK}/${corpus}.index.log" >&2
+      exit 1
+    }
+    mkdir -p "${kept%/*}"
+    cp "${WORK}/${corpus}.scip" "${kept%/*}/"
+    [[ ! -f "${WORK}/${corpus}.projects" ]] || cp "${WORK}/${corpus}.projects" "${kept%/*}/"
+    printf '%s\n' "${key}" > "${kept}.key"
+  fi
   git --no-optional-locks -C "${source_root}" --work-tree="${copy}" diff --exit-code "${revision}" -- . \
     > "${WORK}/${corpus}.source.diff" || { echo "measure-edge-oracle.sh: ${corpus}: indexer changed pinned source" >&2; exit 1; }
   scip print --json "${WORK}/${corpus}.scip" > "${WORK}/${corpus}.scip.json"

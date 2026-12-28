@@ -700,7 +700,7 @@ class Reader:
                 target = [other for other in program.names.get(tokens[index + 1].up, []) if other is not item and other.level == level]
                 item.redefines = target[-1] if target else None
                 if target:
-                    program.pending.append(("redefines", tokens[index + 1], target[-1]))
+                    program.pending.append(("redefines", tokens[index + 1], target[-1], item))
                 role = "done"
             elif word in ("DEPENDING", "KEY", "RENAMES", "INDEXED", "LIKE", "THRU", "THROUGH") and role != "VALUE":
                 role = word
@@ -1151,7 +1151,7 @@ class Reader:
                     if parents:
                         self.data_use("qualifier", qualifier, holder, parents, verb)
             elif entry[0] == "redefines":
-                self.data_use("redefines", entry[1], program, [entry[2]], "DATA")
+                self.data_use("redefines", entry[1], entry[3], [entry[2]], "DATA")
             elif entry[0] == "cursor":
                 target = program.cursors.get(entry[1].up)
                 if target:

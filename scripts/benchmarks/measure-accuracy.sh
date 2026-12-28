@@ -3,7 +3,8 @@
 # Usage: scripts/benchmarks/measure-accuracy.sh [--record] [LANGUAGE...]   (default: all languages)
 #   What a compiler or interpreter binds depends on the corpus and the reference scripts alone. It
 #   is taken once by measure-*-oracle.sh and kept in .cache/references/ under a hash of both; every
-#   later run reads the edges of the current source and scores them.
+#   later run reads the edges of the current source and scores them. The main languages compare
+#   calls and types with a compiler index (measure-edge-oracle.sh), which is kept the same way.
 #   Values: scripts/benchmarks/accuracy.tsv. A lower share or a new wrong relation fails the run;
 #   --record writes the measured values instead.
 # Requires: .cache/edge-baseline/roots.tsv, python3, Cargo, and the tools of a reference that is
@@ -18,6 +19,8 @@ readonly KEPT=".cache/references"
 readonly TABLE="scripts/benchmarks/accuracy.tsv"
 
 # language | measurement | its helper | source files that count | corpora
+# `text`: the measurement (named by the helper, with its first argument) reads the sources by the
+# rules of the format in seconds and prints its counts.
 readonly REFERENCES='
 java|javac||.java|gson
 csharp|roslyn||.cs .vb|mediatr eshoponweb
@@ -40,6 +43,21 @@ swift|swift|swift-index-calls.py|.swift|swift-argument-parser
 c|clang||.c .h|lua
 cpp|clang||.cc .cpp .h|leveldb
 objc|clang||.m .mm .h|afnetworking
+go|edge|||cobra sqlc
+rust|edge|||ripgrep
+python|edge|||httpx
+typescript|edge|||hono ky
+javascript|edge|||express axios
+robot|text|robot||robotdemo
+apex|text|apex||apex-recipes
+cobol|text|cobol||cobol-programming-course
+razor|text|markup razor||eshoponweb
+xaml|text|markup xaml||windows-appsample-customers-orders-database
+blade|text|template blade||laravel.io
+ejs|text|template ejs||express
+jinja|text|template jinja||ansible-role-nginx
+terraform|text|terraform||microservices-demo
+powershell|text|powershell||psslack
 '
 
 record=0
@@ -60,24 +78,101 @@ found = [item["executable"] for item in map(json.loads, sys.stdin)
 print(found[0] if len(found) == 1 else "")')"
 [[ -x "${dumper}" ]] || { echo "measure-accuracy.sh: Cargo reported no test binary" >&2; exit 1; }
 
+[[ "${dumper}" == /* ]] || dumper="${REPO_ROOT}/${dumper}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/silphscope-accuracy.XXXXXXXX")"
 trap 'rm -rf -- "${work}"' EXIT
 
+# Runs a measurement and names its directory in `evidence`.
+measure() {
+  bash "$@" > "${work}/reference.out" 2> "${work}/reference.err" ||
+    { tail -5 "${work}/reference.err" >&2; return 1; }
+  evidence="$(sed -n 's/^evidence: //p' "${work}/reference.err" | tail -1)"
+  [[ "${evidence}" == "${REPO_ROOT}"/.cache/*-oracle/run.* && -d "${evidence}" ]] ||
+    { echo "measure-accuracy.sh: $1 names no evidence" >&2; return 1; }
+}
+
+# Counts and lists of the comparison with a compiler index.
+measure_index() {
+  local language="$1" corpus="$2"
+  mkdir -p "${KEPT}/${language}"
+  SILPHSCOPE_EDGE_DUMPER="${dumper}" measure scripts/benchmarks/measure-edge-oracle.sh "${corpus}"
+  grep '^incorrect' "${evidence}/${corpus}.verdicts.tsv" > "${KEPT}/${language}/${corpus}.incorrect.tsv" || true
+  # A type inside its own declaration and a recursive call are left out on purpose: the list of
+  # single places does not have them.
+  awk -F '\t' 'NR == FNR { open[$2, $5] = 1; next } ($2, $4) in open' \
+    "${evidence}/${corpus}.missed-sites.tsv" "${evidence}/${corpus}.missed.tsv" > "${KEPT}/${language}/${corpus}.missed.tsv"
+  # `target`: the compiler names the target on the line, not who calls it.
+  awk -F '\t' -v OFS='\t' -v language="${language}" -v corpus="${corpus}" \
+    -v missed="$(wc -l < "${KEPT}/${language}/${corpus}.missed.tsv")" '
+    $1 != corpus || $3 ~ /^(site|import|member|variant)-/ { next }
+    $3 ~ /^recall-/ { found += $6; next }
+    { right[$4] += $6 + $10; wrong[$4] += $7 }
+    END { print language, corpus, found + missed, found + 0, right["exact"] + 0, wrong["exact"] + 0, right["inferred"] + 0, wrong["inferred"] + 0 }
+  ' "${evidence}/summary.tsv" >> "${work}/measured.tsv"
+  rm -rf -- "${evidence}"
+}
+
+# Counts of a measurement that prints them.
+measure_text() {
+  local language="$1" name="$2" corpus="$3" options=()
+  read -ra options <<<"${name#* }"
+  [[ "${name}" == *" "* ]] || options=()
+  measure "scripts/benchmarks/measure-${name%% *}-oracle.sh" ${options[@]+"${options[@]}"} "${corpus}"
+  python3 -I - "${language}" "${corpus}" "${work}/reference.out" >> "${work}/measured.tsv" <<'PYTHON'
+import re
+import sys
+
+language, corpus, path = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+right, wrong = {"exact": 0, "inferred": 0}, {"exact": 0, "inferred": 0}
+counts = []
+if language == "apex":
+    groups = re.findall(r"^\S.*? +(\d+) +(\d+) +(\d+) +\d+ +[\d.]+%$", text, re.M)
+    pairs = sum(int(group[0]) for group in groups)
+    found = sum(int(group[1]) + int(group[2]) for group in groups)
+    counts = re.findall(r"^\s+\w+\t(exact|inferred)\t([^\t]+)\t(\d+)$", text, re.M)
+elif language == "powershell":
+    forms, edges = text.split("\nedges ")
+    groups = [list(map(int, row)) for row in re.findall(r"^\w+ +\w+ +(\d+) +(\d+) +(\d+) +(\d+)$", forms, re.M)]
+    pairs, found = sum(row[0] for row in groups), sum(row[1] + row[2] for row in groups)
+    for label, sure, maybe, override, error in re.findall(r"^\w+ +(exact|inferred) +(\d+) +(\d+) +(\d+) +\d+ +(\d+)$", edges, re.M):
+        counts += [(label, "correct", int(sure) + int(maybe) + int(override)), (label, "wrong", error)]
+else:
+    pairs, found = map(int, re.search(r"pairs (\d+), found (\d+)", text).groups())
+    counts = re.findall(r"\('(exact|inferred)', '([^']+)'\): (\d+)", text)
+    for label, line in re.findall(r"^  (exact|inferred): (.*)$", text, re.M):
+        counts += [(label, verdict, count) for verdict, count in re.findall(r"([a-zA-Z ]+?) (\d+)(?:,|$)", line)]
+for label, verdict, count in counts:
+    if verdict.strip() in ("other relation", "one of several"):
+        continue
+    kind = right if verdict.strip() in ("correct", "override of the target") else wrong
+    kind[label] += int(count)
+print(language, corpus, pairs, found, right["exact"], wrong["exact"], right["inferred"], wrong["inferred"], sep="\t")
+PYTHON
+  mkdir -p "${KEPT}/${language}"
+  local list
+  for list in "${evidence}"/*missed.tsv "${evidence}"/*incorrect.tsv "${evidence}"/*wrong.tsv; do
+    [[ ! -f "${list}" ]] || cp "${list}" "${KEPT}/${language}/"
+  done
+  rm -rf -- "${evidence}"
+}
+
 # Leaves the tables of a corpus in .cache/references/LANGUAGE/, taken anew only for new input.
 take_reference() {
-  local language="$1" measurement="$2" helper="$3" corpus="$4" kept="${KEPT}/$1" key evidence
+  local language="$1" measurement="$2" helper="$3" corpus="$4" kept="${KEPT}/$1" key
   local script="scripts/benchmarks/measure-${measurement}-oracle.sh"
   key="$({ awk -F '\t' -v name="${corpus}" '$1 == name { print $1, $3 }' "${ROOTS}"
     cat "${script}" ${helper:+"scripts/benchmarks/${helper}"}; } | shasum -a 256 | cut -d' ' -f1)"
   [[ "$(cat "${kept}/${corpus}.key" 2>/dev/null)" == "${key}" ]] && return 0
   echo "measure-accuracy.sh: taking the reference of ${language} ${corpus}" >&2
-  bash "${script}" "${corpus}" > "${work}/reference.out" 2> "${work}/reference.err" ||
-    { tail -5 "${work}/reference.err" >&2; return 1; }
-  evidence="$(sed -n 's/^evidence: //p' "${work}/reference.err" | tail -1)"
+  measure "${script}" "${corpus}"
   mkdir -p "${kept}"
   cp "${evidence}/${corpus}".{calls,methods}.tsv "${kept}/"
   [[ ! -f "${evidence}/${corpus}.compiled.tsv" ]] || cp "${evidence}/${corpus}.compiled.tsv" "${kept}/"
   printf '%s\n' "${key}" > "${kept}/${corpus}.key"
+  # Copies of the corpus and its packages take up to 1.4 GB.
+  chmod -R u+w "${evidence}"
+  rm -rf -- "${evidence}"
 }
 
 : > "${work}/measured.tsv"
@@ -86,6 +181,13 @@ while IFS='|' read -r language measurement helper suffixes corpora; do
   read -ra suffix_list <<<"${suffixes}"
   read -ra corpus_list <<<"${corpora}"
   for corpus in "${corpus_list[@]}"; do
+    if [[ "${measurement}" == edge ]]; then
+      measure_index "${language}" "${corpus}"
+      continue
+    elif [[ "${measurement}" == text ]]; then
+      measure_text "${language}" "${helper}" "${corpus}"
+      continue
+    fi
     root="$(awk -F '\t' -v name="${corpus}" '$1 == name { print $4; exit }' "${ROOTS}")"
     [[ -d "${root}" ]] || { echo "measure-accuracy.sh: no corpus ${corpus}" >&2; exit 1; }
     take_reference "${language}" "${measurement}" "${helper}" "${corpus}"
@@ -131,10 +233,10 @@ def share(right, wrong):
 now = read(open(measured, encoding="utf-8").read().split("\n"))
 before = read(table.read_text(encoding="utf-8").split("\n")[1:]) if table.exists() else {}
 worse = []
-print(f"{'language':10}{'corpus':24}{'found %':>8}{'exact %':>9}{'wrong':>6}{'inferred %':>12}{'wrong':>6}")
+print(f"{'language':12}{'corpus':24}{'found %':>8}{'exact %':>9}{'wrong':>6}{'inferred %':>12}{'wrong':>6}")
 for key, row in now.items():
     pairs, found, right, wrong, maybe, astray = row
-    print(f"{key[0]:10}{key[1]:24}{share(found, pairs - found):>8}{share(right, wrong):>9}{wrong:>6}{share(maybe, astray):>12}{astray:>6}")
+    print(f"{key[0]:12}{key[1]:24}{share(found, pairs - found):>8}{share(right, wrong):>9}{wrong:>6}{share(maybe, astray):>12}{astray:>6}")
     if key in before:
         old = before[key]
         if found * old[0] < old[1] * pairs or wrong > old[3] or astray > old[5]:
