@@ -21,7 +21,7 @@
 (list_lit . (sym_lit) @_in . [(kwd_lit (kwd_symbol)) (sym_lit) (str_lit)] @package (#match? @_in "^(?i)in-package$"))
 ; `(:use :cl :util)` in `defpackage`; `(:file "util")` components of ASDF systems.
 (list_lit
-  . (sym_lit) @_defpackage
+  . [(sym_lit) (package_lit)] @_defpackage
   . [(kwd_lit (kwd_symbol)) (sym_lit) (str_lit)] @import.alias
   (list_lit . (kwd_lit) @_use (kwd_lit (kwd_symbol) @import.path) @import)
   (#match? @_defpackage "^(?i)(defpackage|uiop:define-package)$")

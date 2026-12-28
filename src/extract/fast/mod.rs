@@ -33,10 +33,18 @@ pub mod dart;
 mod dart_tokens;
 #[cfg(feature = "lang-elixir")]
 pub mod elixir;
+#[cfg(feature = "lang-elixir")]
+mod elixir_tokens;
 #[cfg(feature = "lang-erlang")]
 pub mod erlang;
 #[cfg(feature = "lang-erlang")]
 mod erlang_tokens;
+#[cfg(any(feature = "lang-elixir", feature = "lang-julia"))]
+mod flat_tree;
+#[cfg(feature = "lang-fortran")]
+pub mod fortran;
+#[cfg(feature = "lang-fortran")]
+mod fortran_tokens;
 #[cfg(feature = "lang-go")]
 pub mod go;
 #[cfg(feature = "lang-groovy")]
@@ -49,19 +57,37 @@ pub mod java;
 pub mod julia;
 #[cfg(feature = "lang-julia")]
 pub mod julia_reads;
+#[cfg(feature = "lang-julia")]
+mod julia_tokens;
 #[cfg(feature = "lang-kotlin")]
 pub mod kotlin;
 pub mod lexer;
+#[cfg(feature = "lang-commonlisp")]
+pub mod lisp;
+#[cfg(feature = "lang-commonlisp")]
+mod lisp_tokens;
 #[cfg(feature = "lang-lua")]
 pub mod lua;
 #[cfg(feature = "lang-lua")]
 mod lua_tokens;
+#[cfg(feature = "lang-ocaml")]
+pub mod ocaml;
+#[cfg(feature = "lang-ocaml")]
+mod ocaml_tokens;
+#[cfg(feature = "lang-pascal")]
+pub mod pascal;
+#[cfg(feature = "lang-pascal")]
+mod pascal_tokens;
 #[cfg(feature = "lang-php")]
 pub mod php;
 #[cfg(feature = "lang-php")]
 mod php_tokens;
 #[cfg(feature = "lang-python")]
 pub mod python;
+#[cfg(feature = "lang-r")]
+pub mod r;
+#[cfg(feature = "lang-r")]
+mod r_tokens;
 #[cfg(feature = "lang-ruby")]
 pub mod ruby;
 #[cfg(feature = "lang-ruby")]
@@ -72,8 +98,18 @@ pub mod rust;
 pub mod scala;
 #[cfg(feature = "lang-scala")]
 mod scala_tokens;
+#[cfg(feature = "lang-solidity")]
+pub mod solidity;
+#[cfg(feature = "lang-solidity")]
+mod solidity_tokens;
 #[cfg(feature = "lang-swift")]
 pub mod swift;
+#[cfg(any(
+    feature = "lang-fortran",
+    feature = "lang-pascal",
+    feature = "lang-solidity"
+))]
+pub mod tree;
 #[cfg(feature = "lang-typescript")]
 pub mod typescript;
 #[cfg(feature = "lang-vbnet")]
@@ -157,6 +193,20 @@ const READERS: &[(FileType, Reader)] = &[
     (FileType::Scala, scala::extract),
     #[cfg(feature = "lang-groovy")]
     (FileType::Groovy, groovy::extract),
+    #[cfg(feature = "lang-ocaml")]
+    (FileType::OCaml, ocaml::extract),
+    #[cfg(feature = "lang-r")]
+    (FileType::R, r::extract),
+    #[cfg(feature = "lang-commonlisp")]
+    (FileType::Lisp, lisp::extract),
+    #[cfg(feature = "lang-solidity")]
+    (FileType::Solidity, solidity::extract),
+    #[cfg(feature = "lang-pascal")]
+    (FileType::Pascal, pascal::extract),
+    #[cfg(feature = "lang-fortran")]
+    (FileType::Fortran, fortran::extract),
+    #[cfg(all(feature = "lang-c", feature = "lang-objc"))]
+    (FileType::ObjC, c::extract_objc),
 ];
 
 /// Bytes of another encoding, as in old comments and texts, stand as `?`, and a byte order mark as
@@ -183,18 +233,25 @@ fn readable(source: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 #[cfg(any(
     feature = "lang-bash",
     feature = "lang-c",
+    feature = "lang-commonlisp",
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-elixir",
     feature = "lang-erlang",
+    feature = "lang-fortran",
     feature = "lang-go",
     feature = "lang-groovy",
     feature = "lang-java",
+    feature = "lang-julia",
     feature = "lang-kotlin",
     feature = "lang-lua",
+    feature = "lang-ocaml",
+    feature = "lang-pascal",
     feature = "lang-php",
+    feature = "lang-r",
     feature = "lang-ruby",
     feature = "lang-scala",
+    feature = "lang-solidity",
     feature = "lang-swift",
     feature = "lang-typescript",
     feature = "lang-zig"
@@ -266,12 +323,14 @@ fn strip_comment(text: &str) -> String {
 
 /// Where the comments of a file stand.
 #[cfg(any(
+    feature = "lang-commonlisp",
     feature = "lang-csharp",
     feature = "lang-dart",
-    feature = "lang-elixir",
     feature = "lang-groovy",
     feature = "lang-kotlin",
     feature = "lang-lua",
+    feature = "lang-ocaml",
+    feature = "lang-r",
     feature = "lang-ruby",
     feature = "lang-scala",
     feature = "lang-swift",
@@ -304,18 +363,26 @@ thread_local! {
 #[cfg(any(
     feature = "lang-bash",
     feature = "lang-c",
+    feature = "lang-commonlisp",
     feature = "lang-csharp",
     feature = "lang-dart",
+    feature = "lang-elixir",
     feature = "lang-erlang",
+    feature = "lang-fortran",
     feature = "lang-go",
     feature = "lang-groovy",
     feature = "lang-java",
+    feature = "lang-julia",
     feature = "lang-kotlin",
     feature = "lang-lua",
+    feature = "lang-ocaml",
+    feature = "lang-pascal",
     feature = "lang-php",
     feature = "lang-python",
+    feature = "lang-r",
     feature = "lang-ruby",
     feature = "lang-scala",
+    feature = "lang-solidity",
     feature = "lang-swift",
     feature = "lang-zig"
 ))]
@@ -331,15 +398,22 @@ fn reader_starts() {
 /// Notes a reference that the grammar loses, so a test does not compare it.
 #[cfg(any(
     feature = "lang-c",
+    feature = "lang-commonlisp",
     feature = "lang-csharp",
     feature = "lang-dart",
+    feature = "lang-elixir",
     feature = "lang-erlang",
+    feature = "lang-fortran",
     feature = "lang-go",
     feature = "lang-groovy",
+    feature = "lang-julia",
+    feature = "lang-ocaml",
+    feature = "lang-pascal",
     feature = "lang-php",
     feature = "lang-python",
     feature = "lang-ruby",
     feature = "lang-scala",
+    feature = "lang-solidity",
     feature = "lang-swift",
     feature = "lang-zig"
 ))]
@@ -350,20 +424,29 @@ fn beyond_grammar_at(_byte: usize) {
 
 /// Notes a valid form that the grammar rejects, so a test does not compare the file.
 #[cfg(any(
+    feature = "lang-typescript",
     feature = "lang-bash",
     feature = "lang-c",
+    feature = "lang-commonlisp",
     feature = "lang-csharp",
     feature = "lang-dart",
+    feature = "lang-elixir",
     feature = "lang-erlang",
+    feature = "lang-fortran",
     feature = "lang-go",
     feature = "lang-groovy",
     feature = "lang-java",
+    feature = "lang-julia",
     feature = "lang-kotlin",
     feature = "lang-lua",
+    feature = "lang-ocaml",
+    feature = "lang-pascal",
     feature = "lang-php",
     feature = "lang-python",
+    feature = "lang-r",
     feature = "lang-ruby",
     feature = "lang-scala",
+    feature = "lang-solidity",
     feature = "lang-swift",
     feature = "lang-zig"
 ))]
@@ -376,18 +459,26 @@ fn beyond_grammar() {
 #[cfg(any(
     feature = "lang-bash",
     feature = "lang-c",
+    feature = "lang-commonlisp",
     feature = "lang-csharp",
     feature = "lang-dart",
+    feature = "lang-elixir",
     feature = "lang-erlang",
+    feature = "lang-fortran",
     feature = "lang-go",
     feature = "lang-groovy",
     feature = "lang-java",
+    feature = "lang-julia",
     feature = "lang-kotlin",
     feature = "lang-lua",
+    feature = "lang-ocaml",
+    feature = "lang-pascal",
     feature = "lang-php",
     feature = "lang-python",
+    feature = "lang-r",
     feature = "lang-ruby",
     feature = "lang-scala",
+    feature = "lang-solidity",
     feature = "lang-swift",
     feature = "lang-typescript",
     feature = "lang-zig"
@@ -402,20 +493,27 @@ fn given_up(_byte: u32) {
     any(
         feature = "lang-bash",
         feature = "lang-c",
+        feature = "lang-commonlisp",
         feature = "lang-csharp",
         feature = "lang-dart",
+        feature = "lang-elixir",
         feature = "lang-erlang",
+        feature = "lang-fortran",
         feature = "lang-go",
         feature = "lang-groovy",
         feature = "lang-java",
         feature = "lang-julia",
         feature = "lang-kotlin",
         feature = "lang-lua",
+        feature = "lang-ocaml",
+        feature = "lang-pascal",
         feature = "lang-php",
         feature = "lang-python",
+        feature = "lang-r",
         feature = "lang-ruby",
         feature = "lang-rust",
         feature = "lang-scala",
+        feature = "lang-solidity",
         feature = "lang-swift",
         feature = "lang-typescript",
         feature = "lang-zig"
@@ -442,7 +540,8 @@ mod support {
             .par_iter()
             .filter_map(|path| {
                 let name = path.to_string_lossy().into_owned();
-                let source = std::fs::read(path).ok()?;
+                let written = std::fs::read(path).ok()?;
+                let source = super::readable(&written);
                 super::GIVEN_UP.set(u32::MAX);
                 let verdict = match check(&name, &source) {
                     Ok(true) => String::new(),
@@ -612,18 +711,23 @@ mod support {
         if let Some(diff) = vec_diff("refs", &common(&a.refs), &common(&b.refs)) {
             return Some(diff);
         }
-        if let Some(diff) = vec_diff(
-            "julia_builtin_calls",
-            &a.julia_builtin_calls,
-            &b.julia_builtin_calls,
-        ) {
+        // A reference that is not compared moves the places of the others.
+        if lost.is_empty()
+            && let Some(diff) = vec_diff(
+                "julia_builtin_calls",
+                &a.julia_builtin_calls,
+                &b.julia_builtin_calls,
+            )
+        {
             return Some(diff);
         }
-        if let Some(diff) = vec_diff(
-            "julia_call_arguments",
-            &a.julia_call_arguments,
-            &b.julia_call_arguments,
-        ) {
+        if lost.is_empty()
+            && let Some(diff) = vec_diff(
+                "julia_call_arguments",
+                &a.julia_call_arguments,
+                &b.julia_call_arguments,
+            )
+        {
             return Some(diff);
         }
         if let Some(diff) = vec_diff("bindings", &a.bindings, &b.bindings) {

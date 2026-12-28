@@ -328,3 +328,101 @@ fn c_macros_go_on_behind_their_comments() -> TestResult {
     assert!(!card.contains("parse errors"), "{card}");
     Ok(())
 }
+
+/// A generated file that nests without end costs its own facts, never the run.
+#[test]
+fn deeply_nested_files_do_not_end_the_run() -> TestResult {
+    let root = support::exclusive_dir("deep-nesting")?;
+    let deep = 20_000;
+    let nested = |open: &str, inner: &str, close: &str| {
+        format!("{}{inner}{}", open.repeat(deep), close.repeat(deep))
+    };
+    let files = [
+        ("a.ts", format!("const x = {};\n", nested("(", "1", ")"))),
+        (
+            "a.go",
+            format!("package a\n\nvar x = {}\n", nested("(", "1", ")")),
+        ),
+        ("a.rs", nested("mod a { ", "", "}")),
+        ("a.php", format!("<?php $x = {};\n", nested("(", "1", ")"))),
+        ("a.py", format!("x = {}\n", nested("lambda: ", "1", ""))),
+        ("a.ml", format!("let x = {}\n", nested("(", "1", ")"))),
+        ("a.lisp", nested("(", "1", ")")),
+        ("whole.py", "def kept():\n    return 1\n".to_owned()),
+    ];
+    for (name, text) in files {
+        fs::write(root.join(name), text)?;
+    }
+    let card = answer(&root, &["show", "kept"])?;
+    assert!(card.contains("whole.py:1"), "{card}");
+    Ok(())
+}
+
+/// `cdecl` behind a field and conditions that cut a block in half leave a Pascal file whole.
+#[test]
+fn pascal_conditions_leave_a_file_whole() -> TestResult {
+    let root = support::exclusive_dir("pascal-conditions")?;
+    fs::write(
+        root.join("shop.pas"),
+        "unit Shop;\n\ninterface\n\ntype\n  TRow = class\n    Load: function(Id: Integer): Integer; cdecl;\n    procedure Store;\n  end;\n\nimplementation\n\nprocedure TRow.Store;\nbegin\n  {$ifdef FAST}\n  try\n  {$else}\n  begin\n  {$endif}\n    Kept := 1;\n  {$ifdef FAST}\n  finally\n  {$endif}\n    Kept := 2;\n  end;\nend;\n\nend.\n",
+    )?;
+    let card = answer(&root, &["show", "Store"])?;
+    assert!(card.contains("shop.pas:13-26"), "{card}");
+    assert!(!card.contains("parse errors"), "{card}");
+    Ok(())
+}
+
+/// `and first, second = ..` defines two names; the second one ended the extraction of the file.
+#[test]
+fn ocaml_pairs_behind_and_are_definitions() -> TestResult {
+    let root = support::exclusive_dir("ocaml-pairs")?;
+    fs::write(
+        root.join("rows.ml"),
+        "let load x = x\nand first, second = 1, 2\n\nlet total = first + second\n",
+    )?;
+    let card = answer(&root, &["show", "second"])?;
+    assert!(card.contains("rows.ml:2"), "{card}");
+    assert!(card.contains("total rows.ml:4"), "{card}");
+    Ok(())
+}
+
+/// `cl:defmacro` defines like `defmacro`.
+#[test]
+fn lisp_definitions_may_name_their_package() -> TestResult {
+    let root = support::exclusive_dir("lisp-package")?;
+    fs::write(
+        root.join("bits.lisp"),
+        "(cl:defmacro define-bits (type)\n  `(list ,type))\n",
+    )?;
+    let card = answer(&root, &["show", "define-bits"])?;
+    assert!(card.contains("bits.lisp:1-2 macro define-bits"), "{card}");
+    Ok(())
+}
+
+/// `if __name__ == "__main__":` makes a file an entrypoint, `!=` does not.
+#[test]
+fn python_main_guards_are_entrypoints() -> TestResult {
+    let root = support::exclusive_dir("python-entry")?;
+    let source = "def run():\n    return 1\n\nif __name__ == \"__main__\":\n    run()\n";
+    fs::write(root.join("tool.py"), source)?;
+    fs::write(root.join("part.py"), source.replace("==", "!="))?;
+    let map = answer(&root, &["map"])?;
+    let entries = map.split("\nentry\n").nth(1).unwrap_or_default();
+    let entries = entries.split("\nhubs\n").next().unwrap_or_default();
+    assert!(entries.contains("tool.py"), "{map}");
+    assert!(!entries.contains("part.py"), "{map}");
+    Ok(())
+}
+
+/// A call behind two scopes reaches its function.
+#[test]
+fn cpp_calls_behind_several_scopes_reach_their_function() -> TestResult {
+    let root = support::exclusive_dir("cpp-scopes")?;
+    fs::write(
+        root.join("rows.cpp"),
+        "namespace shop {\nnamespace rows {\nint load() { return 1; }\n}\n}\n\nint run() { return shop::rows::load(); }\n",
+    )?;
+    let card = answer(&root, &["show", "load"])?;
+    assert!(card.contains("< run rows.cpp:7"), "{card}");
+    Ok(())
+}

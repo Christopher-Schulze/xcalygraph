@@ -35,6 +35,8 @@ file:two/users/urls.py -imports-> file:two/users/views.py @3
 flaskapp.views.about -uses-> flaskapp.app @6
 one.users.urls.urlpatterns -uses-> one.users.views.list_users @5
 two.users.urls.urlpatterns -uses-> two.users.views.list_users @5
+entry cli/main.py
+entry cli/single.py
 ext api.main fastapi 1
 ext cli.main click 1
 ext cli.main typer 1

@@ -1,28 +1,59 @@
 //! What a value name of an OCaml file means. The language decides it by the text alone: the last
-//! binding in front of the use wins, where `open M` binds all names of `M`. The walk notes for each
+//! binding in front of the use wins, where `open M` binds all names of `M`. `bind` notes for each
 //! use which opened modules come first and which definition of the file stands behind them; the
-//! resolver knows the modules of other files (`crate::resolve::ocaml`).
+//! resolver knows the modules of other files (`crate::resolve::ocaml`). The reader of the tokens
+//! (`fast::ocaml`) and the walk over the syntax tree say what binds and what is used.
 
+use super::constant_reads::Scopes;
 use super::engine::Parsed;
-use crate::domain::facts::{NO_ARITY, Ref, RefKind, SourceIdentity, SourceIdentityKind};
+use crate::domain::facts::{Coverage, NO_ARITY, Ref, RefKind, SourceIdentity, SourceIdentityKind};
 use crate::domain::hash::{FastMap, FastSet};
 use tree_sitter::Node;
 
-/// What a name is bound to.
-#[derive(Clone)]
-enum Bound {
-    /// A parameter or a value of an expression.
-    Local(String),
-    /// A definition of the file by its place in the symbol table.
-    Symbol(String, u32),
-    /// `open M` with the number of the environment behind it.
-    Open(u32),
-    /// A module with a body, by its place in the symbol table.
-    Module(String, u32),
+/// What binds or uses a name, in the order in which it takes effect.
+pub(super) enum Step<'t> {
+    Enter,
+    Leave,
+    /// A parameter, a value that an expression binds, the parameter of a functor.
+    Local(&'t str),
+    /// A value of the file or of a module in it.
+    Define(Place<'t>),
+    /// `open Path`; no path stands for a module without a name.
+    Open(Option<&'t str>),
+    /// `include Path`, which only counts in a module that other files see.
+    Include(Option<&'t str>, bool),
+    /// The items up to its `Leave` belong to this module.
+    Items(Place<'t>),
+    /// A module whose items are known, behind them; the flag as for `include`.
+    Module(Place<'t>, bool),
     /// `module M = Path`, also of a functor that is applied.
-    Alias(String, String),
-    /// The parameter of a functor: its type decides, no definition does.
-    Unknown(String),
+    Alias(&'t str, Option<&'t str>, bool),
+    Value {
+        name: &'t str,
+        byte: usize,
+        path: Option<&'t str>,
+        called: bool,
+    },
+}
+
+/// Where the symbol of a definition may start: at its statement, its binding or its name.
+pub(super) struct Place<'t> {
+    pub name: &'t str,
+    pub starts: [usize; 3],
+    pub line: u32,
+}
+
+/// What a name is bound to.
+enum Target {
+    /// A parameter or a value of an expression; for a module the parameter of a functor, whose type
+    /// decides, no definition does.
+    Local,
+    /// A definition of the file by its place in the symbol table.
+    Symbol(u32),
+    /// A module with a body, by its place in the symbol table.
+    Module(u32),
+    /// `module M = Path`, also of a functor that is applied.
+    Alias(String),
 }
 
 /// Adds two file-level identities. `OcamlDeclarations`, seen by other files: `V module name symbol`,
@@ -36,34 +67,44 @@ pub(super) fn post_parse(source: &[u8], root: Node, parsed: &mut Parsed, _: bool
     let Ok(text) = std::str::from_utf8(source) else {
         return;
     };
-    part_bindings(text, root, parsed);
-    let mut places: FastMap<(usize, &str), u32> = FastMap::default();
-    for (at, (symbol, span)) in parsed.facts.symbols.iter().zip(&parsed.spans).enumerate() {
-        places
-            .entry((span.0, symbol.name.as_str()))
-            .or_insert(at as u32);
-    }
-    // Names that `declared_names` adds, as in `let first, second = 1, 2`, have no span.
-    let named: FastMap<(u32, &str), u32> = parsed
-        .facts
-        .symbols
-        .iter()
-        .enumerate()
-        .skip(parsed.spans.len())
-        .map(|(at, symbol)| ((symbol.line, symbol.name.as_str()), at as u32))
-        .collect();
     let mut walk = Walk {
         text,
-        places,
-        named,
-        bound: Vec::new(),
-        environment: 0,
-        environments: 1,
-        lines: Vec::new(),
-        uses: Vec::new(),
+        steps: Vec::new(),
+        parts: Vec::new(),
+        depth: 0,
+        cut: false,
     };
-    walk.items(root, None);
-    let (lines, uses) = (walk.lines, walk.uses);
+    walk.items(root, true);
+    walk.definitions(root);
+    if walk.cut && parsed.facts.coverage == Coverage::Complete {
+        parsed.facts.coverage = Coverage::MatchLimit;
+    }
+    bind(text, parsed, walk.steps, &walk.parts);
+}
+
+/// Applies the steps of a file to its facts. `parts` holds the start of each definition of several
+/// names, `let rec f = .. and g = ..`, and the end of its first one.
+pub(super) fn bind<'t>(
+    text: &'t str,
+    parsed: &mut Parsed,
+    steps: Vec<Step<'t>>,
+    parts: &[(usize, usize)],
+) {
+    part_bindings(text, parts, parsed);
+    let mut names = Names::new(parsed);
+    for step in &steps {
+        if let Step::Define(place) = step {
+            names.own.extend(
+                STANDARD
+                    .iter()
+                    .find(|name| **name == operator_text(place.name)),
+            );
+        }
+    }
+    for step in steps {
+        names.step(step);
+    }
+    let (lines, uses) = (names.lines, names.uses);
     add_uses(text, &uses, parsed);
     let mut resolutions: Vec<String> = uses
         .iter()
@@ -97,25 +138,11 @@ pub(super) fn post_parse(source: &[u8], root: Node, parsed: &mut Parsed, _: bool
 
 /// `let rec f x = .. and g y = ..`: the node of the definition ends behind `g`, the function `f`
 /// in front of `and`, so `g` stands beside `f`.
-fn part_bindings(text: &str, root: Node, parsed: &mut Parsed) {
-    let mut firsts: FastMap<usize, usize> = FastMap::default();
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.named_children(&mut cursor).collect();
-        if node.kind() == "value_definition" {
-            let mut bindings = children
-                .iter()
-                .filter(|child| child.kind() == "let_binding");
-            if let (Some(first), Some(_)) = (bindings.next(), bindings.next()) {
-                firsts.insert(node.start_byte(), first.end_byte());
-            }
-        }
-        pending.extend(children);
-    }
-    if firsts.is_empty() {
+fn part_bindings(text: &str, parts: &[(usize, usize)], parsed: &mut Parsed) {
+    if parts.is_empty() {
         return;
     }
+    let firsts: FastMap<usize, usize> = parts.iter().copied().collect();
     let mut shortened: FastSet<u32> = FastSet::default();
     for (at, span) in parsed.spans.iter_mut().enumerate() {
         if let Some(&end) = firsts.get(&span.0)
@@ -130,12 +157,31 @@ fn part_bindings(text: &str, root: Node, parsed: &mut Parsed) {
             shortened.insert(at as u32);
         }
     }
-    for at in 0..parsed.facts.symbols.len() {
+    // The further names of `and first, second = 1, 2` have no span: they stand with the first.
+    let placed = parsed.spans.len();
+    let (known, further) = parsed
+        .facts
+        .symbols
+        .split_at(placed.min(parsed.facts.symbols.len()));
+    let first_of: Vec<Option<usize>> = further
+        .iter()
+        .map(|symbol| {
+            known.iter().position(|first| {
+                first.parent == symbol.parent && first.signature == symbol.signature
+            })
+        })
+        .collect();
+    for at in 0..known.len() {
         while let Some(parent) = parsed.facts.symbols[at].parent
             && shortened.contains(&parent)
             && parsed.spans[at].0 >= parsed.spans[parent as usize].1
         {
             parsed.facts.symbols[at].parent = parsed.facts.symbols[parent as usize].parent;
+        }
+    }
+    for (index, first) in first_of.into_iter().enumerate() {
+        if let Some(first) = first {
+            parsed.facts.symbols[placed + index].parent = parsed.facts.symbols[first].parent;
         }
     }
 }
@@ -152,20 +198,15 @@ fn add_uses(text: &str, uses: &[Use], parsed: &mut Parsed) {
         .collect();
     let mut line_starts = vec![0usize];
     line_starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+    let scopes = Scopes::new(&parsed.spans);
     let mut added = false;
     for used in uses {
-        let standard = used.reference.ends_with("|!|") && super::lang::ocaml::builtin(&used.name);
+        let standard = used.reference.ends_with("|!|") && super::lang::ocaml::builtin(used.name);
         if known.contains(&used.byte) || used.reference.starts_with("0>0|!") || standard {
             continue;
         }
         let byte = used.byte as usize;
-        let scope = parsed
-            .spans
-            .iter()
-            .enumerate()
-            .filter(|(_, span)| (span.0..span.1).contains(&byte))
-            .min_by_key(|(_, span)| span.1 - span.0)
-            .map(|(at, _)| at as u32);
+        let scope = scopes.at(byte);
         added = true;
         parsed.facts.refs.push(Ref {
             kind: if used.called {
@@ -173,8 +214,8 @@ fn add_uses(text: &str, uses: &[Use], parsed: &mut Parsed) {
             } else {
                 RefKind::Value
             },
-            name: used.name.as_str().into(),
-            qualifier: (!used.path.is_empty()).then(|| used.path.as_str().into()),
+            name: used.name.into(),
+            qualifier: (!used.path.is_empty()).then(|| used.path.into()),
             scope,
             line: line_starts.partition_point(|&start| start <= byte) as u32,
             byte: used.byte,
@@ -195,26 +236,12 @@ fn add_uses(text: &str, uses: &[Use], parsed: &mut Parsed) {
     }
 }
 
-struct Use {
+struct Use<'t> {
     byte: u32,
-    name: String,
-    path: String,
+    name: &'t str,
+    path: &'t str,
     called: bool,
     reference: String,
-}
-
-struct Walk<'t> {
-    text: &'t str,
-    /// Definitions by the byte they start at and their name.
-    places: FastMap<(usize, &'t str), u32>,
-    /// Further definitions by line and name.
-    named: FastMap<(u32, &'t str), u32>,
-    bound: Vec<Bound>,
-    /// The current environment; 0 has no `open`.
-    environment: u32,
-    environments: u32,
-    lines: Vec<String>,
-    uses: Vec<Use>,
 }
 
 /// Operators that every file has. They count only if the file or an opened module defines them.
@@ -224,81 +251,160 @@ const STANDARD: [&str; 38] = [
     "lor", "lxor", "lsl", "lsr", "asr", "or",
 ];
 
-impl<'t> Walk<'t> {
-    fn of(&self, node: Node) -> &'t str {
-        self.text.get(node.byte_range()).unwrap_or_default()
-    }
+/// The names that are known at a place of the file.
+struct Names<'t> {
+    /// Definitions by the byte they start at and their name.
+    places: FastMap<(usize, String), u32>,
+    /// Names that `declared_names` adds, as in `let first, second = 1, 2`, by line: they have no
+    /// span.
+    named: FastMap<(u32, String), u32>,
+    /// Operators of the language that the file defines.
+    own: Vec<&'static str>,
+    /// What is bound, with the environment it was bound in.
+    bound: Vec<(&'t str, Target, u32)>,
+    /// Places in `bound`, the last one counts.
+    known: FastMap<&'t str, Vec<usize>>,
+    /// What an `Enter` leaves behind.
+    around: Vec<(usize, u32, Option<u32>)>,
+    /// The module that the items belong to.
+    owner: Option<u32>,
+    /// The current environment; 0 has no `open`.
+    environment: u32,
+    environments: u32,
+    lines: Vec<String>,
+    uses: Vec<Use<'t>>,
+}
 
-    fn enter<R>(&mut self, walk: impl FnOnce(&mut Self) -> R) -> R {
-        let (depth, environment) = (self.bound.len(), self.environment);
-        let result = walk(self);
-        self.bound.truncate(depth);
-        self.environment = environment;
-        result
-    }
-
-    /// The items of a file or `struct .. end`, which belong to the module `owner`.
-    fn items(&mut self, node: Node, owner: Option<u32>) {
-        let mut cursor = node.walk();
-        let items: Vec<Node> = node.named_children(&mut cursor).collect();
-        for item in items {
-            self.item(item, Some(owner));
+impl<'t> Names<'t> {
+    fn new(parsed: &Parsed) -> Self {
+        let symbols = &parsed.facts.symbols;
+        let mut places = FastMap::default();
+        for (at, (symbol, span)) in symbols.iter().zip(&parsed.spans).enumerate() {
+            places
+                .entry((span.0, symbol.name.to_string()))
+                .or_insert(at as u32);
+        }
+        let named = symbols
+            .iter()
+            .enumerate()
+            .skip(parsed.spans.len())
+            .map(|(at, symbol)| ((symbol.line, symbol.name.to_string()), at as u32))
+            .collect();
+        Names {
+            places,
+            named,
+            own: Vec::new(),
+            bound: Vec::new(),
+            known: FastMap::default(),
+            around: Vec::new(),
+            owner: None,
+            environment: 0,
+            environments: 1,
+            lines: Vec::new(),
+            uses: Vec::new(),
         }
     }
 
-    /// One definition; `owner` is missing for one inside an expression.
-    fn item(&mut self, item: Node, owner: Option<Option<u32>>) {
-        let shown = |owner: Option<u32>| owner.map_or("-".to_owned(), |at| format!("#{at}"));
-        match item.kind() {
-            "value_definition" => self.values(item, owner),
-            // `val load : string -> t` of an interface.
-            "external" | "value_specification" => {
-                if let Some(name) = child(item, "value_name") {
-                    self.define(item, name, owner);
-                }
-            }
-            "open_module" => {
-                let Some(module) = item.child_by_field_name("module") else {
-                    return;
-                };
-                let reference = self.module(module, shown(owner.flatten()).as_str());
-                self.open(&reference);
-            }
-            "include_module" => {
-                let Some(module) = item.child_by_field_name("module") else {
-                    return;
-                };
-                let reference = self.module(module, shown(owner.flatten()).as_str());
-                if let Some(owner) = owner {
-                    self.lines.push(format!("I\t{}\t{reference}", shown(owner)));
-                }
-                self.open(&reference);
-            }
-            "module_definition" => {
-                let mut cursor = item.walk();
-                let bindings: Vec<Node> = item
-                    .named_children(&mut cursor)
-                    .filter(|child| child.kind() == "module_binding")
-                    .collect();
-                for binding in bindings {
-                    self.module_binding(item, binding, owner);
-                }
-            }
-            "class_definition" | "class_binding" => {
-                self.enter(|walk| {
-                    let mut cursor = item.walk();
-                    let parts: Vec<Node> = item.named_children(&mut cursor).collect();
-                    for part in parts {
-                        if part.kind() == "parameter" {
-                            walk.parameter(part);
-                        } else {
-                            walk.expression(part);
+    fn push(&mut self, name: &'t str, target: Target) {
+        self.known.entry(name).or_default().push(self.bound.len());
+        self.bound.push((name, target, self.environment));
+    }
+
+    /// The last binding of a name.
+    fn find(&self, name: &str) -> Option<(&Target, u32)> {
+        let &at = self.known.get(name)?.last()?;
+        let (_, target, environment) = &self.bound[at];
+        Some((target, *environment))
+    }
+
+    fn enter(&mut self) {
+        self.around
+            .push((self.bound.len(), self.environment, self.owner));
+    }
+
+    fn step(&mut self, step: Step<'t>) {
+        match step {
+            Step::Enter => self.enter(),
+            Step::Leave => {
+                if let Some((depth, environment, owner)) = self.around.pop() {
+                    for (name, _, _) in self.bound.drain(depth..) {
+                        if let Some(places) = self.known.get_mut(name) {
+                            places.pop();
                         }
                     }
-                });
+                    self.environment = environment;
+                    self.owner = owner;
+                }
             }
-            _ => self.expression(item),
+            Step::Local(name) => self.push(operator_text(name), Target::Local),
+            Step::Define(place) => {
+                let name = operator_text(place.name);
+                let symbol = self.symbol(&place);
+                if let Some(symbol) = symbol {
+                    self.lines
+                        .push(format!("V\t{}\t{name}\t{symbol}", self.module()));
+                }
+                self.push(name, symbol.map_or(Target::Local, Target::Symbol));
+            }
+            Step::Open(path) => {
+                let reference = self.reference(path);
+                self.open(&reference);
+            }
+            Step::Include(path, shown) => {
+                let reference = self.reference(path);
+                if shown {
+                    self.lines
+                        .push(format!("I\t{}\t{reference}", self.module()));
+                }
+                self.open(&reference);
+            }
+            Step::Items(place) => {
+                self.enter();
+                self.owner = self.symbol(&place);
+            }
+            Step::Module(place, shown) => {
+                let symbol = self.symbol(&place);
+                if let Some(symbol) = symbol.filter(|_| shown) {
+                    self.lines
+                        .push(format!("M\t{}\t{}\t{symbol}", self.module(), place.name));
+                }
+                self.push(place.name, symbol.map_or(Target::Local, Target::Module));
+            }
+            Step::Alias(name, path, shown) => {
+                let reference = self.reference(path);
+                let target = if reference.ends_with("|!|") {
+                    Target::Local
+                } else {
+                    if shown {
+                        self.lines
+                            .push(format!("A\t{}\t{name}\t{reference}", self.module()));
+                    }
+                    Target::Alias(reference)
+                };
+                self.push(name, target);
+            }
+            Step::Value {
+                name,
+                byte,
+                path,
+                called,
+            } => self.value(name, byte, path, called),
         }
+    }
+
+    /// The module around the current place in a line for other files.
+    fn module(&self) -> String {
+        self.owner.map_or("-".to_owned(), |at| format!("#{at}"))
+    }
+
+    fn symbol(&self, place: &Place) -> Option<u32> {
+        let name = operator_text(place.name);
+        let at = |start: &usize| self.places.get(&(*start, name.to_owned())).copied();
+        place
+            .starts
+            .iter()
+            .find_map(at)
+            .or_else(|| self.named.get(&(place.line, name.to_owned())).copied())
     }
 
     fn open(&mut self, reference: &str) {
@@ -309,346 +415,318 @@ impl<'t> Walk<'t> {
             self.environment
         ));
         self.environment = environment;
-        self.bound.push(Bound::Open(environment));
     }
 
-    fn define(&mut self, item: Node, name: Node, owner: Option<Option<u32>>) {
-        let text = self.operator_text(name);
-        let place = [item.start_byte(), name.start_byte()]
-            .into_iter()
-            .chain(name.parent().map(|parent| parent.start_byte()))
-            .find_map(|start| {
-                self.places
-                    .get(&(start, text))
-                    .or_else(|| self.places.get(&(start, self.of(name))))
-                    .copied()
-            })
-            .or_else(|| {
-                let line = item.start_position().row as u32 + 1;
-                self.named.get(&(line, text)).copied()
-            });
-        match (owner, place) {
-            (Some(owner), Some(place)) => {
-                let shown = owner.map_or("-".to_owned(), |at| format!("#{at}"));
-                self.lines.push(format!("V\t{shown}\t{text}\t{place}"));
-                self.bound.push(Bound::Symbol(text.to_owned(), place));
-            }
-            (Some(_), None) => self.bound.push(Bound::Unknown(text.to_owned())),
-            (None, _) => self.bound.push(Bound::Local(text.to_owned())),
-        }
-    }
-
-    /// `>>=` of `( >>= )`.
-    fn operator_text(&self, name: Node) -> &'t str {
-        self.of(name)
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .trim()
-    }
-
-    /// `let rec f x = .. and g y = ..`
-    fn values(&mut self, item: Node, owner: Option<Option<u32>>) {
-        let mut cursor = item.walk();
-        let children: Vec<Node> = item.children(&mut cursor).collect();
-        let recursive = children.iter().any(|child| child.kind() == "rec");
-        // `let* x = load ()` calls the operator.
-        for operator in children
-            .iter()
-            .filter(|child| matches!(child.kind(), "let_operator" | "let_and_operator"))
-        {
-            self.value(*operator, None, true);
-        }
-        let bindings: Vec<Node> = children
-            .iter()
-            .copied()
-            .filter(|child| child.kind() == "let_binding")
-            .collect();
-        let bind = |walk: &mut Self| {
-            for binding in &bindings {
-                let Some(pattern) = binding.child_by_field_name("pattern") else {
-                    continue;
-                };
-                for name in walk.names(pattern) {
-                    walk.define(item, name, owner);
-                }
-            }
+    /// `from>to|base|Path` of a path of modules. The opens behind the module of the file that the
+    /// path starts with come first.
+    fn reference(&self, path: Option<&str>) -> String {
+        let Some(path) = path else {
+            return "0>0|!|".to_owned();
         };
-        if recursive {
-            bind(self);
+        let path = path.replace(char::is_whitespace, "");
+        let head = path.split('.').next().unwrap_or_default();
+        match self.find(head) {
+            Some((Target::Module(place), environment)) => {
+                format!("{}>{environment}|#{place}|{path}", self.environment)
+            }
+            Some((Target::Alias(target), _)) => format!("{target}{}", &path[head.len()..]),
+            Some(_) => "0>0|!|".to_owned(),
+            None => format!("{}>0|/|{path}", self.environment),
         }
-        for binding in &bindings {
-            self.enter(|walk| {
-                let mut cursor = binding.walk();
-                let parts: Vec<Node> = binding.named_children(&mut cursor).collect();
-                let pattern = binding.child_by_field_name("pattern");
-                for part in parts {
-                    if part.kind() == "parameter" {
-                        walk.parameter(part);
-                    } else if Some(part) != pattern {
-                        walk.expression(part);
-                    }
-                }
-            });
-        }
-        if !recursive {
-            bind(self);
-        }
-    }
-
-    fn module_binding(&mut self, item: Node, binding: Node, owner: Option<Option<u32>>) {
-        let Some(name) = child(binding, "module_name") else {
-            return;
-        };
-        let text = self.of(name);
-        let place = [item.start_byte(), binding.start_byte(), name.start_byte()]
-            .iter()
-            .find_map(|start| self.places.get(&(*start, text)).copied());
-        let body = binding.child_by_field_name("body");
-        let shown = owner
-            .flatten()
-            .map_or("-".to_owned(), |at| format!("#{at}"));
-        // The modules of an interface have a signature.
-        let signature = binding
-            .child_by_field_name("module_type")
-            .filter(|part| body.is_none() && part.kind() == "signature");
-        let structure = body.and_then(structure_of).or(signature);
-        let bound = match (structure, place) {
-            (Some(structure), Some(place)) => {
-                self.enter(|walk| {
-                    let mut cursor = binding.walk();
-                    let parameters: Vec<Node> = binding
-                        .named_children(&mut cursor)
-                        .filter(|part| part.kind() == "module_parameter")
-                        .collect();
-                    for parameter in parameters {
-                        if let Some(name) = child(parameter, "module_name") {
-                            walk.bound.push(Bound::Unknown(walk.of(name).to_owned()));
-                        }
-                    }
-                    walk.items(structure, Some(place));
-                });
-                if owner.is_some() {
-                    self.lines.push(format!("M\t{shown}\t{text}\t{place}"));
-                }
-                Bound::Module(text.to_owned(), place)
-            }
-            _ => {
-                let reference = body.map(|body| self.module(body, &shown));
-                match reference {
-                    Some(reference) if !reference.ends_with("|!|") => {
-                        if owner.is_some() {
-                            self.lines.push(format!("A\t{shown}\t{text}\t{reference}"));
-                        }
-                        Bound::Alias(text.to_owned(), reference)
-                    }
-                    _ => Bound::Unknown(text.to_owned()),
-                }
-            }
-        };
-        self.bound.push(bound);
-    }
-
-    /// The reference of a module expression: `Fmt`, `Make (Int)`, `(M : S)`; the body of
-    /// `struct .. end` is walked for the module around it.
-    fn module(&mut self, node: Node, owner: &str) -> String {
-        match node.kind() {
-            "module_path" => self.module_path(node),
-            "module_application" => {
-                let mut cursor = node.walk();
-                let parts: Vec<Node> = node.named_children(&mut cursor).collect();
-                let functor = node.child_by_field_name("functor");
-                for part in parts.iter().filter(|part| Some(**part) != functor) {
-                    self.module(*part, "!");
-                }
-                functor.map_or_else(unknown, |functor| self.module(functor, "!"))
-            }
-            "parenthesized_module_expression" | "typed_module_expression" => {
-                let mut cursor = node.walk();
-                let inner = node.named_children(&mut cursor).find(|part| {
-                    matches!(
-                        part.kind(),
-                        "module_path"
-                            | "module_application"
-                            | "structure"
-                            | "typed_module_expression"
-                            | "parenthesized_module_expression"
-                    )
-                });
-                inner.map_or_else(unknown, |inner| self.module(inner, owner))
-            }
-            "structure" => {
-                // `include struct let x = 1 end` defines for the module around it.
-                let owner = match owner {
-                    "-" => Some(None),
-                    "!" => None,
-                    _ => owner[1..].parse().ok().map(Some),
-                };
-                match owner {
-                    Some(owner) => self.enter(|walk| walk.items(node, owner)),
-                    None => self.enter(|walk| {
-                        let mut cursor = node.walk();
-                        let items: Vec<Node> = node.named_children(&mut cursor).collect();
-                        for item in items {
-                            walk.item(item, None);
-                        }
-                    }),
-                }
-                unknown()
-            }
-            _ => {
-                self.expression(node);
-                unknown()
-            }
-        }
-    }
-
-    /// `from>to|base|Path` of a path of modules.
-    fn module_path(&self, node: Node) -> String {
-        let path = self.of(node).replace([' ', '\n', '\t'], "");
-        let (head, _) = path.split_once('.').unwrap_or((&path, ""));
-        let rest = &path[head.len()..];
-        for bound in self.bound.iter().rev() {
-            match bound {
-                Bound::Module(name, place) if name == head => {
-                    return format!(
-                        "{}|#{place}|{path}",
-                        self.opens(|other| matches!(other, Bound::Module(name, _) if name == head))
-                    );
-                }
-                Bound::Alias(name, target) if name == head => {
-                    return format!("{target}{rest}");
-                }
-                Bound::Unknown(name) if name == head => return unknown(),
-                _ => {}
-            }
-        }
-        format!("{}|/|{path}", self.opens(|_| false))
-    }
-
-    /// The opens that stand behind the binding that `stops` finds, as `from>to`.
-    fn opens(&self, stops: impl Fn(&Bound) -> bool) -> String {
-        let mut end = 0;
-        for bound in self.bound.iter().rev() {
-            if stops(bound) {
-                // The nearest open in front of the binding.
-                let at = self
-                    .bound
-                    .iter()
-                    .rposition(|other| std::ptr::eq(other, bound))
-                    .unwrap_or(0);
-                end = self.bound[..at]
-                    .iter()
-                    .rev()
-                    .find_map(|bound| match bound {
-                        Bound::Open(environment) => Some(*environment),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                break;
-            }
-        }
-        format!("{}>{end}", self.environment)
     }
 
     /// Notes the use of the value `name`, behind a module path if it has one.
-    fn value(&mut self, name: Node, module: Option<Node>, called: bool) {
-        let text = self.operator_text(name);
-        if text.is_empty() {
+    fn value(&mut self, name: &'t str, byte: usize, path: Option<&'t str>, called: bool) {
+        let name = operator_text(name);
+        if name.is_empty() {
             return;
         }
-        let reference = match module {
-            Some(module) => {
-                let reference = self.module_path(module);
-                if reference.ends_with("|!|") {
-                    return;
-                }
-                reference
+        let reference = if path.is_some() {
+            let reference = self.reference(path);
+            if reference.ends_with("|!|") {
+                return;
             }
-            None => {
-                let mut found = None;
-                for bound in self.bound.iter().rev() {
-                    match bound {
-                        Bound::Local(other) | Bound::Unknown(other) if other == text => {
-                            found = Some("!".to_owned());
-                        }
-                        Bound::Symbol(other, place) if other == text => {
-                            found = Some(format!("#{place}"));
-                        }
-                        _ => continue,
-                    }
-                    let opens = self.opens(|other| std::ptr::eq(other, bound));
-                    found = found.map(|base| format!("{opens}|{base}|"));
-                    break;
-                }
-                let reference = found.unwrap_or_else(|| format!("{}|!|", self.opens(|_| false)));
-                let (range, base) = reference.split_once('|').unwrap_or_default();
-                let empty = range.split_once('>').is_some_and(|(from, to)| from == to);
-                let reference = if empty {
-                    format!("0>0|{base}")
-                } else {
-                    reference.clone()
-                };
-                if STANDARD.contains(&text) && !reference.contains('#') {
-                    return;
-                }
-                reference
+            reference
+        } else {
+            if STANDARD.contains(&name) && !self.own.contains(&name) {
+                return;
+            }
+            let (base, end) = match self.find(name) {
+                Some((Target::Symbol(place), environment)) => (format!("#{place}"), environment),
+                Some((_, environment)) => ("!".to_owned(), environment),
+                None => ("!".to_owned(), 0),
+            };
+            if STANDARD.contains(&name) && base == "!" {
+                return;
+            }
+            if self.environment == end {
+                format!("0>0|{base}|")
+            } else {
+                format!("{}>{end}|{base}|", self.environment)
             }
         };
         self.uses.push(Use {
-            byte: name.start_byte() as u32,
-            name: text.to_owned(),
-            path: module.map_or_else(String::new, |module| self.of(module).to_owned()),
+            byte: byte as u32,
+            name,
+            path: path.unwrap_or_default(),
             called,
             reference,
         });
     }
+}
 
-    /// The names that a pattern binds.
-    fn names<'n>(&self, pattern: Node<'n>) -> Vec<Node<'n>> {
-        let mut found = Vec::new();
-        let mut pending = vec![pattern];
-        while let Some(node) = pending.pop() {
-            match node.kind() {
-                "value_pattern" | "value_name" | "parenthesized_operator" => found.push(node),
-                // `{ name; size = n }`
-                "field_pattern" => {
-                    let mut cursor = node.walk();
-                    match node.child_by_field_name("pattern") {
-                        Some(pattern) => pending.push(pattern),
-                        None => {
-                            let path = node
-                                .named_children(&mut cursor)
-                                .find(|child| child.kind() == "field_path");
-                            found.extend(path.and_then(|path| child(path, "field_name")));
-                        }
-                    }
-                }
-                "constructor_path" | "type_constructor_path" | "module_path" => {}
-                _ => {
-                    let mut cursor = node.walk();
-                    pending.extend(node.named_children(&mut cursor));
-                }
-            }
+/// `>>=` of `( >>= )`.
+fn operator_text(name: &str) -> &str {
+    name.trim_start_matches('(').trim_end_matches(')').trim()
+}
+
+/// The definitions that hold several bindings, `type a = .. and b = ..`, with the kind of these.
+pub(super) fn binding_kind(definition: &str) -> Option<&'static str> {
+    Some(match definition {
+        "value_definition" => "let_binding",
+        "type_definition" => "type_binding",
+        "module_definition" => "module_binding",
+        "class_definition" => "class_binding",
+        _ => return None,
+    })
+}
+
+/// Names the steps of a syntax tree. Types, patterns and attributes hold no uses of values.
+struct Walk<'t> {
+    text: &'t str,
+    steps: Vec<Step<'t>>,
+    parts: Vec<(usize, usize)>,
+    depth: usize,
+    /// Something stands deeper than `MAX_DEPTH`.
+    cut: bool,
+}
+
+/// No written source nests deeper; a generated one must not end the process.
+const MAX_DEPTH: usize = 500;
+
+impl<'t> Walk<'t> {
+    fn deeper<T: Default>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        if self.depth == MAX_DEPTH {
+            self.cut = true;
+            return T::default();
         }
+        self.depth += 1;
+        let found = read(self);
+        self.depth -= 1;
         found
     }
 
-    fn bind_locals(&mut self, pattern: Node) {
-        for name in self.names(pattern) {
-            let text = self.operator_text(name).to_owned();
-            self.bound.push(Bound::Local(text));
-        }
-        // `(module M : S)`
-        let mut pending = vec![pattern];
+    fn of(&self, node: Node) -> &'t str {
+        self.text.get(node.byte_range()).unwrap_or_default()
+    }
+
+    /// Notes every definition of several names.
+    fn definitions(&mut self, root: Node) {
+        let mut pending = vec![root];
         while let Some(node) = pending.pop() {
-            if node.kind() == "package_pattern" {
-                if let Some(name) = child(node, "module_name") {
-                    self.bound.push(Bound::Unknown(self.of(name).to_owned()));
+            let inner = children(node);
+            if let Some(kind) = binding_kind(node.kind()) {
+                let bindings: Vec<_> = inner
+                    .iter()
+                    .filter(|(child, _)| child.kind() == kind)
+                    .collect();
+                if bindings.len() > 1 {
+                    self.parts
+                        .push((node.start_byte(), bindings[0].0.end_byte()));
                 }
-                continue;
             }
-            let mut cursor = node.walk();
-            pending.extend(node.named_children(&mut cursor));
+            pending.extend(inner.iter().map(|(child, _)| *child));
+        }
+    }
+
+    /// The items of a file or `struct .. end`; `shown` ones can be named in other files.
+    fn items(&mut self, node: Node, shown: bool) {
+        for (item, field) in children(node) {
+            if is_code(item, field) {
+                self.item(item, shown);
+            }
+        }
+    }
+
+    fn item(&mut self, item: Node, shown: bool) {
+        match item.kind() {
+            "value_definition" => self.values(item, shown),
+            // `val load : string -> t` of an interface.
+            "external" | "value_specification" => {
+                if let Some(name) = child(item, "value_name") {
+                    self.define(item, item, name, shown);
+                }
+            }
+            "open_module" => {
+                let path = self.module(item.child_by_field_name("module"), shown);
+                self.steps.push(Step::Open(path));
+            }
+            "include_module" => {
+                let path = self.module(item.child_by_field_name("module"), shown);
+                self.steps.push(Step::Include(path, shown));
+            }
+            "module_definition" => {
+                for (binding, _) in children(item) {
+                    self.module_binding(item, binding, shown);
+                }
+            }
+            "class_definition" => {
+                for (binding, _) in children(item) {
+                    self.function(binding);
+                }
+            }
+            "type_definition"
+            | "exception_definition"
+            | "module_type_definition"
+            | "class_type_definition" => {}
+            _ => self.expression(item),
+        }
+    }
+
+    fn define(&mut self, item: Node, binding: Node, name: Node, shown: bool) {
+        let text = self.of(name);
+        self.steps.push(if shown {
+            Step::Define(place(item, binding, name, text))
+        } else {
+            Step::Local(text)
+        });
+    }
+
+    /// `let rec f x = .. and g y = ..`
+    fn values(&mut self, item: Node, shown: bool) {
+        let mut cursor = item.walk();
+        let parts: Vec<Node> = item.children(&mut cursor).collect();
+        let recursive = parts.iter().any(|part| part.kind() == "rec");
+        let bindings: Vec<Node> = parts
+            .iter()
+            .copied()
+            .filter(|part| part.kind() == "let_binding")
+            .collect();
+        if recursive {
+            self.bind(item, &bindings, shown);
+        }
+        for part in &parts {
+            match part.kind() {
+                // `let* x = load ()` calls the operator.
+                "let_operator" | "let_and_operator" => self.value(*part, None, true),
+                "let_binding" => self.function(*part),
+                _ => {}
+            }
+        }
+        if !recursive {
+            self.bind(item, &bindings, shown);
+        }
+    }
+
+    fn bind(&mut self, item: Node, bindings: &[Node], shown: bool) {
+        for binding in bindings {
+            let Some(pattern) = binding.child_by_field_name("pattern") else {
+                continue;
+            };
+            for name in names(pattern) {
+                self.define(item, *binding, name, shown && name.kind() != "module_name");
+            }
+        }
+    }
+
+    /// Parameters and what stands behind them, in a scope of their own.
+    fn function(&mut self, node: Node) {
+        self.steps.push(Step::Enter);
+        for (part, field) in children(node) {
+            if part.kind() == "parameter" {
+                self.parameter(part);
+            } else {
+                self.part(part, field);
+            }
+        }
+        self.steps.push(Step::Leave);
+    }
+
+    fn module_binding(&mut self, item: Node, binding: Node, shown: bool) {
+        let Some(name) = child(binding, "module_name") else {
+            return;
+        };
+        let text = self.of(name);
+        let body = binding.child_by_field_name("body");
+        // The modules of an interface have a signature.
+        let signature = binding
+            .child_by_field_name("module_type")
+            .filter(|part| body.is_none() && part.kind() == "signature");
+        if signature.is_some() || body.is_some_and(is_structure) {
+            self.steps
+                .push(Step::Items(place(item, binding, name, text)));
+            self.module_parameters(binding);
+            match signature {
+                Some(signature) => self.items(signature, true),
+                None => {
+                    self.module(body, true);
+                }
+            }
+            self.steps.push(Step::Leave);
+            self.steps
+                .push(Step::Module(place(item, binding, name, text), shown));
+        } else {
+            let path = self.module(body, false);
+            self.steps.push(Step::Alias(text, path, shown));
+        }
+    }
+
+    fn module_parameters(&mut self, node: Node) {
+        for (parameter, _) in children(node) {
+            if parameter.kind() == "module_parameter"
+                && let Some(name) = child(parameter, "module_name")
+            {
+                self.steps.push(Step::Local(self.of(name)));
+            }
+        }
+    }
+
+    /// The path of a module expression, `Fmt`, `Make (Int)`, `(M : S)`, behind the steps of what
+    /// else it holds. The items of `struct .. end` are defined around it if they are `shown`.
+    fn module(&mut self, node: Option<Node>, shown: bool) -> Option<&'t str> {
+        self.deeper(|walk| walk.module_expression(node?, shown))
+    }
+
+    fn module_expression(&mut self, node: Node, shown: bool) -> Option<&'t str> {
+        match node.kind() {
+            "module_path" | "extended_module_path" => return Some(self.of(node)),
+            "module_application" => {
+                let path = self.module(node.child_by_field_name("functor"), false);
+                self.module(node.child_by_field_name("argument"), false);
+                return path;
+            }
+            "parenthesized_module_expression" | "typed_module_expression" => {
+                let inner = children(node);
+                return self.module(Some(inner.first()?.0), shown);
+            }
+            _ => {}
+        }
+        self.steps.push(Step::Enter);
+        match node.kind() {
+            "structure" => self.items(node, shown),
+            "functor" => {
+                self.module_parameters(node);
+                self.module(node.child_by_field_name("body"), false);
+            }
+            _ => self.inside(node),
+        }
+        self.steps.push(Step::Leave);
+        None
+    }
+
+    /// Notes the use of the value `name`, behind a module path if it has one.
+    fn value(&mut self, name: Node, module: Option<Node>, called: bool) {
+        self.steps.push(Step::Value {
+            name: self.of(name),
+            byte: name.start_byte(),
+            path: module.map(|module| self.of(module)),
+            called,
+        });
+    }
+
+    fn locals(&mut self, pattern: Node) {
+        for name in names(pattern) {
+            self.steps.push(Step::Local(self.of(name)));
         }
     }
 
@@ -658,117 +736,96 @@ impl<'t> Walk<'t> {
             self.expression(default);
         }
         if let Some(pattern) = node.child_by_field_name("pattern") {
-            self.bind_locals(pattern);
-        } else if let Some(label) = child(node, "label_name") {
-            let text = self.of(label).to_owned();
-            self.bound.push(Bound::Local(text));
+            self.locals(pattern);
         }
     }
 
     fn expression(&mut self, node: Node) {
+        self.deeper(|walk| walk.expression_parts(node));
+    }
+
+    fn expression_parts(&mut self, node: Node) {
         match node.kind() {
             "value_path" => {
-                let Some(name) =
-                    child(node, "value_name").or_else(|| child(node, "parenthesized_operator"))
-                else {
-                    return;
-                };
-                let called = is_called(node);
-                self.value(name, child(node, "module_path"), called);
+                let name =
+                    child(node, "value_name").or_else(|| child(node, "parenthesized_operator"));
+                if let Some(name) = name {
+                    self.value(name, child(node, "module_path"), self.is_called(node));
+                }
             }
-            "let_expression" => self.enter(|walk| {
-                let body = node.child_by_field_name("body");
-                let mut cursor = node.walk();
-                let parts: Vec<Node> = node.named_children(&mut cursor).collect();
-                for part in parts {
-                    if Some(part) == body {
-                        walk.expression(part);
+            "let_expression" | "let_class_expression" | "let_open_class_expression" => {
+                self.steps.push(Step::Enter);
+                for (part, field) in children(node) {
+                    if field == "body" {
+                        self.expression(part);
                     } else {
-                        walk.item(part, None);
+                        self.item(part, false);
                     }
                 }
-            }),
-            "local_open_expression" => self.enter(|walk| {
-                let module = child(node, "module_path");
-                if let Some(module) = module {
-                    let reference = walk.module_path(module);
-                    walk.open(&reference);
+                self.steps.push(Step::Leave);
+            }
+            "local_open_expression" => {
+                self.steps.push(Step::Enter);
+                let module = child(node, "module_path").map(|module| self.of(module));
+                self.steps.push(Step::Open(module));
+                if let Some(body) = node.child_by_field_name("expression") {
+                    self.expression(body);
                 }
-                let mut cursor = node.walk();
-                let parts: Vec<Node> = node.named_children(&mut cursor).collect();
-                for part in parts {
-                    if Some(part) != module {
-                        walk.expression(part);
-                    }
+                self.steps.push(Step::Leave);
+            }
+            "fun_expression" | "class_function" | "method_definition" => self.function(node),
+            "match_case" => {
+                self.steps.push(Step::Enter);
+                if let Some(pattern) = node.child_by_field_name("pattern") {
+                    self.locals(pattern);
                 }
-            }),
-            "fun_expression" => self.enter(|walk| {
-                let mut cursor = node.walk();
-                let parts: Vec<Node> = node.named_children(&mut cursor).collect();
-                for part in parts {
-                    if part.kind() == "parameter" {
-                        walk.parameter(part);
-                    } else {
-                        walk.expression(part);
-                    }
-                }
-            }),
-            "match_case" => self.enter(|walk| {
-                let pattern = node.child_by_field_name("pattern");
-                if let Some(pattern) = pattern {
-                    walk.bind_locals(pattern);
-                }
-                let mut cursor = node.walk();
-                let parts: Vec<Node> = node.named_children(&mut cursor).collect();
-                for part in parts {
-                    if Some(part) != pattern {
-                        walk.expression(part);
-                    }
-                }
-            }),
-            "for_expression" => self.enter(|walk| {
+                self.inside(node);
+                self.steps.push(Step::Leave);
+            }
+            "for_expression" => {
+                self.steps.push(Step::Enter);
                 for part in ["from", "to"] {
                     if let Some(part) = node.child_by_field_name(part) {
-                        walk.expression(part);
+                        self.expression(part);
                     }
                 }
                 if let Some(name) = node.child_by_field_name("name") {
-                    walk.bind_locals(name);
+                    self.locals(name);
                 }
                 if let Some(body) = child(node, "do_clause") {
-                    walk.expression(body);
+                    self.expression(body);
                 }
-            }),
-            "object_expression" => self.enter(|walk| {
-                let mut cursor = node.walk();
-                let parts: Vec<Node> = node.named_children(&mut cursor).collect();
-                for part in parts {
-                    if part.kind().ends_with("_pattern") {
-                        walk.bind_locals(part);
-                    } else if part.kind() == "instance_variable_definition" {
-                        walk.children(part);
-                        if let Some(name) = child(part, "instance_variable_name") {
-                            let text = walk.of(name).to_owned();
-                            walk.bound.push(Bound::Local(text));
-                        }
-                    } else {
-                        walk.enter(|walk| walk.children(part));
+                self.steps.push(Step::Leave);
+            }
+            "object_expression" => {
+                self.steps.push(Step::Enter);
+                for (part, field) in children(node) {
+                    if field == "self" {
+                        self.locals(part);
+                        continue;
+                    }
+                    self.part(part, field);
+                    let name = match part.kind() {
+                        "instance_variable_definition" => child(part, "instance_variable_name"),
+                        // `inherit row as super`
+                        "inheritance_definition" => part.child_by_field_name("alias"),
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        self.steps.push(Step::Local(self.of(name)));
                     }
                 }
-            }),
-            // `f ~limit` passes the value `limit`.
-            "labeled_argument" => {
-                let mut cursor = node.walk();
-                let label = child(node, "label_name");
-                let value = node
-                    .named_children(&mut cursor)
-                    .find(|part| Some(*part) != label);
-                match (value, label) {
-                    (Some(value), _) => self.expression(value),
-                    (None, Some(label)) => self.value(label, None, false),
-                    _ => {}
-                }
+                self.steps.push(Step::Leave);
             }
+            // `f ~limit` and `f ~(limit : int)` pass the value `limit`.
+            "labeled_argument" => match node.child_by_field_name("expression") {
+                Some(value) => self.expression(value),
+                None => {
+                    if let Some(label) = child(node, "label_name") {
+                        self.value(label, None, false);
+                    }
+                }
+            },
             // `{ limit }` as well.
             "field_expression" => match node.child_by_field_name("body") {
                 Some(body) => self.expression(body),
@@ -780,33 +837,127 @@ impl<'t> Walk<'t> {
                 }
             },
             "infix_expression" | "prefix_expression" => {
-                if let Some(operator) = node.child_by_field_name("operator") {
-                    self.value(operator, None, true);
+                for (part, field) in children(node) {
+                    if field == "operator" {
+                        self.value(part, None, true);
+                    } else {
+                        self.part(part, field);
+                    }
                 }
-                self.children(node);
             }
-            "module_definition" | "open_module" | "value_definition" => self.item(node, None),
-            kind if kind.ends_with("_type")
-                || kind.contains("type_constructor")
-                || matches!(
-                    kind,
-                    "type_definition" | "comment" | "module_type_definition"
-                ) => {}
-            _ => self.children(node),
+            "package_expression" => {
+                self.module(node.child_by_field_name("module"), false);
+            }
+            "attribute_payload" => {
+                self.steps.push(Step::Enter);
+                self.items(node, false);
+                self.steps.push(Step::Leave);
+            }
+            _ => self.inside(node),
         }
     }
 
-    fn children(&mut self, node: Node) {
-        let mut cursor = node.walk();
-        let parts: Vec<Node> = node.named_children(&mut cursor).collect();
-        for part in parts {
-            self.expression(part);
+    fn inside(&mut self, node: Node) {
+        for (part, field) in children(node) {
+            self.part(part, field);
         }
+    }
+
+    fn part(&mut self, node: Node, field: &str) {
+        if is_code(node, field) {
+            self.expression(node);
+        }
+    }
+
+    /// Whether the value is applied: `f x`, `x |> f`, `f @@ x`.
+    fn is_called(&self, node: Node) -> bool {
+        let Some(parent) = node.parent() else {
+            return false;
+        };
+        let operator = parent.child_by_field_name("operator");
+        let side = match (parent.kind(), operator.map(|operator| self.of(operator))) {
+            ("application_expression", _) => "function",
+            ("infix_expression", Some("|>")) => "right",
+            ("infix_expression", Some("@@")) => "left",
+            _ => return false,
+        };
+        parent.child_by_field_name(side) == Some(node)
     }
 }
 
-fn unknown() -> String {
-    "0>0|!|".to_owned()
+fn place<'t>(item: Node, binding: Node, name: Node, text: &'t str) -> Place<'t> {
+    Place {
+        name: text,
+        starts: [item.start_byte(), binding.start_byte(), name.start_byte()],
+        line: item.start_position().row as u32 + 1,
+    }
+}
+
+/// Whether a part of an expression or a module is no type and no pattern.
+fn is_code(node: Node, field: &str) -> bool {
+    let kind = node.kind();
+    let names = [
+        "type",
+        "coercion",
+        "module_type",
+        "class_type",
+        "pattern",
+        "self",
+        "alias",
+        "field",
+    ];
+    !(names.contains(&field) || kind.ends_with("_type") || kind.ends_with("_pattern"))
+}
+
+/// The names and the modules that a pattern binds, the last one first.
+fn names(pattern: Node<'_>) -> Vec<Node<'_>> {
+    let mut found = Vec::new();
+    let mut pending = vec![pattern];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "value_pattern" | "value_name" | "parenthesized_operator" => found.push(node),
+            // `(module M : S)`
+            "package_pattern" => found.extend(child(node, "module_name")),
+            // `{ name; size = n }`, `~name, ~size:n`
+            "field_pattern" => match node.child_by_field_name("pattern") {
+                Some(pattern) => pending.push(pattern),
+                None => {
+                    let path = child(node, "field_path");
+                    found.extend(path.and_then(|path| child(path, "field_name")));
+                }
+            },
+            "labeled_tuple_element_pattern" | "labeled_tuple_element_binding_pattern" => {
+                match node.child_by_field_name("pattern") {
+                    Some(pattern) => pending.push(pattern),
+                    None => found.extend(child(node, "label_name")),
+                }
+            }
+            kind if kind.ends_with("_path") || kind.contains("extension") => {}
+            _ => {
+                let parts = children(node);
+                let written = parts.iter().filter(|(_, field)| *field != "type");
+                pending.extend(written.map(|(part, _)| *part));
+            }
+        }
+    }
+    found
+}
+
+/// The named parts of a node with their fields, without comments and attributes.
+fn children<'t>(node: Node<'t>) -> Vec<(Node<'t>, &'t str)> {
+    let mut found = Vec::new();
+    let mut cursor = node.walk();
+    let mut more = cursor.goto_first_child();
+    while more {
+        let part = cursor.node();
+        let kind = part.kind();
+        let said = kind == "comment" || kind == "line_number_directive" || kind == "attribute";
+        if part.is_named() && !said && !kind.ends_with("_attribute") {
+            found.push((part, cursor.field_name().unwrap_or_default()));
+        }
+        more = cursor.goto_next_sibling();
+    }
+    found
 }
 
 fn child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
@@ -815,49 +966,13 @@ fn child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
         .find(|child| child.kind() == kind)
 }
 
-/// `struct .. end` behind type constraints and brackets.
-fn structure_of(body: Node<'_>) -> Option<Node<'_>> {
-    let mut node = body;
-    loop {
-        match node.kind() {
-            "structure" => return Some(node),
-            "parenthesized_module_expression" | "typed_module_expression" => {
-                let mut cursor = node.walk();
-                node = node.named_children(&mut cursor).find(|part| {
-                    matches!(
-                        part.kind(),
-                        "structure" | "typed_module_expression" | "parenthesized_module_expression"
-                    )
-                })?;
-            }
-            _ => return None,
-        }
-    }
-}
-
-/// Whether the value is applied: `f x`, `x |> f`, `f @@ x`.
-fn is_called(node: Node) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    match parent.kind() {
-        "application_expression" => parent.child_by_field_name("function") == Some(node),
-        "infix_expression" => {
-            let operator = parent
-                .child_by_field_name("operator")
-                .map(|operator| operator.byte_range());
-            let length = operator.map_or(0, |range| range.len());
-            // `|>` and `@@` tell themselves apart by the side of the function.
-            length == 2
-                && (parent.child_by_field_name("right") == Some(node)
-                    && parent
-                        .child_by_field_name("operator")
-                        .is_some_and(|operator| operator.kind() == "rel_operator")
-                    || parent.child_by_field_name("left") == Some(node)
-                        && parent
-                            .child_by_field_name("operator")
-                            .is_some_and(|operator| operator.kind() == "concat_operator"))
-        }
+/// `struct .. end`, also behind type constraints and in brackets.
+fn is_structure(body: Node) -> bool {
+    match body.kind() {
+        "structure" => true,
+        "parenthesized_module_expression" | "typed_module_expression" => children(body)
+            .first()
+            .is_some_and(|inner| is_structure(inner.0)),
         _ => false,
     }
 }
@@ -876,25 +991,19 @@ mod tests {
         let tree = parser.parse(source, None)?;
         let mut walk = Walk {
             text: source,
-            places: FastMap::default(),
-            named: FastMap::default(),
-            bound: Vec::new(),
-            environment: 0,
-            environments: 1,
-            lines: Vec::new(),
-            uses: Vec::new(),
+            steps: Vec::new(),
+            parts: Vec::new(),
+            depth: 0,
+            cut: false,
         };
-        walk.items(tree.root_node(), None);
-        Some(
-            walk.lines
-                .into_iter()
-                .chain(
-                    walk.uses
-                        .into_iter()
-                        .map(|used| format!("{} {}", used.name, used.reference)),
-                )
-                .collect(),
-        )
+        walk.items(tree.root_node(), true);
+        let mut names = Names::new(&Parsed::default());
+        for step in walk.steps {
+            names.step(step);
+        }
+        let uses = names.uses.iter();
+        let uses = uses.map(|used| format!("{} {}", used.name, used.reference));
+        Some(names.lines.iter().cloned().chain(uses).collect())
     }
 
     #[test]
@@ -912,6 +1021,26 @@ mod tests {
                 "{expected} in {found:#?}"
             );
         }
+    }
+
+    /// Parameters, names in functors and in `let open struct .. end` stay where they are bound.
+    #[test]
+    fn names_end_with_their_scope() {
+        let source = "module F = functor (X : S) -> struct let row = 1 end\nclass c size = object method m limit = size + limit end\nlet a = row <> size\nlet b = let open struct let page = 1 end in page\n";
+        let found = read(source).unwrap_or_default();
+        let expected = [
+            "size 0>0|!|",
+            "limit 0>0|!|",
+            "row 0>0|!|",
+            "size 0>0|!|",
+            "page 1>0|!|",
+        ];
+        let uses: Vec<&String> = found.iter().filter(|line| line.contains(' ')).collect();
+        assert_eq!(uses, expected, "{found:#?}");
+        assert!(
+            !found.iter().any(|line| line.starts_with('V')),
+            "{found:#?}"
+        );
     }
 
     #[test]

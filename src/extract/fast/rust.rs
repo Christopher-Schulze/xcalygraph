@@ -20,6 +20,8 @@ pub use macros::GeneratedFunction;
 
 /// Work guard against pathological token streams (mirrors the Python skim).
 const MATCH_LIMIT: u32 = 4_000_000;
+/// Nested functions, blocks and brackets count twice or three times.
+const MAX_DEPTH: usize = 200;
 /// Qualifier source-text budget; longer qualifiers use chain links in the
 /// engine, so the skim bails on them.
 const QUALIFIER_BUDGET: usize = 80;
@@ -329,6 +331,7 @@ struct Parser<'a> {
     /// Inline `mod` ancestors for `#[path]` refs: (name text, path value).
     inline_mods: Vec<(String, Option<String>)>,
     ticks: u32,
+    depth: usize,
     suppress_or_pattern: bool,
     /// The next expression is a statement, see `parse_statement_expr`.
     statement: bool,
@@ -399,6 +402,7 @@ impl<'a> Parser<'a> {
             stack: Vec::new(),
             inline_mods: Vec::new(),
             ticks: 0,
+            depth: 0,
             suppress_or_pattern: false,
             statement: false,
             block_ends: false,
@@ -1995,6 +1999,10 @@ impl<'a> Parser<'a> {
 
     /// One type in type position; returns its token range and shape.
     fn parse_type(&mut self) -> Option<(usize, usize, TypeShape)> {
+        self.deeper(|skim| skim.parse_type_inside())
+    }
+
+    fn parse_type_inside(&mut self) -> Option<(usize, usize, TypeShape)> {
         self.tick()?;
         let first = self.peek()?;
         if self.is_punct(first, b'&') {
@@ -3502,6 +3510,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self, min_prec: u8, no_struct: bool) -> Option<(Atom, usize, usize)> {
+        self.deeper(|skim| skim.parse_expr_inside(min_prec, no_struct))
+    }
+
+    fn parse_expr_inside(&mut self, min_prec: u8, no_struct: bool) -> Option<(Atom, usize, usize)> {
         let (mut atom, start, mut end) = self.parse_prefix(no_struct)?;
         if std::mem::take(&mut self.block_ends) {
             return Some((atom, start, end));
@@ -3591,6 +3603,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_prefix(&mut self, no_struct: bool) -> Option<(Atom, usize, usize)> {
+        self.deeper(|skim| skim.parse_prefix_inside(no_struct))
+    }
+
+    fn parse_prefix_inside(&mut self, no_struct: bool) -> Option<(Atom, usize, usize)> {
         self.tick()?;
         let statement = std::mem::take(&mut self.statement);
         let first = self.peek()?;
@@ -4668,6 +4684,10 @@ impl<'a> Parser<'a> {
 
     /// A pattern inside brackets, where `|` separates alternatives even in a closure parameter.
     fn parse_nested_pattern(&mut self) -> Option<PatternInfo> {
+        self.deeper(|skim| skim.parse_nested_pattern_inside())
+    }
+
+    fn parse_nested_pattern_inside(&mut self) -> Option<PatternInfo> {
         let suppressed = std::mem::take(&mut self.suppress_or_pattern);
         let pattern = self.parse_pattern(None);
         self.suppress_or_pattern = suppressed;
@@ -5125,6 +5145,10 @@ impl<'a> Parser<'a> {
 
     /// An `if` or, behind `else`, a further branch of the `if` that starts at `host`.
     fn parse_if_of(&mut self, host: usize) -> Option<(Atom, usize, usize)> {
+        self.deeper(|skim| skim.parse_if_inside(host))
+    }
+
+    fn parse_if_inside(&mut self, host: usize) -> Option<(Atom, usize, usize)> {
         let first = self.bump()?;
         let frame = self.push_frame(FKind::IfExpr, self.byte_of(first));
         self.parse_condition_chain()?;
@@ -5427,7 +5451,22 @@ impl<'a> Parser<'a> {
             || text == "macro_rules" && next.is_some_and(|n| self.is_punct(n, b'!'))
     }
 
+    /// Gives up a source that nests deeper than the stack of a worker allows.
+    fn deeper<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth == MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let result = read(self);
+        self.depth -= 1;
+        result
+    }
+
     fn parse_statement(&mut self) -> Option<()> {
+        self.deeper(|skim| skim.parse_statement_inside())
+    }
+
+    fn parse_statement_inside(&mut self) -> Option<()> {
         let attrs = self.collect_attrs()?;
         self.tick()?;
         let at = self.peek()?;
@@ -5669,6 +5708,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_item(&mut self, ctx: ItemCtx, attrs: Vec<AttrRec>) -> Option<()> {
+        self.deeper(|skim| skim.parse_item_inside(ctx, attrs))
+    }
+
+    fn parse_item_inside(&mut self, ctx: ItemCtx, attrs: Vec<AttrRec>) -> Option<()> {
         self.tick()?;
         let start_tok = self.peek()?;
         if self.is_punct(start_tok, b';') {

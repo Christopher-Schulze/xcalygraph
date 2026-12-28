@@ -35,8 +35,35 @@ struct Name {
     arity: u8,
 }
 
+/// Whether a file of Objective-C also holds C++, whose heads have other words in front: to the rules
+/// here `using` in `using namespace std;` is a macro.
+fn holds_cpp(source: &[u8]) -> bool {
+    let starts_line = |word: &[u8]| {
+        memchr::memmem::find_iter(source, word).any(|at| at == 0 || source[at - 1] == b'\n')
+    };
+    let is_word = |at: usize| {
+        source
+            .get(at)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    };
+    [
+        &b"using namespace "[..],
+        b"namespace ",
+        b"template <",
+        b"template<",
+        b"class ",
+    ]
+    .into_iter()
+    .any(starts_line)
+        || memchr::memmem::find_iter(source, b"::")
+            .any(|at| at > 0 && is_word(at - 1) && is_word(at + 2))
+}
+
 /// `objc`: the file also has methods and properties.
 pub fn rewrite(source: &[u8], objc: bool) -> Option<(Vec<u8>, Rewritten)> {
+    if objc && holds_cpp(source) {
+        return None;
+    }
     let mut out = source.to_vec();
     blank_linkage(source, &mut out);
     let mut rewritten = Rewritten::default();
@@ -723,7 +750,7 @@ fn is_statement(word: &str) -> bool {
     )
 }
 
-/// Qualifiers of Objective-C variables, which the grammar knows.
+/// Qualifiers of Objective-C variables, which the grammar knows; most stand behind the type.
 fn is_ownership(word: &str) -> bool {
     matches!(
         word,
@@ -734,6 +761,12 @@ fn is_ownership(word: &str) -> bool {
             | "__unsafe_unretained"
             | "__kindof"
             | "__unused"
+            | "_Nullable"
+            | "_Nonnull"
+            | "_Null_unspecified"
+            | "_Nullable_result"
+            | "__nullable"
+            | "__nonnull"
             | "__typeof"
             | "__typeof__"
     )
@@ -844,10 +877,23 @@ mod tests {
             "typedef struct { int a; } T, *P;",
             "int f(a) int a; { FOREACH(x) { g(x); } }",
             "void f(void) { __block BOOL done = NO; __weak Task *task = nil; }",
+            "id _Nullable load(id key);",
             // One brace of the pair stays, so both do.
             "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint a;",
         ] {
             assert_eq!(rewritten(source), source, "{source}");
+        }
+    }
+
+    #[test]
+    fn objective_cpp_stays_as_it_is() {
+        for line in [
+            "using namespace std;",
+            "namespace a { int b; }",
+            "a::Row *row;",
+        ] {
+            let source = format!("@interface A\n@end\n{line}\nMEM_STATIC int f(void);\n");
+            assert!(rewrite(source.as_bytes(), true).is_none(), "{line}");
         }
     }
 

@@ -6,8 +6,8 @@
 (function_definition declarator: (function_declarator declarator: (parenthesized_declarator (identifier) @name))) @definition.function
 ; Any pointer depth, including a star before a parenthesized core; the engine unwraps the chain.
 (function_definition declarator: (pointer_declarator) @name) @definition.function
-; Function declarations anywhere (prototypes inside bodies are rare); file-level variables at
-; file level, in include guards and in namespaces or `extern "C"`.
+; Function declarations anywhere (prototypes inside bodies are rare); variables everywhere outside
+; of functions: in the file, in every branch of a condition and between the members of a class.
 (declaration declarator: (function_declarator declarator: (identifier) @name)) @definition.function
 (declaration declarator: (pointer_declarator declarator: (function_declarator declarator: (identifier) @name))) @definition.function
 ; Nested pointers: the engine keeps only declarations whose chain reaches a function declarator.
@@ -23,24 +23,16 @@
 (type_definition declarator: (pointer_declarator declarator: (pointer_declarator) @name)) @definition.type
 (preproc_def name: (identifier) @name) @definition.macro
 (preproc_function_def name: (identifier) @name) @definition.macro
-((declaration declarator: (init_declarator declarator: (identifier) @name)) @_top @definition.variable (#parent? @_top "translation_unit"))
-((preproc_ifdef (declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable) (#outside? @definition.variable "compound_statement"))
-(declaration_list (declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable)
-((declaration declarator: (identifier) @name) @_top @definition.variable (#parent? @_top "translation_unit"))
-((preproc_ifdef (declaration declarator: (identifier) @name) @definition.variable) (#outside? @definition.variable "compound_statement"))
-(declaration_list (declaration declarator: (identifier) @name) @definition.variable)
+((declaration declarator: (init_declarator declarator: (identifier) @name)) @definition.variable (#outside? @definition.variable "compound_statement" "function_definition" "for_statement"))
+((declaration declarator: (identifier) @name) @definition.variable (#outside? @definition.variable "compound_statement" "function_definition" "for_statement"))
 
 ; Lua-style `API int (name) (...)` declarations.
 (declaration declarator: (function_declarator declarator: (parenthesized_declarator (identifier) @name))) @definition.function
 (declaration declarator: (pointer_declarator declarator: (function_declarator declarator: (parenthesized_declarator (identifier) @name)))) @definition.function
 
 ; File-level tables (`static const Reg funcs[] = {...}`): their entries are references.
-((declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @_top @definition.variable (#parent? @_top "translation_unit"))
-((declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @_top @definition.variable (#parent? @_top "translation_unit"))
-((preproc_ifdef (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable) (#outside? @definition.variable "compound_statement"))
-((preproc_ifdef (declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @definition.variable) (#outside? @definition.variable "compound_statement"))
-(declaration_list (declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable)
-(declaration_list (declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @definition.variable)
+((declaration declarator: (init_declarator declarator: (array_declarator declarator: (identifier) @name))) @definition.variable (#outside? @definition.variable "compound_statement" "function_definition" "for_statement"))
+((declaration declarator: (init_declarator declarator: (array_declarator declarator: (array_declarator declarator: (identifier) @name)))) @definition.variable (#outside? @definition.variable "compound_statement" "function_definition" "for_statement"))
 
 (preproc_include path: (_) @import.tree) @import
 

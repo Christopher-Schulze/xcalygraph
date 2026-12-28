@@ -1,7 +1,7 @@
 //! Constants that the expressions of a Julia file read, from its tokens: both extraction paths
 //! call this pass, so neither has to know the roles of names.
 
-use super::julia::{JTKind, JTok, lex};
+use super::julia_tokens::{self, Kind, Token};
 use crate::domain::facts::{Facts, SymKind};
 use crate::domain::hash::FastSet;
 use crate::extract::constant_reads::{Reader, Role};
@@ -15,22 +15,18 @@ pub(in crate::extract) fn add(source: &[u8], spans: &Spans, facts: &mut Facts) {
         .chain(memchr::memchr_iter(b'\n', source).map(|end| end + 1))
         .collect();
     let mut reader = Reader::new(spans, facts);
-    let mut parts = vec![(0, text)];
-    while let Some((offset, part)) = parts.pop() {
-        let Ok(tokens) = lex(part) else {
-            continue;
-        };
-        let mut pass = Pass {
-            text: part,
-            closing: Vec::new(),
-            tokens,
-            offset,
-            lines: &lines,
-            facts,
-        };
-        pass.join_lines();
-        pass.read(&mut reader, &mut parts);
-    }
+    let Ok(tokens) = julia_tokens::tokens(text) else {
+        return;
+    };
+    let mut pass = Pass {
+        text,
+        closing: Vec::new(),
+        tokens: tokens.list,
+        lines: &lines,
+        facts,
+    };
+    pass.join_lines();
+    pass.read(&mut reader);
     let found = reader.finish(false);
     found.apply(facts);
 }
@@ -61,10 +57,9 @@ enum Statement {
 
 struct Pass<'s, 'f> {
     text: &'s str,
-    tokens: Vec<JTok>,
+    tokens: Vec<Token>,
     /// The token that closes the bracket opened by this one, else 0.
     closing: Vec<usize>,
-    offset: usize,
     /// The first byte of every line of the file.
     lines: &'f [usize],
     facts: &'f Facts,
@@ -72,9 +67,9 @@ struct Pass<'s, 'f> {
 
 impl<'s> Pass<'s, '_> {
     fn at(&self, index: usize) -> &'s str {
-        self.tokens
-            .get(index)
-            .map_or("", |token| &self.text[token.start..token.end])
+        self.tokens.get(index).map_or("", |token| {
+            &self.text[token.start as usize..token.end as usize]
+        })
     }
 
     fn before(&self, index: usize) -> &'s str {
@@ -83,27 +78,21 @@ impl<'s> Pass<'s, '_> {
 
     /// Drops line ends inside brackets and pairs the brackets.
     fn join_lines(&mut self) {
-        let text = self.text;
         let mut depth = 0usize;
         self.tokens.retain(|token| {
-            if token.kind == JTKind::Op {
-                match &text[token.start..token.end] {
-                    "(" | "[" | "{" => depth += 1,
-                    ")" | "]" | "}" => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
+            match token.kind {
+                Kind::Open => depth += 1,
+                Kind::Close => depth = depth.saturating_sub(1),
+                _ => {}
             }
-            depth == 0 || token.kind != JTKind::Newline
+            depth == 0 || token.kind != Kind::Line
         });
         self.closing = vec![0; self.tokens.len()];
         let mut open = Vec::new();
         for index in 0..self.tokens.len() {
-            if self.tokens[index].kind != JTKind::Op {
-                continue;
-            }
-            match self.at(index) {
-                "(" | "[" | "{" => open.push(index),
-                ")" | "]" | "}" => {
+            match self.tokens[index].kind {
+                Kind::Open => open.push(index),
+                Kind::Close => {
                     if let Some(start) = open.pop() {
                         self.closing[start] = index;
                     }
@@ -138,7 +127,8 @@ impl<'s> Pass<'s, '_> {
         while self.before(first) == "," && first >= 2 {
             first -= 2;
         }
-        assigns(self.at(last)) && matches!(self.before(first), "\n" | ";" | "let" | "begin")
+        julia_tokens::is_assignment(self.at(last))
+            && matches!(self.before(first), "\n" | ";" | "let" | "begin")
     }
 
     fn inside(&self, open: usize, header: bool, statement: Statement) -> Inside {
@@ -156,7 +146,11 @@ impl<'s> Pass<'s, '_> {
                     || (statement == Statement::Local && matches!(before, "do" | ","));
                 let called = open
                     .checked_sub(1)
-                    .is_some_and(|name| self.tokens[name].end == self.tokens[open].start);
+                    .map(|name| self.tokens[name])
+                    // `"$(limit)"` calls nothing.
+                    .is_some_and(|name| {
+                        name.end == self.tokens[open].start && name.kind != Kind::Insert
+                    });
                 match (names, called) {
                     (true, _) => Inside::Names,
                     (_, true) => Inside::Arguments,
@@ -167,7 +161,7 @@ impl<'s> Pass<'s, '_> {
         }
     }
 
-    fn read(&self, reader: &mut Reader<'s>, parts: &mut Vec<(usize, &'s str)>) {
+    fn read(&self, reader: &mut Reader<'s>) {
         let mut brackets: Vec<Inside> = Vec::new();
         let mut statement = Statement::Plain;
         let mut header = false;
@@ -176,35 +170,25 @@ impl<'s> Pass<'s, '_> {
             let word = self.at(index);
             match token.kind {
                 // The first line end inside `export a,` does not end the list.
-                JTKind::Newline => {
+                Kind::Line => {
                     if statement != Statement::Lists || !matches!(self.before(index), "," | ":") {
                         statement = Statement::Plain;
                     }
                 }
-                JTKind::Op => match word {
-                    "(" | "[" | "{" => {
-                        let inside = self.inside(index, header, statement);
-                        header &= inside != Inside::Names;
-                        brackets.push(inside);
-                    }
-                    ")" | "]" | "}" => {
-                        brackets.pop();
-                    }
+                Kind::Open => {
+                    let inside = self.inside(index, header, statement);
+                    header &= inside != Inside::Names;
+                    brackets.push(inside);
+                }
+                Kind::Close => {
+                    brackets.pop();
+                }
+                Kind::Sign => match word {
                     ";" if brackets.is_empty() => statement = Statement::Plain,
                     "=" if statement == Statement::Local => statement = Statement::Plain,
                     _ => {}
                 },
-                JTKind::Str | JTKind::Cmd => {
-                    // `raw".."` and other prefixed strings insert nothing.
-                    let prefixed = index.checked_sub(1).is_some_and(|name| {
-                        let name = self.tokens[name];
-                        name.kind == JTKind::Word && name.end == token.start
-                    });
-                    if !prefixed {
-                        self.inserted(token.start, word, parts);
-                    }
-                }
-                JTKind::Word => {
+                Kind::Name | Kind::Word => {
                     match word {
                         "function" | "macro" => header = true,
                         "using" | "import" | "export" | "public" if self.before(index) == "\n" => {
@@ -216,10 +200,10 @@ impl<'s> Pass<'s, '_> {
                         _ => {}
                     }
                     // `ENV["HOME"]` is a fact of its own.
-                    if word == "ENV" || !reader.matters(word) {
+                    if word == "ENV" || !reader.matters(word) || self.is_symbol(index) {
                         continue;
                     }
-                    let start = self.offset + token.start;
+                    let start = token.start as usize;
                     let scope = reader.scope(start);
                     let kind = scope
                         .and_then(|scope| self.facts.symbols.get(scope as usize))
@@ -231,11 +215,33 @@ impl<'s> Pass<'s, '_> {
                         role = Role::Read;
                     }
                     let line = self.lines.partition_point(|&line| line <= start) as u32;
-                    reader.note(role, start as u32, word, line);
+                    reader.note(role, token.start, word, line);
                 }
                 _ => {}
             }
         }
+    }
+
+    /// `:limit`, but not the end of `1:limit`.
+    fn is_symbol(&self, index: usize) -> bool {
+        let Some(colon) = index.checked_sub(1).filter(|&at| self.at(at) == ":") else {
+            return false;
+        };
+        let range = colon.checked_sub(1).is_some_and(|value| {
+            let value = self.tokens[value];
+            value.end == self.tokens[colon].start
+                && matches!(
+                    value.kind,
+                    Kind::Name
+                        | Kind::Word
+                        | Kind::Number
+                        | Kind::Char
+                        | Kind::Close
+                        | Kind::End
+                        | Kind::Prime
+                )
+        });
+        self.tokens[colon].end == self.tokens[index].start && !range
     }
 
     fn role(
@@ -292,46 +298,4 @@ impl<'s> Pass<'s, '_> {
         }
         Role::Read
     }
-
-    /// `"$limit"` and `"$(limit + 1)"`.
-    fn inserted(&self, start: usize, literal: &'s str, parts: &mut Vec<(usize, &'s str)>) {
-        let bytes = literal.as_bytes();
-        let mut at = 0;
-        while let Some(&byte) = bytes.get(at) {
-            at += if byte == b'\\' { 2 } else { 1 };
-            if byte != b'$' {
-                continue;
-            }
-            let rest = &literal[at..];
-            let mut depth = 0usize;
-            let length = if rest.starts_with('(') {
-                at += 1;
-                rest.bytes().skip(1).position(|byte| {
-                    let closes = byte == b')' && depth == 0;
-                    match byte {
-                        b'(' => depth += 1,
-                        b')' if depth > 0 => depth -= 1,
-                        _ => {}
-                    }
-                    closes
-                })
-            } else {
-                rest.find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
-            };
-            let Some(length) = length else {
-                return;
-            };
-            parts.push((self.offset + start + at, &literal[at..at + length]));
-            at += length;
-        }
-    }
-}
-
-/// `=`, `+=`, `.=`, but no comparison.
-fn assigns(operator: &str) -> bool {
-    operator.ends_with('=')
-        && !matches!(
-            operator.trim_start_matches('.'),
-            "==" | "===" | "!=" | "!==" | "<=" | ">="
-        )
 }

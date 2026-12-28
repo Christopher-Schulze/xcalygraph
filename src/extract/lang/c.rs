@@ -145,7 +145,7 @@ pub(super) fn builtin(name: &str) -> bool {
 
 /// Adds C++ `operator=` call references for simple assignment expressions on the engine
 /// fallback path (the fast path emits the same candidates from its token walk).
-#[cfg(feature = "lang-cpp")]
+#[cfg(feature = "lang-c")]
 fn cpp_operator_scope(facts: &Facts, line: u32) -> Option<u32> {
     facts
         .symbols

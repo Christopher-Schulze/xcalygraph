@@ -124,9 +124,9 @@
   (#eq? @_environ "environ")) @env
 
 (if_statement
-  condition: (comparison_operator (identifier) @_name (string) @_main)
+  condition: (comparison_operator . (identifier) @_name . "==" . (string) @_main .)
   (#eq? @_name "__name__")
-  (#match? @_main "__main__")) @entry
+  (#any-of? @_main "\"__main__\"" "'__main__'")) @entry
 
 ; Identifiers used as values in callback positions: arguments, literals, returns, assignments.
 (argument_list (identifier) @name @reference.value)

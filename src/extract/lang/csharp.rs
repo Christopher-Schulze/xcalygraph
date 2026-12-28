@@ -9,12 +9,12 @@ use crate::domain::filetype::FileType;
 use crate::domain::name::Name;
 use crate::extract::engine::{Definition, FileContext, Hooks, ImportExpansion};
 
-#[cfg(grammar_patched_csharp)]
+#[cfg(all(feature = "lang-csharp", grammar_patched_csharp))]
 fn language(_path: &str) -> tree_sitter::Language {
     crate::extract::grammars::csharp()
 }
 
-#[cfg(not(grammar_patched_csharp))]
+#[cfg(all(feature = "lang-csharp", not(grammar_patched_csharp)))]
 fn language(_path: &str) -> tree_sitter::Language {
     tree_sitter_c_sharp::LANGUAGE.into()
 }

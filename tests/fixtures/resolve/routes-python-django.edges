@@ -11,6 +11,7 @@ file:shop/urls.py -uses-> shop.views.ArticleViewSet @7
 shop.urls.urlpatterns -uses-> shop.urls.router @10
 shop.urls.urlpatterns -uses-> shop.views.Feed @11
 shop.urls.urlpatterns -uses-> shop.views.tag @12
+entry manage.py
 ext manage django 1
 ext shop.management.commands.reindex django 1
 ext shop.urls django 1

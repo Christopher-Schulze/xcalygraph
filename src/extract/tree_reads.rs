@@ -224,6 +224,10 @@ fn objc(place: &Place) -> Use {
         | ("class_implementation" | "class_declaration" | "protocol_declaration", _)
         | ("protocol_reference_list" | "parameterized_arguments" | "attribute", _)
         | ("availability_attribute_specifier" | "macro_type_specifier" | "ERROR", _) => OTHER,
+        // `#define ROW(NAME)`, `@synthesize URL = _URL;`: names that stand for no value.
+        ("preproc_params" | "property_implementation" | "available_expression", _)
+        | ("protocol_forward_declaration" | "compatibility_alias_declaration", _)
+        | ("module_import", _) => OTHER,
         _ => READ,
     }
 }

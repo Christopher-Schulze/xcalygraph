@@ -17,12 +17,13 @@
 (defProc header: (declProc name: (genericDot lhs: (genericTpl entity: (identifier) @owner) rhs: (identifier) @name))) @definition.method
 ; `function TShop.TRow.Load` of a type inside a type.
 (defProc header: (declProc name: (genericDot lhs: (genericDot rhs: (identifier) @owner) rhs: (identifier) @name))) @definition.method
-(declConsts (declConst name: (identifier) @name)) @definition.constant
+(declConsts (declConst name: (identifier) @name) @definition.constant)
 (declClass parent: (typeref (identifier) @name)) @reference.inherit
 (declClass parent: (typeref (typerefTpl entity: (identifier) @name))) @reference.inherit
 (declIntf parent: (typeref (identifier) @name)) @reference.inherit
 (declIntf parent: (typeref (typerefTpl entity: (identifier) @name))) @reference.inherit
-(declClass (declSection (declField name: (identifier) @field.name type: (type) @field.type))) @field
+; `A, B: Integer` declares two.
+(declClass (declSection (declField name: (identifier) @field.name @field type: (type) @field.type)))
 
 ; One import per unit name (`uses A, B`).
 (declUses (moduleName) @import.path @import)
@@ -40,6 +41,7 @@
 (exprBrackets (identifier) @name @reference.value)
 (exprBinary [lhs: (identifier) rhs: (identifier)] @name @reference.value)
 (if condition: (identifier) @name @reference.value)
+(ifElse condition: (identifier) @name @reference.value)
 (assignment rhs: (exprDot lhs: (_) @qualifier rhs: (identifier) @name)) @reference.call
 ; A function without parentheses inside an expression: `Load(Config.Name)`, `not Row.Next`.
 (_ [
@@ -50,6 +52,7 @@
   (exprDot lhs: (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
 ])
 (if condition: (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
+(ifElse condition: (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
 (while condition: (exprDot lhs: (_) @qualifier rhs: (identifier) @name) @reference.call)
 (inherited (kInherited) @qualifier (identifier) @name) @reference.call
 (exprUnary operand: (identifier) @name @reference.value)
@@ -58,8 +61,8 @@
 ; `TList<T>.Create`: the generic type qualifies the call.
 (statement (exprDot lhs: (exprTpl entity: (identifier) @qualifier) rhs: (identifier) @name)) @reference.call
 (exprCall entity: (exprDot lhs: (exprTpl entity: (identifier) @qualifier) rhs: (identifier) @name)) @reference.call
-(declVar name: (identifier) @binding.name type: (type) @binding.type) @binding
-(declArg name: (identifier) @binding.name type: (type) @binding.type) @binding
+(declVar name: (identifier) @binding.name @binding type: (type) @binding.type)
+(declArg name: (identifier) @binding.name @binding type: (type) @binding.type)
 
 (exprCall
   entity: (identifier) @_getenv

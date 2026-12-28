@@ -154,6 +154,10 @@
   [(identifier) (field_expression) (subscript_expression) (pointer_expression)] @return.value) @return.construct
 (call_expression function: (identifier) @name) @reference.call
 (call_expression function: (qualified_identifier scope: (_) @qualifier name: (identifier) @name)) @reference.call
+; `std::chrono::now()`, `a::b::C::make<T>()`: the engine joins the scopes.
+(call_expression function: (qualified_identifier name: (qualified_identifier scope: (_) @qualifier name: [(identifier) @name (template_function name: (identifier) @name)]))) @reference.call
+(call_expression function: (qualified_identifier name: (qualified_identifier name: (qualified_identifier scope: (_) @qualifier name: [(identifier) @name (template_function name: (identifier) @name)])))) @reference.call
+(call_expression function: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (qualified_identifier scope: (_) @qualifier name: [(identifier) @name (template_function name: (identifier) @name)]))))) @reference.call
 (call_expression function: (field_expression argument: (_) @qualifier field: (field_identifier) @name)) @reference.call
 (call_expression function: (template_function name: (identifier) @name)) @reference.call
 (call_expression function: (qualified_identifier scope: (_) @qualifier name: (template_function name: (identifier) @name))) @reference.call

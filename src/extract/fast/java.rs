@@ -1983,6 +1983,10 @@ impl Skim<'_> {
     }
 
     fn type_arguments(&mut self) -> Bail<()> {
+        self.deeper(Self::written_arguments)
+    }
+
+    fn written_arguments(&mut self) -> Bail<()> {
         self.expect(b'<')?;
         if self.eat(b'>') {
             return Ok(());

@@ -18,6 +18,10 @@ use crate::extract::engine::{self, Definition, FileContext, Hooks, Parsed};
 /// runaway guard only: ticks overcount engine query matches several-fold
 /// (a 60k-token file needs 28k ticks), so this is not the engine's 4096
 /// cursor limit. Past it the skim bails to the engine.
+/// Operands in one row, `a + b + ..`: each stands one level below the next.
+const MOST_OPERANDS: usize = 2000;
+/// Expressions inside of each other.
+const MAX_DEPTH: usize = 200;
 const MATCH_LIMIT: u32 = 4_000_000;
 
 /// Adds one piece of a method head with its length.
@@ -331,6 +335,8 @@ struct Parser<'a> {
     /// `(def start, def end, return type text)`.
     returns: Vec<(u32, u32, String)>,
     entry: bool,
+    depth: usize,
+    walked: usize,
     matches: u32,
     field_guards: Vec<(u32, u32, u32, u32)>,
     frames: Vec<Frame>,
@@ -503,6 +509,8 @@ impl<'a> Parser<'a> {
             imports: Vec::new(),
             returns: Vec::new(),
             entry: false,
+            depth: 0,
+            walked: 0,
             matches: 0,
             field_guards: Vec::new(),
             frames: Vec::new(),
@@ -740,7 +748,22 @@ impl<'a> Parser<'a> {
 
     // ---- expression parser ----
 
+    /// Gives up a source that nests deeper than the stack of a worker allows.
+    fn deeper<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth == MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let result = read(self);
+        self.depth -= 1;
+        result
+    }
+
     fn parse_conditional(&mut self) -> Option<u32> {
+        self.deeper(|skim| skim.parse_conditional_inside())
+    }
+
+    fn parse_conditional_inside(&mut self) -> Option<u32> {
         // Python itself reads 200 nested brackets; each level costs stack here.
         if self.nest > 100 {
             return bail();
@@ -2295,6 +2318,16 @@ impl<'a> Parser<'a> {
     }
 
     fn walk(&mut self, id: u32) -> Option<()> {
+        if self.walked == MOST_OPERANDS {
+            return None;
+        }
+        self.walked += 1;
+        let read = self.walk_parts(id);
+        self.walked -= 1;
+        read
+    }
+
+    fn walk_parts(&mut self, id: u32) -> Option<()> {
         let expr = self.exprs[id as usize];
         match expr.kind {
             EK::Ident | EK::Leaf => Some(()),
@@ -4880,7 +4913,7 @@ impl<'a> Parser<'a> {
         let start = self.toks[kw].start;
         let frame = self.push_frame("if_statement", start);
         let condition = self.parse_conditional()?;
-        self.check_entry(condition)?;
+        self.check_entry(condition);
         self.walk(condition)?;
         self.expect_punct(b':')?;
         let suite = self.parse_suite(level, Ctx::Suite)?;
@@ -4936,11 +4969,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn check_entry(&mut self, _condition: u32) -> Option<()> {
-        // The engine `@entry` query pattern matches a `comparison_operator`
-        // node kind the Python grammar never emits for `==`, so no main
-        // guard ever sets the flag there. Mirror the engine, not the intent.
-        Some(())
+    /// `if __name__ == "__main__":` makes the file an entrypoint.
+    fn check_entry(&mut self, condition: u32) {
+        let expr = self.exprs[condition as usize];
+        let blank = |ch: char| ch.is_whitespace() || ch == '\\';
+        let compared = self
+            .text_of(expr.start, expr.end)
+            .strip_prefix("__name__")
+            .and_then(|rest| rest.trim_start_matches(blank).strip_prefix("=="))
+            .map(|rest| rest.trim_matches(blank));
+        self.entry |= matches!(compared, Some("\"__main__\"" | "'__main__'"));
     }
 
     fn parse_else(&mut self, level: u32) -> Option<Option<u32>> {

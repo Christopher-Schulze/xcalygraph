@@ -64,12 +64,12 @@ CARGO_BUILD_BUILD_DIR="${CARGO_TARGET_DIR}"
 export CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
 bash "${REPO_ROOT}/scripts/utils/verification-source.sh" \
   bash "${REPO_ROOT}/scripts/tests/test-execution.sh" "${work}" "${mode}"
-# The build stays for the next gate and for ordinary work. Below 8 GiB of free disk a green gate
+# The build stays for the next gate and for ordinary work. Below 10 GiB of free disk a green gate
 # first removes the incremental state, which costs seconds to rebuild, then the whole build.
 short_of_disk() {
   local free_kib
   free_kib="$(df -Pk "${REPO_ROOT}" | awk 'NR == 2 { print $4 }')"
-  (( free_kib < 8 * 1024 * 1024 ))
+  (( free_kib < 10 * 1024 * 1024 ))
 }
 if short_of_disk; then rm -rf -- "${CARGO_TARGET_DIR}"/*/incremental; fi
 if short_of_disk; then cargo clean --locked --target-dir "${CARGO_TARGET_DIR}"; fi

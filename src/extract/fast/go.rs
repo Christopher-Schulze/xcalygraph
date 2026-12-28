@@ -97,6 +97,8 @@ pub(in crate::extract) fn expression(
 
 /// More facts than any source file of the size limit holds.
 const MAX_MATCHES: usize = 4_000_000;
+/// Nested functions, blocks and brackets count twice or three times.
+const MAX_DEPTH: usize = 200;
 
 /// Extracts Go facts without a syntax tree, or returns `None` (bail) for the engine path.
 /// `capture_sql` mirrors the dispatch: role Src/Test/Gen code files also scan string
@@ -347,6 +349,7 @@ struct Skim<'a> {
     tokens: Vec<Token>,
     pos: usize,
     last_end: usize,
+    depth: usize,
     last_line: u32,
     last_end_line: u32,
     stop_compound: bool,
@@ -374,6 +377,7 @@ impl<'a> Skim<'a> {
             tokens,
             pos: 0,
             last_end: 0,
+            depth: 0,
             last_line: 1,
             last_end_line: 1,
             stop_compound: false,
@@ -866,6 +870,10 @@ impl<'a> Skim<'a> {
 
     /// Parses a type expression, emitting a type reference for every type identifier in it.
     fn parse_type(&mut self) -> SkimResult<TypeInfo> {
+        self.deeper(|skim| skim.parse_type_inside())
+    }
+
+    fn parse_type_inside(&mut self) -> SkimResult<TypeInfo> {
         let start_tok = self.peek_code().copied().ok_or(())?;
         let start = start_tok.start as usize;
         let plain = |end: usize, first_ref: Option<usize>| TypeInfo {
@@ -1518,6 +1526,10 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_unary(&mut self, in_header: bool) -> SkimResult<Shape> {
+        self.deeper(|skim| skim.parse_unary_inside(in_header))
+    }
+
+    fn parse_unary_inside(&mut self, in_header: bool) -> SkimResult<Shape> {
         if self.at_punct(b'<')
             && self
                 .peek_code2()
@@ -2372,7 +2384,22 @@ impl<'a> Skim<'a> {
         })
     }
 
+    /// Gives up a source that nests deeper than the stack of a worker allows.
+    fn deeper<T>(&mut self, read: impl FnOnce(&mut Self) -> SkimResult<T>) -> SkimResult<T> {
+        if self.depth == MAX_DEPTH {
+            return Err(());
+        }
+        self.depth += 1;
+        let result = read(self);
+        self.depth -= 1;
+        result
+    }
+
     fn parse_stmt(&mut self) -> SkimResult<()> {
+        self.deeper(|skim| skim.parse_stmt_inside())
+    }
+
+    fn parse_stmt_inside(&mut self) -> SkimResult<()> {
         if self.at_punct(b'{') {
             return self.parse_block();
         }

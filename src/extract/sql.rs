@@ -409,16 +409,22 @@ fn string_literals<'a>(text: &'a str, root: Option<Node<'_>>) -> Vec<(usize, &'a
 #[cfg(any(
     feature = "lang-bash",
     feature = "lang-c",
+    feature = "lang-commonlisp",
     feature = "lang-csharp",
     feature = "lang-dart",
     feature = "lang-elixir",
+    feature = "lang-fortran",
     feature = "lang-groovy",
     feature = "lang-julia",
     feature = "lang-kotlin",
     feature = "lang-lua",
+    feature = "lang-ocaml",
+    feature = "lang-pascal",
     feature = "lang-php",
+    feature = "lang-r",
     feature = "lang-ruby",
     feature = "lang-scala",
+    feature = "lang-solidity",
     feature = "lang-swift",
     feature = "lang-zig"
 ))]

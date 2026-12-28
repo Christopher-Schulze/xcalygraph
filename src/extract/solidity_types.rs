@@ -3,10 +3,99 @@
 //! types of other files and gives each part its type (`crate::resolve::solidity`).
 
 use super::engine::Parsed;
+use super::fast::tree::Tree;
 use super::found_refs::{self, Found};
 use crate::domain::facts::{RefKind, SourceIdentity, SourceIdentityKind};
 use std::cell::Cell;
+use std::ops::Range;
 use tree_sitter::Node;
+
+/// A node of the grammar or of the reader (`fast::solidity`); both name kinds and fields alike.
+pub(super) trait Syntax: Copy {
+    fn kind(&self) -> &str;
+    fn is_named(&self) -> bool;
+    fn byte_range(&self) -> Range<usize>;
+    /// The line on which it starts, from 1.
+    fn line(&self) -> usize;
+    fn parent(&self) -> Option<Self>;
+    fn child_by_field_name(&self, field: &str) -> Option<Self>;
+    /// The children with their fields, or nothing for a child without one.
+    fn children(&self) -> Vec<(Self, &str)>;
+}
+
+impl Syntax for Node<'_> {
+    fn kind(&self) -> &str {
+        Node::kind(self)
+    }
+
+    fn is_named(&self) -> bool {
+        Node::is_named(self)
+    }
+
+    fn byte_range(&self) -> Range<usize> {
+        Node::byte_range(self)
+    }
+
+    fn line(&self) -> usize {
+        self.start_position().row + 1
+    }
+
+    fn parent(&self) -> Option<Self> {
+        Node::parent(self)
+    }
+
+    fn child_by_field_name(&self, field: &str) -> Option<Self> {
+        Node::child_by_field_name(self, field)
+    }
+
+    fn children(&self) -> Vec<(Self, &str)> {
+        let mut children = Vec::with_capacity(self.child_count() as usize);
+        let mut cursor = self.walk();
+        let mut more = cursor.goto_first_child();
+        while more {
+            children.push((cursor.node(), cursor.field_name().unwrap_or_default()));
+            more = cursor.goto_next_sibling();
+        }
+        children
+    }
+}
+
+impl Syntax for (&Tree<'_>, usize) {
+    fn kind(&self) -> &str {
+        self.0.kind(self.1)
+    }
+
+    fn is_named(&self) -> bool {
+        self.0.nodes[self.1].named
+    }
+
+    fn byte_range(&self) -> Range<usize> {
+        let node = &self.0.nodes[self.1];
+        node.start as usize..node.end as usize
+    }
+
+    fn line(&self) -> usize {
+        self.0.nodes[self.1].line as usize
+    }
+
+    fn parent(&self) -> Option<Self> {
+        let (tree, node) = *self;
+        tree.parent(node).map(|parent| (tree, parent))
+    }
+
+    fn child_by_field_name(&self, field: &str) -> Option<Self> {
+        let (tree, node) = *self;
+        tree.child(node, field).map(|child| (tree, child))
+    }
+
+    fn children(&self) -> Vec<(Self, &str)> {
+        let (tree, node) = *self;
+        tree.kids(node)
+            .iter()
+            .map(|&child| ((tree, child as usize), tree.nodes[child as usize].field))
+            .collect()
+    }
+}
 
 /// Longer expressions hold data; their type stays open.
 const EXPRESSION_BYTES: usize = 600;
@@ -14,6 +103,13 @@ const EXPRESSION_BYTES: usize = 600;
 /// open, and uses are read down to this many nodes.
 const EXPRESSION_DEPTH: usize = 24;
 const NODE_DEPTH: usize = 150;
+
+/// The pass over the tree of the grammar.
+pub(super) fn post_parse(source: &[u8], root: Node, parsed: &mut Parsed, _: bool) {
+    if let Ok(text) = std::str::from_utf8(source) {
+        add(text, root, parsed);
+    }
+}
 
 /// Adds two file-level identities. `SolidityDeclarations`, seen by other files: `I path name=there,..`
 /// (`X=*` for the whole file, `*` for every name), `C name line parent;..`, `S owner name line`
@@ -26,10 +122,7 @@ const NODE_DEPTH: usize = 150;
 /// Expressions: a name, `:type` of a variable or cast, `#..` for a literal, `?` for what is not
 /// known, and `(op part ..)` with the operators `.`, `[`, `:`, `c` (call), `new`, `type`, `+`, `-`,
 /// `?`, `a` (list) and `t` (tuple).
-pub(super) fn post_parse(source: &[u8], root: Node, parsed: &mut Parsed, _: bool) {
-    let Ok(text) = std::str::from_utf8(source) else {
-        return;
-    };
+pub(super) fn add(text: &str, root: impl Syntax, parsed: &mut Parsed) {
     let mut walk = Walk {
         text,
         lines: Vec::new(),
@@ -80,14 +173,15 @@ struct Walk<'t> {
     encoding: Cell<usize>,
 }
 
-fn named<'t>(node: Node<'t>) -> Vec<Node<'t>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| child.kind() != "comment")
+fn named<S: Syntax>(node: S) -> Vec<S> {
+    node.children()
+        .into_iter()
+        .map(|(child, _)| child)
+        .filter(|child| child.is_named() && child.kind() != "comment")
         .collect()
 }
 
-fn of_kind<'t>(node: Node<'t>, kind: &str) -> Vec<Node<'t>> {
+fn of_kind<S: Syntax>(node: S, kind: &str) -> Vec<S> {
     named(node)
         .into_iter()
         .filter(|child| child.kind() == kind)
@@ -95,7 +189,7 @@ fn of_kind<'t>(node: Node<'t>, kind: &str) -> Vec<Node<'t>> {
 }
 
 /// The expression behind wrappers and brackets.
-fn inner(node: Node<'_>) -> Node<'_> {
+fn inner<S: Syntax>(node: S) -> S {
     let mut node = node;
     while matches!(node.kind(), "expression" | "parenthesized_expression") {
         match named(node).first() {
@@ -107,7 +201,7 @@ fn inner(node: Node<'_>) -> Node<'_> {
 }
 
 /// The parts of a chain: `rows[1].load(2).id`.
-fn is_chain(node: Node) -> bool {
+fn is_chain(node: impl Syntax) -> bool {
     matches!(
         node.kind(),
         "member_expression"
@@ -120,7 +214,7 @@ fn is_chain(node: Node) -> bool {
 
 /// The start of a chain and the operators in front of it, the outer one first. The grammar reads
 /// `a || row.load(1)` as a call of `a || row.load`.
-fn start(node: Node<'_>) -> (Vec<Node<'_>>, Node<'_>) {
+fn start<S: Syntax>(node: S) -> (Vec<S>, S) {
     let mut operators = Vec::new();
     let mut node = node;
     loop {
@@ -155,34 +249,29 @@ fn canonical(name: &str) -> String {
 }
 
 impl<'t> Walk<'t> {
-    fn of(&self, node: Node) -> &'t str {
+    fn of(&self, node: impl Syntax) -> &'t str {
         self.text.get(node.byte_range()).unwrap_or_default()
     }
 
     /// The text of a name or path without the blanks that may stand in it.
-    fn path(&self, node: Node) -> String {
+    fn path(&self, node: impl Syntax) -> String {
         self.of(node).split_whitespace().collect()
     }
 
-    fn field(&self, node: Node, field: &str) -> String {
+    fn field(&self, node: impl Syntax, field: &str) -> String {
         node.child_by_field_name(field)
             .map_or_else(String::new, |child| self.path(child))
     }
 
-    fn items(&mut self, node: Node) {
+    fn items(&mut self, node: impl Syntax) {
         for item in named(node) {
             self.item(item);
         }
     }
 
-    fn item(&mut self, item: Node) {
+    fn item(&mut self, item: impl Syntax) {
         let owner = self.contract.clone();
-        let line = item
-            .child_by_field_name("name")
-            .unwrap_or(item)
-            .start_position()
-            .row
-            + 1;
+        let line = item.child_by_field_name("name").unwrap_or(item).line();
         match item.kind() {
             "import_directive" => self.import(item),
             "contract_declaration" | "interface_declaration" | "library_declaration" => {
@@ -224,7 +313,7 @@ impl<'t> Walk<'t> {
                     .map(|body| of_kind(body, "enum_value"))
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|value| format!("{}:{}", self.of(value), value.start_position().row + 1))
+                    .map(|value| format!("{}:{}", self.of(value), value.line()))
                     .collect();
                 self.lines
                     .push(format!("E\t{owner}\t{name}\t{line}\t{}", values.join(";")));
@@ -260,28 +349,22 @@ impl<'t> Walk<'t> {
     }
 
     /// `import {Row as Line} from "./Row.sol";`
-    fn import(&mut self, item: Node) {
+    fn import(&mut self, item: impl Syntax) {
         let Some(source) = item.child_by_field_name("source") else {
             return;
         };
         let path = self.of(source).trim_matches(['"', '\'']).to_owned();
         let mut names: Vec<(String, String)> = Vec::new();
         let mut whole = false;
-        let mut cursor = item.walk();
-        if cursor.goto_first_child() {
-            loop {
-                let text = self.of(cursor.node()).to_owned();
-                match cursor.field_name() {
-                    Some("import_name") => names.push((text.clone(), text)),
-                    Some("alias") => match names.last_mut() {
-                        Some(last) if !whole => last.0 = text,
-                        _ => names.push((text, "*".to_owned())),
-                    },
-                    _ => whole |= text == "*",
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
+        for (part, field) in item.children() {
+            let text = self.of(part).to_owned();
+            match field {
+                "import_name" => names.push((text.clone(), text)),
+                "alias" => match names.last_mut() {
+                    Some(last) if !whole => last.0 = text,
+                    _ => names.push((text, "*".to_owned())),
+                },
+                _ => whole |= text == "*",
             }
         }
         let names: Vec<String> = names
@@ -297,11 +380,11 @@ impl<'t> Walk<'t> {
     }
 
     /// `using {plus as +, minus} for Amount global;`
-    fn using(&mut self, item: Node, owner: &str) {
+    fn using(&mut self, item: impl Syntax, owner: &str) {
         let what = match of_kind(item, "type_alias").first() {
             Some(library) => self.path(*library),
             None => {
-                let functions: Vec<Node> = of_kind(item, "using_alias")
+                let functions: Vec<_> = of_kind(item, "using_alias")
                     .into_iter()
                     .filter_map(|alias| named(alias).into_iter().next())
                     .collect();
@@ -320,10 +403,10 @@ impl<'t> Walk<'t> {
                 self.type_text(source)
             }
         });
-        let mut cursor = item.walk();
         let global = item
-            .children(&mut cursor)
-            .any(|child| child.kind() == "global");
+            .children()
+            .iter()
+            .any(|(child, _)| child.kind() == "global");
         self.lines.push(format!(
             "U\t{owner}\t{what}\t{}\t{}",
             target.unwrap_or_default(),
@@ -331,13 +414,13 @@ impl<'t> Walk<'t> {
         ));
     }
 
-    fn visibility(&self, item: Node, default: &'static str) -> &'t str {
+    fn visibility(&self, item: impl Syntax, default: &'static str) -> &'t str {
         of_kind(item, "visibility")
             .first()
             .map_or(default, |visibility| self.of(*visibility))
     }
 
-    fn routine(&mut self, item: Node, owner: &str, line: usize) {
+    fn routine(&mut self, item: impl Syntax, owner: &str, line: usize) {
         let kind = match item.kind() {
             "function_definition" => "function",
             "modifier_definition" => "modifier",
@@ -389,7 +472,7 @@ impl<'t> Walk<'t> {
     }
 
     /// The type and name of a parameter, which is a variable from here on.
-    fn declared(&mut self, node: Node) -> (String, String) {
+    fn declared(&mut self, node: impl Syntax) -> (String, String) {
         let type_name = self.type_of(node);
         let name = self.field(node, "name");
         if !name.is_empty() {
@@ -398,14 +481,14 @@ impl<'t> Walk<'t> {
         (type_name, name)
     }
 
-    fn type_of(&self, node: Node) -> String {
+    fn type_of(&self, node: impl Syntax) -> String {
         node.child_by_field_name("type")
             .map_or_else(|| "?".to_owned(), |type_name| self.type_text(type_name))
     }
 
     /// A type without blanks: `uint256`, `Lib.Row`, `address_payable`, `Row[]`, `Row[3]`,
     /// `mapping<address=>Row>`, `function{address,Row}`.
-    fn type_text(&self, node: Node) -> String {
+    fn type_text(&self, node: impl Syntax) -> String {
         let depth = self.encoding.get();
         if depth >= EXPRESSION_DEPTH {
             return "?".to_owned();
@@ -416,7 +499,7 @@ impl<'t> Walk<'t> {
         text
     }
 
-    fn written_type(&self, node: Node) -> String {
+    fn written_type(&self, node: impl Syntax) -> String {
         match node.kind() {
             "primitive_type" => return canonical(self.of(node)),
             "user_defined_type" | "type_alias" => return self.path(node),
@@ -432,9 +515,10 @@ impl<'t> Walk<'t> {
                 self.type_text(value)
             );
         }
-        if node
-            .child(0)
-            .is_some_and(|first| first.kind() == "function")
+        let children = node.children();
+        if children
+            .first()
+            .is_some_and(|(first, _)| first.kind() == "function")
         {
             let parameters: Vec<String> = of_kind(node, "parameter")
                 .into_iter()
@@ -446,7 +530,7 @@ impl<'t> Walk<'t> {
         let Some(first) = parts.first() else {
             return "?".to_owned();
         };
-        if node.child_count() > 1 && first.kind() == "type_name" {
+        if children.len() > 1 && first.kind() == "type_name" {
             let size = parts.get(1).map_or("", |size| {
                 let text = self.of(*size);
                 if text.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -460,13 +544,13 @@ impl<'t> Walk<'t> {
         self.type_text(*first)
     }
 
-    fn children(&mut self, node: Node) {
+    fn children(&mut self, node: impl Syntax) {
         for child in named(node) {
             self.statement(child);
         }
     }
 
-    fn statement(&mut self, node: Node) {
+    fn statement(&mut self, node: impl Syntax) {
         self.deeper(|walk| walk.read_statement(node));
     }
 
@@ -478,7 +562,7 @@ impl<'t> Walk<'t> {
         }
     }
 
-    fn read_statement(&mut self, node: Node) {
+    fn read_statement(&mut self, node: impl Syntax) {
         match node.kind() {
             "function_body" | "block_statement" | "for_statement" => {
                 let depth = self.locals.len();
@@ -536,9 +620,9 @@ impl<'t> Walk<'t> {
     }
 
     /// `emit Library.Done(1)` and `revert Library.Failed(1)`
-    fn raised(&mut self, node: Node, field: &str) {
+    fn raised(&mut self, node: impl Syntax, field: &str) {
         let name = node.child_by_field_name(field);
-        let arguments: Vec<Node> = named(node)
+        let arguments: Vec<_> = named(node)
             .into_iter()
             .flat_map(|part| {
                 if part.kind() == "revert_arguments" {
@@ -568,7 +652,7 @@ impl<'t> Walk<'t> {
     }
 
     /// `onlyOwner(row)`, `Base(1)` of a constructor, `Library.guard`
-    fn modifier(&mut self, node: Node) {
+    fn modifier(&mut self, node: impl Syntax) {
         let names = of_kind(node, "identifier");
         let arguments = of_kind(node, "call_argument");
         let Some((last, front)) = names.split_last() else {
@@ -586,11 +670,11 @@ impl<'t> Walk<'t> {
     }
 
     /// The uses inside an expression.
-    fn expression(&mut self, node: Node) {
+    fn expression(&mut self, node: impl Syntax) {
         self.deeper(|walk| walk.read_expression(node));
     }
 
-    fn read_expression(&mut self, node: Node) {
+    fn read_expression(&mut self, node: impl Syntax) {
         let mut node = inner(node);
         // `a + b + c` nests on the left: a sum of thousands of parts is no depth.
         while node.kind() == "binary_expression" {
@@ -632,7 +716,7 @@ impl<'t> Walk<'t> {
     }
 
     /// The uses inside the object of `object.name`.
-    fn within(&mut self, node: Node) {
+    fn within(&mut self, node: impl Syntax) {
         let Some(object) = node.child_by_field_name("object") else {
             return;
         };
@@ -651,7 +735,7 @@ impl<'t> Walk<'t> {
     }
 
     /// `Library.load` and `this.load.selector` name a function without a call.
-    fn member_value(&mut self, node: Node) {
+    fn member_value(&mut self, node: impl Syntax) {
         let Some(object) = node.child_by_field_name("object") else {
             return;
         };
@@ -678,7 +762,7 @@ impl<'t> Walk<'t> {
         }
     }
 
-    fn call(&mut self, node: Node, mode: &str) {
+    fn call(&mut self, node: impl Syntax, mode: &str) {
         let Some(function) = node.child_by_field_name("function") else {
             return;
         };
@@ -720,10 +804,10 @@ impl<'t> Walk<'t> {
     }
 
     /// The start of a chain; the uses in front of the operators before it are read.
-    fn start_of<'n>(&mut self, node: Node<'n>) -> Node<'n> {
+    fn start_of<S: Syntax>(&mut self, node: S) -> S {
         let (operators, first) = start(node);
         for operator in operators {
-            let operands: Vec<Node> = named(operator)
+            let operands: Vec<_> = named(operator)
                 .into_iter()
                 .filter(|part| part.kind() == "expression")
                 .collect();
@@ -735,7 +819,7 @@ impl<'t> Walk<'t> {
     }
 
     /// Notes the use of the function that a callee names.
-    fn note(&mut self, callee: Node, mode: &str, arguments: &[Node]) {
+    fn note<S: Syntax>(&mut self, callee: S, mode: &str, arguments: &[S]) {
         let name = match callee.kind() {
             "identifier" => Some(callee),
             "member_expression" => callee.child_by_field_name("property"),
@@ -752,7 +836,7 @@ impl<'t> Walk<'t> {
         }
     }
 
-    fn add(&mut self, name: Node, mode: &str, callee: &str, arguments: &[Node]) {
+    fn add<S: Syntax>(&mut self, name: S, mode: &str, callee: &str, arguments: &[S]) {
         let forms: Vec<String> = arguments
             .iter()
             .flat_map(|argument| {
@@ -768,14 +852,18 @@ impl<'t> Walk<'t> {
                 })
             })
             .collect();
-        let mut line = format!("{}\t{}\t{mode}\t{callee}", name.start_byte(), self.contract);
+        let mut line = format!(
+            "{}\t{}\t{mode}\t{callee}",
+            name.byte_range().start,
+            self.contract
+        );
         for form in forms {
             line.push('\t');
             line.push_str(&form);
         }
         self.uses.push(line);
         self.found.push(Found {
-            byte: name.start_byte() as u32,
+            byte: name.byte_range().start as u32,
             name: self.of(name).to_owned(),
             qualifier: None,
             kind: if mode == "v" {
@@ -794,7 +882,7 @@ impl<'t> Walk<'t> {
             .map(|(_, type_name)| type_name.as_str())
     }
 
-    fn encode(&self, node: Node) -> String {
+    fn encode(&self, node: impl Syntax) -> String {
         if self.encoding.get() >= EXPRESSION_DEPTH {
             return "?".to_owned();
         }
@@ -808,7 +896,7 @@ impl<'t> Walk<'t> {
         }
     }
 
-    fn encoded(&self, node: Node) -> String {
+    fn encoded(&self, node: impl Syntax) -> String {
         let node = inner(node);
         let field = |name: &str| {
             node.child_by_field_name(name)
@@ -897,7 +985,7 @@ impl<'t> Walk<'t> {
     }
 
     /// The text of a chain, and the operators that the grammar put inside its start.
-    fn chain<'n>(&self, node: Node<'n>) -> (String, Vec<Node<'n>>) {
+    fn chain<S: Syntax>(&self, node: S) -> (String, Vec<S>) {
         let before = ["object", "base", "function", "type"]
             .iter()
             .find_map(|field| node.child_by_field_name(field));
@@ -943,7 +1031,7 @@ impl<'t> Walk<'t> {
     }
 
     /// The type of an operation whose last operand is written down as `last`.
-    fn operated(&self, node: Node, last: String) -> String {
+    fn operated(&self, node: impl Syntax, last: String) -> String {
         let left = || {
             node.child_by_field_name("left")
                 .map_or_else(|| "?".to_owned(), |part| self.encode(part))

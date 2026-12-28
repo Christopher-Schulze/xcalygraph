@@ -1,3 +1,4 @@
 App.App -uses-> App.App.Show @12
 GET /new -calls-> App.App.Show @12
+entry App.dpr
 ext App Horse 1

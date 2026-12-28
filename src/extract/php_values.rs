@@ -839,6 +839,10 @@ impl Words<'_> {
     /// The names and calls of the expression at `start` without arguments, joined by dots, and the
     /// index behind it: `$this.load()` of `$this->load(1)`, `Row` of `new Row(1)`.
     fn path(&self, start: usize) -> Option<(String, usize)> {
+        self.path_within(start, 20)
+    }
+
+    fn path_within(&self, start: usize, brackets: usize) -> Option<(String, usize)> {
         let mut at = start;
         if self.at(at) == "clone" {
             at += 1;
@@ -846,7 +850,7 @@ impl Words<'_> {
         let mut path;
         if self.at(at) == "(" {
             let close = self.behind(at)?;
-            let (inner, end) = self.path(at + 1)?;
+            let (inner, end) = self.path_within(at + 1, brackets.checked_sub(1)?)?;
             if end + 1 != close {
                 return None;
             }

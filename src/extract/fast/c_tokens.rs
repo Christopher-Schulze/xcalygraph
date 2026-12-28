@@ -1,10 +1,11 @@
-//! Tokens of C and C++.
+//! Tokens of C, C++ and Objective-C.
 //!
 //! Operators are one token each, except that `>` always stands alone (`>>` may close two template
 //! argument lists) and that C has no `::`. A preprocessor line is one `Regex` token up to its line
 //! break, with the lines that a backslash or a comment joins to it. A text or character that the
 //! language does not allow is a `bad` token; reading goes on behind it, since it may stand in a
-//! branch that nobody compiles.
+//! branch that nobody compiles. In Objective-C a keyword and a text have their `@` in front:
+//! `@interface`, `@"row"`; any other `@` is a sign.
 
 use super::lexer::{Tok, Token};
 use std::ops::Range;
@@ -22,6 +23,7 @@ struct Reader<'a> {
     pos: usize,
     line: u32,
     cpp: bool,
+    objc: bool,
     /// Only blanks and comments stand in front on this line.
     fresh: bool,
     out: Source,
@@ -33,8 +35,38 @@ const OPERATORS: [&[u8]; 25] = [
     b"+=", b"-=", b"*=", b"/=", b"%=", b"&=", b"|=", b"^=", b".*", b"::", b"##", b"<:",
 ];
 
+/// Words that are keywords behind `@`.
+const OBJECT_WORDS: [&[u8]; 26] = [
+    b"autoreleasepool",
+    b"available",
+    b"catch",
+    b"class",
+    b"compatibility_alias",
+    b"defs",
+    b"dynamic",
+    b"encode",
+    b"end",
+    b"finally",
+    b"implementation",
+    b"import",
+    b"interface",
+    b"optional",
+    b"package",
+    b"private",
+    b"property",
+    b"protected",
+    b"protocol",
+    b"public",
+    b"required",
+    b"selector",
+    b"synchronized",
+    b"synthesize",
+    b"throw",
+    b"try",
+];
+
 /// The tokens of `src` in source order.
-pub fn read(src: &[u8], cpp: bool) -> Source {
+pub fn read(src: &[u8], cpp: bool, objc: bool) -> Source {
     let mut reader = Reader {
         src,
         pos: if src.starts_with(b"\xef\xbb\xbf") {
@@ -44,6 +76,7 @@ pub fn read(src: &[u8], cpp: bool) -> Source {
         },
         line: 1,
         cpp,
+        objc,
         fresh: true,
         out: Source {
             tokens: Vec::with_capacity(src.len() / 4),
@@ -178,8 +211,22 @@ fn integer_suffix(suffix: &[u8]) -> bool {
         )
 }
 
+/// `10.3.1`, `10_3`: a version of a system in `@available`.
+pub fn is_version(text: &[u8]) -> bool {
+    let parts = text.split(|byte| matches!(byte, b'.' | b'_'));
+    (text.contains(&b'_') || parts.clone().count() > 2) && parts.clone().all(is_all_digits)
+}
+
+fn is_all_digits(text: &[u8]) -> bool {
+    !text.is_empty() && text.iter().all(u8::is_ascii_digit)
+}
+
 /// Whether the language has the number, and whether the grammar takes it.
-fn number(text: &[u8], cpp: bool) -> (bool, bool) {
+fn number(text: &[u8], cpp: bool, objc: bool) -> (bool, bool) {
+    if objc && is_version(text) {
+        // The reader takes it only where a version stands.
+        return (true, true);
+    }
     if text
         .iter()
         .all(|byte| byte.is_ascii_digit() || *byte == b'.')
@@ -312,6 +359,7 @@ impl Reader<'_> {
             b'0'..=b'9' => self.number(),
             b'.' if self.at(1).is_ascii_digit() => self.number(),
             b'\\' => self.word(),
+            b'@' if self.objc => self.object_sign(),
             byte if is_word_byte(byte) => self.word(),
             0x80.. => match self.wide() {
                 Some(blank) if blank.is_whitespace() || blank == '\u{feff}' => {
@@ -325,6 +373,22 @@ impl Reader<'_> {
             },
             _ => self.operator(),
         }
+    }
+
+    /// `@end`, `@"text"` or the sign alone.
+    fn object_sign(&mut self) {
+        let start = self.pos;
+        self.pos += 1;
+        if self.at(0) == b'"' {
+            return self.text(start);
+        }
+        let rest = &self.src[self.pos..];
+        let length = rest.iter().take_while(|&&byte| is_word_byte(byte)).count();
+        if OBJECT_WORDS.contains(&&rest[..length]) {
+            self.pos += length;
+            return self.push(Tok::Word, start, self.line, false);
+        }
+        self.push(Tok::Punct, start, self.line, false);
     }
 
     fn operator(&mut self) {
@@ -469,7 +533,7 @@ impl Reader<'_> {
             }
             self.pos += 1;
         }
-        let (known, plain) = number(&self.src[start..self.pos], self.cpp);
+        let (known, plain) = number(&self.src[start..self.pos], self.cpp, self.objc);
         self.out.beyond |= known && !plain;
         self.push(Tok::Number, start, self.line, !(known || plain));
     }

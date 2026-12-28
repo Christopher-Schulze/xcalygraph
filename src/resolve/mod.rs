@@ -21,7 +21,13 @@ mod function_pointers;
 mod go;
 mod go_values;
 mod imports;
-#[cfg(feature = "lang-java")]
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-kotlin",
+    feature = "lang-scala",
+    feature = "lang-groovy"
+))]
 mod java_receivers;
 mod jinja;
 mod js;

@@ -1,6 +1,7 @@
 //! C and C++ reader: one recursive descent over `c_tokens` that states the facts of the tree-sitter
 //! engine (`queries/c.scm`, `queries/cpp.scm`) without a syntax tree, or gives the file up to the
-//! engine. `cpp` tells the languages apart; C++ adds to C and never takes away.
+//! engine. `cpp` tells the languages apart; C++ adds to C and never takes away. So does `objc`, which
+//! goes with either; what it adds stands in `objc`.
 //!
 //! No macro is expanded, so the reader follows how macros are written: a call without a semicolon
 //! is a statement or the head of a loop, an unknown word in front of a type is an attribute.
@@ -10,15 +11,18 @@
 //! Where words alone do not decide, the grammar's choice stands: `a * b;` declares, `a(b);` calls,
 //! `(a)(b)` casts, `A a(b);` declares a function.
 
+mod objc;
+
 use super::c_branches::{self, Mark, Plan, Taken};
 use super::c_tokens;
 use super::lexer::{Tok, Token};
 use crate::domain::facts::{
     self, Binding, Coverage, EnvAccess, EnvRead, Facts, FieldName, Fields, Import, NO_ARITY,
-    NO_BYTE, Ref, RefKind, SymKind, Symbol,
+    NO_BYTE, Ref, RefKind, SourceIdentity, SourceIdentityKind, SymKind, Symbol,
 };
 use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
+use crate::extract::constant_reads::Role;
 use crate::extract::engine::{self, Definition, FileContext, Hooks, ImportExpansion, Parsed};
 use smallvec::SmallVec;
 use std::ops::Range;
@@ -37,6 +41,12 @@ const ALONE: u32 = u32::MAX;
 
 type Bail<T> = Result<T, ()>;
 
+#[derive(Clone, Copy)]
+struct Language {
+    cpp: bool,
+    objc: bool,
+}
+
 /// Extracts C facts without a syntax tree, or returns `None` (bail) for the engine path.
 pub fn extract(
     path: &str,
@@ -45,7 +55,18 @@ pub fn extract(
     capture_sql: bool,
     hooks: &Hooks,
 ) -> Option<Parsed> {
-    read(path, source, capture_identities, capture_sql, hooks, false)
+    let language = Language {
+        cpp: false,
+        objc: false,
+    };
+    read(
+        path,
+        source,
+        capture_identities,
+        capture_sql,
+        hooks,
+        language,
+    )
 }
 
 /// The same for C++, CUDA and Metal.
@@ -57,7 +78,17 @@ pub fn extract_cpp(
     capture_sql: bool,
     hooks: &Hooks,
 ) -> Option<Parsed> {
-    let read = |cpp| read(path, source, capture_identities, capture_sql, hooks, cpp);
+    let read = |cpp| {
+        let language = Language { cpp, objc: false };
+        read(
+            path,
+            source,
+            capture_identities,
+            capture_sql,
+            hooks,
+            language,
+        )
+    };
     read(true).or_else(|| {
         // A word of C++ such as `template` can be a name in a header of C.
         let parsed = path.ends_with(".h").then(|| read(false)).flatten()?;
@@ -66,20 +97,63 @@ pub fn extract_cpp(
     })
 }
 
+/// The same for Objective-C. Its grammar knows no C++, so a `.mm` file or a header is read as
+/// Objective-C++ only where it is no Objective-C or names a type with a word of C++.
+#[cfg(feature = "lang-objc")]
+pub fn extract_objc(
+    path: &str,
+    source: &[u8],
+    capture_identities: bool,
+    capture_sql: bool,
+    hooks: &Hooks,
+) -> Option<Parsed> {
+    let read = |cpp| {
+        let language = Language { cpp, objc: true };
+        read(
+            path,
+            source,
+            capture_identities,
+            capture_sql,
+            hooks,
+            language,
+        )
+    };
+    let plain = read(false);
+    if path.ends_with(".m") {
+        return plain;
+    }
+    // `class Row;` is a variable of the type `class` to C.
+    let foreign = plain.as_ref().is_none_or(|parsed| {
+        parsed.facts.bindings.iter().any(|binding| {
+            matches!(
+                &*binding.type_name,
+                "class" | "namespace" | "typename" | "using"
+            )
+        })
+    });
+    if !foreign {
+        return plain;
+    }
+    let parsed = read(true).or(plain)?;
+    super::beyond_grammar();
+    Some(parsed)
+}
+
 fn read(
     path: &str,
     source: &[u8],
     capture_identities: bool,
     capture_sql: bool,
     hooks: &Hooks,
-    cpp: bool,
+    language: Language,
 ) -> Option<Parsed> {
+    let Language { cpp, objc } = language;
     if capture_identities {
         return None;
     }
     let text = std::str::from_utf8(source).ok()?;
     super::reader_starts();
-    let read = c_tokens::read(source, cpp);
+    let read = c_tokens::read(source, cpp, objc);
     if read.beyond {
         super::beyond_grammar();
     }
@@ -90,6 +164,7 @@ fn read(
         path,
         hooks,
         cpp,
+        objc,
         toks: read.tokens,
         plan: Plan {
             conditions: Vec::new(),
@@ -116,10 +191,13 @@ fn read(
         no_template: FastSet::default(),
         defs: Vec::new(),
         emitted: Vec::new(),
+        deep: None,
         bindings: Vec::new(),
         returns: Vec::new(),
         fields: Vec::new(),
         envs: Vec::new(),
+        roles: Vec::new(),
+        within: Within::Value,
         written: Written::default(),
     };
     if skim.file().is_err() {
@@ -135,7 +213,15 @@ fn read(
     if total > MAX_MATCHES {
         return None;
     }
+    #[cfg(feature = "lang-objc")]
+    let mut roles = std::mem::take(&mut skim.roles);
+    #[cfg(feature = "lang-objc")]
+    roles.append(&mut skim.written.roles);
     let mut parsed = skim.assemble();
+    #[cfg(feature = "lang-objc")]
+    if objc {
+        objc::read_constants(text, roles, &mut parsed);
+    }
     if capture_sql {
         crate::extract::sql::embedded_outside(text, read.comments, &mut parsed.facts);
     }
@@ -169,6 +255,8 @@ enum Class {
     Operator,
     /// Any other keyword.
     Key,
+    /// `@interface`
+    Object,
     Number,
     Text,
     Character,
@@ -177,7 +265,7 @@ enum Class {
     Bad,
 }
 
-fn class_of(word: &str, cpp: bool) -> Class {
+fn class_of(word: &str, cpp: bool, objc: bool) -> Class {
     match word {
         "bool" | "char" | "int" | "float" | "double" | "void" | "size_t" | "ssize_t"
         | "ptrdiff_t" | "intptr_t" | "uintptr_t" | "charptr_t" | "nullptr_t" | "max_align_t"
@@ -223,6 +311,7 @@ fn class_of(word: &str, cpp: bool) -> Class {
         {
             Class::Key
         }
+        _ if objc => objc::added_class(word),
         _ => Class::Name,
     }
 }
@@ -265,6 +354,8 @@ struct RawDef {
     /// Where the body starts.
     body: Option<usize>,
     doc: String,
+    /// The selector of a method.
+    identity: Option<String>,
 }
 
 struct RawRef {
@@ -274,6 +365,8 @@ struct RawRef {
     byte: usize,
     line: u32,
     arity: u8,
+    /// The selector of a message.
+    identity: Option<String>,
 }
 
 struct RawBinding {
@@ -302,6 +395,7 @@ struct Written {
     defs: Vec<RawDef>,
     refs: Vec<RawRef>,
     imports: Vec<Import>,
+    roles: Vec<(Token, Role)>,
 }
 
 /// Where a line of a condition stands among the tokens that are read.
@@ -324,11 +418,21 @@ struct Around {
 
 type Conditions = SmallVec<[Around; 4]>;
 
+/// Where a value stands in a message: a word behind it may belong to the selector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Within {
+    /// In no message, or in brackets inside of one.
+    Value,
+    Receiver,
+    Argument,
+}
+
 struct Skim<'a> {
     text: &'a str,
     path: &'a str,
     hooks: &'a Hooks,
     cpp: bool,
+    objc: bool,
     toks: Vec<Token>,
     plan: Plan,
     /// The tokens that are read: all but comments, preprocessor lines and dropped branches.
@@ -361,10 +465,16 @@ struct Skim<'a> {
     defs: Vec<RawDef>,
     /// References in reading order; `fold` keeps the best one of each place.
     emitted: Vec<RawRef>,
+    /// The last name behind two or more scopes, `std::chrono::now`: its scopes, the name and the
+    /// token behind it. Only a call of it is a reference.
+    deep: Option<[usize; 4]>,
     bindings: Vec<RawBinding>,
     returns: Vec<(usize, String)>,
     fields: Vec<RawField>,
     envs: Vec<RawEnv>,
+    /// What the names of Objective-C do, for the reads of constants; the last note of a name counts.
+    roles: Vec<(Token, Role)>,
+    within: Within,
     written: Written,
     /// Forms so far that the language or its macros allow and the grammar rejects.
     strange: usize,
@@ -386,6 +496,8 @@ struct Before {
     returns: usize,
     fields: usize,
     envs: usize,
+    roles: usize,
+    within: Within,
     local: bool,
     strange: usize,
     misreads: usize,
@@ -412,6 +524,10 @@ enum Base {
     Global(usize),
     /// `struct Row`
     Struct(usize),
+    /// `id<Row>` with its first protocol.
+    Conforms(usize),
+    /// `typeof(row)` with the tokens of its operand.
+    Typeof(usize, usize),
     /// `auto`, `decltype(auto)`
     Auto,
     /// `int`, `struct Row`, `typename T::Row`: no value is written like this.
@@ -445,6 +561,8 @@ struct Specs {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wrap {
     Pointer,
+    /// The sign `^` of Objective-C, which the query does not look through.
+    Block,
     Reference,
     /// `plain`: the parameters are bare words, which could be arguments as well. `first`: the
     /// type of the first one.
@@ -700,7 +818,13 @@ impl<'a> Skim<'a> {
 
     /// `[[` of an attribute at `index`.
     fn opens_attribute(&self, index: usize) -> bool {
-        self.sign(index, "[") && self.sign(index + 1, "[") && self.glued(index + 1)
+        let opens = self.sign(index, "[") && self.sign(index + 1, "[") && self.glued(index + 1);
+        if !(opens && self.objc) {
+            return opens;
+        }
+        // `[[row next] name]`
+        let inner = self.matching(index + 1);
+        inner.is_ok_and(|inner| self.matching(index) == Ok(inner + 1))
     }
 
     fn mark(&self) -> Before {
@@ -716,6 +840,8 @@ impl<'a> Skim<'a> {
             returns: self.returns.len(),
             fields: self.fields.len(),
             envs: self.envs.len(),
+            roles: self.roles.len(),
+            within: self.within,
             local: self.local,
             strange: self.strange,
             misreads: self.misreads.len(),
@@ -735,6 +861,8 @@ impl<'a> Skim<'a> {
         self.returns.truncate(before.returns);
         self.fields.truncate(before.fields);
         self.envs.truncate(before.envs);
+        self.roles.truncate(before.roles);
+        self.within = before.within;
         self.local = before.local;
         self.strange = before.strange;
         self.misreads.truncate(before.misreads);
@@ -764,8 +892,10 @@ impl<'a> Skim<'a> {
     fn enclosed<T>(&mut self, read: impl FnOnce(&mut Self) -> Bail<T>) -> Bail<T> {
         let (angle, constraint) = (self.angle, self.constraint);
         (self.angle, self.constraint) = (false, false);
+        let within = std::mem::replace(&mut self.within, Within::Value);
         let result = self.deeper(read);
         (self.angle, self.constraint) = (angle, constraint);
+        self.within = within;
         result
     }
 
@@ -778,6 +908,7 @@ impl<'a> Skim<'a> {
             byte: token.start as usize,
             line: token.line,
             arity,
+            identity: None,
         });
     }
 
@@ -815,7 +946,8 @@ impl<'a> Skim<'a> {
 impl<'a> Skim<'a> {
     /// Chooses the branches and prepares the tokens that are read.
     fn prepare(&mut self, forced: &FastMap<usize, Taken>, skipped: &[Range<usize>]) -> Bail<()> {
-        self.plan = c_branches::plan(self.text, &self.toks, forced, skipped, self.cpp).ok_or(())?;
+        self.plan = c_branches::plan(self.text, &self.toks, forced, skipped, self.cpp, self.objc)
+            .ok_or(())?;
         self.sig.clear();
         self.class.clear();
         self.events.clear();
@@ -872,6 +1004,7 @@ impl<'a> Skim<'a> {
                         .get(token.start as usize..token.end as usize)
                         .unwrap_or_default(),
                     self.cpp,
+                    self.objc,
                 ),
                 Tok::Number => Class::Number,
                 Tok::Str | Tok::RawStr => Class::Text,
@@ -958,7 +1091,11 @@ impl<'a> Skim<'a> {
                         line: self.line_at(used.bytes.start),
                         byte: used.bytes.start,
                         arity: arity.unwrap_or(NO_ARITY),
+                        identity: None,
                     });
+                }
+                if self.objc {
+                    self.condition_roles(rest, offset);
                 }
                 return Ok(());
             }
@@ -1017,7 +1154,7 @@ impl<'a> Skim<'a> {
                 if blank || !tail.trim().is_empty() {
                     self.written.beyond = true;
                 }
-                if word == "include"
+                if (word == "include" || word == "import" && self.objc)
                     && let ImportExpansion::Text(expand) = self.hooks.expand_import
                 {
                     let imports = expand(path, token.line, false);
@@ -1113,6 +1250,7 @@ impl<'a> Skim<'a> {
             name_byte: offset + (rest.len() - written.len()),
             body: None,
             doc: self.doc_above(index, false),
+            identity: None,
         });
         Ok(())
     }
@@ -1358,6 +1496,9 @@ impl<'a> Skim<'a> {
     /// `__attribute__((..))`, `__declspec(..)` or `[[..]]` when one stands here.
     fn attribute(&mut self) -> Bail<bool> {
         match self.class(self.pos) {
+            Class::Attribute if self.objc && !self.txt(self.pos).starts_with("__attribute") => {
+                self.annotation()?;
+            }
             Class::Attribute => {
                 self.pos += 1;
                 self.expect("(")?;
@@ -1370,7 +1511,10 @@ impl<'a> Skim<'a> {
             Class::Declspec => {
                 self.pos += 1;
                 let close = self.matching(self.pos)?;
-                if !(self.at("(") && close == self.pos + 2 && self.is_name(self.pos + 1)) {
+                if !self.at("(") {
+                    return Err(());
+                }
+                if !(close == self.pos + 2 && self.is_name(self.pos + 1)) {
                     self.beyond();
                 }
                 self.pos = close + 1;
@@ -1436,9 +1580,13 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
-    /// Behind the brackets that open at `index`, or `index`.
+    /// Behind the brackets that open at `index`, or `index`. From a closing one no way leads back:
+    /// a loop over the words of `{ __declspec }` would never end.
     fn behind_brackets(&self, index: usize) -> usize {
-        self.matching(index).map_or(index, |close| close + 1)
+        match self.matching(index) {
+            Ok(close) if close > index => close + 1,
+            _ => index,
+        }
     }
 
     /// Behind the template arguments that open at `index`, or `None`. Only brackets count.
@@ -1472,7 +1620,7 @@ impl<'a> Skim<'a> {
                 return false;
             }
             at += 1;
-            if self.cpp && self.sign(at, "<") {
+            if (self.cpp || self.objc) && self.sign(at, "<") {
                 match self.behind_angles(at) {
                     Some(behind) => at = behind,
                     None => return false,
@@ -1525,6 +1673,12 @@ impl<'a> Skim<'a> {
 
     /// Whether the word at `index` stands in front of the type and is none itself:
     /// `API int f();`, `LOCAL row *f();`, `ALIGNED(8) int a;`.
+    /// `_Nullable` and the like follow a type.
+    fn at_nullability(&self, index: usize) -> bool {
+        self.class(index) == Class::Qualifier
+            && (self.txt(index).starts_with("_Nu") || self.word_is(index, "_Nonnull"))
+    }
+
     fn is_specifier_macro(&self, index: usize) -> bool {
         let mut at = index + 1;
         if self.sign(at, "(") {
@@ -1542,6 +1696,10 @@ impl<'a> Skim<'a> {
         }
         let first = at;
         loop {
+            // `Row _Nullable load(int id)`: such a word follows a type.
+            if self.at_nullability(at) {
+                return false;
+            }
             match self.class(at) {
                 Class::Storage | Class::Qualifier => at += 1,
                 Class::Attribute | Class::Declspec => at = self.behind_brackets(at + 1),
@@ -1682,14 +1840,15 @@ impl<'a> Skim<'a> {
                             | "mutable"
                             | "constinit"
                             | "consteval"
-                    ) {
+                    ) && !(self.objc && objc::is_known_qualifier(word))
+                    {
                         self.beyond();
                     }
                     self.pos += 1;
                 }
                 Class::Convention => {
                     specs.convention = true;
-                    if !typed {
+                    if !typed || self.objc {
                         self.beyond();
                     }
                     self.pos += 1;
@@ -1737,7 +1896,7 @@ impl<'a> Skim<'a> {
                     _ => break,
                 },
                 Class::Name if !typed => {
-                    if self.is_specifier_macro(index) {
+                    if !self.is_object_type(index) && self.is_specifier_macro(index) {
                         self.stray_macro()?;
                     } else {
                         specs.typed = Some(self.typed()?);
@@ -1802,6 +1961,12 @@ impl<'a> Skim<'a> {
     /// A type that starts with a name, `auto`, `typename` or `decltype`.
     fn typed(&mut self) -> Bail<Typed> {
         let start = self.pos;
+        if self.is_object_type(start) {
+            return self.object_type();
+        }
+        if self.at_object_typeof() {
+            return self.object_typeof();
+        }
         if self.cpp {
             if self.eat_word("auto") {
                 let mut typed = self.certain(start);
@@ -1845,7 +2010,10 @@ impl<'a> Skim<'a> {
         }
         let path = self.path(true)?;
         self.name_type(path)?;
+        // `NSArray<Row *>`; the path of C++ has read these already.
+        let generic = self.objc && self.at("<") && self.attempt(Self::object_arguments).is_some();
         let base = match (path.last, path.levels, path.scope) {
+            _ if generic => Base::Other,
             (Last::Name, 0, _) => Base::Plain(path.name),
             (Last::Name, 1, Some((from, to))) => Base::Scoped(from, to, path.name),
             (Last::Name, 1, None) => Base::Global(path.name),
@@ -1959,7 +2127,7 @@ impl<'a> Skim<'a> {
         let marked = outer
             .wraps
             .iter()
-            .any(|wrap| matches!(wrap, Wrap::Pointer | Wrap::Reference));
+            .any(|wrap| matches!(wrap, Wrap::Pointer | Wrap::Reference | Wrap::Block));
         let certain = typed.certain || marked || specs.start != typed.start;
         Ok((typed, certain))
     }
@@ -2127,7 +2295,7 @@ impl<'a> Skim<'a> {
                 compares = Some(skim.pos + 2);
                 return Err(());
             }
-            if joined && skim.at("(") {
+            if joined && (skim.at("(") || skim.at("[")) {
                 compares = Some(skim.behind_brackets(skim.pos));
                 return Err(());
             }
@@ -2208,16 +2376,33 @@ impl<'a> Skim<'a> {
         };
         let mut of_member = false;
         loop {
+            if self.objc
+                && self.class(self.pos) == Class::Qualifier
+                && self.sign(self.pos - 1, "(")
+                && self.sign(self.pos + 1, "^")
+            {
+                self.beyond();
+                self.pos += 1;
+                self.eat("^");
+                found.wraps.push(Wrap::Block);
+                self.pointer_words()?;
+                continue;
+            }
             // `void (^run)(int)`: blocks of Clang.
             let block = self.at("^") && self.sign(self.pos - 1, "(");
-            if block {
+            if block && !self.objc {
                 self.beyond();
             }
             if found.pack {
                 break;
             }
             if self.eat("*") || block && self.eat("^") {
-                found.wraps.push(Wrap::Pointer);
+                let of_object = block && self.objc;
+                found.wraps.push(if of_object {
+                    Wrap::Block
+                } else {
+                    Wrap::Pointer
+                });
                 self.pointer_words()?;
             } else if self.cpp && (self.at("&") || self.at("&&")) {
                 self.pos += 1;
@@ -2315,6 +2500,11 @@ impl<'a> Skim<'a> {
             _ if mode == Mode::Parameter => {}
             _ => return Err(()),
         }
+        if let Core::Name(name) = found.core
+            && matches!(mode, Mode::Plain | Mode::Parameter)
+        {
+            self.play(name, Role::Declared);
+        }
         if of_member {
             // The grammar takes the name of a pointer to a member for a type, or nothing at all.
             match found.core {
@@ -2376,6 +2566,13 @@ impl<'a> Skim<'a> {
         }
         found.wraps.extend(suffixes.into_iter().rev());
         found.wraps.extend(inner);
+        if matches!(
+            found.wraps.as_slice(),
+            [Wrap::Pointer, Wrap::Pointer, .., Wrap::Block]
+        ) {
+            // `Row **(^next)(int);` is a function called `^next` to the query.
+            self.beyond();
+        }
         Ok(found)
     }
 
@@ -2394,7 +2591,8 @@ impl<'a> Skim<'a> {
                             | "_Null_unspecified"
                             | "_Complex"
                             | "__complex__"
-                    ) {
+                    ) && !(self.objc && objc::is_known_qualifier(self.txt(self.pos)))
+                    {
                         self.beyond();
                     }
                     self.pos += 1;
@@ -2528,6 +2726,8 @@ impl<'a> Skim<'a> {
                     || self.txt(index) == "[" && !self.opens_attribute(index)
             }
             Class::Convention => true,
+            // `void (NS_NOESCAPE ^run)(void)`
+            Class::Qualifier => self.objc && self.sign(index + 1, "^"),
             Class::Name => {
                 let called = self
                     .matching(index - 1)
@@ -2746,10 +2946,14 @@ impl<'a> Skim<'a> {
     fn annotations(&mut self, plain: bool) -> Bail<()> {
         let mut macros: SmallVec<[usize; 2]> = SmallVec::new();
         let mut called = false;
+        let mut annotated = 0usize;
         loop {
             match self.class(self.pos) {
                 Class::Asm => self.assembly()?,
                 Class::Attribute => {
+                    if self.objc && !self.txt(self.pos).starts_with("__attribute") {
+                        annotated += 1;
+                    }
                     self.attribute()?;
                 }
                 Class::Name => {
@@ -2792,7 +2996,12 @@ impl<'a> Skim<'a> {
             }
         }
         // The grammar takes macros only in front of a body, and says nothing about bare words.
-        if !self.at("{") && (called || !macros.is_empty()) {
+        if annotated > 1 || annotated > 0 && self.at("{") {
+            // The grammar of Objective-C takes one, and only in front of a semicolon.
+            self.beyond();
+        }
+        let known = self.at("{") && !self.objc;
+        if !known && (called || !macros.is_empty()) {
             self.beyond();
             for name in macros {
                 self.value_of(name);
@@ -2847,6 +3056,7 @@ impl<'a> Skim<'a> {
         for wrap in &declared.wraps {
             match *wrap {
                 Wrap::Function { .. } => function = true,
+                Wrap::Block => return None,
                 // The engine stops at an array and takes all of `a[3]` for the name.
                 Wrap::Array(from, to) => {
                     return Some((self.text.get(from..to)?.to_owned(), from, function));
@@ -2969,7 +3179,16 @@ impl<'a> Skim<'a> {
         let Some(name) = self.bound(declared) else {
             return;
         };
-        let type_name = self.type_text(typed.start, typed.end);
+        let type_name = match typed.base {
+            Base::Conforms(protocol) if declared.wraps.is_empty() => {
+                self.type_text(protocol, protocol + 1)
+            }
+            Base::Typeof(from, to) => {
+                let operand = facts::normalize_space(self.slice(from, to));
+                format!("{}{operand}", facts::TYPEOF_PREFIX)
+            }
+            _ => self.type_text(typed.start, typed.end),
+        };
         self.bind(start, name, type_name, first);
     }
 
@@ -3011,6 +3230,7 @@ impl<'a> Skim<'a> {
             name_byte,
             body: body.map(|body| self.byte_of(body)),
             doc,
+            identity: None,
         });
     }
 
@@ -3134,7 +3354,8 @@ impl<'a> Skim<'a> {
             if let Core::Name(name) = declared.core
                 && place == Place::Listed
                 && !tested
-                && (bare && (init != Init::Nothing || !self.cpp) || array && init != Init::Nothing)
+                && (bare && (init != Init::Nothing || !self.cpp || self.objc)
+                    || array && init != Init::Nothing)
             {
                 found = Some((self.txt(name).to_owned(), self.byte_of(name), SymKind::Var));
             }
@@ -3288,6 +3509,7 @@ impl<'a> Skim<'a> {
             }
             let declared = self.declarator(Mode::Plain)?;
             if items.is_empty() && self.opens_body(&declared) {
+                self.note_bare_parameters(&declared);
                 return self.function_body(start, &specs, typed, &declared, false);
             }
             // `row *(a);` multiplies for the grammar.
@@ -3301,8 +3523,23 @@ impl<'a> Skim<'a> {
                         ..
                     ]
             );
-            if grouped && !typed.certain && place == Place::Block {
+            // `Row *(^run)(Key) = ..` declares a block, whatever stands in its brackets.
+            let block = declared
+                .wraps
+                .iter()
+                .any(|wrap| matches!(wrap, Wrap::Block));
+            if grouped && !typed.certain && !block && place == Place::Block {
                 return Err(());
+            }
+            if self.objc && place == Place::Block && !typed.certain && !block {
+                // `Row *(load)(void);` multiplies for the grammar.
+                let wrapped = declared
+                    .wraps
+                    .iter()
+                    .any(|wrap| matches!(wrap, Wrap::Parenthesis));
+                if wrapped {
+                    self.beyond();
+                }
             }
             let init = self.initializer(&declared)?;
             items.push((declared, init));
@@ -3362,6 +3599,9 @@ impl<'a> Skim<'a> {
 
     /// Whether the grammar takes the declarator in parentheses for a call.
     fn reads_as_call(&self, typed: Typed) -> bool {
+        if self.objc && self.sign(self.pos + 1, "^") {
+            return false;
+        }
         let primitive = self.cpp && self.class(typed.end - 1) == Class::Primitive;
         (primitive || !typed.certain) && self.wraps_declarator(self.pos + 1)
     }
@@ -3375,6 +3615,7 @@ impl<'a> Skim<'a> {
             }
         }
         while self.class(self.pos) == Class::Attribute
+            || self.objc && self.class(self.pos) == Class::Qualifier
             || self.is_name(self.pos)
                 && is_macro_like(self.txt(self.pos))
                 && !declared
@@ -3382,8 +3623,15 @@ impl<'a> Skim<'a> {
                     .iter()
                     .any(|wrap| matches!(wrap, Wrap::Function { .. }))
         {
-            self.beyond();
-            if !self.attribute()? {
+            let last = self.class(self.pos) == Class::Attribute
+                && self.sign(self.behind_brackets(self.pos + 1), ";");
+            if !(self.objc && last) {
+                self.beyond();
+            }
+            if self.class(self.pos) == Class::Qualifier {
+                // `Row *row __unused = nil;`
+                self.pos += 1;
+            } else if !self.attribute()? {
                 self.stray_macro()?;
             }
         }
@@ -3720,7 +3968,12 @@ impl<'a> Skim<'a> {
         // `enum kind a : 3;` never gets here: the name of the member stands in between.
         self.pos += 1;
         let typed = self.specifiers()?.typed.ok_or(())?;
-        if !self.cpp && self.class(typed.start) != Class::Primitive {
+        if self.objc && self.sign(typed.start - 1, ":") && self.word_is(typed.start - 2, "enum") {
+            // `enum : int { .. }`: the grammar takes any word for a name here.
+            self.misread(typed.start, typed.end);
+        }
+        let named = self.objc && matches!(typed.base, Base::Plain(_));
+        if !self.cpp && self.class(typed.start) != Class::Primitive && !named {
             self.beyond();
         }
         Ok(())
@@ -3785,7 +4038,12 @@ impl<'a> Skim<'a> {
         // An item since the last line of a condition has a comma.
         let mut commas = false;
         loop {
-            commas &= !self.turns(&mut open);
+            let turned = self.turns(&mut open);
+            commas &= !turned;
+            if turned && self.objc {
+                // The grammar of Objective-C knows few of these.
+                self.beyond();
+            }
             if self.pos == close {
                 break;
             }
@@ -3819,8 +4077,11 @@ impl<'a> Skim<'a> {
         }
         self.pos += 1;
         if self.opens_attribute(self.pos) || self.class(self.pos) == Class::Attribute {
-            self.beyond();
             self.attributes()?;
+            // The grammar of Objective-C takes one, but not in front of a value.
+            if !self.objc || self.at("=") || self.sign(self.pos - 1, "]") {
+                self.beyond();
+            }
         }
         while self.is_name(self.pos) {
             self.stray_macro()?;
@@ -3886,6 +4147,9 @@ impl<'a> Skim<'a> {
         }
         if self.cpp && self.befriends() {
             return self.friend();
+        }
+        if self.class(start) == Class::Object {
+            return self.class_fields();
         }
         if self.is_name(start) {
             if self.sign(start + 1, ":") {
@@ -4621,6 +4885,13 @@ impl<'a> Skim<'a> {
     fn one_item(&mut self, place: Place) -> Bail<()> {
         let start = self.pos;
         let word = self.txt(start);
+        if self.objc && self.opens_object() {
+            return self.object_item(place);
+        }
+        #[cfg(feature = "lang-objc")]
+        if self.objc && self.loose_item(place)? {
+            return Ok(());
+        }
         match self.class(start) {
             Class::Statement => return self.statement(),
             Class::Sign if word == ";" => {
@@ -4637,6 +4908,16 @@ impl<'a> Skim<'a> {
                 if alone.is_some() {
                     self.beyond();
                     return Ok(());
+                }
+                // `NS_SWIFT_NAME(Key)` above a `typedef`
+                let mut behind = start;
+                while self.class(behind) == Class::Attribute {
+                    behind = self.behind_brackets(behind + 1);
+                }
+                if self.objc && self.word_is(behind, "typedef") {
+                    self.beyond();
+                    self.attributes()?;
+                    return self.item(place);
                 }
             }
             Class::Asm => {
@@ -4655,7 +4936,7 @@ impl<'a> Skim<'a> {
                     if self.at(";") {
                         return Err(());
                     }
-                    let place = if place == Place::Block {
+                    let place = if place == Place::Block || self.objc {
                         place
                     } else {
                         Place::File
@@ -4780,7 +5061,8 @@ impl<'a> Skim<'a> {
         let calls_first = place == Place::Block
             && self.is_name(self.pos)
             && self.sign(self.pos + 1, "(")
-            && self.sign(self.pos + 2, "*");
+            && self.sign(self.pos + 2, "*")
+            && !self.is_object_type(self.pos);
         if calls_first
             && self
                 .attempt(|skim| skim.expression_statement(place))
@@ -4797,7 +5079,14 @@ impl<'a> Skim<'a> {
     fn expression_statement(&mut self, place: Place) -> Bail<()> {
         let start = self.pos;
         let shape = self.assignment()?;
-        if self.at(";") && matches!(shape, Shape::Scoped(..) | Shape::Other) {
+        if self.objc && self.is_object_type(start) {
+            // `id = row;`: to the grammar the word is a type here.
+            self.beyond();
+        }
+        if self.at(";")
+            && matches!(shape, Shape::Scoped(..) | Shape::Other)
+            && (self.cpp || !self.objc)
+        {
             // `ns::row;` alone is a type for the grammar.
             self.misread(start, self.pos);
         }
@@ -4881,7 +5170,9 @@ impl<'a> Skim<'a> {
                 "{" => Some(self.called_function(false)),
                 ":" if place != Place::Block && self.cpp => Some(self.constructor(false)),
                 "}" => Some(self.stray_macro()),
-                "*" | "&" | "(" | "++" | "--" | "~" if fresh && place == Place::Block => {
+                sign @ ("*" | "&" | "(" | "++" | "--" | "~" | "[")
+                    if fresh && place == Place::Block && (self.objc || sign != "[") =>
+                {
                     // `CHECK(a)` and `*row = 1;` on the next line; `run(a)` never goes on there.
                     let goes_on = self.txt(behind) == "(" || !is_macro_like(self.txt(start));
                     (!goes_on).then(|| self.stray_macro())
@@ -4972,6 +5263,10 @@ impl<'a> Skim<'a> {
 
     /// `done:` with what it marks.
     fn label(&mut self) -> Bail<()> {
+        if self.is_object_type(self.pos) {
+            // `id: run();`
+            self.beyond();
+        }
         self.pos += 2;
         if self.class(self.pos) == Class::Attribute {
             self.beyond();
@@ -5153,6 +5448,7 @@ impl<'a> Skim<'a> {
                 byte: self.byte_of(start),
                 line: self.tok(value).line,
                 arity: NO_ARITY,
+                identity: None,
             });
         }
         Ok(())
@@ -5232,6 +5528,9 @@ impl<'a> Skim<'a> {
         }
         self.expect("(")?;
         self.enclosed(|skim| {
+            if skim.objc && skim.each_head()? {
+                return skim.expect(")");
+            }
             if skim.cpp && skim.range_head()? {
                 return skim.expect(")");
             }
@@ -5421,11 +5720,13 @@ impl<'a> Skim<'a> {
             return Ok(shape);
         }
         let angle = std::mem::replace(&mut self.angle, false);
+        let within = std::mem::replace(&mut self.within, Within::Value);
         if !self.at(":") {
             let value = self.expression()?;
             self.read(value, Slot::Bare);
         }
         self.angle = angle;
+        self.within = within;
         self.expect(":")?;
         let value = self.assignment()?;
         self.read(value, Slot::Bare);
@@ -5694,6 +5995,9 @@ impl<'a> Skim<'a> {
             }
             // Behind a lone name in parentheses these signs join two values.
             let goes_on = match skim.class(next) {
+                // `[(row) next]`, `[row add:(other) to:last]`
+                _ if !certain && skim.at_selector() => false,
+                Class::Object => true,
                 Class::Name
                 | Class::Number
                 | Class::Text
@@ -5707,7 +6011,9 @@ impl<'a> Skim<'a> {
                     // `(run)(row)` calls, as far as the text tells, `(WORD)(char)a` casts.
                     "(" => {
                         let behind = skim.matching(next)? + 1;
+                        // Objective-C has no `(run)(row)` but in macros, and `(CGFloat)(a + b)`.
                         certain
+                            || skim.objc
                             || matches!(
                                 skim.class(behind),
                                 Class::Name
@@ -5721,7 +6027,8 @@ impl<'a> Skim<'a> {
                     "~" | "!" => true,
                     "::" => skim.cpp,
                     "*" | "&" | "-" | "+" | "++" | "--" | "&&" => certain,
-                    "[" => certain && skim.cpp,
+                    "[" => certain && skim.cpp || skim.objc,
+                    "@" | "^" => skim.objc,
                     _ => false,
                 },
                 _ => false,
@@ -5740,6 +6047,9 @@ impl<'a> Skim<'a> {
     fn postfix(&mut self) -> Bail<Shape> {
         let start = self.pos;
         let shape = self.primary()?;
+        if let Shape::Name(name) = shape {
+            self.play(name, Role::Read);
+        }
         self.behind(start, shape)
     }
 
@@ -5759,7 +6069,17 @@ impl<'a> Skim<'a> {
             match self.txt(index) {
                 "(" => {
                     let named = matches!(shape, Shape::Name(_));
+                    if let Shape::Name(name) = shape {
+                        self.play(name, Role::Other);
+                    }
                     let arity = self.arguments(named)?;
+                    if let Some([from, to, name, behind]) = self.deep
+                        && behind == index
+                        && shape == Shape::Other
+                    {
+                        let qualifier = self.qualifier(from, to);
+                        self.emit(RefKind::Call, name, qualifier, arity);
+                    }
                     self.call(shape, arity);
                     self.environment(start, shape, index);
                     shape = match shape {
@@ -5842,7 +6162,8 @@ impl<'a> Skim<'a> {
     /// The member behind the dot at `dot`.
     fn member_name(&mut self, start: usize, dot: usize) -> Bail<Shape> {
         let name = self.pos;
-        if !self.cpp {
+        // `self.class` of Objective-C++
+        if !self.cpp || self.objc && self.at_word("class") {
             self.any_word()?;
             return Ok(Shape::Field(start, dot, name));
         }
@@ -5966,7 +6287,9 @@ impl<'a> Skim<'a> {
         if value.is_some() {
             return Ok(());
         }
-        if !lenient {
+        // Nothing else starts like a block or a message, and those can be long.
+        let object = self.objc && ["^", "[", "@"].iter().any(|sign| self.at(sign));
+        if !lenient || object {
             return Err(());
         }
         let typed = self.attempt(|skim| {
@@ -6033,6 +6356,10 @@ impl<'a> Skim<'a> {
             self.unary()?;
             return self.expect(")");
         }
+        if self.is_object_type(self.pos) && self.sign(self.pos + 1, ")") {
+            // `(id).name`: the grammar knows the word as a value in few places.
+            self.beyond();
+        }
         // `(a = b, c)` is an error to the grammar of C++.
         let first = self.assignment()?;
         let assigned = first == Shape::Assigned;
@@ -6077,6 +6404,7 @@ impl<'a> Skim<'a> {
         while self.is_name(self.pos)
             && is_macro_like(self.txt(self.pos))
             && !self.on_new_line(self.pos)
+            && !self.at_selector()
         {
             self.stray_macro()?;
         }
@@ -6086,12 +6414,17 @@ impl<'a> Skim<'a> {
     fn primary(&mut self) -> Bail<Shape> {
         let index = self.pos;
         match self.class(index) {
+            Class::Number if self.objc && c_tokens::is_version(self.txt(index).as_bytes()) => {
+                Err(())
+            }
             Class::Number | Class::Character | Class::Literal => {
                 self.pos += 1;
                 self.joined_macros()?;
                 Ok(Shape::Fixed)
             }
             Class::Text => self.texts(),
+            Class::Object => self.object_value(),
+            Class::Name if self.objc && self.reads_type() => self.type_reader(),
             Class::Name => {
                 if self.class(index + 1) == Class::Text {
                     // `PREFIX "text"`
@@ -6112,6 +6445,7 @@ impl<'a> Skim<'a> {
                     && self.is_name(index + 1)
                     && is_macro_like(self.txt(index + 1))
                     && !self.on_new_line(index + 1)
+                    && !self.is_selector(index + 1)
                 {
                     self.value_of(index);
                     self.pos += 1;
@@ -6138,7 +6472,10 @@ impl<'a> Skim<'a> {
                     self.enclosed(Self::parenthesized)?;
                     Ok(Shape::Place)
                 }
+                "[" if self.objc && (!self.cpp || self.holds_message(index)) => self.message(),
                 "[" if self.cpp => self.lambda(),
+                "@" => self.boxed(),
+                "^" if self.objc => self.block_value(),
                 "^" => {
                     // `^(int a) { .. }`: a block of Clang.
                     self.beyond();
@@ -6189,7 +6526,19 @@ impl<'a> Skim<'a> {
         loop {
             match self.class(self.pos) {
                 Class::Text => texts += 1,
-                Class::Name if !self.sign(self.pos + 1, "(") => {}
+                Class::Name if self.at_selector() => {
+                    if self.pos > start + 1 {
+                        // `[row add:PREFIX @"text" to:last]`: the grammar takes `to` for a text.
+                        self.beyond();
+                    }
+                    break;
+                }
+                Class::Name if !self.sign(self.pos + 1, "(") => {
+                    if self.within != Within::Value {
+                        self.beyond();
+                    }
+                    self.play(self.pos, Role::Read);
+                }
                 Class::Name => {
                     // `"a" STRING(b)`
                     self.stray_macro()?;
@@ -6219,6 +6568,18 @@ impl<'a> Skim<'a> {
             return Ok(Shape::Other);
         }
         let direct = path.scope.filter(|_| path.levels == 1);
+        if let Some((_, to)) = path.scope
+            && path.levels > 1
+            && matches!(path.last, Last::Name | Last::Template)
+            && !self.word_is(path.start, "decltype")
+        {
+            let from = path.start + usize::from(self.sign(path.start, "::"));
+            self.deep = Some([from, to, path.name, self.pos]);
+            if path.levels > 4 {
+                // The query names no more scopes.
+                self.misread(path.name, path.name + 1);
+            }
+        }
         Ok(match (path.last, path.levels, direct) {
             (Last::Name, 0, _) => Shape::Name(path.name),
             (Last::Template, 0, _) => Shape::Template(path.name),
@@ -6501,7 +6862,7 @@ impl<'a> Skim<'a> {
             if self.at(".") {
                 self.pos += 1;
                 self.any_word()?;
-            } else if self.at("[") && (!self.cpp || designated || self.designates()) {
+            } else if self.at("[") && (!self.cpp && !self.objc || designated || self.designates()) {
                 self.pos += 1;
                 self.enclosed(|skim| {
                     skim.conditional()?;
@@ -6541,9 +6902,12 @@ impl<'a> Skim<'a> {
     /// Whether the bracket here is a designator and no lambda.
     fn designates(&self) -> bool {
         self.matching(self.pos).is_ok_and(|close| {
-            ["=", ".", "["]
+            let designates = ["=", ".", "["]
                 .iter()
-                .any(|sign| self.sign(close + 1, sign))
+                .any(|sign| self.sign(close + 1, sign));
+            // `{ [row next].name }`
+            let message = self.objc && !self.sign(close + 1, "=") && self.holds_message(self.pos);
+            designates && !message
         })
     }
 
@@ -6687,6 +7051,7 @@ impl<'a> Skim<'a> {
             )
         });
         let mut symbols: Vec<Symbol> = Vec::with_capacity(defs.len());
+        let mut source_identities: Vec<SourceIdentity> = Vec::new();
         let mut stack: Vec<usize> = Vec::new();
         for (index, def) in defs.iter().enumerate() {
             while stack.last().is_some_and(|&top| ranges[top].1 <= def.start) {
@@ -6750,6 +7115,13 @@ impl<'a> Skim<'a> {
                 exported,
                 flags,
             });
+            if let (Some(identity), Ok(index)) = (&def.identity, u32::try_from(index)) {
+                source_identities.push(SourceIdentity {
+                    kind: SourceIdentityKind::Symbol,
+                    index,
+                    identity: identity.clone(),
+                });
+            }
         }
         let scope_of = |position: usize| -> Option<u32> {
             let after = ranges.partition_point(|&(start, _)| start <= position);
@@ -6767,7 +7139,7 @@ impl<'a> Skim<'a> {
             .filter(|symbol| symbol.kind == Some(SymKind::Fn))
             .map(|symbol| symbol.name.as_ref())
             .collect();
-        let mut refs: Vec<Ref> = self
+        let mut selected: Vec<(Ref, Option<String>)> = self
             .fold()
             .into_iter()
             .filter(|raw| {
@@ -6775,17 +7147,20 @@ impl<'a> Skim<'a> {
                 !declared_at.contains(&raw.byte)
                     && (!builtin || functions.contains(raw.name.as_str()))
             })
-            .map(|raw| Ref {
-                kind: raw.kind,
-                name: raw.name.into(),
-                qualifier: raw.qualifier.map(Name::from),
-                scope: scope_of(raw.byte),
-                line: raw.line,
-                byte: u32::try_from(raw.byte).unwrap_or(NO_BYTE),
-                arity: raw.arity,
+            .map(|raw| {
+                let reference = Ref {
+                    kind: raw.kind,
+                    name: raw.name.into(),
+                    qualifier: raw.qualifier.map(Name::from),
+                    scope: scope_of(raw.byte),
+                    line: raw.line,
+                    byte: u32::try_from(raw.byte).unwrap_or(NO_BYTE),
+                    arity: raw.arity,
+                };
+                (reference, raw.identity)
             })
             .collect();
-        refs.sort_by(|a, b| {
+        selected.sort_by(|(a, _), (b, _)| {
             (a.line, &a.name, a.kind, &a.qualifier, a.scope, a.byte).cmp(&(
                 b.line,
                 &b.name,
@@ -6795,6 +7170,18 @@ impl<'a> Skim<'a> {
                 b.byte,
             ))
         });
+        let mut refs: Vec<Ref> = Vec::with_capacity(selected.len());
+        for (index, (reference, identity)) in selected.into_iter().enumerate() {
+            if let (Some(identity), Ok(index)) = (identity, u32::try_from(index)) {
+                source_identities.push(SourceIdentity {
+                    kind: SourceIdentityKind::Reference,
+                    index,
+                    identity,
+                });
+            }
+            refs.push(reference);
+        }
+        source_identities.sort_unstable_by_key(|entry| (entry.kind, entry.index));
         let mut bindings: Vec<Binding> = Vec::with_capacity(self.bindings.len());
         for raw in std::mem::take(&mut self.bindings) {
             if raw.type_name.is_empty() {
@@ -6893,6 +7280,8 @@ impl<'a> Skim<'a> {
                 fields,
                 envs,
                 coverage: Coverage::Complete,
+                source_identities: (!source_identities.is_empty())
+                    .then(|| source_identities.into_boxed_slice()),
                 ..Facts::default()
             },
             spans: ranges,
@@ -7196,6 +7585,9 @@ mod differential_oracle {
             ("x.c", "#if A &\nint a;\n#endif\n"),
             ("x.c", "#unknown\nint a;\n"),
             ("x.c", "int f(void) { 1 = a; }"),
+            ("x.c", "struct a { __declspec };"),
+            ("x.cc", "struct a { __attribute__ };"),
+            ("x.cc", "namespace a { __declspec }"),
             ("x.cc", "class A { int }"),
             ("x.cc", "template <typename T,> void f();"),
             ("x.cc", "void f() { a.; }"),

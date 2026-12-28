@@ -33,5 +33,6 @@
 (parameter name: (identifier) @local)
 (variable_declaration name: (identifier) @local)
 
-(parameter type: (type_name (user_defined_type (identifier) @binding.type)) name: (identifier) @binding.name) @binding
-(variable_declaration type: (type_name (user_defined_type (identifier) @binding.type)) name: (identifier) @binding.name) @binding
+; The type itself, not the key of a mapping.
+(parameter type: (type_name . (user_defined_type (identifier) @binding.type .) .) name: (identifier) @binding.name) @binding
+(variable_declaration type: (type_name . (user_defined_type (identifier) @binding.type .) .) name: (identifier) @binding.name) @binding

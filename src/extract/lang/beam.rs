@@ -24,22 +24,22 @@ fn callback(name: &str) -> bool {
     )
 }
 
-#[cfg(grammar_patched_elixir)]
+#[cfg(all(feature = "lang-elixir", grammar_patched_elixir))]
 fn elixir_language(_path: &str) -> tree_sitter::Language {
     crate::extract::grammars::elixir()
 }
 
-#[cfg(not(grammar_patched_elixir))]
+#[cfg(all(feature = "lang-elixir", not(grammar_patched_elixir)))]
 fn elixir_language(_path: &str) -> tree_sitter::Language {
     tree_sitter_elixir::LANGUAGE.into()
 }
 
-#[cfg(grammar_patched_erlang)]
+#[cfg(all(feature = "lang-erlang", grammar_patched_erlang))]
 fn erlang_language(_path: &str) -> tree_sitter::Language {
     crate::extract::grammars::erlang()
 }
 
-#[cfg(not(grammar_patched_erlang))]
+#[cfg(all(feature = "lang-erlang", not(grammar_patched_erlang)))]
 fn erlang_language(_path: &str) -> tree_sitter::Language {
     tree_sitter_erlang::LANGUAGE.into()
 }

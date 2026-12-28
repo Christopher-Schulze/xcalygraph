@@ -544,21 +544,72 @@ pub fn extract_with_post_parse(
                     feature = "lang-objc"
                 ))]
                 let tree = first_branches(&mut parser, path, parse_source, &tree).unwrap_or(tree);
-                let root = tree.root_node();
-                let mut parsed = collect(query, hooks, path, source, root, capture_identities);
-                #[cfg(feature = "lang-typescript")]
-                if matches!(plain, std::borrow::Cow::Owned(_)) {
-                    let hidden = super::lang::typescript::hidden_modules(source);
-                    parsed.facts.imports.extend(hidden);
-                    sort_imports(&mut parsed.facts.imports);
+                let read = || {
+                    let root = tree.root_node();
+                    let mut parsed = collect(query, hooks, path, source, root, capture_identities);
+                    #[cfg(feature = "lang-typescript")]
+                    if matches!(plain, std::borrow::Cow::Owned(_)) {
+                        let hidden = super::lang::typescript::hidden_modules(source);
+                        parsed.facts.imports.extend(hidden);
+                        sort_imports(&mut parsed.facts.imports);
+                    }
+                    for post_parse in post_parse {
+                        post_parse(source, root, &mut parsed, capture_identities);
+                    }
+                    parsed
+                };
+                let depth = depth(&tree);
+                if depth <= COMMON_DEPTH {
+                    return read();
                 }
-                for post_parse in post_parse {
-                    post_parse(source, root, &mut parsed, capture_identities);
-                }
-                parsed
+                // The passes over Solidity walk without recursion.
+                (depth <= MAX_DEPTH || path.ends_with(".sol"))
+                    .then(|| on_deep_stack(read))
+                    .flatten()
+                    .unwrap_or_else(|| failed_parse(capture_identities))
             }
             None => failed_parse(capture_identities),
         }
+    })
+}
+
+/// Trees up to this depth are read on the stack of the worker.
+const COMMON_DEPTH: usize = 250;
+/// Generated sources nest deeper than written ones. Beyond this depth a file counts as failed:
+/// the passes over a tree are recursive, and an overflow would end the process, not the file.
+const MAX_DEPTH: usize = 10_000;
+/// Reserved, not used: the system hands out the pages that a deep tree touches.
+const DEEP_STACK: usize = 1 << 30;
+
+fn depth(tree: &tree_sitter::Tree) -> usize {
+    let mut cursor = tree.walk();
+    let (mut depth, mut deepest) = (1, 1);
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            deepest = deepest.max(depth);
+            if deepest > MAX_DEPTH {
+                return deepest;
+            }
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return deepest;
+            }
+            depth -= 1;
+        }
+    }
+}
+
+fn on_deep_stack(read: impl FnOnce() -> Parsed + Send) -> Option<Parsed> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(DEEP_STACK)
+            .spawn_scoped(scope, read)
+            .ok()?
+            .join()
+            .ok()
     })
 }
 
@@ -1345,7 +1396,7 @@ fn collect(
         };
         #[cfg(feature = "lang-ocaml")]
         let primary_node = match get("name") {
-            Some(name) if primary_node.kind() == "value_definition" => {
+            Some(name) if path.ends_with(".ml") || path.ends_with(".mli") => {
                 super::lang::ocaml::binding_of(primary_node, name)
             }
             _ => primary_node,
@@ -1647,7 +1698,22 @@ fn collect(
                         > facts::QUALIFIER_TEXT_BUDGET)
                     .then(|| rust_chain_link(qualifier, source))
                     .flatten();
+                // `std::chrono::now()`: all scopes in front of the name.
+                let scopes = (kind == Some(RefKind::Call)
+                    && matches!(qualifier.kind(), "namespace_identifier" | "template_type"))
+                .then(|| qualifier.parent())
+                .flatten()
+                .filter(|scoped| {
+                    scoped
+                        .parent()
+                        .is_some_and(|outer| outer.kind() == "qualified_identifier")
+                })
+                .and_then(|scoped| scoped.child_by_field_name("name"))
+                .and_then(|name| qualified_owner(name, source));
                 let qualifier_text = || {
+                    if let Some(scopes) = &scopes {
+                        return std::borrow::Cow::Owned(scopes.clone());
+                    }
                     #[cfg(feature = "lang-typescript")]
                     if let Some((node, start)) = receiver {
                         let text = std::str::from_utf8(&source[start..node.end_byte()]);
@@ -4538,6 +4604,7 @@ fn is_primary(name: &str) -> bool {
                 | "package"
                 | "literal"
                 | "macro.tokens"
+                | "entry"
         )
 }
 
@@ -4559,7 +4626,10 @@ fn qualified_owner(node: Node, source: &[u8]) -> Option<String> {
         if name.id() != current.id() {
             break;
         }
-        let scope = parent.child_by_field_name("scope")?;
+        // `::ns::load()` starts at the root.
+        let Some(scope) = parent.child_by_field_name("scope") else {
+            break;
+        };
         let text = scope.utf8_text(source).ok()?.trim();
         if text.is_empty() {
             break;
@@ -6173,6 +6243,7 @@ pub(in crate::extract) fn clause_head(text: &str, elixir: bool) -> String {
                 }
             }
             b'?' if elixir && (at == 0 || !word(at - 1)) => at += 1,
+            b'#' if elixir && depth == 0 => break,
             b'$' if !elixir => at += 1,
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),

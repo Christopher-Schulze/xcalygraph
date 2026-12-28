@@ -170,6 +170,7 @@ enum Border {
 struct Reader<'a> {
     src: &'a str,
     toks: &'a [Token],
+    objc: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -200,6 +201,52 @@ impl<'a> Reader<'a> {
         self.toks[index].kind == Tok::Word
     }
 
+    /// `@end`, `@optional`, `@private`: whole items of an Objective-C class.
+    fn is_object_mark(&self, index: usize) -> bool {
+        matches!(
+            self.text(index),
+            "@end" | "@optional" | "@required" | "@public" | "@protected" | "@private" | "@package"
+        )
+    }
+
+    /// Whether the token ends the head of a class: `@interface Row : Base <Saving>`.
+    fn ends_object_head(&self, last: usize) -> bool {
+        let mut at = last;
+        for _ in 0..64 {
+            let Some(before) = self.before(at) else {
+                return false;
+            };
+            match self.text(before) {
+                "@interface" | "@implementation" | "@protocol" => return true,
+                ";" | "{" | "}" => return false,
+                text if text.starts_with('@') => return false,
+                _ => at = before,
+            }
+        }
+        false
+    }
+
+    /// Whether every class that opens in the branch ends in it, and no other one.
+    fn holds_objects(&self, branch: &Branch) -> bool {
+        let mut open = 0usize;
+        for at in branch.tokens.clone().filter(|&at| self.is_word(at)) {
+            match self.text(at) {
+                "@interface" | "@implementation" => open += 1,
+                // `@protocol Row;` and `@protocol(Row)` open nothing.
+                "@protocol" => {
+                    let next = self.behind(at).and_then(|name| self.behind(name));
+                    let named = self.behind(at).is_some_and(|name| self.is_word(name));
+                    let ends = next.is_some_and(|next| matches!(self.text(next), ";" | ","));
+                    open += usize::from(named && !ends);
+                }
+                "@end" if open == 0 => return false,
+                "@end" => open -= 1,
+                _ => {}
+            }
+        }
+        open == 0
+    }
+
     /// Whether the parenthesis at `close` ends a macro call that stands as a statement.
     fn closes_macro(&self, close: usize) -> bool {
         let mut depth = 0usize;
@@ -224,9 +271,15 @@ impl<'a> Reader<'a> {
         let control = matches!(self.text(name), "if" | "for" | "while" | "switch" | "catch");
         self.is_word(name)
             && !control
-            && self
-                .before(name)
-                .is_none_or(|before| matches!(self.text(before), ";" | "{" | "}"))
+            && self.before(name).is_none_or(|before| {
+                matches!(self.text(before), ";" | "{" | "}")
+                    || self.objc && self.starts_member(before)
+            })
+    }
+
+    /// Whether a member of a class can follow the token.
+    fn starts_member(&self, before: usize) -> bool {
+        self.is_object_mark(before) || self.ends_object_head(before)
     }
 
     /// Whether the colon at `colon` ends a label.
@@ -258,6 +311,7 @@ impl<'a> Reader<'a> {
             "," if inner == Some(&b'{') => Border::Element,
             ":" if self.closes_label(before) => Border::Item,
             ")" if self.closes_macro(before) => Border::Item,
+            _ if self.objc && self.starts_member(before) => Border::Item,
             _ => Border::Inside,
         }
     }
@@ -275,7 +329,7 @@ impl<'a> Reader<'a> {
             ";" | "}" => true,
             ":" => self.closes_label(last),
             ")" => self.closes_macro(last),
-            _ => false,
+            _ => self.objc && self.is_object_mark(last),
         }
     }
 
@@ -292,10 +346,13 @@ impl<'a> Reader<'a> {
                     self.text(first),
                     "{" | "[" | "(" | "*" | "&" | "." | "~" | "::" | ";" | "++" | "--" | "-" | "!"
                 )
+                // `+ (Row *)make;`, `@{ .. }`
+                || self.objc && matches!(self.text(first), "+" | "@" | "^")
         };
         let all = |fits: &dyn Fn(usize) -> bool| {
             open.branches.iter().all(|branch| {
                 branch.balanced
+                    && (!self.objc || self.holds_objects(branch))
                     && self
                         .ends(branch)
                         .is_none_or(|(first, last)| begins(first) && fits(last))
@@ -315,8 +372,9 @@ pub fn plan(
     forced: &FastMap<usize, Taken>,
     skipped: &[Range<usize>],
     cpp: bool,
+    objc: bool,
 ) -> Option<Plan> {
-    let reader = Reader { src, toks };
+    let reader = Reader { src, toks, objc };
     let mut conditions: Vec<Condition> = Vec::new();
     let mut events: Vec<Event> = Vec::new();
     let mut dropped: Vec<Range<usize>> = skipped.to_vec();
@@ -528,7 +586,7 @@ struct Expression<'a> {
 
 /// Reads the expression `text`, which starts at `offset` in the file. `None` when it is none.
 pub fn expression(text: &str, offset: usize, cpp: bool) -> Option<Asked> {
-    let source = super::c_tokens::read(text.as_bytes(), cpp);
+    let source = super::c_tokens::read(text.as_bytes(), cpp, false);
     let mut reader = Expression {
         src: text,
         toks: source

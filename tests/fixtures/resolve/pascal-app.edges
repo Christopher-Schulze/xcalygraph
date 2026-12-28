@@ -15,5 +15,6 @@ src/Main.TMainForm.OpenButtonClick -calls-> src/Repo.TRepo.Load @20
 src/Main.TMainForm.Refresh -calls-> src/Repo.TRepo.Count @26
 src/Route.TRoute -implements-> src/Route.IRoute @12
 src/Route.TRoute -uses-> src/Repo.TRepo @12
+entry src/Store.dpr
 ext src/Main Forms 1
 ext src/Store Forms 1

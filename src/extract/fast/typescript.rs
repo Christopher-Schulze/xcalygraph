@@ -27,6 +27,9 @@ use super::lexer::{Lexer, Tok, Token};
 type SkimResult<T> = Result<T, ()>;
 
 const MAX_MATCHES: usize = 4_000_000;
+/// Nested functions, blocks and brackets count twice or three times.
+/// Frames of a debug build are many times larger.
+const MAX_DEPTH: usize = if cfg!(debug_assertions) { 80 } else { 200 };
 
 #[cfg(test)]
 thread_local! {
@@ -135,6 +138,7 @@ pub fn extract(
         in_for_init: false,
         named_class: false,
         nest_depth: 0,
+        depth: 0,
         in_stmt_expr: false,
         wrappers: Vec::new(),
         direct: false,
@@ -651,6 +655,7 @@ struct Skim<'a> {
     named_class: bool,
     /// Expression nesting within the current statement (setup directness).
     nest_depth: usize,
+    depth: usize,
     in_stmt_expr: bool,
     /// Enclosing `export`/`declare` keyword bytes of the current declaration, outermost first.
     wrappers: Vec<usize>,
@@ -1771,7 +1776,22 @@ impl<'a> Skim<'a> {
             .ok_or(())
     }
 
+    /// Gives up a source that nests deeper than the stack of a worker allows.
+    fn deeper<T>(&mut self, read: impl FnOnce(&mut Self) -> SkimResult<T>) -> SkimResult<T> {
+        if self.depth == MAX_DEPTH {
+            return Err(());
+        }
+        self.depth += 1;
+        let result = read(self);
+        self.depth -= 1;
+        result
+    }
+
     fn parse_stmt(&mut self) -> SkimResult<()> {
+        self.deeper(|skim| skim.parse_stmt_inside())
+    }
+
+    fn parse_stmt_inside(&mut self) -> SkimResult<()> {
         self.bump()?;
         let direct = std::mem::replace(&mut self.direct, false);
         if self.at_punct(b'{') {
@@ -2986,6 +3006,10 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_type(&mut self) -> SkimResult<TypeInfo> {
+        self.deeper(|skim| skim.parse_type_inside())
+    }
+
+    fn parse_type_inside(&mut self) -> SkimResult<TypeInfo> {
         self.bump()?;
         if !self.is_ts {
             return Err(());
@@ -3569,6 +3593,10 @@ impl<'a> Skim<'a> {
     }
 
     fn parse_assignment_expr(&mut self) -> SkimResult<Shape> {
+        self.deeper(|skim| skim.parse_assignment_expr_inside())
+    }
+
+    fn parse_assignment_expr_inside(&mut self) -> SkimResult<Shape> {
         self.bump()?;
         if let Some(shape) = self.try_parse_arrow()? {
             return Ok(shape);
@@ -4272,6 +4300,10 @@ impl<'a> Skim<'a> {
     /// `group` is the start of the operand group this operand ends: a call with type arguments
     /// binds looser than unary and arithmetic operators, so `await f<T>(x)` calls `await f`.
     fn parse_unary(&mut self, group: Option<usize>) -> SkimResult<Shape> {
+        self.deeper(|skim| skim.parse_unary_inside(group))
+    }
+
+    fn parse_unary_inside(&mut self, group: Option<usize>) -> SkimResult<Shape> {
         self.bump()?;
         let start = self.peek_code().ok_or(())?.start as usize;
         let inner_group = Some(group.unwrap_or(start));
@@ -4343,6 +4375,10 @@ impl<'a> Skim<'a> {
 
     /// `<Row key={id} {...rest}>text {value}</Row>`, `<Row />` or `<>..</>`.
     fn parse_element(&mut self) -> SkimResult<()> {
+        self.deeper(|skim| skim.parse_element_inside())
+    }
+
+    fn parse_element_inside(&mut self) -> SkimResult<()> {
         self.bump()?;
         self.next_code()?;
         self.has_element = true;
@@ -4353,6 +4389,7 @@ impl<'a> Skim<'a> {
             }
             loop {
                 if self.eat_punct(b'/') {
+                    self.stands_apart();
                     self.expect_punct(b'>')?;
                     return Ok(());
                 }
@@ -4386,19 +4423,20 @@ impl<'a> Skim<'a> {
                 }
                 Tok::JsxOpen if self.peek_punct2(b'/') => {
                     self.next_code()?;
+                    self.stands_apart();
                     self.next_code()?;
                     if self.peek_punct2(b'.')
                         && let Some(first) = self.peek_code().copied()
                     {
                         self.record_name(&first);
                     }
-                    while !self.eat_punct(b'>') {
-                        let part = self.next_code()?;
-                        if part.kind != Tok::Word && !matches!(self.text(&part), "." | ":") {
-                            return Err(());
+                    if !self.at_punct(b'>') {
+                        self.next_word()?;
+                        while self.eat_punct(b'.') || self.eat_punct(b':') {
+                            self.next_word()?;
                         }
                     }
-                    return Ok(());
+                    return self.expect_punct(b'>').map(|_| ());
                 }
                 Tok::JsxOpen => self.nested(Self::parse_element)?,
                 _ => self.parse_element_braces()?,
@@ -4412,6 +4450,20 @@ impl<'a> Skim<'a> {
     }
 
     /// The use of a component; a lowercase tag is an element of HTML.
+    /// `<br /` and `>` on the next line, `<` and `/b>`: the language allows it, the grammar
+    /// does not.
+    fn stands_apart(&self) {
+        let first = self
+            .pos
+            .checked_sub(1)
+            .and_then(|last| self.tokens.get(last));
+        if let (Some(first), Some(next)) = (first, self.peek_code())
+            && next.start != first.end
+        {
+            super::beyond_grammar();
+        }
+    }
+
     fn parse_element_name(&mut self) -> SkimResult<()> {
         let first = self.next_word()?;
         let start = first.start as usize;

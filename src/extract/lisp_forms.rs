@@ -1,11 +1,168 @@
 //! Which lists of a Common Lisp file are calls. Data, bindings, lambda lists and slots look like
-//! calls as well; the operator in front of a list tells what its parts are.
+//! calls as well; the operator in front of a list tells what its parts are. The walk knows no
+//! syntax tree: `Form` is what it asks a tree or the tokens of `fast::lisp` for.
 
 use super::engine::Parsed;
 use super::found_refs::{self, Found};
-use crate::domain::facts::{self, RefKind};
+use crate::domain::facts::{self, Coverage, RefKind};
 use crate::domain::hash::FastMap;
 use tree_sitter::Node;
+
+/// What a form is, as far as the walk needs to know.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Shape {
+    List,
+    /// `'form`
+    Quote,
+    /// `#'form`
+    Function,
+    /// `name`, `package:name`
+    Symbol,
+    /// Holds no call: a number, a text, a keyword, `#(a b)`, `#S(row :a 1)`.
+    Atom,
+    /// `` `form ``, `,form` and the like: what is inside counts.
+    Other,
+}
+
+/// `package:name` with the place of the name.
+pub(super) struct Named<'t> {
+    pub package: Option<&'t str>,
+    pub name: &'t str,
+    pub byte: usize,
+}
+
+/// `(defun name (x) ..)`, also `lambda` and methods.
+pub(super) struct Header<F> {
+    /// The name behind `defgeneric`.
+    pub generic: Option<F>,
+    pub lambda_list: Option<F>,
+    pub body: Vec<F>,
+}
+
+pub(super) trait Form<'t>: Copy {
+    fn shape(self) -> Shape;
+    fn written(self) -> &'t str;
+    fn name(self) -> Option<Named<'t>>;
+    /// The parts of a list, or the form behind a mark, without comments and reader conditions.
+    fn parts(self) -> Vec<Self>;
+    fn header(self) -> Option<Header<Self>>;
+}
+
+/// A node of the syntax tree.
+#[derive(Clone, Copy)]
+struct Part<'n, 't> {
+    node: Node<'n>,
+    text: &'t str,
+}
+
+impl<'n, 't> Part<'n, 't> {
+    fn field(self, name: &str) -> Option<Self> {
+        let node = self.node.child_by_field_name(name)?;
+        Some(Part { node, ..self })
+    }
+}
+
+impl<'t> Form<'t> for Part<'_, 't> {
+    fn shape(self) -> Shape {
+        match self.node.kind() {
+            "list_lit" => Shape::List,
+            "quoting_lit" => Shape::Quote,
+            "var_quoting_lit" => Shape::Function,
+            "sym_lit" | "package_lit" => Shape::Symbol,
+            "kwd_lit" | "str_lit" | "num_lit" | "nil_lit" | "vec_lit" => Shape::Atom,
+            _ => Shape::Other,
+        }
+    }
+
+    fn written(self) -> &'t str {
+        self.text.get(self.node.byte_range()).unwrap_or_default()
+    }
+
+    fn name(self) -> Option<Named<'t>> {
+        let (package, symbol) = match self.node.kind() {
+            "sym_lit" => (None, self),
+            "package_lit" => (
+                self.field("package").map(Self::written),
+                self.field("symbol")?,
+            ),
+            _ => return None,
+        };
+        Some(Named {
+            package,
+            name: symbol.written(),
+            byte: symbol.node.start_byte(),
+        })
+    }
+
+    fn parts(self) -> Vec<Self> {
+        let mut found: Vec<Self> = Vec::new();
+        if self.shape() == Shape::Atom {
+            return found;
+        }
+        let mut cursor = self.node.walk();
+        for child in self.node.named_children(&mut cursor) {
+            if child.kind().contains("comment") {
+                continue;
+            }
+            let mut part = Part {
+                node: child,
+                ..self
+            };
+            // `#+sbcl (load)` is the form behind the condition.
+            while part.node.kind() == "include_reader_macro"
+                && let Some(target) = part.field("target")
+            {
+                part = target;
+            }
+            // `#S(row :a 1)` is a name `S` and a list for the grammar.
+            let start = part.node.start_byte();
+            if part.node.kind() == "list_lit"
+                && found.last().is_some_and(|last| {
+                    last.node.end_byte() == start && matches!(last.written(), "S" | "s")
+                })
+                && start > 1
+                && self.text.as_bytes()[start - 2] == b'#'
+            {
+                found.pop();
+                continue;
+            }
+            found.push(part);
+        }
+        found
+    }
+
+    fn header(self) -> Option<Header<Self>> {
+        let mut cursor = self.node.walk();
+        let node = self
+            .node
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "defun")?;
+        let definition = Part { node, ..self };
+        let mut body = definition.parts();
+        let at = body
+            .iter()
+            .position(|part| part.node.kind() == "defun_header")?;
+        let header = body.remove(at);
+        let keyword = header.field("keyword").map(Self::written);
+        let generic = keyword.is_some_and(|keyword| keyword.eq_ignore_ascii_case("defgeneric"));
+        let mut lambda_list = header.field("lambda_list");
+        // `(defun ,name (x) ..)`: the grammar takes the parameters for the body.
+        if lambda_list.is_none() {
+            let list = body.iter().position(|part| part.shape() == Shape::List);
+            let between = |at: &usize| {
+                body[..*at]
+                    .iter()
+                    .all(|part| matches!(part.shape(), Shape::Symbol | Shape::Atom))
+            };
+            lambda_list = list.filter(between).map(|at| body.remove(at));
+        }
+        Some(Header {
+            generic: header.field("function_name").filter(|_| generic),
+            lambda_list,
+            body,
+        })
+    }
+}
 
 /// Keeps the calls that the walk finds and adds `#'name`, `(mapcar 'name ..)` and
 /// `(make-instance 'class)`.
@@ -13,6 +170,12 @@ pub(super) fn post_parse(source: &[u8], root: Node, parsed: &mut Parsed, _: bool
     let Ok(text) = std::str::from_utf8(source) else {
         return;
     };
+    let file = Part { node: root, text };
+    judge(text, &file.parts(), parsed);
+}
+
+/// Judges the calls of a file by its forms.
+pub(super) fn judge<'t, F: Form<'t>>(text: &'t str, forms: &[F], parsed: &mut Parsed) {
     let renamed = format!("({}", super::lang::commonlisp::LOOP);
     for symbol in &mut parsed.facts.symbols {
         if symbol.signature.contains(&renamed) {
@@ -20,11 +183,15 @@ pub(super) fn post_parse(source: &[u8], root: Node, parsed: &mut Parsed, _: bool
         }
     }
     let mut walk = Walk {
-        text,
         found: Vec::new(),
         local: Vec::new(),
+        depth: 0,
+        cut: false,
     };
-    walk.forms(root);
+    walk.all(forms);
+    if walk.cut && parsed.facts.coverage == Coverage::Complete {
+        parsed.facts.coverage = Coverage::MatchLimit;
+    }
     let found: FastMap<u32, Use> = walk
         .found
         .into_iter()
@@ -39,7 +206,7 @@ pub(super) fn post_parse(source: &[u8], root: Node, parsed: &mut Parsed, _: bool
     });
     let found = found
         .into_values()
-        .filter(|used| !super::lang::commonlisp::builtin(&used.name))
+        .filter(|used| !super::lang::commonlisp::builtin(used.name))
         .map(|used| Found {
             byte: used.byte,
             qualifier: match used.kind {
@@ -50,9 +217,9 @@ pub(super) fn post_parse(source: &[u8], root: Node, parsed: &mut Parsed, _: bool
                     facts::LISP_FUNCTION,
                     used.package.unwrap_or_default()
                 )),
-                Kind::Call => used.package,
+                Kind::Call => used.package.map(str::to_owned),
             },
-            name: used.name,
+            name: used.name.to_owned(),
             kind: RefKind::Call,
         })
         .collect();
@@ -70,19 +237,24 @@ enum Kind {
     Generic,
 }
 
-struct Use {
+struct Use<'t> {
     byte: u32,
-    name: String,
-    package: Option<String>,
+    name: &'t str,
+    package: Option<&'t str>,
     kind: Kind,
 }
 
 struct Walk<'t> {
-    text: &'t str,
-    found: Vec<Use>,
+    found: Vec<Use<'t>>,
     /// Functions of the `flet`, `labels` and `macrolet` around.
-    local: Vec<String>,
+    local: Vec<&'t str>,
+    depth: usize,
+    /// A form stands deeper than `MAX_DEPTH`.
+    cut: bool,
 }
+
+/// No written source nests deeper; a generated one must not end the process.
+const MAX_DEPTH: usize = 500;
 
 /// Functions that take a function; `'name` stands for one there.
 const TAKES_FUNCTION: [&str; 45] = [
@@ -134,75 +306,51 @@ const TAKES_FUNCTION: [&str; 45] = [
 ];
 
 impl<'t> Walk<'t> {
-    fn of(&self, node: Node) -> &'t str {
-        self.text.get(node.byte_range()).unwrap_or_default()
+    fn forms<F: Form<'t>>(&mut self, node: F) {
+        self.all(&node.parts());
     }
 
-    /// The parts of a list without comments and reader conditions.
-    fn parts<'n>(&self, node: Node<'n>) -> Vec<Node<'n>> {
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor)
-            .filter(|child| !child.kind().contains("comment"))
-            .map(|child| {
-                // `#+sbcl (load)` is the form behind the condition.
-                if child.kind() == "include_reader_macro" {
-                    child.child_by_field_name("target").unwrap_or(child)
-                } else {
-                    child
-                }
-            })
-            .collect()
-    }
-
-    fn forms(&mut self, node: Node) {
-        for part in self.parts(node) {
-            self.form(part);
-        }
-    }
-
-    fn all(&mut self, parts: &[Node]) {
+    fn all<F: Form<'t>>(&mut self, parts: &[F]) {
         for part in parts {
             self.form(*part);
         }
     }
 
-    fn form(&mut self, node: Node) {
-        match node.kind() {
-            "list_lit" => self.list(node),
-            "defun" => self.definition(node),
+    fn form<F: Form<'t>>(&mut self, node: F) {
+        if self.depth == MAX_DEPTH {
+            self.cut = true;
+            return;
+        }
+        self.depth += 1;
+        self.form_parts(node);
+        self.depth -= 1;
+    }
+
+    fn form_parts<F: Form<'t>>(&mut self, node: F) {
+        match node.shape() {
+            Shape::List => self.list(node),
             // Data, except for what a template fills in.
-            "quoting_lit" => {}
-            "var_quoting_lit" => {
-                for part in self.parts(node) {
-                    if part.kind() == "list_lit" {
+            Shape::Quote | Shape::Symbol | Shape::Atom => {}
+            Shape::Function => {
+                for part in node.parts() {
+                    if part.shape() == Shape::List {
                         self.form(part);
                     } else {
                         self.name(part, Kind::Function);
                     }
                 }
             }
-            "sym_lit" | "kwd_lit" | "package_lit" | "str_lit" | "num_lit" | "nil_lit" => {}
-            _ => self.forms(node),
+            Shape::Other => self.forms(node),
         }
     }
 
     /// Notes a function name.
-    fn name(&mut self, node: Node, kind: Kind) {
-        let (package, symbol) = match node.kind() {
-            "sym_lit" => (None, node),
-            "package_lit" => {
-                let Some(symbol) = node.child_by_field_name("symbol") else {
-                    return;
-                };
-                let package = node
-                    .child_by_field_name("package")
-                    .map(|package| self.of(package).to_owned());
-                (package, symbol)
-            }
-            _ => return,
+    fn name<F: Form<'t>>(&mut self, node: F, kind: Kind) {
+        let Some(named) = node.name() else {
+            return;
         };
-        let name = self.of(symbol);
-        let hidden = package.is_none()
+        let name = named.name;
+        let hidden = named.package.is_none()
             && self
                 .local
                 .iter()
@@ -211,71 +359,66 @@ impl<'t> Walk<'t> {
             return;
         }
         self.found.push(Use {
-            byte: symbol.start_byte() as u32,
-            name: name.to_owned(),
-            package,
+            byte: named.byte as u32,
+            name,
+            package: named.package,
             kind,
         });
     }
 
     /// `(defun f (x &optional (y (init))) ..)`, also `lambda` and methods.
-    fn definition(&mut self, node: Node) {
-        let parts = self.parts(node);
-        for part in &parts {
-            if part.kind() == "defun_header" {
-                let keyword = part
-                    .child_by_field_name("keyword")
-                    .map(|keyword| self.of(keyword));
-                if keyword.is_some_and(|keyword| keyword.eq_ignore_ascii_case("defgeneric"))
-                    && let Some(name) = part.child_by_field_name("function_name")
-                {
-                    self.name(name, Kind::Generic);
-                }
-                if let Some(list) = part.child_by_field_name("lambda_list") {
-                    self.lambda_list(list);
-                }
-            } else {
-                self.form(*part);
-            }
+    fn definition<F: Form<'t>>(&mut self, header: Header<F>) {
+        if let Some(name) = header.generic {
+            self.name(name, Kind::Generic);
         }
+        if let Some(list) = header.lambda_list {
+            self.lambda_list(list);
+        }
+        self.all(&header.body);
     }
 
     /// The initial values of `(x &optional (y (init)) &key ((:name z) (init)))`.
-    fn lambda_list(&mut self, list: Node) {
-        for part in self.parts(list) {
-            if part.kind() == "list_lit" {
-                let inner = self.parts(part);
-                self.all(inner.get(1..).unwrap_or_default());
+    fn lambda_list<F: Form<'t>>(&mut self, list: F) {
+        // `(defun name ,(parameters) ..)` of a template.
+        if list.shape() == Shape::Other {
+            self.form(list);
+            return;
+        }
+        for part in list.parts() {
+            match part.shape() {
+                Shape::List => {
+                    let inner = part.parts();
+                    self.all(inner.get(1..).unwrap_or_default());
+                }
+                // `(&key ,@(parameters))`
+                Shape::Other => self.form(part),
+                _ => {}
             }
         }
     }
 
     /// `((x (load)) y (z 1))`: the value behind each name.
-    fn bindings(&mut self, list: Option<&Node>) {
+    fn bindings<F: Form<'t>>(&mut self, list: Option<&F>) {
         let Some(list) = list else { return };
-        for part in self.parts(*list) {
-            if part.kind() == "list_lit" {
-                let inner = self.parts(part);
+        for part in list.parts() {
+            if part.shape() == Shape::List {
+                let inner = part.parts();
                 self.all(inner.get(1..).unwrap_or_default());
             }
         }
     }
 
     /// `((name (x) ..) ..)` of `flet` and `labels`.
-    fn local_functions(&mut self, list: Option<&Node>, recursive: bool) {
+    fn local_functions<F: Form<'t>>(&mut self, list: Option<&F>, recursive: bool) {
         let Some(list) = list else { return };
-        let functions: Vec<Vec<Node>> = self
-            .parts(*list)
-            .into_iter()
-            .map(|part| self.parts(part))
-            .collect();
-        let names: Vec<String> = functions
+        let functions: Vec<Vec<F>> = list.parts().into_iter().map(F::parts).collect();
+        let names: Vec<&'t str> = functions
             .iter()
             .filter_map(|parts| parts.first())
-            .map(|name| self.of(*name).to_owned())
+            .map(|name| name.written())
             .collect();
         if recursive {
-            self.local.extend(names.iter().cloned());
+            self.local.extend(names.iter().copied());
         }
         for parts in &functions {
             if let Some(list) = parts.get(1) {
@@ -288,15 +431,19 @@ impl<'t> Walk<'t> {
         }
     }
 
-    fn list(&mut self, node: Node) {
-        let parts = self.parts(node);
+    fn list<F: Form<'t>>(&mut self, node: F) {
+        if let Some(header) = node.header() {
+            self.definition(header);
+            return;
+        }
+        let parts = node.parts();
         let Some(&head) = parts.first() else { return };
-        if !matches!(head.kind(), "sym_lit" | "package_lit") {
-            // `(defun ..)`, `(loop ..)` and `((lambda (x) ..) 1)` are nodes of their own.
+        if head.shape() != Shape::Symbol {
+            // `(cl:loop ..)` is a node of its own, `((lambda (x) ..) 1)` calls a function.
             self.all(&parts);
             return;
         }
-        let written = self.of(head);
+        let written = head.written();
         let operator = written
             .rsplit(':')
             .next()
@@ -304,7 +451,7 @@ impl<'t> Walk<'t> {
             .to_ascii_lowercase();
         let rest = parts.get(1..).unwrap_or_default();
         let from = |at: usize| rest.get(at..).unwrap_or_default();
-        if operator == super::lang::commonlisp::LOOP {
+        if operator == super::lang::commonlisp::LOOP || operator == "loop" {
             self.loop_clauses(rest);
             return;
         }
@@ -320,14 +467,13 @@ impl<'t> Walk<'t> {
             "let" | "let*" | "symbol-macrolet" | "prog" | "prog*" | "when-let" | "if-let"
             | "when-let*" | "with-unique-names" => {
                 // `(when-let (row (find-row)) ..)` binds one name without a list around it.
-                let single = rest.first().map(|list| self.parts(*list)).filter(|parts| {
-                    parts.len() == 2
-                        && parts[0].kind() == "sym_lit"
-                        && parts[1].kind() == "list_lit"
-                        && operator.ends_with("-let")
-                });
-                if let Some(parts) = single {
-                    self.form(parts[1]);
+                let single = rest.first().map(|list| list.parts()).unwrap_or_default();
+                if let [name, value] = single.as_slice()
+                    && is_name(*name)
+                    && value.shape() == Shape::List
+                    && operator.ends_with("-let")
+                {
+                    self.form(*value);
                     self.all(from(1));
                     return;
                 }
@@ -349,7 +495,7 @@ impl<'t> Walk<'t> {
             "multiple-value-bind" | "with-slots" | "with-accessors" => self.all(from(1)),
             "dolist" | "dotimes" | "do-symbols" | "do-external-symbols" | "do-all-symbols" => {
                 if let Some(first) = rest.first() {
-                    let inner = self.parts(*first);
+                    let inner = first.parts();
                     self.all(inner.get(1..).unwrap_or_default());
                 }
                 self.all(from(1));
@@ -364,7 +510,7 @@ impl<'t> Walk<'t> {
             "case" | "ecase" | "ccase" | "typecase" | "etypecase" | "ctypecase" => {
                 self.all(rest.get(..1).unwrap_or_default());
                 for clause in from(1) {
-                    let inner = self.parts(*clause);
+                    let inner = clause.parts();
                     self.all(inner.get(1..).unwrap_or_default());
                 }
             }
@@ -376,8 +522,8 @@ impl<'t> Walk<'t> {
             "handler-case" | "restart-case" => {
                 self.all(rest.get(..1).unwrap_or_default());
                 for clause in from(1) {
-                    let inner = self.parts(*clause);
-                    if let Some(list) = inner.get(1).filter(|list| list.kind() == "list_lit") {
+                    let inner = clause.parts();
+                    if let Some(list) = inner.get(1).filter(|list| list.shape() == Shape::List) {
                         self.lambda_list(*list);
                     }
                     self.all(inner.get(2..).unwrap_or_default());
@@ -391,12 +537,12 @@ impl<'t> Walk<'t> {
             | "defconstant" | "check-type" => self.all(from(1)),
             "defclass" | "define-condition" => {
                 if let Some(slots) = rest.get(2) {
-                    for slot in self.parts(*slots) {
+                    for slot in slots.parts() {
                         self.options(slot);
                     }
                 }
                 for option in from(3) {
-                    let inner = self.parts(*option);
+                    let inner = option.parts();
                     self.all(inner.get(1..).unwrap_or_default());
                 }
             }
@@ -405,17 +551,17 @@ impl<'t> Walk<'t> {
                 for part in rest
                     .iter()
                     .take(2)
-                    .filter(|part| part.kind() == "quoting_lit")
+                    .filter(|part| part.shape() == Shape::Quote)
                 {
-                    if let Some(name) = self.parts(*part).first() {
+                    if let Some(name) = part.parts().first() {
                         self.name(*name, Kind::Class);
                     }
                 }
                 self.all(rest);
             }
             "error" | "signal" | "warn" | "cerror" => {
-                if let Some(first) = rest.iter().find(|part| part.kind() == "quoting_lit")
-                    && let Some(name) = self.parts(*first).first()
+                if let Some(first) = rest.iter().find(|part| part.shape() == Shape::Quote)
+                    && let Some(name) = first.parts().first()
                 {
                     self.name(*name, Kind::Class);
                 }
@@ -423,8 +569,8 @@ impl<'t> Walk<'t> {
             }
             _ => {
                 if TAKES_FUNCTION.contains(&operator.as_str()) {
-                    for part in rest.iter().filter(|part| part.kind() == "quoting_lit") {
-                        if let Some(name) = self.parts(*part).first() {
+                    for part in rest.iter().filter(|part| part.shape() == Shape::Quote) {
+                        if let Some(name) = part.parts().first() {
                             self.name(*name, Kind::Function);
                         }
                     }
@@ -435,14 +581,14 @@ impl<'t> Walk<'t> {
     }
 
     /// `(loop for (key . value) in (rows) collect (load key))`: a list behind `for` holds names.
-    fn loop_clauses(&mut self, rest: &[Node]) {
+    fn loop_clauses<F: Form<'t>>(&mut self, rest: &[F]) {
         let mut names = false;
         for part in rest {
-            if part.kind() == "sym_lit" {
-                let word = self.of(*part).to_ascii_lowercase();
+            if is_name(*part) {
+                let word = part.written().to_ascii_lowercase();
                 names = matches!(word.as_str(), "for" | "as" | "with" | "and" | "of-type");
             } else {
-                if !(names && part.kind() == "list_lit") {
+                if !(names && part.shape() == Shape::List) {
                     self.form(*part);
                 }
                 names = false;
@@ -452,23 +598,23 @@ impl<'t> Walk<'t> {
 
     /// `(with-stream (in (open-it)) ..)`, `(do-rows (row rows) ..)` and `(define-page show (x) ..)`
     /// name something in their first list; `(with-lock ((lock-of x)) ..)` holds a form.
-    fn unknown_macro(&mut self, operator: &str, rest: &[Node]) {
+    fn unknown_macro<F: Form<'t>>(&mut self, operator: &str, rest: &[F]) {
         let binds = ["with-", "do-", "def"]
             .iter()
             .any(|start| operator.starts_with(start));
         let first = rest
             .iter()
-            .position(|part| part.kind() == "list_lit")
+            .position(|part| part.shape() == Shape::List)
             .filter(|&at| binds && at < 2);
         for (at, part) in rest.iter().enumerate() {
             if Some(at) != first {
                 self.form(*part);
                 continue;
             }
-            let inner = self.parts(*part);
+            let inner = part.parts();
             let named = inner
                 .first()
-                .is_some_and(|first| matches!(first.kind(), "sym_lit" | "package_lit"));
+                .is_some_and(|first| first.shape() == Shape::Symbol);
             if named {
                 self.all(&inner[1..]);
             } else {
@@ -480,18 +626,23 @@ impl<'t> Walk<'t> {
         }
     }
 
-    fn bindings_of(&mut self, slots: &[Node]) {
-        for slot in slots.iter().filter(|slot| slot.kind() == "list_lit") {
-            let inner = self.parts(*slot);
+    fn bindings_of<F: Form<'t>>(&mut self, slots: &[F]) {
+        for slot in slots.iter().filter(|slot| slot.shape() == Shape::List) {
+            let inner = slot.parts();
             self.all(inner.get(1..).unwrap_or_default());
         }
     }
 
     /// `(name :initarg :name :initform (make-name))`: the values behind the options.
-    fn options(&mut self, slot: Node) {
-        if slot.kind() == "list_lit" {
-            let inner = self.parts(slot);
+    fn options<F: Form<'t>>(&mut self, slot: F) {
+        if slot.shape() == Shape::List {
+            let inner = slot.parts();
             self.all(inner.get(1..).unwrap_or_default());
         }
     }
+}
+
+/// A name without a package in front of it.
+fn is_name<'t, F: Form<'t>>(form: F) -> bool {
+    form.name().is_some_and(|named| named.package.is_none())
 }

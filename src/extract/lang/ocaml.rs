@@ -41,17 +41,20 @@ fn language(_path: &str) -> tree_sitter::Language {
 }
 
 /// The definition that a name belongs to: `let f x = .. and g y = ..` is one node, `g` starts at
-/// its own binding.
+/// its own binding. The same holds for `type`, `module` and `class`.
 pub fn binding_of<'t>(
     definition: tree_sitter::Node<'t>,
     name: tree_sitter::Node<'t>,
 ) -> tree_sitter::Node<'t> {
+    let Some(binding) = crate::extract::ocaml_scopes::binding_kind(definition.kind()) else {
+        return definition;
+    };
     let mut cursor = definition.walk();
     let first = definition
         .named_children(&mut cursor)
-        .find(|child| child.kind() == "let_binding");
+        .find(|child| child.kind() == binding);
     let mut node = name;
-    while node.kind() != "let_binding" {
+    while node.kind() != binding {
         match node.parent() {
             Some(parent) if parent != definition => node = parent,
             _ => return definition,
@@ -68,15 +71,17 @@ pub fn binding_of<'t>(
 fn prefix(kind: crate::domain::facts::SymKind, text: &str) -> &'static str {
     use crate::domain::facts::SymKind;
     let first = text
-        .split(|ch: char| !ch.is_ascii_alphabetic())
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
         .next()
         .unwrap_or_default();
-    if matches!(kind, SymKind::Fn | SymKind::Const) && !matches!(first, "let" | "external" | "val")
-    {
-        "and "
-    } else {
-        ""
-    }
+    let leads = match kind {
+        SymKind::Fn | SymKind::Const => matches!(first, "let" | "external" | "val"),
+        SymKind::Alias => matches!(first, "type" | "exception"),
+        SymKind::Mod => first == "module",
+        SymKind::Class => first == "class",
+        _ => true,
+    };
+    if leads { "" } else { "and " }
 }
 
 pub static IMPLEMENTATION: Pack = Pack {
@@ -100,7 +105,7 @@ pub static INTERFACE: Pack = Pack {
     query: include_str!("../queries/ocaml_interface.scm"),
     hooks: Hooks {
         exported: |_| true,
-        signature_prefix: |_, _| "",
+        signature_prefix: prefix,
         flags: |_, _| FLAG_DECLARATION,
         expand_import: ImportExpansion::Text(engine::single_import),
         builtin,
