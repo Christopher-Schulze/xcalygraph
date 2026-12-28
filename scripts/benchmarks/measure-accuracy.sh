@@ -37,6 +37,9 @@ ocaml|ocaml|ocaml-calls.ml|.ml .mli|ocaml-uri
 lisp|lisp|lisp-calls.lisp|.lisp .cl .lsp|hunchentoot
 solidity|solidity|solidity-calls.py|.sol|solmate
 swift|swift|swift-index-calls.py|.swift|swift-argument-parser
+c|clang||.c .h|lua
+cpp|clang||.cc .cpp .h|leveldb
+objc|clang||.m .mm .h|afnetworking
 '
 
 record=0
@@ -72,7 +75,8 @@ take_reference() {
     { tail -5 "${work}/reference.err" >&2; return 1; }
   evidence="$(sed -n 's/^evidence: //p' "${work}/reference.err" | tail -1)"
   mkdir -p "${kept}"
-  cp "${evidence}/${corpus}.calls.tsv" "${evidence}/${corpus}.methods.tsv" "${kept}/"
+  cp "${evidence}/${corpus}".{calls,methods}.tsv "${kept}/"
+  [[ ! -f "${evidence}/${corpus}.compiled.tsv" ]] || cp "${evidence}/${corpus}.compiled.tsv" "${kept}/"
   printf '%s\n' "${key}" > "${kept}/${corpus}.key"
 }
 
@@ -85,7 +89,8 @@ while IFS='|' read -r language measurement helper suffixes corpora; do
     root="$(awk -F '\t' -v name="${corpus}" '$1 == name { print $4; exit }' "${ROOTS}")"
     [[ -d "${root}" ]] || { echo "measure-accuracy.sh: no corpus ${corpus}" >&2; exit 1; }
     take_reference "${language}" "${measurement}" "${helper}" "${corpus}"
-    cp "${KEPT}/${language}/${corpus}.calls.tsv" "${KEPT}/${language}/${corpus}.methods.tsv" "${work}/"
+    cp "${KEPT}/${language}/${corpus}".{calls,methods}.tsv "${work}/"
+    [[ ! -f "${KEPT}/${language}/${corpus}.compiled.tsv" ]] || cp "${KEPT}/${language}/${corpus}.compiled.tsv" "${work}/"
     SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${work}/${corpus}.edges.tsv" \
       "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
     python3 -I scripts/benchmarks/score-call-oracle.py "${work}" "${corpus}" "${suffix_list[@]}" > "${work}/score"

@@ -1,10 +1,13 @@
 """Score emitted call edges against the calls a compiler binds.
 Usage: score-call-oracle.py WORK CORPUS SUFFIX...
   Reads CORPUS.calls.tsv, CORPUS.methods.tsv and CORPUS.edges.tsv in WORK; SUFFIX names the source
-  files that count. Writes CORPUS.incorrect.tsv and CORPUS.missed.tsv, the summary to stdout.
-Used by measure-javac-oracle.sh and measure-roslyn-oracle.sh."""
+  files that count. A target that CORPUS.compiled.tsv, if there is one, does not name belongs to
+  another variant of the build and stays unknown. Writes CORPUS.incorrect.tsv and
+  CORPUS.missed.tsv, the summary to stdout.
+Used by measure-accuracy.sh and the measure-*-oracle.sh of single languages."""
 
 import collections
+import os
 import sys
 
 work, corpus = sys.argv[1:3]
@@ -34,6 +37,7 @@ def names(place, target, line):
     return place[0] == target and place[1] <= line <= place[2]
 
 
+compiled = {(path, int(line)) for path, line in rows("compiled")} if os.path.exists(f"{work}/{corpus}.compiled.tsv") else None
 counts = collections.Counter()
 incorrect = []
 reached = collections.defaultdict(set)
@@ -47,7 +51,8 @@ for edge in rows("edges"):
         continue
     label = "exact" if confidence == "1" else "inferred"
     stated = calls.get((source, line, name))
-    if not stated:
+    built = compiled is None or any((target, target_line + step) in compiled for step in (-1, 0, 1))
+    if not stated or not built:
         counts[label, "unknown"] += 1
     elif any(names(place, target, target_line) for place in stated):
         counts[label, "correct"] += 1

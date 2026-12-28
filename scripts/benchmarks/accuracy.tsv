@@ -1,4 +1,6 @@
 language	corpus	pairs	found	exact_right	exact_wrong	inferred_right	inferred_wrong
+c	lua	1587	1587	3331	0	40	0
+cpp	leveldb	1157	1140	1950	0	792	64
 csharp	eshoponweb	287	284	371	0	50	0
 csharp	mediatr	416	410	595	0	108	19
 dart	shelf	324	307	331	0	20	0
@@ -9,6 +11,7 @@ java	gson	2871	2835	7275	0	674	344
 julia	datastructures.jl	486	453	639	20	508	1
 lisp	hunchentoot	329	323	443	0	54	0
 lua	penlight	1004	771	910	0	133	15
+objc	afnetworking	267	240	674	0	4	0
 ocaml	ocaml-uri	309	282	273	0	0	0
 pascal	horse	97	94	147	2	2	0
 php	laravel.io	641	614	691	0	47	4

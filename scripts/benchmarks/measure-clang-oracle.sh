@@ -6,7 +6,7 @@
 #   Corpora are read from the verified source snapshots below .cache/corpus-snapshots/;
 #   translation units that do not parse cleanly with clang are skipped and listed. Objective-C
 #   units keep the messages clang resolves when a framework (UIKit, XCTest) is not installed.
-#   Output: .cache/clang-oracle/run.*/ with per-corpus edges.tsv, clang.tsv, verdicts.tsv,
+#   Output: .cache/clang-oracle/run.*/ with per-corpus edges.tsv, clang.tsv, calls.tsv, verdicts.tsv,
 #   missed.tsv, incorrect.tsv, skipped.tsv and recall.tsv, plus summary.tsv.
 # Requires: clang, python3 (ctypes) and a local libclang (LIBCLANG_PATH may name it),
 # plus Cargo for the edge dumper.
@@ -47,6 +47,7 @@ for corpus in "$@"; do
   python3 -I - "${corpus}" "${root}" "${edges}" "${WORK}" <<'PYTHON'
 import collections
 import ctypes
+import functools
 import glob
 import os
 from pathlib import Path
@@ -156,6 +157,9 @@ cursor_semantic_parent = bind("clang_getCursorSemanticParent", CXCursor, CXCurso
 cursor_usr = bind("clang_getCursorUSR", CXString, CXCursor)
 is_cursor_definition = bind("clang_isCursorDefinition", ctypes.c_uint, CXCursor)
 cursor_is_null = bind("clang_Cursor_isNull", ctypes.c_int, CXCursor)
+overridden_cursors = bind("clang_getOverriddenCursors", None, CXCursor,
+                          ctypes.POINTER(ctypes.POINTER(CXCursor)), ctypes.POINTER(ctypes.c_uint))
+dispose_overridden = bind("clang_disposeOverriddenCursors", None, ctypes.POINTER(CXCursor))
 visit_children = bind("clang_visitChildren", ctypes.c_uint, CXCursor, ctypes.c_void_p, ctypes.c_void_p)
 VISITOR = ctypes.CFUNCTYPE(ctypes.c_uint, CXCursor, CXCursor, ctypes.c_void_p)
 num_diagnostics = bind("clang_getNumDiagnostics", ctypes.c_uint, ctypes.c_void_p)
@@ -172,8 +176,13 @@ def text(cx):
     return value
 
 
+@functools.cache
+def kind_name(number):
+    return text(kind_spelling(number))
+
+
 def kind(cursor):
-    return text(kind_spelling(cursor.kind))
+    return kind_name(cursor.kind)
 
 
 def spelling(cursor):
@@ -212,6 +221,7 @@ def children(cursor):
     return found
 
 
+@functools.cache
 def relative(path):
     if not path:
         return None
@@ -327,10 +337,29 @@ skipped = []
 parsed = 0
 
 
+compiled = set()  # (path, line) of every function and type that this build contains
+declared = {}  # USR -> its first declaration
+overridden = collections.defaultdict(set)  # USR of a method -> USRs of those it overrides
+
+
+def record_override(cursor):
+    found, count = ctypes.POINTER(CXCursor)(), ctypes.c_uint()
+    overridden_cursors(cursor, ctypes.byref(found), ctypes.byref(count))
+    overridden[text(cursor_usr(cursor))].update(text(cursor_usr(found[at])) for at in range(count.value))
+    if count.value:
+        dispose_overridden(found)
+
+
 def record_definition(cursor, rel):
     cursor_kind = kind(cursor)
     if not (is_function_kind(cursor_kind) or is_type_kind(cursor_kind)):
         return
+    path, line = start_location(cursor)
+    if relative(path) is not None:
+        compiled.add((relative(path), line))
+        declared.setdefault(text(cursor_usr(cursor)), (relative(path), line, spelling(cursor)))
+    if cursor_kind == "CXXMethod":
+        record_override(cursor)
     if not is_cursor_definition(cursor):
         return
     usr = text(cursor_usr(cursor))
@@ -481,9 +510,11 @@ for raw in open(edges_path, encoding="utf-8"):
         # A dynamic-dispatch fan-out names a member the compiler also calls on this line;
         # the compiler does not prove which override runs.
         verdict = "unknown"
-    elif targets_on_line:
+    elif name in names_on_line:
         verdict = "incorrect"
     else:
+        # A receiver without a known type, a call through a pointer or another build variant: what
+        # else clang calls on the line says nothing about this name.
         verdict = "unknown"
     counts[(f"calls", conf, verdict)] += 1
     verdict_rows.append((edge_kind, conf, verdict, source_rel, line, target, target_line, name))
@@ -506,6 +537,29 @@ with open(work / f"{corpus}.clang.tsv", "w", encoding="utf-8") as out:
     for (source_rel, line), targets in sorted(references.items()):
         for target_rel, target_line, name in sorted(targets):
             out.write(f"{source_rel}\t{line}\t{target_rel}\t{target_line}\t{name}\n")
+# The same in the form of score-call-oracle.py: what may run in place of a target counts as well,
+# and a template may start one line above or below.
+with open(work / f"{corpus}.calls.tsv", "w", encoding="utf-8") as out:
+    for (source_rel, line), targets in sorted(references.items()):
+        running = {ours for ours in implementations if any(overrides(ours, target) for target in targets)}
+        for target_rel, target_line, name in sorted(targets | running):
+            out.write(f"call\t{source_rel}\t{line}\t{target_rel}\t{target_line - 1}\t{target_line + 1}\t{name}\n")
+with open(work / f"{corpus}.methods.tsv", "w", encoding="utf-8") as out:
+    places = {usr: next(iter(definitions[usr])) if len(definitions.get(usr, ())) == 1 else place
+              for usr, place in declared.items()}
+    for usr in sorted(overridden):
+        above, open_usrs = set(), list(overridden[usr])
+        while open_usrs:
+            parent = open_usrs.pop()
+            if parent not in above:
+                above.add(parent)
+                open_usrs.extend(overridden.get(parent, ()))
+        over = ";".join(sorted(f"{places[one][0]}:{places[one][1] - 1}:{places[one][1] + 1}" for one in above if one in places))
+        if over and usr in places:
+            target_rel, target_line, name = places[usr]
+            out.write(f"{target_rel}\t{target_line - 1}\t{target_line + 1}\t{name}\t{over}\n")
+with open(work / f"{corpus}.compiled.tsv", "w", encoding="utf-8") as out:
+    out.writelines(f"{path}\t{line}\n" for path, line in sorted(compiled))
 with open(work / f"{corpus}.verdicts.tsv", "w", encoding="utf-8") as out:
     out.write("kind\tconfidence\tverdict\tsource_path\tsource_line\ttarget_path\ttarget_line\ttarget_name\n")
     for row in verdict_rows:
