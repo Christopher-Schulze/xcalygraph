@@ -7,13 +7,14 @@
 //! of the superclass holds parameters of the class.
 
 use super::{
-    Bail, Base, Class, Conditions, Core, Declarator, Mode, Place, RawBinding, RawField, RawRef,
-    Shape, Skim, Typed, Within, Wrap, is_macro_like,
+    Bail, Base, Class, Conditions, Core, Declarator, Mode, Place, RawBinding, RawRef, Shape, Skim,
+    Typed, Within, Wrap, is_macro_like,
 };
 use crate::domain::facts::{NO_ARITY, RefKind, SymKind};
 use crate::extract::constant_reads::Role;
 use crate::extract::fast::lexer::{Tok, Token};
 use crate::extract::fast::{c_branches, c_tokens};
+use crate::extract::lang::c::include_import;
 use smallvec::SmallVec;
 
 /// The class of a word that C and C++ take for a name.
@@ -454,12 +455,17 @@ impl<'a> Skim<'a> {
                 }
             }
             "@import" => {
+                let start = self.pos;
                 self.pos += 1;
                 self.word()?;
                 while self.eat(".") {
                     self.word()?;
                 }
-                self.expect(";")
+                self.expect(";")?;
+                let text = self.slice(start, self.pos);
+                let found = include_import(text, self.tok(start).line, false);
+                self.written.imports.extend(found);
+                Ok(())
             }
             "@compatibility_alias" => {
                 self.pos += 1;
@@ -516,23 +522,19 @@ impl<'a> Skim<'a> {
 
     /// `NSException *error`
     fn caught(&mut self) -> Bail<()> {
-        self.specifiers()?.typed.ok_or(())?;
+        let start = self.pos;
+        let typed = self.specifiers()?.typed.ok_or(())?;
         let declared = self.declarator(Mode::Parameter)?;
-        if let Core::Name(name) = declared.core
-            && declared.wraps.is_empty()
-        {
-            // `id error`: the grammar takes the name for a type.
-            self.misread(name, name + 1);
+        if declared.core != Core::Nothing {
+            // The grammar knows no name here.
+            self.beyond();
+            self.bind_declared(start, typed, &declared);
         }
         Ok(())
     }
 
     /// `@interface Row : Base <Saving> { .. } .. @end`, a category, an extension or a protocol.
     fn class_item(&mut self, start: usize) -> Bail<()> {
-        if start != self.pos {
-            // The query wants the name right behind the word.
-            self.beyond();
-        }
         let word = self.txt(self.pos);
         self.pos += 1;
         let name = self.name()?;
@@ -657,7 +659,7 @@ impl<'a> Skim<'a> {
                 }
                 _ => {
                     self.attributes()?;
-                    self.class_variable(None)?;
+                    self.class_variable(false)?;
                 }
             }
         }
@@ -669,8 +671,8 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
-    /// `__weak Row *row, *next;`, for a property with the token where it starts.
-    fn class_variable(&mut self, property: Option<usize>) -> Bail<()> {
+    /// `__weak Row *row, *next;`, also as a property.
+    fn class_variable(&mut self, property: bool) -> Bail<()> {
         let first = self.pos;
         let typed = self.specifiers()?.typed.ok_or(())?;
         for index in first..typed.start {
@@ -679,14 +681,16 @@ impl<'a> Skim<'a> {
                 self.misread(index, index + 1);
             }
         }
-        let mut found = None;
         loop {
             let declared = self.declarator(Mode::Field)?;
             if self.eat(":") {
-                if property.is_some() || !declared.wraps.is_empty() {
+                if property || !declared.wraps.is_empty() {
                     return Err(());
                 }
                 self.conditional()?;
+                if declared.core == Core::Nothing {
+                    self.beyond();
+                }
                 if let Core::Name(name) = declared.core {
                     // `BOOL done : 1;`: the grammar takes the name for a type.
                     self.misread(name, name + 1);
@@ -694,7 +698,12 @@ impl<'a> Skim<'a> {
             } else if declared.core == Core::Nothing {
                 return Err(());
             }
-            found = self.class_field(typed, &declared).or(found);
+            if let Core::Name(name) = declared.core
+                && !declared.wraps.is_empty()
+            {
+                self.play(name, Role::Declared);
+            }
+            self.field_declared(typed, &declared);
             if !self.eat(",") {
                 break;
             }
@@ -709,32 +718,7 @@ impl<'a> Skim<'a> {
                 _ => break,
             }
         }
-        self.expect(";")?;
-        if let (Some(start), Some((name, type_name))) = (property, found) {
-            self.fields.push(RawField {
-                position: self.byte_of(start),
-                name,
-                type_name,
-            });
-        }
-        Ok(())
-    }
-
-    /// Notes a variable of a class. The query knows those that are one object or a pointer to one.
-    fn class_field(&mut self, typed: Typed, declared: &Declarator) -> Option<(String, String)> {
-        let Core::Name(name) = declared.core else {
-            return None;
-        };
-        if !declared.wraps.is_empty() {
-            self.play(name, Role::Declared);
-        }
-        let known = match declared.wraps.as_slice() {
-            [] => true,
-            [Wrap::Pointer] => !matches!(typed.base, Base::Conforms(_)),
-            _ => false,
-        };
-        let type_name = self.stated_type(typed).filter(|_| known)?;
-        Some((self.txt(name).to_owned(), type_name))
+        self.expect(";")
     }
 
     /// The members up to `@end`.
@@ -784,7 +768,6 @@ impl<'a> Skim<'a> {
 
     /// `@property (nonatomic, setter=setRow:) Row *row;`
     fn property(&mut self) -> Bail<()> {
-        let start = self.pos;
         self.pos += 1;
         if self.eat("(") {
             while !self.at(")") {
@@ -800,7 +783,7 @@ impl<'a> Skim<'a> {
             self.pos += 1;
         }
         self.attributes()?;
-        self.class_variable(Some(start))
+        self.class_variable(true)
     }
 
     /// `@synthesize row = _row, next;`, `@dynamic row;`
@@ -1086,8 +1069,9 @@ impl<'a> Skim<'a> {
         } else {
             let typed = self.specifiers()?.typed.ok_or(())?;
             let declared = self.declarator(Mode::Plain)?;
-            if declared.wraps.as_slice() == [Wrap::Pointer] {
-                self.bind_declared(start, typed, &declared, true);
+            let conforms = matches!(typed.base, Base::Conforms(_)) && declared.wraps.is_empty();
+            if conforms || declared.wraps.as_slice() == [Wrap::Pointer] {
+                self.bind_declared(start, typed, &declared);
             }
         }
         if self.pos != word {
@@ -1162,18 +1146,16 @@ impl<'a> Skim<'a> {
                 selector.push(':');
             }
         }
-        // `[row add:1, 2]` has more arguments than words.
-        let selector = (count == 0 || parts.len() == count).then_some(selector);
-        for part in parts {
-            let token = self.tok(part);
+        if let Some(&first) = parts.first() {
+            let token = self.tok(first);
             self.emitted.push(RawRef {
                 kind: RefKind::Call,
-                name: self.txt(part).to_owned(),
-                qualifier: qualifier.clone(),
+                name: self.txt(first).to_owned(),
+                qualifier,
                 byte: token.start as usize,
                 line: token.line,
                 arity,
-                identity: selector.clone(),
+                identity: Some(selector),
             });
         }
         if doubtful {
@@ -1624,6 +1606,10 @@ mod differential_oracle {
     /// One text per area. The mutation test grows with the square of their length.
     const MATCH_FIXTURES: &[(&str, &str)] = &[
         (
+            "members.m",
+            "@import Kit.Row;\n@import Shop;\nstatic NSString *const kName = @\"x\";\ntypedef void (^Done)(Row *);\n@implementation Row {\n  __weak Row *_next, *_last; NSArray<Row *> *_kids; id<Saving> _saver; int _n[2]; Done _done;\n}\nstatic int helper(Row *a) { return a.n; }\n- (void)add:(Row *)a // first\n         to:(int)b {\n  [self add:a, b, nil]; [_next move:1 to:b]; for (id<Saving> row in _kids) { [row save]; }\n}\n@end\n@interface Row () @property (nonatomic) NSArray<Row *> *kids; @property int size;\n@end\n",
+        ),
+        (
             "classes.m",
             "// License.\n#import <A/A.h>\n#include \"b.h\"\n@import C.D;\n@class Row, Set<T>;\n@protocol Late;\n/// Keeps rows.\n@protocol Saving <NSObject, Closing>\n// Saves.\n- (void)save;\n@optional\n@property (readonly) Row *last;\n@required\n+ (id<Late>)late;\n@end\n@interface Store : Base <Saving> {\n  @private Row *_row; int _a, *_b;\n  @public __weak id<Late> _late; void (^_done)(int);\n}\n@end\n@interface Store (Log) <Saving>\n@end\n@interface Store () { BOOL _open; }\n@end\n@interface StoreTests : XCTestCase\n- (void)testRow;\n@end\n",
         ),
@@ -1714,7 +1700,7 @@ mod differential_oracle {
             // An argument in parentheses is no cast of the word behind it.
             (
                 "void f(void) { [row add:(other) to:last]; }",
-                &["add Call<row>", "to Call<row>"],
+                &["add Call<row>"],
             ),
             // `protocol` is no function, and type arguments are no protocols.
             (

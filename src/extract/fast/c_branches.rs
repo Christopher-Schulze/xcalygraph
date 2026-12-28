@@ -26,6 +26,8 @@ pub struct Condition {
     pub start: usize,
     pub branches: usize,
     pub taken: Taken,
+    /// `#if 0` without another branch: often a text and no code.
+    pub dead: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -432,6 +434,7 @@ pub fn plan(
                     start: index,
                     branches: 0,
                     taken: Taken::All,
+                    dead: false,
                 });
                 open.push(Open {
                     condition: conditions.len() - 1,
@@ -465,6 +468,8 @@ pub fn plan(
                 };
                 let condition = &mut conditions[closed.condition];
                 condition.branches = closed.branches.len();
+                condition.dead =
+                    matches!(closed.branches.as_slice(), [only] if only.value == Some(false));
                 condition.taken = taken;
                 let kept = match taken {
                     Taken::All if closed.branches.len() == 1 => Some(0),

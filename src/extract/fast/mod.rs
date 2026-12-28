@@ -823,8 +823,29 @@ mod support {
     pub fn mutations_agree(
         fixtures: &[(&str, &str)],
         inserts: &[u8],
-        check: impl Fn(&str, &[u8]) -> Result<bool, String>,
+        check: impl Fn(&str, &[u8]) -> Result<bool, String> + Sync,
     ) -> Result<(), String> {
+        use rayon::prelude::*;
+        // The largest language would otherwise be the last test that runs.
+        let counts: Vec<(usize, usize)> = fixtures
+            .par_iter()
+            .map(|fixture| fixture_agrees(fixture, inserts, &check))
+            .collect::<Result<_, _>>()?;
+        let checked: usize = counts.iter().map(|count| count.0).sum();
+        let identical: usize = counts.iter().map(|count| count.1).sum();
+        eprintln!("mutations: {checked} checked, {identical} identical, rest bailed");
+        if identical == 0 {
+            return Err("every mutation bailed".to_owned());
+        }
+        Ok(())
+    }
+
+    /// The number of changed texts of one fixture and of those that gave the engine's facts.
+    fn fixture_agrees(
+        (path, source): &(&str, &str),
+        inserts: &[u8],
+        check: impl Fn(&str, &[u8]) -> Result<bool, String>,
+    ) -> Result<(usize, usize), String> {
         let class = |byte: u8| match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => b'a',
             b' ' => b' ',
@@ -834,72 +855,66 @@ mod support {
         let mut identical = 0;
         let mut failures: Vec<String> = Vec::new();
         let mut mutant = Vec::new();
-        for (path, source) in fixtures {
-            let bytes = source.as_bytes();
-            let mut verify = |input: &[u8]| -> Result<(), String> {
-                checked += 1;
-                match check(path, input) {
-                    Ok(same) => identical += usize::from(same),
-                    Err(difference) => {
-                        // The line that the mutation changed.
-                        let same = input.iter().zip(bytes).take_while(|(a, b)| a == b).count();
-                        let from = input[..same]
-                            .iter()
-                            .rposition(|b| *b == b'\n')
-                            .map_or(0, |at| at + 1);
-                        let line = input[from..]
-                            .split(|b| *b == b'\n')
-                            .next()
-                            .unwrap_or_default();
-                        failures.push(format!(
-                            "{difference} in {path}: {}",
-                            String::from_utf8_lossy(line)
-                        ));
-                    }
+        let bytes = source.as_bytes();
+        let mut verify = |input: &[u8]| -> Result<(), String> {
+            checked += 1;
+            match check(path, input) {
+                Ok(same) => identical += usize::from(same),
+                Err(difference) => {
+                    // The line that the mutation changed.
+                    let same = input.iter().zip(bytes).take_while(|(a, b)| a == b).count();
+                    let from = input[..same]
+                        .iter()
+                        .rposition(|b| *b == b'\n')
+                        .map_or(0, |at| at + 1);
+                    let line = input[from..]
+                        .split(|b| *b == b'\n')
+                        .next()
+                        .unwrap_or_default();
+                    failures.push(format!(
+                        "{difference} in {path}: {}",
+                        String::from_utf8_lossy(line)
+                    ));
                 }
-                // One report names several causes.
-                if failures.len() < 20 {
-                    Ok(())
-                } else {
-                    Err(failures.join("\n"))
-                }
-            };
-            // The test harness already schedules the languages. Borrow each prefix
-            // and reuse one buffer for deletion and every insertion at that site.
-            let mut at = |position| -> Result<(), String> {
-                let (front, back) = bytes.split_at(position);
-                verify(front)?;
-                mutant.clear();
-                mutant.extend_from_slice(front);
-                mutant.extend_from_slice(back.get(1..).unwrap_or_default());
-                verify(&mutant)?;
-                mutant.truncate(position);
-                mutant.push(0);
-                mutant.extend_from_slice(back);
-                for &byte in inserts {
-                    mutant[position] = byte;
-                    verify(&mutant)?;
-                }
-                Ok(())
-            };
-            at(0)?;
-            let mut start = 0;
-            for run in bytes.chunk_by(|a, b| class(*a) != 0 && class(*a) == class(*b)) {
-                if run.len() > 2 {
-                    at(start + run.len() / 2)?;
-                }
-                start += run.len();
-                at(start)?;
             }
+            // One report names several causes.
+            if failures.len() < 20 {
+                Ok(())
+            } else {
+                Err(failures.join("\n"))
+            }
+        };
+        // The test harness already schedules the languages. Borrow each prefix
+        // and reuse one buffer for deletion and every insertion at that site.
+        let mut at = |position| -> Result<(), String> {
+            let (front, back) = bytes.split_at(position);
+            verify(front)?;
+            mutant.clear();
+            mutant.extend_from_slice(front);
+            mutant.extend_from_slice(back.get(1..).unwrap_or_default());
+            verify(&mutant)?;
+            mutant.truncate(position);
+            mutant.push(0);
+            mutant.extend_from_slice(back);
+            for &byte in inserts {
+                mutant[position] = byte;
+                verify(&mutant)?;
+            }
+            Ok(())
+        };
+        at(0)?;
+        let mut start = 0;
+        for run in bytes.chunk_by(|a, b| class(*a) != 0 && class(*a) == class(*b)) {
+            if run.len() > 2 {
+                at(start + run.len() / 2)?;
+            }
+            start += run.len();
+            at(start)?;
         }
         if !failures.is_empty() {
             return Err(failures.join("\n"));
         }
-        eprintln!("mutations: {checked} checked, {identical} identical, rest bailed");
-        if identical == 0 {
-            return Err("every mutation bailed".to_owned());
-        }
-        Ok(())
+        Ok((checked, identical))
     }
 }
 
@@ -1384,6 +1399,22 @@ mod tests {
         ),
         (
             "x.ts",
+            "import { Base } from \"./base\";\n/** Adds a column. */\ndeclare module \"./base\" {\n  // More of it.\n  interface Row extends Base<string> { id: number; name?: string; run(a: number): void }\n  interface Table { rows: Row[] }\n}\nexport const limit = 3;\n",
+        ),
+        (
+            "x.ts",
+            "export {};\ndeclare global {\n  interface Window { shop: Shop; open(): void }\n  /** Names. */\n  export interface Shop { id: string }\n  namespace Express { interface Request { user: User } }\n}\ndeclare module \"*.svg\" {\n  import type { Icon } from \"./icon\";\n  const icon: Icon;\n  export default icon;\n}\n",
+        ),
+        (
+            "x.ts",
+            "declare module \"shop\" {\n  import { Row } from \"./row\";\n  export * from \"./all\";\n  export { Row };\n  export type Key = string | number;\n  export function load(key: Key): Row;\n  export class Store { get(key: Key): Row; private rows: Row[] }\n  enum Kind { A, B }\n  namespace inner { const depth: number }\n}\ndeclare module \"bare\";\ndeclare global { var shop: Row; function open(row: Row): void }\n",
+        ),
+        (
+            "x.d.ts",
+            "/// <reference path=\"./other.d.ts\" />\ndeclare global { interface Window { shop: number } }\ndeclare module \"./row\" { interface Row { id: number } }\nexport {};\n",
+        ),
+        (
+            "x.ts",
             "const a = obj.method(arg).prop?.deep;\nconst b = obj[key];\nconst c = new Thing(arg);\nconst d = obj?.fn?.(x);\nconst e = ns.CONST;\nconst f = a ?? b || c && d;\nconst g = `t ${a + b} u`;\nconst re = /ab[/c]+/gi;\n",
         ),
         (
@@ -1748,6 +1779,16 @@ mod tests {
             "function f(as: string) { return as; }\n",
             "class A { @(make()) run() {} }\n",
             "let a: typeof process.stdout.write;\n",
+            "x as a.b.C;\n",
+            "f<typeof import(\"x\"), A>(y);\n",
+            "const v = new\nThing();\n",
+            "export\n{ a };\n",
+            "interface A { b?: C\n  in?: D }\n",
+            "import fs = require(\"fs\");\nimport Row = shop.Row;\n",
+            "async function f() { const a =\n  await // why\n  g(); }\n",
+            "function f() { if (a) { import(\"b\").then((c) => { d(c); }).catch((e) => { g(e); })\n } else if (h) { i(); } }\n",
+            "async function f() { await a.b<\n  C,\n  any,\n  number\n>({ c: d }); }\n",
+            "module Old { export const a = 1; }\n",
         ] {
             let read =
                 check_ts("x.ts", source.as_bytes()).map_err(|error| format!("{source}{error}"))?;
@@ -1759,13 +1800,9 @@ mod tests {
 
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_GRAMMAR_QUIRKS: &[(&str, &str)] = &[
-        ("x.ts", "f<typeof import(\"x\"), A>(y);\n"),
         ("x.ts", "interface Box<in out T> { x: T }\n"),
-        ("x.ts", "x as a.b.C;\n"),
         ("x.ts", "a[\"c\"]<T>();\n"),
         ("x.js", "process.env[\"X\"]();\n"),
-        ("x.ts", "const v = new\nThing();\n"),
-        ("x.ts", "export\n{ a };\n"),
         ("x.ts", "export { a }\nfrom \"b\";\n"),
         ("x.ts", "class C { m\n(a: A): void {} }\n"),
         ("x.ts", "const a = [.\n..b];\n"),
@@ -1989,7 +2026,10 @@ mod tests {
         let path = std::env::var("TS_PROBE_FILE").expect("TS_PROBE_FILE");
         let source = std::fs::read(&path).expect("read probe file");
         let result = check_ts(&path, &source);
-        eprintln!("verdict: {result:?}");
+        let gate = super::typescript::LAST_GATE.get();
+        let at = super::typescript::LAST_BAIL.get().unwrap_or(0) as usize;
+        let line = memchr::memchr_iter(b'\n', &source[..at.min(source.len())]).count() + 1;
+        eprintln!("verdict: {result:?}, last check: {gate}, last token on line {line}");
     }
 
     /// Span probe: `TS_PROBE_FILE=path cargo test -- --ignored ts_span_probe` prints the
@@ -2025,10 +2065,8 @@ mod tests {
     fn differential_oracle_ts_fixtures() {
         let mut failures = Vec::new();
         for (index, (path, source)) in TS_FIXTURES.iter().enumerate() {
-            // Ambient modules are the engine's.
-            let expected = !source.contains("declare module");
             let result = check_ts(path, source.as_bytes());
-            if result != Ok(expected) {
+            if result != Ok(true) {
                 failures.push(format!("fixture {index} ({path}): {result:?}"));
             }
         }

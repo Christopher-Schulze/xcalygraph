@@ -353,6 +353,57 @@ fn above(index: &Index, node: u32) -> BTreeSet<u32> {
     reach(index, node, |node| index.derived.outgoing(node))
 }
 
+/// Adds the names that `typedef struct row row_t, *row_p;` gives the types of C in `related`:
+/// `row->width` of a `row_p` reads the field of `struct row`.
+fn typedefs(index: &Index, owner: u32, related: &mut BTreeSet<u32>) {
+    let family = |node: u32| {
+        let file_type = index.file_of(node).file_type();
+        matches!(
+            file_type,
+            Some(FileType::C | FileType::Cpp | FileType::ObjC)
+        )
+    };
+    if !family(owner) {
+        return;
+    }
+    // A pointer to a function has no fields.
+    let aliases: Vec<(u32, &str)> = (0..index.symbol_count())
+        .filter_map(|node| {
+            let Node::Symbol(symbol) = index.node(node) else {
+                return None;
+            };
+            let written = index
+                .string(symbol.signature)
+                .strip_prefix("typedef ")
+                .filter(|written| symbol.kind() == SymKind::Alias && !written.contains('('))?;
+            let target = written
+                .split(|ch: char| ch.is_whitespace() || ch == '*')
+                .find(|word| {
+                    !matches!(
+                        *word,
+                        "" | "const" | "volatile" | "struct" | "union" | "class"
+                    )
+                })?;
+            family(node).then_some((node, target))
+        })
+        .collect();
+    loop {
+        let known = related.len();
+        for &(node, target) in &aliases {
+            let named = related.iter().any(|&other| {
+                matches!(index.node(other), Node::Symbol(symbol)
+                    if index.string(symbol.name) == target)
+            });
+            if named {
+                related.insert(node);
+            }
+        }
+        if related.len() == known {
+            return;
+        }
+    }
+}
+
 fn reach<'i>(
     index: &'i Index,
     node: u32,
@@ -608,6 +659,7 @@ pub fn render(
         index.derived.incoming(node)
     }));
     related.extend(views_below(index, field.owner));
+    typedefs(index, field.owner, &mut related);
     let sources = sources(index, filter, root, &field.name, language, |_| true);
     let context = Context::new(index, root, field, related.clone());
     let mut found: Vec<(u32, u32, FieldUse, Match)> = sources

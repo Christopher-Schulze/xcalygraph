@@ -445,8 +445,17 @@ impl Index<'_> {
                 }
             }
         }
+        // `_cache` is a variable that the class declares, or stands for its property `cache`.
+        let mut property = None;
+        if self.file_type(file) == Some(FileType::ObjC) {
+            types = self.objc_class_parts(&types);
+            property = name.strip_prefix('_');
+        }
         types.iter().find_map(|&owner| {
-            let field_type = self.field_types.get(&(owner, name))?;
+            let declared = self.field_types.get(&(owner, name));
+            let field_type = declared.or_else(|| {
+                property.and_then(|property| self.field_types.get(&(owner, property)))
+            })?;
             let owner_file = self.symbols[owner as usize].file;
             // C-family field types may name a type nested in the owning class (`Reporter*`,
             // `CleanupNode`, `PosixLockTable`): resolve them in that class's scope.

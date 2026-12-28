@@ -267,7 +267,7 @@ impl<'s> Words<'s> {
     }
 
     /// Whether two punctuation characters at `index` form this operator.
-    fn operator(&self, index: usize, operator: &str) -> bool {
+    pub(super) fn operator(&self, index: usize, operator: &str) -> bool {
         self.tokens.get(index).and_then(|token| {
             self.text
                 .get(token.start as usize..token.start as usize + 2)

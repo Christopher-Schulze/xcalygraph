@@ -306,7 +306,15 @@ impl<'a> Reader<'a> {
         let mut at = 0;
         while at < self.tokens.len() {
             let text = self.text(at);
-            if matches!(text, "__attribute__" | "__declspec")
+            if matches!(
+                text,
+                "__cdecl" | "__stdcall" | "__fastcall" | "__thiscall" | "__vectorcall"
+            ) {
+                self.blank(at, at + 1);
+                at += 1;
+                continue;
+            }
+            if matches!(text, "__attribute__" | "__attribute" | "__declspec")
                 && self.text(at + 1) == "("
                 && let Some(behind) = self.behind(at + 1)
             {
@@ -356,6 +364,23 @@ impl<'a> Reader<'a> {
                     at = end;
                     continue;
                 }
+            }
+            // `const char *FORMAT_ARG(3)` and `load(int id) {`
+            if !starts
+                && depth == 0
+                && self.is_word(at)
+                && is_macro_like(text)
+                && (self.text(at - 1) == "*" || self.is_word(at - 1))
+                && self.text(at + 1) == "("
+                && let Some(behind) = self.behind(at + 1)
+                && self.is_word(behind)
+                && self.text(behind + 1) == "("
+                && self.tokens[behind].line > self.tokens[at].line
+            {
+                self.call(at, Some(behind));
+                self.blank(at, behind);
+                at = behind;
+                continue;
             }
             match text {
                 "{" => depth += 1,

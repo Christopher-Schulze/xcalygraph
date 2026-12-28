@@ -1191,6 +1191,8 @@ fn collect(
         .iter()
         .any(|suffix| path.ends_with(suffix));
     let names = query.capture_names();
+    // The queries of C, C++ and Objective-C leave it to `declared_kind` what a declarator defines.
+    let c_family = names.contains(&"definition.declarator");
     #[cfg(feature = "lang-python")]
     let python_post_parse_capture = names
         .iter()
@@ -1407,12 +1409,16 @@ fn collect(
             let Some(captured_name) = get("name") else {
                 continue;
             };
-            let (name, derived_owner, saw_function, wrapped) = declarator_capture(captured_name);
-            // A nested-pointer declaration pattern also matches pointer variables; only the
-            // declarations whose declarator reaches a function suffix name functions/methods.
-            if wrapped && matches!(kind, "function" | "method") && !saw_function {
-                continue;
-            }
+            let (kind, name, derived_owner) = if kind == "declarator" {
+                let found = declared_name(captured_name).and_then(|declared| {
+                    let kind = declared_kind(primary_node, &declared, source)?;
+                    Some((kind, declared.name, declared.owner))
+                });
+                let Some(found) = found else { continue };
+                found
+            } else {
+                (kind, captured_name, None)
+            };
             let Some(name_text) = normalize_captured_name(path, name, text(name)) else {
                 continue;
             };
@@ -1863,14 +1869,23 @@ fn collect(
                     }
                 }
                 "binding" => {
-                    let resolved_name = get("binding.name").map(declarator_capture);
-                    // A nested-pointer binding pattern also matches function declarators;
-                    // only plain declarators bind values.
-                    if resolved_name
-                        .is_some_and(|(_, _, saw_function, wrapped)| wrapped && saw_function)
+                    let bound_name = get("binding.name").and_then(declared_name);
+                    // `int run(int);` binds no value, and `Row(a)` names none.
+                    if c_family
+                        && !bound_name.as_ref().is_some_and(|declared| {
+                            !declared.function
+                                && !declared.scoped
+                                && declared.name.kind() == "identifier"
+                        })
                     {
                         continue;
                     }
+                    let calls = bound_name.as_ref().is_some_and(|declared| declared.calls);
+                    // `Row *a, b;` binds two names.
+                    let key = match &bound_name {
+                        Some(declared) if c_family => declared.name.id(),
+                        _ => key,
+                    };
                     // `const sum = a + b!.size()` is a sum, no call: see `receiver_start`.
                     #[cfg(feature = "lang-typescript")]
                     if super::lang::typescript::is_typescript_path(path)
@@ -1886,8 +1901,8 @@ fn collect(
                     entry.visibility = super::bindings::visibility(path, primary_node);
                     entry.reassignment = super::bindings::javascript(path)
                         && primary_node.kind() == "assignment_expression";
-                    if let Some((name, _, _, _)) = resolved_name {
-                        entry.name = Some(Name::new(text(name)));
+                    if let Some(declared) = &bound_name {
+                        entry.name = Some(Name::new(text(declared.name)));
                     }
                     if let Some(node) = get("binding.type").filter(|node| {
                         // `const x: T = value as U`: the annotation declares the type, the
@@ -1904,7 +1919,10 @@ fn collect(
                             .flatten();
                         #[cfg(not(feature = "lang-typescript"))]
                         let kept: Option<String> = None;
-                        entry.type_name = Some(if let Some(container) = kept {
+                        entry.type_name = Some(if calls {
+                            // `Row (*make)(void)` has not the type `Row`.
+                            Name::new(facts::PATTERN_BINDING)
+                        } else if let Some(container) = kept {
                             container.into()
                         } else if node.kind() == "typeof_specifier" {
                             // Objective-C `__typeof__(self) weakSelf`: the binding takes the
@@ -2136,17 +2154,26 @@ fn collect(
                         continue;
                     }
                     // Java and Go permit several field names in one declaration.
-                    let name = get("field.name");
-                    // A nested-pointer field pattern also matches method declarations; only
-                    // plain declarators define fields.
-                    if name.is_some_and(|node| {
-                        let (_, _, saw_function, wrapped) = declarator_capture(node);
-                        wrapped && saw_function
-                    }) {
-                        continue;
+                    let mut name = get("field.name");
+                    let mut calls = false;
+                    if c_family {
+                        // `void run();` is a method, `void (*run)();` is a field.
+                        let Some(declared) = name.and_then(declared_name).filter(|declared| {
+                            // `int : LIMIT;` leaves room without a name.
+                            let unnamed = declared
+                                .name
+                                .prev_sibling()
+                                .is_some_and(|before| before.kind() == ":");
+                            !declared.function
+                                && !unnamed
+                                && matches!(declared.name.kind(), "field_identifier" | "identifier")
+                        }) else {
+                            continue;
+                        };
+                        (name, calls) = (Some(declared.name), declared.calls);
                     }
                     let position = name
-                        .filter(|_| path.ends_with(".java") || path.ends_with(".go"))
+                        .filter(|_| c_family || path.ends_with(".java") || path.ends_with(".go"))
                         .unwrap_or(primary_node);
                     let entry = fields.entry(position.id()).or_default();
                     entry.position = position.start_byte();
@@ -2164,7 +2191,6 @@ fn collect(
                             #[cfg(not(feature = "lang-typescript"))]
                             let _ = literal;
                         } else {
-                            let (node, _, _, _) = declarator_capture(node);
                             entry.name = normalize_captured_name(path, node, text(node))
                                 .map(|name| FieldName::Text(name.to_string()));
                         }
@@ -2179,7 +2205,7 @@ fn collect(
                         if !annotation_kept(path, &entry.type_name, &constructed, fixed) {
                             entry.type_name = constructed;
                         }
-                    } else if let Some(node) = get("field.type") {
+                    } else if let Some(node) = get("field.type").filter(|_| !calls) {
                         #[cfg(feature = "lang-typescript")]
                         {
                             entry.type_name = if super::lang::typescript::is_typescript_path(path) {
@@ -2635,6 +2661,7 @@ fn collect(
     );
     let doc = file_doc(root, source);
     let mut parsed = assemble(Assembly {
+        c_family,
         hooks,
         path,
         source,
@@ -3289,6 +3316,7 @@ fn collect_macro_tokens(
 }
 
 struct Assembly<'a, 'tree> {
+    c_family: bool,
     hooks: &'a Hooks,
     path: &'a str,
     source: &'a [u8],
@@ -3322,6 +3350,7 @@ struct Assembly<'a, 'tree> {
 
 fn assemble(assembly: Assembly) -> Parsed {
     let Assembly {
+        c_family,
         hooks,
         path,
         source,
@@ -3464,7 +3493,13 @@ fn assemble(assembly: Assembly) -> Parsed {
         let parent_is_type = parent.is_some_and(|p| symbols[p].kind().is_type());
         let parent_is_fn =
             parent.is_some_and(|p| matches!(symbols[p].kind(), SymKind::Fn | SymKind::Method));
-        if kind == SymKind::Fn && (enclosing_impl.is_some() || parent_is_type) && !parent_is_fn {
+        // A C function between the methods of an Objective-C class is a function.
+        let c_function = parent.is_some_and(|p| symbols[p].signature.starts_with('@'));
+        if kind == SymKind::Fn
+            && (enclosing_impl.is_some() || parent_is_type)
+            && !parent_is_fn
+            && !(c_function && c_family)
+        {
             kind = SymKind::Method;
         }
         let owner = def
@@ -3479,13 +3514,7 @@ fn assemble(assembly: Assembly) -> Parsed {
             .unwrap_or_default();
         // An out-of-line C++ constructor definition (`DBImpl::DBImpl`) is a method, not an
         // unqualified function; call sites name the class type, not the constructor symbol.
-        let cpp = path.rsplit('.').next().is_some_and(|extension| {
-            matches!(
-                extension,
-                "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal"
-            )
-        });
-        if cpp
+        if c_family
             && kind == SymKind::Fn
             && !owner.is_empty()
             && def.name.as_str() == owner.rsplit("::").next().unwrap_or(owner.as_str())
@@ -4644,43 +4673,120 @@ fn qualified_owner(node: Node, source: &[u8]) -> Option<String> {
     Some(scopes.join("::"))
 }
 
-fn declarator_capture(mut node: Node) -> (Node, Option<Node>, bool, bool) {
-    let mut owner = None;
-    let mut saw_function = false;
-    let mut wrapped = false;
-    for _ in 0..64 {
-        match node.kind() {
-            "pointer_declarator" | "function_declarator" => {
-                wrapped = true;
-                if node.kind() == "function_declarator" {
-                    saw_function = true;
-                }
-                let Some(inner) = node.child_by_field_name("declarator") else {
-                    break;
-                };
-                node = inner;
+/// What a declarator gives a name to.
+struct Declared<'t> {
+    name: Node<'t>,
+    owner: Option<Node<'t>>,
+    /// The name is a function, not a value whose type holds one: `int (*run)(int)` is a pointer.
+    function: bool,
+    /// The type of the name holds a function: a pointer to one or a block.
+    calls: bool,
+    /// `Row::count` names a member of a class.
+    scoped: bool,
+}
+
+/// Follows a declarator of C, C++ and Objective-C to its name. The layer next to the name tells
+/// what the name is. Every other node names itself. `None`: nothing with a name of its own.
+fn declared_name(captured: Node) -> Option<Declared> {
+    // The declarator stands behind calling conventions and comments.
+    fn inner(node: Node) -> Option<Node> {
+        let mut walker = node.walk();
+        node.named_children(&mut walker)
+            .filter(|child| child.kind() != "comment")
+            .last()
+    }
+    let mut node = captured;
+    let (mut owner, mut scoped) = (None, false);
+    let (mut calls, mut function, mut value) = (false, false, false);
+    loop {
+        node = match node.kind() {
+            "pointer_declarator" | "array_declarator" => {
+                (function, value) = (false, true);
+                node.child_by_field_name("declarator")?
             }
-            "reference_declarator" | "parenthesized_declarator" | "attributed_declarator" => {
-                wrapped = true;
-                let Some(inner) = node.named_child(0) else {
-                    break;
-                };
-                node = inner;
+            "block_pointer_declarator" => {
+                (function, value, calls) = (false, true, true);
+                node.child_by_field_name("declarator")?
             }
+            "reference_declarator" => {
+                (function, value) = (false, true);
+                inner(node)?
+            }
+            "function_declarator" => {
+                (function, value, calls) = (true, true, true);
+                node.child_by_field_name("declarator")?
+            }
+            "init_declarator" => node.child_by_field_name("declarator")?,
+            "attributed_declarator" => node.named_child(0)?,
+            // `ROW (a);` calls a macro as often as it declares.
+            "parenthesized_declarator" if !value => return None,
+            "parenthesized_declarator" => inner(node)?,
             "qualified_identifier" => {
-                wrapped = true;
-                let Some(name) = node.child_by_field_name("name") else {
-                    break;
-                };
-                if owner.is_none() {
-                    owner = node.child_by_field_name("scope");
-                }
-                node = name;
+                scoped = true;
+                owner = node.child_by_field_name("scope").or(owner);
+                node.child_by_field_name("name")?
             }
             _ => break,
-        }
+        };
     }
-    (node, owner, saw_function, wrapped)
+    Some(Declared {
+        name: node,
+        owner,
+        function,
+        calls: calls && !function,
+        scoped,
+    })
+}
+
+/// The kind of what a declaration of C, C++ and Objective-C defines, `None` for a local variable
+/// and for what defines nothing here.
+fn declared_kind(node: Node, declared: &Declared, source: &[u8]) -> Option<&'static str> {
+    let name = declared.name.kind();
+    if declared.function {
+        let named = matches!(
+            name,
+            "identifier" | "field_identifier" | "operator_name" | "destructor_name"
+        ) || name == "template_function" && node.kind() != "field_declaration";
+        return match node.kind() {
+            "function_definition" | "declaration" if named => Some("function"),
+            "field_declaration" if named => Some("method"),
+            "type_definition" if name == "type_identifier" => Some("type"),
+            _ => None,
+        };
+    }
+    match node.kind() {
+        "type_definition" if name == "type_identifier" => Some("type"),
+        "field_declaration" if name == "field_identifier" => {
+            let mut walker = node.walk();
+            let words: Vec<&str> = node
+                .named_children(&mut walker)
+                .filter(|child| {
+                    matches!(child.kind(), "storage_class_specifier" | "type_qualifier")
+                })
+                .filter_map(|child| child.utf8_text(source).ok())
+                .collect();
+            if !words.contains(&"static") {
+                return None;
+            }
+            let constant = words.iter().any(|word| word.starts_with("const"));
+            Some(if constant { "constant" } else { "variable" })
+        }
+        // `int Row::count = 0;` repeats a member.
+        "declaration" if name == "identifier" && !declared.scoped => {
+            let mut around = node.parent();
+            while let Some(parent) = around {
+                if matches!(
+                    parent.kind(),
+                    "compound_statement" | "function_definition" | "for_statement"
+                ) {
+                    return None;
+                }
+                around = parent.parent();
+            }
+            Some("variable")
+        }
+        _ => None,
+    }
 }
 
 fn normalize_captured_name(path: &str, node: Node, name: &str) -> Option<Name> {
@@ -5340,35 +5446,22 @@ fn objective_c_definition_identity(node: Node, source: &[u8]) -> Option<String> 
     (!identity.is_empty()).then_some(identity)
 }
 
+/// The selector of a message: its words, each with a colon if it has arguments.
 fn objective_c_message_identity(node: Node, source: &[u8], arity: u8) -> Option<String> {
     if arity == facts::NO_ARITY {
         return None;
     }
     let mut cursor = node.walk();
-    let mut parts = Vec::new();
-    if cursor.goto_first_child() {
-        loop {
-            if cursor.field_name() == Some("method") && cursor.node().kind() == "identifier" {
-                parts.push(cursor.node().utf8_text(source).ok()?);
-            }
-            if !cursor.goto_next_sibling() {
-                break;
+    let mut identity = String::new();
+    for word in node.children_by_field_name("method", &mut cursor) {
+        if word.kind() == "identifier" {
+            identity.push_str(word.utf8_text(source).ok()?);
+            if arity > 0 {
+                identity.push(':');
             }
         }
     }
-    let expected_parts = if arity == 0 { 1 } else { usize::from(arity) };
-    if parts.len() != expected_parts {
-        return None;
-    }
-    if arity == 0 {
-        return Some(parts[0].to_owned());
-    }
-    let mut identity = String::new();
-    for part in parts {
-        identity.push_str(part);
-        identity.push(':');
-    }
-    Some(identity)
+    (!identity.is_empty()).then_some(identity)
 }
 
 fn source_reference_identity(
@@ -6338,6 +6431,7 @@ fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
         return go_signature(&raw);
     }
     let raw = match body {
+        _ if kind == SymKind::Method && raw.starts_with(['-', '+']) => &method_header(&raw),
         Some(_) => raw.as_ref(),
         None => raw.split(['{', '\n']).next().unwrap_or_default(),
     };
@@ -6345,6 +6439,25 @@ fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
     text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
         .trim_end_matches(" =")
         .to_owned()
+}
+
+/// The head of an Objective-C method, whose selector may stand on several lines.
+pub(super) fn method_header(text: &str) -> String {
+    use super::fast::lexer::{Lexer, Tok};
+    let mut head = String::new();
+    let mut from = 0;
+    for token in Lexer::new(text.as_bytes()) {
+        let (start, end) = (token.start as usize, token.end as usize);
+        if matches!(token.kind, Tok::LineComment | Tok::BlockComment) {
+            head.push_str(&text[from..start]);
+            from = end;
+        } else if matches!(&text[start..end], "{" | ";") {
+            head.push_str(&text[from..start]);
+            return head;
+        }
+    }
+    head.push_str(&text[from..]);
+    head
 }
 
 /// The parameter list and results form one Go contract. A clipped suffix can turn a
@@ -6968,7 +7081,27 @@ pub(super) fn trails_code(source: &[u8], start: usize, end: u32, next: u32) -> b
     !before.is_empty()
 }
 
+/// The comments above a definition. For `template <class T> struct row;` and for the type in
+/// `struct row { .. } first;` they may stand above the whole.
 fn doc_comment(node: Node, source: &[u8], python: bool) -> String {
+    let mut node = node;
+    loop {
+        let doc = own_comment(node, source, python);
+        let around = node.parent().filter(|parent| match parent.kind() {
+            "template_declaration" => true,
+            "declaration" | "type_definition" | "field_declaration" | "function_definition" => {
+                parent.child_by_field_name("type") == Some(node)
+            }
+            _ => false,
+        });
+        match around {
+            Some(parent) if doc.is_empty() => node = parent,
+            _ => return doc,
+        }
+    }
+}
+
+fn own_comment(node: Node, source: &[u8], python: bool) -> String {
     let anchor = anchor(node);
     let mut expected_row = anchor.start_position().row;
     let mut lines: Vec<String> = Vec::new();

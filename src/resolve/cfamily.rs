@@ -301,7 +301,11 @@ impl Index<'_> {
             .filter(|&candidate| {
                 let other = &self.symbols[candidate as usize];
                 other.flags & FLAG_DECLARATION == 0
-                    && matches!(other.kind, SymKind::Fn | SymKind::Method)
+                    && if symbol.kind.is_callable() {
+                        matches!(other.kind, SymKind::Fn | SymKind::Method)
+                    } else {
+                        other.kind == symbol.kind
+                    }
                     && is_cfamily(self.file_type(other.file))
                     && Self::normalized_owner(&self.owner_name(candidate)) == owner
             })
@@ -416,6 +420,27 @@ impl Index<'_> {
         match prefix {
             Some(prefix) => format!("{prefix}::{joined}"),
             None => joined,
+        }
+    }
+
+    /// `Limiter::Max()` in a file with a class `Limiter` of its own means that one, whatever other
+    /// files name so.
+    pub(super) fn retain_own_class(&self, file: u32, qualifier: &str, found: &mut Ids) {
+        let own = |symbol: u32| self.symbols[symbol as usize].file == file;
+        if found.len() < 2
+            || self.file_type(file) != Some(FileType::Cpp)
+            || !found.iter().any(|&member| own(member))
+        {
+            return;
+        }
+        let class = qualifier.rsplit("::").next().unwrap_or(qualifier);
+        let declared = self.by_name.get(class).is_some_and(|symbols| {
+            symbols
+                .iter()
+                .any(|&symbol| own(symbol) && self.symbols[symbol as usize].kind.is_type())
+        });
+        if declared {
+            found.retain(|member| own(*member));
         }
     }
 

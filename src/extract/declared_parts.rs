@@ -21,7 +21,7 @@ pub(super) fn add_from_declarations(
     let mut parts = Vec::new();
     for index in 0..facts.symbols.len().min(spans.len()) {
         let symbol = &facts.symbols[index];
-        if !matches!(symbol.kind(), SymKind::Const | SymKind::Var) {
+        if !names_several(symbol.kind(), file_type) {
             continue;
         }
         let (start, end) = spans[index];
@@ -47,6 +47,33 @@ pub(super) fn add_from_declarations(
         split(text, spans, index, &names, facts, &mut parts);
     }
     assign(&parts, facts);
+    lift(facts);
+}
+
+/// `typedef struct row row, *rows;` names two types.
+fn names_several(kind: SymKind, file_type: FileType) -> bool {
+    matches!(kind, SymKind::Const | SymKind::Var) || kind == SymKind::Alias && c_family(file_type)
+}
+
+fn c_family(file_type: FileType) -> bool {
+    matches!(file_type, FileType::C | FileType::Cpp | FileType::ObjC)
+}
+
+/// The type in `struct row { .. } first;` is no part of `first`, and what C has between the
+/// methods of an Objective-C class is no part of the class.
+fn lift(facts: &mut Facts) {
+    for index in 0..facts.symbols.len() {
+        let symbol = &facts.symbols[index];
+        let Some(parent) = symbol.parent else {
+            continue;
+        };
+        let around = &facts.symbols[parent as usize];
+        let of_value = symbol.kind().is_type() && around.kind() == SymKind::Var;
+        let between = symbol.kind() != SymKind::Method && around.signature.starts_with('@');
+        if of_value || between {
+            facts.symbols[index].parent = around.parent;
+        }
+    }
 }
 
 /// The bytes of a declared name with its value, and the symbols of the declaration and the name.
@@ -61,13 +88,16 @@ pub(super) struct Part {
 pub(super) fn add(words: &Words<'_>, spans: &Spans, facts: &mut Facts) -> Vec<Part> {
     let mut parts = Vec::new();
     for index in 0..facts.symbols.len().min(spans.len()) {
-        if matches!(facts.symbols[index].kind(), SymKind::Const | SymKind::Var) {
+        if names_several(facts.symbols[index].kind(), words.file_type) {
             let names = words.declared(spans[index]);
             split(words.text, spans, index, &names, facts, &mut parts);
         }
     }
     let patterns = words.taken_apart(spans, facts);
     facts.symbols.extend(patterns);
+    if c_family(words.file_type) {
+        lift(facts);
+    }
     parts
 }
 
@@ -81,13 +111,21 @@ fn split(
     parts: &mut Vec<Part>,
 ) {
     let symbol = facts.symbols[index].clone();
-    if names.len() < 2 || !names.iter().any(|name| name.word == symbol.name.as_str()) {
+    // `using Row = Pick<Key, std::string>;` names one type.
+    let single = symbol.kind() == SymKind::Alias && !text[spans[index].0..].starts_with("typedef");
+    if single || names.len() < 2 || !names.iter().any(|name| name.word == symbol.name.as_str()) {
         return;
     }
-    let head = &text[spans[index].0..names[0].start as usize];
+    // Each name has its own stars: `char *first, **second`.
+    let marks = |text: &'_ str| text.trim_end_matches(['*', '&', ' ', '\n', '\t']).len();
+    let first = names[0].start as usize;
+    let head = &text[spans[index].0..first];
+    let head = &head[..marks(head)];
+    let mut from = spans[index].0 + head.len();
     for name in names {
-        let value = text[name.start as usize..name.end as usize].trim_end();
-        let written = format!("{head}{}", value.trim_end_matches(';'));
+        let value = text[from..name.end as usize].trim_end();
+        let written = format!("{head} {}", value.trim_end_matches(';').trim_start());
+        from = name.end as usize + 1;
         let lines = value.bytes().filter(|&byte| byte == b'\n').count() as u32;
         let named = Symbol {
             name: name.word.into(),
@@ -173,6 +211,10 @@ impl<'s> Words<'s> {
                         index = next;
                         continue;
                     }
+                    // In front of the name `<` compares nothing: `typedef Pick<(A < 3), B> row;`
+                    if !named {
+                        return Vec::new();
+                    }
                 }
                 "," if depth == 0 => {
                     if !named {
@@ -190,6 +232,7 @@ impl<'s> Words<'s> {
                     && (index + 1 == last
                         || self.assigns(index + 1)
                         || matches!(self.at(index + 1), "," | ";" | "[" | ":")
+                            && !self.operator(index + 1, "::")
                         // `case long(String), short(Character)`
                         || self.file_type == FileType::Swift && self.at(index + 1) == "(") =>
                 {

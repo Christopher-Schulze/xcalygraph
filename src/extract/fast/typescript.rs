@@ -6,8 +6,7 @@
 //! frozen TS/JS corpora.
 //!
 //! Coverage boundary: `.ts`/`.mts`/`.cts` and `.mjs`/`.js`/`.cjs` files skim;
-//! `.tsx` and `.jsx` with their elements; ambient module/global
-//! augmentations bail (their evidence walk is tree-based), and `capture_identities` bails like every fast extractor.
+//! `.tsx` and `.jsx` with their elements; `capture_identities` bails like every fast extractor.
 
 use crate::domain::facts;
 use crate::domain::facts::{
@@ -130,6 +129,9 @@ pub fn extract(
         is_ts,
         test_role: engine::js_test_role(path),
         has_module_syntax: false,
+        has_module_statement: false,
+        ambient: Vec::new(),
+        in_ambient: false,
         jsx,
         has_element: false,
         has_complex_export: false,
@@ -152,7 +154,6 @@ pub fn extract(
         lifted: false,
         long_paths: 0,
         declarator_value: usize::MAX,
-        unsupported: std::cell::Cell::new(false),
         suites: Vec::new(),
         named_functions: Vec::new(),
         hook_calls: Vec::new(),
@@ -171,9 +172,6 @@ pub fn extract(
                 .map(|token| token.start),
         );
         return None;
-    }
-    if !skim.unsupported.get() {
-        gate("assembly");
     }
     let mut parsed = skim.assemble(hooks)?;
     if capture_sql {
@@ -220,9 +218,8 @@ fn bracket_pairs(tokens: &[Token], source: &[u8]) -> Option<Vec<u32>> {
     stack.is_empty().then_some(pairs)
 }
 
-/// Token sequences the grammar reads differently from the language: a line break after these
-/// keywords turns them into names, dots of one operator stand apart, or a number runs into the
-/// next word.
+/// Token sequences that are no part of the language: dots of one operator stand apart, or a number
+/// runs into the next word.
 fn refused_tokens(tokens: &[Token], source: &[u8]) -> bool {
     let text = |token: &Token| &source[token.start as usize..token.end as usize];
     let mut previous: Option<&Token> = None;
@@ -249,9 +246,7 @@ fn refused_tokens(tokens: &[Token], source: &[u8]) -> bool {
                 && !text(last).starts_with(b"0X")
                 && matches!(text(last).last(), Some(b'e' | b'E'))
                 && (last.end != token.start || !matches!(text(token), b"+" | b"-"));
-            if exponent
-                || dots && last.end != token.start
-                || last.kind == Tok::Word
+            if last.kind == Tok::Word
                     && token.line > last.line
                     && !member
                     // Before these the word is a name, never a modifier.
@@ -274,6 +269,12 @@ fn refused_tokens(tokens: &[Token], source: &[u8]) -> bool {
                             | b"override"
                             | b"abstract"
                     )
+            {
+                // The grammar takes the word for a name when a line ends behind it.
+                super::beyond_grammar();
+            }
+            if exponent
+                || dots && last.end != token.start
                 || matches!(last.kind, Tok::Number | Tok::Regex)
                     && last.end == token.start
                     && matches!(token.kind, Tok::Word | Tok::Number)
@@ -434,6 +435,8 @@ struct Frame {
     body_end: usize,
     /// Module name for namespace body frames (interface namespace paths).
     module_name: Option<String>,
+    /// Body of `declare global` or `declare module "x"`.
+    ambient: bool,
     /// Signature without a body: not a visibility stop (`function_signature`
     /// and `method_signature` are absent from the engine walk list).
     signature: bool,
@@ -643,6 +646,10 @@ struct Skim<'a> {
     matches: usize,
     is_ts: bool,
     test_role: bool,
+    /// The file imports or exports at its top.
+    has_module_statement: bool,
+    ambient: Vec<Ambient>,
+    in_ambient: bool,
     has_module_syntax: bool,
     /// `<` in front of a name opens an element and asserts no type.
     jsx: bool,
@@ -682,8 +689,6 @@ struct Skim<'a> {
     long_paths: usize,
     /// Start of the last declarator's value, where no comma expression is possible.
     declarator_value: usize,
-    /// Set while assembling when a fact needs the tree.
-    unsupported: std::cell::Cell<bool>,
     /// `describe` callbacks: (start, raw title).
     suites: Vec<(usize, String)>,
     /// Named function expressions: (start, name span).
@@ -1135,9 +1140,16 @@ impl<'a> Skim<'a> {
         self.frame_stack.len() == 1
     }
 
+    /// Statements here are children of `declare global` or `declare module "x"`.
+    fn at_ambient(&self) -> bool {
+        self.frames[self.current_frame()].ambient
+    }
+
     /// Statements here are children of the program or of a namespace body.
     fn at_module(&self) -> bool {
-        self.at_program() || self.frames[self.current_frame()].module_name.is_some()
+        self.at_program()
+            || self.at_ambient()
+            || self.frames[self.current_frame()].module_name.is_some()
     }
 
     fn push_frame(&mut self, kind: FrameKind, start: usize) -> usize {
@@ -1152,6 +1164,7 @@ impl<'a> Skim<'a> {
             body_start: 0,
             body_end: 0,
             module_name: None,
+            ambient: false,
             signature: false,
         });
         self.frame_stack.push(index);
@@ -1285,7 +1298,10 @@ impl<'a> Skim<'a> {
         };
         match self.text(head) {
             "new" | "function" | "class" | "async" => return Ok(None),
-            "import" => return Err(()),
+            "import" => {
+                super::beyond_grammar();
+                return Ok(None);
+            }
             _ => {}
         }
         let mut steps: Vec<(String, bool)> = vec![(self.text(head).to_owned(), false)];
@@ -1442,14 +1458,66 @@ impl<'a> Skim<'a> {
     }
 }
 
+/// `declare global { .. }` or `declare module "x" { .. }`, which adds to other files.
+struct Ambient {
+    start: usize,
+    end: usize,
+    /// The module as it is written, with its quotes.
+    module: Option<String>,
+    /// A statement of the file itself, without `export`.
+    direct: bool,
+    /// Its interfaces, in namespaces as well.
+    interfaces: Vec<usize>,
+    /// Nothing else stands in it: only then its interfaces extend those of other files.
+    complete: bool,
+    /// The lines of the statements of the block itself.
+    lines: Vec<u32>,
+}
+
+/// An interface of an ambient block: symbol, header and members.
+struct AmbientInterface {
+    start: usize,
+    index: u32,
+    header: String,
+    members: Option<String>,
+}
+
+impl AmbientInterface {
+    /// `None` when its members do not tell all of it.
+    fn state(
+        &self,
+        kind: SourceIdentityKind,
+        target: &str,
+        evidence: &mut Vec<SourceIdentity>,
+    ) -> Option<()> {
+        let members = self.members.clone()?;
+        for (kind, identity) in [
+            (SourceIdentityKind::InterfaceHeader, self.header.clone()),
+            (SourceIdentityKind::InterfaceMembers, members),
+            (kind, target.to_owned()),
+        ] {
+            evidence.push(SourceIdentity {
+                kind,
+                index: self.index,
+                identity,
+            });
+        }
+        Some(())
+    }
+}
+
 impl<'a> Skim<'a> {
     fn file(&mut self) -> SkimResult<()> {
-        // `/// <reference>` makes the file scope incomplete, which the engine proves on the tree.
-        if self.tokens.iter().any(|token| {
-            token.kind == Tok::LineComment
-                && self.text(token).starts_with("///")
-                && self.text(token).contains("<reference")
-        }) {
+        // Behind the first statement the block around the comment would decide.
+        let code = self
+            .tokens
+            .iter()
+            .position(|token| !Self::is_comment(token));
+        let code = code.unwrap_or(self.tokens.len());
+        if self.tokens[code..]
+            .iter()
+            .any(|token| self.is_reference(token))
+        {
             return Err(());
         }
         self.push_owner();
@@ -1459,6 +1527,15 @@ impl<'a> Skim<'a> {
         self.pop_frame(end);
         self.pop_owner();
         Ok(())
+    }
+
+    /// `/// <reference path="other.d.ts" />`: other files belong to the scope of this one.
+    fn is_reference(&self, token: &Token) -> bool {
+        token.kind == Tok::LineComment
+            && self
+                .text(token)
+                .strip_prefix("///")
+                .is_some_and(|directive| directive.trim_start().starts_with("<reference"))
     }
 
     fn parse_statements_until_eof(&mut self) -> SkimResult<()> {
@@ -1476,13 +1553,45 @@ impl<'a> Skim<'a> {
     fn parse_statements_in_block(&mut self) -> SkimResult<()> {
         while !self.at_eof() && !self.at_punct(b'}') {
             let before = self.pos;
+            let first = self.cursor();
             self.direct = true;
             self.parse_stmt()?;
             if self.pos == before {
                 return Err(());
             }
+            if self.in_ambient
+                && let Some(first) = first
+            {
+                self.note_ambient(first);
+            }
         }
         Ok(())
+    }
+
+    /// Notes the statement of an ambient block or of a namespace in it that starts at a token.
+    fn note_ambient(&mut self, first: usize) {
+        let frame = &self.frames[self.current_frame()];
+        if !frame.ambient && frame.module_name.is_none() {
+            return;
+        }
+        let global = self
+            .ambient
+            .last()
+            .is_some_and(|block| block.module.is_none());
+        let own = frame.ambient.then_some(self.tokens[first].line);
+        let first = match self.text(&self.tokens[first]) {
+            "export" if global => self.code_after(first),
+            _ => Some(first),
+        };
+        let word = first.map(|first| (self.text(&self.tokens[first]), self.tokens[first].start));
+        if let Some(block) = self.ambient.last_mut() {
+            block.lines.extend(own);
+            match word {
+                Some(("interface", start)) => block.interfaces.push(start as usize),
+                Some(("namespace", _)) if global => {}
+                _ => block.complete = false,
+            }
+        }
     }
 
     fn is_comment(token: &Token) -> bool {
@@ -1551,6 +1660,11 @@ impl<'a> Skim<'a> {
                     // The name `in2` is an operator and a number for the grammar.
                     super::beyond_grammar();
                 }
+                // A member named `in` begins behind the type in front of it.
+                if rest == Some("") && ends == Ends::Type {
+                    super::beyond_grammar();
+                    return false;
+                }
                 rest == Some("")
             }),
             _ => false,
@@ -1580,8 +1694,8 @@ impl<'a> Skim<'a> {
                 .filter(|token| Self::is_comment(token))?
                 .end as usize;
         }
-        self.refuse("comment behind a cut value", end);
-        None
+        super::beyond_grammar();
+        Some(end)
     }
 
     /// `scan_automatic_semicolon` of tree-sitter-javascript at byte `at`; `operators` tells
@@ -1664,17 +1778,8 @@ impl<'a> Skim<'a> {
         }
     }
 
-    /// Leaves the file to the engine once it is read.
-    fn refuse(&self, reason: &'static str, _at: usize) {
-        if !self.unsupported.replace(true) {
-            gate(reason);
-            #[cfg(test)]
-            LAST_BAIL.set(u32::try_from(_at).ok());
-        }
-    }
-
-    /// White space for the grammar's scanner; what it makes of other Unicode spaces and line
-    /// separators depends on the platform, so they leave the file to the engine.
+    /// White space for the grammar's scanner. What it makes of other Unicode spaces and line
+    /// separators depends on the platform.
     fn scanner_space(&self, at: usize) -> bool {
         match self.src.as_bytes().get(at) {
             Some(b' ' | b'\t'..=b'\r') => true,
@@ -1683,9 +1788,9 @@ impl<'a> Skim<'a> {
                     rest.starts_with(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
                 });
                 if foreign {
-                    self.refuse("foreign white space", at);
+                    super::beyond_grammar();
                 }
-                false
+                foreign
             }
             _ => false,
         }
@@ -1838,7 +1943,9 @@ impl<'a> Skim<'a> {
             }
         });
         match word {
-            Some("import") if self.at_program() && self.import_stmt_ahead() => {
+            Some("import")
+                if (self.at_program() || self.at_ambient()) && self.import_stmt_ahead() =>
+            {
                 self.parse_import_stmt()
             }
             Some("export") if self.at_module() => self.parse_export_stmt(),
@@ -2014,7 +2121,11 @@ impl<'a> Skim<'a> {
             "type" => self.parse_type_alias_stmt(ambient),
             "enum" => self.parse_enum_stmt(ambient),
             "namespace" => self.parse_namespace_stmt(ambient),
-            // `module X {}` is no `internal_module`; string modules augment other files.
+            // The older word for a namespace, for which the query has no pattern.
+            "module" => {
+                super::beyond_grammar();
+                self.parse_namespace_stmt(ambient)
+            }
             _ => Err(()),
         }
     }
@@ -2026,9 +2137,19 @@ impl<'a> Skim<'a> {
 
     /// Statement block, of the namespace `module_name` if given.
     fn parse_block_of(&mut self, module_name: Option<String>, operators: bool) -> SkimResult<()> {
+        self.parse_block_as(module_name, false, operators)
+    }
+
+    fn parse_block_as(
+        &mut self,
+        module_name: Option<String>,
+        ambient: bool,
+        operators: bool,
+    ) -> SkimResult<()> {
         let start = self.expect_punct(b'{')?.start as usize;
         let frame = self.push_frame(FrameKind::StatementBlock, start);
         self.frames[frame].module_name = module_name;
+        self.frames[frame].ambient = ambient;
         let brackets = std::mem::replace(&mut self.in_brackets, false);
         let for_init = std::mem::replace(&mut self.in_for_init, false);
         let nest = std::mem::replace(&mut self.nest_depth, 0);
@@ -4337,7 +4458,7 @@ impl<'a> Skim<'a> {
             let info = self.parse_type()?;
             // `x as a.b.C` is a member `C` of `x as a.b` for the grammar.
             if self.long_paths != paths {
-                return Err(());
+                super::beyond_grammar();
             }
             // A plain `as Name` (or predefined type) is the expression's declared type:
             // the engine query reads the same shapes, everything else stays untyped.
@@ -4695,7 +4816,7 @@ impl<'a> Skim<'a> {
                         && typescript::module_type_argument(&self.src.as_bytes()[arguments + 1..])
                             .is_none())
                 {
-                    return Err(());
+                    super::beyond_grammar();
                 }
                 // `Page<T>` without a call is an expression of its own.
                 if parsed
@@ -4731,11 +4852,12 @@ impl<'a> Skim<'a> {
                         && !self.peek_punct2(b')')
                         && self.slice(arguments, self.last_end).contains(',')
                     {
-                        return Err(());
+                        super::beyond_grammar();
+                    } else {
+                        start = group;
+                        operand = Some(std::mem::replace(&mut shape, Shape::Other));
+                        lifted = true;
                     }
-                    start = group;
-                    operand = Some(std::mem::replace(&mut shape, Shape::Other));
-                    lifted = true;
                 }
                 let call = self.finish_call(shape, start, object_end)?;
                 if let (Some(callee), Shape::Call { argc, .. }) = (operand, &call) {
@@ -6302,13 +6424,57 @@ impl<'a> Skim<'a> {
 
     fn parse_declare_stmt(&mut self) -> SkimResult<()> {
         let start = self.next_code()?.start as usize;
-        // `declare global` and `declare module "x"` augment other files.
+        if self.at_word("global") && self.peek_punct2(b'{') {
+            self.next_code()?;
+            return self.parse_ambient(start, None);
+        }
+        if self.at_word("module")
+            && self
+                .peek_code2()
+                .is_some_and(|name| matches!(name.kind, Tok::Str | Tok::Rune))
+        {
+            let start = self.next_code()?.start as usize;
+            let name = self.next_code()?;
+            let name = self.text(&name).to_owned();
+            return self.parse_ambient(start, Some(name));
+        }
         if !self.declaration_ahead() {
             return Err(());
         }
         self.wrappers.push(start);
         self.parse_declaration(true, true)?;
         self.wrappers.pop();
+        Ok(())
+    }
+
+    /// The body behind `declare global` or `declare module "x"`, which a module may lack.
+    fn parse_ambient(&mut self, start: usize, module: Option<String>) -> SkimResult<()> {
+        if self.in_ambient {
+            return Err(());
+        }
+        let bodiless = module.is_some() && !self.at_punct(b'{');
+        let at = self.ambient.len();
+        self.ambient.push(Ambient {
+            start,
+            end: self.last_end,
+            module,
+            direct: self.at_program() && self.wrappers.is_empty(),
+            interfaces: Vec::new(),
+            complete: !bodiless,
+            lines: Vec::new(),
+        });
+        if bodiless {
+            return self.end_bare_statement();
+        }
+        self.in_ambient = true;
+        let read = self.parse_block_as(None, true, false);
+        self.in_ambient = false;
+        read?;
+        self.ambient[at].end = self.last_end;
+        if self.ambient[at].lines == [self.line_at(start)] {
+            // The engine gives the only declaration on the line the comment above the block.
+            super::beyond_grammar();
+        }
         Ok(())
     }
 
@@ -6381,7 +6547,8 @@ impl<'a> Skim<'a> {
 
     fn parse_import_stmt(&mut self) -> SkimResult<()> {
         let keyword = self.next_code()?;
-        self.has_module_syntax = true;
+        self.has_module_syntax |= self.at_program();
+        self.has_module_statement |= self.at_program();
         let type_only = self.is_ts
             && self.at_word("type")
             && !self.peek_punct2(b',')
@@ -6400,6 +6567,9 @@ impl<'a> Skim<'a> {
             let mut more = true;
             if self.peek_word().is_some() {
                 let name = self.next_name()?;
+                if self.is_ts && self.eat_punct(b'=') {
+                    return self.parse_import_equals(&keyword, &name, type_only);
+                }
                 names.push((
                     "default".to_owned(),
                     Some(self.text(&name).to_owned()),
@@ -6444,10 +6614,45 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
+    /// `import fs = require("fs")` and `import Row = shop.Row` behind the sign.
+    fn parse_import_equals(
+        &mut self,
+        keyword: &Token,
+        name: &Token,
+        type_only: bool,
+    ) -> SkimResult<()> {
+        super::beyond_grammar();
+        if self.at_word("require") && self.peek_punct2(b'(') {
+            self.next_code()?;
+            self.next_code()?;
+            let spec = self.next_code()?;
+            let spec = self.unquoted(&spec)?;
+            self.expect_punct(b')')?;
+            self.imports.push(Import {
+                spec: spec.into(),
+                alias: Some(self.text(name).into()),
+                names: vec!["*".into()],
+                line: keyword.line,
+                reexport: false,
+                type_only,
+            });
+        } else {
+            self.next_name()?;
+            while self.eat_punct(b'.') {
+                self.next_name()?;
+            }
+        }
+        self.end_bare_statement()?;
+        self.import_statements
+            .push((keyword.start as usize, self.last_end));
+        Ok(())
+    }
+
     fn parse_export_stmt(&mut self) -> SkimResult<()> {
         let keyword = self.next_code()?;
         // Decorators before `export` belong to the export statement.
         let start = self.decorated.take().unwrap_or(keyword.start as usize);
+        self.has_module_statement |= self.at_program();
         if self.declaration_ahead() || self.at_word("declare") && self.peek2_is_word() {
             self.has_module_syntax |= self.at_program();
             self.wrappers.push(start);
@@ -6459,18 +6664,18 @@ impl<'a> Skim<'a> {
             self.wrappers.pop();
             return Ok(());
         }
-        if !self.at_program() {
+        if !self.at_program() && !self.at_ambient() {
             // A namespace lists its members; other exports there are left to the engine.
             if !self.at_punct(b'{') {
                 return Err(());
             }
             return self.parse_export_clause_or_star(keyword.line, false);
         }
-        self.has_module_syntax = true;
+        self.has_module_syntax |= self.at_program();
         if self.eat_word("default") {
             return self.parse_export_default(start, keyword.line);
         }
-        self.has_complex_export = true;
+        self.has_complex_export |= self.at_program();
         let type_only = self.is_ts && self.eat_word("type");
         self.parse_export_clause_or_star(keyword.line, type_only)
     }
@@ -6503,7 +6708,7 @@ impl<'a> Skim<'a> {
             self.wrappers.pop();
             return Ok(());
         }
-        self.has_complex_export = true;
+        self.has_complex_export |= self.at_program();
         let object = !self.is_ts && self.at_punct(b'{');
         if object {
             if self.default_object.is_some() {
@@ -6761,7 +6966,7 @@ impl<'a> Skim<'a> {
         ];
         let opaque = self.opaque.partition_point(|&byte| byte < start);
         if self.opaque.get(opaque).is_some_and(|&byte| byte < end) {
-            self.refuse("opaque text", start);
+            super::beyond_grammar();
         }
         let mut identity = node_kind.to_owned();
         let mut index = self
@@ -6861,7 +7066,7 @@ impl<'a> Skim<'a> {
                     && !self.trails_code(&self.tokens[before], expected)
                     && self.inner_comments.binary_search(&before).is_err()
                 {
-                    self.refuse("comment before a separator", token.start as usize);
+                    super::beyond_grammar();
                 }
                 break;
             }
@@ -6988,7 +7193,7 @@ impl<'a> Skim<'a> {
             .take_while(|token| token.line + self.newlines(token) + 1 >= line)
             .any(|token| Self::is_comment(token) && !self.trails_code(token, line));
         if commented {
-            self.refuse("comment beside a decorated line", def.start);
+            super::beyond_grammar();
         }
         None
     }
@@ -7335,6 +7540,7 @@ impl<'a> Skim<'a> {
         };
         let mut symbols: Vec<crate::domain::facts::Symbol> = Vec::with_capacity(defs.len());
         let mut source_identities: Vec<SourceIdentity> = Vec::new();
+        let mut ambient_interfaces: Vec<AmbientInterface> = Vec::new();
         let mut stack: Vec<usize> = Vec::new();
         for (index, def) in defs.iter().enumerate() {
             let (start, _) = ranges[index];
@@ -7411,6 +7617,7 @@ impl<'a> Skim<'a> {
                 && let Some(block) = def.block_frame.map(|frame| &self.frames[frame])
                 && block.kind == FrameKind::StatementBlock
                 && block.module_name.is_none()
+                && !block.ambient
                 && let Ok(index) = u32::try_from(symbol_index)
             {
                 source_identities.push(SourceIdentity {
@@ -7462,6 +7669,28 @@ impl<'a> Skim<'a> {
                         ),
                     });
                 }
+            }
+            let ambient = |block: &Ambient| block.interfaces.contains(&def.start);
+            if kind == SymKind::Iface
+                && self.ambient.iter().any(ambient)
+                && let Ok(index) = u32::try_from(symbol_index)
+            {
+                let members = self
+                    .iface_members
+                    .iter()
+                    .find(|(start, _)| *start == def.start)
+                    .and_then(|(_, members)| self.interface_member_identity(members));
+                ambient_interfaces.push(AmbientInterface {
+                    start: def.start,
+                    index,
+                    header: self.signature_identity(
+                        def.node_kind,
+                        def.start,
+                        def.body_start.unwrap_or(def.end),
+                        None,
+                    ),
+                    members,
+                });
             }
             if kind == SymKind::Iface
                 && self.is_ts
@@ -7618,11 +7847,27 @@ impl<'a> Skim<'a> {
                 index: 0,
                 identity: module_syntax.to_owned(),
             });
+            let scope = self.scope(
+                &ambient_interfaces,
+                &ranges,
+                &mut symbols,
+                &mut source_identities,
+            );
             source_identities.push(SourceIdentity {
                 kind: SourceIdentityKind::TypeScriptScope,
                 index: 0,
-                identity: "clear".to_owned(),
+                identity: scope.to_owned(),
             });
+            let globals = self.ambient.iter().any(|block| block.module.is_none());
+            if globals {
+                let proven = module_syntax != "declaration"
+                    && self.global_evidence(&ambient_interfaces, &mut source_identities);
+                source_identities.push(SourceIdentity {
+                    kind: SourceIdentityKind::TypeScriptGlobalAugmentationScope,
+                    index: 0,
+                    identity: if proven { "complete" } else { "unproven" }.to_owned(),
+                });
+            }
             if self.has_complex_export {
                 source_identities.push(SourceIdentity {
                     kind: SourceIdentityKind::TypeScriptComplexExports,
@@ -7630,9 +7875,6 @@ impl<'a> Skim<'a> {
                     identity: "complex".to_owned(),
                 });
             }
-        }
-        if self.unsupported.get() {
-            return None;
         }
         source_identities.sort_unstable_by_key(|identity| (identity.kind, identity.index));
         let source_identities =
@@ -7659,6 +7901,111 @@ impl<'a> Skim<'a> {
             identities: Vec::new(),
             incomplete: false,
         })
+    }
+
+    /// What is known about the names that this file gives to other files.
+    fn scope(
+        &self,
+        interfaces: &[AmbientInterface],
+        ranges: &[(usize, usize)],
+        symbols: &mut [facts::Symbol],
+        identities: &mut Vec<SourceIdentity>,
+    ) -> &'static str {
+        if self.tokens.iter().any(|token| self.is_reference(token)) {
+            return "incomplete";
+        }
+        if self.ambient.is_empty() {
+            return "clear";
+        }
+        if let Some(evidence) = self.module_evidence(interfaces, symbols) {
+            for entry in evidence {
+                if entry.kind == SourceIdentityKind::TypeScriptAugmentation {
+                    symbols[entry.index as usize].flags |= facts::FLAG_TYPESCRIPT_AUGMENTATION;
+                }
+                identities.push(entry);
+            }
+            return "augmentations";
+        }
+        for (index, (symbol, range)) in (0u32..).zip(symbols.iter().zip(ranges)) {
+            let block = self
+                .ambient
+                .iter()
+                .find(|block| block.start <= range.0 && range.1 <= block.end);
+            if let Some(block) = block.filter(|_| symbol.parent.is_none()) {
+                identities.push(SourceIdentity {
+                    kind: SourceIdentityKind::TypeScriptAmbient,
+                    index,
+                    identity: block.module.as_ref().map_or_else(
+                        || "global".to_owned(),
+                        |module| format!("module:{}", module.trim_matches(['"', '\''])),
+                    ),
+                });
+            }
+        }
+        "augmentation"
+    }
+
+    /// `declare module "./other" { interface Row { .. } }`: the interfaces that extend those of
+    /// other files, or `None` if one block of the file does anything else.
+    fn module_evidence(
+        &self,
+        interfaces: &[AmbientInterface],
+        symbols: &[facts::Symbol],
+    ) -> Option<Vec<SourceIdentity>> {
+        if !self.has_module_statement {
+            return None;
+        }
+        let mut evidence = Vec::new();
+        for block in &self.ambient {
+            let written = block.module.as_ref()?;
+            let quote = written.chars().next()?;
+            let spec = written.strip_prefix(quote)?.strip_suffix(quote)?;
+            let relative = spec.starts_with("./") || spec.starts_with("../");
+            let plain = !spec.contains('\\') && !spec.chars().any(char::is_control);
+            if !(block.direct && block.complete && relative && plain) {
+                return None;
+            }
+            for &start in &block.interfaces {
+                let found = interfaces.iter().find(|found| found.start == start)?;
+                symbols[found.index as usize]
+                    .parent
+                    .is_none()
+                    .then_some(())?;
+                found.state(
+                    SourceIdentityKind::TypeScriptAugmentation,
+                    spec,
+                    &mut evidence,
+                )?;
+            }
+        }
+        (!evidence.is_empty()).then_some(evidence)
+    }
+
+    /// States the interfaces of every `declare global`, if these hold nothing else.
+    fn global_evidence(
+        &self,
+        interfaces: &[AmbientInterface],
+        identities: &mut Vec<SourceIdentity>,
+    ) -> bool {
+        let mut evidence = Vec::new();
+        for block in self.ambient.iter().filter(|block| block.module.is_none()) {
+            let stated = block.complete
+                && block.interfaces.iter().all(|&start| {
+                    interfaces
+                        .iter()
+                        .find(|found| found.start == start)
+                        .and_then(|found| {
+                            let kind = SourceIdentityKind::TypeScriptGlobalAugmentation;
+                            found.state(kind, "global", &mut evidence)
+                        })
+                        .is_some()
+                });
+            if !stated {
+                return false;
+            }
+        }
+        identities.append(&mut evidence);
+        true
     }
 
     fn interface_member_identity(&self, members: &[IfaceMember]) -> Option<String> {
@@ -7691,7 +8038,7 @@ impl<'a> Skim<'a> {
                         Some((value, _)) if matches!(value.as_str(), "string" | "number" | "boolean")
                     );
                     if *tag == 'p' && simple && self.has_comment(span.0, span.1) {
-                        self.refuse("comment in an interface member", span.0);
+                        super::beyond_grammar();
                     }
                     let (kind, value) = if *tag == 'p' {
                         let value = match value {

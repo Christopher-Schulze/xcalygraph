@@ -50,7 +50,11 @@ pub(super) fn flags(definition: &Definition, _context: &FileContext) -> u8 {
     let callable = matches!(definition.kind, SymKind::Fn | SymKind::Method);
     let body = definition.text.contains('{');
     let mut flags = 0;
-    if callable && !body {
+    // `extern int limit;` names a variable that another line defines.
+    let elsewhere = definition.kind == SymKind::Var
+        && definition.text.starts_with("extern ")
+        && !definition.text.contains('=');
+    if callable && !body || elsewhere {
         flags |= FLAG_DECLARATION;
     }
     if definition.kind == SymKind::Fn && definition.name == "main" && body {
@@ -76,9 +80,19 @@ pub(super) fn flags(definition: &Definition, _context: &FileContext) -> u8 {
 
 /// `#include "a/b.h"` -> spec `a/b.h`; `#include <a/b.h>` -> spec `sys:a/b.h` (searched in include
 /// directories only); Objective-C `#import` alike.
-pub(super) fn include_import(text: &str, line: u32, _reexport: bool) -> Vec<Import> {
+pub(in crate::extract) fn include_import(text: &str, line: u32, _reexport: bool) -> Vec<Import> {
     let text = text.trim();
-    let spec = if let Some(system) = text.strip_prefix('<') {
+    let spec = if let Some(module) = text.strip_prefix("@import") {
+        if !module.starts_with(char::is_whitespace) {
+            return Vec::new();
+        }
+        // `@import Kit;` stands for the header of the whole module, `@import Kit.Row;` for one.
+        let path = module.trim_end_matches(';').trim().replace('.', "/");
+        match path.contains('/') {
+            true => format!("sys:{path}.h"),
+            false => format!("sys:{path}/{path}.h"),
+        }
+    } else if let Some(system) = text.strip_prefix('<') {
         format!("sys:{}", system.trim_end_matches('>'))
     } else {
         text.trim_matches('"').to_owned()

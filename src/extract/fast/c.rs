@@ -188,6 +188,7 @@ fn read(
         strange: 0,
         misreads: Vec::new(),
         doubtful: None,
+        templates: FastMap::default(),
         no_template: FastSet::default(),
         defs: Vec::new(),
         emitted: Vec::new(),
@@ -318,6 +319,8 @@ fn class_of(word: &str, cpp: bool, objc: bool) -> Class {
 
 /// `MEM_STATIC`, `_unused_`: written like a macro.
 fn is_macro_like(word: &str) -> bool {
+    // `$DESCRIPTOR` of VMS
+    let word = word.trim_start_matches('$');
     word.starts_with('_')
         || word.len() > 2
             && word
@@ -460,6 +463,8 @@ struct Skim<'a> {
     current: Option<(String, Option<String>)>,
     /// The last `(name)` in front of a sign that could be a cast as well.
     doubtful: Option<usize>,
+    /// Where the template starts whose declaration starts at a token.
+    templates: FastMap<usize, usize>,
     /// Signs `<` that open no template arguments.
     no_template: FastSet<usize>,
     defs: Vec<RawDef>,
@@ -561,7 +566,7 @@ struct Specs {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wrap {
     Pointer,
-    /// The sign `^` of Objective-C, which the query does not look through.
+    /// The sign `^` of Objective-C.
     Block,
     Reference,
     /// `plain`: the parameters are bare words, which could be arguments as well. `first`: the
@@ -570,8 +575,7 @@ enum Wrap {
         plain: bool,
         first: Option<usize>,
     },
-    /// The bytes of the array with what it wraps.
-    Array(usize, usize),
+    Array,
     Parenthesis,
     Attribute,
 }
@@ -592,6 +596,47 @@ struct Declarator {
     core: Core,
     /// `T... rest`
     pack: bool,
+}
+
+/// What a declarator names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    Nothing,
+    Function,
+    Value,
+    /// A value that is called: `int (*run)(int)`.
+    Callable,
+}
+
+impl Declarator {
+    /// The layer next to the name decides: `int (*run)(int)` is a pointer. A name in brackets only
+    /// calls a macro as often as it declares.
+    fn named(&self) -> Named {
+        let mut layers = self.wraps.iter().filter(|wrap| **wrap != Wrap::Attribute);
+        if layers.clone().next() == Some(&Wrap::Parenthesis) || self.core == Core::Nothing {
+            return Named::Nothing;
+        }
+        let function = |wrap: &Wrap| matches!(wrap, Wrap::Function { .. });
+        let calls = self
+            .wraps
+            .iter()
+            .any(|wrap| function(wrap) || *wrap == Wrap::Block);
+        match layers.rfind(|wrap| **wrap != Wrap::Parenthesis) {
+            Some(nearest) if function(nearest) => Named::Function,
+            _ if calls => Named::Callable,
+            _ => Named::Value,
+        }
+    }
+
+    /// The token of the name of a value.
+    fn value(&self) -> Option<usize> {
+        match self.core {
+            Core::Name(name) if matches!(self.named(), Named::Value | Named::Callable) => {
+                Some(name)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -630,17 +675,6 @@ enum Mode {
     Parameter,
 }
 
-/// The part of the grammar that a declarator stands in; the query asks each for other shapes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Node {
-    /// With a body.
-    Definition,
-    Declaration,
-    /// In a class.
-    Field,
-}
-
-/// How a declared name starts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Init {
     Nothing,
@@ -1354,7 +1388,8 @@ impl<'a> Skim<'a> {
                 // The rest of the branch that the item stands in is left out. A condition with one
                 // branch is a guard around the file more often than not.
                 let around = open.last().map(|around| around.condition).ok_or(())?;
-                if self.plan.conditions[around].branches < 2 {
+                let condition = &self.plan.conditions[around];
+                if condition.branches < 2 && !condition.dead {
                     return Err(());
                 }
                 let end = self
@@ -1824,7 +1859,7 @@ impl<'a> Skim<'a> {
                     specs.typed = Some(self.certain(index));
                 }
                 Class::Qualifier => {
-                    specs.constant |= specs.is_static && word.starts_with("const");
+                    specs.constant |= word.starts_with("const");
                     if !matches!(
                         word,
                         "const"
@@ -2537,7 +2572,7 @@ impl<'a> Skim<'a> {
                 suffixes.push(Wrap::Attribute);
             } else if self.at("[") {
                 self.array_size()?;
-                suffixes.push(Wrap::Array(self.byte_of(start), self.end_before(self.pos)));
+                suffixes.push(Wrap::Array);
                 let ends = [";", "=", ","]
                     .iter()
                     .any(|sign| self.sign(self.pos + 1, sign));
@@ -2579,13 +2614,6 @@ impl<'a> Skim<'a> {
         }
         found.wraps.extend(suffixes.into_iter().rev());
         found.wraps.extend(inner);
-        if matches!(
-            found.wraps.as_slice(),
-            [Wrap::Pointer, Wrap::Pointer, .., Wrap::Block]
-        ) {
-            // `Row **(^next)(int);` is a function called `^next` to the query.
-            self.beyond();
-        }
         Ok(found)
     }
 
@@ -2658,7 +2686,10 @@ impl<'a> Skim<'a> {
         }
         let mut next = index + 1;
         if self.is_name(next) && self.sign(next + 1, "(") && self.on_new_line(next) {
-            return true;
+            // `row *rows` and `GUARDED_BY(lock);` on the next line
+            let shouts = is_macro_like(self.txt(next))
+                && !self.txt(next).bytes().any(|byte| byte.is_ascii_lowercase());
+            return is_macro_like(self.txt(index)) || !shouts;
         }
         if self.class(next) == Class::Attribute {
             // `internal __attribute((pure))` and `load(int id)`
@@ -2857,7 +2888,7 @@ impl<'a> Skim<'a> {
         let optional = self.cpp && !declared.pack && self.eat("=");
         let marked = matches!(
             declared.wraps.first(),
-            Some(Wrap::Pointer | Wrap::Function { .. } | Wrap::Array(..))
+            Some(Wrap::Pointer | Wrap::Function { .. } | Wrap::Array)
         );
         if optional && marked && declared.core == Core::Nothing {
             // `int * = nullptr`
@@ -2869,8 +2900,8 @@ impl<'a> Skim<'a> {
         } else if optional {
             self.assignment()?;
         }
-        if !optional && !declared.pack {
-            self.bind_declared(start, typed, &declared, true);
+        if !declared.pack {
+            self.bind_declared(start, typed, &declared);
         }
         let bare = !typed.certain
             && typed.start == start
@@ -3062,31 +3093,6 @@ impl<'a> Skim<'a> {
 
 /// Facts of declarations.
 impl<'a> Skim<'a> {
-    /// The name that a declarator reaches through all its layers, the way the engine unwraps them:
-    /// its text and byte, and whether it is a function.
-    fn reached(&self, declared: &Declarator) -> Option<(String, usize, bool)> {
-        let mut function = false;
-        for wrap in &declared.wraps {
-            match *wrap {
-                Wrap::Function { .. } => function = true,
-                Wrap::Block => return None,
-                // The engine stops at an array and takes all of `a[3]` for the name.
-                Wrap::Array(from, to) => {
-                    return Some((self.text.get(from..to)?.to_owned(), from, function));
-                }
-                _ => {}
-            }
-        }
-        match declared.core {
-            Core::Name(name) => Some((self.txt(name).to_owned(), self.byte_of(name), function)),
-            Core::Path(path) => {
-                let (text, byte) = self.path_name(path);
-                Some((text, byte, function))
-            }
-            Core::Nothing | Core::Other => None,
-        }
-    }
-
     /// Text and byte of the last name of a path.
     fn path_name(&self, path: Path) -> (String, usize) {
         let from = if path.last == Last::Destructor {
@@ -3102,61 +3108,29 @@ impl<'a> Skim<'a> {
         let Core::Path(path) = declared.core else {
             return None;
         };
-        let (from, to) = path.scope?;
-        if self.sign(path.start, "::") {
-            return Some(engine::type_name(self.slice(from, to)));
-        }
+        let (_, to) = path.scope?;
         let scopes: Vec<&str> = self
             .slice(path.start, to)
             .split("::")
             .map(str::trim)
+            .filter(|scope| !scope.is_empty())
             .collect();
         Some(scopes.join("::"))
     }
 
-    /// Name and byte of the function that a declarator declares, for the patterns of the query.
-    fn function_name(&self, declared: &Declarator, node: Node) -> Option<(String, usize)> {
-        let wraps = declared.wraps.as_slice();
-        let marks = |wrap: &Wrap| matches!(wrap, Wrap::Pointer | Wrap::Reference);
-        let function = |wrap: &Wrap| matches!(wrap, Wrap::Function { .. });
-        // Any chain of stars and signs `&`; one of them is enough in front of a body.
-        let chain = match wraps {
-            [first, ..] if node == Node::Definition => marks(first),
-            [first, second, ..] => marks(first) && marks(second),
-            _ => false,
-        };
-        if chain {
-            return self
-                .reached(declared)
-                .filter(|&(_, _, function)| function)
-                .map(|(name, byte, _)| (name, byte));
+    /// Name and byte of the function that a declarator declares. `member`: in a class.
+    fn function_name(&self, declared: &Declarator, member: bool) -> Option<(String, usize)> {
+        if declared.named() != Named::Function {
+            return None;
         }
-        let (marked, parenthesis) = match wraps {
-            [first] if function(first) => (false, false),
-            [first, Wrap::Parenthesis] if function(first) => (false, true),
-            [mark, first] if marks(mark) && function(first) => (true, false),
-            [Wrap::Pointer, first, Wrap::Parenthesis] if function(first) => (true, true),
-            _ => return None,
-        };
         match declared.core {
-            Core::Name(name) if !(parenthesis && node == Node::Field) => {
-                Some((self.txt(name).to_owned(), self.byte_of(name)))
-            }
-            Core::Path(path) if !parenthesis => {
-                let leading = self.sign(path.start, "::");
-                let known = match (path.last, path.levels) {
-                    (Last::Operator, 0) => true,
-                    _ if node == Node::Field || path.scope.is_none() => false,
-                    (Last::Name, 1) => true,
-                    (Last::Operator, 1) => !marked,
-                    (Last::Name, 2) => node == Node::Definition && !leading,
-                    (Last::Operator, 2) => node == Node::Definition,
-                    (Last::Destructor, 1) => node == Node::Definition,
-                    _ => false,
-                };
-                known.then(|| self.path_name(path))
-            }
-            _ => None,
+            Core::Name(name) => Some((self.txt(name).to_owned(), self.byte_of(name))),
+            Core::Path(path) => match path.last {
+                Last::Cast => None,
+                Last::Template if member => None,
+                _ => Some(self.path_name(path)),
+            },
+            Core::Nothing | Core::Other => None,
         }
     }
 
@@ -3165,34 +3139,13 @@ impl<'a> Skim<'a> {
             .unwrap_or_else(|| facts::PATTERN_BINDING.to_owned())
     }
 
-    /// The name that a declarator binds to a value, or `None` for functions and arrays.
-    fn bound(&self, declared: &Declarator) -> Option<String> {
-        match (declared.wraps.as_slice(), declared.core) {
-            ([] | [Wrap::Pointer | Wrap::Reference], Core::Name(name)) => {
-                Some(self.txt(name).to_owned())
-            }
-            (
-                [
-                    Wrap::Pointer | Wrap::Reference,
-                    Wrap::Pointer | Wrap::Reference,
-                    ..,
-                ],
-                _,
-            ) => self
-                .reached(declared)
-                .filter(|&(_, _, function)| !function)
-                .map(|(name, _, _)| name),
-            _ => None,
-        }
-    }
-
-    /// Binds the name of a declarator to its type. A later one of the same declaration replaces it,
-    /// so `first` tells whether this one is the first.
-    fn bind_declared(&mut self, start: usize, typed: Typed, declared: &Declarator, first: bool) {
-        let Some(name) = self.bound(declared) else {
+    /// Binds the name of a declarator to its type.
+    fn bind_declared(&mut self, start: usize, typed: Typed, declared: &Declarator) {
+        let Some(name) = declared.value() else {
             return;
         };
         let type_name = match typed.base {
+            _ if declared.named() == Named::Callable => facts::PATTERN_BINDING.to_owned(),
             Base::Conforms(protocol) if declared.wraps.is_empty() => {
                 self.type_text(protocol, protocol + 1)
             }
@@ -3202,24 +3155,35 @@ impl<'a> Skim<'a> {
             }
             _ => self.type_text(typed.start, typed.end),
         };
-        self.bind(start, name, type_name, first);
+        self.bind(start, name, type_name);
     }
 
-    fn bind(&mut self, start: usize, name: String, type_name: String, first: bool) {
-        let position = self.byte_of(start);
-        if !first {
-            let known = self
-                .bindings
-                .iter()
-                .rposition(|known| known.position == position);
-            if let Some(known) = known {
-                self.bindings.remove(known);
-            }
-        }
+    /// Notes a member that holds a value.
+    fn field_declared(&mut self, typed: Typed, declared: &Declarator) {
+        let Some(name) = declared.value() else {
+            return;
+        };
+        let (from, to) = match typed.base {
+            Base::Conforms(protocol) if declared.wraps.is_empty() => (protocol, protocol + 1),
+            _ => (typed.start, typed.end),
+        };
+        let type_name = if declared.named() == Named::Callable {
+            String::new()
+        } else {
+            engine::field_type(self.path, self.slice(from, to))
+        };
+        self.fields.push(RawField {
+            position: self.byte_of(name),
+            name: self.txt(name).to_owned(),
+            type_name,
+        });
+    }
+
+    fn bind(&mut self, start: usize, name: usize, type_name: String) {
         self.bindings.push(RawBinding {
-            position,
+            position: self.byte_of(start),
             line: self.tok(start).line,
-            name,
+            name: self.txt(name).to_owned(),
             type_name,
         });
     }
@@ -3247,8 +3211,33 @@ impl<'a> Skim<'a> {
         });
     }
 
-    /// The comments above the item that ends in front of the current token.
+    /// The comments above an item, or above what it is the first part of: a template, or the
+    /// declaration `struct row { .. } first;`.
     fn doc_for(&self, start: usize, listed: bool) -> String {
+        let mut start = start;
+        loop {
+            let doc = self.own_doc(start, listed);
+            if !doc.is_empty() {
+                return doc;
+            }
+            let mut head = start;
+            while head > 0
+                && (matches!(self.class(head - 1), Class::Storage | Class::Qualifier)
+                    || self.word_is(head - 1, "typedef"))
+            {
+                head -= 1;
+            }
+            let around = match self.templates.get(&head) {
+                Some(&template) => template,
+                None if head < start => head,
+                None => return doc,
+            };
+            start = around;
+        }
+    }
+
+    /// The comments above the item that ends in front of the current token.
+    fn own_doc(&self, start: usize, listed: bool) -> String {
         // The comment of a friend stands above that word.
         let mut head = start;
         while head > 0
@@ -3344,7 +3333,6 @@ impl<'a> Skim<'a> {
     ) {
         let mut found: Option<(String, usize, SymKind)> = None;
         let mut owner = None;
-        let mut bound = false;
         let automatic = if self.cpp {
             self.slice(typed.start, typed.end) == "auto"
         } else {
@@ -3355,29 +3343,20 @@ impl<'a> Skim<'a> {
             let bare = declared.wraps.is_empty() && matches!(declared.core, Core::Name(_));
             if init == Init::Nothing
                 && !tested
-                && let Some((name, byte)) = self.function_name(declared, Node::Declaration)
+                && let Some((name, byte)) = self.function_name(declared, false)
             {
                 found = Some((name, byte, SymKind::Fn));
                 owner = self.stated_owner(declared).or(owner);
             }
-            let array = matches!(
-                declared.wraps.as_slice(),
-                [Wrap::Array(..)] | [Wrap::Array(..), Wrap::Array(..)]
-            );
-            if let Core::Name(name) = declared.core
-                && place == Place::Listed
-                && !tested
-                && (bare && (init != Init::Nothing || !self.cpp || self.objc)
-                    || array && init != Init::Nothing)
-            {
-                found = Some((self.txt(name).to_owned(), self.byte_of(name), SymKind::Var));
-            }
-            if !automatic && self.bound(declared).is_some() {
-                self.bind_declared(start, typed, declared, !bound);
-                bound = true;
-            }
-            if self.cpp && typed.base == Base::Auto {
-                bound |= self.bind_automatic(start, declared, init, bound);
+            if let Some(name) = declared.value() {
+                if place != Place::Block {
+                    found = Some((self.txt(name).to_owned(), self.byte_of(name), SymKind::Var));
+                }
+                if !automatic {
+                    self.bind_declared(start, typed, declared);
+                } else if self.cpp && typed.base == Base::Auto {
+                    self.bind_automatic(start, declared, init);
+                }
             }
             // `Row row;`, `Row row(a, 3);` and `Row row = other;` construct one.
             let constructs = matches!(
@@ -3404,15 +3383,9 @@ impl<'a> Skim<'a> {
     }
 
     /// `auto row = Row(1);` and `auto *row = new Row;`
-    fn bind_automatic(
-        &mut self,
-        start: usize,
-        declared: &Declarator,
-        init: Init,
-        bound: bool,
-    ) -> bool {
+    fn bind_automatic(&mut self, start: usize, declared: &Declarator, init: Init) {
         let Core::Name(name) = declared.core else {
-            return false;
+            return;
         };
         let type_name = match (init, declared.wraps.as_slice()) {
             (Init::Value(Shape::Call(callee)), [])
@@ -3423,10 +3396,9 @@ impl<'a> Skim<'a> {
                 engine::type_name(self.txt(callee))
             }
             (Init::Value(Shape::New(from, to)), [] | [Wrap::Pointer]) => self.type_text(from, to),
-            _ => return false,
+            _ => return,
         };
-        self.bind(start, self.txt(name).to_owned(), type_name, !bound);
-        true
+        self.bind(start, name, type_name);
     }
 }
 
@@ -3542,7 +3514,11 @@ impl<'a> Skim<'a> {
                 .iter()
                 .any(|wrap| matches!(wrap, Wrap::Block));
             if grouped && !typed.certain && !block && place == Place::Block {
-                return Err(());
+                // A product is no place to assign to: `Row &(*pick)(Key) = first;`
+                if !(self.at("=") && declared.named() == Named::Callable) {
+                    return Err(());
+                }
+                self.beyond();
             }
             if self.objc && place == Place::Block && !typed.certain && !block {
                 // `Row *(load)(void);` multiplies for the grammar.
@@ -3714,6 +3690,10 @@ impl<'a> Skim<'a> {
         if specs.convention && self.cpp && body.is_none() {
             self.beyond();
         }
+        if self.at(";") && matches!(declared.core, Core::Path(path) if path.levels > 1) {
+            // `void a::b::run() {};` has a list for a value to the grammar.
+            self.beyond();
+        }
         self.define_function(start, declared, body);
         Ok(())
     }
@@ -3724,7 +3704,7 @@ impl<'a> Skim<'a> {
     }
 
     fn define_function(&mut self, start: usize, declared: &Declarator, body: Option<usize>) {
-        let Some(name) = self.function_name(declared, Node::Definition) else {
+        let Some(name) = self.function_name(declared, false) else {
             return;
         };
         // `TEST_F(Fixture, name) {` calls the methods of its fixture.
@@ -3807,21 +3787,11 @@ impl<'a> Skim<'a> {
             if let Core::Name(name) = declared.core {
                 self.type_of(name);
             }
-            let named = match (declared.wraps.as_slice(), declared.core) {
-                ([] | [Wrap::Pointer | Wrap::Reference], Core::Name(name)) => {
-                    Some((self.txt(name).to_owned(), self.byte_of(name)))
-                }
-                (
-                    [
-                        Wrap::Pointer | Wrap::Reference,
-                        Wrap::Pointer | Wrap::Reference,
-                        ..,
-                    ],
-                    _,
-                ) => self.reached(&declared).map(|(name, byte, _)| (name, byte)),
-                _ => None,
-            };
-            found = named.or(found);
+            if let Core::Name(name) = declared.core
+                && declared.named() != Named::Nothing
+            {
+                found = Some((self.txt(name).to_owned(), self.byte_of(name)));
+            }
             self.attributes()?;
             while self.is_name(self.pos) && is_macro_like(self.txt(self.pos)) {
                 self.stray_macro()?;
@@ -3925,12 +3895,7 @@ impl<'a> Skim<'a> {
             plain.filter(|path| path.levels == 0 || path.levels == 1 && path.scope.is_some());
         if let Some(path) = named.filter(|_| opened) {
             let owner = path.scope.map(|(from, to)| self.slice(from, to).to_owned());
-            // The comment above `struct row { .. } a;` belongs to `a`.
-            let doc = if self.at(";") {
-                self.doc_for(start, false)
-            } else {
-                String::new()
-            };
+            let doc = self.doc_for(start, false);
             let name = self.path_name(path);
             self.define_at(start, name, kind, owner, Some(body), doc);
         }
@@ -4190,7 +4155,10 @@ impl<'a> Skim<'a> {
     /// Whether `friend` stands here, behind other words perhaps.
     fn befriends(&self) -> bool {
         let mut at = self.pos;
-        while matches!(self.class(at), Class::Storage | Class::Qualifier) {
+        // `API friend bool operator==(..)`
+        while matches!(self.class(at), Class::Storage | Class::Qualifier)
+            || self.is_name(at) && is_macro_like(self.txt(at))
+        {
             at += 1;
         }
         self.word_is(at, "friend")
@@ -4267,7 +4235,7 @@ impl<'a> Skim<'a> {
         let mut items: Vec<Declarator> = Vec::new();
         loop {
             let declared = self.declarator(Mode::Field)?;
-            let function = self.function_name(&declared, Node::Definition).is_some();
+            let function = self.function_name(&declared, true).is_some();
             // The grammar takes `= 0` for the value of a member.
             let opens = self.at("{") || self.at_word("try") || self.at_defaulted(false);
             if self.cpp && items.is_empty() && function && opens {
@@ -4318,23 +4286,12 @@ impl<'a> Skim<'a> {
 
     fn declare_fields(&mut self, start: usize, specs: &Specs, typed: Typed, items: &[Declarator]) {
         let mut found: Option<(String, usize, SymKind)> = None;
-        let mut field = None;
         for declared in items {
-            if let Some((name, byte)) = self
-                .function_name(declared, Node::Field)
-                .filter(|_| self.cpp)
-            {
+            if let Some((name, byte)) = self.function_name(declared, true).filter(|_| self.cpp) {
                 found = Some((name, byte, SymKind::Method));
             }
-            let single = matches!(
-                declared.wraps.as_slice(),
-                [] | [Wrap::Pointer] | [Wrap::Array(..)]
-            );
-            if let Core::Name(name) = declared.core
-                && self.cpp
-                && specs.is_static
-                && single
-            {
+            self.field_declared(typed, declared);
+            if let Some(name) = declared.value().filter(|_| self.cpp && specs.is_static) {
                 let kind = if specs.constant {
                     SymKind::Const
                 } else {
@@ -4342,22 +4299,6 @@ impl<'a> Skim<'a> {
                 };
                 found = Some((self.txt(name).to_owned(), self.byte_of(name), kind));
             }
-            let bound = match (declared.wraps.as_slice(), declared.core) {
-                ([Wrap::Array(..)], Core::Name(name)) if self.cpp => {
-                    Some(self.txt(name).to_owned())
-                }
-                // The query has no pattern for a member that is one reference.
-                ([Wrap::Reference], _) => None,
-                _ => self.bound(declared),
-            };
-            field = bound.or(field);
-        }
-        if let Some(name) = field {
-            self.fields.push(RawField {
-                position: self.byte_of(start),
-                name,
-                type_name: engine::field_type(self.path, self.slice(typed.start, typed.end)),
-            });
         }
         if let Some((name, byte, kind)) = found {
             let doc = self.doc_for(start, false);
@@ -4501,10 +4442,11 @@ impl<'a> Skim<'a> {
         };
         declared.wraps.push(function);
         if self.eat(";") {
-            if path.last == Last::Cast {
+            // `Row::~Row();` outside of the class is an expression.
+            if path.last == Last::Cast || path.last == Last::Destructor && path.scope.is_some() {
                 return Ok(());
             }
-            let Some(name) = self.function_name(&declared, Node::Declaration) else {
+            let Some(name) = self.function_name(&declared, false) else {
                 return Ok(());
             };
             let owner = self.stated_owner(&declared);
@@ -4651,6 +4593,7 @@ impl<'a> Skim<'a> {
 
     /// `template <typename T> ..`, `template class Row<int>;`
     fn template(&mut self, member: bool) -> Bail<()> {
+        let start = self.pos;
         self.pos += 1;
         if !self.at("<") {
             // The grammar knows this form for functions only and states nothing for it.
@@ -4674,6 +4617,7 @@ impl<'a> Skim<'a> {
         if self.at_word("requires") {
             self.requires_clause()?;
         }
+        self.templates.insert(self.pos, start);
         if self.at_word("template") {
             return self.deeper(|skim| skim.template(member));
         }
@@ -4962,9 +4906,9 @@ impl<'a> Skim<'a> {
                     return self.template(false);
                 }
             }
-            Class::Storage if self.stores_macro(start) => {
-                // `static DEFINE_MUTEX(lock);`
-                while self.class(self.pos) == Class::Storage {
+            Class::Storage | Class::Qualifier if self.stores_macro(start) => {
+                // `static DEFINE_MUTEX(lock);`, `const DESCRIPTOR(table, "a");`
+                while matches!(self.class(self.pos), Class::Storage | Class::Qualifier) {
                     self.pos += 1;
                 }
                 let name = self.pos;
@@ -5060,7 +5004,7 @@ impl<'a> Skim<'a> {
 
     fn stores_macro(&self, index: usize) -> bool {
         let mut at = index;
-        while self.class(at) == Class::Storage {
+        while matches!(self.class(at), Class::Storage | Class::Qualifier) {
             at += 1;
         }
         self.is_name(at) && is_macro_like(self.txt(at)) && self.sign(at + 1, "(") && {
@@ -5105,7 +5049,11 @@ impl<'a> Skim<'a> {
         }
         // Outside of functions the grammar has no statement like `a + b;` or `a, b;`.
         if place != Place::Block && shape == Shape::Binary {
-            return Err(());
+            // `FLAG(int, limit, 0) + Verify();`: the macro ends in a value.
+            if !(is_macro_like(self.txt(start)) && self.sign(start + 1, "(")) {
+                return Err(());
+            }
+            self.beyond();
         }
         while place == Place::Block && self.eat(",") {
             self.assignment()?;
@@ -5183,6 +5131,8 @@ impl<'a> Skim<'a> {
                 "{" => Some(self.called_function(false)),
                 ":" if place != Place::Block && self.cpp => Some(self.constructor(false)),
                 "}" => Some(self.stray_macro()),
+                // `SUPPRESS_POP()` and `[[noreturn]] void stop();`
+                "[" if fresh && self.opens_attribute(behind) => Some(self.stray_macro()),
                 sign @ ("*" | "&" | "(" | "++" | "--" | "~" | "[")
                     if fresh && place == Place::Block && (self.objc || sign != "[") =>
                 {
@@ -5595,9 +5545,13 @@ impl<'a> Skim<'a> {
         if !(self.pos..close).any(|index| self.sign(index, ":")) {
             return Ok(false);
         }
+        let start = self.pos - 2;
         let range = |skim: &mut Self| {
-            skim.declared_type()?;
-            skim.declarator(Mode::Plain)?;
+            let (_, typed) = skim.declared_type()?;
+            let declared = skim.declarator(Mode::Plain)?;
+            if skim.slice(typed.start, typed.end) != "auto" {
+                skim.bind_declared(start, typed, &declared);
+            }
             skim.expect(":")?;
             if skim.at("{") {
                 skim.list().map(|_| ())
@@ -7035,7 +6989,12 @@ impl<'a> Skim<'a> {
     /// Definition text up to its body, or up to the first brace or line break, on one line.
     fn signature(&self, def: &RawDef, prefix: &str) -> String {
         let whole = self.text.get(def.start..def.end).unwrap_or_default();
+        let head;
         let raw = match def.body {
+            _ if def.kind == SymKind::Method && whole.starts_with(['-', '+']) => {
+                head = engine::method_header(whole);
+                &head
+            }
             Some(body) => self.text.get(def.start..body).unwrap_or_default(),
             None => whole.split(['{', '\n']).next().unwrap_or_default(),
         };
@@ -7056,13 +7015,6 @@ impl<'a> Skim<'a> {
             path: self.path,
             package: None,
         };
-        // The engine tells constructors by the extension, so a header has functions.
-        let implementation = self.path.rsplit('.').next().is_some_and(|extension| {
-            matches!(
-                extension,
-                "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal"
-            )
-        });
         let mut symbols: Vec<Symbol> = Vec::with_capacity(defs.len());
         let mut source_identities: Vec<SourceIdentity> = Vec::new();
         let mut stack: Vec<usize> = Vec::new();
@@ -7073,8 +7025,11 @@ impl<'a> Skim<'a> {
             let parent = stack.last().copied();
             stack.push(index);
             let of_type = parent.filter(|&parent| symbols[parent].kind().is_type());
+            // A C function between the methods of an Objective-C class is a function.
+            let c_function =
+                parent.is_some_and(|parent| symbols[parent].signature.starts_with('@'));
             let mut kind = match def.kind {
-                SymKind::Fn if of_type.is_some() => SymKind::Method,
+                SymKind::Fn if of_type.is_some() && !c_function => SymKind::Method,
                 kind => kind,
             };
             let owner = if def.owner.is_empty() {
@@ -7084,8 +7039,7 @@ impl<'a> Skim<'a> {
             } else {
                 def.owner.clone()
             };
-            if implementation
-                && kind == SymKind::Fn
+            if kind == SymKind::Fn
                 && !owner.is_empty()
                 && def.name == owner.rsplit("::").next().unwrap_or(&owner)
             {
@@ -7377,6 +7331,14 @@ mod differential_oracle {
 
     /// One text per area. The mutation test grows with the square of their length.
     const MATCH_FIXTURES: &[(&str, &str)] = &[
+        (
+            "declarators.c",
+            "typedef struct row row_t, *row_p;\ntypedef void (*done_f)(row_t *), *other;\n/* Doc. */\nstruct row { row_t *kids[4]; int grid[2][3], (*run)(int), last; } first, *head;\nstatic const char *const names[] = { \"a\" }, *title = \"b\";\nextern int shared; int (*pick(int a))(int) { return 0; }\nvoid f(row_t **all, char *text[3], int (*cb)(row_t *)) { row_t *stack[2], one; done_f d; cb(all[0]); }\n",
+        ),
+        (
+            "declarators.cpp",
+            "namespace a { struct Row { ~Row() {} Row& up_; Row list_[3]; int (*cb_)(int), n_; static int x, *y; }; }\nvoid a::b::C::f() { } int ::g() { return 1; }\n/// Doc.\ntemplate <class T>\nstruct Box { T* get(); } box;\n/// Load.\ntemplate <> int load<int>(Row r = Row(), int n = 3, const Row& o = kNone) { for (Row& i : r.all) { i.run(); } return n; }\nRow first, *second[2]; const int kMax = static_cast<int>(3); int Row::x = 1; int (*pick(int a))(int) { return 0; }\n",
+        ),
         (
             "heads.c",
             "// License.\n#include <a/b.h>\n#include \"c.h\"\n#define LIMIT 3 // why\n#define MAX(a, b) \\\n  ((a) > (b))\n/* A row. */\nstruct row { int id, *next; struct row **all; unsigned low : 3; int (*run)(int); char text[4]; };\ntypedef struct { int x; } point, *points;\ntypedef enum kind { ONE, TWO = 1 << 2, /* last */ THREE } kind_t;\nunion any { int i; float f; };\n/// Makes it.\nstatic inline struct row *make(const char *name, int n, ...) { return 0; }\nrow_t find(row_t *key, void (*done)(int)) { return *key; }\nint (*handler)(int) = run, count, total = 1;\nextern row_t first;\nstatic const row_t table[] = { { \"a\", run }, [1] = { .run = &go, .id = LIMIT } };\nint old(a, b) int a; row_t *b; { return a; }\n",

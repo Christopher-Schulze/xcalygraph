@@ -1,11 +1,11 @@
+sym 5-5 alias putter parent=- owner= pub flags=0 sig="typedef int (*putter)(store_t *, struct row)" doc=""
 sym 7-10 fn apply parent=- owner= priv flags=0 sig="static int apply(putter put, store_t *store)" doc=""
 sym 12-18 fn main parent=- owner= pub flags=2 sig="int main(void)" doc=""
 import 1 "sys:stdio.h" names= alias=- reexport=false
 import 2 "sys:stdlib.h" names= alias=- reexport=false
 import 3 "store/store.h" names= alias=- reexport=false
-ref 5 Type putter qualifier=- scope=-
-ref 5 Type row qualifier=- scope=-
-ref 5 Type store_t qualifier=- scope=-
+ref 5 Type row qualifier=- scope=putter
+ref 5 Type store_t qualifier=- scope=putter
 ref 7 Type putter qualifier=- scope=apply
 ref 7 Type store_t qualifier=- scope=apply
 ref 8 Type row qualifier=- scope=apply

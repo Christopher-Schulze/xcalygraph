@@ -25,7 +25,11 @@ fn builtin(name: &str) -> bool {
     super::c::builtin(name)
         || matches!(
             name,
-            "std"
+            "static_cast"
+                | "const_cast"
+                | "dynamic_cast"
+                | "reinterpret_cast"
+                | "std"
                 | "string"
                 | "string_view"
                 | "vector"

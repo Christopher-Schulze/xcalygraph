@@ -1,6 +1,7 @@
 sym 4-30 mod store parent=- owner= pub flags=0 sig="namespace store" doc=""
 sym 7-10 struct Row parent=store owner= pub flags=0 sig="struct Row" doc="A stored row."
 sym 13-17 class Repository parent=store owner= pub flags=0 sig="class Repository" doc="Reads rows by id."
+sym 15-15 method ~Repository parent=Repository owner=Repository pub flags=8 sig="virtual ~Repository() = default" doc=""
 sym 16-16 method find parent=Repository owner=Repository pub flags=8 sig="virtual const Row* find(int id) const = 0" doc=""
 sym 19-28 class MemoryRepository parent=store owner= pub flags=0 sig="class MemoryRepository : public Repository" doc=""
 sym 21-21 method find parent=MemoryRepository owner=MemoryRepository pub flags=8 sig="const Row* find(int id) const override" doc=""

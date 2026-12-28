@@ -426,3 +426,175 @@ fn cpp_calls_behind_several_scopes_reach_their_function() -> TestResult {
     assert!(card.contains("< run rows.cpp:7"), "{card}");
     Ok(())
 }
+
+/// Every name of a C declaration is a symbol or a member, whatever stands around it.
+#[test]
+fn c_declarators_name_everything() -> TestResult {
+    let root = support::exclusive_dir("c-declarators")?;
+    fs::write(
+        root.join("rows.c"),
+        "typedef struct row row_t, *row_p;\ntypedef void (*done_f)(row_t *);\n/* All rows. */\nstruct row { row_t *kids[4]; int width, height; } first;\nextern int shared;\nint shared = 1;\nstatic const char *const title = \"a\";\nint use(row_p row, done_f done) {\n  done(row->kids[0]);\n  return row->width + shared + title[0];\n}\n",
+    )?;
+    for (name, expected) in [
+        ("row_t", "alias row_t\ntypedef struct row row_t\n"),
+        ("row_p", "typedef struct row *row_p\n< use rows.c:8 uses"),
+        ("done_f", "< use rows.c:8 uses"),
+        (
+            "title",
+            "var title\nstatic const char *const title = \"a\"\n< use rows.c:10 uses",
+        ),
+        ("row.width", "field row.width"),
+        ("row.kids", "r use rows.c:9"),
+        ("row", "struct row\nstruct row\n// All rows."),
+    ] {
+        let card = answer(&root, &["show", name])?;
+        assert!(card.contains(expected), "{name}: {card}");
+    }
+    // A read means the definition, not the line with `extern`.
+    let card = answer(&root, &["show", "use"])?;
+    assert!(card.contains("> shared :6 uses"), "{card}");
+    Ok(())
+}
+
+/// Members behind a reference or in an array, and parameters with a default, have their type.
+#[test]
+fn cpp_receivers_have_their_declared_type() -> TestResult {
+    let root = support::exclusive_dir("cpp-receivers")?;
+    fs::write(
+        root.join("rows.cpp"),
+        "struct Row { void run(); void stop(); void load(); void move(); };\nstruct Tape { void run(); void stop(); void load(); void move(); };\nstruct Table {\n  Row& up_;\n  Row list_[3];\n  ~Table() { up_.run(); }\n  void go() { list_[0].stop(); for (Row& row : list_) { row.load(); } }\n};\nvoid use(Row& row = kNone, int limit = static_cast<int>(3)) { row.move(); }\n",
+    )?;
+    for (name, caller) in [
+        ("Row.run", "< Table::~Table rows.cpp:6"),
+        ("Row.stop", "< Table::go rows.cpp:7"),
+        ("Row.load", "< Table::go rows.cpp:7"),
+        ("Row.move", "< use rows.cpp:9"),
+    ] {
+        let card = answer(&root, &["show", name])?;
+        assert!(card.contains(caller), "{name}: {card}");
+    }
+    let card = answer(&root, &["show", "Tape.run"])?;
+    assert!(!card.contains("< "), "{card}");
+    // The arguments of a template are no further names of the type.
+    fs::write(
+        root.join("pick.cpp"),
+        "using Key = Pick<(kMax <= 32), Row,\n  std::string>;\ntypedef Pick<(kMax <= 32), Row, std::string> Name;\n",
+    )?;
+    let card = answer(&root, &["show", "std"])?;
+    assert!(!card.contains("pick.cpp"), "{card}");
+    Ok(())
+}
+
+/// Both branches of a condition may be meant; a class of the own file hides one of another file.
+#[test]
+fn c_branches_and_own_classes_are_told_apart() -> TestResult {
+    let root = support::exclusive_dir("c-branch-types")?;
+    fs::write(
+        root.join("net.c"),
+        "#ifdef WIN\nstruct conn { int handle; };\n#else\nstruct conn { int fd; };\n#endif\nint use(struct conn *c) { return c->fd; }\n",
+    )?;
+    let limiter =
+        "class Limiter { public: static int Max(); };\nint Limiter::Max() { return 1; }\n";
+    fs::write(
+        root.join("posix.cc"),
+        format!("{limiter}int posix() {{ return Limiter::Max(); }}\n"),
+    )?;
+    fs::write(
+        root.join("windows.cc"),
+        format!("{limiter}int windows() {{ return Limiter::Max(); }}\n"),
+    )?;
+    let card = answer(&root, &["show", "use"])?;
+    assert!(card.contains("> conn net.c:2 uses?"), "{card}");
+    assert!(card.contains("> conn :4 uses?"), "{card}");
+    let card = answer(&root, &["show", "posix"])?;
+    assert!(card.contains("> Limiter::Max posix.cc:2\n"), "{card}");
+    assert!(!card.contains("windows.cc"), "{card}");
+    Ok(())
+}
+
+/// One message is one call, with its whole selector; what C has between the methods is no member.
+#[test]
+fn objective_c_members_and_messages_are_whole() -> TestResult {
+    let root = support::exclusive_dir("objc-members")?;
+    fs::write(
+        root.join("Row.m"),
+        "static NSString *const kName = @\"x\";\ntypedef void (^Done)(int);\n@implementation Tape\n- (void)save { }\n@end\n@implementation Row {\n  Row *_next;\n}\nstatic int helper(int a) { return a; }\n- (void)add:(Row *)row\n         to:(int)place {\n  [_next save];\n}\n- (void)to:(int)place { }\n- (void)save { }\n- (void)run { [self add:self to:helper(1)]; [self log:kName, self, nil]; Done done; }\n- (void)log:(NSString *)text, ... { }\n@end\n",
+    )?;
+    for (name, expected) in [
+        (
+            "add",
+            "- (void)add:(Row *)row to:(int)place\n< Row.run Row.m:16",
+        ),
+        ("log", "< Row.run Row.m:16"),
+        (
+            "helper",
+            "fn helper\nstatic int helper(int a)\n< Row.run Row.m:16",
+        ),
+        ("kName", "< Row.run Row.m:16 uses"),
+        ("Done", "< Row.run Row.m:16 uses"),
+        ("Row._next", "field Row._next"),
+        ("Row.save", "< Row.add Row.m:12"),
+    ] {
+        let card = answer(&root, &["show", name])?;
+        assert!(card.contains(expected), "{name}: {card}");
+    }
+    let card = answer(&root, &["show", "to"])?;
+    assert!(!card.contains("< Row.run"), "{card}");
+    Ok(())
+}
+
+/// A macro may end in a value, stand in front of `friend` or hide in a block that no build reads.
+#[test]
+fn cpp_macros_around_declarations_leave_a_file_whole() -> TestResult {
+    let root = support::exclusive_dir("cpp-macro-rests")?;
+    for (name, text) in [
+        (
+            "flag.cpp",
+            "FLAG(int, limit, 0) + Verify();\nint kept_flag() { return 1; }\n",
+        ),
+        (
+            "friend.cpp",
+            "class V {\n  API friend bool operator==(V a, V b) { return true; }\n};\nint kept_friend() { return 1; }\n",
+        ),
+        (
+            "guard.cpp",
+            "INIT Row* rows\n    GUARDED_BY(Lock())\n        PT_GUARDED_BY(Lock()){nullptr};\nint kept_guard() { return 1; }\n",
+        ),
+        (
+            "dead.cpp",
+            "#if 0\nclass A { };\nTEST(A, b) {\n  ...\n}\n#endif\nint kept_dead() { return 1; }\n",
+        ),
+        (
+            "format.c",
+            "static inline const char * FORMAT_ARG(3)\nkept_format(int width) {\n  return 0;\n}\n",
+        ),
+        (
+            "call.c",
+            "static UINT __stdcall kept_call(void *arg) {\n  return 1;\n}\n",
+        ),
+    ] {
+        fs::write(root.join(name), text)?;
+        let stem = name.split('.').next().unwrap_or_default();
+        let card = answer(&root, &["show", &format!("kept_{stem}")])?;
+        assert!(card.contains(name), "{card}");
+        assert!(!card.contains("parse errors"), "{card}");
+    }
+    Ok(())
+}
+
+/// `import fs = require(..)` loads a module, `declare module` holds what it declares.
+#[test]
+fn typescript_import_equals_and_ambient_modules_are_read() -> TestResult {
+    let root = support::exclusive_dir("ts-import-equals")?;
+    fs::write(root.join("disk.ts"), "export function open(): void {}\n")?;
+    fs::write(
+        root.join("run.ts"),
+        "import disk = require(\"./disk\");\nexport function start() { disk.open(); }\ndeclare module \"shop\" {\n  export function load(key: string): void;\n}\n",
+    )?;
+    let card = answer(&root, &["show", "open"])?;
+    assert!(card.contains("< start run.ts:2"), "{card}");
+    let card = answer(&root, &["show", "load"])?;
+    assert!(card.contains("run.ts:4"), "{card}");
+    assert!(!card.contains("parse errors"), "{card}");
+    Ok(())
+}

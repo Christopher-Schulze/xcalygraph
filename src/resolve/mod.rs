@@ -107,7 +107,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 302;
+pub const RESOLVE_VERSION: u32 = 303;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2011,7 +2011,7 @@ impl<'a> Index<'a> {
         found
     }
 
-    /// Named types a Rust or TypeScript alias stands for.
+    /// Named types that an alias of Rust, TypeScript or a language of the C family stands for.
     fn alias_targets(&self, symbol: u32) -> Ids {
         let record = &self.symbols[symbol as usize];
         if record.kind != SymKind::Alias {
@@ -2020,6 +2020,15 @@ impl<'a> Index<'a> {
         let typescript = match self.file_type(record.file) {
             Some(FileType::Rust) => false,
             Some(FileType::TypeScript) => true,
+            // `typedef struct row row_t, *row_p;`
+            language if cfamily::is_cfamily(language) => {
+                let Some(_guard) = DepthGuard::enter() else {
+                    return Ids::new();
+                };
+                let mut targets = self.cpp_alias_targets(symbol);
+                targets.retain(|target| *target != symbol);
+                return targets;
+            }
             _ => return Ids::new(),
         };
         let Some(_guard) = DepthGuard::enter() else {
@@ -2694,7 +2703,7 @@ impl<'a> Index<'a> {
 
     fn cpp_alias_targets(&self, alias: u32) -> Ids {
         let symbol = &self.symbols[alias as usize];
-        if self.file_type(symbol.file) != Some(FileType::Cpp) {
+        if !cfamily::is_cfamily(self.file_type(symbol.file)) {
             return Ids::new();
         }
         let signature = symbol.signature.as_ref();
@@ -5398,6 +5407,48 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// The only candidate, or the declarations that the branches of one file have for a name.
+    fn pick_branches(&self, found: &[u32]) -> Outcome {
+        if self.branches(found) {
+            return Outcome::Targets(
+                found.iter().map(|&s| (s, Confidence::Inferred)).collect(),
+                Confidence::Inferred,
+            );
+        }
+        pick(found, Confidence::Exact)
+    }
+
+    /// `#if WIN` and `#else` each declare `struct row`: two types or values of one name side by
+    /// side in one file. The build decides which one counts.
+    fn branches(&self, found: &[u32]) -> bool {
+        let [first, rest @ ..] = found else {
+            return false;
+        };
+        let first = &self.symbols[*first as usize];
+        let conditional = matches!(
+            self.file_type(first.file),
+            Some(
+                FileType::C
+                    | FileType::Cpp
+                    | FileType::ObjC
+                    | FileType::Pascal
+                    | FileType::Swift
+                    | FileType::CSharp
+            )
+        );
+        conditional
+            && !rest.is_empty()
+            && !first.kind.is_callable()
+            && rest.iter().all(|&other| {
+                let other = &self.symbols[other as usize];
+                other.file == first.file
+                    && other.parent == first.parent
+                    && other.name == first.name
+                    && other.kind.is_type() == first.kind.is_type()
+                    && !other.kind.is_callable()
+            })
+    }
+
     /// Same-kind symbols in different files whose names carry a build constraint suffix
     /// (`_darwin`, `_linux`, `_windows`, `_unix`, `_other`, `_js`, `_wasm`, architectures).
     fn build_variants(&self, symbols: &[u32]) -> bool {
@@ -5703,6 +5754,12 @@ impl<'a> Index<'a> {
                 match candidate.kind {
                     SymKind::Class | SymKind::Struct => types.push((symbol, conf)),
                     SymKind::Alias => {
+                        // `Key key;` uses the alias, and constructs what it stands for unless
+                        // that is a pointer.
+                        types.push((symbol, conf));
+                        if candidate.signature.contains(['*', '(']) {
+                            continue;
+                        }
                         for target in self.cpp_alias_targets(symbol) {
                             let target_symbol = &self.symbols[target as usize];
                             if matches!(target_symbol.kind, SymKind::Class | SymKind::Struct) {
@@ -6700,7 +6757,7 @@ impl<'a> Index<'a> {
             {
                 return pick_members(self, same, Confidence::Exact, reference.arity);
             }
-            return pick(&same, Confidence::Exact);
+            return self.pick_branches(&same);
         }
         for &glob in &imports.globs {
             let found: Ids = self
@@ -6715,7 +6772,7 @@ impl<'a> Index<'a> {
                 {
                     return pick_members(self, found, Confidence::Exact, reference.arity);
                 }
-                return pick(&found, Confidence::Exact);
+                return self.pick_branches(&found);
             }
         }
         // PHP resolves an unqualified function in its current namespace first, then the
@@ -7162,6 +7219,7 @@ impl<'a> Index<'a> {
                 self.qualified_symbols(file, Some(imports), reference.scope, &path, name)
         {
             self.retain_named(file, reference.kind, &mut found);
+            self.retain_own_class(file, &path, &mut found);
             let found = match found.len() {
                 2.. if rust => self
                     .rust_impl_by_argument(qualifier, &found)
@@ -8065,7 +8123,7 @@ impl<'a> Index<'a> {
             .flatten()
         {
             Some((types, Confidence::Inferred))
-        } else if let Some(field) = jvm::has_implicit_this(self.file_type(file))
+        } else if let Some(field) = (objc || jvm::has_implicit_this(self.file_type(file)))
             .then(|| self.enclosing_field_type(file, scope, head))
             .flatten()
         {
@@ -10323,6 +10381,9 @@ fn pick_members(index: &Index, found: Ids, confidence: Confidence, arity: u8) ->
                 overload.max(confidence),
             );
         }
+    }
+    if index.branches(&found) {
+        return index.pick_branches(&found);
     }
     pick(&found, confidence)
 }
