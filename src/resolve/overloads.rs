@@ -221,6 +221,41 @@ impl Index<'_> {
         Some(Outcome::Targets(kept, confidence))
     }
 
+    /// The member `to` of `bind(row).to(..)`: the result of the method that `bind` was found to be
+    /// has it. The arguments chose that method, the name alone would leave its overloads.
+    pub(super) fn chained_member(
+        &self,
+        reference: &Ref,
+        before: u32,
+        confidence: Confidence,
+    ) -> Option<Outcome> {
+        let method = self.symbols.get(before as usize)?;
+        let (types, known) = if method.kind.is_type() {
+            (smallvec::smallvec![before], Confidence::Exact)
+        } else {
+            let result = *self.returns.get(&before)?;
+            if type_variables(&method.signature).contains(&result)
+                || colon_variables(&method.signature).contains(&result)
+                || is_variable(result)
+            {
+                return None;
+            }
+            let scope = before - self.base[method.file as usize];
+            self.resolve_type(method.file, None, Some(scope), result)?
+        };
+        let [class] = types.as_slice() else {
+            return None;
+        };
+        let members = self.members(*class, &reference.name);
+        if members.is_empty() {
+            return None;
+        }
+        let (members, overload) = self.overloads(&members, reference.arity);
+        let confidence = confidence.max(known).max(overload);
+        let targets: Targets = members.iter().map(|&member| (member, confidence)).collect();
+        Some(Outcome::Targets(targets, confidence))
+    }
+
     /// Whether a method takes this many arguments.
     pub(super) fn takes(&self, symbol: u32, arity: u8) -> bool {
         let counted = matches!(

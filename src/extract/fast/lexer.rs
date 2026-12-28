@@ -83,6 +83,8 @@ pub struct Lexer<'a> {
     /// Swift mode: nested block comments, `"""` multiline and `#`-raw
     /// strings, `\(`-interpolation split like Kotlin templates.
     sw: bool,
+    /// `$` is a letter of a name (Dart).
+    dollars: bool,
     /// Ruby mode: `#` comments, `=begin`/`=end` block comments, quoted
     /// strings with `#{}` interpolations split into segments, `%` literals
     /// and heredocs rejected as bad, `@`/`$` variables as words, newline
@@ -171,6 +173,7 @@ impl<'a> Lexer<'a> {
             java: false,
             kt: false,
             sw: false,
+            dollars: false,
             ready: None,
             el: false,
             prev: Prev::Start,
@@ -532,6 +535,14 @@ impl<'a> Lexer<'a> {
     pub fn new_java(src: &'a [u8]) -> Self {
         Lexer {
             java: true,
+            ..Lexer::new(src)
+        }
+    }
+
+    /// Dart: the plain scan with `$` in names.
+    pub fn new_dart(src: &'a [u8]) -> Self {
+        Lexer {
+            dollars: true,
             ..Lexer::new(src)
         }
     }
@@ -2143,12 +2154,12 @@ impl<'a> Iterator for Lexer<'a> {
                 _ if self.el && is_word_start(byte) => {
                     return Some(self.el_word(self.pos));
                 }
-                _ if is_word_start(byte) || (self.ts && byte == b'$') => {
+                _ if is_word_start(byte) || ((self.ts || self.dollars) && byte == b'$') => {
                     let start = self.pos;
                     let line = self.line;
                     self.pos += 1;
                     while let Some(&b) = self.src.get(self.pos) {
-                        if is_word_part(b) || ((self.ts || self.sw) && b == b'$') {
+                        if is_word_part(b) || ((self.ts || self.sw || self.dollars) && b == b'$') {
                             self.pos += 1;
                         } else {
                             break;

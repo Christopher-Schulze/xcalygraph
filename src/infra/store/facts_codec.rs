@@ -636,6 +636,8 @@ pub fn decode(decoder: &mut Decoder) -> DecodeResult<Facts> {
             | SourceIdentityKind::XamlParts
             | SourceIdentityKind::OtherNamespace
             | SourceIdentityKind::Registrations
+            | SourceIdentityKind::AnonymousBodies
+            | SourceIdentityKind::CallChains
             | SourceIdentityKind::PowerShellDeclarations
             | SourceIdentityKind::CommonJsExport => 1,
             SourceIdentityKind::CommonJsRequire

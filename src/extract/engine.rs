@@ -6433,12 +6433,131 @@ fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
     let raw = match body {
         _ if kind == SymKind::Method && raw.starts_with(['-', '+']) => &method_header(&raw),
         Some(_) => raw.as_ref(),
+        None if declares_without_body(path) => first_header(&raw),
         None => raw.split(['{', '\n']).next().unwrap_or_default(),
     };
     let text = normalized_header(raw, path.ends_with(".py") || path.ends_with(".pyi"));
     text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
         .trim_end_matches(" =")
         .to_owned()
+}
+
+/// Languages with declarations that have no body: methods of interfaces, abstract ones, prototypes.
+fn declares_without_body(path: &str) -> bool {
+    use crate::domain::filetype::{Ambiguous, Detection, FileType, detect};
+    matches!(
+        detect(path.rsplit('/').next().unwrap_or(path)),
+        // `.h` and `.m`.
+        Detection::Ambiguous(Ambiguous::Header | Ambiguous::M)
+            | Detection::Known(
+                FileType::C
+                    | FileType::Cpp
+                    | FileType::ObjC
+                    | FileType::CSharp
+                    | FileType::Dart
+                    | FileType::Groovy
+                    | FileType::Java
+                    | FileType::Kotlin
+                    | FileType::Php
+                    | FileType::Rust
+                    | FileType::Scala
+                    | FileType::Swift
+            )
+    )
+}
+
+/// The header of a declaration without a body: its annotations and the line behind them, up to a
+/// brace. A parameter list goes on over the ends of lines.
+pub(in crate::extract) fn first_header(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let line = || text.split(['{', '\n']).next().unwrap_or_default();
+    let closing = |open: usize| {
+        let mut depth = 0_usize;
+        let mut at = open;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(at + 1);
+                    }
+                }
+                b'"' => at = quoted(bytes, at)?,
+                _ => {}
+            }
+            at += 1;
+        }
+        None
+    };
+    let blank = |mut at: usize| {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        at
+    };
+    let mut at = 0;
+    loop {
+        let next = match bytes.get(at) {
+            Some(b'@') if !text[at..].starts_with("@interface") => {
+                let word = |byte: &u8| byte.is_ascii_alphanumeric() || b"_.:$".contains(byte);
+                let name = bytes[at + 1..].iter().take_while(|byte| word(byte)).count();
+                let mut end = at + 1 + name;
+                // `@Native<Int Function(Int)>()`
+                if bytes.get(end) == Some(&b'<') {
+                    let mut depth = 0_usize;
+                    let close = bytes[end..].iter().position(|&byte| {
+                        depth += usize::from(byte == b'<');
+                        depth -= usize::from(byte == b'>');
+                        depth == 0
+                    });
+                    end += close.map_or(0, |close| close + 1);
+                }
+                match bytes.get(end) {
+                    Some(b'(') => closing(end),
+                    _ => (name > 0).then_some(end),
+                }
+            }
+            Some(b'#') if bytes.get(at + 1) == Some(&b'[') => closing(at + 1),
+            Some(b'[') => closing(at),
+            _ => None,
+        };
+        let Some(next) = next.map(blank).filter(|&next| next < bytes.len()) else {
+            break;
+        };
+        at = next;
+    }
+    let (mut depth, mut value) = (0_usize, false);
+    while at < bytes.len() {
+        match bytes[at] {
+            b'(' | b'[' if !value => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => value = true,
+            b'{' | b'\n' if depth == 0 => return &text[..at],
+            b'"' => match quoted(bytes, at) {
+                Some(end) => at = end,
+                None => return line(),
+            },
+            _ => {}
+        }
+        at += 1;
+    }
+    if depth == 0 { text } else { line() }
+}
+
+/// The end quote of the string that starts at `open`, on the same line.
+fn quoted(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut at = open + 1;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 1,
+            b'"' => return Some(at),
+            b'\n' => return None,
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 /// The head of an Objective-C method, whose selector may stand on several lines.

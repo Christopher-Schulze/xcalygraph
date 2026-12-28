@@ -6,7 +6,10 @@ use super::constant_reads::Scopes;
 use super::engine::{Spans, type_name};
 use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
-use crate::domain::facts::{self, Binding, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind};
+use crate::domain::facts::{
+    self, Binding, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind, SourceIdentity,
+    SourceIdentityKind, SymKind,
+};
 use crate::domain::hash::{FastMap, FastSet};
 use crate::domain::name::Name;
 
@@ -49,7 +52,7 @@ impl<'t> std::ops::Deref for Words<'t> {
 }
 
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
-    let tokens: Vec<Token> = Lexer::new(source.as_bytes())
+    let tokens: Vec<Token> = Lexer::new_dart(source.as_bytes())
         .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
         .collect();
     let words = Words(TokenText {
@@ -58,6 +61,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     });
     words.combinators(facts);
     words.aliased_types(facts);
+    words.local_functions(spans, facts);
     let scopes = Scopes::new(spans);
     let elements = words.elements();
     let mut bindings: Vec<Binding> = Vec::new();
@@ -83,6 +87,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         }
     }
     words.fields(&scopes, facts);
+    words.indexed(&scopes, facts);
     for binding in bindings {
         let known = facts.bindings.iter().any(|known| {
             known.name == binding.name
@@ -104,6 +109,49 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
 }
 
 impl<'t> Words<'t> {
+    /// `void load() {}` in a block: each of two blocks can have a function of that name.
+    fn local_functions(&self, spans: &Spans, facts: &mut Facts) {
+        let mut locals = facts
+            .symbols
+            .iter()
+            .zip(spans)
+            .zip(0_u32..)
+            .filter(|((symbol, _), _)| symbol.kind() == SymKind::Fn && symbol.parent.is_some())
+            .map(|((_, &(start, _)), index)| (start, index))
+            .peekable();
+        if locals.peek().is_none() {
+            return;
+        }
+        // Per open brace its place and the functions that stand directly behind it.
+        let mut blocks: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut found: Vec<SourceIdentity> = Vec::new();
+        for (at, token) in self.tokens.iter().enumerate() {
+            while let Some((_, index)) = locals.next_if(|local| local.0 <= token.start as usize) {
+                if let Some((_, declared)) = blocks.last_mut() {
+                    declared.push(index);
+                }
+            }
+            match self.at(at) {
+                "{" => blocks.push((token.start, Vec::new())),
+                "}" => {
+                    let Some((start, declared)) = blocks.pop() else {
+                        continue;
+                    };
+                    let identity = format!("{}{start}:{}", facts::BLOCK_LOCAL, token.end);
+                    found.extend(declared.into_iter().map(|index| SourceIdentity {
+                        kind: SourceIdentityKind::Symbol,
+                        index,
+                        identity: identity.clone(),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        found.extend(facts.source_identities.take().map_or(Vec::new(), Vec::from));
+        found.sort_by_key(|identity| (identity.kind, identity.index));
+        facts.source_identities = (!found.is_empty()).then(|| found.into_boxed_slice());
+    }
+
     /// `http.Response`: the alias of an import stays with the type.
     fn aliased_types(&self, facts: &mut Facts) {
         let aliases: FastSet<Name> = facts
@@ -254,6 +302,89 @@ impl<'t> Words<'t> {
             return Some((path, false));
         }
         Some((format!("{}{path}", facts::TYPEOF_PREFIX), false))
+    }
+
+    /// `rows[0].sell()`, `stores[id]!.sell()`: the receiver states the type of an element, written
+    /// as the cast `(rows[] as Row)`. A name counts in the class that declares it, a path
+    /// (`shop.rows[0]`) by its last name when the whole file agrees on it.
+    fn indexed(&self, scopes: &Scopes<'_>, facts: &mut Facts) {
+        const ANYWHERE: Option<u32> = Some(u32::MAX);
+        if !facts.refs.iter().any(|call| indexed_path(call).is_some()) {
+            return;
+        }
+        let symbols = &facts.symbols;
+        let class_of = |mut scope: Option<u32>| {
+            while let Some(symbol) = scope.and_then(|index| symbols.get(index as usize)) {
+                if symbol.kind().is_type() {
+                    break;
+                }
+                scope = symbol.parent;
+            }
+            scope
+        };
+        let mut held: FastMap<(Option<u32>, &str), Option<String>> = FastMap::default();
+        for at in 1..self.tokens.len() {
+            let (name, element) = match self.at(at) {
+                "<" if matches!(self.at(at - 1), "List" | "Map") => {
+                    let Some(end) = self.behind_types(at) else {
+                        continue;
+                    };
+                    let name = end + usize::from(self.at(end) == "?");
+                    let name = name + usize::from(self.at(name) == "get");
+                    (name, self.last_type(at, end).map(type_name))
+                }
+                // A variable of unknown type hides one of that name.
+                "final" | "var" if self.at(at + 2) == "=" => (at + 1, None),
+                _ => continue,
+            };
+            if !self.is_word(name) {
+                continue;
+            }
+            let class = class_of(scopes.at(self.tokens[name].start as usize));
+            for place in [class, ANYWHERE] {
+                held.entry((place, self.at(name)))
+                    .and_modify(|known| {
+                        if *known != element {
+                            *known = None;
+                        }
+                    })
+                    .or_insert_with(|| element.clone());
+            }
+        }
+        for call in &mut facts.refs {
+            let Some(path) = indexed_path(call) else {
+                continue;
+            };
+            let path = path.strip_prefix("this.").unwrap_or(path);
+            let element = match path.rsplit_once('.') {
+                Some((_, last)) => held.get(&(ANYWHERE, last)),
+                None => held
+                    .get(&(class_of(call.scope), path))
+                    .or_else(|| held.get(&(None, path))),
+            };
+            let stated = element
+                .and_then(Option::as_ref)
+                .map(|element| format!("({path}[] as {element})"));
+            if let Some(stated) = stated {
+                call.qualifier = Some(stated.into());
+            }
+        }
+    }
+
+    /// The last type argument of the group `open..end`: the value of a map, the element of a list.
+    fn last_type(&self, open: usize, end: usize) -> Option<&'t str> {
+        let mut depth = 0_i32;
+        let mut from = open + 1;
+        for index in open + 1..end - 1 {
+            match self.at(index) {
+                "<" | "(" | "[" => depth += 1,
+                ">" | ")" | "]" => depth -= 1,
+                "," if depth == 0 => from = index + 1,
+                _ => {}
+            }
+        }
+        let (first, last) = (self.tokens.get(from)?, self.tokens.get(end - 2)?);
+        self.text.get(first.start as usize..last.end as usize)
     }
 
     /// The type at `start` and the index behind it.
@@ -487,6 +618,22 @@ impl<'t> Words<'t> {
 fn element_of(path: &str, elements: &FastMap<&str, Option<String>>) -> Option<String> {
     let name = path.rsplit('.').next()?.trim_end_matches("()");
     elements.get(name).cloned().flatten()
+}
+
+/// `rows` of the call `rows[0]!.sell()`: names with one index behind them.
+fn indexed_path(call: &Ref) -> Option<&str> {
+    if call.kind != RefKind::Call {
+        return None;
+    }
+    let receiver = call.qualifier.as_deref()?.trim_end_matches(['!', '?']);
+    let (path, index) = receiver.strip_suffix(']')?.split_once('[')?;
+    let mut depth = 0_i32;
+    let single = index.chars().all(|ch| {
+        depth += i32::from(ch == '[') - i32::from(ch == ']');
+        depth >= 0
+    });
+    let plain = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.');
+    (single && !path.is_empty() && path.chars().all(plain)).then_some(path)
 }
 
 #[cfg(test)]

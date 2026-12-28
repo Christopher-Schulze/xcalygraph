@@ -2229,15 +2229,7 @@ impl Skim<'_> {
             let header = {
                 let raw = match def.body_brace {
                     Some(brace) => src.get(def.start..brace).unwrap_or_default(),
-                    None => {
-                        let text = src.get(def.start..def.end).unwrap_or_default();
-                        let upto = text
-                            .as_bytes()
-                            .iter()
-                            .position(|&byte| byte == b'{' || byte == b'\n')
-                            .unwrap_or(text.len());
-                        &text[..upto]
-                    }
+                    None => engine::first_header(node_text),
                 };
                 let text = engine::tidy_brackets(&facts::normalize_space(raw));
                 text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())

@@ -2507,6 +2507,7 @@ pub(in crate::extract) fn header(head: &str, value: Option<&str>, kind: SymKind)
                 .to_owned();
         }
         // No function: the header is the first line of the declaration.
+        Some("") if typed => (crate::extract::engine::first_header(head), ""),
         Some("") => (&head[..first_line(head)], ""),
         Some(value) => (head, &value[..first_line(value)]),
         None => (head, ""),

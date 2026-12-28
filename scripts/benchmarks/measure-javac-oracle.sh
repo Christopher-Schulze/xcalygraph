@@ -110,7 +110,16 @@ public class Oracle {
             return false;
           }
 
+          // So does such a parameter of one of several methods of the name.
+          private boolean guessed(Element target) {
+            return target instanceof ExecutableElement method
+                && method.getParameters().stream().anyMatch(parameter -> broken(parameter.asType()))
+                && method.getEnclosingElement().getEnclosedElements().stream()
+                    .filter(other -> other.getSimpleName().equals(method.getSimpleName())).count() > 1;
+          }
+
           private boolean broken(TypeMirror type) {
+            if (type instanceof ArrayType array) return broken(array.getComponentType());
             return type.getKind() == TypeKind.ERROR
                 || type instanceof DeclaredType declared && declared.getTypeArguments().stream().anyMatch(this::broken);
           }
@@ -119,12 +128,12 @@ public class Oracle {
             ExpressionTree select = node.getMethodSelect();
             String text = select instanceof MemberSelectTree member ? member.getIdentifier().toString() : select.toString();
             long end = positions.getEndPosition(unit, select);
-            if (!guessed(node.getArguments())) call(trees.getElement(getCurrentPath()), end - text.length(), text.equals("super") || text.equals("this") ? "chain" : "call");
+            if (!guessed(node.getArguments()) && !guessed(trees.getElement(getCurrentPath()))) call(trees.getElement(getCurrentPath()), end - text.length(), text.equals("super") || text.equals("this") ? "chain" : "call");
             return super.visitMethodInvocation(node, unused);
           }
 
           @Override public Void visitNewClass(NewClassTree node, Void unused) {
-            if (node.getClassBody() == null && !guessed(node.getArguments())) {
+            if (node.getClassBody() == null && !guessed(node.getArguments()) && !guessed(trees.getElement(getCurrentPath()))) {
               call(trees.getElement(getCurrentPath()), positions.getStartPosition(unit, node.getIdentifier()), "new");
             }
             return super.visitNewClass(node, unused);

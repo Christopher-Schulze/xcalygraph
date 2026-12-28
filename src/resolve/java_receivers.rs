@@ -1,9 +1,35 @@
 //! Java receivers without a written type: the body of an enum constant or anonymous class, and
 //! constants (`YEAR.check(1)`).
 
-use super::{Imports, Index, NONE, Outcome, Targets};
-use crate::domain::facts::{self, Ref, RefKind, SymKind};
+use super::{Ids, Imports, Index, NONE, Outcome, Targets};
+use crate::domain::facts::{self, Ref, RefKind, SourceIdentityKind, SymKind};
 use crate::domain::graph::Confidence;
+
+/// The body of an anonymous class, the class behind `new` and the body around it.
+pub(super) struct Body<'t> {
+    around: Option<usize>,
+    bytes: std::ops::Range<u32>,
+    lines: std::ops::RangeInclusive<u32>,
+    class: &'t str,
+}
+
+impl<'t> Body<'t> {
+    fn read(line: &'t str) -> Option<Self> {
+        let mut parts = line.split('\t');
+        let mut number = || parts.next()?.parse::<u32>().ok();
+        let (start, end, first, last) = (number()?, number()?, number()?, number()?);
+        Some(Self {
+            around: None,
+            bytes: start..end,
+            lines: first..=last,
+            class: parts.next()?,
+        })
+    }
+
+    fn holds(&self, other: &Self) -> bool {
+        self.bytes.start < other.bytes.start && other.bytes.end <= self.bytes.end
+    }
+}
 
 impl Index<'_> {
     /// `range()` inside `DAY { int range() {} int size() { return range(); } }` or an anonymous
@@ -53,6 +79,83 @@ impl Index<'_> {
             }
             method = owner;
         }
+    }
+
+    /// The bodies of the anonymous classes of a file in the order of their places.
+    pub(super) fn anonymous_bodies(&self, file: u32) -> Vec<Body<'_>> {
+        let lines = self
+            .facts(file)
+            .and_then(|facts| facts.source_identity(SourceIdentityKind::AnonymousBodies, 0));
+        let mut bodies: Vec<Body<'_>> = lines
+            .into_iter()
+            .flat_map(str::lines)
+            .filter_map(Body::read)
+            .collect();
+        bodies.sort_unstable_by_key(|body| body.bytes.start);
+        let mut open: Vec<usize> = Vec::new();
+        for at in 0..bodies.len() {
+            while open
+                .last()
+                .is_some_and(|&last| !bodies[last].holds(&bodies[at]))
+            {
+                open.pop();
+            }
+            bodies[at].around = open.last().copied();
+            open.push(at);
+        }
+        bodies
+    }
+
+    /// `bind(A.class)` inside `new Module() { void configure() { bind(A.class); } }`: the innermost
+    /// body with a method of the name counts, its own before those of the class behind `new`.
+    pub(super) fn anonymous_member(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        bodies: &[Body<'_>],
+    ) -> Option<Outcome> {
+        let inherited = match reference.qualifier.as_deref() {
+            None | Some("this") => false,
+            Some("super") => true,
+            _ => return None,
+        };
+        let before = bodies.partition_point(|body| body.bytes.start <= reference.byte);
+        let around = |at: &usize| bodies[*at].around;
+        std::iter::successors(before.checked_sub(1), around).find_map(|at| {
+            let body = &bodies[at];
+            if !body.bytes.contains(&reference.byte) {
+                return None;
+            }
+            let own = |&member: &u32| {
+                let symbol = &self.symbols[member as usize];
+                symbol.file == file
+                    && symbol.kind == SymKind::Method
+                    && body.lines.contains(&symbol.line)
+                    && !bodies
+                        .iter()
+                        .any(|other| body.holds(other) && other.lines.contains(&symbol.line))
+            };
+            let named = self.by_name.get(reference.name.as_str());
+            let mut members: Ids = named.into_iter().flatten().copied().filter(own).collect();
+            let mut confidence = Confidence::Exact;
+            if inherited || members.is_empty() {
+                let (types, known) =
+                    self.resolve_type(file, Some(imports), reference.scope, body.class)?;
+                let [class] = types.as_slice() else {
+                    return None;
+                };
+                members = self.members(*class, &reference.name);
+                confidence = known;
+            }
+            if members.is_empty() {
+                return None;
+            }
+            let (members, overload) = self.overloads(&members, reference.arity);
+            let confidence = confidence.max(overload);
+            let targets: Targets = members.iter().map(|&member| (member, confidence)).collect();
+            Some(Outcome::Targets(targets, confidence))
+        })
     }
 
     /// The members of the class that a constant holds: `YEAR.check(1)`, `Field.YEAR.check(1)`.

@@ -6996,7 +6996,7 @@ impl<'a> Skim<'a> {
                 &head
             }
             Some(body) => self.text.get(def.start..body).unwrap_or_default(),
-            None => whole.split(['{', '\n']).next().unwrap_or_default(),
+            None => engine::first_header(whole),
         };
         let header = engine::tidy_brackets(&facts::normalize_space(raw));
         let header = header

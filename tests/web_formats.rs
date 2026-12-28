@@ -2000,3 +2000,32 @@ fn registered_addresses_follow_their_routers() -> TestResult {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// Express takes the ending of a view as it stands and looks in the folder of the application.
+#[cfg(feature = "lang-javascript")]
+#[test]
+fn a_view_with_another_ending_stands_in_the_folder_of_its_application() -> TestResult {
+    let root = support::exclusive_dir("views-of-other-engines")?;
+    write(
+        &root,
+        &[
+            (
+                "app.js",
+                "const path = require('path');\nconst express = require('express');\nconst app = express();\napp.set('views', path.join(__dirname, 'pages'));\napp.get('/', (req, res) => { res.render('home.html'); });\napp.get('/old', (req, res) => { res.render('old.html'); });\n",
+            ),
+            ("pages/home.html", "<p>a</p>\n"),
+            ("views/home.html", "<p>b</p>\n"),
+            ("views/old.html", "<p>c</p>\n"),
+        ],
+    )?;
+    users_of(
+        &root,
+        &[
+            ("pages/home.html", &["app.js:5"]),
+            ("views/home.html", &[]),
+            ("views/old.html", &[]),
+        ],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

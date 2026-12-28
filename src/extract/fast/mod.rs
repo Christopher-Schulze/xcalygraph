@@ -26,11 +26,11 @@ mod c_tokens;
 #[cfg(feature = "lang-csharp")]
 pub mod csharp;
 #[cfg(feature = "lang-csharp")]
-mod csharp_tokens;
+pub(super) mod csharp_tokens;
 #[cfg(feature = "lang-dart")]
 pub mod dart;
 #[cfg(feature = "lang-dart")]
-mod dart_tokens;
+pub(super) mod dart_tokens;
 #[cfg(feature = "lang-elixir")]
 pub mod elixir;
 #[cfg(feature = "lang-elixir")]
@@ -50,7 +50,7 @@ pub mod go;
 #[cfg(feature = "lang-groovy")]
 pub mod groovy;
 #[cfg(feature = "lang-groovy")]
-mod groovy_tokens;
+pub(super) mod groovy_tokens;
 #[cfg(feature = "lang-java")]
 pub mod java;
 #[cfg(feature = "lang-julia")]
@@ -97,7 +97,7 @@ pub mod rust;
 #[cfg(feature = "lang-scala")]
 pub mod scala;
 #[cfg(feature = "lang-scala")]
-mod scala_tokens;
+pub(super) mod scala_tokens;
 #[cfg(feature = "lang-solidity")]
 pub mod solidity;
 #[cfg(feature = "lang-solidity")]

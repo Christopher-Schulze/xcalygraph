@@ -107,7 +107,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 304;
+pub const RESOLVE_VERSION: u32 = 307;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -248,6 +248,8 @@ struct Index<'a> {
     /// Implementations of abstract types and supertypes of concrete ones.
     implementations: HashMap<u32, Ids>,
     supertypes: HashMap<u32, Ids>,
+    /// Name of a type to the Dart extensions `extension X on Type`.
+    dart_extensions: HashMap<&'a str, Ids>,
     /// .NET `global using` directives with their file: visible in every file of the language.
     global_usings: Vec<(u32, &'a facts::Import)>,
     /// Each `Module` of VB.NET, whose members need no qualifier.
@@ -994,6 +996,7 @@ impl<'a> Index<'a> {
             field_names: HashSet::default(),
             implementations: HashMap::default(),
             supertypes: HashMap::default(),
+            dart_extensions: HashMap::default(),
             global_usings: Vec::new(),
             vb_modules: Vec::new(),
             vb_spellings: HashMap::default(),
@@ -1293,6 +1296,7 @@ impl<'a> Index<'a> {
             owners.dedup();
         }
         self.dotnet_parts = self.dotnet_partials();
+        self.dart_extensions = self.dart_extended();
     }
 
     fn canonical_interface(&self, symbol: u32) -> u32 {
@@ -1901,6 +1905,9 @@ impl<'a> Index<'a> {
             let declared = parts.iter().map(|&part| self.declared_members(part, name));
             found = declared.flatten().collect();
         }
+        if found.is_empty() && !self.dart_extensions.is_empty() {
+            found = self.dart_added(type_symbol, name);
+        }
         found.sort_unstable();
         found.dedup();
         found
@@ -2014,6 +2021,9 @@ impl<'a> Index<'a> {
     /// Named types that an alias of Rust, TypeScript or a language of the C family stands for.
     fn alias_targets(&self, symbol: u32) -> Ids {
         let record = &self.symbols[symbol as usize];
+        if self.file_type(record.file) == Some(FileType::Dart) {
+            return self.dart_extends(symbol);
+        }
         if record.kind != SymKind::Alias {
             return Ids::new();
         }
@@ -3299,6 +3309,11 @@ impl<'a> Index<'a> {
         let written = self.is_razor(file) || self.is_blade(file);
         let _memory = FileMemory::start();
         let call_arguments = facts.call_arguments();
+        let call_chains = facts.call_chains();
+        // The method that a call with another one behind it was found to run.
+        let mut called: HashMap<u32, (u32, Confidence)> = HashMap::default();
+        #[cfg(any(feature = "lang-java", feature = "lang-groovy"))]
+        let bodies = self.anonymous_bodies(file);
         let styled = facts
             .imports
             .iter()
@@ -3335,19 +3350,24 @@ impl<'a> Index<'a> {
         let linked_chains = (file_type == Some(FileType::Rust))
             .then(|| self.linked_rust_chains(file, imports, &references));
         // A type named only by a `use` line (a re-export, a trait in scope for its methods) is
-        // used there. Every other reference of the file is better evidence, so imports come last
-        // and add only targets the file, or the function around the `use`, does not reach otherwise.
+        // used there, and so is a function that `pub use inner::run;` hands on. Every other
+        // reference of the file is better evidence, so imports come last and add only targets the
+        // file, or the function around the `use`, does not reach otherwise.
         let first_import = references.len();
         if file_type == Some(FileType::Rust) {
             for import in &facts.imports {
-                let types = import
-                    .names
-                    .iter()
-                    .filter(|name| name.starts_with(|ch: char| ch.is_ascii_uppercase()));
+                let handed = import.reexport && !import.spec.is_empty();
                 let mut scope = None;
-                for name in types {
+                for name in &import.names {
+                    let kind = if name.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+                        RefKind::Type
+                    } else if handed {
+                        RefKind::Value
+                    } else {
+                        continue;
+                    };
                     references.push(Ref {
-                        kind: RefKind::Type,
+                        kind,
                         name: *name,
                         qualifier: (!import.spec.is_empty())
                             .then(|| Name::new(import.spec.as_str())),
@@ -3913,15 +3933,35 @@ impl<'a> Index<'a> {
             {
                 outcome = pick(&types, confidence);
             }
-            #[cfg(feature = "lang-java")]
-            if file_type == Some(FileType::Java) && reference.kind == RefKind::Call {
-                if let Some(member) = self.body_member(file, reference) {
+            #[cfg(any(feature = "lang-java", feature = "lang-groovy"))]
+            if matches!(file_type, Some(FileType::Java | FileType::Groovy))
+                && reference.kind == RefKind::Call
+            {
+                if let Some(member) = self
+                    .anonymous_member(file, imports, reference, &bodies)
+                    .or_else(|| self.body_member(file, reference))
+                {
                     outcome = member;
                 } else if !matches!(outcome, Outcome::Targets(_, Confidence::Exact))
                     && let Some(member) = self.constant_member(file, imports, reference)
                 {
                     outcome = member;
                 }
+            }
+            #[cfg(any(
+                feature = "lang-java",
+                feature = "lang-csharp",
+                feature = "lang-kotlin",
+                feature = "lang-scala",
+                feature = "lang-groovy"
+            ))]
+            if reference.kind == RefKind::Call
+                && let Some(&(before, confidence)) = call_chains
+                    .get(&reference.byte)
+                    .and_then(|before| called.get(before))
+                && let Some(member) = self.chained_member(reference, before, confidence)
+            {
+                outcome = member;
             }
             if jvm::is_dotnet(file_type) {
                 outcome = self.seen_targets(file, outcome);
@@ -3967,6 +4007,13 @@ impl<'a> Index<'a> {
                     self.matching_overloads(file, imports, reference, forms, targets, *confidence)
             {
                 outcome = chosen;
+            }
+            if !call_chains.is_empty()
+                && reference.kind == RefKind::Call
+                && let Outcome::Targets(targets, confidence) = &outcome
+                && let [(target, _)] = targets.as_slice()
+            {
+                called.insert(reference.byte, (*target, *confidence));
             }
             if file_type == Some(FileType::Lisp)
                 && reference.kind == RefKind::Call
@@ -5620,6 +5667,27 @@ impl<'a> Index<'a> {
                 pick_members(self, found, Confidence::Exact, reference.arity)
             };
         }
+        // `shop.Row.named(1)`: a class behind the alias of an import.
+        if self.file_type(file) == Some(FileType::Dart)
+            && let Some(path) = reference.qualifier.as_deref()
+            && let Some((alias, class)) = path.split_once('.')
+            && is_identifier(class)
+            && self.facts(file).is_some_and(|facts| {
+                let mut aliases = facts.imports.iter().filter_map(|import| import.alias);
+                aliases.any(|known| known.as_str() == alias)
+            })
+            && self
+                .binding(file, reference.scope, alias, reference.line, reference.byte)
+                .is_none()
+            && let Some((types, confidence)) =
+                self.resolve_type(file, Some(imports), reference.scope, path)
+        {
+            let members = types
+                .iter()
+                .flat_map(|&class| self.members(class, &reference.name))
+                .collect();
+            return pick_members(self, members, confidence, reference.arity);
+        }
         if reference.qualifier.as_deref() == Some(facts::R_DISPATCH) {
             return self.r_dispatch(file, &reference.name);
         }
@@ -6368,6 +6436,7 @@ impl<'a> Index<'a> {
                     .strip_prefix("html-local:")
                     .or_else(|| identity.strip_prefix("js-expression:"))
                     .or_else(|| identity.strip_prefix("ts-local:"))
+                    .or_else(|| identity.strip_prefix(facts::BLOCK_LOCAL))
             }) {
                 let visible = bounds
                     .split_once(':')
@@ -6467,7 +6536,19 @@ impl<'a> Index<'a> {
                     }
                 })
                 .collect();
-            if !members.is_empty() {
+            let around = |member: &u32| {
+                let parent = self.symbols[*member as usize].parent;
+                let base = self.base[file as usize];
+                self.facts(file).is_some_and(|facts| {
+                    scope_chain(facts, reference.scope).any(|local| base + local == parent)
+                })
+            };
+            let hidden = self.file_type(file) == Some(FileType::Dart)
+                && !members.iter().any(around)
+                && !self
+                    .module_symbol(self.module_of(file), name, None)
+                    .is_empty();
+            if !members.is_empty() && !hidden {
                 return pick_members(self, members, Confidence::Exact, reference.arity);
             }
             // `Header` with a property of that name and another type beside a class `Header`.
@@ -10923,6 +11004,7 @@ fn call_receiver(qualifier: &str) -> Option<&str> {
         .strip_prefix("(new ")
         .and_then(|inner| inner.strip_suffix(')'))
         .or_else(|| qualifier.strip_prefix("new "))
+        .or_else(|| qualifier.strip_prefix("const "))
         .map_or(qualifier, str::trim);
     let open = qualifier.find('(')?;
     let callee = &qualifier[..open];

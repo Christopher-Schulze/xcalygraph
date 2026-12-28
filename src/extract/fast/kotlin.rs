@@ -2673,15 +2673,7 @@ impl<'a> Skim<'a> {
             let prefix = (self.hooks.signature_prefix)(kind, node_text);
             let raw: &str = match def.body_start {
                 Some(body) => self.text.get(def.start..body).unwrap_or_default(),
-                None => {
-                    let slice = self.text.get(def.start..def.end).unwrap_or_default();
-                    let upto = slice
-                        .as_bytes()
-                        .iter()
-                        .position(|&byte| byte == b'{' || byte == b'\n')
-                        .unwrap_or(slice.len());
-                    &slice[..upto]
-                }
+                None => engine::first_header(self.text.get(def.start..def.end).unwrap_or_default()),
             };
             let trimmed = engine::tidy_brackets(&facts::normalize_space(raw))
                 .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())

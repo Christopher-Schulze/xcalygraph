@@ -46,6 +46,8 @@ for key, numbers in lines.items():
 for key in forms:
     at_place[key[0], key[1]].add(key)
 templates = {path for source, target, _ in forms for path in (source, target) if path.endswith(SUFFIXES)}
+# Express renders with any engine: `res.render('users')` shows `users.html`.
+templates |= {target for (_, target, _), form in forms.items() if form == "render"}
 names = {name for *_, name in forms}
 found, incorrect, counts, seen = set(), [], collections.Counter(), collections.Counter()
 for edge in rows(EDGES):

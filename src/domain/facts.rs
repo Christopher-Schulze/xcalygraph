@@ -616,6 +616,9 @@ pub const COBOL_NAME: &str = "silphscope:cobol:";
 /// (`src/extract/xaml.rs`).
 pub const XAML_NAME: &str = "silphscope:xaml:";
 
+/// Symbol identity of a function that only the block around it sees, followed by `start:end`.
+pub const BLOCK_LOCAL: &str = "block:";
+
 /// Kind of local fact with a complete source-backed identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -738,6 +741,12 @@ pub enum SourceIdentityKind {
     /// File-level lines of the routers and command trees of a file
     /// (`src/extract/registrations.rs`).
     Registrations,
+    /// File-level lines `start, end, first line, last line, class` of the bodies of anonymous
+    /// classes in Java and Groovy (`src/extract/call_arguments.rs`), which no other file sees.
+    AnonymousBodies,
+    /// File-level lines `call, call before` of calls on the result of another one, by the byte of
+    /// their names (`src/extract/call_arguments.rs`), which no other file sees.
+    CallChains,
 }
 
 impl SourceIdentityKind {
@@ -819,6 +828,8 @@ impl SourceIdentityKind {
             value if value == Self::XamlParts as u8 => Some(Self::XamlParts),
             value if value == Self::OtherNamespace as u8 => Some(Self::OtherNamespace),
             value if value == Self::Registrations as u8 => Some(Self::Registrations),
+            value if value == Self::AnonymousBodies as u8 => Some(Self::AnonymousBodies),
+            value if value == Self::CallChains as u8 => Some(Self::CallChains),
             value if value == Self::PowerShellDeclarations as u8 => {
                 Some(Self::PowerShellDeclarations)
             }
@@ -1452,6 +1463,18 @@ impl Facts {
         Some(identities[position].identity.as_str())
     }
 
+    /// The call before a call on its result (`SourceIdentityKind::CallChains`), both by byte.
+    pub fn call_chains(&self) -> crate::domain::hash::FastMap<u32, u32> {
+        self.source_identity(SourceIdentityKind::CallChains, 0)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let (call, before) = line.split_once('\t')?;
+                Some((call.parse().ok()?, before.parse().ok()?))
+            })
+            .collect()
+    }
+
     /// Forms of the arguments (`SourceIdentityKind::CallArguments`) per byte of the call.
     pub fn call_arguments(&self) -> crate::domain::hash::FastMap<u32, &str> {
         self.source_identity(SourceIdentityKind::CallArguments, 0)
@@ -1501,6 +1524,11 @@ pub fn clip(text: &str, max: usize) -> String {
 pub fn clip_receiver(text: &str, max: usize) -> String {
     if text.len() <= max || text.chars().nth(max).is_none() {
         return clip_space(text, max);
+    }
+    // The name of a class leads to its members only as a whole.
+    let part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.');
+    if text.bytes().all(part) {
+        return text.to_owned();
     }
     let mut short = String::new();
     let mut open: Vec<char> = Vec::new();

@@ -670,3 +670,118 @@ fn an_untyped_field_is_found_where_its_type_stands() -> TestResult {
     assert_eq!(answer(&root, &["show", "Disc.volume"])?, "");
     Ok(())
 }
+
+/// A field is read inside a text, behind `=>` and behind a comparison; an escaped value and a text
+/// without values name nothing.
+#[test]
+fn fields_are_read_inside_texts_and_expression_bodies() -> TestResult {
+    let root = support::exclusive_dir("fields-in-texts")?;
+    for (file, source, field, readers, absent) in [
+        (
+            "a.cs",
+            "class Row {\n  private int size = 1;\n  int One() => size;\n  bool Two(int limit) { return limit > size; }\n  string Three() => $\"{size}\";\n  string Four(Row row) { return $@\"a {row.size:x}\"; }\n  string Five() { return $\"{{size}}\" + \"{size}\"; }\n  int Six(int size) => size;\n}\n",
+            "Row.size",
+            &["Row.One ", "Row.Two ", "Row.Three ", "Row.Four "][..],
+            &["Row.Five", "Row.Six"][..],
+        ),
+        (
+            "a.dart",
+            "class Row {\n  int size = 1;\n  int one() => size;\n  String two() => '$size';\n  String three(Row row) => \"${row.size}\";\n  String four() { return r'$size' + '\\$size'; }\n}\n",
+            "Row.size",
+            &["Row.one ", "Row.two ", "Row.three "],
+            &["Row.four"],
+        ),
+        (
+            "a.kt",
+            "class Row(val size: Int) {\n  fun one() = \"$size\"\n  fun two(row: Row) = \"${row.size}\"\n  fun three() = \"\\$size\"\n}\n",
+            "Row.size",
+            &["Row.one ", "Row.two "],
+            &["Row.three"],
+        ),
+        (
+            "a.scala",
+            "class Row(val size: Int) {\n  def one = s\"$size\"\n  def two(row: Row) = s\"${row.size}\"\n  def three = \"$size\"\n  def four = s\"$$size\"\n}\n",
+            "Row.size",
+            &["Row.one ", "Row.two "],
+            &["Row.three", "Row.four"],
+        ),
+        (
+            "a.groovy",
+            "class Row {\n  int size = 1\n  String one(Row row) { return \"$row.size\" }\n  String two(Row row) { return \"${row.size}\" }\n  String three(Row row) { return '$row.size' }\n}\n",
+            "Row.size",
+            &["Row.one ", "Row.two "],
+            &["Row.three"],
+        ),
+        (
+            "a.php",
+            "<?php\nclass Row {\n  public int $size = 1;\n  function one() { return \"$this->size\"; }\n  function two() { return \"{$this->size} x\"; }\n  function three() { return '$this->size'; }\n  function four() { return \"\\$this->size\"; }\n}\n",
+            "Row.size",
+            &["Row.one ", "Row.two "],
+            &["Row.three", "Row.four"],
+        ),
+        (
+            "a.vb",
+            "Public Class Row\n  Public Size As Integer\n  Public Function One(item As Row) As String\n    Return $\"{item.Size}\"\n  End Function\n  Public Function Two(item As Row) As String\n    Return \"{item.Size}\"\n  End Function\nEnd Class\n",
+            "Row.Size",
+            &["Row.One "],
+            &["Row.Two"],
+        ),
+    ] {
+        let place = root.join(file.replace('.', "-"));
+        fs::create_dir(&place)?;
+        fs::write(place.join(file), source)?;
+        let shown = answer(&place, &["show", field, "--all"])?;
+        for reader in readers {
+            assert!(
+                shown.contains(&format!("r {reader}")),
+                "{file} {reader}: {shown}"
+            );
+        }
+        for name in absent {
+            assert!(!shown.contains(name), "{file} {name}: {shown}");
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The markup of a component reads the fields that its code-behind declares; a component of the
+/// same name in another namespace has its own.
+#[test]
+fn a_component_reads_the_fields_of_its_code_behind() -> TestResult {
+    let root = support::exclusive_dir("fields-code-behind")?;
+    let behind = |space: &str| {
+        format!(
+            "namespace Shop.{space};\n\npublic partial class Rows\n{{\n    private string title = \"\";\n}}\n"
+        )
+    };
+    for (file, source) in [
+        (
+            "Shop.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk.Razor\"></Project>\n".to_owned(),
+        ),
+        (
+            "Pages/Rows.razor",
+            "@namespace Shop.Pages\n<p>none</p>\n<p>@title</p>\n".to_owned(),
+        ),
+        ("Pages/Rows.razor.cs", behind("Pages")),
+        (
+            "Admin/Rows.razor",
+            "@namespace Shop.Admin\n<p>none</p>\n".to_owned(),
+        ),
+        ("Admin/Rows.razor.cs", behind("Admin")),
+    ] {
+        let path = root.join(file);
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(path, source)?;
+    }
+    let shown = answer(&root, &["show", "Pages/Rows.razor.cs::Rows.title", "--all"])?;
+    assert!(shown.contains("r Rows Pages/Rows.razor:3"), "{shown}");
+    let other = answer(&root, &["show", "Admin/Rows.razor.cs::Rows.title", "--all"])?;
+    assert!(other.contains("field Rows.title"), "{other}");
+    assert!(!other.contains("Rows.razor:3"), "{other}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

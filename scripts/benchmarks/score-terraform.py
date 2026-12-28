@@ -1,14 +1,16 @@
 """Score the relations of Terraform files against the references that the HCL parser reads.
-Usage: score-terraform.py USES EDGES INCORRECT MISSED
-  USES comes from terraform-uses; EDGES is an edge dump of the same tree. A pair is one source block
+Usage: score-terraform.py ROOT USES EDGES FILES INCORRECT MISSED
+  USES comes from terraform-uses; EDGES is an edge dump of the tree ROOT, FILES its inventory: a file
+  that Git ignores is no part of it. A command that names a file is right. A pair is one source block
   (the file for blocks without a symbol) and one address in one directory. Writes the relations
   that no reference states and the pairs without a relation, the summary to stdout."""
 
 import collections
 import os
+import re
 import sys
 
-USES, EDGES, INCORRECT, MISSED = sys.argv[1:]
+ROOT, USES, EDGES, FILES, INCORRECT, MISSED = sys.argv[1:]
 SUFFIXES = (".tf", ".tfvars", ".hcl")
 
 
@@ -17,9 +19,20 @@ def rows(name):
         return [line.rstrip("\n").split("\t") for line in lines]
 
 
+def names_file(source, line, target):
+    """`sed -i .. ../kustomize/kustomization.yaml` in a command."""
+    with open(os.path.join(ROOT, source), encoding="utf-8") as text:
+        written = text.read().split("\n")[int(line) - 1]
+    folder = os.path.dirname(source)
+    return any(os.path.normpath(os.path.join(folder, word)) == target for word in re.findall(r"[\w./-]+", written) if "/" in word)
+
+
+indexed = {row[0] for row in rows(FILES)}
 # (source file, source address, target directory, target address) -> what the parser states.
 forms, places, lines, blocks = {}, collections.defaultdict(set), collections.defaultdict(set), {}
 for form, source, line, holder, holder_line, target, first, last, name in rows(USES):
+    if source not in indexed:
+        continue
     key = (source, holder, os.path.dirname(target), name)
     forms.setdefault(key, form)
     if form in ("reference", "depends_on"):
@@ -50,6 +63,8 @@ for edge in rows(EDGES):
         found |= match
         if not any(int(line) in lines[key] for key in match):
             late.append((source, line, name))
+    elif kind == "references" and names_file(source, line, target):
+        counts[label, "correct"] += 1
     else:
         verdict = "wrong source" if stated else "wrong"
         counts[label, verdict] += 1

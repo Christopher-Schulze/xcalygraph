@@ -5,7 +5,7 @@
 #   windows-appsample-customers-orders-database for XAML). `markup-uses` compiles every project in
 #   memory without packages and lists what its markup means; `score-markup.py` compares the relations.
 #   Output: .cache/markup-oracle/run.*/ with NAME.uses.tsv, NAME.declarations.tsv, NAME.edges.tsv,
-#   NAME.incorrect.tsv, NAME.missed.tsv and NAME.members.txt; the summary goes to stdout.
+#   NAME.fields.tsv (uses of fields), NAME.incorrect.tsv and NAME.missed.tsv; the summary goes to stdout.
 # Requires: a .NET SDK (DOTNET_ROOT, or Homebrew dotnet), python3 and Cargo for the edge dumper.
 set -euo pipefail
 
@@ -56,9 +56,8 @@ for corpus in "$@"; do
   "${sdk}/dotnet" "${WORK}/reader/out/markup-uses.dll" "${root}" "${name}.uses.tsv" "${name}.declarations.tsv" "${packs}"
   SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${name}.edges.tsv" \
     "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
-  python3 -I scripts/benchmarks/score-markup.py "${LANGUAGE}" "${name}.uses.tsv" "${name}.edges.tsv" "${name}.incorrect.tsv" "${name}.missed.tsv"
   SILPHSCOPE_INDEX_DIR="${WORK}/index" python3 -I scripts/benchmarks/score-markup-members.py target/debug/silphscope \
-    "${root}" "${name}.uses.tsv" "${LANGUAGE}" > "${name}.members.txt"
-  grep '^members' "${name}.members.txt"
+    "${root}" "${name}.uses.tsv" "${LANGUAGE}" "${name}.fields.tsv"
+  python3 -I scripts/benchmarks/score-markup.py "${LANGUAGE}" "${name}.uses.tsv" "${name}.edges.tsv" "${name}.fields.tsv" "${name}.incorrect.tsv" "${name}.missed.tsv"
 done
 rm -rf -- "${WORK}/reader" "${WORK}/index"

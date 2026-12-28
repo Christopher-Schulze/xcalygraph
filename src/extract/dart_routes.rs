@@ -20,7 +20,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     if !shelf && !commands {
         return;
     }
-    let words = Paired::new(source, Lexer::new(source.as_bytes()));
+    let words = Paired::new(source, Lexer::new_dart(source.as_bytes()));
     let mut reader = Reader {
         of: RouteReader::new(&words, spans, facts),
     };

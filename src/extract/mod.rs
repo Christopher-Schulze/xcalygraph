@@ -254,7 +254,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 355;
+const EXTRACTION_VERSION: u32 = 358;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -731,7 +731,11 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
         | FileType::Groovy),
     ) = record.file_type
     {
-        call_arguments::add(file_type, &String::from_utf8_lossy(content), &mut facts);
+        let text = String::from_utf8_lossy(content);
+        call_arguments::add(file_type, &text, &mut facts);
+        if matches!(file_type, FileType::Java | FileType::Groovy) {
+            call_arguments::add_bodies(&text, &mut facts);
+        }
     }
     #[cfg(feature = "lang-pascal")]
     if record.file_type == Some(FileType::Pascal) {

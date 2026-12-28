@@ -264,6 +264,30 @@ for document in index["documents"]:
             if relation.get("is_implementation"):
                 implements[information["symbol"]].add(relation["symbol"])
 
+# scip-python binds every name of `from .m import *` to the first name of `__all__`: it calls
+# `httpx.MockTransport` an `ASGITransport`. The written name decides where one module declares it;
+# `import a as b` writes another name on purpose.
+if language == "python":
+    declared = re.compile(r"/[^#/.()]+(?:#|\(\)\.|\.)$")
+    by_name = collections.defaultdict(set)
+    for symbol in definitions:
+        if declared.search(symbol):
+            by_name[descriptor_name(symbol)].add(symbol)
+    for document in index["documents"]:
+        path = document["relative_path"]
+        aliases = {name.asname for node in ast.walk(python_tree(path)) if isinstance(node, (ast.Import, ast.ImportFrom))
+                   for name in node.names}
+        with open(os.path.join(edges_path.replace(".edges.tsv", ""), path), encoding="utf-8") as source:
+            written_lines = source.read().split("\n")
+        for occurrence in document["occurrences"] or []:
+            symbol, position = occurrence["symbol"], occurrence.get("range") or []
+            if occurrence.get("symbol_roles", 0) & DEFINITION or symbol not in definitions or len(position) != 3 or not declared.search(symbol):
+                continue
+            written = written_lines[position[0]][position[1]:position[2]]
+            if written.isidentifier() and written != descriptor_name(symbol) and written not in aliases:
+                named = by_name[written]
+                occurrence["symbol"] = next(iter(named)) if len(named) == 1 else "local unresolved"
+
 CONSTRUCTOR = re.compile(r"^(.*#)`?(?:<constructor>|__init__)`?\(\)\.$")
 ACCESSOR = re.compile(r"`<[gs]et>")
 

@@ -7329,11 +7329,8 @@ impl<'a> Parser<'a> {
                 let upto = match def.body_start {
                     Some(body) => body,
                     None => {
-                        let slice = &self.src[def.start as usize..def.end as usize];
-                        let cut = slice
-                            .iter()
-                            .position(|byte| *byte == b'{' || *byte == b'\n')
-                            .unwrap_or(slice.len());
+                        let written = self.text_of(def.start, def.end);
+                        let cut = crate::extract::engine::first_header(written).len();
                         def.start + u32::try_from(cut).unwrap_or(0)
                     }
                 };

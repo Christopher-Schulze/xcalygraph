@@ -512,7 +512,7 @@ impl Index<'_> {
                             Some((owner, *self.field_types.get(&(owner, step.name))?))
                         })?;
                     let owner = self.symbols[part as usize].file;
-                    let scope = super::cfamily::is_cfamily(self.file_type(owner))
+                    let scope = super::jvm::nests_types(self.file_type(owner))
                         .then(|| part - self.base[owner as usize]);
                     self.resolve_type(owner, None, scope, field_type)
                         .map(|(types, _)| types)

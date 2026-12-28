@@ -149,7 +149,7 @@ impl Index<'_> {
                     super::jvm::is_dotnet(file_type)
                         && (self.is_xaml(symbol.file)
                             || behind(symbol.file)
-                            || file_type == Some(FileType::Razor)
+                            || self.is_razor(symbol.file)
                             || words.any(|word| word.eq_ignore_ascii_case("partial")))
                 })
                 .collect();
@@ -582,6 +582,25 @@ impl Index<'_> {
     ) -> Option<(Ids, Confidence)> {
         let file_type = self.file_type(file);
         let resolve = |name: &str| self.resolve_type(file, Some(imports), reference.scope, name);
+        // `(value as Row).sell()`; `dart_values` writes `rows[0]` as `(rows[] as Row)`.
+        if file_type == Some(FileType::Dart) {
+            let (value, class) = receiver
+                .trim_end_matches(['!', '?'])
+                .strip_prefix('(')?
+                .strip_suffix(')')?
+                .rsplit_once(" as ")?;
+            let class = class.split(['<', '?']).next()?.trim();
+            if value.contains([',', '?', '=', '&', '|'])
+                || !class.split('.').all(super::is_identifier)
+            {
+                return None;
+            }
+            let (types, confidence) = resolve(class)?;
+            return Some(match value.ends_with("[]") {
+                true => (types, Confidence::Inferred),
+                false => (types, confidence),
+            });
+        }
         if file_type != Some(FileType::Java) && !super::jvm::is_dotnet(file_type) {
             return None;
         }

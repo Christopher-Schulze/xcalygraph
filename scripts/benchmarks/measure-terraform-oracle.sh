@@ -5,7 +5,7 @@
 #   sources and applies the scope rules of Terraform, without a plan or a provider;
 #   `score-terraform.py` compares the relations.
 #   Output: .cache/terraform-oracle/run.*/ with uses.tsv, declarations.tsv, unresolved.tsv,
-#   edges.tsv, incorrect.tsv and missed.tsv; the summary goes to stdout.
+#   edges.tsv, files.tsv, incorrect.tsv and missed.tsv; the summary goes to stdout.
 # Requires: Go (its module cache receives hashicorp/hcl), python3, Cargo for the edge dumper.
 set -euo pipefail
 
@@ -39,7 +39,8 @@ echo "evidence: ${WORK}" >&2
 "${WORK}/terraform-uses" "${root}" "${WORK}/uses.tsv" "${WORK}/declarations.tsv" "${WORK}/unresolved.tsv"
 [[ -s "${WORK}/uses.tsv" ]] || { echo "measure-terraform-oracle.sh: no references in ${root}" >&2; exit 1; }
 SILPHSCOPE_DUMP_ROOT="${root}" SILPHSCOPE_DUMP_FILE="${WORK}/edges.tsv" \
+  SILPHSCOPE_DUMP_INVENTORY="${WORK}/files.tsv" \
   "${dumper}" resolve::tests::precision_tools::dump_edges --ignored --exact >/dev/null
-python3 -I scripts/benchmarks/score-terraform.py "${WORK}/uses.tsv" "${WORK}/edges.tsv" \
+python3 -I scripts/benchmarks/score-terraform.py "${root}" "${WORK}/uses.tsv" "${WORK}/edges.tsv" "${WORK}/files.tsv" \
   "${WORK}/incorrect.tsv" "${WORK}/missed.tsv"
 rm -f -- "${WORK}/terraform-uses"

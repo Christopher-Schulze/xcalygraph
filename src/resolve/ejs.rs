@@ -307,7 +307,12 @@ impl<'a> Index<'a> {
             format!("{place}/{name}")
         };
         let find = |path: String| self.path_index.get(normalize_path(&path).as_str()).copied();
-        if name.ends_with(".ejs") {
+        // Express takes the ending of a name as it stands, whatever engine it means.
+        if name
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| last.contains('.'))
+        {
             return find(base);
         }
         let engine = engine.unwrap_or("ejs");

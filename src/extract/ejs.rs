@@ -809,11 +809,6 @@ impl<'t> Host<'_, 't> {
         let keys = data.map_or_else(Vec::new, |data| words.keys(data));
         let scope = self.scopes.at(words.start(at));
         for (name, line) in words.texts(first.clone()) {
-            // Another extension is another engine.
-            let last = name.rsplit('/').next().unwrap_or(name);
-            if last.contains('.') && !last.ends_with(".ejs") {
-                continue;
-            }
             push(self.facts, &format!("view:{receiver}"), name, line, scope);
             self.stated
                 .push(format!("render\t{receiver}\t{name}\t{layout}"));
@@ -963,7 +958,7 @@ mod tests {
                 "res.render('a', { layout })",
                 "render\t\ta\t?\nhand\t\ta\tlayout",
             ),
-            ("res.render('a.pug')", ""),
+            ("res.render('a.pug')", "render\t\ta.pug\t"),
             (
                 "const one = express(), two = express();\ntwo.get('/', (q, res) => { res.render('a'); })",
                 "app\tone\napp\ttwo\nrender\ttwo\ta\t",

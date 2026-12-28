@@ -177,7 +177,11 @@ pub fn surface_hash(facts: &crate::domain::facts::Facts) -> u64 {
                 SourceIdentityKind::PythonLocals
                     | SourceIdentityKind::CppLocals
                     | SourceIdentityKind::CallArguments
-            )
+                    | SourceIdentityKind::AnonymousBodies
+                    | SourceIdentityKind::CallChains
+            ) && !identity
+                .identity
+                .starts_with(crate::domain::facts::BLOCK_LOCAL)
         };
         hasher.write_usize(identities.iter().filter(visible).count());
         for identity in identities.iter().filter(visible) {

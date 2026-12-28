@@ -71,11 +71,11 @@ pub(super) fn lexer(file_type: FileType, source: &[u8]) -> Option<Lexer<'_>> {
         FileType::Go
         | FileType::Java
         | FileType::CSharp
-        | FileType::Dart
         | FileType::Scala
         | FileType::Php
         | FileType::Groovy
         | FileType::Zig => Lexer::new(source),
+        FileType::Dart => Lexer::new_dart(source),
         #[cfg(feature = "lang-rust")]
         FileType::Rust => Lexer::new_rs(source),
         #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]

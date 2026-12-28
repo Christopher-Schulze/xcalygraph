@@ -1,6 +1,7 @@
 """Score the relations of Razor or XAML files against the references that the compilers' own readers state.
-Usage: score-markup.py razor|xaml USES EDGES INCORRECT MISSED
-  USES comes from markup-uses; EDGES is an edge dump of the same tree. A pair is one source (the member
+Usage: score-markup.py razor|xaml USES EDGES FIELDS INCORRECT MISSED
+  USES comes from markup-uses; EDGES is an edge dump of the same tree, FIELDS the uses of fields
+  from score-markup-members.py. A pair is one source (the member
   of a component, "" for the markup) and one declaration. Relations of a C# file count only when they
   enter markup. Style classes of a page are measured elsewhere. Writes the relations that no reference
   states and the pairs without a relation, the summary to stdout."""
@@ -10,9 +11,9 @@ import os
 import re
 import sys
 
-if len(sys.argv) != 6 or sys.argv[1] not in ("razor", "xaml"):
+if len(sys.argv) != 7 or sys.argv[1] not in ("razor", "xaml"):
     sys.exit(__doc__)
-LANGUAGE, USES, EDGES, INCORRECT, MISSED = sys.argv[1:]
+LANGUAGE, USES, EDGES, FIELDS, INCORRECT, MISSED = sys.argv[1:]
 # Forms whose written name differs from the name of the declaration.
 LOOKED_UP = ("action", "pagehandler", "viewcomponent", "taghelper", "section")
 ENDINGS = (".razor", ".cshtml") if LANGUAGE == "razor" else (".xaml", ".axaml")
@@ -55,7 +56,7 @@ def stands(key, target, line, name):
 
 
 edges = {}
-for kind, confidence, source, line, target, target_line, name, _, holder, sort in (row[:10] for row in rows(EDGES)):
+for kind, confidence, source, line, target, target_line, name, _, holder, sort in (row[:10] for row in rows(EDGES) + rows(FIELDS)):
     # The style of a type has the type as its key: `{x:Type Shop.Row}`.
     name = re.sub(r"^\{x:Type (?:.*\.)?(\w+)\}$", r"\1", name)
     if kind in ("contains", "defines") or not (markup(source) or markup(target)) or name.startswith((".", "#")):
@@ -85,7 +86,8 @@ for (kind, confidence, source, line, target, target_line, name), holder in sorte
             if stands(key, target, int(target_line), name) or (name == target and forms[key] == "class")}
     # A call of a name that only stands as a type elsewhere is no call of that type.
     near = {key for key in near if kind != "calls" or forms[key] != "type" or int(line) in lines[key]}
-    match = {key for key in near if key[1] == holder or int(line) in lines[key]}
+    # A field names every line that uses it.
+    match = {key for key in near if int(line) in lines[key] or kind != "field" and key[1] == holder}
     if match:
         counts[label, "correct"] += 1
         found |= match
@@ -97,6 +99,10 @@ for (kind, confidence, source, line, target, target_line, name), holder in sorte
         verdict = "wrong source" if near else "wrong"
         counts[label, verdict] += 1
         incorrect.append((verdict, label, kind, source, line, holder, f"{target}:{target_line}", name))
+# `ILogger<Create>` in Create.razor, `asp-page="Checkout"` in Checkout.cshtml: no relation to another symbol.
+for key in set(forms) - found:
+    if forms[key] in ("type", "page") and key[2][0][0] == key[0] and names[key] == os.path.basename(key[0]).split(".")[0]:
+        del forms[key]
 missed = sorted(set(forms) - found, key=lambda key: (forms[key], key))
 with open(INCORRECT, "w", encoding="utf-8") as out:
     out.writelines("\t".join(row) + "\n" for row in incorrect)

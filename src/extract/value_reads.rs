@@ -76,12 +76,10 @@ fn lexer(file_type: FileType, source: &[u8]) -> Option<Lexer<'_>> {
         #[cfg(feature = "lang-swift")]
         FileType::Swift => Some(Lexer::new_sw(source)),
         FileType::Php if memchr::memmem::find(source, b"<<<").is_some() => None,
-        FileType::Php
-        | FileType::Java
-        | FileType::CSharp
-        | FileType::Groovy
-        | FileType::Dart
-        | FileType::Scala => Some(Lexer::new(source)),
+        FileType::Php | FileType::Java | FileType::CSharp | FileType::Groovy | FileType::Scala => {
+            Some(Lexer::new(source))
+        }
+        FileType::Dart => Some(Lexer::new_dart(source)),
         _ => None,
     }
 }

@@ -3,11 +3,16 @@
 (class_declaration name: (identifier) @name) @definition.class
 (mixin_declaration (identifier) @name) @definition.trait
 (extension_declaration name: (identifier) @name) @definition.class
+; `extension type Id.named(int value)`: the first name is the one of the type.
+(extension_type_declaration name: (extension_type_name . (identifier) @name)) @definition.class
 (enum_declaration name: (identifier) @name) @definition.enum
 (enum_entry name: (identifier) @name) @definition.constant
 (type_alias (type_identifier) @name) @definition.type
 (function_declaration signature: (function_signature name: (identifier) @name)) @definition.function
 (function_declaration signature: (function_signature return_type: (type) @return.type)) @return
+; `external int load(int id);`
+(external_function_declaration signature: (function_signature name: (identifier) @name)) @definition.function
+(external_function_declaration signature: (function_signature return_type: (type) @return.type)) @return
 (method_declaration signature: (method_signature (function_signature name: (identifier) @name))) @definition.method
 (method_declaration signature: (method_signature (function_signature return_type: (type) @return.type))) @return
 (method_declaration signature: (method_signature (getter_signature name: (identifier) @name))) @definition.method

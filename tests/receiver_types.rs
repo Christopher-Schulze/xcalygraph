@@ -417,6 +417,150 @@ fn a_field_has_the_nested_type_of_its_own_class() -> TestResult {
     Ok(())
 }
 
+/// The body of an anonymous class calls the methods of the class behind `new`: after its own, before
+/// those of the class around it.
+#[test]
+fn an_anonymous_class_inherits_from_the_class_behind_new() -> TestResult {
+    let root = support::exclusive_dir("receiver-anonymous-base")?;
+    write(
+        &root,
+        &[
+            (
+                "p/Plan.java",
+                "package p;\npublic abstract class Plan {\n  protected Link bind(Key key) { return null; }\n  protected Link bind(Class<?> type) { return null; }\n  protected void note(String text) {}\n  protected void configure() {}\n}\nclass Key {}\ninterface Link {\n  Link to(Class<?> type);\n}\n",
+            ),
+            (
+                "q/Use.java",
+                "package q;\nimport p.Plan;\nclass Use {\n  void note(String text) {}\n  void help() {}\n  void run(Plan plan) {}\n  void start() {\n    run(new Plan() {\n      @Override protected void configure() { bind(Use.class).to(Use.class); note(\"}\"); help(); }\n    });\n    note(\"outside\");\n  }\n  Plan held = new Plan() {\n    void inner() { note(\"a\"); }\n    protected void note(String text) {}\n  };\n}\n",
+            ),
+            (
+                "g/Build.groovy",
+                "package g\nimport p.Plan\nclass Build {\n  Plan make() {\n    return new Plan() {\n      void grown() { note('x') }\n    }\n  }\n}\n",
+            ),
+        ],
+    )?;
+    let (own, base) = ("note q/Use.java:4", "note p/Plan.java:5");
+    assert_members(
+        &root,
+        "Use.start.configure",
+        &[
+            "bind p/Plan.java:4",
+            "to p/Plan.java:10",
+            base,
+            "help q/Use.java:5",
+        ],
+        &["bind p/Plan.java:3", own],
+    )?;
+    assert_members(&root, "Use.start", &[own], &[base])?;
+    assert_members(&root, "inner", &["note q/Use.java:15"], &[own, base])?;
+    assert_members(&root, "grown", &[base], &[own])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// A method without a body has its whole header: the line behind an annotation and parameters over
+/// several lines.
+#[test]
+fn a_method_without_a_body_shows_its_parameters() -> TestResult {
+    let root = support::exclusive_dir("receiver-bodyless")?;
+    let cases = [
+        (
+            "A.java",
+            "interface A {\n  @Can(\"(\")\n  Row pick(\n      int count,\n      Row row);\n}\n",
+            "@Can(\"(\") Row pick(int count, Row row)",
+        ),
+        (
+            "A.cs",
+            "interface A {\n  [Can]\n  Row pick(\n      int count,\n      Row row);\n}\n",
+            "[Can] Row pick(int count, Row row)",
+        ),
+        (
+            "A.kt",
+            "interface A {\n  @Can\n  fun pick(\n      count: Int,\n      row: Row): Row\n}\n",
+            "@Can fun pick(count: Int, row: Row): Row",
+        ),
+        (
+            "A.groovy",
+            "interface A {\n  @Can\n  Row pick(\n      int count,\n      Row row)\n}\n",
+            "@Can Row pick(int count, Row row)",
+        ),
+        (
+            "A.scala",
+            "trait A {\n  @can\n  def pick(\n      count: Int,\n      row: Row): Row\n}\n",
+            "@can def pick(count: Int, row: Row): Row",
+        ),
+        (
+            "A.swift",
+            "protocol A {\n  @can\n  func pick(\n      count: Int,\n      row: Row) -> Row\n}\n",
+            "@can func pick(count: Int, row: Row) -> Row",
+        ),
+        (
+            "a.dart",
+            "abstract class A {\n  Row pick(\n      int count,\n      Row row);\n}\n",
+            "Row pick(int count, Row row)",
+        ),
+        (
+            "A.php",
+            "<?php\ninterface A {\n  #[Can]\n  public function pick(\n      int $count,\n      Row $row): Row;\n}\n",
+            "#[Can] public function pick(int $count, Row $row): Row",
+        ),
+        (
+            "a.d.ts",
+            "export interface A {\n  pick(\n    count: number,\n    row: Row): Row;\n}\n",
+            "pick(count: number, row: Row): Row",
+        ),
+        (
+            "a.rs",
+            "pub trait A {\n  fn pick(\n      count: i32,\n      row: Row) -> Row;\n}\n",
+            "fn pick(count: i32, row: Row) -> Row",
+        ),
+        (
+            "a.hpp",
+            "class A {\n public:\n  virtual Row pick(\n      int count,\n      Row row) = 0;\n};\n",
+            "virtual Row pick(int count, Row row) = 0",
+        ),
+    ];
+    for (file, source, signature) in cases {
+        let tree = root.join(file.replace('.', "-"));
+        write(&tree, &[(file, source)])?;
+        let output = support::command(BINARY, &root)
+            .args(["show", "pick", "-C"])
+            .arg(&tree)
+            .output()?;
+        let answer = String::from_utf8(output.stdout)?;
+        assert_eq!(answer.lines().nth(1), Some(signature), "{file}: {answer}");
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// `bind(Row.class).to(..)`: the overload that the arguments choose has the result.
+#[test]
+fn a_chain_goes_on_from_the_overload_that_was_called() -> TestResult {
+    let root = support::exclusive_dir("receiver-chained-overload")?;
+    write(
+        &root,
+        &[
+            (
+                "Own.java",
+                "class Key {}\ninterface Plain {\n  Plain to(Class<?> c);\n}\ninterface Named {\n  Plain with(Class<?> c);\n  Plain to(Class<?> c);\n}\nabstract class Mod {\n  Plain bind(Key k) { return null; }\n  Named bind(Class<?> c) { return null; }\n}\nclass Own extends Mod {\n  void byClass() { bind(Own.class).to(Own.class); }\n  void byKey() { bind(new Key()).to(Own.class); }\n  void twice() { bind(Own.class).with(Own.class)\n      .to(Own.class); }\n}\n",
+            ),
+            (
+                "Own.cs",
+                "class Slow { public void Run() {} }\nclass Fast { public void Run() {} }\nclass Pick {\n  public Slow Of(int n) { return null; }\n  public Fast Of(string s) { return null; }\n  void Numbers() { Of(1).Run(); }\n  void Words() { Of(\"a\").Run(); }\n}\n",
+            ),
+        ],
+    )?;
+    let (plain, named) = ("to Own.java:3", "to Own.java:7");
+    assert_members(&root, "byClass", &[named], &[plain])?;
+    assert_members(&root, "byKey", &[plain], &[named])?;
+    assert_members(&root, "twice", &["with Own.java:6", plain], &[named])?;
+    assert_members(&root, "Numbers", &["Run Own.cs:1"], &["Run Own.cs:2"])?;
+    assert_members(&root, "Words", &["Run Own.cs:2"], &["Run Own.cs:1"])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
 /// `with()` takes no argument and is the first choice without one, beside `with(Module...)`.
 #[test]
 fn an_empty_parameter_list_takes_no_argument() -> TestResult {
@@ -3599,6 +3743,170 @@ fn dart_values_reach_their_methods() -> TestResult {
         found.dedup();
         assert_eq!(found, expected, "{body}");
     }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Dart: an extension type owns its members; a name of any length leads to its class.
+#[test]
+fn dart_extension_types_own_their_members() -> TestResult {
+    let root = support::exclusive_dir("receiver-dart-extension-types")?;
+    let long = "Block_".repeat(16);
+    let bind = format!(
+        "class Raw {{ void go() {{}} }}\nextension type Cond._(Raw raw) implements Raw {{\n  Cond.of(this.raw) {{\n    isA(raw);\n  }}\n  static bool isA(Raw a) => true;\n  static Cond make() => Cond.of(Raw());\n}}\nextension type Lock._(Raw raw) implements Raw {{\n  factory Lock() => Lock.of(Raw());\n  Lock.of(this.raw) {{\n    isA(raw);\n  }}\n  static bool isA(Raw a) => true;\n}}\nclass {long} {{\n  static void open() {{}}\n}}\nvoid opens() {{\n  {long}.open();\n}}\nvoid inherits(Cond cond) {{\n  cond.go();\n}}\n"
+    );
+    write(
+        &root,
+        &[
+            ("lib/bind.dart", &bind),
+            (
+                "lib/use.dart",
+                "import 'bind.dart' as bind;\nvoid locks() {\n  bind.Lock();\n}\n",
+            ),
+        ],
+    )?;
+    assert_members(
+        &root,
+        "Cond.of",
+        &["isA :6"],
+        &["isA lib/bind.dart:14", "isA :14"],
+    )?;
+    assert_members(
+        &root,
+        "Lock.of",
+        &["isA :14"],
+        &["isA lib/bind.dart:6", "isA :6"],
+    )?;
+    assert_members(
+        &root,
+        "Cond.make",
+        &["of lib/bind.dart:3"],
+        &["lib/bind.dart:11"],
+    )?;
+    assert_members(&root, "opens", &["open lib/bind.dart:17"], &[])?;
+    assert_members(&root, "inherits", &["go lib/bind.dart:1"], &[])?;
+    // A constructor names the class it creates, also behind the alias of an import.
+    assert_members(
+        &root,
+        "locks",
+        &["Lock lib/bind.dart:9"],
+        &["lib/bind.dart:10"],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Dart: two blocks of one function each have a local function of the same name.
+#[test]
+fn dart_local_functions_belong_to_their_block() -> TestResult {
+    let root = support::exclusive_dir("receiver-dart-local-functions")?;
+    write(
+        &root,
+        &[(
+            "lib/a.dart",
+            "void each(void Function() body) {}\nvoid run(bool ready) {\n  each(() {\n    void load() {}\n    each(() => load());\n  });\n  each(() {\n    void load() {}\n    void save() {}\n  });\n  if (ready) {\n    void save() {}\n    save();\n  }\n}\nvoid load() {}\nvoid outside() {\n  load();\n}\nvoid falls() {\n  {\n    void load() {}\n  }\n  load();\n}\n",
+        )],
+    )?;
+    assert_members(
+        &root,
+        "run",
+        &["load lib/a.dart:4", "save lib/a.dart:12"],
+        &[
+            "load lib/a.dart:8",
+            "save lib/a.dart:9",
+            "load lib/a.dart:16",
+        ],
+    )?;
+    assert_members(
+        &root,
+        "outside",
+        &["load lib/a.dart:16"],
+        &["load lib/a.dart:4"],
+    )?;
+    assert_members(
+        &root,
+        "falls",
+        &["load lib/a.dart:16"],
+        &["load lib/a.dart:22"],
+    )?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Dart: members of extensions, classes behind an alias, the library in front of `this`.
+#[test]
+fn dart_extensions_add_members_to_their_type() -> TestResult {
+    let root = support::exclusive_dir("receiver-dart-extensions")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/shop.dart",
+                "class Row {\n  Row.of(int a);\n  static Row make() => Row.of(1);\n  void body() {}\n}\nclass Wide extends Row {\n  Wide() : super.of(1);\n}\nextension RowParts on Row {\n  void extra() {\n    body();\n  }\n  Row next() => this;\n}\nclass Other {\n  Other.of(int a);\n}\nextension OtherParts on Other {\n  void extra() {}\n}\nclass Twice {}\nextension One on Twice {\n  void both() {}\n}\nextension Two on Twice {\n  void both() {}\n}\n",
+            ),
+            (
+                "lib/use.dart",
+                "import 'shop.dart' as shop;\nvoid adds(shop.Row row) {\n  row.extra();\n}\nvoid inherits(shop.Wide wide) {\n  wide.next().extra();\n}\nvoid names() {\n  shop.Row.of(1);\n}\nvoid makes() {\n  final row = shop.Row.make();\n  row.extra();\n}\nvoid unknown(shop.Twice twice) {\n  twice.both();\n}\n",
+            ),
+            (
+                "lib/order.dart",
+                "class Base {\n  void up() {}\n  void only() {}\n}\nvoid up() {}\nclass Sub extends Base {\n  void run() {\n    up();\n    only();\n  }\n}\n",
+            ),
+        ],
+    )?;
+    let extra = &["extra lib/shop.dart:10"][..];
+    let wrong = &["lib/shop.dart:19", "lib/shop.dart:16"][..];
+    assert_members(&root, "adds", extra, wrong)?;
+    assert_members(
+        &root,
+        "inherits",
+        &["next lib/shop.dart:13", extra[0]],
+        wrong,
+    )?;
+    assert_members(&root, "names", &["of lib/shop.dart:2"], wrong)?;
+    assert_members(&root, "makes", &["make lib/shop.dart:3", extra[0]], wrong)?;
+    assert_members(&root, "RowParts.extra", &["body lib/shop.dart:4"], &[])?;
+    assert_members(&root, "unknown", &[], &["both"])?;
+    let order = &["up lib/order.dart:5", "only lib/order.dart:3"];
+    assert_members(&root, "Sub.run", order, &["up lib/order.dart:2"])?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Dart: elements by index, casts, names with `$`, external functions and parts of a library.
+#[test]
+fn dart_elements_casts_and_parts_reach_their_members() -> TestResult {
+    let root = support::exclusive_dir("receiver-dart-elements")?;
+    write(
+        &root,
+        &[
+            (
+                "lib/row.dart",
+                "part 'one.dart';\npart 'two.dart';\nclass Row {\n  const Row();\n  void sell() {}\n  static Row make(int a) => Row();\n  static Row make$1(int a) => Row();\n}\nclass Other {\n  void sell() {}\n}\nexternal Row load(int id);\nclass A {\n  static final Map<int, Row> _all = {};\n  void first() {\n    _all[1]!.sell();\n  }\n}\nclass B {\n  static final Map<int, Other> _all = {};\n  void second() {\n    _all[1]!.sell();\n  }\n  void third(Object rows) {\n    final _all = pick();\n    _all[1].sell();\n  }\n}\nvoid casts(Object value) {\n  (value as Other).sell();\n}\nvoid dollars() {\n  final row = Row.make$1(1);\n  row.sell();\n}\nvoid loads() {\n  load(1).sell();\n}\nvoid constant() {\n  const Row().sell();\n}\nvoid mixed(Object a, Object b) {\n  (a ?? b as Other).sell();\n}\n",
+            ),
+            ("lib/one.dart", "part of 'row.dart';\nvoid _help() {}\n"),
+            (
+                "lib/two.dart",
+                "part of 'row.dart';\nvoid asks() {\n  _help();\n}\n",
+            ),
+        ],
+    )?;
+    let (row, other) = ("sell lib/row.dart:5", "sell lib/row.dart:10");
+    assert_members(&root, "A.first", &[row], &[other])?;
+    // A local variable of unknown type takes the name of the field in this class.
+    assert_members(&root, "B.second", &[], &[row])?;
+    assert_members(&root, "B.third", &[], &[row, other])?;
+    assert_members(&root, "casts", &[other], &[row])?;
+    assert_members(
+        &root,
+        "dollars",
+        &["make$1 lib/row.dart:7", row],
+        &["make lib/row.dart:6", other],
+    )?;
+    assert_members(&root, "loads", &["load lib/row.dart:12", row], &[other])?;
+    assert_members(&root, "constant", &[row], &[other])?;
+    assert_members(&root, "mixed", &[], &[row, other])?;
+    assert_members(&root, "asks", &["_help lib/one.dart:2"], &[])?;
     fs::remove_dir_all(root)?;
     Ok(())
 }

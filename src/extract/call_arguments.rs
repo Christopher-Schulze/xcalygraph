@@ -20,7 +20,7 @@ pub(super) fn add(file_type: FileType, source: &str, facts: &mut Facts) {
     };
     // `rows.each(1) { row -> }` passes the lambda behind the brackets as the last argument.
     let trailing = matches!(file_type, FileType::Kotlin | FileType::Groovy);
-    let mut lines = String::new();
+    let (mut lines, mut chains) = (String::new(), String::new());
     let arrays = array_names(source);
     for reference in &mut facts.refs {
         if reference.kind != RefKind::Call
@@ -30,6 +30,10 @@ pub(super) fn add(file_type: FileType, source: &str, facts: &mut Facts) {
             continue;
         }
         let rest = source.get(reference.byte as usize..);
+        if let Some(next) = rest.and_then(|rest| next_call(rest, &reference.name)) {
+            let call = reference.byte as usize + next;
+            chains.push_str(&format!("{call}\t{}\n", reference.byte));
+        }
         // Neither the body of `class Own : Row(1) {` nor the next line is an argument.
         if trailing
             && !reference.name.starts_with(char::is_uppercase)
@@ -70,6 +74,25 @@ pub(super) fn add(file_type: FileType, source: &str, facts: &mut Facts) {
         lines.push_str(&forms.join(","));
         lines.push('\n');
     }
+    push(facts, SourceIdentityKind::CallArguments, lines);
+    push(facts, SourceIdentityKind::CallChains, chains);
+}
+
+/// Where the name behind `name(..)` starts: `to` of `bind(row).to(..)`.
+fn next_call(text: &str, name: &str) -> Option<usize> {
+    let inside = opening(text, name)?;
+    let behind = inside[group_end(inside)?..].trim_start();
+    let behind = behind.trim_start_matches(['?', '!']).strip_prefix('.')?;
+    let mut behind = behind.trim_start();
+    if behind.starts_with('<') {
+        behind = behind[group(behind)?..].trim_start();
+    }
+    let end = behind.find(|ch| !is_word(ch)).unwrap_or(behind.len());
+    let called = behind[end..].trim_start().starts_with(['(', '<', '{']);
+    (end > 0 && called).then_some(text.len() - behind.len())
+}
+
+fn push(facts: &mut Facts, kind: SourceIdentityKind, lines: String) {
     if lines.is_empty() {
         return;
     }
@@ -79,12 +102,48 @@ pub(super) fn add(file_type: FileType, source: &str, facts: &mut Facts) {
         .unwrap_or_default()
         .into_vec();
     identities.push(SourceIdentity {
-        kind: SourceIdentityKind::CallArguments,
+        kind,
         index: 0,
         identity: lines,
     });
     identities.sort_by_key(|identity| (identity.kind, identity.index));
     facts.source_identities = Some(identities.into_boxed_slice());
+}
+
+/// Adds one file-level identity with a line `start<TAB>end<TAB>first<TAB>last<TAB>class` per
+/// anonymous class: bytes and lines of its body and the class or interface behind `new`.
+pub(super) fn add_bodies(source: &str, facts: &mut Facts) {
+    let mut lines = String::new();
+    for reference in &facts.refs {
+        let made = reference.kind == RefKind::Call
+            && reference.byte != NO_BYTE
+            && reference.name.starts_with(char::is_uppercase);
+        let Some(text) = made
+            .then(|| source.get(reference.byte as usize..))
+            .flatten()
+        else {
+            continue;
+        };
+        let behind_new = text.starts_with("new ")
+            || source[..reference.byte as usize]
+                .trim_end()
+                .ends_with("new");
+        let Some(inside) = behind_new.then(|| opening(text, &reference.name)).flatten() else {
+            continue;
+        };
+        let Some(body) = group_end(inside).map(|end| inside[end..].trim_start()) else {
+            continue;
+        };
+        let start = source.len() - body.len();
+        if let Some(length) = body.starts_with('{').then(|| brackets(body)).flatten() {
+            let breaks = |text: &str| memchr::memchr_iter(b'\n', text.as_bytes()).count();
+            let first = reference.line as usize + breaks(&text[..text.len() - body.len()]);
+            let last = first + breaks(&body[..length]);
+            let (end, name) = (start + length, &reference.name);
+            lines.push_str(&format!("{start}\t{end}\t{first}\t{last}\t{name}\n"));
+        }
+    }
+    push(facts, SourceIdentityKind::AnonymousBodies, lines);
 }
 
 /// Names that a declaration of the file makes an array: `int[] a`, `int a[]`, `int... a`.

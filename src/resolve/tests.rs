@@ -2033,7 +2033,7 @@ fn groovy_def_binding_calls_resolve() -> io::Result<()> {
     );
     assert!(
         text.lines()
-            .any(|row| row.contains("p.A.run -calls?-> p.Builder.build @10")),
+            .any(|row| row.contains("p.A.run -calls-> p.Builder.build @10")),
         "builder result call must resolve build:\n{text}"
     );
     Ok(())

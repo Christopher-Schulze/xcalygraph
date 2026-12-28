@@ -1046,7 +1046,7 @@ impl<'a> Skim<'a> {
                         || self.is_name(next + 1) && !self.is(next + 1, "on")) =>
             {
                 self.pos += 2;
-                self.extension_type()
+                self.extension_type(start)
             }
             "extension"
                 if (self.is_name(next) || self.is(next, "<"))
@@ -1217,11 +1217,10 @@ impl<'a> Skim<'a> {
         Ok(())
     }
 
-    /// `extension type Id<T>.named(int value) implements int { .. }`; the query has no pattern for
-    /// it, only for its members.
-    fn extension_type(&mut self) -> Bail<()> {
+    /// `extension type Id<T>.named(int value) implements int { .. }`
+    fn extension_type(&mut self, start: usize) -> Bail<()> {
         self.eat("const");
-        self.name()?;
+        let name = self.name()?;
         if self.at("<") {
             self.type_parameters()?;
         }
@@ -1242,7 +1241,9 @@ impl<'a> Skim<'a> {
         }
         self.expect(")")?;
         self.supertypes("implements")?;
-        self.type_body(true).map(|_| ())
+        let body = self.type_body(true)?;
+        self.define(start, start, name, SymKind::Class, body);
+        Ok(())
     }
 
     fn enumeration(&mut self, start: usize) -> Bail<()> {
@@ -1505,6 +1506,15 @@ impl<'a> Skim<'a> {
         }
         self.formal_parameters()?;
         let redirects = constructs && self.initializers()?;
+        if self.at(";") && place == Place::File {
+            // `external int load(int id);`
+            self.pos += 1;
+            if let Some(name) = name {
+                self.define(start.whole, start.whole, name, SymKind::Fn, None);
+                self.returns(start.whole, typed);
+            }
+            return Ok(());
+        }
         if self.at(";") {
             // `const Row(this.id);` is none of the query.
             if place == Place::Body
@@ -3062,7 +3072,7 @@ impl<'a> Skim<'a> {
         let whole = self.text.get(def.start..def.end).unwrap_or_default();
         let raw = match def.body {
             Some(body) => self.text.get(def.start..body).unwrap_or_default(),
-            None => whole.split(['{', '\n']).next().unwrap_or_default(),
+            None => engine::first_header(whole),
         };
         let header = engine::tidy_brackets(&facts::normalize_space(raw));
         let header = header
@@ -3251,10 +3261,7 @@ impl<'a> Skim<'a> {
         raw_fields.sort_by_key(|field| field.position);
         let mut fields: Vec<Fields> = Vec::new();
         for field in raw_fields {
-            // An extension type is no definition, so its fields have no owner.
-            let owner =
-                scope_of(field.position).filter(|&owner| symbols[owner as usize].kind().is_type());
-            if let Some(owner) = owner {
+            if let Some(owner) = scope_of(field.position) {
                 fields.push(Fields {
                     owner,
                     names: vec![FieldName::Text(field.name.to_owned())],
@@ -3330,6 +3337,10 @@ mod differential_oracle {
     /// One area each, and short: the mutation test costs the square of the length.
     const MATCH_FIXTURES: &[(&str, &str)] = &[
         ("x.dart", ""),
+        (
+            "external.dart",
+            "/// Loads.\n@Native<Int Function(Int)>()\nexternal int load(int id);\nexternal void close();\n",
+        ),
         (
             "directives.dart",
             "// Rows.\nlibrary a.b;\n\nimport 'dart:io';\nimport 'a.dart' if (dart.library.io) 'b.dart' as p show A, B hide C;\nexport 'c.dart' show D;\n\npart 'd.dart';\n\n/// Starts.\nvoid main() => run();\n",

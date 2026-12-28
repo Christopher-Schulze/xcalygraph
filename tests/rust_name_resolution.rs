@@ -2028,3 +2028,35 @@ impl Rows {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// `pub use inner::run;` is the only trace of the file that hands a function on; a private `use`
+/// that nothing follows, a module and a function of the same name elsewhere are none.
+#[test]
+fn a_reexported_function_is_used_by_its_file() -> Result<(), Box<dyn Error>> {
+    let root = rust_root(
+        "rust-reexported-functions",
+        &[
+            (
+                "src/lib.rs",
+                "mod inner;\nmod other;\npub use crate::inner::{deep, make as build};\npub(crate) use other::run;\npub use other::twice;\npub fn both() -> u8 { twice() }\n",
+            ),
+            (
+                "src/inner/mod.rs",
+                "pub mod deep;\npub fn make() -> u8 { 1 }\npub fn free() -> u8 { 1 }\n",
+            ),
+            ("src/inner/deep.rs", "pub fn low() {}\n"),
+            (
+                "src/other.rs",
+                "use crate::inner::free;\npub fn run() -> u8 { 1 }\npub fn twice() -> u8 { 2 }\npub fn make() -> u8 { 3 }\n",
+            ),
+        ],
+    )?;
+    assert_eq!(users(&root, "src/inner/mod.rs::make")?, ["src/lib.rs:3"]);
+    assert_eq!(users(&root, "run")?, ["src/lib.rs:4"]);
+    // The call says more than the `use` line of its file.
+    assert_eq!(users(&root, "twice")?, ["src/lib.rs:6"]);
+    assert_eq!(users(&root, "src/other.rs::make")?, [""; 0]);
+    assert_eq!(users(&root, "free")?, [""; 0]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

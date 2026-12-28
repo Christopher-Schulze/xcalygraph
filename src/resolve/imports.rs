@@ -703,7 +703,17 @@ impl<'a> Index<'a> {
             })
         };
         // An import joins the files one way, a part in both.
-        one == other || names(one, other) && names(other, one)
+        let joined = |one: u32, other: u32| one == other || names(one, other) && names(other, one);
+        joined(one, other)
+            || self.facts(one).is_some_and(|facts| {
+                facts
+                    .imports
+                    .iter()
+                    .filter_map(|import| {
+                        self.dart_target(one, &import.spec, &mut Imports::default())
+                    })
+                    .any(|library| joined(one, library) && joined(library, other))
+            })
     }
 
     /// `_error(x)`: a private name of another library is never meant, whatever class above
@@ -744,6 +754,65 @@ impl<'a> Index<'a> {
         found.sort_unstable();
         found.dedup();
         Some(found)
+    }
+
+    /// The extensions of all Dart files by the name of the type they add to.
+    pub(super) fn dart_extended(&self) -> HashMap<&'a str, Ids> {
+        let mut found: HashMap<&'a str, Ids> = HashMap::default();
+        for (file, surface) in self.input.surfaces.iter().enumerate() {
+            let Some(surface) = surface else { continue };
+            if self.file_type(file as u32) != Some(FileType::Dart) {
+                continue;
+            }
+            for (local, symbol) in surface.symbols.iter().enumerate() {
+                if symbol.kind() == SymKind::Class
+                    && let Some(name) = extended(symbol.signature.as_str())
+                {
+                    let name = name.rsplit('.').next().unwrap_or(name);
+                    let extension = self.base[file] + local as u32;
+                    found.entry(name).or_default().push(extension);
+                }
+            }
+        }
+        found
+    }
+
+    /// `Store` of `extension Rows on Store`; nothing for a class.
+    pub(super) fn dart_extends(&self, symbol: u32) -> Ids {
+        let record = &self.symbols[symbol as usize];
+        let Some(name) = extended(record.signature.as_str()) else {
+            return Ids::new();
+        };
+        let Some(_guard) = DepthGuard::enter() else {
+            return Ids::new();
+        };
+        self.resolve_type(record.file, None, None, name)
+            .map_or_else(Ids::new, |(types, _)| types)
+    }
+
+    /// The members `name` that an extension adds to a type or to one above it. The nearest type
+    /// wins; two extensions of one type are told apart by what the calling file imports, which is
+    /// not known here, so they answer nothing.
+    pub(super) fn dart_added(&self, type_symbol: u32, name: &str) -> Ids {
+        for owner in self.declaring_types(type_symbol) {
+            let class = self.symbols[owner as usize].name.as_str();
+            let Some(extensions) = self.dart_extensions.get(class) else {
+                continue;
+            };
+            let mut added = extensions
+                .iter()
+                .map(|&extension| (extension, self.members_direct(extension, name)))
+                .filter(|(extension, members)| {
+                    !members.is_empty() && self.dart_extends(*extension).contains(&owner)
+                });
+            if let Some((_, members)) = added.next() {
+                return match added.next() {
+                    Some(_) => Ids::new(),
+                    None => members,
+                };
+            }
+        }
+        Ids::new()
     }
 
     /// A library's names and, transitively, those it re-exports become visible.
@@ -807,4 +876,12 @@ impl<'a> Index<'a> {
             }
         }
     }
+}
+
+/// `shop.Store` of `extension Rows<T> on shop.Store<T>`. An extension type has no ` on `.
+fn extended(signature: &str) -> Option<&str> {
+    let (_, head) = signature.split_once("extension ")?;
+    let (_, on) = head.rsplit_once(" on ")?;
+    let name = on.split(['<', '?']).next()?.trim();
+    name.split('.').all(is_identifier).then_some(name)
 }

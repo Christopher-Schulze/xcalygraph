@@ -81,7 +81,162 @@ fn lexer(file_type: FileType, source: &[u8]) -> Lexer<'_> {
         | FileType::Vue
         | FileType::Svelte
         | FileType::Astro => Lexer::new_ts(source),
+        FileType::Dart => Lexer::new_dart(source),
         _ => Lexer::new(source),
+    }
+}
+
+/// The tokens of a file without its comments. The values inside a text are tokens as well:
+/// `$"{row.Size}"`, `"$size"`.
+fn tokens(file_type: FileType, source: &str) -> Vec<Token> {
+    let bytes = source.as_bytes();
+    let read = match file_type {
+        #[cfg(feature = "lang-csharp")]
+        FileType::CSharp => super::fast::csharp_tokens::tokens(bytes),
+        #[cfg(feature = "lang-dart")]
+        FileType::Dart => super::fast::dart_tokens::tokens(bytes),
+        #[cfg(feature = "lang-groovy")]
+        FileType::Groovy => super::fast::groovy_tokens::tokens(source),
+        #[cfg(feature = "lang-scala")]
+        FileType::Scala => super::fast::scala_tokens::tokens(source),
+        _ => Vec::new(),
+    };
+    // They stop with a `bad` token at what the language does not allow.
+    let read = if read.last().is_some_and(|last| !last.bad) {
+        read
+    } else {
+        lexer(file_type, bytes).collect()
+    };
+    // `$$"$name"` of Kotlin: one sign is text.
+    let plain_signs = file_type == FileType::Kotlin && source.contains("$$\"");
+    let mut tokens: Vec<Token> = Vec::with_capacity(read.len());
+    for token in read {
+        let text = &bytes[token.start as usize..token.end as usize];
+        let before = tokens.last().filter(|last| last.end == token.start);
+        let holds = token.kind == Tok::Str
+            && match file_type {
+                FileType::Dart | FileType::Groovy | FileType::Php => true,
+                FileType::Kotlin => !plain_signs,
+                // `s"$size"`
+                FileType::Scala => {
+                    text.starts_with(b"}") || before.is_some_and(|last| last.kind == Tok::Word)
+                }
+                // `$"{row.Size}"`
+                FileType::VbNet => before.is_some_and(|last| bytes[last.start as usize] == b'$'),
+                _ => false,
+            };
+        match token.kind {
+            Tok::LineComment | Tok::BlockComment => {}
+            // `#region Size`
+            Tok::Regex if file_type == FileType::CSharp => {}
+            // `@size` is the name `size`.
+            Tok::Word if file_type == FileType::CSharp && text.starts_with(b"@") => {
+                tokens.push(Token {
+                    start: token.start + 1,
+                    ..token
+                });
+            }
+            // Every sign stands alone here: `?.` of Dart.
+            Tok::Punct if text.len() > 1 && text.is_ascii() => {
+                tokens.extend((token.start..token.end).map(|start| Token {
+                    start,
+                    end: start + 1,
+                    ..token
+                }));
+            }
+            _ if holds => cut_text(file_type, bytes, token, &mut tokens),
+            _ => tokens.push(token),
+        }
+    }
+    tokens
+}
+
+/// Cuts a text at the values in it and reads them as code.
+fn cut_text(file_type: FileType, bytes: &[u8], text: Token, tokens: &mut Vec<Token>) {
+    let end = text.end as usize;
+    let lines =
+        |from: usize, to: usize| memchr::memchr_iter(b'\n', &bytes[from..to]).count() as u32;
+    let mut rest = text;
+    let mut at = text.start as usize;
+    while at < end {
+        let escaped = match file_type {
+            FileType::Scala => bytes[at..end].starts_with(b"$$"),
+            FileType::VbNet => bytes[at..end].starts_with(b"{{"),
+            _ => bytes[at] == b'\\',
+        };
+        if escaped {
+            at += 2;
+            continue;
+        }
+        let Some(value) = value_in_text(file_type, &bytes[..end], at) else {
+            at += 1;
+            continue;
+        };
+        let line = rest.line + lines(rest.start as usize, value.start);
+        tokens.push(Token {
+            end: value.start as u32,
+            ..rest
+        });
+        tokens.extend(lexer(file_type, &bytes[value.clone()]).map(|token| Token {
+            start: token.start + value.start as u32,
+            end: token.end + value.start as u32,
+            line: token.line + line - 1,
+            ..token
+        }));
+        rest = Token {
+            start: value.end as u32,
+            line: line + lines(value.start, value.end),
+            ..rest
+        };
+        at = value.end;
+    }
+    tokens.push(rest);
+}
+
+/// The value that starts at `at` in a text: `$size`, `$row.size` of Groovy, `$row->size` and
+/// `{$row->size}` of PHP, `{row.Size}` of VB.NET.
+fn value_in_text(file_type: FileType, text: &[u8], at: usize) -> Option<std::ops::Range<usize>> {
+    let starts = |at: usize| {
+        text.get(at)
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_' || *byte >= 0x80)
+    };
+    let behind = |from: usize| {
+        let part = |byte: &&u8| byte.is_ascii_alphanumeric() || **byte == b'_' || **byte >= 0x80;
+        from + text[from..].iter().take_while(part).count()
+    };
+    let php = file_type == FileType::Php;
+    match text[at] {
+        b'{' if file_type == FileType::VbNet || php && text.get(at + 1) == Some(&b'$') => {
+            let mut depth = 0_usize;
+            let length = text[at..].iter().position(|byte| {
+                match byte {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            })?;
+            Some(at + 1..at + length)
+        }
+        b'$' if starts(at + 1) && file_type != FileType::VbNet => {
+            let mut end = behind(at + 1);
+            if php {
+                let arrow = [&b"->"[..], b"?->"]
+                    .iter()
+                    .find(|arrow| text[end..].starts_with(arrow))
+                    .map_or(0, |arrow| arrow.len());
+                if arrow > 0 && starts(end + arrow) {
+                    end = behind(end + arrow);
+                }
+                // The code of PHP names a variable with its sign.
+                return Some(at..end);
+            }
+            while file_type == FileType::Groovy && text.get(end) == Some(&b'.') && starts(end + 1) {
+                end = behind(end + 1);
+            }
+            Some(at + 1..end)
+        }
+        _ => None,
     }
 }
 
@@ -106,9 +261,7 @@ pub fn uses(file_type: FileType, source: &str, field: &str) -> Vec<FieldUse> {
     } else {
         source
     };
-    let tokens: Vec<Token> = lexer(file_type, source.as_bytes())
-        .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
-        .collect();
+    let tokens = tokens(file_type, source);
     let words = Words {
         words: TokenText {
             text: source,
@@ -745,6 +898,28 @@ impl Words<'_> {
         Access::Read
     }
 
+    /// Whether the `>` at `close` ends type arguments: `List<int> size`, but not `=> size` and
+    /// `limit > size`.
+    fn closes_types(&self, close: usize) -> bool {
+        let mut depth = 0_usize;
+        for at in (close.saturating_sub(64)..=close).rev() {
+            match self.at(at) {
+                ">" => depth += 1,
+                "<" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at > 0 && self.is_word(at - 1);
+                    }
+                }
+                "," | "." | "?" | "[" | "]" | "(" | ")" | "*" | ":" => {}
+                "&" if self.at(at + 1) != "&" => {}
+                _ if self.is_word(at) => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Whether the bare name at `at` is declared there: `int size = 1`, `List<A> size;`, `var size`.
     fn declares(&self, at: usize) -> bool {
         let Some(before) = at.checked_sub(1) else {
@@ -798,7 +973,8 @@ impl Words<'_> {
                 || !expression && ends && self.tokens[before].line == self.tokens[at].line;
         }
         let typed = match self.at(before) {
-            ">" | "]" => true,
+            ">" => self.closes_types(before),
+            "]" => true,
             // `int? size;`, not `a ? size : 1`
             "?" if self.file_type == FileType::CSharp => {
                 before > 0
@@ -877,6 +1053,16 @@ mod tests {
                 FileType::Ruby,
                 "@size ||= 1\nrow.size = 2\nputs @size\nself.size\n",
                 "own:u row:w own:r own:r",
+            ),
+            (
+                FileType::CSharp,
+                "List<int> size; int A => size; return limit > size; $\"{row.size:x} {{size}}\";",
+                "bare:r! bare:r bare:r row:r",
+            ),
+            (
+                FileType::Php,
+                "<?php f(\"$a->size {$b->size} \\$c->size\", '$d->size');",
+                "a:r b:r",
             ),
             (
                 FileType::ObjC,
