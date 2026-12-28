@@ -10,10 +10,15 @@
 //! shape is not understood keeps the crate path: the `grammar_patched_<id>`
 //! cfg is simply not set and the language falls back to the dense tables.
 //!
+//! The result of a grammar depends on its sources, this file and the C compiler, never on the Cargo
+//! profile or the features. It is stored under a hash of those and shared by every profile; in the
+//! repository of the project the store lies in `.cache/`, so it survives `cargo clean`.
+//!
 //! The generated `parser.c` inputs are MIT-licensed tree-sitter outputs;
 //! see the root `NOTICE` file.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -168,17 +173,31 @@ fn main() {
     // Stay within the Cargo job running this script. Clones reuse cc's compiler
     // detection cache, while includes, definitions and source lists stay local.
     let mut compiler = cc::Build::new();
-    compiler.cargo_metadata(false).std("c11").warnings(false);
+    compiler
+        .cargo_metadata(false)
+        .std("c11")
+        .warnings(false)
+        .opt_level(3)
+        .debug(false);
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     let target = std::env::var("TARGET")
         .unwrap_or_default()
         .replace('-', "_");
-    for name in ["CC", "CFLAGS", "AR"] {
-        println!("cargo:rerun-if-env-changed={name}");
-        println!("cargo:rerun-if-env-changed={name}_{target}");
+    let mut settings = DefaultHasher::new();
+    include_bytes!("build.rs").hash(&mut settings);
+    target.hash(&mut settings);
+    for name in ["CC", "CFLAGS", "AR", "MACOSX_DEPLOYMENT_TARGET"] {
+        for name in [name.to_owned(), format!("{name}_{target}")] {
+            println!("cargo:rerun-if-env-changed={name}");
+            std::env::var_os(name).hash(&mut settings);
+        }
     }
+    let store = compiler_version(&compiler).and_then(|version| {
+        version.hash(&mut settings);
+        store_dir(&out_dir)
+    });
     for cfg in GRAMMARS.iter().filter(|cfg| enabled(cfg.id)) {
-        match process_grammar(cfg, &out_dir, &compiler) {
+        match process_grammar(cfg, &out_dir, &compiler, store.as_deref(), &settings) {
             Ok(result) => {
                 println!("cargo:rustc-link-lib=static=grammar_{}", cfg.id);
                 println!("cargo:rustc-cfg=grammar_patched_{}", cfg.id);
@@ -197,6 +216,78 @@ fn main() {
         eprintln!("cannot write grammars.rs: {e}");
         std::process::exit(1);
     }
+}
+
+/// What the C compiler says about itself. Without an answer nothing is stored.
+fn compiler_version(compiler: &cc::Build) -> Option<Vec<u8>> {
+    let output = compiler
+        .try_get_compiler()
+        .ok()?
+        .to_command()
+        .arg("--version")
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+/// `.cache/grammars` in the repository of the project, else a directory beside the profiles.
+fn store_dir(out_dir: &Path) -> Option<PathBuf> {
+    let cache = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?).join(".cache");
+    if cache.is_dir() {
+        return Some(cache.join("grammars"));
+    }
+    // target/PROFILE/build/PACKAGE/out
+    Some(out_dir.ancestors().nth(4)?.join("grammars"))
+}
+
+/// The hash that names the result of a grammar: 128 bits over everything it is made of.
+fn result_key(settings: &DefaultHasher, crate_dir: &Path, sources: &[&[u8]]) -> String {
+    let half = |seed: u8| {
+        let mut hasher = settings.clone();
+        seed.hash(&mut hasher);
+        // The version of the crate stands for the headers that its scanner includes.
+        crate_dir.file_name().hash(&mut hasher);
+        sources.hash(&mut hasher);
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", half(0), half(1))
+}
+
+/// The stored result, put where the compiler would leave it.
+fn restore(entry: &Path, library: &Path, blob: &Path, blob_rel: &str) -> Option<GrammarResult> {
+    let text = std::fs::read_to_string(entry.join("tables")).ok()?;
+    let mut lines = text.lines();
+    let name = lines.next()?.to_owned();
+    let struct_size = lines.next()?.parse().ok()?;
+    let mut tables = Vec::new();
+    for line in lines {
+        let mut numbers = line.split(' ').map(str::parse::<u32>);
+        let mut next = || numbers.next()?.ok();
+        tables.push((next()?, next()?, next()?));
+    }
+    std::fs::copy(entry.join("library.a"), library).ok()?;
+    std::fs::copy(entry.join("blob.zlib"), blob).ok()?;
+    Some(GrammarResult {
+        struct_size,
+        blob_rel: blob_rel.to_owned(),
+        tables,
+        entry: name,
+    })
+}
+
+/// Stores a result as a whole or not at all.
+fn keep(entry: &Path, library: &Path, blob: &Path, result: &GrammarResult) -> std::io::Result<()> {
+    let draft = entry.with_extension(format!("draft-{}", std::process::id()));
+    std::fs::create_dir_all(&draft)?;
+    let mut text = format!("{}\n{}\n", result.entry, result.struct_size);
+    for (field, offset, length) in &result.tables {
+        text.push_str(&format!("{field} {offset} {length}\n"));
+    }
+    std::fs::write(draft.join("tables"), text)?;
+    std::fs::copy(library, draft.join("library.a"))?;
+    std::fs::copy(blob, draft.join("blob.zlib"))?;
+    // Another build may have stored the same result meanwhile.
+    std::fs::rename(&draft, entry).or_else(|_| std::fs::remove_dir_all(&draft))
 }
 
 /// Whether Cargo builds the language feature `lang-<id>`.
@@ -246,6 +337,8 @@ fn process_grammar(
     cfg: &GrammarCfg,
     out_dir: &Path,
     compiler: &cc::Build,
+    store: Option<&Path>,
+    settings: &DefaultHasher,
 ) -> Result<GrammarResult, String> {
     let crate_dir = find_crate_dir(cfg.krate, cfg.parser_rel)
         .ok_or_else(|| format!("crate {} not found in the registry cache", cfg.krate))?;
@@ -265,18 +358,53 @@ fn process_grammar(
     let header = std::fs::read_to_string(&header_path)
         .map_err(|e| format!("cannot read {}: {e}", header_path.display()))?;
 
+    let mut scanners: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(&src_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let is_source = matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("c" | "cc" | "cpp" | "cxx")
+        );
+        if is_source && path != parser_path {
+            scanners.push(path);
+        }
+    }
+    scanners.sort();
+    let mut sources: Vec<Vec<u8>> = vec![source, header.clone().into_bytes()];
+    for scanner in &scanners {
+        println!("cargo:rerun-if-changed={}", scanner.display());
+        sources.push(
+            std::fs::read(scanner)
+                .map_err(|e| format!("cannot read {}: {e}", scanner.display()))?,
+        );
+    }
+
+    let grammar_out = out_dir.join("grammars").join(cfg.id);
+    std::fs::create_dir_all(&grammar_out)
+        .map_err(|e| format!("cannot create {}: {e}", grammar_out.display()))?;
+    let library = out_dir.join(format!("libgrammar_{}.a", cfg.id));
+    let blob_path = grammar_out.join("blob.zlib");
+    let blob_rel = format!("grammars/{}/blob.zlib", cfg.id);
+    let bytes: Vec<&[u8]> = sources.iter().map(Vec::as_slice).collect();
+    let key = result_key(settings, &crate_dir, &bytes);
+    let stored = store.map(|store| store.join(format!("{}-{key}", cfg.id)));
+    if let Some(result) = stored
+        .as_deref()
+        .and_then(|entry| restore(entry, &library, &blob_path, &blob_rel))
+    {
+        return Ok(result);
+    }
+
     let TransformOut {
         stub,
         tables,
         entry,
         struct_size,
         renames,
-    } = transform(&source, &header)?;
-    drop(source);
+    } = transform(&sources[0], &header)?;
+    drop(sources);
 
-    let grammar_out = out_dir.join("grammars").join(cfg.id);
-    std::fs::create_dir_all(&grammar_out)
-        .map_err(|e| format!("cannot create {}: {e}", grammar_out.display()))?;
     let stub_path = grammar_out.join("parser.c");
     std::fs::write(&stub_path, &stub)
         .map_err(|e| format!("cannot write {}: {e}", stub_path.display()))?;
@@ -300,7 +428,6 @@ fn process_grammar(
     let compressed = encoder
         .finish()
         .map_err(|e| format!("deflate failed: {e}"))?;
-    let blob_path = grammar_out.join("blob.zlib");
     std::fs::write(&blob_path, compressed)
         .map_err(|e| format!("cannot write {}: {e}", blob_path.display()))?;
 
@@ -314,33 +441,26 @@ fn process_grammar(
     for (orig, renamed) in &renames {
         build.define(orig, Some(renamed.as_str()));
     }
-    let mut scanners: Vec<PathBuf> = Vec::new();
-    for entry in std::fs::read_dir(&src_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        let is_source = matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("c" | "cc" | "cpp" | "cxx")
-        );
-        if is_source && path != parser_path {
-            scanners.push(path);
-        }
-    }
-    scanners.sort();
     for scanner in &scanners {
-        println!("cargo:rerun-if-changed={}", scanner.display());
         build.file(scanner);
     }
     build
         .try_compile(&format!("grammar_{}", cfg.id))
         .map_err(|e| format!("stub compile failed: {e}"))?;
 
-    Ok(GrammarResult {
+    let result = GrammarResult {
         struct_size,
-        blob_rel: format!("grammars/{}/blob.zlib", cfg.id),
+        blob_rel,
         tables: table_meta,
         entry: renamed_entry,
-    })
+    };
+    // Without the store the next build only takes longer.
+    if let Some(entry) = stored
+        && let Err(reason) = keep(&entry, &library, &blob_path, &result)
+    {
+        println!("cargo::warning=grammar {} not stored: {reason}", cfg.id);
+    }
+    Ok(result)
 }
 
 fn find_crate_dir(krate: &str, parser_rel: &str) -> Option<PathBuf> {

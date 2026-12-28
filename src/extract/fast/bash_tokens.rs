@@ -894,6 +894,12 @@ impl<'a> Shell<'a> {
                 self.pos += 2;
                 Ok(Part::Variable)
             }
+            // `$` alone on its line is a word; to the grammar the next line goes on with it.
+            Some(b'\n') if !quoted => {
+                super::beyond_grammar();
+                self.pos += 1;
+                Ok(Part::Text)
+            }
             _ => {
                 self.pos += 1;
                 Ok(Part::Text)

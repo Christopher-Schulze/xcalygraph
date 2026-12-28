@@ -133,6 +133,61 @@ lto = "off"
 codegen-units = 16
 incremental = true
 
+# The guard indexes source code: documents, updates and derive macros stay idle there.
+[profile.tuning.package.nom]
+opt-level = 0
+
+[profile.tuning.package.weezl]
+opt-level = 0
+
+[profile.tuning.package.stringprep]
+opt-level = 0
+
+[profile.tuning.package.brotli-decompressor]
+opt-level = 0
+
+[profile.tuning.package.serde_json]
+opt-level = 0
+
+[profile.tuning.package.lopdf]
+opt-level = 0
+
+[profile.tuning.package.office_oxide]
+opt-level = 0
+
+[profile.tuning.package.ring]
+opt-level = 0
+
+[profile.tuning.package.rustls]
+opt-level = 0
+
+[profile.tuning.package.rustls-webpki]
+opt-level = 0
+
+[profile.tuning.package.tar]
+opt-level = 0
+
+[profile.tuning.package.ureq]
+opt-level = 0
+
+[profile.tuning.package.ureq-proto]
+opt-level = 0
+
+[profile.tuning.package.zip]
+opt-level = 0
+
+[profile.tuning.package.syn]
+opt-level = 0
+
+[profile.tuning.package.serde_derive]
+opt-level = 0
+
+[profile.tuning.package.thiserror-impl]
+opt-level = 0
+
+[profile.tuning.package.bytemuck_derive]
+opt-level = 0
+
 # Disk: line numbers for our own panics only.
 [profile.dev]
 debug = "line-tables-only"
@@ -150,6 +205,18 @@ opt-level = 2
 opt-level = 0
 
 [profile.dev.package.lopdf]
+opt-level = 0
+
+[profile.dev.package.weezl]
+opt-level = 0
+
+[profile.dev.package.stringprep]
+opt-level = 0
+
+[profile.dev.package.brotli-decompressor]
+opt-level = 0
+
+[profile.dev.package.serde_json]
 opt-level = 0
 
 [profile.dev.package.nom]
@@ -195,4 +262,186 @@ opt-level = 0
 opt-level = 0
 
 [profile.dev.package.bytemuck_derive]
+opt-level = 0
+
+# `build.rs` compiles these grammars itself with packed tables. The parser that the crate compiles
+# is never linked.
+[profile.dev.package.tree-sitter-commonlisp]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-c-sharp]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-dart]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-elixir]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-erlang]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-fortran]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-groovy]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-java]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-julia]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-kotlin-ng]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-lua]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-objc]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-pascal]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-php]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-r]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-ruby]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-scala]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-solidity]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-swift]
+opt-level = 0
+
+[profile.dev.package.tree-sitter-zig]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-commonlisp]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-c-sharp]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-dart]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-elixir]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-erlang]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-fortran]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-groovy]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-java]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-julia]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-kotlin-ng]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-lua]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-objc]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-pascal]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-php]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-r]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-ruby]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-scala]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-solidity]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-swift]
+opt-level = 0
+
+[profile.tuning.package.tree-sitter-zig]
+opt-level = 0
+
+[profile.release.package.tree-sitter-commonlisp]
+opt-level = 0
+
+[profile.release.package.tree-sitter-c-sharp]
+opt-level = 0
+
+[profile.release.package.tree-sitter-dart]
+opt-level = 0
+
+[profile.release.package.tree-sitter-elixir]
+opt-level = 0
+
+[profile.release.package.tree-sitter-erlang]
+opt-level = 0
+
+[profile.release.package.tree-sitter-fortran]
+opt-level = 0
+
+[profile.release.package.tree-sitter-groovy]
+opt-level = 0
+
+[profile.release.package.tree-sitter-java]
+opt-level = 0
+
+[profile.release.package.tree-sitter-julia]
+opt-level = 0
+
+[profile.release.package.tree-sitter-kotlin-ng]
+opt-level = 0
+
+[profile.release.package.tree-sitter-lua]
+opt-level = 0
+
+[profile.release.package.tree-sitter-objc]
+opt-level = 0
+
+[profile.release.package.tree-sitter-pascal]
+opt-level = 0
+
+[profile.release.package.tree-sitter-php]
+opt-level = 0
+
+[profile.release.package.tree-sitter-r]
+opt-level = 0
+
+[profile.release.package.tree-sitter-ruby]
+opt-level = 0
+
+[profile.release.package.tree-sitter-scala]
+opt-level = 0
+
+[profile.release.package.tree-sitter-solidity]
+opt-level = 0
+
+[profile.release.package.tree-sitter-swift]
+opt-level = 0
+
+[profile.release.package.tree-sitter-zig]
 opt-level = 0

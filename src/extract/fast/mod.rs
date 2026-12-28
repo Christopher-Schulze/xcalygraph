@@ -823,43 +823,94 @@ mod support {
     pub fn mutations_agree(
         fixtures: &[(&str, &str)],
         inserts: &[u8],
-        check: impl Fn(&str, &[u8]) -> Result<bool, String> + Sync,
+        check: impl Fn(&str, &[u8]) -> Result<bool, String>,
     ) -> Result<(), String> {
-        use rayon::prelude::*;
-        // The largest language would otherwise be the last test that runs.
-        let counts: Vec<(usize, usize)> = fixtures
-            .par_iter()
-            .map(|fixture| fixture_agrees(fixture, inserts, &check))
-            .collect::<Result<_, _>>()?;
-        let checked: usize = counts.iter().map(|count| count.0).sum();
-        let identical: usize = counts.iter().map(|count| count.1).sum();
+        let agreed = Agreement::of_this_test();
+        if agreed.as_ref().is_some_and(Agreement::holds) {
+            eprintln!("mutations: agreed before on the same sources");
+            return Ok(());
+        }
+        let (mut checked, mut identical) = (0, 0);
+        let mut failures: Vec<String> = Vec::new();
+        for (path, source) in fixtures {
+            for (text, changed) in sections(path, source, &check) {
+                let found = section_agrees(path, text, changed, inserts, &check);
+                checked += found.checked;
+                identical += found.identical;
+                failures.extend(found.failures);
+                // One report names several causes.
+                if failures.len() >= FAILURES {
+                    return Err(failures.join("\n"));
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
+        }
         eprintln!("mutations: {checked} checked, {identical} identical, rest bailed");
         if identical == 0 {
             return Err("every mutation bailed".to_owned());
         }
-        Ok(())
+        agreed.map_or(Ok(()), |agreed| agreed.keep())
     }
 
-    /// The number of changed texts of one fixture and of those that gave the engine's facts.
-    fn fixture_agrees(
-        (path, source): &(&str, &str),
+    /// A text in parts that stand for themselves, each with the part behind it, and how many bytes
+    /// the part itself has. A change is read with its surroundings instead of the whole text, whose
+    /// length would count twice.
+    fn sections<'s>(
+        path: &str,
+        source: &'s str,
+        check: impl Fn(&str, &[u8]) -> Result<bool, String>,
+    ) -> Vec<(&'s str, usize)> {
+        let whole = |text: &str| check(path, text.as_bytes()) == Ok(true);
+        let mut starts = vec![0];
+        for (at, _) in source.match_indices('\n') {
+            let (last, cut) = (starts[starts.len() - 1], at + 1);
+            if cut < source.len() && whole(&source[last..cut]) && whole(&source[cut..]) {
+                starts.push(cut);
+            }
+        }
+        starts.push(source.len());
+        (0..starts.len() - 1)
+            .map(|part| {
+                let end = starts[(part + 2).min(starts.len() - 1)];
+                (&source[starts[part]..end], starts[part + 1] - starts[part])
+            })
+            .collect()
+    }
+
+    const FAILURES: usize = 20;
+
+    /// The texts that were read, those that gave the engine's facts, and what differed.
+    #[derive(Default)]
+    struct Found {
+        checked: usize,
+        identical: usize,
+        failures: Vec<String>,
+    }
+
+    /// Changes the first `changed` bytes of a text.
+    fn section_agrees(
+        path: &str,
+        source: &str,
+        changed: usize,
         inserts: &[u8],
         check: impl Fn(&str, &[u8]) -> Result<bool, String>,
-    ) -> Result<(usize, usize), String> {
+    ) -> Found {
         let class = |byte: u8| match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => b'a',
             b' ' => b' ',
             _ => 0,
         };
-        let mut checked = 0;
-        let mut identical = 0;
-        let mut failures: Vec<String> = Vec::new();
-        let mut mutant = Vec::new();
         let bytes = source.as_bytes();
-        let mut verify = |input: &[u8]| -> Result<(), String> {
-            checked += 1;
+        let mut found = Found::default();
+        let mut verify = |input: &[u8]| {
+            if found.failures.len() >= FAILURES {
+                return;
+            }
+            found.checked += 1;
             match check(path, input) {
-                Ok(same) => identical += usize::from(same),
+                Ok(same) => found.identical += usize::from(same),
                 Err(difference) => {
                     // The line that the mutation changed.
                     let same = input.iter().zip(bytes).take_while(|(a, b)| a == b).count();
@@ -871,50 +922,123 @@ mod support {
                         .split(|b| *b == b'\n')
                         .next()
                         .unwrap_or_default();
-                    failures.push(format!(
+                    found.failures.push(format!(
                         "{difference} in {path}: {}",
                         String::from_utf8_lossy(line)
                     ));
                 }
             }
-            // One report names several causes.
-            if failures.len() < 20 {
-                Ok(())
-            } else {
-                Err(failures.join("\n"))
-            }
         };
-        // The test harness already schedules the languages. Borrow each prefix
-        // and reuse one buffer for deletion and every insertion at that site.
-        let mut at = |position| -> Result<(), String> {
+        // Borrow each prefix and reuse one buffer for deletion and every insertion at that site.
+        let mut mutant = Vec::new();
+        let mut at = |position| {
             let (front, back) = bytes.split_at(position);
-            verify(front)?;
+            verify(front);
             mutant.clear();
             mutant.extend_from_slice(front);
             mutant.extend_from_slice(back.get(1..).unwrap_or_default());
-            verify(&mutant)?;
+            verify(&mutant);
             mutant.truncate(position);
             mutant.push(0);
             mutant.extend_from_slice(back);
             for &byte in inserts {
                 mutant[position] = byte;
-                verify(&mutant)?;
+                verify(&mutant);
             }
-            Ok(())
         };
-        at(0)?;
+        at(0);
         let mut start = 0;
-        for run in bytes.chunk_by(|a, b| class(*a) != 0 && class(*a) == class(*b)) {
+        for run in bytes[..changed].chunk_by(|a, b| class(*a) != 0 && class(*a) == class(*b)) {
             if run.len() > 2 {
-                at(start + run.len() / 2)?;
+                at(start + run.len() / 2);
             }
             start += run.len();
-            at(start)?;
+            at(start);
         }
-        if !failures.is_empty() {
-            return Err(failures.join("\n"));
+        found
+    }
+
+    /// The proof that a mutation test passed on the sources as they are: it would read the same
+    /// texts with the same code again. Without `target/` there are no proofs.
+    struct Agreement(std::path::PathBuf);
+
+    impl Agreement {
+        fn of_this_test() -> Option<Self> {
+            let sources = sources_hash()?;
+            let test = std::thread::current().name()?.replace("::", ".");
+            let program = std::env::current_exe().ok()?;
+            let proofs = program.ancestors().nth(3)?.join("mutation-agreement");
+            Some(Agreement(proofs.join(format!("{test}-{sources:016x}"))))
         }
-        Ok((checked, identical))
+
+        fn holds(&self) -> bool {
+            self.0.is_file()
+        }
+
+        /// Replaces the proof for older sources.
+        fn keep(&self) -> Result<(), String> {
+            let proof = || -> std::io::Result<()> {
+                let Some((folder, name)) = self.0.parent().zip(self.0.file_name()) else {
+                    return Ok(());
+                };
+                std::fs::create_dir_all(folder)?;
+                let name = name.to_string_lossy();
+                let test = &name[..name.len() - 16];
+                for entry in std::fs::read_dir(folder)? {
+                    let entry = entry?;
+                    if entry.file_name().to_string_lossy().starts_with(test) {
+                        std::fs::remove_file(entry.path())?;
+                    }
+                }
+                std::fs::write(&self.0, "")
+            };
+            proof().map_err(|error| format!("{}: {error}", self.0.display()))
+        }
+    }
+
+    /// Everything that decides what the readers and the engine state: their code, the types they
+    /// share, the grammars and the compiler. `None` when a file is younger than this program, which
+    /// then proves nothing about it.
+    fn sources_hash() -> Option<u64> {
+        static HASH: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        *HASH.get_or_init(|| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let mut open: Vec<_> = [
+                "src/extract",
+                "src/domain",
+                "vendor",
+                "build.rs",
+                "Cargo.toml",
+                "Cargo.lock",
+                "rust-toolchain.toml",
+            ]
+            .map(|path| root.join(path))
+            .into();
+            let mut files = Vec::new();
+            while let Some(path) = open.pop() {
+                if path.is_dir() {
+                    for entry in std::fs::read_dir(&path).ok()? {
+                        open.push(entry.ok()?.path());
+                    }
+                } else {
+                    files.push(path);
+                }
+            }
+            files.sort();
+            let changed = |path: &std::path::Path| std::fs::metadata(path)?.modified();
+            let built = changed(&std::env::current_exe().ok()?).ok()?;
+            let mut hash = xxhash_rust::xxh3::Xxh3::new();
+            for path in files {
+                if changed(&path).ok()? > built {
+                    return None;
+                }
+                let source = std::fs::read(&path).ok()?;
+                hash.update(path.as_os_str().as_encoded_bytes());
+                hash.update(&(source.len() as u64).to_le_bytes());
+                hash.update(&source);
+            }
+            Some(hash.digest())
+        })
     }
 }
 
