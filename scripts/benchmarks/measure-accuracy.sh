@@ -15,6 +15,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && /bin/pwd -P)"
 readonly REPO_ROOT
 cd "${REPO_ROOT}"
 readonly ROOTS=".cache/edge-baseline/roots.tsv"
+# Projects that played no part in the development of the rules: name, address, commit.
+readonly UNSEEN="scripts/benchmarks/accuracy-corpora.tsv"
 readonly KEPT=".cache/references"
 readonly TABLE="scripts/benchmarks/accuracy.tsv"
 
@@ -22,24 +24,24 @@ readonly TABLE="scripts/benchmarks/accuracy.tsv"
 # `text`: the measurement (named by the helper, with its first argument) reads the sources by the
 # rules of the format in seconds and prints its counts.
 readonly REFERENCES='
-java|javac||.java|gson
-csharp|roslyn||.cs .vb|mediatr eshoponweb
+java|javac||.java|gson guice
+csharp|roslyn||.cs .vb|mediatr eshoponweb serilog
 vbnet|roslyn||.cs .vb|compactgui
-dart|dart|dart-calls.dart|.dart|shelf
-zig|zig|zig-calls.py|.zig|http.zig
-erlang|beam|erlang-calls.erl|.erl .ex .exs|cowboy
-elixir|beam|elixir-calls.exs|.erl .ex .exs|plug
-ruby|ruby|ruby-calls.rb|.rb|rack
-php|php|php-calls.php|.php|slim laravel.io
-lua|lua|lua-calls.lua|.lua|penlight
-julia|julia|julia-calls.jl|.jl|datastructures.jl
-r|r|r-calls.R|.R .r|glue
-fortran|fortran|fortran-calls.py|.F90 .f90 .F .f .f03 .f08 .f95|json-fortran
-pascal|pascal|pascal-calls.py|.pas .pp .lpr .dpr .inc|horse
-ocaml|ocaml|ocaml-calls.ml|.ml .mli|ocaml-uri
-lisp|lisp|lisp-calls.lisp|.lisp .cl .lsp|hunchentoot
+dart|dart|dart-calls.dart|.dart|shelf http
+zig|zig|zig-calls.py|.zig|http.zig zap
+erlang|beam|erlang-calls.erl|.erl .ex .exs|cowboy gun
+elixir|beam|elixir-calls.exs|.erl .ex .exs|plug ecto
+ruby|ruby|ruby-calls.rb|.rb|rack grape
+php|php|php-calls.php|.php|slim laravel.io commonmark
+lua|lua|lua-calls.lua|.lua|penlight argparse
+julia|julia|julia-calls.jl|.jl|datastructures.jl Distances.jl
+r|r|r-calls.R|.R .r|glue forcats
+fortran|fortran|fortran-calls.py|.F90 .f90 .F .f .f03 .f08 .f95|json-fortran fpm
+pascal|pascal|pascal-calls.py|.pas .pp .lpr .dpr .inc|horse HashLib4Pascal
+ocaml|ocaml|ocaml-calls.ml|.ml .mli|ocaml-uri ocaml-containers
+lisp|lisp|lisp-calls.lisp|.lisp .cl .lsp|hunchentoot cl-ppcre
 solidity|solidity|solidity-calls.py|.sol|solmate
-swift|swift|swift-index-calls.py|.swift|swift-argument-parser
+swift|swift|swift-index-calls.py|.swift|swift-argument-parser SwiftFormat
 c|clang||.c .h|lua
 cpp|clang||.cc .cpp .h|leveldb
 objc|clang||.m .mm .h|afnetworking
@@ -81,6 +83,25 @@ print(found[0] if len(found) == 1 else "")')"
 [[ "${dumper}" == /* ]] || dumper="${REPO_ROOT}/${dumper}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/silphscope-accuracy.XXXXXXXX")"
 trap 'rm -rf -- "${work}"' EXIT
+
+# Names the directory of a corpus in `root` and its revision in `revision`; fetches an unseen one.
+find_corpus() {
+  local name="$1" url
+  root="$(awk -F '\t' -v name="${name}" '$1 == name { print $4; exit }' "${ROOTS}")"
+  revision="$(awk -F '\t' -v name="${name}" '$1 == name { print $1, $3; exit }' "${ROOTS}")"
+  if [[ -z "${root}" ]]; then
+    IFS=$'\t' read -r _ url revision < <(awk -F '\t' -v name="${name}" '$1 == name' "${UNSEEN}")
+    root="${REPO_ROOT}/research/corpora/${name}"
+    if [[ ! -d "${root}" ]]; then
+      git init -q "${root}"
+      git -C "${root}" fetch -q --depth 1 "${url}" "${revision}"
+      git -C "${root}" checkout -q FETCH_HEAD
+    fi
+    [[ "$(git -C "${root}" rev-parse HEAD)" == "${revision}" ]] ||
+      { echo "measure-accuracy.sh: ${root} is not at ${revision}" >&2; return 1; }
+  fi
+  [[ -d "${root}" ]] || { echo "measure-accuracy.sh: no corpus ${name}" >&2; return 1; }
+}
 
 # Runs a measurement and names its directory in `evidence`.
 measure() {
@@ -161,11 +182,12 @@ PYTHON
 take_reference() {
   local language="$1" measurement="$2" helper="$3" corpus="$4" kept="${KEPT}/$1" key
   local script="scripts/benchmarks/measure-${measurement}-oracle.sh"
-  key="$({ awk -F '\t' -v name="${corpus}" '$1 == name { print $1, $3 }' "${ROOTS}"
+  key="$({ printf '%s\n' "${revision}"
     cat "${script}" ${helper:+"scripts/benchmarks/${helper}"}; } | shasum -a 256 | cut -d' ' -f1)"
   [[ "$(cat "${kept}/${corpus}.key" 2>/dev/null)" == "${key}" ]] && return 0
   echo "measure-accuracy.sh: taking the reference of ${language} ${corpus}" >&2
-  measure "${script}" "${corpus}"
+  # A pinned name or the directory of an unseen project.
+  if grep -q "^${corpus}"$'\t' "${UNSEEN}"; then measure "${script}" "${root}"; else measure "${script}" "${corpus}"; fi
   mkdir -p "${kept}"
   cp "${evidence}/${corpus}".{calls,methods}.tsv "${kept}/"
   [[ ! -f "${evidence}/${corpus}.compiled.tsv" ]] || cp "${evidence}/${corpus}.compiled.tsv" "${kept}/"
@@ -188,8 +210,7 @@ while IFS='|' read -r language measurement helper suffixes corpora; do
       measure_text "${language}" "${helper}" "${corpus}"
       continue
     fi
-    root="$(awk -F '\t' -v name="${corpus}" '$1 == name { print $4; exit }' "${ROOTS}")"
-    [[ -d "${root}" ]] || { echo "measure-accuracy.sh: no corpus ${corpus}" >&2; exit 1; }
+    find_corpus "${corpus}"
     take_reference "${language}" "${measurement}" "${helper}" "${corpus}"
     cp "${KEPT}/${language}/${corpus}".{calls,methods}.tsv "${work}/"
     [[ ! -f "${KEPT}/${language}/${corpus}.compiled.tsv" ]] || cp "${KEPT}/${language}/${corpus}.compiled.tsv" "${work}/"

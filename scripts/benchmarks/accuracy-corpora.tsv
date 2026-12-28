@@ -1,0 +1,17 @@
+name	url	commit
+argparse	https://github.com/mpeterv/argparse	412e6aca393e365f92c0315dfe50181b193f1ace
+cl-ppcre	https://github.com/edicl/cl-ppcre	a2ea581c23fdc184168423adbd4b4c1f48d42743
+commonmark	https://github.com/thephpleague/commonmark	bf0034efd4b967cd069dc4a520e87bff967d8661
+Distances.jl	https://github.com/JuliaStats/Distances.jl	c93b809e15080d7e6df1dde6cfe8f0a7f2a1582a
+ecto	https://github.com/elixir-ecto/ecto	da0ad4b0d897befc2d9a6cc41317d270d0d0e92e
+forcats	https://github.com/tidyverse/forcats	f83e0e682d9f874d066630ff78eb12586b5b2a32
+fpm	https://github.com/fortran-lang/fpm	2a3af1324f94cba8913cf7ce64c06453a0f9d2b5
+grape	https://github.com/ruby-grape/grape	d4e740c17ec3787424371ceaa02096be61c7ca4e
+guice	https://github.com/google/guice	c818bde03b14b803871777a3b176db3ac2c6184e
+gun	https://github.com/ninenines/gun	b88aca9aa8f964fabe6f51e35ab6a0b9ba7d4997
+HashLib4Pascal	https://github.com/Xor-el/HashLib4Pascal	465c0c7c2c9a78596dd07e022f81073c11775a52
+http	https://github.com/dart-lang/http	3dff6d3baae03f091b9ca615fc281d12fd4efbfd
+ocaml-containers	https://github.com/c-cube/ocaml-containers	89c581be0fbc719d33f65cedf3f6c5794e098093
+serilog	https://github.com/serilog/serilog	f951c20cbccf2154eb09920437bd95e8b37f75c0
+SwiftFormat	https://github.com/nicklockwood/SwiftFormat	907437ed88aae927eb2c29b9aeeeb203b5ae40ef
+zap	https://github.com/zigzap/zap	b12c07dd8cbbbacb2aa52790fb87fb2af185023f
