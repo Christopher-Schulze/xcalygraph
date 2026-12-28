@@ -37,6 +37,12 @@ pub(super) fn is_class_based(file_type: Option<FileType>) -> bool {
     is_jvm(file_type) || is_dotnet(file_type) || file_type == Some(FileType::Php)
 }
 
+/// Languages where the simple name of a nested type counts inside its enclosing type alone: the
+/// type of a field is looked up in the class that declares it.
+pub(super) fn nests_types(file_type: Option<FileType>) -> bool {
+    super::cfamily::is_cfamily(file_type) || is_class_based(file_type)
+}
+
 /// Class bodies where members need no `this`: JVM, .NET and C++.
 pub(super) fn has_implicit_this(file_type: Option<FileType>) -> bool {
     // PHP calls methods only through `$this->`; a bare call is a function.
@@ -457,11 +463,8 @@ impl Index<'_> {
                 property.and_then(|property| self.field_types.get(&(owner, property)))
             })?;
             let owner_file = self.symbols[owner as usize].file;
-            // C-family field types may name a type nested in the owning class (`Reporter*`,
-            // `CleanupNode`, `PosixLockTable`): resolve them in that class's scope.
-            let nested = super::cfamily::is_cfamily(self.file_type(owner_file))
-                || is_dotnet(self.file_type(owner_file));
-            let scope = nested.then(|| owner - self.base[owner_file as usize]);
+            let scope = nests_types(self.file_type(owner_file))
+                .then(|| owner - self.base[owner_file as usize]);
             Some(self.resolve_type(owner_file, None, scope, field_type))
         })
     }

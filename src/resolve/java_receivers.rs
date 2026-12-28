@@ -126,7 +126,8 @@ impl Index<'_> {
         }
         match self.field_types.get(&(symbol.parent, name)) {
             Some(declared) => {
-                let (types, _) = self.resolve_type(symbol.file, None, None, declared)?;
+                let scope = symbol.parent - self.base[symbol.file as usize];
+                let (types, _) = self.resolve_type(symbol.file, None, Some(scope), declared)?;
                 match types.as_slice() {
                     [only] => Some(*only),
                     _ => None,

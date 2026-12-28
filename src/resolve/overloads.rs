@@ -161,7 +161,8 @@ impl Index<'_> {
             // `log(String, T)` comes before `log(String, Object...)` for all but an array.
             let plain = |argument: &Argument<'_>, ours: &Fit<'_>, theirs: &Fit<'_>| {
                 // One `object` is an element of the list before it is a type argument.
-                matches!(argument, Argument::Type(name)
+                ours.0 != UNSEEN
+                    && matches!(argument, Argument::Type(name)
                     if !name.ends_with("[]") && *name != "Object")
                     && theirs.1.ends_with("...")
                     && !ours.1.ends_with("...")
@@ -883,10 +884,11 @@ fn parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
             _ => {}
         }
     }
-    split_list(&signature[open + 1..close?])
-        .into_iter()
-        .map(parameter_type)
-        .collect()
+    let list = &signature[open + 1..close?];
+    if list.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    split_list(list).into_iter().map(parameter_type).collect()
 }
 
 /// `String` of `final @Nullable String name`, `Map` of `Map<String, Row> rows`.

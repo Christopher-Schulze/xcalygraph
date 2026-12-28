@@ -379,6 +379,67 @@ fn superclass_calls_reach_the_inherited_member() -> TestResult {
     Ok(())
 }
 
+/// The type of a field is looked up in its class: the nested type there comes before one of the
+/// same name in another class.
+#[test]
+fn a_field_has_the_nested_type_of_its_own_class() -> TestResult {
+    let root = support::exclusive_dir("receiver-nested-field")?;
+    write(
+        &root,
+        &[
+            (
+                "p/Maps.java",
+                "package p;\nclass Maps<K> {\n  private final Pick<K> pick = null;\n  static final Pick<String> FIRST = null;\n  void fromMaps() { pick.ready(); }\n  void throughThis() { this.pick.ready(); }\n  void constant() { FIRST.ready(); }\n  private static class Pick<K> {\n    boolean ready() { return true; }\n  }\n}\n",
+            ),
+            (
+                "p/Sets.java",
+                "package p;\nclass Sets {\n  private Pick pick;\n  void fromSets() { pick.ready(); }\n  static class Pick {\n    boolean ready() { return true; }\n  }\n}\n",
+            ),
+            (
+                "g/Lists.groovy",
+                "package g\nclass Lists {\n  Pick pick\n  void fromLists() { pick.ready() }\n  static class Pick {\n    boolean ready() { true }\n  }\n}\n",
+            ),
+        ],
+    )?;
+    let maps = "ready p/Maps.java:9";
+    let sets = "ready p/Sets.java:6";
+    for caller in ["fromMaps", "throughThis", "constant"] {
+        assert_members(&root, caller, &[maps], &[sets])?;
+    }
+    assert_members(&root, "fromSets", &[sets], &[maps])?;
+    assert_members(
+        &root,
+        "fromLists",
+        &["ready g/Lists.groovy:6"],
+        &[maps, sets],
+    )?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// `with()` takes no argument and is the first choice without one, beside `with(Module...)`.
+#[test]
+fn an_empty_parameter_list_takes_no_argument() -> TestResult {
+    let root = support::exclusive_dir("receiver-empty-parameters")?;
+    write(
+        &root,
+        &[(
+            "Build.java",
+            "interface Module {}\nclass Net implements Module {}\ninterface Build {\n  Build with(Module... more);\n  Build with();\n  Build with(Iterable<? extends Module> more);\n}\nclass Use {\n  void one(Build b) { b.with(new Net()); }\n  void two(Build b) { b.with(new Net(), new Net()); }\n  void none(Build b) { b.with(); }\n}\n",
+        )],
+    )?;
+    let (many, bare, list) = (
+        "with Build.java:4",
+        "with Build.java:5",
+        "with Build.java:6",
+    );
+    assert_members(&root, "one", &[many], &[bare, list])?;
+    assert_members(&root, "two", &[many], &[bare, list])?;
+    assert_members(&root, "none", &[bare], &[many, list])?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
 #[test]
 fn nested_supertypes_are_the_nested_type_not_its_holder() -> TestResult {
     let root = support::exclusive_dir("receiver-nested-supertype")?;

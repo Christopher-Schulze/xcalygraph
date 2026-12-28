@@ -107,7 +107,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 303;
+pub const RESOLVE_VERSION: u32 = 304;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -7813,6 +7813,17 @@ impl<'a> Index<'a> {
                     )
             })
             .collect();
+        // `with()` means the method without parameters, whatever `with(Row...)` would take.
+        if arity == 0 && accepting.len() > 1 && jvm::is_class_based(language) {
+            let bare = |&&candidate: &&u32| {
+                let symbol = &self.symbols[candidate as usize];
+                parameter_count(&symbol.signature, &symbol.name) == Some((0, 0, false))
+            };
+            let mut bare = accepting.iter().filter(bare);
+            if let (Some(&only), None) = (bare.next(), bare.next()) {
+                return (smallvec::smallvec![only], Confidence::Exact);
+            }
+        }
         match accepting.as_slice() {
             [only] => (smallvec::smallvec![*only], Confidence::Exact),
             [] => (Ids::from_slice(candidates), Confidence::Inferred),
@@ -8287,8 +8298,7 @@ impl<'a> Index<'a> {
                 return Receiver::Known(types, Confidence::Inferred);
             }
             // Types nested in the owner are in sight.
-            let nests = cfamily::is_cfamily(self.file_type(owner_file))
-                || jvm::is_dotnet(self.file_type(owner_file));
+            let nests = jvm::nests_types(self.file_type(owner_file));
             let same_file_nests = nests && self.symbols[type_symbol as usize].file == owner_file;
             let field_scope = ((self.file_type(owner_file) == Some(FileType::TypeScript)
                 && concrete.is_none())

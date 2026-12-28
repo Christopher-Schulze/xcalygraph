@@ -18,8 +18,8 @@ fortran	fpm	36	35	37	1	1	0
 fortran	json-fortran	833	821	892	0	86	0
 go	cobra	619	619	2533	0	1	0
 go	sqlc	6035	6035	11018	0	676	0
-java	gson	2871	2835	7275	0	674	344
-java	guice	6967	5974	10979	65	4856	1202
+java	gson	2871	2847	7309	0	683	344
+java	guice	6967	6049	11136	11	4942	1247
 javascript	axios	201	192	723	2	0	0
 javascript	express	64	63	92	0	1	0
 jinja	ansible-role-nginx	54	54	23	0	32	0
