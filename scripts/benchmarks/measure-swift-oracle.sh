@@ -7,7 +7,8 @@
 #   left out.
 #   Output: .cache/swift-oracle/run.*/ with calls.tsv, methods.tsv, edges.tsv, incorrect.tsv and
 #   missed.tsv per corpus; the summary goes to stdout.
-# Requires: swiftc with libIndexStore (Command Line Tools; SDKROOT selects the SDK), python3 and
+# Requires: swiftc with libIndexStore (Command Line Tools; SDKROOT selects the SDK,
+#   by default the newest one the compiler can read), python3 and
 #   Cargo for the edge dumper.
 set -euo pipefail
 
@@ -19,6 +20,17 @@ library="$(dirname "$(dirname "${swiftc}")")/lib/libIndexStore.dylib"
 [[ -x "${swiftc}" && -f "${library}" ]] || { echo "measure-swift-oracle.sh: no swiftc with libIndexStore" >&2; exit 1; }
 cd "${REPO_ROOT}"
 bash scripts/utils/check-build-space.sh
+
+# The newest SDK can be newer than the compiler, which then cannot read its standard library.
+if [[ -z "${SDKROOT:-}" ]]; then
+  while IFS= read -r sdk; do
+    if printf 'print(1)\n' | "${swiftc}" -sdk "${sdk}" -typecheck - >/dev/null 2>&1; then
+      export SDKROOT="${sdk}"
+      break
+    fi
+  done < <(find "$(dirname "$(xcrun --show-sdk-path)")" -maxdepth 1 -type d -name 'MacOSX*.sdk' | sort -rV)
+  [[ -n "${SDKROOT:-}" ]] || { echo "measure-swift-oracle.sh: no SDK fits ${swiftc}" >&2; exit 1; }
+fi
 
 dumper="$(cargo test --locked --bins --no-run --message-format=json 2>/dev/null | python3 -I -c '
 import json, sys

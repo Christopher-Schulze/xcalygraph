@@ -40,6 +40,23 @@ def main():
                 return number, match[1]
         return None
 
+    def named(file, line, name):
+        """The line that writes the call: a call in a chain counts for the line after it, the last
+        one for the line that starts the statement."""
+        word = re.compile(rf"\b{re.escape(name)}\b", re.I)
+        rows = text(file)
+        for number in range(line, len(rows) + 1):
+            if word.search(rows[number - 1]):
+                return number
+            if number >= line + 3 and rows[number - 1].rstrip().endswith(";"):
+                break
+        for number in range(line - 1, 0, -1):
+            if word.search(rows[number - 1]):
+                return number
+            if rows[number - 1].rstrip().endswith(";"):
+                return None
+        return None
+
     defined, found = {}, []
     for folder, _, names in os.walk(sys.argv[2]):
         for name in sorted(names):
@@ -72,8 +89,10 @@ def main():
             target, start, name = defined[symbol]
             # The way into a method through an interface stands on the head of the method, and an
             # expanded routine brings its calls to a line that does not name them.
-            written = " ".join(text(file)[line - 1:line + 3]).lower()
-            if (file, line) == (target, start) or name.lower() not in written:
+            if (file, line) == (target, start):
+                continue
+            line = named(file, line, name)
+            if line is None:
                 continue
             rows.add(f"call\t{file}\t{line}\t{target}\t{start}\t{start}\t{name}")
     with open(sys.argv[3], "w") as out:
