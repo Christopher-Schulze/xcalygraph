@@ -1735,14 +1735,33 @@ mod tests {
     ];
 
     /// Text the grammar reads differently from the language; the skim leaves it to the engine.
+    /// Valid forms that the grammar rejects or misreads.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn typescript_beyond_the_grammar_is_read() -> Result<(), String> {
+        for source in [
+            "let e: import(\"m\").Foo[] = [];\n",
+            "const q = sql.raw<Row>`select`;\n",
+            "new a[\"C\"]();\n",
+            "async function f() { await using row = open(); using next = row.next(); }\n",
+            "interface A { b?: C[]\n  extends?: D\n  in2?: E }\n",
+            "function f(as: string) { return as; }\n",
+            "class A { @(make()) run() {} }\n",
+            "let a: typeof process.stdout.write;\n",
+        ] {
+            let read =
+                check_ts("x.ts", source.as_bytes()).map_err(|error| format!("{source}{error}"))?;
+            read.then_some(())
+                .ok_or_else(|| format!("given up: {source}"))?;
+        }
+        Ok(())
+    }
+
     #[cfg(all(feature = "lang-typescript", feature = "lang-javascript"))]
     const TS_GRAMMAR_QUIRKS: &[(&str, &str)] = &[
         ("x.ts", "f<typeof import(\"x\"), A>(y);\n"),
-        ("x.ts", "let e: import(\"m\").Foo[] = [];\n"),
         ("x.ts", "interface Box<in out T> { x: T }\n"),
-        ("x.ts", "const q = sql.raw<Row>`select`;\n"),
         ("x.ts", "x as a.b.C;\n"),
-        ("x.ts", "new a[\"C\"]();\n"),
         ("x.ts", "a[\"c\"]<T>();\n"),
         ("x.js", "process.env[\"X\"]();\n"),
         ("x.ts", "const v = new\nThing();\n"),

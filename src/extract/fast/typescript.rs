@@ -1544,9 +1544,14 @@ impl<'a> Skim<'a> {
             },
             Tok::RawStr | Tok::Regex => true,
             Tok::Word => ["in", "instanceof"].iter().any(|operator| {
-                self.text(token)
-                    .strip_prefix(operator)
-                    .is_some_and(|rest| !rest.starts_with(char::is_alphabetic))
+                let rest = self.text(token).strip_prefix(operator);
+                if rest
+                    .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(char::is_alphabetic))
+                {
+                    // The name `in2` is an operator and a number for the grammar.
+                    super::beyond_grammar();
+                }
+                rest == Some("")
             }),
             _ => false,
         };
@@ -1946,6 +1951,35 @@ impl<'a> Skim<'a> {
     }
 
     /// The current word starts a declaration other than `import`, `export` and `declare`.
+    /// `using row = open()`, `await using row = open()`: names of one line with a value.
+    fn at_using(&self) -> bool {
+        let Some(first) = self.cursor() else {
+            return false;
+        };
+        let keyword = if self.text(&self.tokens[first]) == "await" {
+            self.code_after(first)
+        } else {
+            Some(first)
+        };
+        let name = keyword
+            .filter(|&at| self.text(&self.tokens[at]) == "using")
+            .and_then(|at| self.code_after(at));
+        name.is_some_and(|at| {
+            let token = &self.tokens[at];
+            token.kind == Tok::Word
+                && token.line == self.tokens[first].line
+                && !is_reserved_word(self.text(token))
+                && self.code_after(at).is_some_and(|sign| {
+                    self.punct_at(sign, b':')
+                        || self.punct_at(sign, b'=')
+                            && !self.tokens.get(sign + 1).is_some_and(|next| {
+                                next.start == self.tokens[sign].end
+                                    && matches!(self.text(next), "=" | ">")
+                            })
+                })
+        })
+    }
+
     fn declaration_ahead(&self) -> bool {
         let named = self.is_ts
             && self.peek2_is_word()
@@ -1955,6 +1989,7 @@ impl<'a> Skim<'a> {
         match self.peek_word().unwrap_or_default() {
             "const" | "let" | "var" | "function" | "class" => true,
             "async" => self.peek2_word("function"),
+            "using" | "await" => self.at_using(),
             "abstract" => self.is_ts && self.peek2_word("class"),
             "interface" | "type" | "enum" | "namespace" | "module" => named,
             _ => false,
@@ -1965,6 +2000,11 @@ impl<'a> Skim<'a> {
         match self.peek_word().unwrap_or_default() {
             "const" if self.is_ts && self.peek2_word("enum") => self.parse_enum_stmt(ambient),
             "const" | "let" | "var" => self.parse_var_stmt(ambient, direct),
+            "using" | "await" => {
+                super::beyond_grammar();
+                self.eat_word("await");
+                self.parse_var_stmt(ambient, direct)
+            }
             "function" | "async" => {
                 self.parse_function_like(true, ambient, direct)?;
                 Ok(())
@@ -2225,7 +2265,7 @@ impl<'a> Skim<'a> {
             self.next_name()?
         };
         if self.is_ts && self.text(&name) == "as" {
-            return Err(());
+            super::beyond_grammar();
         }
         Ok(PatternOut {
             idents: vec![PatIdent {
@@ -2331,7 +2371,7 @@ impl<'a> Skim<'a> {
         let keyword = self.next_code()?;
         let start = keyword.start as usize;
         let scope = VarScope {
-            fixed: self.text(&keyword) == "const",
+            fixed: matches!(self.text(&keyword), "const" | "using"),
             var: self.text(&keyword) == "var",
             top: direct && self.at_program(),
             ambient,
@@ -3019,6 +3059,11 @@ impl<'a> Skim<'a> {
         if !self.at_word("extends") {
             return Ok(info);
         }
+        if self.newline_before_next() && (self.peek_punct2(b'?') || self.peek_punct2(b':')) {
+            // `extends?: Row` on the next line is a member.
+            super::beyond_grammar();
+            return Ok(info);
+        }
         if self.newline_before_next() {
             return Err(());
         }
@@ -3317,8 +3362,12 @@ impl<'a> Skim<'a> {
         while self.eat_punct(b'.') {
             self.next_name()?;
         }
-        if self.at_punct(b'<') || self.at_punct(b'[') {
+        if self.at_punct(b'<') {
             return Err(());
+        }
+        if self.at_punct(b'[') {
+            // `import("types").Statement[]`
+            super::beyond_grammar();
         }
         Ok(())
     }
@@ -3330,7 +3379,17 @@ impl<'a> Skim<'a> {
         }
         let head = self.next_code()?;
         // `typeof process.env.X` also matches the environment pattern.
+        let other = self
+            .cursor()
+            .and_then(|dot| Some((dot, self.code_after(dot)?)))
+            .is_some_and(|(dot, name)| {
+                self.punct_at(dot, b'.') && self.text(&self.tokens[name]) != "env"
+            });
+        if self.text(&head) == "process" && other {
+            super::beyond_grammar();
+        }
         let environment = self.text(&head) == "process"
+            && !other
             && !self
                 .cursor()
                 .and_then(|dot| Some((dot, self.code_after(dot)?)))
@@ -4620,16 +4679,20 @@ impl<'a> Skim<'a> {
                 let snap = self.snapshot();
                 let arguments = self.peek_code().ok_or(())?.start as usize;
                 let parsed = self.parse_type_arguments().is_ok();
-                // No tagged template takes type arguments; the grammar reads `import(...)`
-                // among several of them as comparisons.
                 if parsed
-                    && (self
+                    && self
                         .peek_code()
                         .is_some_and(|next| next.kind == Tok::RawStr)
-                        || self.slice(arguments, self.last_end).contains("import")
-                            && typescript::module_type_argument(
-                                &self.src.as_bytes()[arguments + 1..],
-                            )
+                {
+                    // `sql<Row>`select``: no tagged template takes types in the grammar.
+                    super::beyond_grammar();
+                    shape = self.finish_tagged_template(shape, start, object_end)?;
+                    continue;
+                }
+                // The grammar reads `import(...)` among several of them as comparisons.
+                if parsed
+                    && (self.slice(arguments, self.last_end).contains("import")
+                        && typescript::module_type_argument(&self.src.as_bytes()[arguments + 1..])
                             .is_none())
                 {
                     return Err(());
@@ -5161,7 +5224,12 @@ impl<'a> Skim<'a> {
         self.next_code()?;
         let ctor_start = self.peek_code().ok_or(())?.start as usize;
         let constructor = self.parse_postfix(false, None)?;
-        if self.is_ts && matches!(constructor, Shape::Target)
+        // `new Types[kind](a)`
+        let picked = self.src.as_bytes()[self.last_end - 1] == b']' && self.at_punct(b'(');
+        if picked && self.is_ts {
+            super::beyond_grammar();
+        }
+        if self.is_ts && matches!(constructor, Shape::Target) && !picked
             || self.tokens.get(self.pos).is_some_and(Self::is_comment)
         {
             return Err(());
@@ -5678,7 +5746,10 @@ impl<'a> Skim<'a> {
     fn parse_decorators(&mut self) -> SkimResult<()> {
         while self.at_punct(b'@') {
             let start = self.next_code()?.start as usize;
-            if self.peek_word().is_none() {
+            if self.at_punct(b'(') {
+                // `@(make())`
+                super::beyond_grammar();
+            } else if self.peek_word().is_none() {
                 return Err(());
             }
             self.nested(|skim| skim.parse_postfix(true, None))?;

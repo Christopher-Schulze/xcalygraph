@@ -107,7 +107,7 @@ use surface::Surface;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 301;
+pub const RESOLVE_VERSION: u32 = 302;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -5060,6 +5060,10 @@ impl<'a> Index<'a> {
                 (Some(_), Some(_)) => return Outcome::Ambiguous,
                 _ => {}
             }
+        }
+        // A text that names what is declared here and written there means one thing.
+        if let Some(written) = prefer_definitions(self, &candidates) {
+            candidates = written;
         }
         match unique(&candidates, |symbol| self.is_test(symbol)) {
             Some(symbol)
@@ -10299,7 +10303,11 @@ fn pick_members(index: &Index, found: Ids, confidence: Confidence, arity: u8) ->
             let symbol = &index.symbols[s as usize];
             let module = (symbol.parent == NONE && index.owner_name(s).is_empty())
                 .then(|| index.module_of(symbol.file));
-            (symbol.parent, index.owner_name(s), module)
+            // `Env* Env::Default()` of two platforms: each file opens the namespace anew.
+            let outside = index.file_type(symbol.file) == Some(FileType::Cpp)
+                && !index.owner_name(s).is_empty();
+            let parent = if outside { NONE } else { symbol.parent };
+            (parent, index.owner_name(s), module)
         };
         let first_owner = owner(found[0]);
         if found

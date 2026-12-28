@@ -1,6 +1,7 @@
 //! Fortran: `program` units as entrypoints; module procedures visible through `use`.
 
 use super::Pack;
+use crate::domain::facts::{FLAG_DECLARATION, SymKind};
 use crate::domain::filetype::FileType;
 use crate::extract::engine::{self, Hooks, ImportExpansion};
 
@@ -22,7 +23,11 @@ pub static PACK: Pack = Pack {
     hooks: Hooks {
         exported: |_| true,
         signature_prefix: |_, _| "",
-        flags: |_, _| 0,
+        // `procedure :: load` declares the binding of a procedure that stands in the module.
+        flags: |definition, _| {
+            let bound = definition.kind == SymKind::Method && !definition.text.contains("=>");
+            if bound { FLAG_DECLARATION } else { 0 }
+        },
         expand_import: ImportExpansion::Text(engine::single_import),
         builtin: |name| {
             matches!(

@@ -97,6 +97,8 @@ const NEAR_CONDITIONS: usize = 12;
 /// How many conditions are judged one by one. A file with more of them gets its first branches.
 const SINGLE_CHOICES: usize = 8;
 const MOST_ATTEMPTS: usize = 150;
+/// How many readings may bring branches back.
+const MOST_READINGS: usize = 100;
 /// How many tokens all attempts together may read: a large broken file is given up soon.
 const MOST_TOKENS: usize = 4_000_000;
 
@@ -120,9 +122,8 @@ pub fn fit(
     let mut steps = usize::from(!conditions.iter().any(|condition| condition.cuts));
     loop {
         if steps == 0 {
-            let fewer = without(tokens, conditions, &choices);
-            let Some(stop) = read(&fewer) else {
-                return Some(fewer);
+            let Some(stop) = read(&without(tokens, conditions, &choices)) else {
+                return Some(restored(tokens, conditions, choices, &read));
             };
             furthest = stop;
         }
@@ -133,9 +134,8 @@ pub fn fit(
                     choices[at] = 1;
                 }
             }
-            let fewer = without(tokens, conditions, &choices);
-            let Some(stop) = read(&fewer) else {
-                return Some(fewer);
+            let Some(stop) = read(&without(tokens, conditions, &choices)) else {
+                return Some(restored(tokens, conditions, choices, &read));
             };
             furthest = stop;
         }
@@ -181,9 +181,8 @@ pub fn fit(
                     for &other in &alike {
                         choices[other] = if together { choice } else { before };
                     }
-                    let fewer = without(tokens, conditions, &choices);
-                    let Some(stop) = read(&fewer) else {
-                        return Some(fewer);
+                    let Some(stop) = read(&without(tokens, conditions, &choices)) else {
+                        return Some(restored(tokens, conditions, choices, &read));
                     };
                     if stop > furthest {
                         further = Some(stop);
@@ -195,6 +194,43 @@ pub fn fit(
         }
         furthest = further?;
     }
+}
+
+/// The tokens of choices that fit, with every branch back that fits as well: half of the
+/// conditions at a time, so that few of many need few readings.
+fn restored(
+    tokens: &Tokens,
+    conditions: &[Condition],
+    mut choices: Vec<usize>,
+    read: &impl Fn(&Tokens) -> Option<u32>,
+) -> Tokens {
+    let chosen: Vec<usize> = (0..conditions.len())
+        .filter(|&at| choices[at] > 0)
+        .collect();
+    let mut readings = 0;
+    let mut open = vec![chosen];
+    while let Some(part) = open.pop() {
+        if part.len() > 1 {
+            let (left, right) = part.split_at(part.len() / 2);
+            open.push(right.to_vec());
+            open.push(left.to_vec());
+        }
+        readings += 1;
+        if readings > MOST_READINGS || readings * tokens.toks.len() > MOST_TOKENS {
+            break;
+        }
+        let mut whole = choices.clone();
+        for &at in &part {
+            whole[at] = 0;
+        }
+        if whole != choices && read(&without(tokens, conditions, &whole)).is_none() {
+            choices = whole;
+            if part.len() > 1 {
+                open.truncate(open.len() - 2);
+            }
+        }
+    }
+    without(tokens, conditions, &choices)
 }
 
 const NONE: u32 = u32::MAX;

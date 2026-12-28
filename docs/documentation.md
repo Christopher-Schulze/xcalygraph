@@ -332,6 +332,7 @@ Share of source bytes read without the grammar, measured 2026-12-27 (files above
 | vscode, `.ts` and `.js` | 15,939 | 98 % | `declare module`, comments in front of a separator, `import x = require()` |
 | material-ui, all scripts (unseen) | 14,807 | 97 % | `declare module`, names such as `as` |
 | excalidraw, `.ts` and `.tsx` (unseen) | 818 | 95 % | `declare global` |
+| nest, vue core, typeorm, all scripts (25.1 MB, unseen) | 6,573 | 97.5 % | `declare module`, `declare global`, one generated file of types (351 KB) |
 | Java: kafka, guava, zookeeper, gson, retrofit (118.9 MB; guava and kafka unseen) | 11,247 | 99.99 % | templates such as `int MAJOR=${version};`, which are no Java |
 | Kotlin: ktor, kotlinx.coroutines, okio, kotlinpoet (18.3 MB; kotlinx.coroutines and okio unseen) | 3,996 | 100 % | none given up |
 | Swift: swift-nio, swift-collections, swift-composable-architecture, Kingfisher, Alamofire (19.3 MB; the first three unseen) | 2,338 | 99.9 % | 7 tutorial files with placeholders (`<#Row#>`, `…`), which are no Swift |
@@ -432,7 +433,7 @@ C and C++ share one parser (`src/extract/fast/c.rs`) with a tokenizer (`src/extr
 
 A header that does not read as C++ is tried as C, where `template` and `class` can be names. Corrected on both paths: variables in `#if`, `#else` and `#elif` are symbols like those in `#ifdef`, and a macro goes on behind a comment over several of its lines. Facts that only the reader has right: `BIT(ready);` in a struct uses `ready` as a value, `(size_t)(end - start)` names a type, `foreach(row, rows) {` defines no function.
 
-Elixir and Julia build a flat list of nodes (`src/extract/fast/flat_tree.rs`), Solidity, Pascal and Fortran a tree with the names of the grammar (`src/extract/fast/tree.rs`), and state their facts in one pass over it. OCaml, R and Common Lisp state them while they read. Where a condition of Pascal (`{$ifdef}`) or Fortran (`#ifdef`) cuts something in half, `tree::fit` drops branches until the rest fits: equal conditions choose alike, the first of several branches is preferred unless it only stands in for a much longer one, and conditions around the error count as well as those in front of it.
+Elixir and Julia build a flat list of nodes (`src/extract/fast/flat_tree.rs`), Solidity, Pascal and Fortran a tree with the names of the grammar (`src/extract/fast/tree.rs`), and state their facts in one pass over it. OCaml, R and Common Lisp state them while they read. Where a condition of Pascal (`{$ifdef}`) or Fortran (`#ifdef`) cuts something in half, `tree::fit` drops branches until the rest fits and then brings back every branch that fits as well, half of them at a time: equal conditions choose alike, the first of several branches is preferred unless it only stands in for a much longer one, and conditions around the error count as well as those in front of it.
 
 Right in the reader and wrong in the grammar, so no difference to fix:
 

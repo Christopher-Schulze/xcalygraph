@@ -2087,7 +2087,7 @@ impl<'a> Skim<'a> {
         let open = self.matching(close).unwrap_or(close);
         if open > 0 && open < close && is_macro_like(self.txt(open - 1)) {
             self.beyond();
-            self.pos = close;
+            self.calls_in_scrap(close);
             return Ok(());
         }
         for index in self.pos..close {
@@ -2100,8 +2100,21 @@ impl<'a> Skim<'a> {
             }
         }
         self.beyond();
-        self.pos = close;
+        self.calls_in_scrap(close);
         Ok(())
+    }
+
+    /// `assert_code(size_t rest = total(row))`: whatever the macro makes of it, `total` is called.
+    fn calls_in_scrap(&mut self, close: usize) {
+        for index in self.pos..close {
+            let member = matches!(self.txt(index.saturating_sub(1)), "." | "->" | "::");
+            // `row load(` declares, `row(a)` and `* load(a)` call.
+            let named = index > self.pos && self.is_name(index - 1);
+            if self.is_name(index) && self.sign(index + 1, "(") && !member && !named {
+                self.emit(RefKind::Call, index, None, NO_ARITY);
+            }
+        }
+        self.pos = close;
     }
 
     /// `const row *(*)[3]`: a type without a name. True when it cannot be a value.
