@@ -20,29 +20,57 @@ yielding() {
     nice -n 10 "$@"
   fi
 }
-cargo fmt --all --check
+# Every step reports its processor and wall seconds: load that creeps in shows in the next run.
+report="${work}/steps"
+readonly report
+step() {
+  local name="$1" wall=${SECONDS}
+  shift
+  # The second line counts the finished children of this shell; a subshell would report its own.
+  times > "${work}/before"
+  "$@"
+  times > "${work}/after"
+  awk -v name="${name}" -v wall="$((SECONDS - wall))" '
+    function seconds(text, part) { split(text, part, "m"); return part[1] * 60 + part[2] }
+    FNR == 2 { used[NR == FNR] = seconds($1) + seconds($2) }
+    END { printf "%-16s %5.0f CPU-s %5d s\n", name, used[0] - used[1], wall }
+  ' "${work}/before" "${work}/after" >> "${report}"
+}
+trap '[[ ! -s "${report}" ]] || { echo "gate steps:"; cat "${report}"; }' EXIT
+# CI and the check before a release leave out nothing that an earlier run proved or that another
+# machine proves.
+complete=0
+[[ "${mode}" != all && -z "${CI-}" ]] || complete=1
+readonly complete
+(( ! complete )) || export SILPHSCOPE_PROVE_ALL=1
+step format cargo fmt --all --check
 check_feature_subset() {
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
   yielding cargo check --locked "$@" --bin silphscope
 }
-check_feature_subset --no-default-features
-check_feature_subset --no-default-features --features lang-bash
-check_feature_subset --no-default-features --features lang-javascript
-check_feature_subset --no-default-features --features lang-typescript
+# Each subset is one more reading of the whole crate; every push checks them in CI.
+if (( complete )); then
+  step "no languages" check_feature_subset --no-default-features
+  for language in bash javascript typescript; do
+    step "only ${language}" check_feature_subset --no-default-features --features "lang-${language}"
+  done
+fi
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
-yielding cargo clippy --all-targets --locked --jobs 1 -- -D warnings
+step clippy yielding cargo clippy --all-targets --locked --jobs 1 -- -D warnings
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 # Two large test links at once can exceed the compiler job budget on macOS.
 # Serialize preparation only. The test harness keeps its own thread count.
-yielding cargo test --locked --no-run --jobs 1
+step "build tests" yielding cargo test --locked --no-run --jobs 1
 # Limit nested work only for correctness checks. Explicit worker-count tests
 # configure their own pools and the performance commands keep their own controls.
-RAYON_NUM_THREADS=1 cargo test --locked --no-fail-fast
+export RAYON_NUM_THREADS=1
+step tests cargo test --locked --no-fail-fast
 if [[ -d "${REPO_ROOT}/.cache/corpus-snapshots" ]]; then
-  RAYON_NUM_THREADS=1 cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
+  step "corpus samples" cargo test --locked --bin silphscope corpus_sample_matches_engine -- --ignored
 else
   echo "test-execution.sh: no local corpus snapshots; corpus samples unchecked" >&2
 fi
+unset RAYON_NUM_THREADS
 bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile debug
 yielding cargo build --locked --bin silphscope --message-format=json > "${work}/build.jsonl"
 binary="$(python3 -I - "${work}/build.jsonl" <<'PYTHON'
@@ -60,15 +88,18 @@ print(executables[0])
 PYTHON
 )"
 # Do not overlap the debug scaling check with the tuning build.
-bash "${REPO_ROOT}/scripts/benchmarks/check-scaling.sh" "${binary}"
+step scaling bash "${REPO_ROOT}/scripts/benchmarks/check-scaling.sh" "${binary}"
 if [[ ! -f "${REPO_ROOT}/.cache/instruction-baseline.tsv" ]]; then
   echo "check-instructions.sh: no local baseline; instructions unchecked" >&2
 elif ! /usr/bin/time -l true 2>&1 | grep 'instructions retired' >/dev/null; then
   echo "check-instructions.sh: no retired-instruction count; instructions unchecked" >&2
 else
   bash "${REPO_ROOT}/scripts/utils/check-build-space.sh" --profile tuning
-  yielding cargo build --profile tuning --locked --bin silphscope --message-format=json \
-    > "${work}/tuning-build.jsonl"
+  tuning_build() {
+    yielding cargo build --profile tuning --locked --bin silphscope --message-format=json \
+      > "${work}/tuning-build.jsonl"
+  }
+  step "tuning build" tuning_build
   instruction_binary="$(python3 -I - "${work}/tuning-build.jsonl" <<'PYTHON'
 import json
 import sys
@@ -83,7 +114,7 @@ if len(executables) != 1:
 print(executables[0])
 PYTHON
 )"
-  bash "${REPO_ROOT}/scripts/benchmarks/check-instructions.sh" "${instruction_binary}"
+  step instructions bash "${REPO_ROOT}/scripts/benchmarks/check-instructions.sh" "${instruction_binary}"
 fi
 [[ "${mode}" == all ]] || exit 0
 # One script at a time. Continue after a failure so every regression reports.

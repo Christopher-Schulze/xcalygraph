@@ -950,6 +950,10 @@ mod tests {
 
     #[test]
     fn cut_and_changed_sources_end() {
+        let proof = crate::extract::proven::Proof::of_this_test();
+        if proof.holds() {
+            return;
+        }
         for (at, _) in SOURCE.char_indices() {
             for changed in [
                 SOURCE[..at].to_owned(),
@@ -973,5 +977,6 @@ mod tests {
                 }
             }
         }
+        proof.keep();
     }
 }

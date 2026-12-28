@@ -584,6 +584,7 @@ mod support {
     }
 
     use crate::extract::engine::Parsed;
+    use crate::extract::proven::Proof;
 
     fn vec_diff<T: PartialEq + std::fmt::Debug>(
         name: &str,
@@ -825,9 +826,9 @@ mod support {
         inserts: &[u8],
         check: impl Fn(&str, &[u8]) -> Result<bool, String>,
     ) -> Result<(), String> {
-        let agreed = Agreement::of_this_test();
-        if agreed.as_ref().is_some_and(Agreement::holds) {
-            eprintln!("mutations: agreed before on the same sources");
+        let proof = Proof::of_this_test();
+        if proof.holds() {
+            eprintln!("mutations: proven before on the same sources");
             return Ok(());
         }
         let (mut checked, mut identical) = (0, 0);
@@ -851,7 +852,8 @@ mod support {
         if identical == 0 {
             return Err("every mutation bailed".to_owned());
         }
-        agreed.map_or(Ok(()), |agreed| agreed.keep())
+        proof.keep();
+        Ok(())
     }
 
     /// A text in parts that stand for themselves, each with the part behind it, and how many bytes
@@ -956,89 +958,6 @@ mod support {
             at(start);
         }
         found
-    }
-
-    /// The proof that a mutation test passed on the sources as they are: it would read the same
-    /// texts with the same code again. Without `target/` there are no proofs.
-    struct Agreement(std::path::PathBuf);
-
-    impl Agreement {
-        fn of_this_test() -> Option<Self> {
-            let sources = sources_hash()?;
-            let test = std::thread::current().name()?.replace("::", ".");
-            let program = std::env::current_exe().ok()?;
-            let proofs = program.ancestors().nth(3)?.join("mutation-agreement");
-            Some(Agreement(proofs.join(format!("{test}-{sources:016x}"))))
-        }
-
-        fn holds(&self) -> bool {
-            self.0.is_file()
-        }
-
-        /// Replaces the proof for older sources.
-        fn keep(&self) -> Result<(), String> {
-            let proof = || -> std::io::Result<()> {
-                let Some((folder, name)) = self.0.parent().zip(self.0.file_name()) else {
-                    return Ok(());
-                };
-                std::fs::create_dir_all(folder)?;
-                let name = name.to_string_lossy();
-                let test = &name[..name.len() - 16];
-                for entry in std::fs::read_dir(folder)? {
-                    let entry = entry?;
-                    if entry.file_name().to_string_lossy().starts_with(test) {
-                        std::fs::remove_file(entry.path())?;
-                    }
-                }
-                std::fs::write(&self.0, "")
-            };
-            proof().map_err(|error| format!("{}: {error}", self.0.display()))
-        }
-    }
-
-    /// Everything that decides what the readers and the engine state: their code, the types they
-    /// share, the grammars and the compiler. `None` when a file is younger than this program, which
-    /// then proves nothing about it.
-    fn sources_hash() -> Option<u64> {
-        static HASH: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        *HASH.get_or_init(|| {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-            let mut open: Vec<_> = [
-                "src/extract",
-                "src/domain",
-                "vendor",
-                "build.rs",
-                "Cargo.toml",
-                "Cargo.lock",
-                "rust-toolchain.toml",
-            ]
-            .map(|path| root.join(path))
-            .into();
-            let mut files = Vec::new();
-            while let Some(path) = open.pop() {
-                if path.is_dir() {
-                    for entry in std::fs::read_dir(&path).ok()? {
-                        open.push(entry.ok()?.path());
-                    }
-                } else {
-                    files.push(path);
-                }
-            }
-            files.sort();
-            let changed = |path: &std::path::Path| std::fs::metadata(path)?.modified();
-            let built = changed(&std::env::current_exe().ok()?).ok()?;
-            let mut hash = xxhash_rust::xxh3::Xxh3::new();
-            for path in files {
-                if changed(&path).ok()? > built {
-                    return None;
-                }
-                let source = std::fs::read(&path).ok()?;
-                hash.update(path.as_os_str().as_encoded_bytes());
-                hash.update(&(source.len() as u64).to_le_bytes());
-                hash.update(&source);
-            }
-            Some(hash.digest())
-        })
     }
 }
 

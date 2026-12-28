@@ -129,6 +129,8 @@ mod narrowing;
 mod ocaml_scopes;
 mod outside_names;
 mod paired;
+#[cfg(test)]
+mod proven;
 pub use paired::Lexed;
 #[cfg(feature = "lang-pascal")]
 mod pascal_values;

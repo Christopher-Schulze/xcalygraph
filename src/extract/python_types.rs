@@ -2430,6 +2430,10 @@ name = lambda self, path, factory=None: Box(path, factory)
     /// Truncated, shortened and extended sources end, and so do deep ones.
     #[test]
     fn damaged_and_deep_sources_end() {
+        let proof = crate::extract::proven::Proof::of_this_test();
+        if proof.holds() {
+            return;
+        }
         let source = SOURCE.as_bytes();
         let facts = extract(source);
         assert!(facts.source_identities.iter().flatten().any(|item| {
@@ -2479,5 +2483,6 @@ name = lambda self, path, factory=None: Box(path, factory)
             extract(nested.as_bytes());
         });
         assert!(deep.is_ok_and(|thread| thread.join().is_ok()));
+        proof.keep();
     }
 }

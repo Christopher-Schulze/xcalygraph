@@ -244,6 +244,10 @@ mod tests {
 
     #[test]
     fn every_query_compiles() {
+        let proof = crate::extract::proven::Proof::of_this_test();
+        if proof.holds() {
+            return;
+        }
         // Production queries skip the parse-table analysis. Check every pattern
         // without starting a second pool alongside the other tests.
         for pack in packs() {
@@ -255,6 +259,7 @@ mod tests {
                 compiled.err()
             );
         }
+        proof.keep();
     }
 
     #[cfg(feature = "lang-python")]
@@ -315,6 +320,10 @@ mod tests {
     #[cfg(feature = "lang-python")]
     #[test]
     fn saturated_query_marks_extraction_incomplete() -> Result<(), Box<dyn std::error::Error>> {
+        let proof = crate::extract::proven::Proof::of_this_test();
+        if proof.holds() {
+            return Ok(());
+        }
         let language = python()?;
         let pattern = "(block (expression_statement (identifier) @name) (pass_statement))";
         let plain = Query::new(&language, pattern)?;
@@ -342,6 +351,7 @@ mod tests {
             );
             assert!(parsed.incomplete);
         }
+        proof.keep();
         Ok(())
     }
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run the gate: safe cache pruning and Rust checks; --all adds ShellCheck and the script regressions.
 # Usage: scripts/tests/test.sh [--all]
-# Run --all before a release.
+# Run --all before a release. On content that passed before it reports that and ends; remove
+# .cache/gate-green to run it again.
 set -euo pipefail
 
 mode=product
@@ -26,6 +27,30 @@ for variable in ${!GIT_@} ${!SILPHSCOPE_@}; do unset "${variable}"; done
 unset BASH_ENV ENV CDPATH TAR_OPTIONS
 
 cd "${REPO_ROOT}"
+# Everything the checks read, documentation left out: no check and no test reads that.
+content_key() {
+  # The ignore rules of the user are no part of the content.
+  git -c core.excludesFile=/dev/null ls-files -z --cached --others --exclude-standard | python3 -I -c '
+import hashlib, os, sys
+digest = hashlib.sha256()
+paths = {path for path in os.fsdecode(sys.stdin.buffer.read()).split("\0") if path}
+for path in sorted(paths | {".cache/instruction-baseline.tsv"}):
+    if path.startswith("docs/") or path == "README.md" or not os.path.lexists(path):
+        continue
+    link = os.path.islink(path)
+    content = os.fsencode(os.readlink(path)) if link else open(path, "rb").read()
+    header = f"{path}\0{os.lstat(path).st_mode:o}\0{len(content)}\0"
+    digest.update(os.fsencode(header) + content)
+print(digest.hexdigest())'
+}
+readonly GREEN="${REPO_ROOT}/.cache/gate-green"
+if [[ -f "${GREEN}" && ! -L "${GREEN}" ]]; then
+  key="$(content_key)"
+  if grep -qxF -e "all ${key}" -e "${mode} ${key}" "${GREEN}"; then
+    echo "test.sh: this content passed before (.cache/gate-green)"
+    exit 0
+  fi
+fi
 bash "${REPO_ROOT}/scripts/utils/prune-cache.sh"
 mkdir -p "${REPO_ROOT}/.cache"
 work="$(mktemp -d "${REPO_ROOT}/.cache/test-gate.XXXXXXXX")"
@@ -64,6 +89,8 @@ CARGO_BUILD_BUILD_DIR="${CARGO_TARGET_DIR}"
 export CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
 bash "${REPO_ROOT}/scripts/utils/verification-source.sh" \
   bash "${REPO_ROOT}/scripts/tests/test-execution.sh" "${work}" "${mode}"
+# The guard above proved that no file changed meanwhile.
+printf '%s %s\n' "${mode}" "$(content_key)" > "${GREEN}"
 # The build stays for the next gate and for ordinary work. Below 10 GiB of free disk a green gate
 # first removes the incremental state, which costs seconds to rebuild, then the whole build.
 short_of_disk() {
