@@ -66,6 +66,7 @@ Syntax: `silphscope <command> [args] [flags]`; flags may also stand before the c
 - Search also looks up related query-only forms (`validation`/`validate`, `token`/`tokenize`, `retrieval`/`get`) at half the original term's weight. Exact terms remain indexed and are never replaced; the higher contribution per query term is used.
 - Filters (`-p`, `-l`, `-k`, `--exact`, `--no-tests`) restrict seeds, expansions and listed facts of every query command alike. One inclusion rule (`Filter::includes`, `src/app/query/mod.rs`) governs every stage: NAME resolution in all forms, `path` hops (induced subgraph), `impact` dependents, tests and run lines (traversal itself crosses excluded nodes), `show` tests and `map` module sections, which show only modules with an included file; the cycles of `map` and `audit` are recomputed on that smaller module graph, so an excluded module never creates a reported cycle. `-k` limits symbols only, so files stay resolvable. Text output doubles backslashes, writes LF/CR/TAB as `\n`, `\r`, `\t`, and encodes other C0/C1 controls as four-digit lowercase hexadecimal `\uNNNN`; escapes are reversible and budgeted by rendered UTF-8 bytes.
 - A class of Scala and its companion object are one NAME: `show` gives both cards, `impact` and `path` answer for both.
+- `@interface`, class extensions, categories and `@implementation` of an Objective-C class are one NAME with one card; with two classes of one name each part belongs to the one of its file, else to the header of its name. A method that the interface declares and the implementation writes is listed once. A C++ class comes before the constructor written behind it.
 - NAME forms: `qualified.name` or `qualified::name`, a qualified suffix (`Store.Get`), `path:line` (innermost symbol containing the line), `path::name`, a file path, or a bare name. A file-path match wins a locator collision, including through the existing `./` alias; SilphScope checks the input spelling first, then its surrounding-whitespace-trimmed form before locator syntax. When the name as written is nothing, `Name()`, `path#L6-L9`, an absolute path below the root and the end of a path (`client.py`, `client.py:6`) are tried as well. `show` then takes a field, an environment variable (`w` definitions without their value, `e` reads with their source line) or the only symbol that differs in case. A miss names up to three symbols one keystroke away (`near: ...`), and a line behind the end of the file is reported (`! last line: path:N`). A member that only a class above or a module mixed in declares is found by the class below (`Dog.speak`), and a prototype of C or C++ is one function with its definition. Overloads of one method or function are one NAME: `show` gives them one card (`Store.Write: 3 overloads`, their signatures as `m` lines, then users, uses and tests of all; `m:44` behind a caller, JSON `overload`, is the line of the overload that it uses), `impact` takes them together (`~ Store.Write src/store.cs:12,30,44`), `path` starts or ends at the nearest of them. List lines leave out attributes and annotations (`[Obsolete(..)]`, `@Override`); the card of the symbol has them. `show` takes several names: their cards share the budget, and a missing one is a notice as long as another answers. On a normal NAME miss, `show` also resolves local ECMAScript export aliases; multiple eligible declarations are reported as ambiguous and `path::name` selects a file. These names are part of `derived`, so a miss reads no facts. A field that no declaration types (`this.size = 1`) is read from the sources of the files that hold a possible type of it; `path::field` looks in that file alone.
 - Proven compatible top-level or reopened same-path TypeScript interface declarations in one file are one logical type for lookup, search, context, paths, impact and audit. Within the same proven `tsconfig.json` project, global-script interfaces and `declare global` contributions at the same namespace path also merge when their complete headers and supported members are compatible; imports can add excluded local TypeScript files to that project. `show` keeps every physical declaration, path, line, field and method. External modules, declaration-file pairing, incompatible parts and unproven project or scope evidence remain distinct.
 - Use `exact symbol NAME` in a `find` query when semantic alternatives are unsafe. The case-insensitive cue resolves a bare or qualified symbol name exactly and returns exit 4 when absent;
@@ -1072,7 +1073,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-29 with extraction 373 and resolution 316. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-29 with extraction 375 and resolution 317. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1086,8 +1087,8 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | cpp | leveldb | 1140/1157 | 1953/0 | 789/12 | 4941 | 147 |
 | csharp | eshoponweb | 285/286 | 373/0 | 49/0 | 71 | 426 |
 | csharp | mediatr | 413/416 | 613/0 | 87/2 | 456 | 192 |
-| csharp | serilog † | 3289/3338 | 5958/0 | 1131/50 | 967 | 1052 |
-| dart | http † | 2257/2276 | 3123/0 | 340/0 | 442 | 641 |
+| csharp | serilog † | 3294/3338 | 5962/0 | 1141/48 | 981 | 1052 |
+| dart | http † | 2258/2276 | 3123/0 | 341/0 | 442 | 641 |
 | dart | shelf | 315/324 | 333/0 | 27/0 | 142 | 191 |
 | ejs | ejs-sample † | 8/8 | 8/0 | 0/0 | 0 | 8 |
 | ejs | express | 40/40 | 31/0 | 9/0 | 5 | 187 |
@@ -1100,7 +1101,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | go | cobra | 619/619 | 2533/0 | 1/0 | 6 | 63 |
 | go | sqlc | 6035/6035 | 11018/0 | 676/0 | 98 | 852 |
 | java | gson | 2857/2862 | 7833/0 | 206/21 | 510 | 305 |
-| java | guice † | 6878/6896 | 14665/0 | 4272/17 | 2394 | 752 |
+| java | guice † | 6881/6896 | 14677/0 | 4272/17 | 2394 | 752 |
 | javascript | axios | 192/201 | 723/0 | 0/0 | 298 | 511 |
 | javascript | express | 63/64 | 92/0 | 1/0 | 528 | 187 |
 | jinja | ansible-role-mysql † | 65/65 | 61/0 | 6/0 | 0 | 37 |
@@ -1116,25 +1117,25 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | ocaml | ocaml-uri | 335/339 | 334/0 | 0/0 | 90 | 32 |
 | pascal | HashLib4Pascal † | 1302/1307 | 1792/0 | 140/5 | 1067 | 282 |
 | pascal | horse | 96/97 | 149/0 | 2/0 | 5048 | 369 |
-| php | commonmark † | 3096/3127 | 4786/0 | 778/1 | 60 | 1027 |
+| php | commonmark † | 3098/3127 | 4786/0 | 783/1 | 60 | 1027 |
 | php | laravel.io | 632/641 | 702/0 | 56/0 | 755 | 563 |
-| php | slim | 531/537 | 1239/0 | 303/0 | 116 | 139 |
+| php | slim | 532/537 | 1239/0 | 305/0 | 116 | 139 |
 | powershell | posh-git † | 273/275 | 432/3 | 44/0 | 78 | 47 |
 | powershell | psslack | 128/128 | 121/0 | 7/0 | 16 | 68 |
-| python | httpx | 917/930 | 2672/0 | 438/0 | 113 | 121 |
+| python | httpx | 925/930 | 2672/0 | 438/0 | 122 | 121 |
 | r | forcats † | 159/159 | 219/0 | 0/0 | 11 | 123 |
 | r | glue | 47/47 | 59/0 | 0/0 | 21 | 77 |
 | razor | eshoponweb | 551/556 | 697/0 | 68/0 | 0 | 426 |
 | razor | razor-pages † | 335/338 | 574/0 | 37/3 | 0 | 351 |
 | robot | robotdemo | 23/23 | 23/0 | 0/0 | 0 | 13 |
 | robot | webdemo † | 21/21 | 21/0 | 0/0 | 0 | 19 |
-| ruby | grape † | 2233/2568 | 1274/0 | 1354/15 | 1037 | 472 |
-| ruby | rack | 824/955 | 734/0 | 310/4 | 218 | 177 |
+| ruby | grape † | 2275/2568 | 1274/0 | 1395/15 | 1052 | 472 |
+| ruby | rack | 824/955 | 734/0 | 310/4 | 219 | 177 |
 | rust | ripgrep | 3292/3332 | 7479/0 | 2354/2 | 452 | 204 |
 | solidity | solidity-erc721 † | 149/149 | 237/0 | 0/0 | 18 | 76 |
 | solidity | solmate | 92/92 | 149/0 | 0/0 | 1644 | 67 |
-| swift | SwiftFormat † | 3406/3444 | 2381/0 | 3003/39 | 13786 | 702 |
-| swift | swift-argument-parser | 677/711 | 688/0 | 363/29 | 1226 | 255 |
+| swift | SwiftFormat † | 3411/3444 | 2384/0 | 3008/37 | 13795 | 702 |
+| swift | swift-argument-parser | 679/711 | 690/0 | 365/29 | 1227 | 255 |
 | terraform | microservices-demo | 40/40 | 40/0 | 1/0 | 0 | 339 |
 | terraform | terraform-null-label † | 944/944 | 857/0 | 0/0 | 0 | 57 |
 | typescript | hono | 1641/1667 | 4885/0 | 217/0 | 549 | 558 |
@@ -1142,7 +1143,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | vbnet | compactgui | 338/339 | 380/0 | 40/0 | 266 | 138 |
 | xaml | windows-appsample-customers-orders-database | 245/245 | 369/0 | 17/0 | 0 | 149 |
 | zig | http.zig | 493/503 | 945/0 | 341/0 | 250 | 37 |
-| zig | zap † | 295/303 | 447/0 | 22/0 | 404 | 173 |
+| zig | zap † | 297/303 | 447/0 | 22/0 | 403 | 173 |
 
 ## Performance targets
 

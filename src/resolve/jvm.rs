@@ -491,10 +491,14 @@ impl Index<'_> {
         let Some(types) = self.enclosing_type_chain(file, scope) else {
             return Ids::new();
         };
-        let mut found: Ids = types
-            .iter()
-            .flat_map(|&owner| self.members(owner, name))
-            .collect();
+        let mut each = types.iter().map(|&owner| self.members(owner, name));
+        // The nearest class with the name hides the ones around it; Kotlin goes on outwards when
+        // the arguments do not fit.
+        let mut found: Ids = if self.file_type(file) == Some(FileType::Kotlin) {
+            each.flatten().collect()
+        } else {
+            each.find(|members| !members.is_empty()).unwrap_or_default()
+        };
         found.sort_unstable();
         found.dedup();
         found

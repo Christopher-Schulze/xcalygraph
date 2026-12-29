@@ -198,6 +198,8 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let elements = words.elements();
     let mut bindings: Vec<Binding> = Vec::new();
     let mut members: Vec<Ref> = Vec::new();
+    // Names whose type is read here in full and by the readers in part.
+    let mut whole: FastSet<(crate::domain::name::Name, u32, Option<u32>)> = FastSet::default();
     let mut open: Vec<Open> = Vec::new();
     let mut subject = None;
     let mut extends = None;
@@ -268,9 +270,17 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
             }
             "let" | "var" if words.is_word(at + 1) && words.assigns(at + 2) => {
                 let made = words.made(at + 3).map(|made| (made, true));
+                // The readers take `rows[1]` for a call of `rows`.
+                let indexed = words
+                    .path(at + 3)
+                    .is_some_and(|(_, end)| words.at(end) == "[" && words.joined(end - 1));
                 if let Some((type_name, declared)) = made.or_else(|| words.value(at + 3, &elements))
                 {
-                    bindings.push(words.binding(&scopes, at + 1, type_name, declared, None));
+                    let binding = words.binding(&scopes, at + 1, type_name, declared, None);
+                    if indexed {
+                        whole.insert((binding.name, binding.line, binding.scope));
+                    }
+                    bindings.push(binding);
                 } else if words.at(at + 3) == "{"
                     && words.behind(at + 3).is_some_and(|end| words.at(end) != "(")
                     && scopes
@@ -282,6 +292,24 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                     bindings.push(words.binding(&scopes, at + 1, held, true, None));
                 } else {
                     bindings.extend(words.condition_value(at, &scopes));
+                }
+            }
+            // `for (index, row) in rows.enumerated()`
+            "for"
+                if words.at(at + 1) == "("
+                    && words.is_word(at + 2)
+                    && words.at(at + 3) == ","
+                    && words.is_word(at + 4)
+                    && words.at(at + 5) == ")"
+                    && words.at(at + 6) == "in" =>
+            {
+                if let Some((path, end)) = words.path(at + 7)
+                    && words.at(end) == "{"
+                    && let Some(list) = path.strip_suffix(".enumerated()")
+                {
+                    let first = format!("{}{list}.first", facts::TYPEOF_PREFIX);
+                    let body = Some(words.closure(end));
+                    bindings.push(words.binding(&scopes, at + 4, first, false, body));
                 }
             }
             "for" => {
@@ -335,7 +363,14 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                     })
                     .flatten();
                 if let Some(written) = written {
-                    bindings.push(words.binding(&scopes, at - 1, written, true, None));
+                    // `rows: ArraySlice<Row>` is more than the name of its type.
+                    let full =
+                        words.is_word(at + 1) && written.starts_with(facts::FULL_TYPE_PREFIX);
+                    let binding = words.binding(&scopes, at - 1, written, true, None);
+                    if full {
+                        whole.insert((binding.name, binding.line, binding.scope));
+                    }
+                    bindings.push(binding);
                 }
             }
             "where" if extends.is_some() => constraints = Some(at),
@@ -399,6 +434,9 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         }
         first
     });
+    facts
+        .bindings
+        .retain(|binding| !whole.contains(&(binding.name, binding.line, binding.scope)));
     let place = |binding: &Binding| {
         (
             binding.name,
@@ -1005,6 +1043,16 @@ impl<'t> Words<'t> {
 
     /// `type:[Row]` for the list or dictionary type at `start`.
     fn list_type(&self, start: usize) -> Option<String> {
+        if matches!(
+            self.at(start),
+            "Array" | "ArraySlice" | "ContiguousArray" | "Set"
+        ) && self.at(start + 1) == "<"
+        {
+            let end = self.behind_types(start + 1)?;
+            let item = self.spelled(start + 2, end - 1)?;
+            let plain = self.at(end) != "." && !item.contains('\n');
+            return plain.then(|| format!("{}[{item}]", facts::FULL_TYPE_PREFIX));
+        }
         if self.at(start) != "[" {
             return None;
         }
@@ -1479,9 +1527,18 @@ impl<'t> Words<'t> {
             && let Some(behind) = self.behind(end).filter(|&behind| ends(behind))
         {
             let range = self.operator_form(end + 1, behind - 1).flatten();
-            return range
-                .is_none_or(|form| !form.ends_with("Range"))
-                .then(|| (format!("{}{path}[]", facts::TYPEOF_PREFIX), false));
+            // A part of a list is one with the same elements.
+            let part = range.is_some_and(|form| form.ends_with("Range"));
+            let item = if part { "" } else { "[]" };
+            return Some((format!("{}{path}{item}", facts::TYPEOF_PREFIX), false));
+        }
+        // `let row = first`, no `let row = row`
+        if ends(end)
+            && end == start + 1
+            && self.at(start) != "nil"
+            && self.at(start.wrapping_sub(2)) != self.at(start)
+        {
+            return Some((format!("{}{path}", facts::TYPEOF_PREFIX), false));
         }
         let done = ends(end);
         if !done || !path.contains('.') {
@@ -1929,7 +1986,7 @@ mod tests {
             ),
             (
                 "var rows: Set<Row>\nx.rows.first(where: { $0.b })",
-                &["$0 Row"],
+                &["rows type:[Row]", "$0 Row"],
             ),
             (
                 "var rows: [String: Row]\nfor a in rows { }",

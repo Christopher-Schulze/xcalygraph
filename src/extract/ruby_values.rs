@@ -833,6 +833,21 @@ impl Words<'_> {
                 facts.refs.push(call);
                 continue;
             }
+            // `rows.map(&:name)` calls `name` on every row.
+            if word == "&"
+                && at > 0
+                && matches!(self.at(at - 1), "(" | ",")
+                && self.at(at + 1) == ":"
+                && self.is_word(at + 2)
+                && self.at(at + 3) == ")"
+            {
+                let token = self.tokens[at + 2];
+                let scope = scopes.at(token.start as usize);
+                let mut call = value(self.at(at + 2), Some("_1"), scope, token.line, token.start);
+                call.kind = RefKind::Call;
+                facts.refs.push(call);
+                continue;
+            }
             let callback = ["before_", "after_", "around_", "skip_"]
                 .iter()
                 .any(|prefix| word.starts_with(prefix))
@@ -1421,7 +1436,9 @@ impl Words<'_> {
                     return self.path_text(start, before);
                 }
                 ")" | "]" | "}" => first = self.before(before)?,
-                _ if self.starts_statement(first) || self.at(before) == "=" => {
+                _ if self.starts_statement(first) && before + 1 == first
+                    || self.at(before) == "=" =>
+                {
                     // `define_method :open, block`
                     let mut end = first;
                     while self.is_word(end) && self.at(end + 1) == "." && self.is_word(end + 2) {
@@ -1761,7 +1778,11 @@ impl Words<'_> {
         let mut first = dot;
         for _ in 0..LONGEST_RECEIVER {
             let mut at = first.checked_sub(1)?;
-            while matches!(self.at(at), ")" | "]") {
+            // `rows(1)[2](3)`; code that is cut has them without an end.
+            for _ in 0..LONGEST_RECEIVER {
+                if !matches!(self.at(at), ")" | "]") {
+                    break;
+                }
                 at = self.before(at)?.checked_sub(1)?;
             }
             if !self.is_word(at) {
@@ -1798,7 +1819,8 @@ impl Words<'_> {
                             || index == first
                                 && self.at(index + 1) == ":"
                                 && self.joined(index)
-                                && self.at(index + 2) != ":"
+                                // `using: :param`, no `Shop::Row`
+                                && !(self.at(index + 2) == ":" && self.joined(index + 1))
                     });
                     let splat = self.at(first) == "*" || self.at(first) == ".";
                     if splat && self.at(first + 1) != "*" {
@@ -1994,6 +2016,8 @@ impl Words<'_> {
         let mut held: FastMap<(u32, &str), Held> = FastMap::default();
         let mut readers: FastSet<(u32, &str)> = FastSet::default();
         let mut found: Vec<Binding> = Vec::new();
+        // Where a group says what its `subject` is.
+        let mut stated: Vec<usize> = Vec::new();
         // Parameters without a type, and the block of those that a block takes.
         let mut untyped: Vec<(usize, Option<usize>)> = Vec::new();
         let mut parameters: FastSet<(Option<u32>, &str)> = FastSet::default();
@@ -2022,8 +2046,15 @@ impl Words<'_> {
                 let named =
                     self.at(at + 1) == "(" && self.at(at + 2) == ":" && self.at(at + 4) == ")";
                 let subject = word.starts_with("subject");
+                let opens = matches!(self.at(at + if named { 5 } else { 1 }), "{" | "do");
+                if subject && opens {
+                    stated.push(at);
+                }
                 if (named || subject)
-                    && let Some(held) = self.held(at + if named { 5 } else { 1 })
+                    && let Some(held) = self
+                        .held(at + if named { 5 } else { 1 })
+                        // It hides the one of the group around it.
+                        .or_else(|| (subject && opens).then(|| facts::HIDING_BINDING.to_owned()))
                 {
                     if named {
                         found.push(self.shared(at, self.at(at + 3), &held));
@@ -2052,7 +2083,14 @@ impl Words<'_> {
                 }
                 continue;
             }
-            if !self.is_word(at) || !self.starts_statement(at) {
+            // `self.row = Row.new` sets `@row` through its writer.
+            let own = word == "self" && self.at(at + 1) == "." && self.starts_statement(at);
+            let (at, word) = if own {
+                (at + 2, self.at(at + 2))
+            } else {
+                (at, word)
+            };
+            if !self.is_word(at) || !own && !self.starts_statement(at) {
                 continue;
             }
             let start = self.tokens[at].start as usize;
@@ -2080,12 +2118,13 @@ impl Words<'_> {
                 continue;
             }
             let written = self.value(value);
-            if word.starts_with('@') {
+            if own || word.starts_with('@') {
                 if let Some(class) = self.class_at(scopes, start, facts) {
                     // A path that begins with a local of the method means nothing outside of it.
                     let written = written
                         .filter(|written| written.starts_with(|ch: char| ch.is_ascii_uppercase()));
-                    let known = held.entry((class, word)).or_default();
+                    let bare = word.trim_start_matches('@');
+                    let known = held.entry((class, bare)).or_default();
                     known.unsure |= written.is_none();
                     if let Some(written) = written
                         && known.types.len() < 2
@@ -2095,7 +2134,7 @@ impl Words<'_> {
                     }
                     continue;
                 }
-                if let Some(written) = written {
+                if let Some(written) = written.filter(|_| !own) {
                     let mut binding = self.binding(scopes, at, written, false, None);
                     let path = binding.type_name.as_str();
                     let path = path.strip_prefix(facts::TYPEOF_PREFIX).unwrap_or(path);
@@ -2118,14 +2157,19 @@ impl Words<'_> {
         // Without a `subject` of its own a group has a new object of the described class.
         let mut subjects = (0..self.tokens.len())
             .filter(|&at| matches!(self.at(at), "subject" | "subject!") && self.is_keyword(at));
-        let stated = subjects.clone().any(|at| {
-            self.starts_statement(at)
-                && (matches!(self.at(at + 1), "{" | "do")
-                    || self.at(at + 1) == "(" && self.at(at + 2) == ":")
-        });
-        if !stated && subjects.next().is_some() {
+        if subjects.next().is_some() {
+            let groups: FastSet<Option<u32>> = stated.iter().map(|&at| self.inside[at]).collect();
+            // The block around another one comes first.
+            let mut covered: Vec<bool> = Vec::with_capacity(self.blocks.len());
             for (index, block) in self.blocks.iter().enumerate() {
-                if let Some(class) = &block.described {
+                let above = groups.contains(&u32::try_from(index).ok())
+                    || block.around.map_or(groups.contains(&None), |around| {
+                        covered.get(around as usize).copied().unwrap_or(false)
+                    });
+                covered.push(above);
+                if let Some(class) = &block.described
+                    && !above
+                {
                     let mut binding = self.shared(block.open, "subject", class);
                     binding.line = self.tokens[block.open].line;
                     binding.visibility = Some(self.block_bytes(index as u32));
@@ -2148,6 +2192,15 @@ impl Words<'_> {
                 });
             }
         }
+        // `shop = Class.new(Shop)` is more than a class.
+        let made: FastSet<(&str, u32)> = found
+            .iter()
+            .map(|binding| (binding.name.as_str(), binding.value_byte))
+            .collect();
+        facts.bindings.retain(|binding| {
+            !matches!(binding.type_name.as_str(), "Class" | "Module")
+                || !made.contains(&(binding.name.as_str(), binding.value_byte))
+        });
         // The readers of the syntax know the assignments of a new object already.
         let known: FastSet<(&str, u32)> = facts
             .bindings
@@ -2178,20 +2231,15 @@ impl Words<'_> {
             };
             facts.bindings.push(Binding {
                 scope: Some(class),
-                name: name.into(),
+                name: format!("@{name}").into(),
                 type_name: written.as_str().into(),
                 line: facts.symbols[class as usize].line,
                 visibility: None,
                 value_byte: NO_BYTE,
                 declared: false,
             });
-            if is_constant(written)
-                && !unsure
-                && name
-                    .strip_prefix('@')
-                    .is_some_and(|name| readers.contains(&(class, name)))
-            {
-                add_field(facts, class, &name[1..], written.clone());
+            if is_constant(written) && !unsure && readers.contains(&(class, name)) {
+                add_field(facts, class, name, written.clone());
             }
         }
     }
@@ -2488,17 +2536,45 @@ impl Words<'_> {
     /// belongs to its block.
     fn block_calls(&self, spans: &Spans, facts: &mut Facts) {
         // `let(:app) { .. }` is the test's own `app`.
-        let mut held: FastSet<&str> = (0..self.tokens.len())
-            .filter(|&at| {
-                matches!(self.at(at), "let" | "let!" | "subject" | "subject!")
-                    && self.at(at + 1) == "("
-                    && self.at(at + 2) == ":"
-            })
-            .map(|at| self.at(at + 3))
-            .collect();
-        if self.blocks.iter().any(|block| block.described.is_some()) {
-            held.insert("subject");
+        let mut held: FastMap<&str, FastSet<Option<u32>>> = FastMap::default();
+        for at in 0..self.tokens.len() {
+            if matches!(self.at(at), "let" | "let!" | "subject" | "subject!")
+                && self.at(at + 1) == "("
+                && self.at(at + 2) == ":"
+            {
+                held.entry(self.at(at + 3))
+                    .or_default()
+                    .insert(self.inside[at]);
+            }
         }
+        for (index, block) in self.blocks.iter().enumerate() {
+            if block.described.is_some() {
+                held.entry("subject")
+                    .or_default()
+                    .insert(u32::try_from(index).ok());
+            }
+        }
+        // It holds in its group, but not in a class that the group makes.
+        let is_held = |reference: &facts::Ref| {
+            let Some(groups) = held.get(reference.name.as_str()) else {
+                return false;
+            };
+            let at = self
+                .tokens
+                .partition_point(|token| token.start < reference.byte);
+            let mut around = self.inside.get(at).copied().flatten();
+            while let Some(block) = around {
+                if groups.contains(&Some(block)) {
+                    return true;
+                }
+                let block = &self.blocks[block as usize];
+                if matches!(block.object, Object::Class(_)) {
+                    return false;
+                }
+                around = block.around;
+            }
+            groups.contains(&None)
+        };
         let calls = |reference: &facts::Ref| {
             reference.qualifier.is_none()
                 && matches!(reference.kind, RefKind::Call | RefKind::Value)
@@ -2507,9 +2583,7 @@ impl Words<'_> {
                     .starts_with(|ch: char| ch.is_ascii_uppercase())
         };
         facts.refs.retain(|reference| {
-            !calls(reference)
-                || !matches!(reference.arity, 0 | NO_ARITY)
-                || !held.contains(reference.name.as_str())
+            !calls(reference) || !matches!(reference.arity, 0 | NO_ARITY) || !is_held(reference)
         });
         // The byte where the class around each symbol starts; what is around comes first.
         let mut classes: Vec<usize> = Vec::with_capacity(facts.symbols.len());

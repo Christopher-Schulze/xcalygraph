@@ -117,7 +117,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 316;
+pub const RESOLVE_VERSION: u32 = 317;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -153,6 +153,9 @@ struct Index<'a> {
     /// All parts of each .NET class that several `partial` declarations make up; the one that
     /// stands for the class is the first.
     dotnet_parts: HashMap<u32, std::sync::Arc<[u32]>>,
+    /// Each part of an Objective-C class with the one that stands for it.
+    #[cfg(feature = "lang-objc")]
+    objc_parts: Vec<(u32, u32)>,
     /// `.d.ts` function declaration to its unique, source-identity-matched implementation.
     #[cfg(feature = "lang-typescript")]
     typescript_declaration_pairs: HashMap<u32, u32>,
@@ -1054,6 +1057,8 @@ impl<'a> Index<'a> {
             returns: HashMap::default(),
             field_types: HashMap::default(),
             dotnet_parts: HashMap::default(),
+            #[cfg(feature = "lang-objc")]
+            objc_parts: Vec::new(),
             field_owners: HashMap::default(),
             augmentation_field_files: HashMap::default(),
             field_names: HashSet::default(),
@@ -1375,6 +1380,10 @@ impl<'a> Index<'a> {
             owners.dedup();
         }
         self.dotnet_parts = self.dotnet_partials();
+        #[cfg(feature = "lang-objc")]
+        {
+            self.objc_parts = self.objc_groups();
+        }
         self.dart_extensions = self.dart_extended();
     }
 
@@ -3050,6 +3059,52 @@ impl<'a> Index<'a> {
         names
     }
 
+    /// The parts of each Objective-C class with the one that stands for it: its `@interface`. With
+    /// several classes of one name (`AppDelegate` of two samples) a part belongs to the one of its
+    /// own file, else to the header of the same name.
+    #[cfg(feature = "lang-objc")]
+    fn objc_groups(&self) -> Vec<(u32, u32)> {
+        let mut classes: BTreeMap<&str, Vec<(u32, bool)>> = BTreeMap::new();
+        for (id, symbol) in self.symbols.iter().enumerate() {
+            if symbol.kind == SymKind::Class && self.file_type(symbol.file) == Some(FileType::ObjC)
+            {
+                // `@interface Row (Sorting)` and `@interface Row ()` add to a class.
+                let signature = symbol.signature.as_str();
+                let declares = signature.starts_with("@interface") && !signature.contains('(');
+                let parts = classes.entry(symbol.name.as_str()).or_default();
+                parts.push((id as u32, declares));
+            }
+        }
+        let place = |id: u32| {
+            let file = self.symbols[id as usize].file;
+            let path = self.input.files[file as usize].path.as_str();
+            (file, path.rsplit_once('.').map_or(path, |(stem, _)| stem))
+        };
+        let mut groups = Vec::new();
+        for parts in classes.values().filter(|parts| parts.len() > 1) {
+            let heads: Vec<u32> = parts
+                .iter()
+                .filter(|(_, declares)| *declares)
+                .map(|&(id, _)| id)
+                .collect();
+            for &(part, _) in parts {
+                let (file, stem) = place(part);
+                let head = match heads.as_slice() {
+                    [] => Some(parts[0].0),
+                    [only] => Some(*only),
+                    _ => heads
+                        .iter()
+                        .find(|&&head| head == part)
+                        .or_else(|| heads.iter().find(|&&head| place(head).0 == file))
+                        .or_else(|| heads.iter().find(|&&head| place(head).1 == stem))
+                        .copied(),
+                };
+                groups.extend(head.map(|head| (part, head)));
+            }
+        }
+        groups
+    }
+
     /// Every part of the Objective-C classes in `types`: the `@interface`, class extensions,
     /// categories and the `@implementation` are separate symbols of one class.
     fn objc_class_parts(&self, types: &[u32]) -> Ids {
@@ -3205,10 +3260,10 @@ impl<'a> Index<'a> {
             current = symbol.parent;
         }
         if let Some(owner) = self.owner_type(file, scope) {
-            types.extend(owner);
+            let more = owner.into_iter().filter(|owner| !types.contains(owner));
+            let more: Ids = more.collect();
+            types.extend(more);
         }
-        types.sort_unstable();
-        types.dedup();
         (!types.is_empty()).then_some(types)
     }
 
@@ -9173,6 +9228,12 @@ impl<'a> Index<'a> {
                 self.interface_ancestors(types[0])
             } else if self.field_types.contains_key(&(types[0], *field)) {
                 Ids::from_slice(&types[..1])
+            } else if self.file_type(file) == Some(FileType::Ruby) {
+                // `Class.new do include Dsl; include Rows end` has both.
+                types
+                    .iter()
+                    .flat_map(|&each| self.declaring_types(each))
+                    .collect()
             } else {
                 self.declaring_types(types[0])
             };
@@ -10687,6 +10748,8 @@ impl<'a> Index<'a> {
                 .iter()
                 .map(|(&part, parts)| (part, parts[0])),
         );
+        #[cfg(feature = "lang-objc")]
+        graph.interface_groups.append(&mut self.objc_parts);
         graph.interface_groups.sort_unstable();
         graph.envs.sort();
         graph.ambiguous_names.sort_unstable();

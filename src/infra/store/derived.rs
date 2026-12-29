@@ -2010,6 +2010,15 @@ impl Derived {
                     && part_symbol.kind == canonical_symbol.kind
                     && part_symbol.kind().is_type();
             }
+            // `@interface`, categories and `@implementation` of an Objective-C class.
+            let objc = |symbol: &SymbolRecord| {
+                let file = self.files().get(symbol.file as usize);
+                file.and_then(FileRecord::file_type) == Some(FileType::ObjC)
+                    && symbol.kind == SymKind::Class as u8
+            };
+            if objc(part_symbol) && objc(canonical_symbol) {
+                return own && part_symbol.name == canonical_symbol.name;
+            }
             let same_file = part_symbol.file == canonical_symbol.file;
             let valid_origin = if same_file {
                 canonical <= part

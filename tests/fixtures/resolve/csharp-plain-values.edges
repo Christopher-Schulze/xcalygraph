@@ -1,0 +1,5 @@
+Shop.Use.ByCopy -calls?-> Shop.Row.Open @21
+Shop.Use.ByCopy -uses-> Shop.Row @19
+Shop.Use.ByUsing -calls-> Shop.Row @14
+Shop.Use.ByUsing -calls?-> Shop.Row.Open @15
+ambiguous Row.cs 1

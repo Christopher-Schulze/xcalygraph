@@ -745,12 +745,13 @@ fn members(
     let sections = index.headings_within(node).into_iter().filter(
         |&inner| matches!(index.node(inner), Node::Symbol(symbol) if symbol.parent == node),
     );
-    let members: Vec<u32> = index
+    let mut members: Vec<u32> = index
         .derived
         .members(node)
         .chain(sections)
         .filter(|&member| filter.node(index, member) && !listed.contains(&member))
         .collect();
+    super::names::written_methods(index, &mut members);
     for (shown, member) in members.iter().enumerate() {
         if shown >= cap {
             writer.skip(members.len() - shown);

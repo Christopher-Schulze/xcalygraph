@@ -18,6 +18,30 @@ use std::ops::Range;
 const DISPLAY_ELEMENTS: usize = 4;
 /// Names that an expression follows through the assignments of its function.
 const INLINE_DEPTH: usize = 8;
+/// What `typing` offers to build a type of others.
+const TYPE_FORMS: [&str; 20] = [
+    "AsyncGenerator",
+    "AsyncIterable",
+    "AsyncIterator",
+    "Awaitable",
+    "Callable",
+    "ClassVar",
+    "Coroutine",
+    "Dict",
+    "FrozenSet",
+    "Generator",
+    "Iterable",
+    "Iterator",
+    "List",
+    "Mapping",
+    "Optional",
+    "Sequence",
+    "Set",
+    "Tuple",
+    "Type",
+    "Union",
+];
+
 const UNKNOWN: &str = "?";
 /// Nested expressions and blocks; Python itself accepts 100 levels of indentation.
 const MAX_NESTING: usize = 100;
@@ -519,6 +543,23 @@ impl<'s, 'f> Reader<'s, 'f> {
     }
 
     // ------------------------------------------------------------------ annotations
+
+    /// Whether the text at `at` is a value in an annotation: `Literal["row"]`.
+    fn is_literal(&self, at: usize) -> bool {
+        let mut depth = 0_usize;
+        for before in (0..at).rev() {
+            match self.word(before) {
+                "]" | ")" => depth += 1,
+                "[" if depth == 0 => {
+                    return before > 0 && self.word(before - 1) == "Literal";
+                }
+                "(" if depth == 0 => return false,
+                "[" | "(" => depth -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
 
     /// `<list[Disk]>` for the annotation in `range`.
     fn annotation(&self, range: Range<usize>) -> String {
@@ -2041,6 +2082,21 @@ impl<'s, 'f> Reader<'s, 'f> {
         for range in self.annotations.borrow().iter() {
             annotated[range.clone()].fill(true);
         }
+        // `Address = Union["Url", str]`: the texts of an alias are types as well.
+        let mut quoted = annotated.clone();
+        for line in &self.lines {
+            let range = line.tokens.clone();
+            let Some(open) = range.clone().find(|&at| self.word(at) == "[") else {
+                continue;
+            };
+            if self.word(range.start + 1) == "="
+                && TYPE_FORMS.contains(&self.word(open - 1))
+                && (range.start + 2..open - 1)
+                    .all(|at| matches!(self.word(at), "typing" | "t" | "."))
+            {
+                quoted[open..range.end].fill(true);
+            }
+        }
         let mut found: Vec<(u32, &str, RefKind)> = Vec::new();
         for line in &self.lines {
             let mut first = line.tokens.start;
@@ -2059,7 +2115,7 @@ impl<'s, 'f> Reader<'s, 'f> {
                 } else {
                     RefKind::Value
                 };
-                if token.kind == Tok::Str && annotated[at] {
+                if token.kind == Tok::Str && quoted[at] && !self.is_literal(at) {
                     let text = self.word(at);
                     let mut from = 0;
                     for part in text.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {

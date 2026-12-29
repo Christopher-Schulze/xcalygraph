@@ -74,6 +74,23 @@ struct Doc<'t> {
 /// Binding type of `$row = $row ?? new Row()`: the value before or an object of the class behind it.
 const KEPT_OR: char = '|';
 
+/// Functions of PHP that give one item of a list, and those that give a list of the same items.
+const ONE_ITEM: [&str; 6] = [
+    "array_pop",
+    "array_shift",
+    "current",
+    "end",
+    "next",
+    "reset",
+];
+const SAME_ITEMS: [&str; 5] = [
+    "array_filter",
+    "array_reverse",
+    "array_slice",
+    "array_unique",
+    "array_values",
+];
+
 /// Element types by what holds them: `$rows` of a function, `rows` of a class, `rows()`.
 type Elements = FastMap<(Option<u32>, String), Option<String>>;
 
@@ -339,7 +356,9 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                     continue;
                 }
                 let value = match kept {
-                    None => words.assignment(at, &scopes),
+                    None => words
+                        .item(at, &scopes, facts, &elements)
+                        .or_else(|| words.assignment(at, &scopes)),
                     Some(_) => None,
                 };
                 let (mut holds, mut leaves) = (Vec::new(), false);
@@ -1519,6 +1538,46 @@ impl Words<'_> {
         facts.source_identities = Some(identities.into_boxed_slice());
     }
 
+    /// The path of a list and the index behind it, also in `array_reverse($rows)`.
+    fn list(&self, start: usize) -> Option<(String, usize)> {
+        if SAME_ITEMS.contains(&self.at(start)) && self.at(start + 1) == "(" {
+            let (path, end) = self.path(start + 2)?;
+            let behind = self.behind(start + 1)?;
+            return matches!(self.at(end), ")" | ",").then_some((path, behind));
+        }
+        self.path(start)
+    }
+
+    /// `$row = $this->rows[$id];` and `$row = end($rows);`
+    fn item(
+        &self,
+        at: usize,
+        scopes: &Scopes<'_>,
+        facts: &Facts,
+        elements: &Elements,
+    ) -> Option<Binding> {
+        if !self.is_set(at) {
+            return None;
+        }
+        let start = at + 3;
+        let (path, end) = if ONE_ITEM.contains(&self.at(start)) && self.at(start + 1) == "(" {
+            let (path, end) = self.list(start + 2)?;
+            let behind = self.behind(start + 1)?;
+            (end + 1 == behind).then_some((path, behind))?
+        } else {
+            let (path, end) = self.path(start)?;
+            (self.at(end) == "[")
+                .then(|| self.behind(end))?
+                .map(|behind| (path, behind))?
+        };
+        if self.at(end) != ";" {
+            return None;
+        }
+        let scope = scopes.at(self.tokens[at].start as usize);
+        let element = element(&path, scope, facts, elements)?;
+        Some(self.named(scopes, at, element, false))
+    }
+
     /// `foreach ($this->rows as $key => $row)`
     fn each(
         &self,
@@ -1527,7 +1586,7 @@ impl Words<'_> {
         facts: &Facts,
         elements: &Elements,
     ) -> Option<Binding> {
-        let (path, end) = self.path(start)?;
+        let (path, end) = self.list(start)?;
         if self.at(end) != "as" {
             return None;
         }

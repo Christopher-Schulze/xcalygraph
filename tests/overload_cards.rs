@@ -218,6 +218,57 @@ fn a_scala_class_and_its_object_answer_together() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
+/// The parts of a class of Objective-C are one answer, and a method that the interface declares
+/// and the implementation writes stands once.
+#[test]
+fn the_parts_of_an_objective_c_class_answer_together() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("objc-parts")?;
+    fs::write(
+        root.join("Row.h"),
+        "#import <Foundation/Foundation.h>\n\n@interface Row : NSObject\n- (void)open:(NSString *)path with:(int)mode;\n- (void)close;\n@end\n",
+    )?;
+    fs::write(
+        root.join("Row.m"),
+        "#import \"Row.h\"\n\n@interface Row ()\n@property int size;\n@end\n\n@implementation Row\n- (void)open:(NSString *)name with:(int)mode {}\n- (void)hide {}\n@end\n",
+    )?;
+    for folder in ["one", "two"] {
+        fs::create_dir(root.join(folder))?;
+        fs::write(
+            root.join(folder).join("App.h"),
+            "#import <Foundation/Foundation.h>\n\n@interface App : NSObject\n@end\n",
+        )?;
+    }
+    let (code, card) = ask(&root, &["show", "Row"])?;
+    assert_eq!(code, Some(0), "{card}");
+    assert_eq!(card.matches("open:").count(), 1, "{card}");
+    for part in ["Row.m:8", "close", "hide", "size"] {
+        assert!(card.contains(part), "{part}: {card}");
+    }
+    let (code, _) = ask(&root, &["show", "App"])?;
+    assert_eq!(code, Some(3));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A class of C++ is meant, not its constructor behind the class.
+#[test]
+fn a_cpp_class_comes_before_its_constructor() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("cpp-constructor")?;
+    fs::write(
+        root.join("row.h"),
+        "namespace shop {\nclass Row {\n public:\n  explicit Row(int size);\n  int size_;\n};\n}\n",
+    )?;
+    fs::write(
+        root.join("row.cc"),
+        "#include \"row.h\"\nnamespace shop {\nRow::Row(int size) : size_(size) {}\n}\n",
+    )?;
+    let (code, card) = ask(&root, &["show", "Row"])?;
+    assert_eq!(code, Some(0), "{card}");
+    assert!(card.starts_with("row.h:2"), "{card}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Nested types of one name have their own members only.
 #[test]
 fn nested_types_of_one_name_keep_their_members() -> Result<(), Box<dyn Error>> {

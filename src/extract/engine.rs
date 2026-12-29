@@ -7334,6 +7334,8 @@ fn top_level_byte(text: &str, wanted: u8) -> Option<usize> {
         }
         match byte {
             b'(' | b'[' | b'{' | b'<' => depth += 1,
+            // `(String) -> String`, `row => row.id`
+            b'>' if index > 0 && matches!(text.as_bytes()[index - 1], b'-' | b'=') => {}
             b')' | b']' | b'}' | b'>' => depth -= 1,
             _ if byte == wanted && depth == 0 => return Some(index),
             _ => {}

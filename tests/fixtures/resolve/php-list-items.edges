@@ -1,0 +1,4 @@
+Shop.Rows.byIndex -calls?-> Shop.Row.open @13
+Shop.Rows.last -calls?-> Shop.Row.open @14
+Shop.Rows.popped -calls?-> Shop.Cell.open @18
+Shop.Rows.reversed -calls?-> Shop.Row.open @15

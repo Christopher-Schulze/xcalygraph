@@ -341,6 +341,56 @@ fn name_candidate(index: &Index, symbol: &SymbolRecord, seg: &str) -> bool {
     dotted.ends_with(seg) || seg.ends_with(dotted.as_ref())
 }
 
+/// `+ setValue:for:` of `+ (void)setValue:(NSString *)value for:(int)key`.
+fn selector(signature: &str) -> String {
+    let mut depth = 0_usize;
+    let mut plain = String::with_capacity(signature.len());
+    for ch in signature.chars() {
+        depth += usize::from(ch == '(');
+        if depth == 0 {
+            plain.push(ch);
+        } else if ch == ')' {
+            depth -= 1;
+            plain.push(' ');
+        }
+    }
+    let mark = plain.chars().next().unwrap_or_default();
+    let labels: Vec<&str> = plain
+        .split_whitespace()
+        .filter(|word| word.ends_with(':'))
+        .collect();
+    if labels.is_empty() {
+        let name = plain.trim_start_matches(['+', '-', ' ']);
+        return format!("{mark} {}", name.split([' ', ';']).next().unwrap_or(name));
+    }
+    format!("{mark} {}", labels.concat())
+}
+
+/// Without the methods that an `@interface` declares and the `@implementation` writes again.
+pub fn written_methods(index: &Index, members: &mut Vec<u32>) {
+    let shape = |node: u32| match index.node(node) {
+        Node::Symbol(symbol)
+            if symbol.kind() == SymKind::Method
+                && index.file_of(node).file_type() == Some(FileType::ObjC) =>
+        {
+            let declared = symbol.flags & crate::domain::facts::FLAG_DECLARATION != 0;
+            Some((declared, selector(index.string(symbol.signature))))
+        }
+        _ => None,
+    };
+    let shapes: Vec<_> = members.iter().map(|&node| shape(node)).collect();
+    let written: std::collections::HashSet<&str> = shapes
+        .iter()
+        .flatten()
+        .filter(|(declared, _)| !declared)
+        .map(|(_, selector)| selector.as_str())
+        .collect();
+    let mut entries = shapes.iter();
+    members.retain(|_| {
+        !matches!(entries.next(), Some(Some((true, selector))) if written.contains(selector.as_str()))
+    });
+}
+
 /// Among same-named matches, non-test symbols win.
 /// `const Slice&,int` of `int Find(const Slice& key, int limit = 1) const`.
 fn parameter_types(signature: &str) -> Option<String> {
@@ -380,8 +430,21 @@ fn prefer_definitions(index: &Index, found: Vec<u32>) -> Vec<u32> {
         .map(canonical)
         .collect();
     kept.retain(|&node| match index.node(node) {
-        Node::Symbol(symbol) if symbol.parent != u32::MAX => {
-            !classes.contains(&canonical(symbol.parent))
+        Node::Symbol(symbol)
+            if symbol.parent != u32::MAX && classes.contains(&canonical(symbol.parent)) =>
+        {
+            false
+        }
+        // `Row::Row(int size)` outside of the class
+        Node::Symbol(symbol)
+            if !classes.is_empty()
+                && symbol.kind().is_callable()
+                && index.file_of(node).file_type() == Some(FileType::Cpp) =>
+        {
+            let qualified = index.qualified(symbol);
+            let mut parts = qualified.rsplit("::");
+            let name = parts.next();
+            name.is_none() || name != parts.next()
         }
         _ => true,
     });
@@ -396,7 +459,12 @@ fn prefer_definitions(index: &Index, found: Vec<u32>) -> Vec<u32> {
             if !matches!(kind, Some(FileType::C | FileType::Cpp | FileType::ObjC)) {
                 return None;
             }
-            let types = parameter_types(index.string(symbol.signature))?;
+            let signature = index.string(symbol.signature);
+            let types = if kind == Some(FileType::ObjC) && signature.starts_with(['+', '-']) {
+                selector(signature)
+            } else {
+                parameter_types(signature)?
+            };
             let declared = symbol.flags & crate::domain::facts::FLAG_DECLARATION != 0;
             Some((declared, index.label(node).into_owned(), types))
         })

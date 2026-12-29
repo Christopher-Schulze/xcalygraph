@@ -1,0 +1,3 @@
+file:shop/types.py -imports-> file:shop/rows.py @4
+shop.types.Address -uses-> shop.rows.Url @6
+shop.types.Target -uses-> shop.rows.Proxy @7

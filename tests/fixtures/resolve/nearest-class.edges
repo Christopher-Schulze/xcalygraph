@@ -1,0 +1,5 @@
+shop.Outer -uses-> shop.Cell @12
+shop.Outer.Inner -uses-> shop.Row @19
+shop.Outer.Inner.run -calls-> shop.Outer.Inner.load @25
+shop.Outer.Inner.run -calls-> shop.Outer.far @26
+shop.Outer.Inner.run -calls-> shop.Row.open @24

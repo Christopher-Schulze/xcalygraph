@@ -632,19 +632,23 @@ impl<'t> Words<'t> {
             path.push('.');
             index += 1;
         }
-        if made {
-            // `new Row()` alone is a binding of the grammar.
-            if !path.contains("().") {
-                return None;
-            }
-            path.insert_str(0, "new ");
-        }
         // `using (var row = Open())`
         let used = (4..=6).any(|steps| {
             start
                 .checked_sub(steps)
                 .is_some_and(|at| self.at(at) == "(" && at > 0 && self.at(at - 1) == "using")
         });
+        if made {
+            // `new Row()` alone is a binding of the grammar, except in `using (..)`.
+            if !path.contains("().") {
+                let single = used && self.at(index) == ")";
+                return path
+                    .strip_suffix("()")
+                    .filter(|_| single)
+                    .map(|name| (type_name(name), false));
+            }
+            path.insert_str(0, "new ");
+        }
         let end = match self.at(index) {
             ")" if used => ";",
             end => end,
@@ -689,7 +693,9 @@ impl<'t> Words<'t> {
                 Some((type_name(element), false))
             }
             ";" if path.ends_with("()") => Some((path, false)),
-            ";" if path.contains('.') => Some((format!("{}{path}", facts::TYPEOF_PREFIX), false)),
+            ";" if path.contains('.') || !matches!(&*path, "default" | "null" | "this") => {
+                Some((format!("{}{path}", facts::TYPEOF_PREFIX), false))
+            }
             _ => None,
         }
     }

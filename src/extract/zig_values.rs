@@ -258,7 +258,7 @@ fn innermost(reaches: &[Reach], byte: usize) -> Option<Owner> {
 fn type_functions(facts: &mut Facts) {
     for index in 0..facts.symbols.len() {
         let symbol = &facts.symbols[index];
-        if symbol.kind() == SymKind::Fn && symbol.signature.ends_with(") type") {
+        if symbol.kind().is_callable() && symbol.signature.ends_with(") type") {
             facts.symbols[index].kind = Some(SymKind::Struct);
         }
         let Some(parent) = facts.symbols[index].parent else {
