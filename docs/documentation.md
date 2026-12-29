@@ -1068,7 +1068,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-29 with extraction 364 and resolution 312. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-29 with extraction 366 and resolution 312. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1096,7 +1096,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | go | cobra | 619/619 | 2533/0 | 1/0 | 6 | 63 |
 | go | sqlc | 6035/6035 | 11018/0 | 676/0 | 98 | 852 |
 | java | gson | 2857/2862 | 7828/0 | 211/30 | 510 | 305 |
-| java | guice † | 6876/6896 | 14647/0 | 4303/17 | 2397 | 752 |
+| java | guice † | 6876/6896 | 14655/0 | 4274/17 | 2398 | 752 |
 | javascript | axios | 192/201 | 723/0 | 0/0 | 298 | 511 |
 | javascript | express | 63/64 | 92/0 | 1/0 | 528 | 187 |
 | jinja | ansible-role-mysql † | 65/65 | 61/0 | 6/0 | 0 | 37 |

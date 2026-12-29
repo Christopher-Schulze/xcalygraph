@@ -143,6 +143,8 @@ struct Index<'a> {
     /// First global symbol id of each file.
     base: Vec<u32>,
     symbols: Vec<GraphSymbol>,
+    /// Tells one index from the next for what a thread remembers.
+    generation: u64,
     /// The file-based routes, per application.
     applications: Vec<routes::Application<'a>>,
     /// Physical interface declaration to the first declaration of its verified group.
@@ -272,6 +274,17 @@ struct Index<'a> {
     supertypes: HashMap<u32, Ids>,
     /// Name of a type to the Dart extensions `extension X on Type`.
     dart_extensions: HashMap<&'a str, Ids>,
+    /// The names of the extension methods of C#.
+    #[cfg(any(
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-kotlin",
+        feature = "lang-scala",
+        feature = "lang-groovy"
+    ))]
+    csharp_extensions: std::sync::OnceLock<HashSet<Name>>,
+    /// Where the files of the packages of Dart stand.
+    dart_libraries: std::sync::OnceLock<imports::DartLibraries<'a>>,
     /// .NET `global using` directives with their file: visible in every file of the language.
     global_usings: Vec<(u32, &'a facts::Import)>,
     /// Each `Module` of VB.NET, whose members need no qualifier.
@@ -1044,7 +1057,17 @@ impl<'a> Index<'a> {
             field_names: HashSet::default(),
             implementations: HashMap::default(),
             supertypes: HashMap::default(),
+            generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dart_extensions: HashMap::default(),
+            #[cfg(any(
+                feature = "lang-java",
+                feature = "lang-csharp",
+                feature = "lang-kotlin",
+                feature = "lang-scala",
+                feature = "lang-groovy"
+            ))]
+            csharp_extensions: std::sync::OnceLock::new(),
+            dart_libraries: std::sync::OnceLock::new(),
             global_usings: Vec::new(),
             vb_modules: Vec::new(),
             vb_spellings: HashMap::default(),
@@ -1823,46 +1846,9 @@ impl<'a> Index<'a> {
         let target = match spec.strip_prefix("package:") {
             Some(rest) => {
                 let (package, path) = rest.split_once('/').unwrap_or((rest, ""));
-                // The package root from the `pubspec.yaml` naming it, else a unique `lib/` match.
-                let named = self
-                    .input
-                    .files
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, record)| {
-                        let is_pubspec =
-                            record.path == "pubspec.yaml" || record.path.ends_with("/pubspec.yaml");
-                        let manifest = is_pubspec
-                            .then(|| self.facts(index as u32)?.manifest.as_ref())
-                            .flatten()?;
-                        (manifest.module.as_deref() == Some(package)).then(|| {
-                            let dir = modules::parent_dir(&record.path);
-                            if dir.is_empty() {
-                                format!("lib/{path}")
-                            } else {
-                                format!("{dir}/lib/{path}")
-                            }
-                        })
-                    });
-                if let Some(found) =
-                    named.and_then(|named| self.path_index.get(named.as_str()).copied())
-                {
-                    return Some(found).filter(|&found| found != file);
-                }
-                let wanted = format!("lib/{path}");
-                let found: Ids = self
-                    .input
-                    .files
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, record)| {
-                        record.path == wanted || record.path.ends_with(&format!("/{wanted}"))
-                    })
-                    .map(|(index, _)| index as u32)
-                    .collect();
-                match found.as_slice() {
-                    [only] => Some(*only),
-                    _ => {
+                match self.dart_library(package, path) {
+                    Some(found) => Some(found),
+                    None => {
                         imports.externals.push(package.to_owned());
                         None
                     }
@@ -8714,16 +8700,22 @@ impl<'a> Index<'a> {
         header
     }
 
+    /// [`parameter_count`] of a method.
+    fn parameters_of(&self, method: u32) -> ParameterCount {
+        known::declared(&PARAMETER_COUNTS, self.generation, method, || {
+            parameter_count(self.header(method), &self.symbols[method as usize].name)
+        })
+    }
+
     /// Whether the parameters of a method take this many arguments, as far as it shows them.
     fn takes_count(&self, method: u32, arity: u8) -> bool {
-        let symbol = &self.symbols[method as usize];
         let count = usize::from(arity);
         arity == facts::NO_ARITY
-            || parameter_count(self.header(method), &symbol.name).is_none_or(
-                |(required, total, variadic)| {
+            || self
+                .parameters_of(method)
+                .is_none_or(|(required, total, variadic)| {
                     (required..=total).contains(&count) || variadic && count + 1 >= required
-                },
-            )
+                })
     }
 
     /// Overload selection by argument count: the single candidate accepting `arity` is exact;
@@ -10860,10 +10852,26 @@ impl Drop for DepthGuard {
 
 thread_local! {
     /// See `Index::resolve_type`.
+    /// `parameter_count` of the headers of methods.
+    static PARAMETER_COUNTS: std::cell::RefCell<known::Declared<ParameterCount>> =
+        std::cell::RefCell::default();
+    static TYPE_PARAMETER_COUNTS: std::cell::RefCell<known::Declared<usize>> =
+        std::cell::RefCell::default();
+    /// The methods of the classes above, by one below (`overloads.rs`).
+    static METHODS_ABOVE: std::cell::RefCell<HashMap<u32, std::rc::Rc<[u32]>>> =
+        std::cell::RefCell::default();
+    /// Namespaces of .NET by how a file writes them.
+    static NAMESPACES: std::cell::RefCell<known::Texts<Option<u32>>> =
+        std::cell::RefCell::default();
     static NAMED_TYPES: std::cell::RefCell<known::Texts<Option<(Ids, Confidence)>>> =
         std::cell::RefCell::default();
 }
 
+/// How many indexes this process has built; the first is 1, as 0 is nothing remembered.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Required and all parameters of a method and whether the last takes any number.
+type ParameterCount = Option<(usize, usize, bool)>;
 /// See `Index::bound_type`.
 type BoundType = Option<Option<(Ids, Confidence)>>;
 /// File, binding and scope.
@@ -10902,6 +10910,8 @@ impl Drop for FileMemory {
         RESOLVING.set(false);
         known::clear(&BOUND_TYPES);
         NAMED_TYPES.with_borrow_mut(HashMap::clear);
+        NAMESPACES.with_borrow_mut(HashMap::clear);
+        METHODS_ABOVE.with_borrow_mut(HashMap::clear);
         #[cfg(feature = "lang-typescript")]
         known::clear(&BOUND_NARROWINGS);
         python_types::forget();
@@ -11583,8 +11593,7 @@ fn heading_slug(title: &str) -> String {
 /// one, `class Store` none.
 fn type_parameter_count(signature: &str, name: &str) -> usize {
     let bytes = signature.as_bytes();
-    let Some(start) = signature
-        .match_indices(name)
+    let Some(start) = crate::domain::places::places(signature, name)
         .map(|(position, _)| position)
         .find(|&position| {
             let before = position == 0
@@ -11653,8 +11662,7 @@ fn parameter_count_with_keyword_boundary(
     // `Row` of `public RowSet Row(int size)` is the second one.
     let whole =
         |position: usize| (position == 0 || !word(position - 1)) && !word(position + name.len());
-    let start = signature
-        .match_indices(name)
+    let start = crate::domain::places::places(signature, name)
         .map(|(position, _)| position)
         .find(|&position| whole(position))?;
     let mut rest = signature[start + name.len()..].trim_start();
@@ -11748,9 +11756,8 @@ fn unique(candidates: &[u32], is_test: impl Fn(u32) -> bool) -> Option<u32> {
 /// A clipped or complex generic header cannot prove that a type name is not shadowed.
 fn typescript_generic_parameter_may_shadow(symbol: &facts::Symbol, name: &str) -> bool {
     let signature = symbol.signature.as_ref();
-    let Some((position, _)) = signature
-        .match_indices(&*symbol.name)
-        .find(|(position, _)| {
+    let Some((position, _)) =
+        crate::domain::places::places(signature, &symbol.name).find(|(position, _)| {
             let before = signature[..*position].chars().next_back();
             let after = signature[*position + symbol.name.len()..].chars().next();
             let identifier = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
@@ -12348,7 +12355,7 @@ pub(crate) mod tests;
 fn has_word(text: &str, word: &str) -> bool {
     let extends = |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
     !word.is_empty()
-        && text.match_indices(word).any(|(start, _)| {
+        && crate::domain::places::places(text, word).any(|(start, _)| {
             !extends(text[..start].chars().next_back())
                 && !extends(text[start + word.len()..].chars().next())
         })

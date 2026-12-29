@@ -44,10 +44,7 @@ pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
     let tokens: Vec<Token> = Lexer::new(code.as_bytes())
         .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
         .collect();
-    let words = Words(TokenText {
-        text: &code,
-        tokens,
-    });
+    let words = Words(TokenText::new(&code, tokens));
     type_functions(facts);
     let scopes = Scopes::new(spans);
     words.functions(spans, facts);

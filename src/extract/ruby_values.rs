@@ -231,10 +231,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
         .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
         .collect();
     let mut words = Words {
-        words: TokenText {
-            text: source,
-            tokens,
-        },
+        words: TokenText::new(source, tokens),
         blocks: Vec::new(),
         inside: Vec::new(),
         ends: Ends::default(),

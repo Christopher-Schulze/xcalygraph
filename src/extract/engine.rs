@@ -6921,7 +6921,7 @@ pub(in crate::extract) fn compact_patterns(
         return signature.to_owned();
     }
     // Behind the bracket of the declared name, a whole word: `'pay-all'(` of Erlang is quoted.
-    let open = signature.match_indices(name).find_map(|(start, _)| {
+    let open = crate::domain::places::places(signature, name).find_map(|(start, _)| {
         let whole = !signature[..start].ends_with(|ch: char| ch.is_alphanumeric() || ch == '_');
         let rest = &signature[start + name.len()..];
         let list = rest.strip_prefix('\'').unwrap_or(rest).strip_prefix('(')?;
@@ -7097,8 +7097,7 @@ fn compact_signature(
     }
     // The declared name, not a type that contains it: a whole word followed by `(` or `<`.
     let bytes = signature.as_bytes();
-    let Some(name_end) = signature
-        .match_indices(name)
+    let Some(name_end) = crate::domain::places::places(signature, name)
         .map(|(start, _)| (start, start + name.len()))
         .find(|&(start, end)| {
             (start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_'))

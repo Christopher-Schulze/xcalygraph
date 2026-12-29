@@ -40,7 +40,7 @@ pub(super) fn header<'a>(definition: &Definition<'a>) -> &'a str {
     let text = definition.text;
     let word =
         |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '@');
-    text.match_indices(definition.name)
+    crate::domain::places::places(text, definition.name)
         .find(|(start, name)| {
             !word(text[..*start].chars().next_back())
                 && !word(text[start + name.len()..].chars().next())

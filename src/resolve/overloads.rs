@@ -10,6 +10,12 @@ use crate::extract::call_arguments::{
     csharp_receiver, csharp_type, jvm_type, kotlin_form, number_type,
 };
 
+thread_local! {
+    /// The parameters of a method of Java by number, and whether the last takes any number.
+    static LISTS: std::cell::RefCell<super::known::Declared<Option<(usize, bool)>>> =
+        std::cell::RefCell::default();
+}
+
 /// What is known of an argument.
 #[derive(Clone, Copy, PartialEq)]
 enum Argument<'t> {
@@ -447,7 +453,8 @@ impl Index<'_> {
             // Java chooses among the methods of the class and of all above it.
             let mut all: Vec<Taking<'_>> = Vec::new();
             if self.file_type(file) == Some(FileType::Java) && !fitting.is_empty() {
-                let above = self.methods_above(first, &group).into_iter();
+                let above = self.methods_above(first);
+                let above = above.iter().copied();
                 let above = above.filter(|&method| self.takes(method, reference.arity));
                 all.extend(above.filter_map(|method| {
                     self.fit(file, imports, reference, &arguments, &names, method)
@@ -620,15 +627,27 @@ impl Index<'_> {
 
     /// The methods of the name of one in the classes above its own, without those that a method
     /// below overrides.
-    fn methods_above(&self, method: u32, own: &[u32]) -> Vec<u32> {
+    fn methods_above(&self, method: u32) -> std::rc::Rc<[u32]> {
+        if let Some(known) = super::METHODS_ABOVE.with_borrow(|known| known.get(&method).cloned()) {
+            return known;
+        }
+        let found: std::rc::Rc<[u32]> = self.find_methods_above(method).into();
+        super::METHODS_ABOVE.with_borrow_mut(|known| {
+            known.insert(method, std::rc::Rc::clone(&found));
+        });
+        found
+    }
+
+    fn find_methods_above(&self, method: u32) -> Vec<u32> {
         let name = self.symbols[method as usize].name;
         let shape = |method: u32| {
             let list = parameters(self.header(method), &name)?;
             Some(list.into_iter().map(simple).collect::<Vec<_>>())
         };
+        let class = self.symbols[method as usize].parent;
+        let own = self.members_direct(class, name.as_str());
         let mut shapes: super::HashSet<_> = own.iter().map(|&method| shape(method)).collect();
         let mut found = Vec::new();
-        let class = self.symbols[method as usize].parent;
         let mut classes: Vec<u32> = self
             .supertypes
             .get(&class)
@@ -842,27 +861,26 @@ impl Index<'_> {
             self.file_type(self.symbols[symbol as usize].file),
             Some(FileType::CSharp | FileType::Kotlin | FileType::Scala | FileType::Groovy)
         );
-        let header = self.header(symbol);
         if counted {
-            let symbol = &self.symbols[symbol as usize];
+            let signature = &self.symbols[symbol as usize].signature;
             // `store.Save(1)` of `Save(this Store store, int id)`
-            let extension = symbol.signature.contains("(this ");
+            let extension = signature.contains("(this ");
             let arity = usize::from(arity);
-            return super::parameter_count(header, &symbol.name).is_none_or(
-                |(required, total, open)| {
+            return self
+                .parameters_of(symbol)
+                .is_none_or(|(required, total, open)| {
                     arity == usize::from(facts::NO_ARITY)
                         || (required..=total).contains(&arity)
                         || extension && (required..=total).contains(&(arity + 1))
                         || open && arity + 1 >= required
-                },
-            );
+                });
         }
-        let symbol = &self.symbols[symbol as usize];
-        let count = parameters(header, &symbol.name).map(|list| {
-            (
-                list.len(),
-                list.last().is_some_and(|last| last.ends_with("...")),
-            )
+        let count = super::known::declared(&LISTS, self.generation, symbol, || {
+            let name = &self.symbols[symbol as usize].name;
+            parameters(self.header(symbol), name).map(|list| {
+                let open = list.last().is_some_and(|last| last.ends_with("..."));
+                (list.len(), open)
+            })
         });
         count.is_none_or(|(count, open)| {
             arity == facts::NO_ARITY
@@ -955,8 +973,9 @@ impl Index<'_> {
                 return None;
             }
             let above: Vec<Taking<'_>> = self
-                .methods_above(symbol, &[symbol])
-                .into_iter()
+                .methods_above(symbol)
+                .iter()
+                .copied()
                 .filter_map(fit)
                 .collect();
             let candidates: Vec<&Taking<'_>> = above.iter().chain([&own]).collect();
@@ -2225,8 +2244,7 @@ pub(super) fn parameter_list<'t>(
     name: &str,
     colon: bool,
 ) -> Option<Vec<&'t str>> {
-    let open = signature
-        .match_indices(name)
+    let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with(['(', '<', '[']))?;
     let open = open + signature[open..].find('(')?;
@@ -2292,15 +2310,14 @@ fn is_packaged(name: &str) -> bool {
 
 /// The modifiers in front of the name of a type.
 fn before_type<'t>(signature: &'t str, name: &str) -> &'t str {
-    let place = signature.match_indices(name).map(|(at, _)| at);
+    let place = crate::domain::places::places(signature, name).map(|(at, _)| at);
     let mut place = place.filter(|&at| signature[..at].ends_with(' '));
     place.next().map_or("", |at| &signature[..at])
 }
 
 /// The modifiers and the result in front of the name of a method.
 pub(super) fn before_name<'t>(signature: &'t str, name: &str) -> &'t str {
-    signature
-        .match_indices(name)
+    crate::domain::places::places(signature, name)
         .find(|&(at, _)| {
             signature[..at].ends_with([' ', '.'])
                 && signature[at + name.len()..].starts_with(['(', '<'])
@@ -2714,8 +2731,7 @@ fn extended<'t>(signature: &'t str, name: &str) -> Option<&'t str> {
 /// `String...` for a variable number, `Function` for `(Row) -> Unit`; `None` for a signature that
 /// was cut.
 fn colon_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<(&'t str, &'t str)>> {
-    let open = signature
-        .match_indices(name)
+    let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with(['(', '[']))?;
     let open = open + signature[open..].find('(')?;
@@ -2811,8 +2827,7 @@ pub(super) fn simple(name: &str) -> &str {
 /// The names of the parameter types of a method without type arguments, `String...` for the
 /// last of a variable number; `None` for a signature that was cut.
 fn parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
-    let open = signature
-        .match_indices(name)
+    let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with('('))?;
     let mut depth = 0_usize;
@@ -2971,8 +2986,7 @@ pub(super) fn type_variables(signature: &str) -> Vec<&str> {
 /// The names of the parameter types of a C# method in the words of Java, `String...` for
 /// `params string[]`; `None` for a signature that was cut.
 fn csharp_parameters<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
-    let open = signature
-        .match_indices(name)
+    let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with(['(', '<']))?;
     let open = open + signature[open..].find('(')?;
@@ -3043,8 +3057,7 @@ fn constraints(signature: &str) -> Vec<(&str, Vec<&str>)> {
 
 /// The names of the parameters of a C# method; `None` where a long signature lost them.
 fn csharp_names<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
-    let open = signature
-        .match_indices(name)
+    let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with(['(', '<']))?;
     let open = open + signature[open..].find('(')?;
@@ -3065,8 +3078,7 @@ fn csharp_names<'t>(signature: &'t str, name: &str) -> Option<Vec<&'t str>> {
 
 /// The type parameters behind a name: `Send<TRow>(TRow row)`, `class Row<T>`.
 pub(super) fn csharp_variables<'t>(signature: &'t str, name: &str) -> Vec<&'t str> {
-    signature
-        .match_indices(name)
+    crate::domain::places::places(signature, name)
         .find_map(|(at, _)| signature[at + name.len()..].strip_prefix('<'))
         .and_then(|rest| rest.split('>').next())
         .map(|list| {

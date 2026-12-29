@@ -263,10 +263,7 @@ pub fn uses(file_type: FileType, source: &str, field: &str) -> Vec<FieldUse> {
     };
     let tokens = tokens(file_type, source);
     let words = Words {
-        words: TokenText {
-            text: source,
-            tokens,
-        },
+        words: TokenText::new(source, tokens),
         file_type,
     };
     let mut initial = field.chars();

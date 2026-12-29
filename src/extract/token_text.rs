@@ -7,14 +7,27 @@ use crate::domain::facts::Binding;
 
 pub(super) struct TokenText<'t> {
     pub(super) text: &'t str,
-    pub(super) tokens: Vec<Token>,
+    pub(super) tokens: std::rc::Rc<Vec<Token>>,
+    /// The text of each token: the passes ask for it dozens of times.
+    words: Vec<&'t str>,
 }
 
 impl<'t> TokenText<'t> {
+    pub(super) fn new(text: &'t str, tokens: impl Into<std::rc::Rc<Vec<Token>>>) -> Self {
+        let tokens = tokens.into();
+        let words = tokens
+            .iter()
+            .map(|token| &text[token.start as usize..token.end as usize])
+            .collect();
+        Self {
+            text,
+            tokens,
+            words,
+        }
+    }
+
     pub(super) fn at(&self, index: usize) -> &'t str {
-        self.tokens.get(index).map_or("", |token| {
-            &self.text[token.start as usize..token.end as usize]
-        })
+        self.words.get(index).copied().unwrap_or("")
     }
 
     pub(super) fn is_word(&self, index: usize) -> bool {

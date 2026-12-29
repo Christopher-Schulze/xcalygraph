@@ -1,9 +1,9 @@
 //! Types of C# names that no declaration states: `var x = (Row)y`, `var x = store.Open()`,
 //! `foreach (var x in rows)` and the parameters of a lambda. One pass over the tokens of a file.
 
+use super::code_tokens::{Reading, code_tokens};
 use super::constant_reads::Scopes;
 use super::engine::{Spans, type_name};
-use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
 use crate::domain::dotnet_text::gives_its_type;
 use crate::domain::facts::{
@@ -46,13 +46,8 @@ impl<'t> std::ops::Deref for Words<'t> {
 }
 
 pub(super) fn add(path: &str, source: &str, spans: &Spans, facts: &mut Facts) {
-    let tokens: Vec<Token> = Lexer::new(source.as_bytes())
-        .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
-        .collect();
-    let words = Words(TokenText {
-        text: source,
-        tokens,
-    });
+    let tokens = code_tokens(source.as_bytes(), Reading::Plain);
+    let words = Words(TokenText::new(source, tokens));
     if path.ends_with("aml.cs") {
         words.page_elements(&Scopes::new(spans), facts);
     }

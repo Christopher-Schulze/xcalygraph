@@ -3,13 +3,15 @@
 //! of a file serves both extraction paths. The resolver decides which constant a word names; this
 //! pass keeps out every word that may be something else.
 
+use super::code_tokens::{Reading, code_tokens};
 use super::constant_reads::{Found, Reader, Role, is_constant_name};
 use super::declared_parts;
 use super::engine::Spans;
-use super::fast::lexer::{Lexer, Tok, Token};
+use super::fast::lexer::{Tok, Token};
 use crate::domain::facts::Facts;
 use crate::domain::filetype::FileType;
 use crate::domain::hash::FastSet;
+use std::rc::Rc;
 
 /// Words that stand in front of an expression; behind any other word a name is declared
 /// (`int limit`, `val limit`).
@@ -67,40 +69,38 @@ const PATTERN: &[&str] = &["var", "val", "let", "def", "final", "auto"];
 /// Longest declaration head or closure header that is read backwards.
 const HEAD: usize = 64;
 
-fn lexer(file_type: FileType, source: &[u8]) -> Option<Lexer<'_>> {
-    match file_type {
+fn tokens_of(file_type: FileType, source: &[u8]) -> Option<Rc<Vec<Token>>> {
+    let reading = match file_type {
         #[cfg(any(feature = "lang-c", feature = "lang-cpp"))]
-        FileType::C | FileType::Cpp => Some(Lexer::new_c(source)),
+        FileType::C | FileType::Cpp => Reading::C,
         #[cfg(feature = "lang-kotlin")]
-        FileType::Kotlin => Some(Lexer::new_kt(source)),
+        FileType::Kotlin => Reading::Kotlin,
         #[cfg(feature = "lang-swift")]
-        FileType::Swift => Some(Lexer::new_sw(source)),
-        FileType::Php if memchr::memmem::find(source, b"<<<").is_some() => None,
+        FileType::Swift => Reading::Swift,
+        FileType::Php if memchr::memmem::find(source, b"<<<").is_some() => return None,
         FileType::Php | FileType::Java | FileType::CSharp | FileType::Groovy | FileType::Scala => {
-            Some(Lexer::new(source))
+            Reading::Plain
         }
-        FileType::Dart => Some(Lexer::new_dart(source)),
-        _ => None,
-    }
+        FileType::Dart => Reading::Dart,
+        _ => return None,
+    };
+    Some(code_tokens(source, reading))
 }
 
 /// Appends a value reference for each read of a symbol and removes the captured
 /// ones that name a local or a label.
 pub(super) fn add(file_type: FileType, source: &[u8], spans: &Spans, facts: &mut Facts) {
-    let Some(lexer) = lexer(file_type, source) else {
+    let Some(tokens) = tokens_of(file_type, source) else {
         return;
     };
     let Ok(text) = std::str::from_utf8(source) else {
         return;
     };
-    let tokens: Vec<Token> = lexer
-        .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
-        .collect();
     if tokens.iter().any(|token| token.bad) {
         return;
     }
     let tokens = if file_type == FileType::Php {
-        php_code(text, tokens)
+        Rc::new(php_code(text, tokens.to_vec()))
     } else {
         tokens
     };

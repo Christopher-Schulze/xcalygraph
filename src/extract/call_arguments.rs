@@ -193,8 +193,7 @@ impl Texts {
 
     /// The places of a mark in the code of a file.
     fn marks<'t>(&'t self, source: &'t str, mark: &'t str) -> impl Iterator<Item = usize> + 't {
-        source
-            .match_indices(mark)
+        crate::domain::places::places(source, mark)
             .map(|(at, _)| at)
             .filter(move |&at| self.around(at).is_none())
     }
@@ -358,8 +357,7 @@ pub(crate) fn behind_attributes(declaration: &str) -> &str {
 fn list_open(text: &str, name: &str) -> Option<usize> {
     let skipped = text.len() - behind_attributes(text).len();
     let text = &text[skipped..];
-    let (_, end) = text
-        .match_indices(name)
+    let (_, end) = crate::domain::places::places(text, name)
         .map(|(at, _)| (at, at + name.len()))
         .find(|&(at, end)| {
             end > at
@@ -1128,8 +1126,7 @@ fn type_arguments(text: &str, name: &str) -> String {
         return String::new();
     };
     let head = text[..text.len() - inside.len() - 1].trim_end();
-    let from = head
-        .match_indices(name)
+    let from = crate::domain::places::places(head, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| angle(head[at..].trim_start()) == Some(head[at..].trim_start().len()));
     let list = from.map(|from| head[from..].trim());

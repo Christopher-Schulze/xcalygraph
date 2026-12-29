@@ -63,6 +63,42 @@ pub(super) fn text_remembered<V: Clone>(
     answer
 }
 
+/// What the declaration of a symbol says, for all files that one thread resolves of an index.
+pub(super) struct Declared<V> {
+    index: u64,
+    answers: HashMap<u32, V>,
+}
+
+impl<V> Default for Declared<V> {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            answers: HashMap::default(),
+        }
+    }
+}
+
+/// Reads something out of the declaration of a symbol once per thread and index.
+pub(super) fn declared<V: Copy>(
+    known: &'static LocalKey<RefCell<Declared<V>>>,
+    index: u64,
+    symbol: u32,
+    read: impl FnOnce() -> V,
+) -> V {
+    let ready = known.with_borrow_mut(|known| {
+        if known.index != index {
+            known.index = index;
+            known.answers.clear();
+        }
+        known.answers.get(&symbol).copied()
+    });
+    ready.unwrap_or_else(|| {
+        let answer = read();
+        known.with_borrow_mut(|known| known.answers.insert(symbol, answer));
+        answer
+    })
+}
+
 /// Follows a question once. A way back to a question in work leads nowhere, and what it answers
 /// holds only inside that question; an answer that met a depth limit holds only where it stands.
 pub(super) fn remembered<K: Copy + Eq + Hash, V: Clone>(

@@ -13,6 +13,7 @@ use crate::domain::graph::Confidence;
 use crate::domain::name::Name;
 use crate::domain::type_text::{last, list, parts};
 use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Classes above a class that are looked at, and steps from one value to the next.
 const MOST: usize = 24;
@@ -36,6 +37,8 @@ struct Flow {
     receivers: HashMap<u32, Option<String>>,
     /// Where the forms of the arguments of a call stand in the text that holds all.
     forms: Option<HashMap<u32, (usize, usize)>>,
+    /// The classes above a value.
+    above: HashMap<String, Rc<[String]>>,
     /// Local names with the arguments of their types, by their place.
     locals: Option<HashMap<(u32, &'static str), String>>,
 }
@@ -668,7 +671,16 @@ impl Index<'_> {
 
     /// The classes above a value of the project with their arguments, itself first; types of the
     /// platform among them too.
-    fn flow_above(&self, value: &str) -> Vec<String> {
+    fn flow_above(&self, value: &str) -> Rc<[String]> {
+        if let Some(known) = FLOW.with_borrow(|flow| flow.above.get(value).cloned()) {
+            return known;
+        }
+        let found: Rc<[String]> = self.follow_above(value).into();
+        FLOW.with_borrow_mut(|flow| flow.above.insert(value.to_owned(), Rc::clone(&found)));
+        found
+    }
+
+    fn follow_above(&self, value: &str) -> Vec<String> {
         let mut found = vec![value.to_owned()];
         let mut at = 0;
         while at < found.len() && found.len() < MOST {
@@ -710,8 +722,8 @@ impl Index<'_> {
     /// The methods or the field `name` of a value, and the value of the class that has them.
     fn flow_members(&self, value: &str, name: &str) -> Option<(String, Ids)> {
         let value = dart_flow::awaited(value, name);
-        self.flow_above(value).into_iter().find_map(|above| {
-            let class = class_of(&above)?;
+        self.flow_above(value).iter().find_map(|above| {
+            let class = class_of(above)?;
             let file = self.symbols[class as usize].file;
             // An extension of Dart adds its methods to the class.
             let mut members = if self.file_type(file) == Some(FileType::Dart) {
@@ -721,7 +733,7 @@ impl Index<'_> {
             };
             members.retain(|&mut member| self.symbols[member as usize].kind.is_callable());
             let field = self.field_types.contains_key(&(class, name));
-            (field || !members.is_empty()).then_some((above, members))
+            (field || !members.is_empty()).then(|| (above.clone(), members))
         })
     }
 
@@ -739,16 +751,16 @@ impl Index<'_> {
             let part = name.strip_prefix("Item")?.parse::<usize>().ok()?;
             return tuple_part(value, part.checked_sub(1)?);
         }
-        for above in self.flow_above(value) {
-            let Some(class) = class_of(&above) else {
-                if let Some(found) = platform_member(&above, name, false) {
+        for above in &*self.flow_above(value) {
+            let Some(class) = class_of(above) else {
+                if let Some(found) = platform_member(above, name, false) {
                     return Some(found);
                 }
                 continue;
             };
             let record = &self.symbols[class as usize];
             let place = (record.file, Some(class - self.base[record.file as usize]));
-            let variables = self.flow_bound(class, &above);
+            let variables = self.flow_bound(class, above);
             if let Some(written) = self.written_field(class, name) {
                 return self.flow_type(place, written, &variables, 0);
             }
@@ -759,7 +771,7 @@ impl Index<'_> {
                 return self.flow_type(place, written, &variables, 0);
             }
             if record.kind == SymKind::Enum && !self.members_direct(class, name).is_empty() {
-                return Some(above);
+                return Some(above.clone());
             }
         }
         None
@@ -921,8 +933,8 @@ impl Index<'_> {
             return;
         }
         let class = self.flow_type((file, None), head, &Vec::new(), 0);
-        for above in self.flow_above(value) {
-            let (given, arguments) = parts(&above);
+        for above in &*self.flow_above(value) {
+            let (given, arguments) = parts(above);
             let same = class.as_deref() == Some(given)
                 || is_list(simple(head)) && is_list(given) && wanted.len() == 1;
             if same && arguments.len() == wanted.len() {
@@ -1372,9 +1384,9 @@ impl Index<'_> {
             return self.flow_type(home, written, &variables, 0);
         }
         // The one method without a body that an interface has or takes over.
-        for above in self.flow_above(function) {
-            let Some(class) = class_of(&above) else {
-                if let Some(found) = function_parameter(&above, place) {
+        for above in &*self.flow_above(function) {
+            let Some(class) = class_of(above) else {
+                if let Some(found) = function_parameter(above, place) {
                     return Some(found);
                 }
                 continue;
@@ -1403,7 +1415,7 @@ impl Index<'_> {
             let record = &self.symbols[method as usize];
             let list = super::overloads::parameter_list(self.header(method), &record.name, false)?;
             let written = super::overloads::written_type(list.get(place)?, false);
-            let variables = self.flow_bound(class, &above);
+            let variables = self.flow_bound(class, above);
             let home = (record.file, Some(method - self.base[record.file as usize]));
             return self.flow_type(home, written, &variables, 0);
         }
@@ -1529,7 +1541,7 @@ impl Index<'_> {
 
 /// The types that a class of Java or C# states above itself, with their arguments.
 fn stated_above<'t>(signature: &'t str, name: &str) -> Vec<&'t str> {
-    let Some((at, _)) = signature.match_indices(name).find(|&(at, _)| {
+    let Some((at, _)) = crate::domain::places::places(signature, name).find(|&(at, _)| {
         let word = |ch: char| ch.is_alphanumeric() || ch == '_';
         !signature[..at].ends_with(word) && !signature[at + name.len()..].starts_with(word)
     }) else {

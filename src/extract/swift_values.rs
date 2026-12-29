@@ -2,9 +2,10 @@
 //! parameters of a closure over a collection, and members named without their type
 //! (`self = .long(name)`, `show(.short)`), recorded with the place that tells the type.
 
+use super::code_tokens::{Reading, code_tokens};
 use super::constant_reads::Scopes;
 use super::engine::{self, Spans, without_type_arguments};
-use super::fast::lexer::{Lexer, Tok, Token};
+use super::fast::lexer::Tok;
 use super::token_text::TokenText;
 use crate::domain::facts::{
     self, Binding, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind, SourceIdentity,
@@ -149,13 +150,8 @@ fn type_name(text: &str) -> String {
 }
 
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
-    let tokens: Vec<Token> = Lexer::new_sw(source.as_bytes())
-        .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
-        .collect();
-    let words = Words::new(TokenText {
-        text: source,
-        tokens,
-    });
+    let tokens = code_tokens(source.as_bytes(), Reading::Swift);
+    let words = Words::new(TokenText::new(source, tokens));
     // "`operator`" is declared and `.operator` used.
     for symbol in &mut facts.symbols {
         if symbol.name.starts_with('`') {
@@ -1252,10 +1248,12 @@ impl<'t> Words<'t> {
         if nothing || !asks(mark) && (self.at(mark) != ":" || labels(mark)) {
             return None;
         }
+        /// Longer than a condition that anybody writes; a chain of thousands is read once each.
+        const FARTHEST: usize = 256;
         let mut asked = asks(mark);
         let mut at = mark;
-        while at > 0 {
-            at -= 1;
+        for _ in 0..FARTHEST {
+            at = at.checked_sub(1)?;
             let compares = |at: usize| {
                 self.at(at + 1) == "=" && self.joined(at)
                     || at > 0

@@ -7,6 +7,13 @@ use super::*;
 /// Zig names that lead to other names; longer chains are a cycle.
 const ZIG_ALIASES: usize = 8;
 
+/// The packages of Dart by their name and every file by its path below a `lib/`.
+#[derive(Default)]
+pub(super) struct DartLibraries<'a> {
+    packages: HashMap<&'a str, &'a str>,
+    files: HashMap<&'a str, Ids>,
+}
+
 impl<'a> Index<'a> {
     /// `require` and `require_relative`: `.rb` files relative to the file, the root and `lib/`;
     /// gems outside the root are external.
@@ -933,6 +940,50 @@ impl<'a> Index<'a> {
             Outcome::Unresolved
         } else {
             pick(&own, Confidence::Exact)
+        }
+    }
+
+    /// The file of `package:shop/src/row.dart`: below the `pubspec.yaml` that names the package,
+    /// else the only `lib/src/row.dart`.
+    pub(super) fn dart_library(&self, package: &str, path: &str) -> Option<u32> {
+        let libraries = self.dart_libraries.get_or_init(|| {
+            let mut found = DartLibraries::default();
+            for (index, record) in self.input.files.iter().enumerate() {
+                let index = index as u32;
+                let record_path = record.path.as_str();
+                if record_path == "pubspec.yaml" || record_path.ends_with("/pubspec.yaml") {
+                    let named = self
+                        .facts(index)
+                        .and_then(|facts| facts.manifest.as_ref())
+                        .and_then(|manifest| manifest.module.as_deref());
+                    if let Some(named) = named {
+                        let folder = super::modules::parent_dir(record_path);
+                        found.packages.entry(named).or_insert(folder);
+                    }
+                }
+                let below = record_path
+                    .match_indices("lib/")
+                    .filter(|&(at, _)| at == 0 || record_path.as_bytes()[at - 1] == b'/');
+                for (at, lib) in below {
+                    let inside = &record_path[at + lib.len()..];
+                    found.files.entry(inside).or_default().push(index);
+                }
+            }
+            found
+        });
+        if let Some(folder) = libraries.packages.get(package) {
+            let named = if folder.is_empty() {
+                format!("lib/{path}")
+            } else {
+                format!("{folder}/lib/{path}")
+            };
+            if let Some(&found) = self.path_index.get(named.as_str()) {
+                return Some(found);
+            }
+        }
+        match libraries.files.get(path)?.as_slice() {
+            [only] => Some(*only),
+            _ => None,
         }
     }
 

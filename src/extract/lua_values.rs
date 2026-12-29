@@ -140,7 +140,7 @@ impl<'t> Values<'t> {
             .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
             .collect();
         let mut values = Values {
-            words: TokenText { text, tokens },
+            words: TokenText::new(text, tokens),
             ends: FastMap::default(),
             opens: FastMap::default(),
             bounds: FastMap::default(),

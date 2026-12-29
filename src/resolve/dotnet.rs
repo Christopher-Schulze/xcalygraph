@@ -59,8 +59,7 @@ fn lambda_type<'t>(
     argument: usize,
     parameter: usize,
 ) -> Option<&'t str> {
-    let open = signature
-        .match_indices(name)
+    let open = crate::domain::places::places(signature, name)
         .map(|(at, _)| at + name.len())
         .find(|&at| signature[at..].starts_with(['(', '<']))?;
     let open = open + signature[open..].find('(')?;
@@ -93,15 +92,26 @@ impl Index<'_> {
         feature = "lang-scala",
         feature = "lang-groovy"
     ))]
-    pub(super) fn extends_a_class(&self, name: &str) -> bool {
-        let named = self.by_name.get(name).into_iter().flatten();
-        let mut signatures = named.map(|&method| &self.symbols[method as usize].signature);
-        signatures.any(|signature| signature.contains("(this "))
+    pub(super) fn extends_a_class(&self, name: &crate::domain::name::Name) -> bool {
+        let names = self.csharp_extensions.get_or_init(|| {
+            let methods = self.symbols.iter().filter(|symbol| {
+                symbol.kind == SymKind::Method && symbol.signature.contains("(this ")
+            });
+            methods.map(|symbol| symbol.name).collect()
+        });
+        names.contains(name)
     }
 
     pub(super) fn type_parameter_count(&self, class: u32) -> usize {
-        let class = &self.symbols[class as usize];
-        super::type_parameter_count(&class.signature, &class.name)
+        super::known::declared(
+            &super::TYPE_PARAMETER_COUNTS,
+            self.generation,
+            class,
+            || {
+                let class = &self.symbols[class as usize];
+                super::type_parameter_count(&class.signature, &class.name)
+            },
+        )
     }
 
     /// Whether `Handler<A>` and `Handler<A, B>` both remain for a name.
@@ -367,6 +377,16 @@ impl Index<'_> {
 
     /// The namespace `written` as a file sees it: `Web.Store` in `Shop.Tests` is `Shop.Web.Store`.
     pub(super) fn namespace(&self, file: u32, written: &str) -> Option<u32> {
+        // Every qualified name of C# asks: `row.Count` for a namespace `row`.
+        if !super::jvm::is_dotnet(self.file_type(file)) || !super::RESOLVING.get() {
+            return self.find_namespace(file, written);
+        }
+        super::known::text_remembered(&super::NAMESPACES, (file, 0), written, || {
+            self.find_namespace(file, written)
+        })
+    }
+
+    fn find_namespace(&self, file: u32, written: &str) -> Option<u32> {
         let file_type = self.file_type(file);
         let get = |name: &str| {
             self.modules

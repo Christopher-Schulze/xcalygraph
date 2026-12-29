@@ -30,7 +30,7 @@ impl<'t> std::ops::Deref for Words<'t> {
 
 impl<'t> Words<'t> {
     fn new(text: &'t str, tokens: Vec<Token>) -> Self {
-        let inner = TokenText { text, tokens };
+        let inner = TokenText::new(text, tokens);
         let mut partners = vec![None; inner.tokens.len()];
         let mut open: Vec<usize> = Vec::new();
         for at in 0..partners.len() {

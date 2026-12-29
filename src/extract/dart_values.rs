@@ -2,9 +2,9 @@
 //! rows)`, closures over a collection; the declared types of fields; and calls in a cascade
 //! (`row..open()..sell(1)`), which the grammar query does not reach.
 
+use super::code_tokens::{Reading, code_tokens};
 use super::constant_reads::Scopes;
 use super::engine::{Spans, type_name};
-use super::fast::lexer::{Lexer, Tok, Token};
 use super::token_text::TokenText;
 use crate::domain::facts::{
     self, Binding, Facts, FieldName, Fields, NO_ARITY, Ref, RefKind, SourceIdentity,
@@ -52,13 +52,8 @@ impl<'t> std::ops::Deref for Words<'t> {
 }
 
 pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
-    let tokens: Vec<Token> = Lexer::new_dart(source.as_bytes())
-        .filter(|token| !matches!(token.kind, Tok::LineComment | Tok::BlockComment))
-        .collect();
-    let words = Words(TokenText {
-        text: source,
-        tokens,
-    });
+    let tokens = code_tokens(source.as_bytes(), Reading::Dart);
+    let words = Words(TokenText::new(source, tokens));
     words.combinators(facts);
     words.named_constructors(facts);
     words.aliased_types(facts);
