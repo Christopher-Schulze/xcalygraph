@@ -117,7 +117,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 321;
+pub const RESOLVE_VERSION: u32 = 322;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4029,6 +4029,9 @@ impl<'a> Index<'a> {
                         None if known => outcome = Outcome::External,
                         None => {}
                     }
+                }
+                if let Some(chosen) = self.cpp_overload(file, imports, reference, &outcome) {
+                    outcome = chosen;
                 }
             }
             if file_type == Some(FileType::VbNet)

@@ -403,7 +403,7 @@ impl Index<'_> {
 
     /// Owner name without template arguments: `SkipList<Key, C>::Iterator` and
     /// `SkipList::Iterator` are the same nested owner for declaration/definition pairing.
-    fn normalized_owner(owner: &str) -> String {
+    pub(super) fn normalized_owner(owner: &str) -> String {
         let mut out = String::with_capacity(owner.len());
         let mut depth = 0usize;
         for ch in owner.chars() {

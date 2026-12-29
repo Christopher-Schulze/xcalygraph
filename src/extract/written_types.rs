@@ -175,22 +175,27 @@ pub(super) fn add_lambdas(source: &str, texts: &Texts, spans: &Spans, facts: &mu
                 }
             }
             b'-' if bytes.get(at + 1) == Some(&b'>') => {
-                if let Some(call) = open.last().filter(|open| !open.callee.is_empty()) {
-                    for (place, start) in parameters(source, at).into_iter().enumerate() {
+                let names = parameters(source, at);
+                let call = open.last().filter(|open| !open.callee.is_empty());
+                // `(Handler<Row>) row -> ..` and `Handler<Row> run = row -> ..` state the type.
+                let taker = names
+                    .first()
+                    .and_then(|&first| stated_function(&source[..first]))
+                    .map(|written| format!("={written},{}0", facts::STEP_CLOSURE_PARAMETER))
+                    .or_else(|| {
+                        let step = facts::STEP_CLOSURE_PARAMETER;
+                        call.map(|call| format!("{},{step}{}", call.callee, call.arguments))
+                    });
+                if let Some(taker) = taker {
+                    for (place, start) in names.into_iter().enumerate() {
                         let end = source[start..]
                             .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
                             .map_or(source.len(), |end| start + end);
                         found.push(Binding {
                             scope: scopes.at(start),
                             name: source[start..end].into(),
-                            type_name: format!(
-                                "{}{},{}{}x{place}",
-                                facts::CHAIN_QUALIFIER_PREFIX,
-                                call.callee,
-                                facts::STEP_CLOSURE_PARAMETER,
-                                call.arguments,
-                            )
-                            .into(),
+                            type_name: format!("{}{taker}x{place}", facts::CHAIN_QUALIFIER_PREFIX)
+                                .into(),
                             line,
                             visibility: Some(at as u32 + 2..u32::MAX),
                             value_byte: start as u32,
@@ -206,6 +211,48 @@ pub(super) fn add_lambdas(source: &str, texts: &Texts, spans: &Spans, facts: &mu
     }
     finish(&mut found, 0, bytes.len());
     facts.bindings.extend(found);
+}
+
+/// The type of the function that a lambda behind `before` is: of the cast in front of it or of the
+/// variable that it is given to.
+fn stated_function(before: &str) -> Option<&str> {
+    let before = before.trim_end();
+    // `(a, b) ->`
+    let before = before.strip_suffix('(').unwrap_or(before).trim_end();
+    let is_type = |text: &str| {
+        let head = text.split('<').next().unwrap_or(text);
+        let last = head.rsplit('.').next().unwrap_or(head);
+        last.starts_with(|ch: char| ch.is_uppercase())
+            && head
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.'))
+    };
+    if let Some(cast) = before.strip_suffix(')') {
+        let written = cast[cast.rfind('(')? + 1..].trim();
+        return is_type(written).then_some(written);
+    }
+    let named = before.strip_suffix('=')?.trim_end();
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let written = named.trim_end_matches(word);
+    if written.len() == named.len() || !written.ends_with([' ', '\n']) {
+        return None;
+    }
+    let written = written.trim_end();
+    let mut depth = 0_usize;
+    let start = written
+        .char_indices()
+        .rev()
+        .take(LONGEST)
+        .take_while(|&(_, ch)| {
+            depth += usize::from(ch == '>');
+            let inside = depth > 0;
+            depth -= usize::from(ch == '<' && inside);
+            inside || word(ch) || ch == '.'
+        })
+        .last()?
+        .0;
+    let written = &written[start..];
+    is_type(written).then_some(written)
 }
 
 /// The length of `<String, List<Row>>` at the start; nothing for a comparison.
@@ -287,6 +334,18 @@ mod tests {
                 ],
             ),
             ("f(\"a, (b\", (Row row) -> 1);", vec![]),
+            (
+                "f((M<A, B>) (k, v) -> k.go());",
+                vec![
+                    ("k", "=M<A, B>", "0x0", " k.go()"),
+                    ("v", "=M<A, B>", "0x1", " k.go()"),
+                ],
+            ),
+            (
+                "final a.M<A> m = k -> k.go();",
+                vec![("k", "=a.M<A>", "0x0", " k.go();")],
+            ),
+            ("m = k -> k.go();", vec![]),
             ("switch (a) { case B -> c(); }", vec![]),
             (
                 "f(a -> g(b -> b), 1);",

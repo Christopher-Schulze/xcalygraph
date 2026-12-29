@@ -1326,6 +1326,11 @@ impl Index<'_> {
             // `s,Get(),Add,#arg0x1`: the second parameter of the lambda that `Add` takes first.
             let (callee, places) = chain.rsplit_once(",#arg")?;
             let (argument, parameter) = places.rsplit_once('x')?;
+            // `(Handler<Row>) row -> ..`
+            if let Some(stated) = callee.strip_prefix('=') {
+                let function = self.flow_type((file, binding.scope), stated, &Vec::new(), 0)?;
+                return self.flow_function(&function, parameter.parse().ok()?);
+            }
             let callee = callee.rsplit(',').next()?.trim_end_matches("()");
             let call = FLOW.with_borrow(|flow| {
                 let before = flow.calls.range(..binding.value_byte).rev().take(FAR);

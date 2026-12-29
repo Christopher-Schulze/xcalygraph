@@ -49,6 +49,7 @@ pub fn add(source: &[u8], facts: &mut Facts) {
     }
     reader.read();
     reader.report_calls(facts);
+    let arguments = reader.arguments(facts);
     let mut all = facts
         .source_identities
         .take()
@@ -57,6 +58,7 @@ pub fn add(source: &[u8], facts: &mut Facts) {
     for (kind, mut lines) in [
         (SourceIdentityKind::CppFields, reader.fields),
         (SourceIdentityKind::CppLocals, reader.locals),
+        (SourceIdentityKind::CallArguments, arguments),
     ] {
         if kind == SourceIdentityKind::CppFields {
             lines.sort();
@@ -381,6 +383,58 @@ impl<'s> Reader<'s> {
 
     fn before_is(&self, at: usize, text: &str) -> bool {
         at.checked_sub(1).is_some_and(|at| self.text(at) == text)
+    }
+
+    /// Lines `byte<TAB>argument<TAB>argument` of the calls on an object, for overloads. A literal
+    /// or a sum tells no class, so a call with nothing else is left out.
+    fn arguments(&self, facts: &Facts) -> Vec<String> {
+        /// More arguments than that tell nothing new about the overload.
+        const MOST: usize = 6;
+        let mut lines = Vec::new();
+        for reference in &facts.refs {
+            if reference.kind != RefKind::Call
+                || !(1..=MOST).contains(&usize::from(reference.arity))
+                || reference.qualifier.is_none()
+            {
+                continue;
+            }
+            let name = self
+                .tokens
+                .binary_search_by_key(&reference.byte, |token| token.start);
+            let Ok(open) = name.map(|name| name + 1) else {
+                continue;
+            };
+            if self.text(open) != "(" {
+                continue;
+            }
+            let close = self.pairs[open];
+            let (mut from, mut at) = (open + 1, open + 1);
+            let mut line = reference.byte.to_string();
+            let mut telling = false;
+            while at <= close {
+                match self.text(at) {
+                    "(" | "[" | "{" => at = self.pairs[at],
+                    "," | ")" if at > from => {
+                        let plain = self.is_word(from) || matches!(self.text(from), "*" | "&");
+                        let written = if plain {
+                            self.span(from, at - 1)
+                        } else {
+                            String::new()
+                        };
+                        telling |= !written.is_empty();
+                        line.push('\t');
+                        line.push_str(&written);
+                        from = at + 1;
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+            if telling {
+                lines.push(line);
+            }
+        }
+        lines
     }
 
     fn report_calls(&self, facts: &mut Facts) {

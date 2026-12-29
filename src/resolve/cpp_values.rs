@@ -17,6 +17,8 @@ use crate::domain::filetype::FileType;
 pub struct CppFile<'a> {
     fields: HashMap<(&'a str, &'a str), &'a str>,
     locals: HashMap<&'a str, Vec<Local<'a>>>,
+    /// The arguments of calls by the byte of the name, with tabs between them.
+    calls: HashMap<u32, &'a str>,
 }
 
 struct Local<'a> {
@@ -116,6 +118,13 @@ impl<'a> CppFile<'a> {
                 read.locals.entry(name).or_default().push(local);
             }
         }
+        for line in lines(SourceIdentityKind::CallArguments) {
+            if let Some((byte, written)) = line.split_once('\t')
+                && let Ok(byte) = byte.parse()
+            {
+                read.calls.insert(byte, written);
+            }
+        }
         read
     }
 }
@@ -188,6 +197,129 @@ impl<'a> Index<'a> {
         }
         let types = self.cpp_objects(&object)?;
         self.cpp_members(&types, name, reference.arity)
+    }
+
+    /// The overload whose parameters are the very classes of the arguments, where each other one
+    /// asks for another class: `Compare(const Slice& a, const Slice& b)` for two slices.
+    pub(super) fn cpp_overload(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        outcome: &Outcome,
+    ) -> Option<Outcome> {
+        let Outcome::Targets(targets, confidence) = outcome else {
+            return None;
+        };
+        let written = *self.cpp_file(file).calls.get(&reference.byte)?;
+        // A virtual call reaches a method of each class below.
+        let mut owners: Vec<String> = Vec::new();
+        for &(target, _) in targets {
+            let owner = Self::normalized_owner(&self.owner_name(target));
+            if owner.is_empty() {
+                return None;
+            }
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+        let mut kept = super::Targets::new();
+        let mut decided = false;
+        let alone = owners.len() == 1;
+        for owner in owners {
+            let own = |id: u32| Self::normalized_owner(&self.owner_name(id)) == owner;
+            let of_owner = targets.iter().copied().filter(|&(id, _)| own(id));
+            let group: super::Targets = of_owner.collect();
+            // The one class of the receiver is as sure as before the choice.
+            let sure = match alone {
+                true => *confidence,
+                false => group.iter().map(|&(_, sure)| sure).max()?,
+            };
+            let chosen = self.cpp_chosen(file, imports, reference, written, group[0].0, &owner);
+            match chosen.map(|found| pick_members(self, found, sure, NO_ARITY)) {
+                Some(Outcome::Targets(found, _)) => {
+                    decided = true;
+                    kept.extend(found);
+                }
+                _ => kept.extend(group),
+            }
+        }
+        decided.then_some(Outcome::Targets(kept, *confidence))
+    }
+
+    /// The methods of the class `owner` with the name of `target` that take the very classes.
+    fn cpp_chosen(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        written: &str,
+        target: u32,
+        owner: &str,
+    ) -> Option<Ids> {
+        let name = &self.symbols[target as usize].name;
+        let candidates: Ids = self
+            .by_name
+            .get(name.as_str())?
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let symbol = &self.symbols[id as usize];
+                symbol.kind.is_callable()
+                    && self.file_type(symbol.file) == Some(FileType::Cpp)
+                    && Self::normalized_owner(&self.owner_name(id)) == owner
+            })
+            .collect();
+        if candidates.len() < 2 {
+            return None;
+        }
+        let evaluator = Evaluator {
+            index: self,
+            file,
+            imports,
+            reference,
+        };
+        let arguments: Vec<Option<Ids>> = written
+            .split('\t')
+            .map(|argument| {
+                let value = self.cpp_alias(evaluator.expression(argument)?);
+                self.cpp_objects(&value)
+            })
+            .collect();
+        // Whether a candidate takes the very classes, and none where it says too little.
+        let takes = |id: u32| -> Option<Option<bool>> {
+            let symbol = &self.symbols[id as usize];
+            let parameters = parameters(&symbol.signature, name)?;
+            if parameters.len() != arguments.len() {
+                return Some(None);
+            }
+            let scope = Some(id - self.base[symbol.file as usize]);
+            let mut same = false;
+            for (parameter, argument) in parameters.into_iter().zip(&arguments) {
+                let Some(argument) = argument else { continue };
+                let wanted = self.cpp_objects(&self.cpp_alias(Written {
+                    text: parameter,
+                    file: symbol.file,
+                    scope,
+                    home: file,
+                }))?;
+                if !wanted.iter().any(|class| argument.contains(class)) {
+                    return Some(Some(false));
+                }
+                same = true;
+            }
+            same.then_some(Some(true))
+        };
+        let mut found = Ids::new();
+        let mut others = false;
+        for id in candidates {
+            match takes(id)? {
+                Some(true) => found.push(id),
+                Some(false) => others = true,
+                None => {}
+            }
+        }
+        (others && !found.is_empty()).then_some(found)
     }
 
     /// The constructor that `cv(mu)` or `Base(1)` in the initializer list of a constructor runs.
@@ -608,6 +740,30 @@ impl Evaluator<'_, '_> {
             home: self.file,
         })
     }
+}
+
+/// The types of `(const Slice& a, int n = 0)` behind the name; none for a signature that was cut.
+fn parameters(signature: &str, name: &str) -> Option<Vec<String>> {
+    if signature.contains('…') {
+        return None;
+    }
+    let open = signature.find(&format!("{name}("))? + name.len();
+    let close = open + closing(&signature[open..], '(', ')')?;
+    let list = format!("<{}>", &signature[open + 1..close]);
+    let mut found = arguments(&list);
+    found.retain(|part| !part.is_empty() && part != "void");
+    for part in &mut found {
+        let written = part.split('=').next().unwrap_or(part).trim();
+        let typed = written.trim_end_matches(|ch: char| ch.is_alphanumeric() || ch == '_');
+        // `int` alone is the type itself.
+        *part = if typed.trim().is_empty() || typed.ends_with("::") {
+            written
+        } else {
+            typed.trim()
+        }
+        .to_owned();
+    }
+    Some(found)
 }
 
 /// End of `app::Store` at the start of an expression.
