@@ -1,7 +1,7 @@
 sym 8-14 class TStore parent=- owner= pub flags=0 sig="TStore = class(TBase, IStore)" doc=""
 sym 12-12 method Open parent=TStore owner=TStore pub flags=8 sig="procedure Open(const Path: string)" doc=""
 sym 13-13 method Count parent=TStore owner=TStore pub flags=8 sig="function Count: Integer" doc=""
-sym 18-24 method Open parent=- owner=TStore pub flags=0 sig="procedure TStore.Open(const Path: string); var Url: string" doc=""
+sym 18-24 method Open parent=- owner=TStore pub flags=0 sig="procedure TStore.Open(const Path: string)" doc=""
 sym 26-29 method Count parent=- owner=TStore pub flags=0 sig="function TStore.Count: Integer" doc=""
 import 5 "Repo" names= alias=- reexport=false
 import 5 "SysUtils" names= alias=- reexport=false

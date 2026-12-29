@@ -243,11 +243,6 @@ fn run_query(
                     result => result,
                 };
             }
-            if args.is_empty() {
-                return Err(AppError::Invalid(
-                    "impact needs NAME... or --diff [REV]".to_owned(),
-                ));
-            }
             let targets = match query::impact::named(index, filter, args, json, ambiguity) {
                 Err(AppError::NoMatch(message)) => {
                     let card = match args {

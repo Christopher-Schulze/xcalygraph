@@ -57,7 +57,7 @@ fn help_prints_overview_and_command_entries() -> TestResult {
 
 #[test]
 fn usage_errors_exit_2_with_one_stderr_line() -> TestResult {
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 5] = [
         (&[], "silphscope: missing command; run 'silphscope help'\n"),
         (
             &["nope"],
@@ -66,6 +66,10 @@ fn usage_errors_exit_2_with_one_stderr_line() -> TestResult {
         (
             &["find"],
             "silphscope: 'find' needs an argument; run 'silphscope help'\n",
+        ),
+        (
+            &["impact"],
+            "silphscope: 'impact' needs an argument; run 'silphscope help'\n",
         ),
         (
             &["version", "x"],
@@ -4311,6 +4315,57 @@ fn impact_diff_keeps_gitlinks_path_only() -> TestResult {
     Ok(())
 }
 
+/// A binding of a type gives way to the procedure it stands for; another module keeps its own.
+#[test]
+fn a_bound_procedure_of_fortran_is_one_answer() -> TestResult {
+    let dir = TempDir::new("fortran-binding")?;
+    let root = dir.0.join("repo");
+    dir.write("repo/rows.f90", "module rows\n  type :: row\n  contains\n    procedure :: load\n    procedure :: save => save_row\n  end type row\ncontains\n  subroutine load(self)\n    class(row) :: self\n  end subroutine load\n  subroutine save_row(self)\n    class(row) :: self\n  end subroutine save_row\nend module rows\n")?;
+    dir.write(
+        "repo/files.f90",
+        "module files\ncontains\n  subroutine save()\n  end subroutine save\nend module files\n",
+    )?;
+    let index = dir.0.join("index");
+    for name in ["load", "LOAD"] {
+        let output = run_in(&root, &index, &["show", name])?;
+        let answer = String::from_utf8(output.stdout)?;
+        assert_eq!(output.status.code(), Some(0), "{answer}");
+        assert!(answer.starts_with("rows.f90:8-10 fn rows.load"), "{answer}");
+    }
+    let output = run_in(&root, &index, &["show", "save"])?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    Ok(())
+}
+
+/// Functions of one name and head in one file stay the same ones when another place changes.
+#[test]
+fn impact_diff_keeps_namesakes_apart_from_the_change() -> TestResult {
+    let dir = TempDir::new("impact-namesakes")?;
+    let root = dir.0.join("repo");
+    let code = "def one(f):\n    def wrapper(x):\n        return f(x)\n    return wrapper\n\n\ndef two(f):\n    def wrapper(x):\n        return f(x) + 1\n    return wrapper\n";
+    dir.write("repo/marks.py", code)?;
+    git(&root, &["init", "-q"])?;
+    git(&root, &["add", "marks.py"])?;
+    git(&root, &["commit", "-q", "-m", "start"])?;
+    dir.write(
+        "repo/marks.py",
+        &format!("{code}\n\ndef three():\n    return 1\n"),
+    )?;
+    let output = run_in(&root, &dir.0.join("index"), &["impact", "--diff"])?;
+    let answer = String::from_utf8(output.stdout)?;
+    assert!(answer.contains("~ three marks.py:13 new"), "{answer}");
+    assert!(!answer.contains("uncertain"), "{answer}");
+    // One more of them is a change that nothing assigns to one place.
+    dir.write(
+        "repo/marks.py",
+        &format!("{code}\n\ndef three(f):\n    def wrapper(x):\n        return f(x)\n    return wrapper\n"),
+    )?;
+    let output = run_in(&root, &dir.0.join("index"), &["impact", "--diff"])?;
+    let answer = String::from_utf8(output.stdout)?;
+    assert!(answer.contains("three"), "{answer}");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn impact_diff_reports_existing_revision_read_failures() -> TestResult {
@@ -4958,7 +5013,7 @@ fn impact_of_a_diff_lists_changes_dependents_tests_and_run_lines() -> TestResult
     assert!(text.starts_with("~ Warm store/use.go:3\n"), "{text}");
     assert!(text.contains("t TestWarm"), "{text}");
     let missing = run_in(&root, &dir.0.join("index"), &["impact"])?;
-    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(missing.status.code(), Some(2));
     Ok(())
 }
 

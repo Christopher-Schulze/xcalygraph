@@ -1289,6 +1289,19 @@ fn match_local(previous: &mut [Definition], current: &mut [Definition]) {
             new.local = true;
             new.signature_changed = changed == Some(true);
             new.ambiguous = changed.is_none();
+        } else if old_left.len() == new_left.len()
+            && old_left.iter().zip(&new_left).all(|(&old, &new)| {
+                previous[old].signature.is_some()
+                    && previous[old].signature == current[new].signature
+                    && previous[old].interface_members == current[new].interface_members
+            })
+        {
+            // Namesakes such as the `wrapper` of each decorator: as many as before, in one order.
+            for (old, new) in old_left.into_iter().zip(new_left) {
+                previous[old].matched = true;
+                current[new].matched = true;
+                current[new].local = true;
+            }
         } else if !old_left.is_empty() && !new_left.is_empty() {
             for index in old_left {
                 previous[index].ambiguous = true;

@@ -6813,6 +6813,12 @@ fn value_body(node: Node) -> Option<usize> {
 /// The parser's body boundary, or the opening brace of a Go structural type.
 fn body_start(node: Node, source: &[u8]) -> Option<usize> {
     let mut walker = node.walk();
+    // Pascal has its variables and nested routines between the head and the body.
+    if node.kind() == "defProc"
+        && let Some(header) = node.child_by_field_name("header")
+    {
+        return Some(header.end_byte());
+    }
     // Rust enum variants: the `body` field is the tuple shape `(T0, T1)`, part of the
     // constructor shape rather than a cut boundary; struct variants still cut at `{`.
     if node.kind() != "enum_variant"
@@ -7157,6 +7163,14 @@ fn name_of_parameter(parameter: &str) -> String {
             if let Some((name, _)) = pointed {
                 return with_default(parameter, name);
             }
+            // `const Path, Name: string` of Pascal: the first of a group has no type of its own.
+            let grouped = ["const ", "var ", "out "]
+                .iter()
+                .find_map(|word| before_default.strip_prefix(word))
+                .is_some_and(|name| !name.contains([' ', '*', '&']));
+            if grouped {
+                return with_default(parameter, before_default);
+            }
             before_default
                 .rsplit(|ch: char| ch.is_whitespace() || ch == '*' || ch == '&')
                 .next()
@@ -7276,7 +7290,8 @@ fn shrink_list(signature: &str, open: usize, shrink: fn(&str) -> String) -> Stri
             '>' if !signature[..index].ends_with('-') && !signature[..index].ends_with('=') => {
                 depth -= 1
             }
-            ',' if depth == 0 => cuts.push(index + 1),
+            // `const Path: string; Size: Integer` of Pascal.
+            ',' | ';' if depth == 0 => cuts.push(index + 1),
             _ => {}
         }
     }
@@ -7284,18 +7299,22 @@ fn shrink_list(signature: &str, open: usize, shrink: fn(&str) -> String) -> Stri
         return signature.to_owned();
     };
     cuts.push(close + 1);
-    let parameters: Vec<String> = cuts
-        .windows(2)
-        .map(|pair| signature[pair[0]..pair[1] - 1].trim())
-        .filter(|parameter| !parameter.is_empty())
-        .map(shrink)
-        .collect();
-    format!(
-        "{}{}{}",
-        &signature[..=open],
-        parameters.join(", "),
-        &signature[close..]
-    )
+    let mut short = signature[..=open].to_owned();
+    let mut separator = "";
+    for pair in cuts.windows(2) {
+        let end = pair[1] - 1;
+        let parameter = signature[pair[0]..end].trim();
+        if !parameter.is_empty() {
+            short.push_str(separator);
+            short.push_str(&shrink(parameter));
+            separator = if signature[end..].starts_with(';') {
+                "; "
+            } else {
+                ", "
+            };
+        }
+    }
+    short + &signature[close..]
 }
 
 /// Byte offset of `wanted` outside brackets and string quotes.
@@ -7628,6 +7647,11 @@ mod tests {
         assert_eq!(
             compact_parameters(defaults, "render", 100),
             "public func render<T>(_ value, separator = …, open = …, terminator = …) -> String where T: CustomStringConvertible, T: Sendable"
+        );
+        let pascal = "class function TCore.Add(const Kind: TKind; const Path, Name: string; Size: Integer = 5): TCore";
+        assert_eq!(
+            compact_parameters(pascal, "Add", 60),
+            "class function TCore.Add(const Kind; const Path, Name; Size = …): TCore"
         );
         // Short signatures stay as written.
         assert_eq!(compact_parameters("fn f(a: u8)", "f", 160), "fn f(a: u8)");

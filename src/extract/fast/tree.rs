@@ -600,7 +600,12 @@ impl<'a> Tree<'a> {
             })
         });
         let start = self.nodes[node].start as usize;
-        let header = match body.map(|body| self.nodes[body].start as usize) {
+        // Pascal has its variables and nested routines between the head and the body.
+        let head = (self.nodes[node].kind == "defProc")
+            .then(|| self.child(node, "header"))
+            .flatten()
+            .map(|head| self.nodes[head].end as usize);
+        let header = match head.or_else(|| body.map(|body| self.nodes[body].start as usize)) {
             Some(end) => self.source.get(start..end).unwrap_or_default(),
             None => {
                 let text = self.text(node);

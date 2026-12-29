@@ -438,6 +438,31 @@ fn prefer_definitions(index: &Index, found: Vec<u32>) -> Vec<u32> {
             !*declared || name.is_empty() || count(true, name) > count(false, name)
         })
     });
+    // `procedure :: load` in a type of Fortran stands for the procedure of its module.
+    let module_of = |node: u32| match index.node(node) {
+        Node::Symbol(symbol) if index.file_of(node).file_type() == Some(FileType::Fortran) => {
+            let qualified = index.qualified(symbol).to_ascii_lowercase();
+            let (owner, name) = qualified.rsplit_once('.')?;
+            match symbol.kind() {
+                SymKind::Fn => Some((false, owner.to_owned(), name.to_owned())),
+                SymKind::Method => {
+                    let (module, _) = owner.rsplit_once('.')?;
+                    Some((true, module.to_owned(), name.to_owned()))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let bound: Vec<_> = kept.iter().map(|&node| module_of(node)).collect();
+    let mut entries = bound.iter();
+    kept.retain(|_| {
+        !entries.next().is_some_and(|entry| {
+            entry.as_ref().is_some_and(|(binding, module, name)| {
+                *binding && bound.contains(&Some((false, module.clone(), name.clone())))
+            })
+        })
+    });
     kept
 }
 

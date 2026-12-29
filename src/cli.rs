@@ -517,7 +517,8 @@ where
         apply(&mut invocation.options, flag, value)?;
     }
     let (min, max) = command.arity();
-    if invocation.args.len() < min {
+    let unnamed = command == CommandName::Impact && !invocation.options.diff;
+    if invocation.args.len() < min.max(usize::from(unnamed)) {
         return Err(UsageError::MissingArgument(command.name()));
     }
     if let Some(extra) = invocation.args.get(max) {

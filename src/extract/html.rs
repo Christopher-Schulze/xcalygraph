@@ -116,6 +116,8 @@ pub(super) fn script_blocks(text: &str) -> Vec<Range<usize>> {
                         && template_depth == 0
                         && let Some(close) = close.as_ref()
                         && supports_inline_javascript(&script_attributes(text, &tag))
+                        // A library put into the page, such as the jQuery of a report.
+                        && !crate::domain::role::is_minified(&bytes[tag.end..close.start])
                     {
                         blocks.push(tag.end..close.start);
                     }
@@ -414,6 +416,18 @@ mod tests {
     use crate::domain::corpus::FileRecord;
     use crate::domain::filetype::FileType;
     use crate::domain::role::Role;
+
+    #[test]
+    fn minified_scripts_of_a_page_state_nothing() {
+        let bundle = "function a(b){return b+1}".repeat(200);
+        let page =
+            format!("<script>\n{bundle}\n</script>\n<script>\nfunction run() {{}}\n</script>\n");
+        let blocks: Vec<&str> = super::script_blocks(&page)
+            .into_iter()
+            .map(|range| page[range].trim())
+            .collect();
+        assert_eq!(blocks, ["function run() {}"]);
+    }
 
     #[test]
     fn inline_script_facts_keep_document_lines() {
