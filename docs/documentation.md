@@ -604,7 +604,7 @@ An overload leaves only when the language forbids to pass an argument to its par
 | Pascal | the parameters that fit best, sets and open arrays by the first element, types of the classes above and around; `Bits shr 3` is a whole number, a record is never `nil` |
 | Julia | number and types of the arguments over all files of a package; `xs...` is a tuple only if nothing binds the name again, `f(x for x in xs)` passes one generator |
 | Ruby | the class of a block that runs on another object (`instance_eval`, `Class.new`), names made by `attr_reader`, `alias` and `def_delegators`, what a block yields. Beyond 64 methods of one name in a class, 256 helpers of one name in a test file or 1,024 values of one name in a scope a call stays unresolved Names in a constant of another file (`HTTP::METHODS.each { define_method }`) and classes that hand every method on count too; `row.keep` runs the method of the object, `row.class.keep` that of the class; a class opened in several files means the part with `initialize`, else the only one with methods |
-| PHP | documented and declared types, written-out names, `instanceof` and checks that leave the function, also compared with `true` or `false`; every closure has its own names, `use` and arrow functions take those around them along |
+| PHP | the items of a list are what its comment says (`@return Row[]`, `@var array<string, Row>`), also of a method or property in another file, behind `foreach`, `$rows[$i]`, `end`, `array_pop` and the like; documented and declared types, written-out names, `instanceof` and checks that leave the function, also compared with `true` or `false`; every closure has its own names, `use` and arrow functions take those around them along |
 | Fortran | bindings of a type and its parents, generic names by type, kind and rank; the interface of an external procedure stands for its only definition in the tree |
 | Lua | tables by the scope that made them, `setmetatable`, functions under another name (`Map.keys = tablex.keys`), methods made in a loop over names that the file lists (`src/extract/lua_values.rs`), members of made tables, a table by a computed key, a parameter by all methods that are called on it |
 | Elixir, Erlang | name and number of arguments; `use` inside of a macro (`quote do use Store end`) counts for the modules that use the macro, not for the one that declares it |
@@ -1073,7 +1073,7 @@ The retained timing artifacts and exact source identities are required when comp
 
 ### Relation accuracy
 
-Measured 2026-12-29 with extraction 378 and resolution 319. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
+Measured 2026-12-29 with extraction 379 and resolution 320. A dagger marks an additional project first selected outside rule development. Those projects can later inform fixes.
 
 Recall counts distinct reference pairs found. Exact and inferred count right/wrong claims, including compiler-confirmed targets whose caller remains unproven in the compiler index comparison. Unjudged counts explicit unknown verdicts outside precision. Files counts extracted files of all roles across the project. Oracle scope differs by language. SQL lacks a pinned run. Bash, Groovy, Kotlin and Scala lack comparable totals.
 
@@ -1119,7 +1119,7 @@ Recall counts distinct reference pairs found. Exact and inferred count right/wro
 | pascal | horse | 96/97 | 149/0 | 2/0 | 5048 | 369 |
 | php | commonmark † | 3098/3127 | 4786/0 | 783/1 | 60 | 1027 |
 | php | laravel.io | 632/641 | 702/0 | 56/0 | 755 | 563 |
-| php | slim | 532/537 | 1239/0 | 305/0 | 116 | 139 |
+| php | slim | 535/537 | 1239/0 | 311/0 | 116 | 139 |
 | powershell | posh-git † | 273/275 | 432/3 | 44/0 | 78 | 47 |
 | powershell | psslack | 128/128 | 121/0 | 7/0 | 16 | 68 |
 | python | httpx | 925/930 | 2672/0 | 438/0 | 122 | 121 |

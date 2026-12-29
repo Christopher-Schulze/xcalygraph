@@ -117,7 +117,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 319;
+pub const RESOLVE_VERSION: u32 = 320;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -249,6 +249,8 @@ struct Index<'a> {
     /// Members that an extension of Swift adds to a type, by the name of the type and their own.
     #[cfg(feature = "lang-swift")]
     swift_added: std::sync::OnceLock<HashMap<(&'a str, &'a str), Ids>>,
+    /// What the lists of the classes of PHP hold, by class and `rows` or `rows()`.
+    php_items: std::sync::OnceLock<HashMap<(u32, &'a str), &'a str>>,
     /// Lua members that are functions of another name, per file and member.
     lua_members: std::sync::OnceLock<HashMap<(u32, &'a str), Vec<LuaMember<'a>>>>,
     /// What the Lua files say about their tables.
@@ -1026,6 +1028,7 @@ impl<'a> Index<'a> {
             lua_methods: std::sync::OnceLock::new(),
             #[cfg(feature = "lang-swift")]
             swift_added: std::sync::OnceLock::new(),
+            php_items: std::sync::OnceLock::new(),
             lua_members: std::sync::OnceLock::new(),
             lua_tables: std::sync::OnceLock::new(),
             #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
@@ -9607,6 +9610,13 @@ impl<'a> Index<'a> {
             }
             if php::is_check(binding) {
                 return self.php_checked(file, imports, scope, binding);
+            }
+            if let Some(path) = binding
+                .type_name
+                .strip_prefix(facts::TYPEOF_PREFIX)
+                .and_then(|path| path.strip_suffix(facts::STEP_ITEM))
+            {
+                return self.php_item(file, imports, scope, binding, path.trim_end_matches('.'));
             }
         }
         if let Some(expression) = binding.type_name.strip_prefix(facts::TYPEOF_PREFIX) {

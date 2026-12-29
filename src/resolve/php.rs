@@ -91,6 +91,65 @@ impl<'a> Index<'a> {
         })
     }
 
+    /// The class of the items of `$this.collector.rows()`, whose method or property says in its
+    /// comment what the list holds.
+    pub(super) fn php_item(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        binding: &Binding,
+        path: &str,
+    ) -> Option<(Ids, Confidence)> {
+        let (owner, last) = path.rsplit_once('.')?;
+        let owners = if owner == "$this" {
+            self.owner_type(file, scope)?
+        } else {
+            let type_name = if owner.ends_with("()") {
+                owner.into()
+            } else {
+                format!("{}{owner}", facts::TYPEOF_PREFIX).into()
+            };
+            let owner = Binding {
+                type_name,
+                ..binding.clone()
+            };
+            self.binding_type(file, imports, scope, &owner)?.0
+        };
+        let items = self.php_items.get_or_init(|| {
+            let mut items = super::HashMap::default();
+            for (file, surface) in self.input.surfaces.iter().enumerate() {
+                if self.file_type(file as u32) != Some(FileType::Php) {
+                    continue;
+                }
+                let lines = surface.as_ref().and_then(|surface| {
+                    surface.source_identity(facts::SourceIdentityKind::WrittenFields, 0)
+                });
+                for line in lines.unwrap_or_default().lines() {
+                    let mut parts = line.split('\t');
+                    if let (Some(class), Some(name), Some(element)) =
+                        (parts.next(), parts.next(), parts.next())
+                        && let Ok(class) = class.parse::<u32>()
+                    {
+                        items.insert((self.base[file] + class, name), element);
+                    }
+                }
+            }
+            items
+        });
+        // The nearest class that says it, a class before the interfaces above it.
+        let found = owners.iter().find_map(|&owner| {
+            let above = self.declaring_types(owner);
+            let mut above = std::iter::once(owner).chain(above);
+            above.find_map(|class| Some((class, *items.get(&(class, last))?)))
+        });
+        let (class, element) = found?;
+        let home = self.symbols[class as usize].file;
+        let (types, _) =
+            self.resolve_type(home, self.file_imports.get(home as usize), None, element)?;
+        Some((types, Confidence::Inferred))
+    }
+
     /// What a name is behind a check (`$row instanceof Row`) or by its documentation: the narrower
     /// of that class and of what it was before, both if neither is above the other. The code wins
     /// over a documentation that does not fit.

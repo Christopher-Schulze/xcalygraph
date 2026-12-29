@@ -292,6 +292,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
     let scopes = Scopes::new(spans);
     let mut elements = Elements::default();
     let mut found = words.documented(&docs, &scopes, spans, facts, &mut elements);
+    share_items(facts, &elements);
     words.properties(&scopes, facts);
     // Behind the last class without a name: `self` in it is not the class around it.
     let mut nameless = 0;
@@ -1574,7 +1575,7 @@ impl Words<'_> {
             return None;
         }
         let scope = scopes.at(self.tokens[at].start as usize);
-        let element = element(&path, scope, facts, elements)?;
+        let element = item_of(&path, scope, facts, elements)?;
         Some(self.named(scopes, at, element, false))
     }
 
@@ -1595,11 +1596,11 @@ impl Words<'_> {
             name += 4;
         }
         name += usize::from(self.at(name) == "&");
-        if self.at(name) != "$" {
+        if self.at(name) != "$" || !self.is_word(name + 1) {
             return None;
         }
         let scope = scopes.at(self.tokens[start].start as usize);
-        let element = element(&path, scope, facts, elements)?;
+        let element = item_of(&path, scope, facts, elements)?;
         Some(self.named(scopes, name, element, false))
     }
 
@@ -2428,6 +2429,46 @@ impl Words<'_> {
 }
 
 /// The element type of `$rows`, `$this.rows` or `$this.rows()`.
+/// Tells other files what the lists of the classes hold: `@return Row[]` of `rows()`.
+fn share_items(facts: &mut Facts, elements: &Elements) {
+    let mut lines: Vec<String> = elements
+        .iter()
+        .filter_map(|((class, name), element)| {
+            let class = (*class).filter(|&class| facts.symbols[class as usize].kind().is_type())?;
+            Some(format!("{class}\t{name}\t{}\n", element.as_deref()?))
+        })
+        .collect();
+    if lines.is_empty() {
+        return;
+    }
+    lines.sort_unstable();
+    let mut identities = facts
+        .source_identities
+        .take()
+        .unwrap_or_default()
+        .into_vec();
+    identities.push(facts::SourceIdentity {
+        kind: facts::SourceIdentityKind::WrittenFields,
+        index: 0,
+        identity: lines.concat(),
+    });
+    identities.sort_by_key(|identity| (identity.kind, identity.index));
+    facts.source_identities = Some(identities.into_boxed_slice());
+}
+
+/// The element of a list that this file states, else a step that the resolver follows:
+/// `$this.collector.rows().#item`.
+fn item_of(path: &str, scope: Option<u32>, facts: &Facts, elements: &Elements) -> Option<String> {
+    element(path, scope, facts, elements).or_else(|| {
+        let (_, last) = path.rsplit_once('.')?;
+        let known = !last.is_empty() && path.starts_with('$');
+        known.then(|| {
+            let (prefix, item) = (facts::TYPEOF_PREFIX, facts::STEP_ITEM);
+            format!("{prefix}{path}.{item}")
+        })
+    })
+}
+
 fn element(path: &str, scope: Option<u32>, facts: &Facts, elements: &Elements) -> Option<String> {
     let key = match path.strip_prefix("$this.") {
         Some(member) if !member.contains('.') => {
