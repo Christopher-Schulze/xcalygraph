@@ -348,7 +348,8 @@ impl Index<'_> {
         }
     }
 
-    /// The classes of `using static Shop.Rows`, whose members need no qualifier.
+    /// The classes of `using static Shop.Rows` and `import static shop.Rows.*`, whose members need
+    /// no qualifier.
     pub(super) fn static_usings(&self, file: u32) -> Vec<u32> {
         let Some(facts) = self.facts(file) else {
             return Vec::new();

@@ -88,7 +88,10 @@ impl Index<'_> {
         let name = reference.name.as_str();
         found.retain(|&mut symbol| {
             let record = &self.symbols[symbol as usize];
-            record.kind != SymKind::Const
+            // `static var long: Name` is no function either.
+            let holds = record.kind == SymKind::Var && record.signature.contains("->");
+            !matches!(record.kind, SymKind::Const | SymKind::Var)
+                || holds
                 || record.signature.contains(&format!("{name}("))
                 || record.signature.contains(&format!("`{name}`("))
         });

@@ -117,7 +117,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 318;
+pub const RESOLVE_VERSION: u32 = 319;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -246,6 +246,9 @@ struct Index<'a> {
     config_keys: std::sync::OnceLock<HashSet<&'a str>>,
     /// The Lua methods of a name, which get the object as their first argument.
     lua_methods: std::sync::OnceLock<HashMap<&'a str, Ids>>,
+    /// Members that an extension of Swift adds to a type, by the name of the type and their own.
+    #[cfg(feature = "lang-swift")]
+    swift_added: std::sync::OnceLock<HashMap<(&'a str, &'a str), Ids>>,
     /// Lua members that are functions of another name, per file and member.
     lua_members: std::sync::OnceLock<HashMap<(u32, &'a str), Vec<LuaMember<'a>>>>,
     /// What the Lua files say about their tables.
@@ -1021,6 +1024,8 @@ impl<'a> Index<'a> {
             xaml: std::sync::OnceLock::new(),
             config_keys: std::sync::OnceLock::new(),
             lua_methods: std::sync::OnceLock::new(),
+            #[cfg(feature = "lang-swift")]
+            swift_added: std::sync::OnceLock::new(),
             lua_members: std::sync::OnceLock::new(),
             lua_tables: std::sync::OnceLock::new(),
             #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
@@ -2253,10 +2258,12 @@ impl<'a> Index<'a> {
             .unwrap_or_default();
         // `Cell` of one Swift type has nothing of the `Cell` in another one.
         if self.file_type(symbol.file) == Some(FileType::Swift) {
-            return methods
+            let own = methods
                 .into_iter()
-                .filter(|&method| self.swift_member_of(type_symbol, method))
-                .collect();
+                .filter(|&method| self.swift_member_of(type_symbol, method));
+            #[cfg(feature = "lang-swift")]
+            let own = own.chain(self.swift_from_modules(type_symbol, name));
+            return own.collect();
         }
         // A Dart class has one declaration, whatever other libraries call theirs.
         // A Zig function belongs to the container it stands in.
@@ -4028,6 +4035,30 @@ impl<'a> Index<'a> {
                 && let Some(found) = self.module_method(file, &reference.name)
             {
                 outcome = found;
+            }
+            // `verify(row)` behind `import static shop.Checks.*` and `using static Shop.Checks`
+            if matches!(file_type, Some(FileType::Java | FileType::CSharp))
+                && reference.kind == RefKind::Call
+                && reference.qualifier.is_none()
+                && !matches!(outcome, Outcome::Targets(_, Confidence::Exact))
+            {
+                let mut found: Ids = self
+                    .static_usings(file)
+                    .into_iter()
+                    .flat_map(|class| self.members(class, &reference.name))
+                    .filter(|&member| {
+                        let symbol = &self.symbols[member as usize];
+                        symbol.kind.is_callable() && self.takes_count(member, reference.arity)
+                    })
+                    .collect();
+                found.sort_unstable();
+                found.dedup();
+                // The arguments choose between overloads that are known already.
+                let known = matches!(&outcome, Outcome::Targets(targets, _)
+                    if targets.iter().any(|(target, _)| found.contains(target)));
+                if !found.is_empty() && !known {
+                    outcome = pick_members(self, found, Confidence::Exact, reference.arity);
+                }
             }
             if self.is_xaml(file) {
                 outcome = self.xaml_certainty(file, imports, reference, outcome);

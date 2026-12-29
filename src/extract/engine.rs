@@ -3753,10 +3753,16 @@ fn assemble(assembly: Assembly) -> Parsed {
     // A builtin name the file defines as a function names that definition: a Python module
     // shadowing `open`, Julia `Base.length(q::Queue)` extending `length` for its type.
     let elixir = path.ends_with(".ex") || path.ends_with(".exs");
-    // `String()` of C# calls a method of the class, `String` stays the type of the platform.
+    // `String()` of C# calls a method of the class, `String` stays the type of the platform;
+    // `fatalError(text, at: 1)` of Swift can be a method of the class as well.
     let own_methods: crate::domain::hash::FastSet<&str> = symbols
         .iter()
-        .filter(|symbol| path.ends_with(".cs") && symbol.kind == Some(SymKind::Method))
+        .filter(|symbol| {
+            [".cs", ".swift"]
+                .iter()
+                .any(|ending| path.ends_with(ending))
+                && symbol.kind == Some(SymKind::Method)
+        })
         .map(|symbol| symbol.name.as_ref())
         .collect();
     let local_functions: crate::domain::hash::FastSet<(&str, bool)> = symbols

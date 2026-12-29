@@ -63,6 +63,9 @@ struct Open {
     item: Option<String>,
     /// The `extension` whose body this is.
     extends: Option<Binding>,
+    /// What tells the type that this body gives back: `result` of a function, `type:Row` of
+    /// `var first: Row { .. }`.
+    gives: Option<String>,
 }
 
 /// A block of code or, up to the end of its body, the statement that has it.
@@ -219,9 +222,16 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                     .then(|| words.items(at, &open))
                     .flatten(),
                 extends: None,
+                gives: None,
             }),
             // `if a.load() {` opens a body, `rows.map() {` a closure.
             "{" => {
+                let gives = match function == Some(open.len()) {
+                    true => Some("result".to_owned()),
+                    false => words
+                        .property_before(at)
+                        .map(|written| format!("type:{written}")),
+                };
                 function = function.filter(|&around| around != open.len());
                 if let Some((from, element)) = words.closure_element(at, &elements) {
                     let body = words.closure(at);
@@ -255,6 +265,7 @@ pub(super) fn add(source: &str, spans: &Spans, facts: &mut Facts) {
                         visibility: Some(words.closure(at)),
                         ..extended
                     }),
+                    gives,
                 });
             }
             ")" | "]" | "}" => {
@@ -1240,7 +1251,11 @@ impl<'t> Words<'t> {
                     .and_then(|open| open.subject.as_ref())
                     .map_or_else(String::new, |subject| format!("of:{subject}"));
             }
-            "return" | "{" | "in" => return "result".to_owned(),
+            "return" | "{" => {
+                let gives = open.iter().rev().find_map(|open| open.gives.clone());
+                return gives.unwrap_or_else(|| "result".to_owned());
+            }
+            "in" => return "result".to_owned(),
             "=" => {
                 // `a == .b`, `a != .b`
                 let compared = before > 0
@@ -1280,6 +1295,20 @@ impl<'t> Words<'t> {
             return format!("of:{subject}");
         }
         String::new()
+    }
+
+    /// The type of `var first: Row {`, whose body starts at `open`.
+    fn property_before(&self, open: usize) -> Option<String> {
+        /// Longer than a type that anybody writes for a property.
+        const LONGEST: usize = 24;
+        let from = open.saturating_sub(LONGEST);
+        let mut colon = (from..open).rev().take_while(|&at| {
+            self.is_word(at) || matches!(self.at(at), "." | "<" | ">" | "[" | "]" | "?" | ":" | ",")
+        });
+        // The nearest one: `var above: Row?` can stand in front.
+        let colon = colon.find(|&at| self.at(at) == ":" && at > 1 && self.at(at - 2) == "var")?;
+        let written = self.written_type(colon + 1)?;
+        Some(type_name(written))
     }
 
     /// What stands in front of `wide ? .long : .short` where one of its marks is at `mark`: the

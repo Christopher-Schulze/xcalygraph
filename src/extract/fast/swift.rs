@@ -612,6 +612,12 @@ impl<'a> Skim<'a> {
             .filter(|symbol| symbol.kind == Some(SymKind::Fn) || symbol.kind().is_type())
             .map(|symbol| symbol.name.as_ref())
             .collect();
+        // `fatalError(text, at: 1)` can be a method of the class.
+        let own_methods: HashSet<&str> = symbols
+            .iter()
+            .filter(|symbol| symbol.kind == Some(SymKind::Method))
+            .map(|symbol| symbol.name.as_ref())
+            .collect();
         let mut refs: Vec<(Ref, Option<String>)> = Vec::new();
         for (byte, raw) in &self.refs {
             if def_name_bytes.contains(byte) {
@@ -620,6 +626,7 @@ impl<'a> Skim<'a> {
             if raw.qualifier.is_none()
                 && (self.hooks.builtin)(&raw.name)
                 && !local_fns.contains(raw.name.as_str())
+                && !(raw.kind == RefKind::Call && own_methods.contains(raw.name.as_str()))
             {
                 continue;
             }

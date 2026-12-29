@@ -135,6 +135,49 @@ impl Index<'_> {
         self.swift_named_by(class, self.swift_owner(method))
     }
 
+    /// The members `name` that extensions in other modules add to a type: the name of the type
+    /// there has to mean this one.
+    #[cfg(feature = "lang-swift")]
+    pub(super) fn swift_from_modules(&self, class: u32, name: &str) -> Ids {
+        let added = self.swift_added.get_or_init(|| {
+            let mut added: super::HashMap<_, Ids> = super::HashMap::default();
+            for (id, symbol) in self.symbols.iter().enumerate() {
+                if symbol.parent == NONE
+                    && symbol.kind == SymKind::Method
+                    && self.file_type(symbol.file) == Some(FileType::Swift)
+                {
+                    let owner = self.swift_owner(id as u32);
+                    if !owner.is_empty() {
+                        let key = (owner, symbol.name.as_str());
+                        added.entry(key).or_default().push(id as u32);
+                    }
+                }
+            }
+            added
+        });
+        let record = &self.symbols[class as usize];
+        let module = self.module_of(record.file);
+        let Some(methods) = added.get(&(record.name.as_str(), name)) else {
+            return Ids::new();
+        };
+        methods
+            .iter()
+            .copied()
+            .filter(|&method| {
+                let home = self.symbols[method as usize].file;
+                self.module_of(home) != module
+                    && self
+                        .resolve_type(
+                            home,
+                            self.file_imports.get(home as usize),
+                            None,
+                            &record.name,
+                        )
+                        .is_some_and(|(types, _)| types.contains(&class))
+            })
+            .collect()
+    }
+
     /// The types around a place, the innermost first: a nested type sees what the types around it
     /// declare, wherever an extension of them is written.
     pub(super) fn swift_around(&self, file: u32, scope: Option<u32>) -> Ids {
@@ -364,7 +407,7 @@ impl Index<'_> {
     }
 
     /// The path that the extension around a symbol names.
-    fn swift_owner(&self, symbol: u32) -> &str {
+    fn swift_owner(&self, symbol: u32) -> &'static str {
         let record = &self.symbols[symbol as usize];
         let local = symbol - self.base[record.file as usize];
         self.facts(record.file)

@@ -1,0 +1,4 @@
+Shop.Use.Run -calls-> Shop.Tools.Checks.Verify @7
+file:cs/Use.cs -uses-> Shop.Tools.Checks @1
+shop.Use.run -calls-> shop.Use.trim @8
+shop.Use.run -calls-> shop.tools.Checks.verify @7
