@@ -127,6 +127,9 @@ fn shared_member(value: &str, name: &str, call: bool) -> Option<String> {
         };
     }
     let (head, arguments) = parts(value);
+    if call && let Some(result) = reflected(head, name) {
+        return Some(result.to_owned());
+    }
     match arguments.as_slice() {
         [one] if is_list(head) => list_member(value, one, name),
         [one] => {
@@ -190,6 +193,24 @@ fn shared_member(value: &str, name: &str, call: bool) -> Option<String> {
             },
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// What the reflection of Java gives: `Row.class.getName()`.
+fn reflected(head: &str, name: &str) -> Option<&'static str> {
+    match (head, name) {
+        ("Class", "getName" | "getSimpleName" | "getTypeName" | "getCanonicalName") => {
+            Some("String")
+        }
+        ("Class", "getTypeParameters") => Some("TypeVariable[]"),
+        ("Class", "getDeclaredField" | "getField") => Some("Field"),
+        ("Class", "getDeclaredMethod" | "getMethod") => Some("Method"),
+        ("Class" | "Field" | "Method", "getAnnotations" | "getDeclaredAnnotations") => {
+            Some("Annotation[]")
+        }
+        ("Class", "getGenericSuperclass") => Some("Type"),
+        ("Field", "getGenericType") | ("Method", "getGenericReturnType") => Some("Type"),
         _ => None,
     }
 }
@@ -707,9 +728,12 @@ impl Index<'_> {
     /// What a field of a value holds.
     fn flow_field(&self, value: &str, name: &str) -> Option<String> {
         let value = dart_flow::awaited(value, name);
-        // `Outer.this` of Java
+        // `Outer.this` and `Row.class` of Java
         if name == "this" {
             return Some(value.to_owned());
+        }
+        if name == "class" {
+            return Some(format!("Class<{value}>"));
         }
         if value.starts_with('(') {
             let part = name.strip_prefix("Item")?.parse::<usize>().ok()?;
@@ -1159,6 +1183,16 @@ impl Index<'_> {
         }
         if name == "getClass" {
             return Some(format!("Class<{value}>"));
+        }
+        // `row.id()` of `record Row(int id)`
+        if let Some(class) = class_of(value) {
+            let record = &self.symbols[class as usize];
+            let head = before_name(&record.signature, &record.name);
+            if self.file_type(record.file) == Some(FileType::Java)
+                && head.split_whitespace().any(|word| word == "record")
+            {
+                return self.flow_field(value, name);
+            }
         }
         let held = (name == "Invoke").then(|| value.to_owned());
         let held = held.or_else(|| self.flow_field(value, name));

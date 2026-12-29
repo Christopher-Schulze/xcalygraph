@@ -116,7 +116,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 311;
+pub const RESOLVE_VERSION: u32 = 312;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -4261,7 +4261,10 @@ impl<'a> Index<'a> {
             if reference.kind == RefKind::Call
                 && file_type != Some(FileType::Swift)
                 && let Outcome::Targets(targets, confidence) = &outcome
-                && targets.len() > 1
+                && (targets.len() > 1
+                    || file_type == Some(FileType::CSharp)
+                        && reference.qualifier.is_some()
+                        && self.extends_a_class(&reference.name))
                 && let Some(forms) = call_arguments
                     .get(&reference.byte)
                     .copied()

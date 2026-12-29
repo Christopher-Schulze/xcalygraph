@@ -196,6 +196,29 @@ fn write_copies(
     write_places(writer, "same code", copied, indent);
 }
 
+/// `void Run()` of `[Obsolete("Use Go")] void Run()`; `[Symbol.iterator]()` has none.
+fn without_attributes(signature: &str) -> &str {
+    let mut text = signature;
+    while text.starts_with('[') {
+        let mut depth = 0_usize;
+        let end = text.char_indices().find_map(|(at, ch)| {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(at + 1)
+        });
+        let rest = end.map_or("", |end| &text[end..]);
+        let declared = rest.strip_prefix(' ').unwrap_or("");
+        if !declared.starts_with(|ch: char| ch.is_alphabetic() || ch == '[') {
+            break;
+        }
+        text = declared;
+    }
+    text
+}
+
 fn place(index: &Index, node: u32) -> String {
     format!("{}:{}", index.path_of(node), index.line_of(node))
 }
@@ -755,9 +778,10 @@ impl Index {
         }
     }
 
-    /// Signature, else name: the one-line form of a symbol.
+    /// Signature, else name: the one-line form of a symbol. The attributes of C# in front of it
+    /// stand on its card alone.
     pub fn summary(&self, symbol: &SymbolRecord) -> &str {
-        let signature = self.string(symbol.signature);
+        let signature = without_attributes(self.string(symbol.signature));
         if signature.is_empty() {
             self.string(symbol.name)
         } else {

@@ -85,6 +85,20 @@ fn lambda_type<'t>(
 }
 
 impl Index<'_> {
+    /// Whether an extension method of C# has a name.
+    #[cfg(any(
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-kotlin",
+        feature = "lang-scala",
+        feature = "lang-groovy"
+    ))]
+    pub(super) fn extends_a_class(&self, name: &str) -> bool {
+        let named = self.by_name.get(name).into_iter().flatten();
+        let mut signatures = named.map(|&method| &self.symbols[method as usize].signature);
+        signatures.any(|signature| signature.contains("(this "))
+    }
+
     pub(super) fn type_parameter_count(&self, class: u32) -> usize {
         let class = &self.symbols[class as usize];
         super::type_parameter_count(&class.signature, &class.name)

@@ -328,6 +328,17 @@ impl Index<'_> {
                 if let [only] = several.as_slice() {
                     return Some(*only);
                 }
+                // `Compare(Slice, Slice)` beside `Compare(Key, Key)`: the same parameter types.
+                let types = |candidate: u32| {
+                    let other = &self.symbols[candidate as usize];
+                    parameter_types(&other.signature, &other.name)
+                };
+                let written = types(declaration);
+                let same = |candidate: &u32| written.is_some() && types(*candidate) == written;
+                let mut same = several.iter().copied().filter(same);
+                if let (Some(only), None) = (same.next(), same.next()) {
+                    return Some(only);
+                }
                 let stem = stem(&self.input.files[symbol.file as usize].path);
                 let paired: Ids = several
                     .iter()

@@ -31,6 +31,7 @@ mod java_multiple_fields;
 mod module_exports;
 mod name_forms;
 mod office_documents;
+mod overload_cards;
 mod partial_changes;
 mod proof_chains;
 mod reassigned_receivers;

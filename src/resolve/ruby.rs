@@ -439,6 +439,28 @@ impl<'a> Index<'a> {
         name
     }
 
+    /// The part of a class or module opened in several files that stands for it: the only one
+    /// with `initialize`, else the only one with methods. The others open it around a nested class.
+    fn ruby_main_part(&self, parts: &[u32]) -> Option<u32> {
+        if parts.len() < 2 {
+            return None;
+        }
+        let methods = |part: u32| {
+            let own = &self.symbols[part as usize];
+            let inside = self.symbols[part as usize + 1..].iter();
+            inside
+                .take_while(|symbol| symbol.file == own.file && symbol.line <= own.end_line)
+                .filter(move |symbol| symbol.parent == part && symbol.kind.is_callable())
+        };
+        let only = |fits: &dyn Fn(u32) -> bool| {
+            let mut fitting = parts.iter().copied().filter(|&part| fits(part));
+            let first = fitting.next()?;
+            fitting.next().is_none().then_some(first)
+        };
+        only(&|part| methods(part).any(|method| method.name == "initialize"))
+            .or_else(|| only(&|part| methods(part).next().is_some()))
+    }
+
     /// `Rack::Utils.escape(x)`: a method of the class itself, not of its objects, when both have it.
     pub(super) fn ruby_class_call(&self, file: u32, reference: &Ref) -> Option<Outcome> {
         let creates = reference.kind == RefKind::Call
@@ -459,11 +481,19 @@ impl<'a> Index<'a> {
                 Some(path) => format!("{path}::{}", reference.name),
                 None => reference.name.to_string(),
             };
-            let Some(found) = self.ruby_constant(file, reference.scope, &full) else {
+            let Some(mut found) = self.ruby_constant(file, reference.scope, &full) else {
                 return self.ruby_value(file, reference).map(|constant| {
                     pick_members(self, constant, Confidence::Exact, facts::NO_ARITY)
                 });
             };
+            // `Rack::Files` in a file that opens `Rack` says nothing about another part of it.
+            let opened = reference.kind == RefKind::Type
+                && found
+                    .iter()
+                    .any(|&part| self.symbols[part as usize].file == file);
+            if !opened && let Some(main) = self.ruby_main_part(&found) {
+                found = smallvec::smallvec![main];
+            }
             // `Rack` of a hundred files that open it is a name around the constant meant.
             let parts = if reference.kind == RefKind::Type {
                 1

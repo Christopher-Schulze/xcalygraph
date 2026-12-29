@@ -339,7 +339,17 @@ fn show_one(
     let json = options.json;
     let ambiguity = budget.min(query::names::AMBIGUITY_BUDGET);
     let node = 'node: {
-        match query::names::resolve_one(index, filter, name, json, ambiguity) {
+        let asked = query::names::resolve_overloads(index, filter, name, json, ambiguity);
+        match asked.map(|found| match found.as_slice() {
+            [only] => Ok(*only),
+            _ => Err(found),
+        }) {
+            Ok(Ok(only)) => only,
+            Ok(Err(overloads)) => {
+                return Ok(overloads_card(
+                    index, filter, name, &overloads, options, root, budget,
+                ));
+            }
             Err(AppError::NoMatch(message)) => {
                 match query::names::export_alias(index, filter, name, json, ambiguity) {
                     Err(AppError::NoMatch(_)) => {
@@ -364,7 +374,7 @@ fn show_one(
                     resolved => resolved?,
                 }
             }
-            resolved => resolved?,
+            Err(error) => return Err(error),
         }
     };
     let (note, budget) = {
@@ -383,6 +393,34 @@ fn show_one(
         query::show::render(index, filter, node, name, &show)
     };
     Ok(query::with_rest(json, budget, options.all, card) + &note)
+}
+
+/// One card for all overloads of a NAME.
+fn overloads_card(
+    index: &query::Index,
+    filter: &query::Filter,
+    name: &String,
+    overloads: &[u32],
+    options: &crate::cli::Options,
+    root: &Path,
+    budget: usize,
+) -> String {
+    let names = std::slice::from_ref(name);
+    let json = options.json;
+    let (note, budget) =
+        query::closing_notes(index, filter, Some(root), names, overloads, json, budget);
+    let card = |all: bool, budget: usize| {
+        let show = query::show::ShowOptions {
+            root,
+            depth: 1,
+            all,
+            sites: false,
+            json,
+            budget,
+        };
+        query::show::overloads::render(index, filter, overloads, &show)
+    };
+    query::with_rest(json, budget, options.all, card) + &note
 }
 
 /// One line per field that a search for one word names.

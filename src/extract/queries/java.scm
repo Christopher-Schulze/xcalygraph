@@ -71,6 +71,10 @@
 (field_declaration
   type: (_) @field.type
   declarator: (variable_declarator name: (identifier) @field.name)) @field
+; The components of `record Row(int id)` are its fields.
+(record_declaration
+  parameters: (formal_parameters
+    (formal_parameter type: (_) @field.type name: (identifier) @field.name) @field))
 
 (method_invocation
   object: (identifier) @_system

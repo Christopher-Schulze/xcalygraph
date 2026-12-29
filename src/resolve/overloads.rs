@@ -340,6 +340,7 @@ impl Index<'_> {
         if targets.len() > MOST_OVERLOADS {
             return None;
         }
+        let forms_text = forms;
         let (types, forms) = counted(forms);
         let forms: Vec<&str> = forms.split(',').filter(|form| !form.is_empty()).collect();
         let names: Vec<Option<&str>> = forms.iter().map(|form| named(form).0).collect();
@@ -486,6 +487,14 @@ impl Index<'_> {
             }
         }
         if kept.is_empty() {
+            // `When("a", ..)` beside a method `When(Func<Row, bool>, ..)` of the class.
+            if csharp
+                && let Some(added) = self.extensions_beside(file, imports, reference, &refused)
+            {
+                let chosen = self
+                    .matching_overloads(file, imports, reference, forms_text, &added, confidence);
+                return Some(chosen.unwrap_or(Outcome::Targets(added, Confidence::Inferred)));
+            }
             kept = refused;
         }
         // C# asks for an extension only where no method of the type takes the arguments.
@@ -518,6 +527,33 @@ impl Index<'_> {
         Some(Outcome::Targets(kept, confidence))
     }
 
+    /// The extensions of the class of some methods of C# that take none of the arguments; nothing
+    /// where they are extensions themselves.
+    fn extensions_beside(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        refused: &Targets,
+    ) -> Option<Targets> {
+        let &(first, _) = refused.first()?;
+        let method = &self.symbols[first as usize];
+        reference.qualifier.as_ref()?;
+        if method.parent == NONE || method.signature.contains("(this ") {
+            return None;
+        }
+        let class = self.symbols[method.parent as usize].name.as_str();
+        let found = self.csharp_extension(file, imports, &reference.name, Some(class))?;
+        let Outcome::Targets(mut targets, _) = found else {
+            return None;
+        };
+        targets.retain(|target| {
+            let signature = &self.symbols[target.0 as usize].signature;
+            super::dotnet::extended_type(signature) == Some(class)
+        });
+        (!targets.is_empty()).then_some(targets)
+    }
+
     /// Whether the arguments of a call tell every type parameter of a C# method. A lambda without
     /// written types tells its result alone.
     fn is_inferable(
@@ -538,8 +574,9 @@ impl Index<'_> {
         variables.iter().all(|variable| {
             list.iter().enumerate().any(|(at, parameter)| {
                 let written = written_type(parameter, false);
-                let argument = at.checked_sub(shift).and_then(|at| arguments.get(at));
-                let positional = names.get(at).is_none_or(Option::is_none);
+                let at = at.checked_sub(shift);
+                let argument = at.and_then(|at| arguments.get(at));
+                let positional = at.and_then(|at| names.get(at)).is_none_or(Option::is_none);
                 let shown = match argument {
                     Some(Argument::Function(Some(_))) if positional => {
                         match written.split_once('<') {

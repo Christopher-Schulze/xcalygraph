@@ -29,7 +29,7 @@ Flags: `-p GLOB` (path), `-l go,rust`, `-k fn,method`, `--exact` (no inferred), 
 
 - `<line> <signature>` to `<line> <name>` after hit 2. `:N` same file. `:5,9+2`: 9 plus 2. Top: `<line> <code>`, `+N lines` omitted, `<` caller, `>` callee, `t` test, `r` command.
 - `< f a.go:8 if x, caught E`: f calls only if x (inner 2; `unless` after exit), catches E. Go `returns call/slot` pre-defer.
-- Card: `m` member, `<m` its user, `f` fields, `^` supertype, `v` implementation, `t` test (`checks result:9`), `t2` via caller (`@2` to caller, `@` to target), `e` env read, `w` env write, `!` notice. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
+- Card: `m` member, `<m` its user, `f` fields, `^` supertype, `v` implementation, `t` test (`checks result:9`), `t2` via caller (`@2` to caller, `@` to target), `e` env read, `w` env write, `!` notice. Overloads share one, `m:LINE` used. `~ NAME` (JSON `evidence`) bundles setting roles. `t3`: two callers, suite setup. `-role`: none selected.
 - `coverage` `path-only`/`metadata`/failure: no counts.
 - `impact`: `>8 f` uses f, `?` per cause. Go diff uses pre-defer. `t` test, `r` run, `c` co-change only. `moved?`/`sig?`/`uncertain?` inferred.
 - `+N more`: raise `-b`, narrow `-p` or `--all` (show, impact, audit except 10 hotspots). Audit `used:N` uses, `ref:N` file refs.

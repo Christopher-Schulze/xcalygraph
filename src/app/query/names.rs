@@ -500,6 +500,36 @@ pub fn resolve_one(
     resolve_candidates(index, name, json, budget, found)
 }
 
+/// The nodes that NAME asks for: one, or all overloads of one method or function.
+pub fn resolve_overloads(
+    index: &Index,
+    filter: &Filter,
+    name: &str,
+    json: bool,
+    budget: usize,
+) -> Result<Vec<u32>, AppError> {
+    let found = lookup(index, filter, name);
+    if are_overloads(index, &found) {
+        return Ok(found);
+    }
+    resolve_candidates(index, name, json, budget, found).map(|node| vec![node])
+}
+
+/// Whether several nodes are one method or function with different parameters: all have the same
+/// full name, which starts with their module and class.
+fn are_overloads(index: &Index, found: &[u32]) -> bool {
+    let [first, rest @ ..] = found else {
+        return false;
+    };
+    let callable = |node: u32| matches!(index.node(node), Node::Symbol(symbol) if matches!(symbol.kind(), SymKind::Fn | SymKind::Method));
+    let label = index.label(*first);
+    !rest.is_empty()
+        && callable(*first)
+        && rest
+            .iter()
+            .all(|&other| callable(other) && index.label(other) == label)
+}
+
 pub fn resolve_candidates(
     index: &Index,
     name: &str,

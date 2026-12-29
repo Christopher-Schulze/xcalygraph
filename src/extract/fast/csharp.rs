@@ -3772,6 +3772,7 @@ impl<'a> Skim<'a> {
             None => engine::first_header(whole),
         };
         let raw = engine::without_comments(raw);
+        let raw = engine::without_directives(&raw);
         let header = engine::tidy_brackets(&facts::normalize_space(&raw));
         let header = header
             .trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())

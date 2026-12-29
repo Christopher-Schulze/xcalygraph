@@ -246,10 +246,13 @@ pub fn named(
     json: bool,
     budget: usize,
 ) -> Result<Vec<u32>, AppError> {
-    names
-        .iter()
-        .map(|name| super::names::resolve_one(index, filter, name, json, budget))
-        .collect()
+    let mut targets = Vec::new();
+    for name in names {
+        targets.extend(super::names::resolve_overloads(
+            index, filter, name, json, budget,
+        )?);
+    }
+    Ok(targets)
 }
 
 pub fn render_names(
@@ -2251,6 +2254,34 @@ fn write_changes(
     // Code changes first; config, docs and other files after.
     let mut ordered: Vec<&Target> = targets.iter().collect();
     ordered.sort_by_key(|target| !matches!(index.node(target.node), Node::Symbol(_)));
+    // `~ Store.Write src/store.cs:12,30,44`: overloads that stand together.
+    let mut joined: HashMap<u32, Vec<u32>> = HashMap::new();
+    if !writer.is_json() {
+        let mut heads: HashMap<(String, u32), u32> = HashMap::new();
+        ordered.retain(|target| {
+            let named = matches!(index.node(target.node), Node::Symbol(_));
+            if !named || !target.note.is_empty() || misfits.contains_key(&target.node) {
+                return true;
+            }
+            let key = (
+                index.label(target.node).into_owned(),
+                index.file_index_of(target.node),
+            );
+            match heads.get(&key) {
+                Some(&head) => {
+                    joined
+                        .entry(head)
+                        .or_default()
+                        .push(index.line_of(target.node));
+                    false
+                }
+                None => {
+                    heads.insert(key, target.node);
+                    true
+                }
+            }
+        });
+    }
     for (shown, target) in ordered.iter().enumerate() {
         if shown >= cap {
             more(writer, ordered.len() - shown, "changed");
@@ -2264,6 +2295,9 @@ fn write_changes(
         } else {
             format!("~ {} {path}:{line}", index.short_label(target.node))
         };
+        for other in joined.get(&target.node).into_iter().flatten() {
+            text.push_str(&format!(",{other}"));
+        }
         if !target.note.is_empty() {
             text.push(' ');
             text.push_str(&target.note);

@@ -17,6 +17,7 @@ use crate::domain::graph::{EdgeKind, is_env_write};
 use crate::infra::store::derived::EdgeRecord;
 
 mod deferred;
+pub mod overloads;
 mod returned;
 
 /// Absolute byte offset and complete source lines of an indexed function.
@@ -102,6 +103,8 @@ struct EdgeDisplay<'a> {
     /// The used node when the line of the use is written; a declaration line otherwise.
     used: Option<u32>,
     exact: bool,
+    /// The line of the overload that a caller uses, on a card for several.
+    overload: Option<u32>,
 }
 
 pub struct ShowOptions<'a> {
@@ -975,6 +978,7 @@ fn relation(
                 indent,
                 used,
                 exact: edge.is_exact(),
+                overload: None,
             },
         );
     }
@@ -1057,7 +1061,11 @@ fn write_edge(
         };
         format!(" {}{at}", check.kind.text())
     });
-    let suffix = format!("{suffix}{kind}{inferred}{condition}{check}");
+    let overload = display.overload.map_or(String::new(), |line| {
+        record.push(("overload", Value::Int(u64::from(line))));
+        format!(" m:{line}")
+    });
+    let suffix = format!("{suffix}{kind}{inferred}{overload}{condition}{check}");
     writer.location_line(&prefix, path, line, &suffix, &record)
 }
 
@@ -1356,6 +1364,7 @@ fn traverse(
                     indent: level,
                     used: (direction == Direction::In).then_some(part),
                     exact,
+                    overload: None,
                 },
             );
             written += 1;
@@ -1464,6 +1473,7 @@ fn write_tests(
                 indent,
                 used: Some(test.used),
                 exact: test.exact,
+                overload: None,
             },
         );
     }

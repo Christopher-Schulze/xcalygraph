@@ -529,6 +529,9 @@ impl<'t> Words<'t> {
         elements: &FastMap<&str, Option<&str>>,
     ) -> Option<(String, bool)> {
         let start = start + usize::from(self.at(start) == "await");
+        if let Some(plain) = self.plain_value(start) {
+            return Some((plain.to_owned(), true));
+        }
         if self.at(start) == "(" {
             let end = self.behind(start)?;
             let written =
@@ -635,6 +638,26 @@ impl<'t> Words<'t> {
             }
             ";" if path.ends_with("()") => Some((path, false)),
             ";" if path.contains('.') => Some((format!("{}{path}", facts::TYPEOF_PREFIX), false)),
+            _ => None,
+        }
+    }
+
+    /// The type of `"a"`, `true`, `5` and `typeof(Row)` alone: overloads tell them apart.
+    fn plain_value(&self, start: usize) -> Option<&'static str> {
+        if self.at(start) == "typeof" {
+            let end = self.behind(start + 1)?;
+            return (self.at(end) == ";").then_some("Type");
+        }
+        if self.at(start + 1) != ";" {
+            return None;
+        }
+        match self.at(start) {
+            "true" | "false" => Some("bool"),
+            text if text.starts_with(['"', '@', '$']) && text.ends_with('"') => Some("string"),
+            text if text.starts_with(|ch: char| ch.is_ascii_digit()) => text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then_some("int"),
             _ => None,
         }
     }

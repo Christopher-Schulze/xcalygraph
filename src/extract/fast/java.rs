@@ -1063,7 +1063,16 @@ impl Skim<'_> {
             self.type_parameters()?;
         }
         if keyword == "record" {
+            let first = self.bindings.len();
             self.parameters()?;
+            // The components of a record are its fields.
+            for component in &self.bindings[first..] {
+                self.fields.push(RawField {
+                    position: component.position,
+                    name: component.name.clone(),
+                    type_name: component.type_name.clone(),
+                });
+            }
         }
         loop {
             let kind = if self.eat_word("extends") {

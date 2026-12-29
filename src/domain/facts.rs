@@ -1758,9 +1758,13 @@ pub fn normalize_space(text: &str) -> String {
     out
 }
 
-/// First sentence of a comment text, max 120 chars.
+/// First sentence of a comment text, max 120 chars. `<summary>` of C# is no part of it.
 pub fn first_sentence(text: &str) -> String {
     let text = normalize_space(text);
+    let text = text
+        .strip_prefix("<summary>")
+        .map_or(&*text, str::trim_start);
+    let text = text.split("</summary>").next().unwrap_or(text).trim_end();
     let end = text
         .char_indices()
         .find(|&(index, ch)| {

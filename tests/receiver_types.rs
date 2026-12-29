@@ -1010,6 +1010,127 @@ fn swift_members_follow_results_choices_and_extensions() -> TestResult {
     Ok(())
 }
 
+/// C#: where no method of the class takes the arguments, its extension runs; a lambda names no
+/// type parameter; plain values tell overloads apart.
+#[test]
+fn csharp_extensions_run_where_no_method_fits() -> TestResult {
+    let root = support::exclusive_dir("receiver-csharp-beside")?;
+    write(
+        &root,
+        &[(
+            "Use.cs",
+            "using System;\nnamespace C;\npublic class Cfg {\n  public Cfg When(Func<int, bool> test, Action<Cfg> run) { return this; }\n  public Cfg Only(Func<int, bool> test) { return this; }\n  public Cfg Map(string key, Action<string, Cfg> run, int limit = 0) { return this; }\n  public Cfg Map<K>(string key, Action<K, Cfg> run, int limit = 0) { return this; }\n  public void Take(Type a) {}\n  public void Take(string a) {}\n  public void Take(int a) {}\n}\npublic static class Adds {\n  public static Cfg When(this Cfg to, string test, Action<Cfg> run) { return to; }\n  public static Cfg Only(this Loud to, string test) { return null; }\n}\npublic class Loud {}\npublic class Use {\n  void Text(Cfg c) { c.When(\"a\", x => {}); }\n  void Code(Cfg c) { c.When(a => a > 1, x => {}); }\n  void Other(Cfg c) { c.Only(\"a\"); }\n  void Open(Cfg c) { c.Map(\"a\", (_, _) => {}, limit: 1); }\n  void Kind(Cfg c) { var a = typeof(Use); c.Take(a); }\n  void Word(Cfg c) { var a = \"b\"; c.Take(a); }\n  void Count(Cfg c) { var a = 5; c.Take(a); }\n}\n",
+        )],
+    )?;
+    for (caller, method, expected) in [
+        ("Text", "When", "When Use.cs:13"),
+        ("Code", "When", "When Use.cs:4"),
+        ("Other", "Only", "Only Use.cs:5"),
+        ("Open", "Map", "Map Use.cs:6"),
+        ("Kind", "Take", "Take Use.cs:8"),
+        ("Word", "Take", "Take Use.cs:9"),
+        ("Count", "Take", "Take Use.cs:10"),
+    ] {
+        let mut found = targets(&root, &format!("Use.{caller}"))?;
+        found.retain(|target| target.starts_with(&format!("{method} ")));
+        let found: Vec<&str> = found.iter().map(|it| it.trim_end_matches('?')).collect();
+        assert_eq!(found, [expected], "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Java: the components of a record are its fields and accessors, reflection gives names and
+/// annotations.
+#[test]
+fn java_records_and_reflection_choose_overloads() -> TestResult {
+    let root = support::exclusive_dir("receiver-java-records")?;
+    write(
+        &root,
+        &[(
+            "Use.java",
+            "package j;\nimport java.lang.annotation.Annotation;\nrecord Row(int id, String name) {}\nclass Out {\n  void put(int a) {}\n  void put(String a) {}\n  void put(Annotation a) {}\n  void put(Class<?> a) {}\n}\nclass Use {\n  void field(Out o, Row r) { o.put(r.id + 6); }\n  void accessor(Out o, Row r) { o.put(r.name()); }\n  void name(Out o) { o.put(Use.class.getName()); }\n  void mark(Out o) { o.put(Use.class.getDeclaredField(\"a\").getDeclaredAnnotations()[0]); }\n  void kind(Out o) { o.put(Use.class); }\n}\n",
+        )],
+    )?;
+    for (caller, line) in [
+        ("field", 5),
+        ("accessor", 6),
+        ("name", 6),
+        ("mark", 7),
+        ("kind", 8),
+    ] {
+        let mut found = targets(&root, &format!("Use.{caller}"))?;
+        found.retain(|target| target.starts_with("put "));
+        assert_eq!(found, [format!("put Use.java:{line}")], "{caller}");
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// C++: a declaration goes with the definition that takes the same types, and a call through the
+/// base runs that one.
+#[test]
+fn cpp_overloads_pair_by_their_parameter_types() -> TestResult {
+    let root = support::exclusive_dir("receiver-cpp-pairs")?;
+    write(
+        &root,
+        &[
+            (
+                "cmp.h",
+                "class Slice {};\nclass Key {};\nclass Base {\n public:\n  virtual int Compare(const Slice& a, const Slice& b) const = 0;\n};\nclass Sub : public Base {\n public:\n  int Compare(const Slice& a, const Slice& b) const override;\n  int Compare(const Key& a, const Key& b) const;\n};\ninline int Sub::Compare(const Key& a, const Key& b) const { return 0; }\n",
+            ),
+            (
+                "cmp.cc",
+                "#include \"cmp.h\"\nint Sub::Compare(const Slice& a, const Slice& b) const { return 1; }\nint run(const Base* base, const Slice& a) { return base->Compare(a, a); }\n",
+            ),
+        ],
+    )?;
+    let mut found = targets(&root, "run")?;
+    found.retain(|target| target.contains("::Compare "));
+    found.sort();
+    assert_eq!(found, ["Base::Compare cmp.h:5", "Sub::Compare cmp.cc:2?"]);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Ruby: a class that other files open around a nested class is the part with its methods.
+#[test]
+fn ruby_reopened_classes_are_the_part_with_methods() -> TestResult {
+    let root = support::exclusive_dir("receiver-ruby-parts")?;
+    let mut files = vec![
+        (
+            "lib/shop/store.rb".to_owned(),
+            "module Shop\n  class Store\n    def initialize(a)\n      @a = a\n    end\n  end\nend\n".to_owned(),
+        ),
+        (
+            "lib/shop/use.rb".to_owned(),
+            "module Shop\n  class Use\n    def make\n      Shop::Store.new(1)\n    end\n  end\nend\n".to_owned(),
+        ),
+    ];
+    for part in ["Row", "Cell", "Lock", "Page", "Rack"] {
+        files.push((
+            format!("lib/shop/store/{}.rb", part.to_lowercase()),
+            format!("module Shop\n  class Store\n    class {part}\n      def go; end\n    end\n  end\nend\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    write(&root, &files)?;
+    let found = targets(&root, "Shop.Use.make")?;
+    assert!(
+        found.contains(&"Store lib/shop/store.rb:2".to_owned()),
+        "{found:?}"
+    );
+    assert!(
+        !found.iter().any(|target| target.contains("/store/")),
+        "{found:?}"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// Dart: constant constructors, those that hand on to another class, and `const Row.named(1)`.
 #[test]
 fn dart_constructors_of_every_form_are_called() -> TestResult {

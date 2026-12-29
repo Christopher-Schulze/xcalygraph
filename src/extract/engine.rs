@@ -6500,6 +6500,8 @@ fn signature(node: Node, source: &[u8], kind: SymKind, path: &str) -> String {
         .any(|suffix| path.ends_with(suffix))
         .then(|| without_comments(raw));
     let raw = bare.as_deref().unwrap_or(raw);
+    let plain = path.ends_with(".cs").then(|| without_directives(raw));
+    let raw = plain.as_deref().unwrap_or(raw);
     let text = normalized_header(raw, path.ends_with(".py") || path.ends_with(".pyi"));
     text.trim_end_matches(|ch: char| ch == '{' || ch == ';' || ch.is_whitespace())
         .trim_end_matches(" =")
@@ -6607,6 +6609,22 @@ pub(in crate::extract) fn first_header(text: &str) -> &str {
         at += 1;
     }
     if depth == 0 { text } else { line() }
+}
+
+/// A declaration of C# without `#if FEATURE` and `#endif` between its lines.
+pub(in crate::extract) fn without_directives(header: &str) -> std::borrow::Cow<'_, str> {
+    let directive = |line: &str| {
+        let word = line.trim_start().strip_prefix('#');
+        word.is_some_and(|word| {
+            word.trim_start()
+                .starts_with(|ch: char| ch.is_ascii_lowercase())
+        })
+    };
+    if !header.contains('#') || !header.lines().any(directive) {
+        return header.into();
+    }
+    let kept = header.split_inclusive('\n').filter(|line| !directive(line));
+    kept.collect::<String>().into()
 }
 
 /// A header of Java or C# without its comments, whose commas would count as parameters.
