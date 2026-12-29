@@ -524,8 +524,22 @@ impl Index<'_> {
         if kept.len() == targets.len() && kept.iter().all(same) {
             return None;
         }
-        // Overloads of one class were inferred only because there were several.
+        // Overloads of one class were inferred only because there were several. The arguments of an
+        // extension of Kotlin say nothing about what it is called on.
         let certain = |symbol: u32| {
+            let method = &self.symbols[symbol as usize];
+            if self.file_type(method.file) == Some(FileType::Kotlin)
+                && let Some(extended) = extended(&method.signature, &reference.name)
+            {
+                let is = |class: u32| *self.symbols[class as usize].name == *extended;
+                return match &receiver {
+                    Argument::Type(name, _) if *name == extended => true,
+                    Argument::Type(_, class) if *class != NONE => {
+                        self.declaring_types(*class).into_iter().any(is)
+                    }
+                    _ => reference.qualifier.is_none(),
+                };
+            }
             !self.symbols[symbol as usize].signature.contains("(this ")
                 || reference.qualifier.is_none()
                 || !self.instance_method_named(&reference.name)
@@ -540,6 +554,40 @@ impl Index<'_> {
             target.1 = confidence;
         }
         Some(Outcome::Targets(kept, confidence))
+    }
+
+    /// The Kotlin extension that a call means where no method of the class takes that many arguments:
+    /// `inspector.data(name, null)` beside a method `data` with three parameters.
+    pub(super) fn extension_beside(
+        &self,
+        file: u32,
+        imports: &Imports,
+        reference: &Ref,
+        targets: &Targets,
+    ) -> Option<Outcome> {
+        let method = |symbol: u32| {
+            let symbol = &self.symbols[symbol as usize];
+            symbol.parent != NONE && extended(&symbol.signature, &reference.name).is_none()
+        };
+        if reference.kind != facts::RefKind::Call
+            || reference.arity == facts::NO_ARITY
+            || targets
+                .iter()
+                .any(|&(symbol, _)| !method(symbol) || self.takes(symbol, reference.arity))
+        {
+            return None;
+        }
+        // The methods that implement the one of the class stand among the targets.
+        let found = targets.iter().find_map(|&(symbol, _)| {
+            let class = self.symbols[symbol as usize].parent;
+            let class = self.symbols[class as usize].name.as_str();
+            self.extension(file, imports, reference.scope, &reference.name, Some(class))
+        })?;
+        let Outcome::Targets(mut targets, confidence) = found else {
+            return None;
+        };
+        targets.retain(|&mut (symbol, _)| self.takes(symbol, reference.arity));
+        (!targets.is_empty()).then_some(Outcome::Targets(targets, confidence))
     }
 
     /// The extensions of the class of some methods of C# that take none of the arguments; nothing

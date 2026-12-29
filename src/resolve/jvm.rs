@@ -392,6 +392,8 @@ impl Index<'_> {
         });
         candidates.sort_unstable();
         candidates.dedup();
+        // Another type can have a member or an extension of that name that nobody sees here.
+        let mut proven = false;
         if let Some(receiver) = receiver.map(simple_type) {
             let matching: Ids = candidates
                 .iter()
@@ -402,11 +404,16 @@ impl Index<'_> {
                         .is_some_and(|declared| declared == receiver)
                 })
                 .collect();
-            if !matching.is_empty() {
+            if matching.is_empty() {
+                candidates.retain(|&mut candidate| {
+                    self.can_extend(file, imports, scope, candidate, receiver)
+                });
+            } else {
                 candidates = matching;
+                proven = true;
             }
         }
-        let confidence = if candidates.len() == 1 {
+        let confidence = if proven && candidates.len() == 1 {
             crate::domain::graph::Confidence::Exact
         } else {
             crate::domain::graph::Confidence::Inferred
@@ -419,9 +426,68 @@ impl Index<'_> {
         })
     }
 
+    /// Whether an extension of another type can still be one of `receiver`: a class of the project
+    /// has to be above it, what is above a class of a library is not known.
+    fn can_extend(
+        &self,
+        file: u32,
+        imports: &Imports,
+        scope: Option<u32>,
+        extension: u32,
+        receiver: &str,
+    ) -> bool {
+        let symbol = &self.symbols[extension as usize];
+        let Some(extended) = extension_receiver(&symbol.signature, &symbol.name)
+            .and_then(|written| self.resolve_type(symbol.file, None, None, written))
+        else {
+            return true;
+        };
+        self.resolve_type(file, Some(imports), scope, receiver)
+            .is_some_and(|(types, _)| {
+                types.iter().any(|&held| {
+                    let above = self.declaring_types(held);
+                    extended.0.iter().any(|class| above.contains(class))
+                })
+            })
+    }
+
+    /// `Writer` inside of `fun Writer.send() { .. }`: its members need no name in front, and `this`
+    /// is one.
+    pub(super) fn extended_type(&self, file: u32, scope: Option<u32>) -> Option<Ids> {
+        if self.file_type(file) != Some(FileType::Kotlin) {
+            return None;
+        }
+        let facts = self.facts(file)?;
+        let mut current = scope;
+        while let Some(local) = current {
+            let symbol = facts.symbols.get(local as usize)?;
+            if symbol.kind().is_type() {
+                return None;
+            }
+            if symbol.kind().is_callable()
+                && let Some(receiver) = extension_receiver(&symbol.signature, &symbol.name)
+            {
+                let (types, _) = self.resolve_type(file, None, symbol.parent, receiver)?;
+                return Some(types);
+            }
+            current = symbol.parent;
+        }
+        None
+    }
+
     /// Members `name` of the class enclosing `scope`, its supertypes included: unqualified calls
     /// and constants inside a class body.
     pub(super) fn enclosing_members(&self, file: u32, scope: Option<u32>, name: &str) -> Ids {
+        // The receiver of an extension function hides the class around it.
+        if let Some(types) = self.extended_type(file, scope) {
+            let own: Ids = types
+                .iter()
+                .flat_map(|&owner| self.members(owner, name))
+                .collect();
+            if !own.is_empty() {
+                return own;
+            }
+        }
         let Some(types) = self.enclosing_type_chain(file, scope) else {
             return Ids::new();
         };
@@ -442,7 +508,17 @@ impl Index<'_> {
         scope: Option<u32>,
         name: &str,
     ) -> Option<Option<(Ids, crate::domain::graph::Confidence)>> {
-        let mut types = self.enclosing_type_chain(file, scope)?;
+        let around = self.enclosing_type_chain(file, scope);
+        let mut types = self.extended_type(file, scope).unwrap_or_default();
+        if types.is_empty() {
+            types = around?;
+        } else {
+            types = types
+                .iter()
+                .flat_map(|&owner| self.declaring_types(owner))
+                .chain(around.into_iter().flatten())
+                .collect();
+        }
         // `Repository.Find()` with a property of the base class.
         if is_dotnet(self.file_type(file)) {
             let mut seen: HashSet<u32> = HashSet::default();

@@ -342,6 +342,8 @@ fn show_one(
     let root = workspace.root.as_path();
     let json = options.json;
     let ambiguity = budget.min(query::names::AMBIGUITY_BUDGET);
+    let card =
+        |node: u32, budget: usize| symbol_card(index, filter, name, node, options, root, budget);
     let node = 'node: {
         let asked = query::names::resolve_overloads(index, filter, name, json, ambiguity);
         match asked.map(|found| match found.as_slice() {
@@ -349,6 +351,10 @@ fn show_one(
             _ => Err(found),
         }) {
             Ok(Ok(only)) => only,
+            Ok(Err(parts)) if query::names::are_companions(index, &parts) => {
+                let cards = parts.iter().map(|&part| card(part, budget / 2));
+                return Ok(cards.collect());
+            }
             Ok(Err(overloads)) => {
                 return Ok(overloads_card(
                     index, filter, name, &overloads, options, root, budget,
@@ -381,6 +387,20 @@ fn show_one(
             Err(error) => return Err(error),
         }
     };
+    Ok(card(node, budget))
+}
+
+/// The card of one symbol or file with what is worth knowing about the answer.
+fn symbol_card(
+    index: &query::Index,
+    filter: &query::Filter,
+    name: &String,
+    node: u32,
+    options: &crate::cli::Options,
+    root: &Path,
+    budget: usize,
+) -> String {
+    let json = options.json;
     let (note, budget) = {
         let names = std::slice::from_ref(name);
         query::closing_notes(index, filter, Some(root), names, &[node], json, budget)
@@ -396,7 +416,7 @@ fn show_one(
         };
         query::show::render(index, filter, node, name, &show)
     };
-    Ok(query::with_rest(json, budget, options.all, card) + &note)
+    query::with_rest(json, budget, options.all, card) + &note
 }
 
 /// One card for all overloads of a NAME.

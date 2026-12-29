@@ -10,7 +10,8 @@
   (#eq? @_enum "enum")) @definition.enum
 (object_declaration name: (identifier) @name) @definition.class
 (function_declaration name: (identifier) @name) @definition.function
-(function_declaration (function_value_parameters) . (user_type) @return.type) @return
+; `Row?` holds or gives a `Row` like the plain type.
+(function_declaration (function_value_parameters) . [(user_type) @return.type (nullable_type (user_type) @return.type)]) @return
 (source_file (property_declaration (variable_declaration (identifier) @name)) @definition.variable)
 ; Properties of an object exist once: `Limits.low`.
 (object_declaration (class_body (property_declaration (variable_declaration (identifier) @name)) @definition.variable))
@@ -53,8 +54,8 @@
 (annotation (user_type . (identifier) @name)) @reference.type
 (annotation (constructor_invocation (user_type . (identifier) @name))) @reference.type
 
-(parameter (identifier) @binding.name (user_type) @binding.type) @binding
-(class_parameter (identifier) @binding.name (user_type) @binding.type) @binding
+(parameter (identifier) @binding.name [(user_type) @binding.type (nullable_type (user_type) @binding.type)]) @binding
+(class_parameter (identifier) @binding.name [(user_type) @binding.type (nullable_type (user_type) @binding.type)]) @binding
 (property_declaration
   (variable_declaration (identifier) @binding.name)
   (call_expression . (identifier) @binding.ctor)
@@ -64,13 +65,19 @@
   (call_expression . (identifier) @binding.call)
   (#match? @binding.call "^[a-z_]")) @binding
 ; A written type says more than the call behind it and stands last.
-(property_declaration (variable_declaration (identifier) @binding.name (user_type) @binding.type)) @binding
-(for_statement (variable_declaration (identifier) @binding.name (user_type) @binding.type)) @binding
+(property_declaration (variable_declaration (identifier) @binding.name [(user_type) @binding.type (nullable_type (user_type) @binding.type)])) @binding
+(for_statement (variable_declaration (identifier) @binding.name [(user_type) @binding.type (nullable_type (user_type) @binding.type)])) @binding
 
 (class_body
-  (property_declaration (variable_declaration (identifier) @field.name (user_type) @field.type)) @field)
+  (property_declaration (variable_declaration (identifier) @field.name [(user_type) @field.type (nullable_type (user_type) @field.type)])) @field)
+; `val rows = Rows()` of a class without a written type
+(class_body
+  (property_declaration
+    (variable_declaration (identifier) @field.name .)
+    (call_expression . (identifier) @field.type)
+    (#match? @field.type "^[A-Z]")) @field)
 (primary_constructor
-  (class_parameters (class_parameter (identifier) @field.name (user_type) @field.type) @field))
+  (class_parameters (class_parameter (identifier) @field.name [(user_type) @field.type (nullable_type (user_type) @field.type)]) @field))
 
 (call_expression
   . (navigation_expression . (identifier) @_system (identifier) @_getenv .)

@@ -192,3 +192,46 @@ fn settings_of_a_service_join_their_deployments() -> Result<(), Box<dyn Error>> 
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// A class of Scala and its companion object are one name: `show` and `impact` answer for both.
+#[test]
+fn a_scala_class_and_its_object_answer_together() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("scala-companions")?;
+    fs::write(
+        root.join("Store.scala"),
+        "package shop\n\nobject Store {\n  def open(): Store = new Store(1)\n}\n\nclass Store(size: Int) {\n  def load(): Int = size\n}\n\nobject Use {\n  def run(): Int = Store.open().load()\n}\n",
+    )?;
+    fs::write(root.join("Other.scala"), "package other\n\nclass Twice\n")?;
+    fs::write(root.join("More.scala"), "package more\n\nclass Twice\n")?;
+    let (code, card) = ask(&root, &["show", "Store"])?;
+    assert_eq!(code, Some(0), "{card}");
+    for part in ["object Store", "class Store", "def open", "def load"] {
+        assert!(card.contains(part), "{part}: {card}");
+    }
+    let (code, impact) = ask(&root, &["impact", "Store"])?;
+    assert_eq!(code, Some(0), "{impact}");
+    assert!(impact.contains("Use.run"), "{impact}");
+    // Two classes of one name in two packages stay a question.
+    let (code, _) = ask(&root, &["show", "Twice"])?;
+    assert_eq!(code, Some(3));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// Nested types of one name have their own members only.
+#[test]
+fn nested_types_of_one_name_keep_their_members() -> Result<(), Box<dyn Error>> {
+    let root = support::exclusive_dir("nested-members")?;
+    for (class, method) in [("Row", "first"), ("Cell", "second")] {
+        fs::write(
+            root.join(format!("{class}.java")),
+            format!(
+                "package shop;\n\nclass {class} {{\n  static class Builder {{\n    void {method}() {{}}\n  }}\n}}\n"
+            ),
+        )?;
+    }
+    let (_, card) = ask(&root, &["show", "Row.Builder"])?;
+    assert!(card.contains("first") && !card.contains("second"), "{card}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

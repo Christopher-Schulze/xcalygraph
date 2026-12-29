@@ -211,6 +211,36 @@ export function fail() { return 0; }
     Ok(())
 }
 
+/// C joins the words of a name without a mark. A word that only holds one of the terms, or that
+/// says mostly something else, is no match.
+#[test]
+fn find_reads_names_whose_words_are_joined() -> Result<(), Box<dyn Error>> {
+    let work = TempDir::new()?;
+    let root = work.0.join("root");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("gc.c"),
+        "static void reallymarkobject(int g) { g++; }
+static void objectmarkers(int g) { g++; }
+static void remarkable(int g) { g++; }
+static void markobjectwhileothersarestillwaiting(int g) { g++; }
+void lookup(int g) { g++; }
+",
+    )?;
+    let out = support::command(env!("CARGO_BIN_EXE_silphscope"), &work.0)
+        .args(["find", "where does it mark objects", "--json", "-C"])
+        .arg(&root)
+        .arg("--index-dir")
+        .arg(work.0.join("index"))
+        .output()?;
+    let answer = String::from_utf8(out.stdout)?;
+    assert!(answer.contains("reallymarkobject"), "{answer}");
+    for other in ["remarkable", "whileothers", "lookup"] {
+        assert!(!answer.contains(other), "{other}: {answer}");
+    }
+    Ok(())
+}
+
 #[test]
 fn find_shows_the_choice_inside_a_long_callback() -> Result<(), Box<dyn Error>> {
     let work = TempDir::new()?;

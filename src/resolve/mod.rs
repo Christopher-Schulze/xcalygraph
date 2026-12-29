@@ -116,7 +116,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 312;
+pub const RESOLVE_VERSION: u32 = 313;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -2843,16 +2843,7 @@ impl<'a> Index<'a> {
             outers.sort_unstable();
             outers.dedup();
         }
-        self.by_name
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&s| {
-                let symbol = &self.symbols[s as usize];
-                symbol.kind.is_type() && outers.contains(&symbol.parent)
-            })
-            .collect()
+        self.types_inside(&outers, name).unwrap_or_default()
     }
 
     fn cpp_alias_targets(&self, alias: u32) -> Ids {
@@ -4218,6 +4209,19 @@ impl<'a> Index<'a> {
             }
             if jvm::is_dotnet(file_type) {
                 outcome = self.seen_targets(file, outcome);
+            }
+            #[cfg(any(
+                feature = "lang-java",
+                feature = "lang-csharp",
+                feature = "lang-kotlin",
+                feature = "lang-scala",
+                feature = "lang-groovy"
+            ))]
+            if file_type == Some(FileType::Kotlin)
+                && let Outcome::Targets(targets, _) = &outcome
+                && let Some(extension) = self.extension_beside(file, imports, reference, targets)
+            {
+                outcome = extension;
             }
             #[cfg(any(
                 feature = "lang-java",
@@ -8194,6 +8198,21 @@ impl<'a> Index<'a> {
                 let members = self.js_function_members(*function, name, true);
                 return pick_members(self, members, confidence, reference.arity);
             }
+            // `new Row.Builder().size(1)`
+            if constructed
+                && callee.contains('.')
+                && jvm::is_class_based(self.file_type(file))
+                && let Some((types, confidence)) =
+                    self.resolve_type(file, Some(imports), reference.scope, callee)
+            {
+                let members: Ids = types
+                    .iter()
+                    .flat_map(|&type_symbol| self.members(type_symbol, name))
+                    .collect();
+                if !members.is_empty() {
+                    return pick_members(self, members, confidence, reference.arity);
+                }
+            }
             let binding = Binding {
                 scope: reference.scope,
                 name: String::new().into(),
@@ -8942,6 +8961,10 @@ impl<'a> Index<'a> {
                 Some(types) => Some((types, Confidence::Inferred)),
                 None => return Receiver::Unknown,
             }
+        } else if head == "this"
+            && let Some(types) = self.extended_type(file, scope)
+        {
+            Some((types, Confidence::Exact))
         } else if matches!(head, "self" | "this" | "Self" | "$this") {
             match self.owner_type(file, scope) {
                 Some(types) if objc => Some((self.objc_class_parts(&types), Confidence::Exact)),
@@ -10745,13 +10768,24 @@ impl Index<'_> {
         let mut pairs: Vec<(u32, u32)> = Vec::new();
         for (&(scope, owner, _), methods) in &self.methods {
             for &type_symbol in types_by_scope.get(&(scope, owner)).into_iter().flatten() {
-                let rust =
-                    self.file_type(self.symbols[type_symbol as usize].file) == Some(FileType::Rust);
+                let language = self.file_type(self.symbols[type_symbol as usize].file);
+                let rust = language == Some(FileType::Rust);
+                let scala = language == Some(FileType::Scala);
                 pairs.extend(methods.iter().filter_map(|&method| {
                     if rust && !self.rust_impl_owner_matches(type_symbol, method) {
                         return None;
                     }
                     let parent = self.symbols[method as usize].parent;
+                    // `build` of `Row.Builder` is none of `Cell.Builder`. The parts of one type
+                    // share their members, a class of Scala and its object do not.
+                    if parent != NONE
+                        && parent != type_symbol
+                        && self.symbols[parent as usize].kind.is_type()
+                        && (scala
+                            || self.type_chain_name(parent) != self.type_chain_name(type_symbol))
+                    {
+                        return None;
+                    }
                     if parent != NONE
                         && self.symbols[parent as usize].flags & facts::FLAG_TYPESCRIPT_AUGMENTATION
                             != 0

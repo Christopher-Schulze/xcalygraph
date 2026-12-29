@@ -583,7 +583,7 @@ pub fn resolve_overloads(
     budget: usize,
 ) -> Result<Vec<u32>, AppError> {
     let found = lookup(index, filter, name);
-    if are_overloads(index, &found) {
+    if are_overloads(index, &found) || are_companions(index, &found) {
         return Ok(found);
     }
     resolve_candidates(index, name, json, budget, found).map(|node| vec![node])
@@ -602,6 +602,24 @@ fn are_overloads(index: &Index, found: &[u32]) -> bool {
         && rest
             .iter()
             .all(|&other| callable(other) && index.label(other) == label)
+}
+
+/// Whether two nodes are a class of Scala and the object of that name beside it, which hold the
+/// members of one name together.
+pub fn are_companions(index: &Index, found: &[u32]) -> bool {
+    let &[first, second] = found else {
+        return false;
+    };
+    let class =
+        |node: u32| matches!(index.node(node), Node::Symbol(symbol) if symbol.kind().is_type());
+    let path = index.path_of(first);
+    class(first)
+        && class(second)
+        && [".scala", ".sc"]
+            .iter()
+            .any(|ending| path.ends_with(ending))
+        && path == index.path_of(second)
+        && index.label(first) == index.label(second)
 }
 
 pub fn resolve_candidates(

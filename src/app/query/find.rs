@@ -9,7 +9,7 @@ use crate::domain::filetype::FileType;
 use crate::domain::graph::EdgeKind;
 use crate::domain::search::{self, B, FIELD_WEIGHTS, FIELDS, K1};
 use crate::infra::scan::read_source;
-use crate::infra::store::derived::PostingRecord;
+use crate::infra::store::derived::{Derived, PostingRecord};
 
 const EXACT_NAME_BONUS: f32 = 5.0;
 const RANK_WEIGHT: f32 = 2.0;
@@ -524,7 +524,7 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
     let node_count = derived.node_count() as f32;
     let averages = derived.averages();
     let lengths = derived.lengths();
-    let postings: Vec<(Vec<PostingRecord>, Vec<PostingRecord>)> = terms
+    let mut postings: Vec<(Vec<PostingRecord>, Vec<PostingRecord>)> = terms
         .iter()
         .enumerate()
         .map(|(i, term)| {
@@ -570,6 +570,9 @@ fn search_terms(index: &Index, filter: &Filter, query: &str) -> Vec<Hit> {
             (exact, expanded)
         })
         .collect();
+    for (term, list) in joined_names(derived, &terms) {
+        merge_postings(&mut postings[term].0, &list);
+    }
     let mut candidates: Vec<u32> = postings
         .iter()
         .flat_map(|(exact, expanded)| exact.iter().chain(expanded).map(|p| p.node))
@@ -809,6 +812,58 @@ fn expanded_term(term: &str, phrase: bool) -> Option<String> {
         return term.strip_suffix("ion").map(str::to_owned);
     }
     (term.len() >= 4 && term.is_ascii()).then(|| format!("{term}iz"))
+}
+
+/// Symbols whose name joins two terms without a mark between them, for each of the two:
+/// `reallymarkobject` for `mark objects`. C writes most of its names like this.
+fn joined_names(derived: &Derived, terms: &[String]) -> Vec<(usize, Vec<PostingRecord>)> {
+    let mut found = Vec::new();
+    let usable =
+        |term: &String| term.len() >= 4 && term.bytes().all(|byte| byte.is_ascii_lowercase());
+    let usable: Vec<(usize, &str)> = terms
+        .iter()
+        .enumerate()
+        .filter(|(_, term)| usable(term))
+        .map(|(at, term)| (at, term.as_str()))
+        .collect();
+    if usable.len() < 2 {
+        return found;
+    }
+    for record in derived.tokens() {
+        let token = derived.string(record.token);
+        if token.len() < 8 {
+            continue;
+        }
+        for &(left, first) in &usable {
+            let Some(place) = token.find(first) else {
+                continue;
+            };
+            let behind = &token[place + first.len()..];
+            for &(right, second) in &usable {
+                // The rest of the word is shorter than what the terms explain.
+                if left != right
+                    && behind.starts_with(second)
+                    && (first.len() + second.len()) * 2 > token.len()
+                {
+                    let names: Vec<PostingRecord> = derived
+                        .postings(token)
+                        .into_iter()
+                        .filter(|posting| posting.tf(search::NAME) > 0)
+                        .collect();
+                    found.push((left, names.clone()));
+                    found.push((right, names));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Adds the nodes of `more` that `list` does not have; both are in node order.
+fn merge_postings(list: &mut Vec<PostingRecord>, more: &[PostingRecord]) {
+    let known: HashSet<u32> = list.iter().map(|posting| posting.node).collect();
+    list.extend(more.iter().filter(|posting| !known.contains(&posting.node)));
+    list.sort_unstable_by_key(|posting| posting.node);
 }
 
 fn posting(list: &[PostingRecord], node: u32) -> Option<&PostingRecord> {

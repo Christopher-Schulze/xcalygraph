@@ -544,7 +544,23 @@ impl Index<'_> {
                     .then(|| self.called_field(types, step.name))
                     .flatten()
             })
+            .or_else(|| self.types_inside(types, step.name))
             .ok_or(ChainFailure::Unknown)
+    }
+
+    /// `Row.Builder`, also where it is called: the types `name` that stand inside of some types.
+    pub(super) fn types_inside(&self, types: &[u32], name: &str) -> Option<Ids> {
+        let nested: Ids = self
+            .by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&inner| {
+                let inner = &self.symbols[inner as usize];
+                inner.kind.is_type() && types.contains(&inner.parent)
+            })
+            .collect();
+        (!nested.is_empty()).then_some(nested)
     }
 
     /// Result of `app.get(..)` where `get: Route<this>` is a field and `interface Route<T>`

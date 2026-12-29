@@ -411,7 +411,7 @@ impl<'a> Skim<'a> {
 struct TypeSeg {
     start: usize,
     end: usize,
-    /// `Row`, `a.b.Row<T>`: a plain type, no `Row?`, function or intersection.
+    /// `Row`, `a.b.Row<T>?`: a plain type, no function or intersection. The `?` lies behind `end`.
     plain: bool,
 }
 
@@ -860,6 +860,8 @@ impl<'a> Skim<'a> {
         }
         let start = self.byte_of(self.pos);
         let mut plain = true;
+        // Where the `?` of a plain type stands.
+        let mut nullable = None;
         while self.at(b'@') || self.at_word("suspend") {
             if self.at(b'@') {
                 self.annotation()?;
@@ -913,7 +915,8 @@ impl<'a> Skim<'a> {
                 || self.glued(self.pos, "?.(")
                 || self.glued(self.pos, "??")
             {
-                plain = false;
+                plain &= nullable.is_none();
+                nullable = nullable.or(Some(self.pos));
                 self.pos += 1;
             } else if self.at(b'&') && !self.glued(self.pos, "&&") {
                 plain = false;
@@ -930,7 +933,7 @@ impl<'a> Skim<'a> {
         }
         Ok(TypeSeg {
             start,
-            end: self.end_of(self.pos - 1),
+            end: self.end_of(nullable.filter(|_| plain).unwrap_or(self.pos) - 1),
             plain,
         })
     }
@@ -1688,6 +1691,8 @@ impl<'a> Skim<'a> {
         let mut typed = None;
         // `val row: Base = Row()` holds a `Row`.
         let mut made = false;
+        // The class whose constructor gives the value.
+        let mut built = None;
         if several {
             self.several_names()?;
         } else {
@@ -1710,6 +1715,7 @@ impl<'a> Skim<'a> {
                 let plain = typed.as_ref().is_some_and(|seg| seg.plain);
                 if self.bind_call(start, name, callee, plain) {
                     made = true;
+                    built = Some(callee);
                 }
             }
         } else if self.eat_word("by") {
@@ -1717,6 +1723,16 @@ impl<'a> Skim<'a> {
         }
         self.accessors(place)?;
         let Some(name) = name else { return Ok(()) };
+        if let Some(callee) = built
+            && typed.is_none()
+            && matches!(place, Place::Member { .. })
+        {
+            self.fields.push(RawField {
+                position: self.byte_of(start),
+                name: self.text_of(name).to_owned(),
+                type_name: engine::type_name(self.text_of(callee)),
+            });
+        }
         if let Some(seg) = &typed {
             if !made {
                 self.bind(self.byte_of(start), name, seg);
