@@ -12,6 +12,7 @@ mod cobol;
 mod cpp_values;
 #[cfg(any(feature = "lang-java", feature = "lang-csharp", feature = "lang-dart"))]
 mod dart_flow;
+mod dbt;
 pub mod derive;
 mod dotnet;
 mod dotnet_projects;
@@ -116,7 +117,7 @@ pub use ruby::declare_made;
 pub use surface::surface_hash;
 
 /// Bumped whenever resolution or derived data change; a mismatch re-derives the index.
-pub const RESOLVE_VERSION: u32 = 313;
+pub const RESOLVE_VERSION: u32 = 314;
 
 /// Maximum implementations a dispatched call fans out to (resolution step 6).
 const MAX_DISPATCH: usize = 10;
@@ -285,6 +286,7 @@ struct Index<'a> {
     csharp_extensions: std::sync::OnceLock<HashSet<Name>>,
     /// Where the files of the packages of Dart stand.
     dart_libraries: std::sync::OnceLock<imports::DartLibraries<'a>>,
+    dbt_projects: std::sync::OnceLock<dbt::Projects<'a>>,
     /// .NET `global using` directives with their file: visible in every file of the language.
     global_usings: Vec<(u32, &'a facts::Import)>,
     /// Each `Module` of VB.NET, whose members need no qualifier.
@@ -1068,6 +1070,7 @@ impl<'a> Index<'a> {
             ))]
             csharp_extensions: std::sync::OnceLock::new(),
             dart_libraries: std::sync::OnceLock::new(),
+            dbt_projects: std::sync::OnceLock::new(),
             global_usings: Vec::new(),
             vb_modules: Vec::new(),
             vb_spellings: HashMap::default(),
@@ -3715,6 +3718,12 @@ impl<'a> Index<'a> {
                 .and_then(|qualifier| qualifier.strip_prefix(facts::JINJA_NAME))
             {
                 self.jinja_name(file, form, reference)
+            } else if let Some(form) = reference
+                .qualifier
+                .as_deref()
+                .and_then(|qualifier| qualifier.strip_prefix(facts::DBT_NAME))
+            {
+                self.dbt_name(file, form, &reference.name)
             } else if let Some(form) = reference
                 .qualifier
                 .as_deref()

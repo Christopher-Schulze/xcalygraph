@@ -726,6 +726,9 @@ pub const EJS_NAME: &str = "silphscope:ejs:";
 /// Prefix of the way Jinja and Ansible look a name up: `extends`, `from:TEMPLATE`, `filter`,
 /// `role` (`src/extract/jinja.rs`).
 pub const JINJA_NAME: &str = "silphscope:jinja:";
+/// Prefix of the way dbt looks a name up: `ref`, `ref:PACKAGE`, `source:GROUP`, `macro`,
+/// `dispatch` (`src/extract/dbt.rs`).
+pub const DBT_NAME: &str = "silphscope:dbt:";
 /// Prefix of the way COBOL, JCL and CICS look a name up: `data.GROUP`, `label`, `call`, `copy`
 /// (`src/extract/cobol.rs`).
 pub const COBOL_NAME: &str = "silphscope:cobol:";

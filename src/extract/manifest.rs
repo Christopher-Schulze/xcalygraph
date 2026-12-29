@@ -79,6 +79,7 @@ fn parse_other(name: &str, text: &str) -> Option<Manifest> {
         }
         "DESCRIPTION" => Some(r_description(text)),
         "pubspec.yaml" => Some(pubspec(text)),
+        "dbt_project.yml" => Some(dbt_project(text)),
         "remappings.txt" | "foundry.toml" => Some(solidity_remappings(text)),
         "pyproject.toml" => Some(build_manifests::pyproject(text)),
         "pom.xml" => Some(build_manifests::pom(text)),
@@ -532,6 +533,17 @@ fn solidity_remappings(text: &str) -> Manifest {
 }
 
 /// Dart `pubspec.yaml`: package `name` and the keys of `dependencies` and `dev_dependencies`.
+/// The name that other projects of dbt write in front of its models and macros.
+fn dbt_project(text: &str) -> Manifest {
+    let name = text.lines().find_map(|line| line.strip_prefix("name:"));
+    let name = name.map(|name| name.split(" #").next().unwrap_or(name));
+    let name = name.map(|name| name.trim().trim_matches(['"', '\'']).to_owned());
+    Manifest {
+        module: name.filter(|name| !name.is_empty()),
+        ..Manifest::default()
+    }
+}
+
 fn pubspec(text: &str) -> Manifest {
     let mut manifest = Manifest::default();
     let mut section = "";

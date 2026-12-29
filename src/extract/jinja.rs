@@ -45,9 +45,9 @@ const DEEPEST: usize = 32;
 
 /// A word, string or mark of an expression.
 #[derive(Clone, Copy)]
-struct Word<'t> {
-    text: &'t str,
-    line: u32,
+pub(super) struct Word<'t> {
+    pub(super) text: &'t str,
+    pub(super) line: u32,
 }
 
 /// An open `{% block %}`, `{% for %}` and so on.
@@ -129,12 +129,14 @@ pub(super) fn page(text: &str) -> String {
     String::from_utf8(page).unwrap_or_default()
 }
 
-/// Adds the facts of a template; `values` asks for the variables that it reads, too.
-pub(super) fn add(text: &str, values: bool, facts: &mut Facts) {
-    let mut reader = Reader {
-        values,
-        ..Reader::default()
-    };
+/// The words of an expression that stands alone, as in a value of YAML.
+pub(super) fn expression_words(text: &str, line: u32) -> Vec<Word<'_>> {
+    words(text, 0, line, "}}").0
+}
+
+/// Hands the words of every tag over, with whether it is a statement. Comments and what `raw`
+/// holds are no tags.
+pub(super) fn each_tag<'t>(text: &'t str, mut emit: impl FnMut(&[Word<'t>], bool)) {
     let bytes = text.as_bytes();
     let (mut at, mut line, mut counted) = (0, 1_u32, 0);
     while let Some(next) = memchr::memchr(b'{', &bytes[at..]) {
@@ -166,14 +168,25 @@ pub(super) fn add(text: &str, values: bool, facts: &mut Facts) {
             at = end_of(text, end, &format!("end{tag}"));
             continue;
         }
-        if close == "%}" {
-            reader.statement(&words);
-        } else {
-            reader.expression(&words);
-        }
+        emit(&words, close == "%}");
         at = end;
     }
-    let last = super::count_lines(bytes);
+}
+
+/// Adds the facts of a template; `values` asks for the variables that it reads, too.
+pub(super) fn add(text: &str, values: bool, facts: &mut Facts) {
+    let mut reader = Reader {
+        values,
+        ..Reader::default()
+    };
+    each_tag(text, |words, statement| {
+        if statement {
+            reader.statement(words);
+        } else {
+            reader.expression(words);
+        }
+    });
+    let last = super::count_lines(text.as_bytes());
     let first = facts.symbols.len() as u32;
     for mut symbol in reader.facts.symbols {
         symbol.end_line = symbol.end_line.min(last.max(symbol.line));
@@ -284,7 +297,7 @@ fn words<'t>(text: &'t str, from: usize, first: u32, close: &str) -> (Vec<Word<'
     (found, bytes.len())
 }
 
-fn string<'t>(word: &Word<'t>) -> Option<&'t str> {
+pub(super) fn string<'t>(word: &Word<'t>) -> Option<&'t str> {
     ['"', '\'']
         .into_iter()
         .find_map(|mark| word.text.strip_prefix(mark)?.strip_suffix(mark))

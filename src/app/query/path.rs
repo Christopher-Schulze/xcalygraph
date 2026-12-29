@@ -19,6 +19,10 @@ const KINDS: [EdgeKind; 7] = [
     EdgeKind::Runs,
 ];
 
+/// Relations that lead on but connect nothing backwards: two users of one test or one table have
+/// nothing to do with each other.
+const FORWARD: [EdgeKind; 3] = [EdgeKind::Tests, EdgeKind::Queries, EdgeKind::Writes];
+
 /// One hop of a path: the node reached, whether the hop ran against edge direction and whether
 /// it is proven (an exact edge taken in its own direction). The first hop is the start node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,10 +97,8 @@ pub fn shortest(
                 .filter(|_| undirected)
                 .flat_map(|part| index.derived.incoming(part).iter().map(|edge| (edge, true)));
             for (edge, reversed) in forward.chain(backward) {
-                // Test-owned calls are directed dependencies. A shared test must never
-                // connect unrelated callees through the undirected fallback.
                 let kind = edge.kind();
-                if !(KINDS.contains(&kind) || (!undirected && kind == EdgeKind::Tests))
+                if !(KINDS.contains(&kind) || (!undirected && FORWARD.contains(&kind)))
                     || !filter.edge(edge)
                 {
                     continue;
@@ -363,7 +365,7 @@ fn step<'a>(
                 .map(move |edge| (part, edge))
         });
     let known = edges.filter(|(_, edge)| {
-        (KINDS.contains(&edge.kind()) || edge.kind() == EdgeKind::Tests)
+        (KINDS.contains(&edge.kind()) || FORWARD.contains(&edge.kind()))
             && index.derived.interface_canonical(edge.node) == to
             && filter.edge(edge)
             && (!exact || edge.is_exact())

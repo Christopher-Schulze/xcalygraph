@@ -61,6 +61,7 @@ mod css;
 mod dart_routes;
 #[cfg(feature = "lang-dart")]
 mod dart_values;
+mod dbt;
 mod declared_names;
 #[cfg(any(
     feature = "lang-c",
@@ -275,7 +276,7 @@ use crate::domain::role::{self, Role};
 /// Rows of a CSV or TSV file that reach search.
 const CSV_INDEXED_ROWS: usize = 2000;
 /// Bumped whenever extraction code changes output, so existing indexes rebuild.
-const EXTRACTION_VERSION: u32 = 369;
+const EXTRACTION_VERSION: u32 = 370;
 
 /// Extraction version stored in the index: [`EXTRACTION_VERSION`] combined with a hash of every
 /// compiled-in query, so a changed query re-extracts without a manual bump.
@@ -1057,9 +1058,19 @@ fn extract_inner(record: &FileRecord, content: &[u8], capture_identities: bool) 
     }
     // SQL objects of `.sql` files; SQL statements in string literals of code.
     if record.file_type == Some(FileType::Sql) {
-        sql::objects(&String::from_utf8_lossy(content), &mut facts);
+        let text = String::from_utf8_lossy(content);
+        if dbt::is_generated(&text) {
+            sql::objects(&dbt::plain(&text), &mut facts);
+        } else {
+            sql::objects(&text, &mut facts);
+        }
+        dbt::sql(&record.path, &text, &mut facts);
     } else if capture_sql && !parsed_with_grammar {
         sql::embedded_queries(&String::from_utf8_lossy(content), None, &mut facts);
+    }
+    #[cfg(feature = "lang-python")]
+    if record.file_type == Some(FileType::Python) {
+        dbt::python(&record.path, &String::from_utf8_lossy(content), &mut facts);
     }
     #[cfg(feature = "lang-groovy")]
     if record.file_type == Some(FileType::Groovy) {

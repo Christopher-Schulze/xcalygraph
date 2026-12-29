@@ -1,0 +1,5 @@
+name: "shop"  # the project
+version: "1.0"
+models:
+  shop:
+    +materialized: view

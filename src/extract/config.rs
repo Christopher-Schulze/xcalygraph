@@ -481,6 +481,7 @@ fn yaml(path: &str, text: &str, facts: &mut Facts) {
     let compose = name.starts_with("docker-compose") || name.starts_with("compose.");
     let (entries, coverage) = super::yaml::parse(text);
     facts.coverage = facts.coverage.max(coverage);
+    super::dbt::yaml(&entries, facts);
     for entry in entries {
         if !entry.key.is_empty()
             && let Some(kind) = entry.kind

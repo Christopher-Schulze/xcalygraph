@@ -274,7 +274,7 @@ fn is_fixture(path: &str) -> bool {
 }
 
 fn is_manifest(name: &str) -> bool {
-    const NAMES: [&str; 23] = [
+    const NAMES: [&str; 24] = [
         "go.mod",
         "go.work",
         "Cargo.toml",
@@ -290,6 +290,7 @@ fn is_manifest(name: &str) -> bool {
         "composer.json",
         "Package.swift",
         "pubspec.yaml",
+        "dbt_project.yml",
         "mix.exs",
         "rebar.config",
         "Project.toml",

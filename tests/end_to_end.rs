@@ -13,6 +13,7 @@ mod commonjs_calls;
 mod component_markup;
 mod constructors;
 mod contract_handlers;
+mod dbt_models;
 mod declared_names;
 mod declared_types;
 mod document_sections;
